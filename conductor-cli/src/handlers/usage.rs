@@ -48,11 +48,8 @@ pub fn handle_usage_check(
     let (repo_id, has_agent_steps) = match repo {
         Some(slug) => {
             let r = RepoManager::new(conn, config).get_by_slug(slug)?;
-            let def = conductor_core::workflow::load_def_by_name(
-                &r.local_path,
-                &r.local_path,
-                workflow,
-            )?;
+            let def =
+                conductor_core::workflow::load_def_by_name(&r.local_path, &r.local_path, workflow)?;
             let agents = workflow_has_agent_steps(&def, &r.local_path, &r.local_path);
             (Some(r.id), agents)
         }
@@ -87,7 +84,10 @@ pub fn handle_usage_check(
         decision.size.source,
         decision.size.samples
     );
-    for (label, w) in [("5-hour", &decision.five_hour), ("7-day", &decision.seven_day)] {
+    for (label, w) in [
+        ("5-hour", &decision.five_hour),
+        ("7-day", &decision.seven_day),
+    ] {
         if let Some(w) = w {
             println!(
                 "  {label}: ~{}% now, +{} points = {}% (threshold {}%){}",

@@ -158,6 +158,7 @@ pub use step_log::{
     render_step_log, resolve_step_log_target, StepLogMode, StepLogSource, StepLogTarget,
 };
 pub use types::SpawnHeartbeatResumeParams;
+pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ConductorWorkflowRun,
     GateAnalyticsRow, PendingGateAnalyticsRow, PendingGateRow, RunIdSlot, SpikeBaseline,
@@ -167,7 +168,6 @@ pub use types::{
     WorkflowRunMetricsRow, WorkflowRunStepWithMetrics, WorkflowTokenAggregate,
     WorkflowTokenTrendRow,
 };
-pub use types::UsageAdmission;
 
 // Re-export DSL types and helpers that downstream crates (conductor-web,
 // conductor-cli, etc.) import through `conductor_core::workflow`.

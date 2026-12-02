@@ -11,9 +11,7 @@ mod helpers;
 mod mcp;
 mod setup;
 
-use commands::{
-    AgentCommands, Cli, Commands, SessionCommands, UsageCommands, WorkflowCommands,
-};
+use commands::{AgentCommands, Cli, Commands, SessionCommands, UsageCommands, WorkflowCommands};
 
 fn main() -> Result<()> {
     conductor_core::build_info::init(conductor_core::git_build_info!());
@@ -128,11 +126,12 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Setup { command } => handlers::setup::handle_setup(command)?,
         Commands::Mcp { command } => handlers::mcp::handle_mcp(command)?,
         Commands::Usage {
-            command: Some(UsageCommands::Check {
-                workflow,
-                repo,
-                json,
-            }),
+            command:
+                Some(UsageCommands::Check {
+                    workflow,
+                    repo,
+                    json,
+                }),
             ..
         } => handlers::usage::handle_usage_check(
             &conductor.conn,

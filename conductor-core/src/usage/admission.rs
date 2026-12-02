@@ -12,7 +12,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    current_usage, latest_reading, parse_time, ProbeMode, UsageEstimate, UsageProber, WindowEstimate,
+    current_usage, latest_reading, parse_time, ProbeMode, UsageEstimate, UsageProber,
+    WindowEstimate,
 };
 use crate::config::{Config, UsageConfig};
 use crate::error::{ConductorError, Result};
@@ -370,12 +371,22 @@ pub fn decide(
     let latest = latest_reading(conn)?;
 
     let five_est = usage.five_hour.as_ref().and_then(|w| {
-        w.estimated_pct
-            .map(|e| (w, e, latest.as_ref().and_then(|r| r.five_hour.resets_at.clone())))
+        w.estimated_pct.map(|e| {
+            (
+                w,
+                e,
+                latest.as_ref().and_then(|r| r.five_hour.resets_at.clone()),
+            )
+        })
     });
     let seven_est = usage.seven_day.as_ref().and_then(|w| {
-        w.estimated_pct
-            .map(|e| (w, e, latest.as_ref().and_then(|r| r.seven_day.resets_at.clone())))
+        w.estimated_pct.map(|e| {
+            (
+                w,
+                e,
+                latest.as_ref().and_then(|r| r.seven_day.resets_at.clone()),
+            )
+        })
     });
     let five = five_est
         .as_ref()
@@ -469,7 +480,12 @@ pub fn admit_workflow(
         has_agent_steps: workflow_has_agent_steps(workflow, repo_path, working_dir),
         force,
     };
-    admit(conn, config, &req, &super::ClaudeProber::from_config(config))
+    admit(
+        conn,
+        config,
+        &req,
+        &super::ClaudeProber::from_config(config),
+    )
 }
 
 /// [`admit_workflow`] for resuming `run`, from its definition snapshot and its
@@ -581,9 +597,7 @@ pub fn get_run_admission(conn: &Connection, run_id: &str) -> Result<Option<Admis
             |r| r.get(0),
         )
         .optional()?;
-    Ok(json
-        .flatten()
-        .and_then(|j| serde_json::from_str(&j).ok()))
+    Ok(json.flatten().and_then(|j| serde_json::from_str(&j).ok()))
 }
 
 /// One line for `workflow run-show`.
@@ -670,7 +684,15 @@ mod tests {
 
     fn seed_runs(conn: &Connection, wf: &str, repo: &str, costs: &[f64]) {
         for (i, c) in costs.iter().enumerate() {
-            add_run(conn, &format!("{wf}-{repo}-{i}"), wf, repo, *c, i as i64, 600);
+            add_run(
+                conn,
+                &format!("{wf}-{repo}-{i}"),
+                wf,
+                repo,
+                *c,
+                i as i64,
+                600,
+            );
         }
     }
 
@@ -689,7 +711,15 @@ mod tests {
         r: &AdmissionRequest<'_>,
         now: i64,
     ) -> AdmissionDecision {
-        decide(conn, cfg, r, at(now), ProbeMode::Off, &NoProbe(Cell::new(0))).unwrap()
+        decide(
+            conn,
+            cfg,
+            r,
+            at(now),
+            ProbeMode::Off,
+            &NoProbe(Cell::new(0)),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -699,10 +729,16 @@ mod tests {
         seed_runs(&conn, "wf", "r1", &[2.0, 4.0, 6.0]);
         seed_runs(&conn, "wf", "r2", &[10.0, 20.0, 30.0]);
         let s = run_size(&conn, &cfg.usage, "wf", Some("r1")).unwrap();
-        assert_eq!((s.source, s.cost_usd, s.samples), (RunSizeSource::Repo, 4.0, 3));
+        assert_eq!(
+            (s.source, s.cost_usd, s.samples),
+            (RunSizeSource::Repo, 4.0, 3)
+        );
         // r3 has no runs: all repos' median of [2,4,6,10,20,30] = 8.
         let s = run_size(&conn, &cfg.usage, "wf", Some("r3")).unwrap();
-        assert_eq!((s.source, s.cost_usd, s.samples), (RunSizeSource::AllRepos, 8.0, 6));
+        assert_eq!(
+            (s.source, s.cost_usd, s.samples),
+            (RunSizeSource::AllRepos, 8.0, 6)
+        );
         // Unknown workflow: the default.
         let s = run_size(&conn, &cfg.usage, "other", Some("r1")).unwrap();
         assert_eq!(s.source, RunSizeSource::Default);
@@ -743,8 +779,8 @@ mod tests {
         .unwrap();
         let cost = tree_cost(&conn, "root").unwrap();
         assert_eq!(cost, 5.0);
-        let stats = crate::workflow::run_stats::collect_run_stats(&conn, &["root".to_string()])
-            .unwrap();
+        let stats =
+            crate::workflow::run_stats::collect_run_stats(&conn, &["root".to_string()]).unwrap();
         assert_eq!(stats.usage.cost_usd, cost);
     }
 

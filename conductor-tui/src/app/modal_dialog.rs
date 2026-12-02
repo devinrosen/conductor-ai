@@ -111,7 +111,9 @@ impl App {
                     };
 
                     let params = WorkflowResumeStandalone {
-                        usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
+                        usage_admission: conductor_core::workflow::UsageAdmission::Check {
+                            force: false,
+                        },
                         config,
                         workflow_run_id: run_id,
                         model: None,
