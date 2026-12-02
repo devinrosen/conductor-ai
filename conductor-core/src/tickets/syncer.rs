@@ -66,8 +66,8 @@ fn resolve_dep_ticket_id(
 }
 
 /// Find the registered repo whose remote is `owner/name` (case-insensitive).
-fn find_repo_by_remote(
-    tx: &rusqlite::Transaction<'_>,
+pub(super) fn find_repo_by_remote(
+    tx: &rusqlite::Connection,
     owner: &str,
     name: &str,
 ) -> Result<Option<String>> {
@@ -87,6 +87,15 @@ fn find_repo_by_remote(
         }
     }
     Ok(None)
+}
+
+/// `Part k/M of #U` (or `of owner/repo#U`) for the header `h`, as the sibling lookup warnings
+/// print it. `M` is the header's own: the sibling shares its umbrella.
+fn fmt_part(part: u32, h: &crate::github_deps::PartHeader) -> String {
+    match &h.umbrella_repo {
+        Some((o, n)) => format!("Part {part}/{} of {o}/{n}#{}", h.of, h.umbrella),
+        None => format!("Part {part}/{} of #{}", h.of, h.umbrella),
+    }
 }
 
 /// Map an optional `owner/repo` reference to a registered repo id: `None` is the repo
@@ -200,9 +209,9 @@ fn resolve_github_ref(
                 .unwrap_or_default();
             if matches.len() > 1 {
                 warn!(
-                    "ticket #{owner_source_id}: {} tickets claim 'Part {part}/ of #{}'; using #{}",
+                    "ticket #{owner_source_id}: {} tickets claim '{}'; using #{}",
                     matches.len(),
-                    h.umbrella,
+                    fmt_part(*part, h),
                     matches[0].1
                 );
             }
@@ -210,8 +219,8 @@ fn resolve_github_ref(
                 Some((id, _)) => Ok(Some(id.clone())),
                 None => {
                     warn!(
-                        "ticket #{owner_source_id}: no sibling 'Part {part}/ of #{}' found, skipping",
-                        h.umbrella
+                        "ticket #{owner_source_id}: no sibling '{}' found, skipping",
+                        fmt_part(*part, h)
                     );
                     Ok(None)
                 }
@@ -1316,5 +1325,27 @@ impl<'a> TicketSyncer<'a> {
         // External source_id path
         let ticket = self.get_by_source_id(&repo.id, ticket_id_str)?;
         Ok((ticket.source_type, ticket.source_id))
+    }
+}
+
+#[cfg(test)]
+mod fmt_part_tests {
+    use super::fmt_part;
+    use crate::github_deps::PartHeader;
+
+    #[test]
+    fn part_label_shows_k_m_and_umbrella() {
+        let h = PartHeader {
+            umbrella_repo: None,
+            umbrella: 3146,
+            part: 2,
+            of: 3,
+        };
+        assert_eq!(fmt_part(2, &h), "Part 2/3 of #3146");
+        let h = PartHeader {
+            umbrella_repo: Some(("o".into(), "r".into())),
+            ..h
+        };
+        assert_eq!(fmt_part(2, &h), "Part 2/3 of o/r#3146");
     }
 }

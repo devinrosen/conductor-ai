@@ -8,6 +8,7 @@
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -457,6 +458,7 @@ pub fn enqueue(
     source: AddSource<'_>,
     base: Option<&str>,
     workflow: Option<&str>,
+    force: bool,
     lookup: &dyn MergeLookup,
 ) -> Result<AddReport> {
     let syncer = TicketSyncer::new(conn);
@@ -483,7 +485,29 @@ pub fn enqueue(
             .map(|s| resolve_ticket(&syncer, repo, s))
             .collect::<Result<_>>()?,
     };
-    add_resolved(conn, repo, &tickets, base, workflow, lookup)
+    // An umbrella never belongs in a milestone run. A named one is refused unless forced.
+    let umbrellas = match source {
+        AddSource::Milestone(_) => UmbrellaRule::Skip,
+        AddSource::Tickets(_) if force => UmbrellaRule::Allow,
+        AddSource::Tickets(_) => UmbrellaRule::Refuse,
+    };
+    add_resolved(conn, repo, &tickets, base, workflow, umbrellas, lookup)
+}
+
+/// What an add does with a ticket that other tickets name as their umbrella.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UmbrellaRule {
+    /// Report it as skipped.
+    Skip,
+    /// Fail the whole add, queuing nothing.
+    Refuse,
+    /// Queue it like any other ticket.
+    Allow,
+}
+
+/// `umbrella of #a, #b`: why an umbrella isn't queued.
+fn umbrella_reason(parts: &[String]) -> String {
+    format!("umbrella of {}", parts.join(", "))
 }
 
 /// The part of [`enqueue`] after the tickets are known: no GitHub listing, only `lookup`.
@@ -493,8 +517,32 @@ pub fn add_resolved(
     tickets: &[Ticket],
     base: Option<&str>,
     workflow: Option<&str>,
+    umbrellas: UmbrellaRule,
     lookup: &dyn MergeLookup,
 ) -> Result<AddReport> {
+    let umbrella_map = if umbrellas == UmbrellaRule::Allow {
+        HashMap::new()
+    } else {
+        crate::tickets::umbrella_parts(conn, repo, tickets)?
+    };
+    if umbrellas == UmbrellaRule::Refuse {
+        let refused: Vec<String> = tickets
+            .iter()
+            .filter_map(|t| {
+                umbrella_map.get(&t.id).map(|parts| {
+                    format!(
+                        "{}#{} is the {}; queue its parts, or pass --force (MCP: force: true) to queue it anyway",
+                        repo.slug,
+                        t.source_id,
+                        umbrella_reason(parts)
+                    )
+                })
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(ConductorError::InvalidInput(refused.join("; ")));
+        }
+    }
     let base = base.unwrap_or(&repo.default_branch);
     let workflow = workflow.unwrap_or(DEFAULT_WORKFLOW);
     let mut skipped = Vec::new();
@@ -503,6 +551,15 @@ pub fn add_resolved(
     for ticket in tickets {
         if ticket.source_type == "github" {
             let label = format!("{}#{}", repo.slug, ticket.source_id);
+            if let Some(parts) = umbrella_map.get(&ticket.id) {
+                if umbrellas == UmbrellaRule::Skip {
+                    skipped.push(Skipped {
+                        ticket: label,
+                        reason: umbrella_reason(parts),
+                    });
+                    continue;
+                }
+            }
             // A failed lookup doesn't block the add (the item is only queued, not run), but
             // it is reported: the merged-PR check never ran for this ticket.
             match lookup.merged_pr_into(repo, &ticket.source_id, base) {

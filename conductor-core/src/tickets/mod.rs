@@ -1,7 +1,9 @@
 mod query;
 mod syncer;
+mod umbrella;
 
 pub use syncer::TicketSyncer;
+pub use umbrella::umbrella_parts;
 
 use serde::{Deserialize, Serialize};
 

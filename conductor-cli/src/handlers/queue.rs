@@ -17,6 +17,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             milestone,
             base,
             workflow,
+            force,
         } => {
             let repo = queue::find_repo(conn, config, &repo)?;
             let source = match milestone.as_deref() {
@@ -29,6 +30,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 source,
                 base.as_deref(),
                 workflow.as_deref(),
+                force,
                 &GhMergeLookup::new(),
             )?;
             println!("{}", render_add_report(&report));
