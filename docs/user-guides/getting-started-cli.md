@@ -316,13 +316,14 @@ One machine-wide queue records which tickets to work, in what order, against whi
 ```bash
 conductor queue add my-repo --milestone 0.23.0 --base release/0.23.0   # open issues, in issue order
 conductor queue add my-repo 101 102 --workflow quick-fix-pr             # or specific tickets
+conductor queue add my-repo 100 --force                                  # an umbrella named explicitly
 conductor queue status                                                  # state, run, PR, what each waits on
 conductor queue status --json
 conductor queue move my-repo#102 --before my-repo#101
 conductor queue remove my-repo#101
 ```
 
-`--base` defaults to the repo's default branch and `--workflow` to `ticket-to-pr`. `add` skips a ticket that is already queued or whose PR already merged into the base, and says why. `move` and `remove` take `<repo>#<n>`, a bare number (an error if it matches in more than one repo), a ticket ULID or an item id; `remove` is refused while a run, gate or merge is in flight.
+`--base` defaults to the repo's default branch and `--workflow` to `ticket-to-pr`. `add` skips a ticket that is already queued or whose PR already merged into the base, and says why. It also skips an umbrella: an issue that other synced tickets (open or closed, any milestone or repo) name in a `Part k/M of #U` header; sync first so the parts are known. Naming an umbrella explicitly is refused unless `--force`. `move` and `remove` take `<repo>#<n>`, a bare number (an error if it matches in more than one repo), a ticket ULID or an item id; `remove` is refused while a run, gate or merge is in flight.
 
 An item is `ready` when every ticket that blocks it (a `blocks` dependency, in any repo) is done: its own queue item is `merged`, a PR that closes it merged into its base (its own queue item's base, else the dependent's base in the same repo, else the blocker repo's default branch), or it is closed as completed. Otherwise the item stays `pending`, and `status` names the blockers. A GitHub lookup that fails keeps the item waiting. GitHub ticket sync records no dependency edges, so a GitHub-only milestone shows every item ready until edges exist (Jira and Vantage sync, or `conductor_upsert_ticket`, create them).
 
