@@ -1,0 +1,91 @@
+//! The usage-limit resume state on `workflow_runs` (`resume_after`,
+//! `resume_waiter_pid`, `usage_limit_resumes`, #3492). Every write and read of
+//! those columns lives here, so the record / claim / hand-off / clear
+//! semantics stay together; `usage::limit` and `usage::waiter` call these.
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::Result;
+
+/// `SET` fragment that clears a run's pending usage resume. Used by resume and
+/// cancel in `lifecycle`.
+pub(super) const CLEAR_USAGE_LIMIT_SET: &str = "resume_after = NULL, resume_waiter_pid = NULL";
+
+/// A run's usage-resume columns, with its status.
+pub struct UsageResumeState {
+    pub status: String,
+    pub resume_after: Option<String>,
+    pub waiter_pid: Option<i64>,
+}
+
+/// Reads a run's usage-resume state; `None` when the run does not exist.
+pub fn get_usage_resume_state(conn: &Connection, run_id: &str) -> Result<Option<UsageResumeState>> {
+    Ok(conn
+        .query_row(
+            "SELECT status, resume_after, resume_waiter_pid FROM workflow_runs WHERE id = ?1",
+            [run_id],
+            |r| {
+                Ok(UsageResumeState {
+                    status: r.get(0)?,
+                    resume_after: r.get(1)?,
+                    waiter_pid: r.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Records `resume_after` on a run failed by a usage limit, dropping any old
+/// waiter pid. Returns how many times the run has already auto-resumed.
+pub fn record_usage_limit(conn: &Connection, run_id: &str, resume_after: &str) -> Result<i64> {
+    conn.execute(
+        "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = NULL WHERE id = ?2",
+        params![resume_after, run_id],
+    )?;
+    Ok(conn.query_row(
+        "SELECT usage_limit_resumes FROM workflow_runs WHERE id = ?1",
+        [run_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// A waiter claims a failed run whose `resume_after` is `stored`. False when
+/// another waiter holds it or the run changed.
+pub fn claim_usage_waiter(conn: &Connection, run_id: &str, stored: &str, pid: u32) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE workflow_runs SET resume_waiter_pid = ?1 \
+         WHERE id = ?2 AND status = 'failed' AND resume_after = ?3 \
+         AND (resume_waiter_pid IS NULL OR resume_waiter_pid = ?1)",
+        params![i64::from(pid), run_id, stored],
+    )?;
+    Ok(n > 0)
+}
+
+/// The waiter hands the run to the resume: clears the pending state and counts
+/// the auto-resume. False when the run was resumed or cancelled meanwhile.
+pub fn hand_off_usage_resume(conn: &Connection, run_id: &str, pid: u32) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE workflow_runs SET resume_waiter_pid = NULL, resume_after = NULL, \
+         usage_limit_resumes = usage_limit_resumes + 1 \
+         WHERE id = ?1 AND status = 'failed' AND resume_waiter_pid = ?2",
+        params![run_id, i64::from(pid)],
+    )?;
+    Ok(n > 0)
+}
+
+/// Undoes a hand-off after an admission refusal: back to waiting for `target`,
+/// held by `waiter_pid` (`None` when the waiter gives up).
+pub fn restore_usage_resume(
+    conn: &Connection,
+    run_id: &str,
+    target: &str,
+    waiter_pid: Option<u32>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = ?2, \
+         usage_limit_resumes = MAX(usage_limit_resumes - 1, 0) \
+         WHERE id = ?3 AND status = 'failed' AND resume_after IS NULL",
+        params![target, waiter_pid.map(i64::from), run_id],
+    )?;
+    Ok(())
+}

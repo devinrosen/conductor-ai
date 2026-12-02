@@ -636,6 +636,9 @@ pub(crate) fn format_run_detail_with_log(
 ) -> String {
     let (wt_slug, wt_branch, wt_path) = resolve_worktree_info(conn, run);
     let mut out = format_run_detail(conn, run, steps, wt_slug.as_deref(), wt_branch.as_deref());
+    if let Some(line) = conductor_core::usage::limit::render_usage_limit(run, chrono::Utc::now()) {
+        out.push_str(&format!("{line}\n"));
+    }
     if let Some(path) = wt_path {
         if let Some(log) = conversation_log_tail(&path, claude_config_dir) {
             out.push_str("\nconversation log (last 20 messages):\n");

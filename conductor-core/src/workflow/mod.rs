@@ -103,13 +103,13 @@ pub use manager::queries::{
     get_workflow_token_aggregates, get_workflow_token_trend, is_run_cancelled,
     is_workflow_cancelled, list_active_non_worktree_workflow_runs, list_active_workflow_runs,
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
-    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs, list_root_workflow_runs,
-    list_runs_by_status, list_waiting_gate_steps_for_repo, list_workflow_runs,
-    list_workflow_runs_by_repo_id, list_workflow_runs_by_repo_id_filtered,
-    list_workflow_runs_filtered, list_workflow_runs_filtered_paginated,
-    list_workflow_runs_for_repo, list_workflow_runs_for_scope, list_workflow_runs_for_worktree,
-    list_workflow_runs_page, list_workflow_runs_paginated, resolve_run_context, RunListFlags,
-    WorkflowRunListFilter,
+    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
+    list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status,
+    list_waiting_gate_steps_for_repo, list_workflow_runs, list_workflow_runs_by_repo_id,
+    list_workflow_runs_by_repo_id_filtered, list_workflow_runs_filtered,
+    list_workflow_runs_filtered_paginated, list_workflow_runs_for_repo,
+    list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
+    list_workflow_runs_paginated, resolve_run_context, RunListFlags, WorkflowRunListFilter,
 };
 pub use manager::recovery::{
     claim_and_resume_expired_leases, claim_expired_lease_runs, claim_needs_resume_runs,
@@ -163,9 +163,9 @@ pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ConductorWorkflowRun,
     GateAnalyticsRow, PendingGateAnalyticsRow, PendingGateRow, RunIdSlot, SpikeBaseline,
     StepFailureHeatmapRow, StepRetryAnalyticsRow, StepTokenHeatmapRow, TimeGranularity,
-    WorkflowExecInput, WorkflowExecStandalone, WorkflowFailureRateTrendRow, WorkflowPercentiles,
-    WorkflowRegressionSignal, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
-    WorkflowRunMetricsRow, WorkflowRunStepWithMetrics, WorkflowTokenAggregate,
+    UsageLimitState, WorkflowExecInput, WorkflowExecStandalone, WorkflowFailureRateTrendRow,
+    WorkflowPercentiles, WorkflowRegressionSignal, WorkflowResumeInput, WorkflowResumeStandalone,
+    WorkflowRunContext, WorkflowRunMetricsRow, WorkflowRunStepWithMetrics, WorkflowTokenAggregate,
     WorkflowTokenTrendRow,
 };
 

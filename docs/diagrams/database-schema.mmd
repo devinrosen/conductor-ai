@@ -1,4 +1,4 @@
-%% Updated 2026-12-02 — Entity-relationship diagram for conductor.db (92 migrations)
+%% Updated 2026-12-02 — Entity-relationship diagram for conductor.db (93 migrations)
 erDiagram
 
     _conductor_meta {
@@ -259,6 +259,9 @@ erDiagram
         text lease_until
         int generation
         text usage_admission
+        text resume_after
+        int resume_waiter_pid
+        int usage_limit_resumes
     }
 
     worktrees {

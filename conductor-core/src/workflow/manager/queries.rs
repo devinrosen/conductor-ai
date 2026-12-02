@@ -175,6 +175,21 @@ pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorW
         .optional()?)
 }
 
+/// Failed runs that are waiting for a usage window to reset (`resume_after` set),
+/// soonest first (#3492).
+pub fn list_pending_usage_resumes(conn: &Connection) -> Result<Vec<ConductorWorkflowRun>> {
+    query_collect(
+        conn,
+        &format!(
+            "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
+             WHERE status = 'failed' AND resume_after IS NOT NULL \
+             ORDER BY resume_after ASC"
+        ),
+        [],
+        row_to_conductor_run,
+    )
+}
+
 pub fn list_runs_by_status(
     conn: &Connection,
     statuses: &[&str],

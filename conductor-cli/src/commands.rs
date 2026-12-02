@@ -486,6 +486,12 @@ pub enum WorkflowCommands {
         /// Resume even if the usage admission check refuses (recorded on the run)
         #[arg(long)]
         force: bool,
+        /// Wait until this time (RFC 3339 or epoch seconds, plus a little jitter), then
+        /// resume the run from its failed step. This is the usage-limit waiter that
+        /// `[usage] auto_resume` starts; it exits without resuming if the run was
+        /// resumed, cancelled or deleted first
+        #[arg(long, value_name = "TS", conflicts_with_all = ["from_step", "restart", "force"])]
+        after: Option<String>,
     },
     /// Cancel a running or waiting workflow
     Cancel {
