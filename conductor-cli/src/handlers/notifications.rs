@@ -70,9 +70,11 @@ struct HooksListing {
 fn collect_listing(conn: &rusqlite::Connection, config: &Config) -> Result<HooksListing> {
     let mut repos = Vec::new();
     for repo in RepoManager::new(conn, config).list()? {
-        let Some(loaded) =
-            declared_repo_hooks(&repo.slug, &repo.local_path, &config.defaults.default_branch)
-        else {
+        let Some(loaded) = declared_repo_hooks(
+            &repo.slug,
+            &repo.local_path,
+            &config.defaults.default_branch,
+        ) else {
             continue;
         };
         if loaded.hooks.is_empty() && loaded.rejected.is_empty() {
@@ -155,7 +157,10 @@ fn render_hooks(listing: &HooksListing, json: bool) -> Result<String> {
                 r.repo
             )
         };
-        out.push_str(&format!("{} ({}@{short}) \u{2014} {status}\n", r.repo, r.branch));
+        out.push_str(&format!(
+            "{} ({}@{short}) \u{2014} {status}\n",
+            r.repo, r.branch
+        ));
         for (on, script, timeout_ms) in &r.hooks {
             out.push_str(&format!("  {on}  script: {script}"));
             if let Some(ms) = timeout_ms {
@@ -227,7 +232,11 @@ mod tests {
                     trusted: true,
                     branch: "main".into(),
                     commit: "1a2b3c4d5e6f".into(),
-                    hooks: vec![("worktree.removed".into(), ".conductor/hooks/p.sh".into(), Some(30000))],
+                    hooks: vec![(
+                        "worktree.removed".into(),
+                        ".conductor/hooks/p.sh".into(),
+                        Some(30000),
+                    )],
                     rejected: vec![],
                 },
                 RepoListing {
@@ -246,8 +255,14 @@ mod tests {
     fn hooks_text_marks_trust_and_lists_rejected() {
         let text = render_hooks(&sample_listing(), false).unwrap();
         assert!(text.contains("worktree.removed  run: ~/x.sh"), "{text}");
-        assert!(text.contains("aperture (main@1a2b3c4) \u{2014} trusted"), "{text}");
-        assert!(text.contains("script: .conductor/hooks/p.sh  timeout 30000ms"), "{text}");
+        assert!(
+            text.contains("aperture (main@1a2b3c4) \u{2014} trusted"),
+            "{text}"
+        );
+        assert!(
+            text.contains("script: .conductor/hooks/p.sh  timeout 30000ms"),
+            "{text}"
+        );
         assert!(
             text.contains("declared but not trusted; set [repos.other] trust_hooks = true"),
             "{text}"

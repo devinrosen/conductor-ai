@@ -1522,8 +1522,7 @@ mod repo_hooks_tests {
         let fx = Fixture::new("rh-untrusted", HOOK_TOML);
         fx.fire(false);
         assert!(fx.lines().is_empty());
-        let declared =
-            declared_repo_hooks(&fx.slug, &fx.repo().to_string_lossy(), "main").unwrap();
+        let declared = declared_repo_hooks(&fx.slug, &fx.repo().to_string_lossy(), "main").unwrap();
         assert_eq!(declared.hooks.len(), 1);
         assert_eq!(declared.hooks[0].script, ".conductor/hooks/h.sh");
         assert!(declared.rejected.is_empty());
@@ -1604,8 +1603,7 @@ mod repo_hooks_tests {
              [[notify.hooks]]\non = \"*\"\nscript = \".conductor/hooks/missing.sh\"\n"
         );
         let fx = Fixture::new("rh-rejected", &toml);
-        let declared =
-            declared_repo_hooks(&fx.slug, &fx.repo().to_string_lossy(), "main").unwrap();
+        let declared = declared_repo_hooks(&fx.slug, &fx.repo().to_string_lossy(), "main").unwrap();
         assert_eq!(declared.hooks.len(), 1);
         assert_eq!(declared.rejected.len(), 5, "{:?}", declared.rejected);
         let all = declared.rejected.join("\n");
@@ -1646,8 +1644,7 @@ mod repo_hooks_tests {
         let fx = Fixture::new("rh-dedup", &toml);
         let tmp = tempfile::NamedTempFile::new().unwrap();
         open_test_db(tmp.path());
-        let store: Arc<dyn DedupStore> =
-            Arc::new(SqliteDedupStore::new(tmp.path().to_path_buf()));
+        let store: Arc<dyn DedupStore> = Arc::new(SqliteDedupStore::new(tmp.path().to_path_buf()));
         let mut repos = HashMap::new();
         repos.insert(fx.slug.clone(), RepoUserSettings { trust_hooks: true });
         let hooks = NotifyHooks {

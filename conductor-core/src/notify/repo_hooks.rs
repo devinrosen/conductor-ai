@@ -164,7 +164,11 @@ fn materialize_script(local_path: &str, slug: &str, blob_sha: &str) -> Result<St
 
 /// Parse one `[[notify.hooks]]` entry of a repo's config. `idx` is 1-based, for messages.
 /// Returns the hook (with `run` unset) and its normalised script path.
-fn parse_entry(slug: &str, idx: usize, entry: &toml::Value) -> Result<(HookConfig, String), String> {
+fn parse_entry(
+    slug: &str,
+    idx: usize,
+    entry: &toml::Value,
+) -> Result<(HookConfig, String), String> {
     let at = format!("[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}");
     let Some(table) = entry.as_table() else {
         return Err(format!("{at}: not a table"));
@@ -400,7 +404,9 @@ mod tests {
         let (hook, script) = parse_entry(
             "mine",
             1,
-            &entry("on = \"worktree.removed\"\nscript = \"./s.sh\"\nrepo = \"other\"\ntimeout_ms = 5"),
+            &entry(
+                "on = \"worktree.removed\"\nscript = \"./s.sh\"\nrepo = \"other\"\ntimeout_ms = 5",
+            ),
         )
         .unwrap();
         assert_eq!(hook.repo.as_deref(), Some("mine"));

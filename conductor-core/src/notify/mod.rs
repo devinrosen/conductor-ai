@@ -21,8 +21,8 @@ pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;
 pub use runkon_notify::HookRunner;
 pub use runs::*;
-pub use sources::{EffectiveHook, HookSource, NotifyHooks};
 pub use session_idle::*;
+pub use sources::{EffectiveHook, HookSource, NotifyHooks};
 pub use transitions::*;
 pub use worktree::*;
 

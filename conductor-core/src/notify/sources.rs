@@ -100,7 +100,10 @@ impl NotifyHooks<'_> {
     /// A trusted repo counts even if it declares no hooks (that would need a git read), so
     /// events are still built and claimed for it.
     pub fn is_empty(&self) -> bool {
-        self.user.is_empty() && !self.repos.is_some_and(|r| r.values().any(|s| s.trust_hooks))
+        self.user.is_empty()
+            && !self
+                .repos
+                .is_some_and(|r| r.values().any(|s| s.trust_hooks))
     }
 
     /// The hooks that apply to an event of repo `repo_slug`: the user's, then that repo's
