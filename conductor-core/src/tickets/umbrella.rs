@@ -37,16 +37,25 @@ pub fn umbrella_parts(
     )?;
     // umbrella ticket id -> (other repo?, part number, label)
     let mut found: HashMap<String, BTreeSet<(bool, u64, String)>> = HashMap::new();
+    // Each distinct umbrella remote is resolved against the repos table once.
+    let mut remote_repos: HashMap<(String, String), Option<String>> = HashMap::new();
     for (source_id, repo_id, slug, body) in rows {
         let (Some(h), _) = crate::github_deps::parse_body(&body) else {
             continue;
         };
         let umbrella_repo_id = match &h.umbrella_repo {
             None => repo_id.clone(),
-            Some((o, n)) => match find_repo_by_remote(conn, o, n)? {
-                Some(id) => id,
-                None => continue,
-            },
+            Some((o, n)) => {
+                let key = (o.to_ascii_lowercase(), n.to_ascii_lowercase());
+                if !remote_repos.contains_key(&key) {
+                    let id = find_repo_by_remote(conn, o, n)?;
+                    remote_repos.insert(key.clone(), id);
+                }
+                match &remote_repos[&key] {
+                    Some(id) => id.clone(),
+                    None => continue,
+                }
+            }
         };
         if umbrella_repo_id != repo.id {
             continue;

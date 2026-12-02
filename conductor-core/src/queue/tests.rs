@@ -705,6 +705,38 @@ fn cross_repo_part_names_its_umbrella() {
 }
 
 #[test]
+fn two_cross_repo_parts_naming_one_remote_both_mark_the_umbrella() {
+    let f = Fixture::new();
+    f.conn
+        .execute(
+            "UPDATE repos SET remote_url = 'https://github.com/o/alpha.git' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE repos SET remote_url = 'https://github.com/o/beta.git' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+    let u = f.ticket("alpha", "10");
+    f.ticket_with_body("beta", "5", "Part 1/2 of o/alpha#10");
+    f.ticket_with_body("beta", "6", "Part 2/2 of O/Alpha#10");
+    let repo = f.repo("alpha");
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[u],
+        None,
+        None,
+        UmbrellaRule::Skip,
+        &FakeLookup::default(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped[0].reason, "umbrella of beta#5, beta#6");
+}
+
+#[test]
 fn named_umbrella_is_refused_without_force() {
     let f = Fixture::new();
     let u = f.ticket("alpha", "10");
