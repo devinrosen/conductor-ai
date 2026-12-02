@@ -410,7 +410,8 @@ static CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> =
 /// One `git rev-parse` per call, except that an event no cached hook listens to is answered
 /// from the cache while the entry was verified within [`RECHECK_AFTER`]. The parsed hooks are
 /// cached per repo until the commit (or the checkout's path) changes; a result that came
-/// from a git failure is cached too, but only until [`RECHECK_AFTER`] passes.
+/// from a git failure, including a branch that can't be resolved, is cached too, but only
+/// until [`RECHECK_AFTER`] passes.
 /// Returns `None` when the repo isn't registered, its branch can't be resolved, or it
 /// declares nothing. The caller checks trust.
 pub(crate) fn trusted_repo_hooks(
@@ -452,6 +453,26 @@ pub(crate) fn trusted_repo_hooks(
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(repo = slug, "repo hooks skipped: {e}");
+            // Back off like a failed load: an empty entry makes the fast path answer
+            // every event without SQL, git or this warning until RECHECK_AFTER passes.
+            // The empty commit is a sentinel no resolved commit equals, so the entry
+            // is never reused once the branch resolves again.
+            let now = std::time::Instant::now();
+            if let Ok(mut cache) = CACHE.lock() {
+                cache.insert(
+                    slug.to_string(),
+                    CacheEntry {
+                        local_path,
+                        commit: String::new(),
+                        loaded: Arc::new(LoadedRepoHooks {
+                            transient_failure: true,
+                            ..Default::default()
+                        }),
+                        verified: now,
+                        retry_after: Some(now + RECHECK_AFTER),
+                    },
+                );
+            }
             return None;
         }
     };
