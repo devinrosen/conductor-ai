@@ -495,7 +495,7 @@ pub fn admit_workflow(
 pub fn admit_run_resume(
     conn: &Connection,
     config: &Config,
-    run: &crate::workflow::WorkflowRun,
+    run: &crate::workflow::ConductorWorkflowRun,
     force: bool,
 ) -> Result<Option<AdmissionDecision>> {
     if run.parent_workflow_run_id.is_some() || run.dry_run {

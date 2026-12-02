@@ -336,7 +336,7 @@ enum AdmissionJob {
         force: bool,
     },
     Resume {
-        run: Box<WorkflowRun>,
+        run: Box<ConductorWorkflowRun>,
         force: bool,
     },
 }
