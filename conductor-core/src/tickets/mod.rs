@@ -1,6 +1,7 @@
 mod query;
 mod syncer;
 
+pub(crate) use syncer::find_repo_by_remote;
 pub use syncer::TicketSyncer;
 
 use serde::{Deserialize, Serialize};

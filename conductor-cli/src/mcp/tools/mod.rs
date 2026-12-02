@@ -611,8 +611,10 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             "conductor_queue_add",
             "Queue a milestone's open tickets (milestone, in issue order) or the given tickets \
              (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue. Skips a \
-             ticket already queued or with a PR already merged into the base. Returns the \
-             items added and the tickets skipped with reasons.",
+             ticket already queued or with a PR already merged into the base, and (on a milestone \
+             add) umbrella issues that other issues name in a `Part k/M of #U` header; a named \
+             umbrella is refused unless `force` is true. Returns the items added and the \
+             tickets skipped with reasons.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -637,6 +639,12 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
                     "workflow",
                     "string",
                     "Workflow to run for each item (default: ticket-to-pr)",
+                    false,
+                ),
+                (
+                    "force",
+                    "boolean",
+                    "Queue an explicitly named umbrella issue instead of refusing it",
                     false,
                 ),
             ]),

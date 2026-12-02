@@ -214,7 +214,9 @@ pub enum SetupCommands {
 #[derive(Subcommand)]
 pub enum QueueCommands {
     /// Queue a milestone's open tickets, or the tickets given, behind what is already queued.
-    /// Tickets already queued, or with a merged PR into the base, are skipped
+    /// Tickets already queued, or with a merged PR into the base, are skipped, and so are
+    /// umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an
+    /// umbrella explicitly is refused unless `--force`
     Add {
         /// Repo slug
         repo: String,
@@ -230,6 +232,10 @@ pub enum QueueCommands {
         /// Workflow to run for each item [default: ticket-to-pr]
         #[arg(long)]
         workflow: Option<String>,
+        /// Queue an explicitly named umbrella issue (one other issues name in a
+        /// `Part k/M of #U` header)
+        #[arg(long)]
+        force: bool,
     },
     /// Show every queue item: state, run, PR and the dependencies a waiting item waits on
     Status {

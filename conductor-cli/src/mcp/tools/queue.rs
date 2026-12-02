@@ -3,7 +3,7 @@ use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, get_list_arg, tool_err, tool_ok};
+use crate::mcp::helpers::{get_arg, get_bool_arg, get_list_arg, tool_err, tool_ok};
 
 pub(super) fn tool_queue_status(conductor: &Conductor) -> CallToolResult {
     queue_status(conductor, &GhMergeLookup::new())
@@ -48,7 +48,15 @@ fn queue_add(
     };
     let base = get_arg(args, "base").filter(|b| !b.trim().is_empty());
     let workflow = get_arg(args, "workflow").filter(|w| !w.trim().is_empty());
-    match queue::enqueue(&conductor.conn, &repo, source, base, workflow, lookup) {
+    match queue::enqueue(
+        &conductor.conn,
+        &repo,
+        source,
+        base,
+        workflow,
+        get_bool_arg(args, "force"),
+        lookup,
+    ) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => tool_ok(json),
             Err(e) => tool_err(e),
@@ -116,6 +124,28 @@ mod tests {
             .upsert_tickets("r1", &[make_ticket("1", "one"), make_ticket("2", "two")])
             .unwrap();
         (file, c)
+    }
+
+    #[test]
+    fn a_named_umbrella_is_refused_unless_forced() {
+        let (_f, c) = seeded();
+        let mut part = make_ticket("3", "three");
+        part.body = "Part 1/1 of #1".to_string();
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets("r1", &[part])
+            .unwrap();
+        let refused = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        assert!(err_text(&refused).contains("umbrella of #3"));
+        let forced = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"], "force": true})),
+            &NothingMerged,
+        );
+        assert!(text(&forced).contains("alpha"));
     }
 
     #[test]

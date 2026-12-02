@@ -84,6 +84,16 @@ impl Fixture {
         syncer.get_by_source_id(&r.id, n).unwrap()
     }
 
+    /// A ticket in `repo` with `body`.
+    fn ticket_with_body(&self, repo: &str, n: &str, body: &str) -> Ticket {
+        let r = self.repo(repo);
+        let syncer = TicketSyncer::new(&self.conn);
+        let mut input = make_ticket(n, &format!("ticket {n}"));
+        input.body = body.to_string();
+        syncer.upsert_tickets(&r.id, &[input]).unwrap();
+        syncer.get_by_source_id(&r.id, n).unwrap()
+    }
+
     /// `blocker` blocks `blocked`.
     fn block(&self, blocker: &Ticket, blocked: &Ticket) {
         self.conn
@@ -321,7 +331,15 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
     let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
     let repo = f.repo("alpha");
     let lookup = FakeLookup::default().merged("alpha", "1", &repo.default_branch);
-    let report = add_resolved(&f.conn, &repo, &[a.clone(), b], None, None, &lookup).unwrap();
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[a.clone(), b],
+        None,
+        None,
+        UmbrellaRule::Skip,
+        &lookup,
+    ).unwrap();
     assert_eq!(report.added.len(), 1);
     assert_eq!(report.added[0].base_branch, repo.default_branch);
     assert_eq!(report.skipped.len(), 1);
@@ -334,6 +352,7 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
         &[a],
         Some("release/1.0"),
         Some("quick-fix"),
+        UmbrellaRule::Skip,
         &lookup,
     )
     .unwrap();
@@ -353,6 +372,7 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
         AddSource::Tickets(&["#1".to_string()]),
         None,
         None,
+        false,
         &lookup,
     )
     .unwrap();
@@ -363,6 +383,7 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
         AddSource::Tickets(&["404".to_string()]),
         None,
         None,
+        false,
         &lookup,
     )
     .unwrap_err()
@@ -470,7 +491,15 @@ fn add_resolved_reports_a_failed_merged_pr_lookup_and_still_queues() {
         fail: true,
         ..Default::default()
     };
-    let report = add_resolved(&f.conn, &repo, &[a], None, None, &lookup).unwrap();
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[a],
+        None,
+        None,
+        UmbrellaRule::Skip,
+        &lookup,
+    ).unwrap();
     assert_eq!(report.added.len(), 1);
     assert!(report.skipped.is_empty());
     assert_eq!(report.lookup_failed.len(), 1);
@@ -579,4 +608,167 @@ fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
     assert_eq!(calls.get(), 1);
     assert!(lookup.merged_pr_into(&gh_repo(), "1", "release/1").is_err());
     assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn add_resolved_skips_an_umbrella_and_queues_its_parts() {
+    let f = Fixture::new();
+    let u = f.ticket("alpha", "10");
+    let p1 = f.ticket_with_body("alpha", "11", "Part 1/3 of #10\n\nwork");
+    let p2 = f.ticket_with_body("alpha", "12", "Part 2/3 of #10\n\nwork");
+    f.ticket_with_body("alpha", "13", "Part 3/3 of #10\n\nwork");
+    f.conn
+        .execute("UPDATE tickets SET state = 'closed' WHERE source_id = '13'", [])
+        .unwrap();
+    let repo = f.repo("alpha");
+    // A lookup for the umbrella would fail the test.
+    let lookup = FakeLookup::default();
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[u, p1, p2],
+        None,
+        None,
+        UmbrellaRule::Skip,
+        &lookup,
+    )
+    .unwrap();
+    let added: Vec<_> = report.added.iter().map(|i| i.label()).collect();
+    assert_eq!(added, ["alpha#11", "alpha#12"]);
+    assert_eq!(report.skipped.len(), 1);
+    assert_eq!(report.skipped[0].ticket, "alpha#10");
+    assert_eq!(report.skipped[0].reason, "umbrella of #11, #12, #13");
+    assert_eq!(lookup.calls.get(), 2, "no merged-PR lookup for the umbrella");
+}
+
+#[test]
+fn a_part_outside_the_input_still_marks_the_umbrella() {
+    let f = Fixture::new();
+    let u = f.ticket("alpha", "10");
+    f.ticket_with_body("alpha", "20", "Part 1/1 of #10");
+    let repo = f.repo("alpha");
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[u],
+        None,
+        None,
+        UmbrellaRule::Skip,
+        &FakeLookup {
+            forbidden: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.added.is_empty());
+    assert_eq!(report.skipped[0].reason, "umbrella of #20");
+}
+
+#[test]
+fn cross_repo_part_names_its_umbrella() {
+    let f = Fixture::new();
+    f.conn
+        .execute(
+            "UPDATE repos SET remote_url = 'https://github.com/o/alpha.git' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE repos SET remote_url = 'https://github.com/o/beta.git' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+    let u = f.ticket("alpha", "10");
+    f.ticket_with_body("beta", "5", "Part 1/1 of o/alpha#10");
+    let repo = f.repo("alpha");
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[u],
+        None,
+        None,
+        UmbrellaRule::Skip,
+        &FakeLookup::default(),
+    )
+    .unwrap();
+    assert_eq!(report.skipped[0].reason, "umbrella of beta#5");
+}
+
+#[test]
+fn named_umbrella_is_refused_without_force() {
+    let f = Fixture::new();
+    let u = f.ticket("alpha", "10");
+    let plain = f.ticket("alpha", "30");
+    f.ticket_with_body("alpha", "11", "Part 1/1 of #10");
+    let repo = f.repo("alpha");
+    let lookup = FakeLookup::default();
+    let err = add_resolved(
+        &f.conn,
+        &repo,
+        &[plain.clone(), u.clone()],
+        None,
+        None,
+        UmbrellaRule::Refuse,
+        &lookup,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("alpha#10") && err.contains("umbrella of #11"), "{err}");
+    assert!(list_items(&f.conn).unwrap().is_empty(), "all or nothing");
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[plain, u],
+        None,
+        None,
+        UmbrellaRule::Allow,
+        &lookup,
+    )
+    .unwrap();
+    assert_eq!(report.added.len(), 2);
+}
+
+#[test]
+fn enqueue_tickets_refuses_an_umbrella_unless_forced() {
+    let f = Fixture::new();
+    f.ticket("alpha", "10");
+    f.ticket_with_body("alpha", "11", "Part 1/1 of #10");
+    let repo = f.repo("alpha");
+    let specs = ["10".to_string()];
+    let lookup = FakeLookup::default();
+    let err = enqueue(
+        &f.conn,
+        &repo,
+        AddSource::Tickets(&specs),
+        None,
+        None,
+        false,
+        &lookup,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ConductorError::InvalidInput(_)));
+    let report = enqueue(
+        &f.conn,
+        &repo,
+        AddSource::Tickets(&specs),
+        None,
+        None,
+        true,
+        &lookup,
+    )
+    .unwrap();
+    assert_eq!(report.added.len(), 1);
+}
+
+#[test]
+fn a_quoted_or_self_naming_header_is_not_an_umbrella() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "10");
+    f.ticket_with_body("alpha", "11", "> Part 1/1 of #10");
+    f.ticket_with_body("alpha", "12", "```\nPart 1/1 of #10\n```");
+    let b = f.ticket_with_body("alpha", "13", "Part 1/1 of #13");
+    let repo = f.repo("alpha");
+    let map = umbrella_parts(&f.conn, &repo, &[a, b]).unwrap();
+    assert!(map.is_empty(), "{map:?}");
 }
