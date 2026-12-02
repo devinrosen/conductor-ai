@@ -3506,14 +3506,20 @@ mod tests {
                 rusqlite::params![id, state],
             )
         };
-        assert!(insert("q0", "bogus").is_err(), "state CHECK must reject a bad value");
+        assert!(
+            insert("q0", "bogus").is_err(),
+            "state CHECK must reject a bad value"
+        );
         insert("q1", "pending").unwrap();
         assert!(
             insert("q2", "ready").is_err(),
             "a second non-cancelled item for one ticket must be refused"
         );
-        conn.execute("UPDATE queue_items SET state = 'cancelled' WHERE id = 'q1'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE queue_items SET state = 'cancelled' WHERE id = 'q1'",
+            [],
+        )
+        .unwrap();
         insert("q3", "pending").expect("a cancelled item frees the ticket");
 
         // A re-run of the migration tolerates the existing table.

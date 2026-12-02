@@ -175,8 +175,7 @@ mod tests {
         let report: Value = serde_json::from_str(&text(&again)).unwrap();
         assert_eq!(report["skipped"][0]["reason"], "already queued");
 
-        let status: Value =
-            serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert_eq!(status["items"].as_array().unwrap().len(), 2);
         assert_eq!(status["items"][0]["state"], "ready");
 
@@ -184,8 +183,7 @@ mod tests {
         assert_eq!(bad.is_error, Some(true));
         let removed = tool_queue_remove(&c, &args(json!({"tickets": ["alpha#1"]})));
         assert!(text(&removed).contains("alpha#1"));
-        let status: Value =
-            serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert_eq!(status["items"].as_array().unwrap().len(), 1);
         assert!(tool_queue_remove(&c, &args(json!({}))).is_error == Some(true));
     }
@@ -193,8 +191,7 @@ mod tests {
     #[test]
     fn status_of_an_empty_queue_is_an_empty_list() {
         let (_f, c) = make_test_conductor();
-        let status: Value =
-            serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert_eq!(status["items"].as_array().unwrap().len(), 0);
     }
 }

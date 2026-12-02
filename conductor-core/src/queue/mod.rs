@@ -381,7 +381,10 @@ pub fn resolve_item(conn: &Connection, spec: &str) -> Result<QueueItem> {
         many => Err(ConductorError::InvalidInput(format!(
             "'{spec}' matches {} queue items; use one of: {}",
             many.len(),
-            many.iter().map(|i| i.label()).collect::<Vec<_>>().join(", ")
+            many.iter()
+                .map(|i| i.label())
+                .collect::<Vec<_>>()
+                .join(", ")
         ))),
     }
 }
@@ -411,8 +414,8 @@ pub fn enqueue(
     let syncer = TicketSyncer::new(conn);
     let tickets: Vec<Ticket> = match source {
         AddSource::Milestone(title) => {
-            let (owner, name) = crate::github::parse_github_remote(&repo.remote_url)
-                .ok_or_else(|| {
+            let (owner, name) =
+                crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
                     ConductorError::InvalidInput(format!(
                         "{} has no GitHub remote; a milestone needs one",
                         repo.slug

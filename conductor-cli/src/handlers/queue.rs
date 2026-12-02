@@ -36,7 +36,10 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Status { json } => {
             let entries = queue::refresh(conn, config, &GhMergeLookup::new())?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&queue::status_json(&entries))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&queue::status_json(&entries))?
+                );
             } else {
                 println!("{}", render_status_text(&entries));
             }
@@ -151,6 +154,9 @@ mod tests {
     #[test]
     fn empty_queue_and_empty_add_have_messages() {
         assert_eq!(render_status_text(&[]), "Queue is empty.");
-        assert_eq!(render_add_report(&AddReport::default()), "Nothing to queue.");
+        assert_eq!(
+            render_add_report(&AddReport::default()),
+            "Nothing to queue."
+        );
     }
 }

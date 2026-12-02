@@ -45,9 +45,8 @@ impl GhMergeLookup {
 }
 
 fn owner_repo(repo: &Repo) -> Result<(String, String)> {
-    crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
-        ConductorError::InvalidInput(format!("{} has no GitHub remote", repo.slug))
-    })
+    crate::github::parse_github_remote(&repo.remote_url)
+        .ok_or_else(|| ConductorError::InvalidInput(format!("{} has no GitHub remote", repo.slug)))
 }
 
 fn issue_number(source_id: &str) -> Result<i64> {
@@ -63,7 +62,11 @@ impl MergeLookup for GhMergeLookup {
         ticket_source_id: &str,
         base: &str,
     ) -> Result<Option<i64>> {
-        let key = (repo.id.clone(), ticket_source_id.to_string(), base.to_string());
+        let key = (
+            repo.id.clone(),
+            ticket_source_id.to_string(),
+            base.to_string(),
+        );
         if let Some(hit) = self.merged.borrow().get(&key) {
             return Ok(*hit);
         }

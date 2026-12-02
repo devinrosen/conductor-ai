@@ -49,7 +49,9 @@ impl MergeLookup for FakeLookup {
         if self.fail {
             return Err(ConductorError::TicketSync("gh unavailable".into()));
         }
-        Ok(self.closed_completed.contains(&(repo.slug.clone(), n.to_string())))
+        Ok(self
+            .closed_completed
+            .contains(&(repo.slug.clone(), n.to_string())))
     }
 }
 
@@ -175,7 +177,10 @@ fn dependency_with_its_own_queue_item_uses_that_items_base() {
     f.queue("alpha", &[&item], "release/1.0");
 
     let entries = f.refresh(&FakeLookup::default());
-    let waiting = &entries.iter().find(|e| e.item.ticket_source_id == "2").unwrap();
+    let waiting = &entries
+        .iter()
+        .find(|e| e.item.ticket_source_id == "2")
+        .unwrap();
     assert_eq!(waiting.waiting_on[0].base_branch, "release/9");
 
     let merged = FakeLookup::default().merged("beta", "9", "release/9");
@@ -191,7 +196,10 @@ fn blocker_closed_as_completed_counts_but_not_planned_does_not() {
     f.queue("alpha", &[&b], "main");
 
     // Closed as not planned: the fixture says "not completed".
-    assert_eq!(f.refresh(&FakeLookup::default())[0].item.state, QueueState::Pending);
+    assert_eq!(
+        f.refresh(&FakeLookup::default())[0].item.state,
+        QueueState::Pending
+    );
     let completed = FakeLookup::default().closed_completed("alpha", "1");
     assert_eq!(f.refresh(&completed)[0].item.state, QueueState::Ready);
 }
@@ -237,7 +245,9 @@ fn non_github_blocker_is_done_when_its_ticket_is_closed() {
     TicketSyncer::new(&f.conn)
         .upsert_tickets(&r.id, &[jira])
         .unwrap();
-    let dep = TicketSyncer::new(&f.conn).get_by_source_id(&r.id, "PROJ-1").unwrap();
+    let dep = TicketSyncer::new(&f.conn)
+        .get_by_source_id(&r.id, "PROJ-1")
+        .unwrap();
     let item = f.ticket("alpha", "2");
     f.block(&dep, &item);
     f.queue("alpha", &[&item], "main");
@@ -247,7 +257,10 @@ fn non_github_blocker_is_done_when_its_ticket_is_closed() {
     };
     assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Pending);
     f.conn
-        .execute("UPDATE tickets SET state = 'closed' WHERE id = ?1", [&dep.id])
+        .execute(
+            "UPDATE tickets SET state = 'closed' WHERE id = ?1",
+            [&dep.id],
+        )
         .unwrap();
     assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
 }
@@ -274,7 +287,11 @@ fn refresh_leaves_runner_states_alone() {
 #[test]
 fn add_skips_queued_tickets_and_appends_in_order() {
     let f = Fixture::new();
-    let (a, b, c) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"), f.ticket("beta", "3"));
+    let (a, b, c) = (
+        f.ticket("alpha", "1"),
+        f.ticket("alpha", "2"),
+        f.ticket("beta", "3"),
+    );
     let first = f.queue("alpha", &[&a, &b], "main");
     assert_eq!(first.added.len(), 2);
     assert_eq!(
@@ -310,8 +327,15 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
     assert!(report.skipped[0].reason.starts_with("merged PR #77 into"));
 
     // Merged into a different base: not skipped there.
-    let report = add_resolved(&f.conn, &repo, &[a], Some("release/1.0"), Some("quick-fix"), &lookup)
-        .unwrap();
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[a],
+        Some("release/1.0"),
+        Some("quick-fix"),
+        &lookup,
+    )
+    .unwrap();
     assert_eq!(report.added[0].workflow, "quick-fix");
     assert_eq!(report.added[0].base_branch, "release/1.0");
 }
@@ -348,7 +372,10 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
 #[test]
 fn move_places_an_item_before_or_after_another_and_renumbers() {
     let f = Fixture::new();
-    let ts: Vec<Ticket> = ["1", "2", "3"].iter().map(|n| f.ticket("alpha", n)).collect();
+    let ts: Vec<Ticket> = ["1", "2", "3"]
+        .iter()
+        .map(|n| f.ticket("alpha", n))
+        .collect();
     f.queue("alpha", &[&ts[0], &ts[1], &ts[2]], "main");
     let order = |f: &Fixture| -> Vec<String> {
         list_items(&f.conn)

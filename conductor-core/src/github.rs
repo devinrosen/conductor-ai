@@ -560,7 +560,10 @@ fn parse_milestone_number(raw: &str, title: &str) -> Result<Option<u64>> {
 fn pr_closes_issue(pr: &serde_json::Value, issue_number: i64) -> bool {
     let linked = pr["closingIssuesReferences"]
         .as_array()
-        .is_some_and(|refs| refs.iter().any(|r| r["number"].as_i64() == Some(issue_number)));
+        .is_some_and(|refs| {
+            refs.iter()
+                .any(|r| r["number"].as_i64() == Some(issue_number))
+        });
     if linked {
         return true;
     }
@@ -575,7 +578,14 @@ fn pr_closes_issue(pr: &serde_json::Value, issue_number: i64) -> bool {
         let kw = word.trim_end_matches(':');
         let is_keyword = matches!(
             kw,
-            "close" | "closes" | "closed" | "fix" | "fixes" | "fixed" | "resolve" | "resolves"
+            "close"
+                | "closes"
+                | "closed"
+                | "fix"
+                | "fixes"
+                | "fixed"
+                | "resolve"
+                | "resolves"
                 | "resolved"
         );
         if !is_keyword {
@@ -596,8 +606,9 @@ fn pr_closes_issue(pr: &serde_json::Value, issue_number: i64) -> bool {
 /// From `gh pr list --json number,body,closingIssuesReferences` output, the number of the
 /// first PR that closes issue `issue_number`.
 fn parse_merged_pr_closing_issue(json: &str, issue_number: i64) -> Result<Option<i64>> {
-    let prs: Vec<serde_json::Value> = serde_json::from_str(json)
-        .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}")))?;
+    let prs: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| {
+        ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}"))
+    })?;
     Ok(prs
         .iter()
         .find(|pr| pr_closes_issue(pr, issue_number))
@@ -1751,9 +1762,12 @@ mod tests {
 
     #[test]
     fn test_parse_closed_as_completed() {
-        assert!(parse_closed_as_completed(r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#).unwrap());
         assert!(
-            !parse_closed_as_completed(r#"{"state":"CLOSED","stateReason":"NOT_PLANNED"}"#).unwrap()
+            parse_closed_as_completed(r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#).unwrap()
+        );
+        assert!(
+            !parse_closed_as_completed(r#"{"state":"CLOSED","stateReason":"NOT_PLANNED"}"#)
+                .unwrap()
         );
         assert!(!parse_closed_as_completed(r#"{"state":"OPEN","stateReason":null}"#).unwrap());
     }
