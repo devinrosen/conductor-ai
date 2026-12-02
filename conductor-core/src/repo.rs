@@ -85,6 +85,16 @@ impl Repo {
     }
 }
 
+/// The default branch of the repo at `local_path`, resolved as [`Repo::default_branch`]
+/// is: `[defaults] default_branch` in the checkout's `.conductor/config.toml`, else
+/// `global_default`.
+pub(crate) fn resolve_default_branch(local_path: &Path, global_default: &str) -> String {
+    RepoConfig::load(local_path)
+        .ok()
+        .and_then(|c| c.defaults.default_branch)
+        .unwrap_or_else(|| global_default.to_string())
+}
+
 impl<'a> RepoManager<'a> {
     pub fn new(conn: &'a Connection, config: &'a Config) -> Self {
         Self { conn, config }

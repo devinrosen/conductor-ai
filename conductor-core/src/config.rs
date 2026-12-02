@@ -418,6 +418,25 @@ pub struct Config {
     /// The built-in "claude" runtime does not require an entry here.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub runtimes: HashMap<String, RuntimeConfig>,
+    /// `[repos.<slug>]`: the user's own per-repo settings, such as whether to run the
+    /// `[[notify.hooks]]` a repo commits (see `docs/notification-hooks.md`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub repos: HashMap<String, RepoUserSettings>,
+}
+
+/// `[repos.<slug>]` in `~/.conductor/config.toml`: settings the user makes for one
+/// registered repo. A repo can't set these itself.
+///
+/// ```toml
+/// [repos.aperture-live-ios]
+/// trust_hooks = true
+/// ```
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoUserSettings {
+    /// Run the `[[notify.hooks]]` this repo commits to its default branch's
+    /// `.conductor/config.toml`. Off unless set here.
+    #[serde(default)]
+    pub trust_hooks: bool,
 }
 
 /// `[sessions]`: how `conductor session open` launches interactive sessions.
@@ -854,7 +873,17 @@ impl Config {
     /// Returns `true` when any notification sink is configured
     /// (`[notifications] enabled` or at least one `[[notify.hooks]]` entry).
     pub fn notification_sink_configured(&self) -> bool {
-        crate::notify::notification_sink_configured(&self.notifications, &self.notify.hooks)
+        crate::notify::notification_sink_configured(&self.notifications, self.notify_hooks())
+    }
+
+    /// The hook set every `fire_*` function takes: the user's `[[notify.hooks]]` plus the
+    /// hooks of each repo the user trusts (`[repos.<slug>] trust_hooks = true`).
+    pub fn notify_hooks(&self) -> crate::notify::NotifyHooks<'_> {
+        crate::notify::NotifyHooks {
+            user: &self.notify.hooks,
+            repos: Some(&self.repos),
+            global_default_branch: &self.defaults.default_branch,
+        }
     }
 
     /// Returns the Anthropic API key from the `ANTHROPIC_API_KEY` environment variable.
@@ -1681,6 +1710,21 @@ url = "https://example.com/hook"
             crate::notify::catalog::unmatched_on_arms(&config.notify.hooks[0].on),
             vec!["bogus.thing".to_string()]
         );
+    }
+
+    #[test]
+    fn test_repos_trust_hooks_parses_and_survives_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[repos.aperture]\ntrust_hooks = true\n").unwrap();
+        let config = load_config_from(&path).unwrap();
+        assert!(config.repos["aperture"].trust_hooks);
+        assert!(!config.notify_hooks().is_empty());
+        assert!(Config::default().notify_hooks().is_empty());
+
+        save_config_to(&Config::default(), &path).unwrap();
+        let reread = load_config_from(&path).unwrap();
+        assert!(reread.repos["aperture"].trust_hooks);
     }
 
     #[test]

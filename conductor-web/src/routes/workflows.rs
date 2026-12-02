@@ -98,7 +98,7 @@ fn fire_notification_via_state(state: &AppState, args: &WorkflowNotificationArgs
     let ctx = NotificationCtx {
         conn: &conn,
         config: &cfg.notifications,
-        hooks: &cfg.notify.hooks,
+        hooks: cfg.notify_hooks(),
         dedup_store: std::sync::Arc::new(conductor_core::notify::SqliteDedupStore::new(
             state.db_path.clone(),
         )),
@@ -2530,7 +2530,7 @@ mod tests {
             let ctx = NotificationCtx {
                 conn: &conn,
                 config: &notifications,
-                hooks: &[],
+                hooks: conductor_core::notify::NotifyHooks::none(),
                 dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
                     std::path::PathBuf::from(db_path),
                 )),
@@ -2598,7 +2598,7 @@ mod tests {
             let ctx = NotificationCtx {
                 conn: &conn,
                 config: &notifications1,
-                hooks: &[],
+                hooks: conductor_core::notify::NotifyHooks::none(),
                 dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
                     std::path::PathBuf::from(db_path1),
                 )),
@@ -2633,7 +2633,7 @@ mod tests {
             let ctx = NotificationCtx {
                 conn: &conn,
                 config: &notifications,
-                hooks: &[],
+                hooks: conductor_core::notify::NotifyHooks::none(),
                 dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
                     std::path::PathBuf::from(db_path2),
                 )),
@@ -2683,7 +2683,7 @@ mod tests {
             let ctx = NotificationCtx {
                 conn: &conn,
                 config: &notifications,
-                hooks: &[],
+                hooks: conductor_core::notify::NotifyHooks::none(),
                 dedup_store: Arc::new(conductor_core::notify::SqliteDedupStore::new(
                     std::path::PathBuf::from(&db_path),
                 )),

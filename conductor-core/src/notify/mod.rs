@@ -1,12 +1,14 @@
-use crate::config::{HookConfig, NotificationConfig};
+use crate::config::NotificationConfig;
 
 pub mod anomalies;
 pub mod catalog;
 pub mod dedup;
 pub mod event;
 pub mod gates;
+pub mod repo_hooks;
 pub mod runs;
 pub mod session_idle;
+pub mod sources;
 #[cfg(test)]
 mod tests;
 pub mod transitions;
@@ -19,6 +21,7 @@ pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;
 pub use runkon_notify::HookRunner;
 pub use runs::*;
+pub use sources::{EffectiveHook, HookSource, NotifyHooks};
 pub use session_idle::*;
 pub use transitions::*;
 pub use worktree::*;
@@ -41,11 +44,11 @@ pub fn is_recent(
 }
 
 /// Returns `true` when at least one notification sink is configured: the
-/// desktop/Slack sink (`[notifications] enabled`) or any `[[notify.hooks]]` entry.
+/// desktop/Slack sink (`[notifications] enabled`) or any `[[notify.hooks]]` entry (the user's, or those of a repo with `trust_hooks`).
 ///
 /// Single source of truth for the `fire_*` early-return guards and for callers
 /// that decide whether to load notification data at all.
-pub fn notification_sink_configured(config: &NotificationConfig, hooks: &[HookConfig]) -> bool {
+pub fn notification_sink_configured(config: &NotificationConfig, hooks: NotifyHooks<'_>) -> bool {
     config.enabled || !hooks.is_empty()
 }
 

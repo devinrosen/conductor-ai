@@ -317,7 +317,7 @@ fn workflow_event_is_root_field_set_for_root_run() {
     let ctx = NotificationCtx {
         conn: &dummy,
         config: &cfg,
-        hooks: &[],
+        hooks: NotifyHooks::none(),
         dedup_store: store,
     };
     fire_workflow_notification(
@@ -348,7 +348,7 @@ fn fire_workflow_notification_disabled_early_returns() {
     let ctx = NotificationCtx {
         conn: &dummy,
         config: &cfg,
-        hooks: &[],
+        hooks: NotifyHooks::none(),
         dedup_store: Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
     };
     // disabled + no hooks → early return; must not panic
@@ -378,7 +378,7 @@ fn fire_workflow_notification_on_success_false_early_returns() {
     let ctx = NotificationCtx {
         conn: &dummy,
         config: &cfg,
-        hooks: &[],
+        hooks: NotifyHooks::none(),
         dedup_store: Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
     };
     fire_workflow_notification(
@@ -636,7 +636,7 @@ fn fire_gate_notification_disabled_early_returns() {
     fire_gate_notification(
         &dummy,
         &cfg,
-        &[],
+        NotifyHooks::none(),
         Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
         &GateNotificationParams {
             step_id: "step-1",
@@ -660,7 +660,7 @@ fn fire_gate_notification_suppressed_by_gate_type() {
     fire_gate_notification(
         &dummy,
         &cfg,
-        &[],
+        NotifyHooks::none(),
         Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
         &GateNotificationParams {
             step_id: "step-ci-1",
@@ -798,7 +798,7 @@ fn workflow_event_for(conn: &rusqlite::Connection, succeeded: bool) -> runkon_no
     let ctx = NotificationCtx {
         conn,
         config: &cfg,
-        hooks: &[],
+        hooks: NotifyHooks::none(),
         dedup_store: Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
     };
     super::runs::workflow_event(
@@ -1085,7 +1085,7 @@ fn every_produced_event_matches_registry() {
     let ctx = NotificationCtx {
         conn: &conn,
         config: &cfg,
-        hooks: &[],
+        hooks: NotifyHooks::none(),
         dedup_store: Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
     };
     // No such run, so `cause` stays unset; the keys-subset check still covers it.
@@ -1372,8 +1372,8 @@ fn worktree_removed_fires_once_per_worktree() {
         format!("echo $RUNKON_NOTIFY_FIELD_REASON >> {}", out.display()),
     )];
     let reason = crate::notify::WorktreeRemovedReason::Merged;
-    crate::notify::fire_worktree_removed(&conn, &hooks, &wt_args(), reason);
-    crate::notify::fire_worktree_removed(&conn, &hooks, &wt_args(), reason);
+    crate::notify::fire_worktree_removed(&conn, (&hooks).into(), &wt_args(), reason);
+    crate::notify::fire_worktree_removed(&conn, (&hooks).into(), &wt_args(), reason);
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "merged\n");
 }
 
@@ -1383,11 +1383,11 @@ fn worktree_removed_failing_hook_returns_normally() {
     let hooks = vec![shell_hook("worktree.*", "exit 1".into())];
     crate::notify::fire_worktree_removed(
         &conn,
-        &hooks,
+        (&hooks).into(),
         &wt_args(),
         crate::notify::WorktreeRemovedReason::Abandoned,
     );
-    crate::notify::fire_worktree_created(&hooks, &wt_args());
+    crate::notify::fire_worktree_created(&conn, (&hooks).into(), &wt_args());
 }
 
 #[test]
@@ -1395,7 +1395,7 @@ fn worktree_removed_without_hooks_claims_nothing() {
     let conn = crate::test_helpers::create_test_conn();
     crate::notify::fire_worktree_removed(
         &conn,
-        &[],
+        NotifyHooks::none(),
         &wt_args(),
         crate::notify::WorktreeRemovedReason::Merged,
     );
@@ -1403,4 +1403,284 @@ fn worktree_removed_without_hooks_claims_nothing() {
         .query_row("SELECT COUNT(*) FROM notification_log", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
+}
+
+// --- per-repo hooks from the repo's committed .conductor/config.toml ---
+
+mod repo_hooks_tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::*;
+    use crate::config::RepoUserSettings;
+    use crate::notify::repo_hooks::declared_repo_hooks;
+
+    const HOOK_TOML: &str = "[[notify.hooks]]\non = \"worktree.created\"\nscript = \".conductor/hooks/h.sh\"\ntimeout_ms = 5000\n";
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn script(tag: &str, marker: &Path) -> String {
+        format!(
+            "#!/bin/sh\necho \"{tag}|$(pwd)|$RUNKON_NOTIFY_FIELD_REPO_SLUG\" >> {}\n",
+            marker.display()
+        )
+    }
+
+    fn write_hook_files(dir: &Path, toml: &str, script_body: &str) {
+        std::fs::create_dir_all(dir.join(".conductor/hooks")).unwrap();
+        std::fs::write(dir.join(".conductor/config.toml"), toml).unwrap();
+        std::fs::write(dir.join(".conductor/hooks/h.sh"), script_body).unwrap();
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        conn: rusqlite::Connection,
+        slug: String,
+        marker: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(slug: &str, toml: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("marker.txt");
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["config", "user.name", "t"]);
+            git(&repo, &["config", "user.email", "t@example.com"]);
+            write_hook_files(&repo, toml, &script("committed", &marker));
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-m", "init"]);
+            let conn = crate::test_helpers::create_test_conn();
+            conn.execute(
+                "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+                 VALUES (?1, ?2, ?3, '', '', '2026-01-01T00:00:00Z')",
+                rusqlite::params![format!("id-{slug}"), slug, repo.to_string_lossy()],
+            )
+            .unwrap();
+            Self {
+                dir,
+                conn,
+                slug: slug.to_string(),
+                marker,
+            }
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.dir.path().join("repo")
+        }
+
+        fn lines(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.marker)
+                .unwrap_or_default()
+                .lines()
+                .map(String::from)
+                .collect()
+        }
+
+        fn fire_for(&self, repo_slug: &str, trusted: bool) {
+            let mut repos = HashMap::new();
+            repos.insert(
+                self.slug.clone(),
+                RepoUserSettings {
+                    trust_hooks: trusted,
+                },
+            );
+            let hooks = NotifyHooks {
+                user: &[],
+                repos: Some(&repos),
+                global_default_branch: "main",
+            };
+            let args = crate::notify::WorktreeEventArgs {
+                repo_slug,
+                ..wt_args()
+            };
+            fire_worktree_created(&self.conn, hooks, &args);
+        }
+
+        fn fire(&self, trusted: bool) {
+            self.fire_for(&self.slug.clone(), trusted);
+        }
+    }
+
+    #[test]
+    fn untrusted_repo_hooks_do_not_fire_but_are_listed() {
+        let fx = Fixture::new("rh-untrusted", HOOK_TOML);
+        fx.fire(false);
+        assert!(fx.lines().is_empty());
+        let declared =
+            declared_repo_hooks(&fx.slug, &fx.repo().to_string_lossy(), "main").unwrap();
+        assert_eq!(declared.hooks.len(), 1);
+        assert_eq!(declared.hooks[0].script, ".conductor/hooks/h.sh");
+        assert!(declared.rejected.is_empty());
+    }
+
+    #[test]
+    fn trusted_repo_hook_fires_from_the_main_checkout() {
+        let fx = Fixture::new("rh-trusted", HOOK_TOML);
+        fx.fire(true);
+        let lines = fx.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let parts: Vec<&str> = lines[0].split('|').collect();
+        assert_eq!(parts[0], "committed");
+        assert!(parts[1].ends_with("/repo"), "cwd was {}", parts[1]);
+        assert_eq!(parts[2], "rh-trusted");
+    }
+
+    #[test]
+    fn worktree_and_other_branch_hooks_are_ignored() {
+        let fx = Fixture::new("rh-worktree", HOOK_TOML);
+        let wt = fx.dir.path().join("wt");
+        git(
+            &fx.repo(),
+            &["worktree", "add", wt.to_str().unwrap(), "-b", "other"],
+        );
+        git(&wt, &["config", "user.name", "t"]);
+        git(&wt, &["config", "user.email", "t@example.com"]);
+        write_hook_files(&wt, HOOK_TOML, &script("from-worktree", &fx.marker));
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-m", "other branch"]);
+        fx.fire(true);
+        let lines = fx.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("committed|"), "{lines:?}");
+    }
+
+    #[test]
+    fn uncommitted_edits_in_the_main_checkout_are_ignored() {
+        let fx = Fixture::new("rh-uncommitted", HOOK_TOML);
+        // Edit the script, and add a second hook to the config, without committing.
+        std::fs::write(
+            fx.repo().join(".conductor/hooks/h.sh"),
+            script("uncommitted", &fx.marker),
+        )
+        .unwrap();
+        std::fs::write(
+            fx.repo().join(".conductor/config.toml"),
+            format!("{HOOK_TOML}{HOOK_TOML}"),
+        )
+        .unwrap();
+        fx.fire(true);
+        let lines = fx.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("committed|"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_new_commit_on_the_default_branch_is_picked_up() {
+        let fx = Fixture::new("rh-newcommit", HOOK_TOML);
+        fx.fire(true);
+        write_hook_files(&fx.repo(), HOOK_TOML, &script("second", &fx.marker));
+        git(&fx.repo(), &["commit", "-am", "change script"]);
+        fx.fire(true);
+        let lines = fx.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("committed|"));
+        assert!(lines[1].starts_with("second|"));
+    }
+
+    #[test]
+    fn run_url_and_bad_entries_are_rejected_and_the_rest_load() {
+        let toml = format!(
+            "{HOOK_TOML}\
+             [[notify.hooks]]\non = \"*\"\nrun = \"echo pwned\"\n\
+             [[notify.hooks]]\non = \"*\"\nurl = \"https://example.com/x\"\n\
+             [[notify.hooks]]\non = \"*\"\n\
+             [[notify.hooks]]\non = \"*\"\nscript = \"../escape.sh\"\n\
+             [[notify.hooks]]\non = \"*\"\nscript = \".conductor/hooks/missing.sh\"\n"
+        );
+        let fx = Fixture::new("rh-rejected", &toml);
+        let declared =
+            declared_repo_hooks(&fx.slug, &fx.repo().to_string_lossy(), "main").unwrap();
+        assert_eq!(declared.hooks.len(), 1);
+        assert_eq!(declared.rejected.len(), 5, "{:?}", declared.rejected);
+        let all = declared.rejected.join("\n");
+        assert!(all.contains("`run` isn't allowed"), "{all}");
+        assert!(all.contains("`url` hooks aren't allowed"), "{all}");
+        assert!(all.contains("missing `script`"), "{all}");
+        assert!(all.contains(".."), "{all}");
+        assert!(all.contains("isn't in main@"), "{all}");
+        fx.fire(true);
+        assert_eq!(fx.lines().len(), 1);
+    }
+
+    #[test]
+    fn repo_hooks_never_see_other_repos_or_repoless_events() {
+        let fx = Fixture::new("rh-cross", HOOK_TOML);
+        fx.fire_for("some-other-repo", true);
+        fx.fire_for("", true);
+        assert!(fx.lines().is_empty());
+        // The repo-written `repo` filter can't redirect it either.
+        let toml = format!("{HOOK_TOML}repo = \"some-other-repo\"\n");
+        let fx = Fixture::new("rh-cross-override", &toml);
+        fx.fire(true);
+        assert_eq!(fx.lines().len(), 1);
+    }
+
+    #[test]
+    fn failing_repo_hook_does_not_block() {
+        let fx = Fixture::new("rh-failing", HOOK_TOML);
+        write_hook_files(&fx.repo(), HOOK_TOML, "#!/bin/sh\nexit 1\n");
+        git(&fx.repo(), &["commit", "-am", "failing script"]);
+        fx.fire(true); // returns normally
+        assert!(fx.lines().is_empty());
+    }
+
+    #[test]
+    fn only_a_trusted_repo_still_dispatches_and_dedups() {
+        let toml = HOOK_TOML.replace("worktree.created", "gate.waiting");
+        let fx = Fixture::new("rh-dedup", &toml);
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        open_test_db(tmp.path());
+        let store: Arc<dyn DedupStore> =
+            Arc::new(SqliteDedupStore::new(tmp.path().to_path_buf()));
+        let mut repos = HashMap::new();
+        repos.insert(fx.slug.clone(), RepoUserSettings { trust_hooks: true });
+        let hooks = NotifyHooks {
+            user: &[],
+            repos: Some(&repos),
+            global_default_branch: "main",
+        };
+        let cfg = config(false, true, true);
+        for _ in 0..2 {
+            fire_gate_notification(
+                &fx.conn,
+                &cfg,
+                hooks,
+                store.clone(),
+                &GateNotificationParams {
+                    step_id: "step-rh",
+                    step_name: "gate",
+                    workflow_name: "wf",
+                    target_label: None,
+                    gate_type: None,
+                    gate_prompt: None,
+                    repo_slug: &fx.slug,
+                    branch: "main",
+                    ticket_url: None,
+                },
+            );
+        }
+        // Hooks run on detached threads: wait for the one that should fire.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while fx.lines().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(fx.lines().len(), 1, "{:?}", fx.lines());
+    }
 }

@@ -1,16 +1,27 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 
-use conductor_core::config::{hooks_as_runkon, Config};
+use conductor_core::config::{hooks_as_runkon, Config, HookConfig};
 use conductor_core::notify::catalog::{events_json, events_text};
+use conductor_core::notify::repo_hooks::declared_repo_hooks;
 use conductor_core::notify::{build_synthetic_event, HookRunner};
+use conductor_core::repo::RepoManager;
 
 use crate::commands::NotificationsCommands;
 
-pub fn handle_notifications(command: NotificationsCommands, config: &Config) -> Result<()> {
+pub fn handle_notifications(
+    command: NotificationsCommands,
+    conn: &rusqlite::Connection,
+    config: &Config,
+) -> Result<()> {
     match command {
         NotificationsCommands::Events { json } => {
             print!("{}", render_events(json)?);
+            Ok(())
+        }
+        NotificationsCommands::Hooks { json } => {
+            let listing = collect_listing(conn, config)?;
+            print!("{}", render_hooks(&listing, json)?);
             Ok(())
         }
         NotificationsCommands::Test { event } => {
@@ -38,6 +49,127 @@ pub fn handle_notifications(command: NotificationsCommands, config: &Config) -> 
     }
 }
 
+/// One repo's declared hooks, for `notify hooks`.
+struct RepoListing {
+    repo: String,
+    trusted: bool,
+    branch: String,
+    commit: String,
+    /// `(on, script, timeout_ms)` per accepted hook.
+    hooks: Vec<(String, String, Option<u64>)>,
+    rejected: Vec<String>,
+}
+
+struct HooksListing {
+    user: Vec<HookConfig>,
+    repos: Vec<RepoListing>,
+}
+
+/// The user's hooks plus what each registered repo declares on its default branch. Repos
+/// that declare nothing (and have nothing rejected) are left out.
+fn collect_listing(conn: &rusqlite::Connection, config: &Config) -> Result<HooksListing> {
+    let mut repos = Vec::new();
+    for repo in RepoManager::new(conn, config).list()? {
+        let Some(loaded) =
+            declared_repo_hooks(&repo.slug, &repo.local_path, &config.defaults.default_branch)
+        else {
+            continue;
+        };
+        if loaded.hooks.is_empty() && loaded.rejected.is_empty() {
+            continue;
+        }
+        repos.push(RepoListing {
+            trusted: config.repos.get(&repo.slug).is_some_and(|s| s.trust_hooks),
+            repo: repo.slug.clone(),
+            branch: loaded.branch.clone(),
+            commit: loaded.commit.clone(),
+            hooks: loaded
+                .hooks
+                .iter()
+                .map(|h| (h.config.on.clone(), h.script.clone(), h.config.timeout_ms))
+                .collect(),
+            rejected: loaded.rejected.clone(),
+        });
+    }
+    Ok(HooksListing {
+        user: config.notify.hooks.clone(),
+        repos,
+    })
+}
+
+fn user_hook_target(h: &HookConfig) -> String {
+    match (&h.run, &h.url) {
+        (Some(run), _) => format!("run: {run}"),
+        (None, Some(url)) => format!("url: {url}"),
+        (None, None) => "(no run or url)".to_string(),
+    }
+}
+
+/// The `notify hooks` output: text, or pretty JSON.
+fn render_hooks(listing: &HooksListing, json: bool) -> Result<String> {
+    if json {
+        let mut entries = vec![serde_json::json!({
+            "source": "user",
+            "repo": null,
+            "trusted": true,
+            "hooks": listing.user.iter().map(|h| serde_json::json!({
+                "on": h.on,
+                "run": h.run,
+                "url": h.url,
+                "timeout_ms": h.timeout_ms,
+            })).collect::<Vec<_>>(),
+            "rejected": [],
+        })];
+        for r in &listing.repos {
+            entries.push(serde_json::json!({
+                "source": format!("repo:{}", r.repo),
+                "repo": r.repo,
+                "trusted": r.trusted,
+                "branch": r.branch,
+                "commit": r.commit,
+                "hooks": r.hooks.iter().map(|(on, script, timeout_ms)| serde_json::json!({
+                    "on": on,
+                    "script": script,
+                    "timeout_ms": timeout_ms,
+                })).collect::<Vec<_>>(),
+                "rejected": r.rejected,
+            }));
+        }
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&entries)?));
+    }
+
+    let mut out = String::from("user (~/.conductor/config.toml)\n");
+    if listing.user.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for h in &listing.user {
+        out.push_str(&format!("  {}  {}\n", h.on, user_hook_target(h)));
+    }
+    for r in &listing.repos {
+        let short = r.commit.get(..7).unwrap_or(&r.commit);
+        let status = if r.trusted {
+            "trusted".to_string()
+        } else {
+            format!(
+                "declared but not trusted; set [repos.{}] trust_hooks = true to run them",
+                r.repo
+            )
+        };
+        out.push_str(&format!("{} ({}@{short}) \u{2014} {status}\n", r.repo, r.branch));
+        for (on, script, timeout_ms) in &r.hooks {
+            out.push_str(&format!("  {on}  script: {script}"));
+            if let Some(ms) = timeout_ms {
+                out.push_str(&format!("  timeout {ms}ms"));
+            }
+            out.push('\n');
+        }
+        for msg in &r.rejected {
+            out.push_str(&format!("  rejected: {msg}\n"));
+        }
+    }
+    Ok(out)
+}
+
 /// The `notify events` output: the registry as text, or as pretty JSON.
 fn render_events(json: bool) -> Result<String> {
     if json {
@@ -46,13 +178,17 @@ fn render_events(json: bool) -> Result<String> {
             serde_json::to_string_pretty(&events_json())?
         ))
     } else {
-        Ok(events_text())
+        Ok(format!(
+            "{}\n`conductor notify hooks` lists the hooks configured for these events.\n",
+            events_text()
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::render_events;
+    use super::{render_events, render_hooks, HooksListing, RepoListing};
+    use conductor_core::config::HookConfig;
     use conductor_core::notify::{build_synthetic_event, EVENTS};
 
     #[test]
@@ -76,6 +212,61 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f["env"] == "RUNKON_NOTIFY_FIELD_STEP_NAME"));
+    }
+
+    fn sample_listing() -> HooksListing {
+        HooksListing {
+            user: vec![HookConfig {
+                on: "worktree.removed".into(),
+                run: Some("~/x.sh".into()),
+                ..Default::default()
+            }],
+            repos: vec![
+                RepoListing {
+                    repo: "aperture".into(),
+                    trusted: true,
+                    branch: "main".into(),
+                    commit: "1a2b3c4d5e6f".into(),
+                    hooks: vec![("worktree.removed".into(), ".conductor/hooks/p.sh".into(), Some(30000))],
+                    rejected: vec![],
+                },
+                RepoListing {
+                    repo: "other".into(),
+                    trusted: false,
+                    branch: "main".into(),
+                    commit: "9f8e7d6c5b4a".into(),
+                    hooks: vec![("worktree.created".into(), "s.sh".into(), None)],
+                    rejected: vec!["[[notify.hooks]] #2: `run` isn't allowed".into()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn hooks_text_marks_trust_and_lists_rejected() {
+        let text = render_hooks(&sample_listing(), false).unwrap();
+        assert!(text.contains("worktree.removed  run: ~/x.sh"), "{text}");
+        assert!(text.contains("aperture (main@1a2b3c4) \u{2014} trusted"), "{text}");
+        assert!(text.contains("script: .conductor/hooks/p.sh  timeout 30000ms"), "{text}");
+        assert!(
+            text.contains("declared but not trusted; set [repos.other] trust_hooks = true"),
+            "{text}"
+        );
+        assert!(text.contains("rejected: [[notify.hooks]] #2"), "{text}");
+    }
+
+    #[test]
+    fn hooks_json_has_source_trust_and_rejected() {
+        let v: serde_json::Value =
+            serde_json::from_str(&render_hooks(&sample_listing(), true).unwrap()).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["source"], "user");
+        assert_eq!(arr[1]["source"], "repo:aperture");
+        assert_eq!(arr[1]["trusted"], true);
+        assert_eq!(arr[2]["trusted"], false);
+        assert_eq!(arr[2]["rejected"].as_array().unwrap().len(), 1);
+        assert_eq!(arr[2]["hooks"][0]["script"], "s.sh");
     }
 
     #[test]

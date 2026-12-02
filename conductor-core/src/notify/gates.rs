@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use runkon_notify::{DedupStore, Event, HookRunner, Severity};
+use runkon_notify::{DedupStore, Event, Severity};
 
-use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig};
+use crate::config::NotificationConfig;
+
+use super::NotifyHooks;
 use crate::workflow::GateType;
 
 use super::catalog::GATE_WAITING;
@@ -99,9 +101,9 @@ pub fn should_notify_gate(config: &NotificationConfig, gate_type: Option<&GateTy
 ///
 /// Deduped on `(step_id, "gate_waiting")` via SQLite.
 pub fn fire_gate_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &GateNotificationParams<'_>,
 ) {
@@ -112,7 +114,8 @@ pub fn fire_gate_notification(
 
     let event = gate_event(params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.step_id, "gate_waiting");
 }
@@ -232,9 +235,9 @@ pub(crate) fn grouped_gate_event(params: &GroupedGateNotificationParams<'_>) -> 
 ///
 /// Deduped on `(run_id, "gates_grouped")` via SQLite.
 pub fn fire_grouped_gate_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &GroupedGateNotificationParams<'_>,
 ) {
@@ -244,7 +247,8 @@ pub fn fire_grouped_gate_notification(
 
     let event = grouped_gate_event(params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.run_id, "gates_grouped");
 }
