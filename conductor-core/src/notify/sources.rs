@@ -25,29 +25,6 @@ pub struct NotifyHooks<'a> {
     pub global_default_branch: &'a str,
 }
 
-impl<'a> From<&'a [HookConfig]> for NotifyHooks<'a> {
-    /// User hooks only: no repo is trusted.
-    fn from(user: &'a [HookConfig]) -> Self {
-        Self {
-            user,
-            repos: None,
-            global_default_branch: "main",
-        }
-    }
-}
-
-impl<'a> From<&'a Vec<HookConfig>> for NotifyHooks<'a> {
-    fn from(user: &'a Vec<HookConfig>) -> Self {
-        user.as_slice().into()
-    }
-}
-
-impl<'a, const N: usize> From<&'a [HookConfig; N]> for NotifyHooks<'a> {
-    fn from(user: &'a [HookConfig; N]) -> Self {
-        user.as_slice().into()
-    }
-}
-
 /// Where an effective hook came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookSource {
@@ -77,14 +54,22 @@ pub struct EffectiveHook {
     pub hook: runkon_notify::HookConfig,
 }
 
+impl<'a> NotifyHooks<'a> {
+    /// The user's hooks only: no repo is trusted, so no repo hook is ever read and the
+    /// default branch is never consulted.
+    pub const fn user_only(user: &'a [HookConfig]) -> Self {
+        Self {
+            user,
+            repos: None,
+            global_default_branch: "",
+        }
+    }
+}
+
 impl NotifyHooks<'static> {
     /// No hooks at all: nothing configured, no repo trusted.
     pub const fn none() -> Self {
-        Self {
-            user: &[],
-            repos: None,
-            global_default_branch: "main",
-        }
+        Self::user_only(&[])
     }
 }
 

@@ -46,6 +46,9 @@ pub struct LoadedRepoHooks {
     pub hooks: Vec<RepoHook>,
     /// One message per rejected entry (or an unreadable table), for logs and the listing.
     pub rejected: Vec<String>,
+    /// A git or filesystem step failed (as opposed to the repo declaring something wrong).
+    /// Such a result isn't cached, so the next call tries again.
+    pub transient_failure: bool,
 }
 
 impl LoadedRepoHooks {
@@ -110,20 +113,22 @@ fn normalize_script_path(script: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-/// The blob SHA of `path` in commit `commit`, if it's a regular (non-symlink) file there.
-fn script_blob(local_path: &str, commit: &str, path: &str) -> Option<String> {
-    let out = git(local_path, &["ls-tree", commit, "--", path]).ok()?;
+/// The blob SHA of `path` in commit `commit`: `Ok(None)` when the path isn't a regular
+/// (non-symlink) file there, `Err` when git itself failed.
+fn tree_blob(local_path: &str, commit: &str, path: &str) -> Result<Option<String>, String> {
+    let out = git(local_path, &["ls-tree", commit, "--", path])?;
     let text = String::from_utf8_lossy(&out);
-    let line = text.lines().next()?;
-    let (meta, name) = line.split_once('\t')?;
+    let Some((meta, name)) = text.lines().next().and_then(|l| l.split_once('\t')) else {
+        return Ok(None);
+    };
     if name != path {
-        return None;
+        return Ok(None);
     }
     let mut it = meta.split_whitespace();
-    let mode = it.next()?;
-    let kind = it.next()?;
-    let sha = it.next()?;
-    (kind == "blob" && mode.starts_with("100")).then(|| sha.to_string())
+    let (Some(mode), Some(kind), Some(sha)) = (it.next(), it.next(), it.next()) else {
+        return Ok(None);
+    };
+    Ok((kind == "blob" && mode.starts_with("100")).then(|| sha.to_string()))
 }
 
 /// Copy blob `blob_sha` to `<cache>/repo-hooks/<slug>/<blob_sha>` (mode 0755) unless it's
@@ -221,10 +226,18 @@ fn load_from_commit(
         commit: commit.to_string(),
         ..Default::default()
     };
-    let spec = format!("{commit}:{CONFIG_PATH}");
-    // A commit without the file means no hooks, not an error.
-    let Ok(bytes) = git(local_path, &["show", &spec]) else {
-        return loaded;
+    // A commit without the file means no hooks; a git failure is reported, not hidden.
+    let bytes = match tree_blob(local_path, commit, CONFIG_PATH).and_then(|blob| {
+        blob.map(|b| git(local_path, &["cat-file", "blob", &b]))
+            .transpose()
+    }) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return loaded,
+        Err(e) => {
+            loaded.rejected.push(format!("{slug}/{CONFIG_PATH}: {e}"));
+            loaded.transient_failure = true;
+            return loaded;
+        }
     };
     let doc: toml::Table = match String::from_utf8_lossy(&bytes).parse() {
         Ok(t) => t,
@@ -252,13 +265,23 @@ fn load_from_commit(
                 continue;
             }
         };
-        let Some(blob) = script_blob(local_path, commit, &script) else {
-            loaded.rejected.push(format!(
-                "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: script {script} isn't in \
-                 {branch}@{}",
-                loaded.short_commit()
-            ));
-            continue;
+        let blob = match tree_blob(local_path, commit, &script) {
+            Ok(Some(blob)) => blob,
+            Ok(None) => {
+                loaded.rejected.push(format!(
+                    "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: script {script} isn't in \
+                     {branch}@{}",
+                    loaded.short_commit()
+                ));
+                continue;
+            }
+            Err(e) => {
+                loaded.rejected.push(format!(
+                    "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: {e}"
+                ));
+                loaded.transient_failure = true;
+                continue;
+            }
         };
         if materialize {
             match materialize_script(local_path, slug, &blob) {
@@ -273,6 +296,7 @@ fn load_from_commit(
                     loaded.rejected.push(format!(
                         "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: {e}"
                     ));
+                    loaded.transient_failure = true;
                     continue;
                 }
             }
@@ -285,17 +309,75 @@ fn load_from_commit(
     loaded
 }
 
+/// What a repo's default branch resolved to, keyed so the config read is skipped while the
+/// checkout's `.conductor/config.toml` is unchanged.
+struct BranchEntry {
+    local_path: String,
+    global_default: String,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    branch: String,
+}
+
+static BRANCHES: LazyLock<Mutex<HashMap<String, BranchEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// `(modified, length)` of the checkout's `.conductor/config.toml`, `None` when absent.
+fn config_stamp(local_path: &str) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(Path::new(local_path).join(CONFIG_PATH)).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// The repo's default branch and the commit that local branch points at. The branch comes
+/// from a per-repo cache invalidated when the config file's stamp changes; the commit is
+/// always a fresh `git rev-parse`.
+fn resolve_head(
+    slug: &str,
+    local_path: &str,
+    global_default_branch: &str,
+) -> Result<(String, String), String> {
+    let stamp = config_stamp(local_path);
+    let cached = BRANCHES.lock().ok().and_then(|c| {
+        c.get(slug)
+            .filter(|e| {
+                stamp.is_some()
+                    && e.stamp == stamp
+                    && e.local_path == local_path
+                    && e.global_default == global_default_branch
+            })
+            .map(|e| e.branch.clone())
+    });
+    let branch = match cached {
+        Some(b) => b,
+        None => {
+            let b = crate::repo::resolve_default_branch(slug, local_path, global_default_branch);
+            if let Ok(mut c) = BRANCHES.lock() {
+                c.insert(
+                    slug.to_string(),
+                    BranchEntry {
+                        local_path: local_path.to_string(),
+                        global_default: global_default_branch.to_string(),
+                        stamp,
+                        branch: b.clone(),
+                    },
+                );
+            }
+            b
+        }
+    };
+    let commit = resolve_branch_commit(local_path, &branch)?;
+    Ok((branch, commit))
+}
+
 /// The hooks a repo declares on its default branch, whether or not the user trusts them.
-/// Not cached and copies no scripts, for the listing. `None` when the branch can't be
+/// Not cached and copies no scripts, for the listing. `Err` when the branch can't be
 /// resolved.
 pub fn declared_repo_hooks(
     slug: &str,
     local_path: &str,
     global_default_branch: &str,
-) -> Option<LoadedRepoHooks> {
-    let branch = crate::repo::resolve_default_branch(Path::new(local_path), global_default_branch);
-    let commit = resolve_branch_commit(local_path, &branch).ok()?;
-    Some(load_from_commit(slug, local_path, &branch, &commit, false))
+) -> Result<LoadedRepoHooks, String> {
+    let (branch, commit) = resolve_head(slug, local_path, global_default_branch)?;
+    Ok(load_from_commit(slug, local_path, &branch, &commit, false))
 }
 
 struct CacheEntry {
@@ -310,23 +392,31 @@ static CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> =
 /// The runnable hooks of a repo the user trusts, read from its default branch's commit.
 ///
 /// One `git rev-parse` per call; the parsed hooks are cached per repo until the commit (or
-/// the checkout's path) changes. Returns `None` when the repo isn't registered, its branch
-/// can't be resolved, or it declares nothing. The caller checks trust.
+/// the checkout's path) changes, and a result that came from a git failure isn't cached.
+/// Returns `None` when the repo isn't registered, its branch can't be resolved, or it
+/// declares nothing. The caller checks trust.
 pub(crate) fn trusted_repo_hooks(
     conn: &Connection,
     slug: &str,
     global_default_branch: &str,
 ) -> Option<Arc<LoadedRepoHooks>> {
-    let local_path: String = conn
-        .query_row(
-            "SELECT local_path FROM repos WHERE slug = ?1",
-            [slug],
-            |row| row.get(0),
-        )
-        .ok()?;
-    let branch = crate::repo::resolve_default_branch(Path::new(&local_path), global_default_branch);
-    let commit = match resolve_branch_commit(&local_path, &branch) {
-        Ok(c) => c,
+    let local_path: String = match conn.query_row(
+        "SELECT local_path FROM repos WHERE slug = ?1",
+        [slug],
+        |row| row.get(0),
+    ) {
+        Ok(p) => p,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+        Err(e) => {
+            tracing::warn!(
+                repo = slug,
+                "repo hooks skipped: looking up the repo failed: {e}"
+            );
+            return None;
+        }
+    };
+    let (branch, commit) = match resolve_head(slug, &local_path, global_default_branch) {
+        Ok(v) => v,
         Err(e) => {
             tracing::warn!(repo = slug, "repo hooks skipped: {e}");
             return None;
@@ -335,7 +425,7 @@ pub(crate) fn trusted_repo_hooks(
     if let Ok(cache) = CACHE.lock() {
         if let Some(e) = cache.get(slug) {
             if e.commit == commit && e.local_path == local_path {
-                return Some(e.loaded.clone());
+                return Some(e.loaded.clone()).filter(|l| !l.hooks.is_empty());
             }
         }
     }
@@ -344,21 +434,19 @@ pub(crate) fn trusted_repo_hooks(
     for msg in &loaded.rejected {
         tracing::warn!(repo = slug, "repo hook rejected: {msg}");
     }
-    if let Ok(mut cache) = CACHE.lock() {
-        cache.insert(
-            slug.to_string(),
-            CacheEntry {
-                local_path,
-                commit,
-                loaded: loaded.clone(),
-            },
-        );
+    if !loaded.transient_failure {
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.insert(
+                slug.to_string(),
+                CacheEntry {
+                    local_path,
+                    commit,
+                    loaded: loaded.clone(),
+                },
+            );
+        }
     }
-    if loaded.hooks.is_empty() {
-        None
-    } else {
-        Some(loaded)
-    }
+    (!loaded.hooks.is_empty()).then_some(loaded)
 }
 
 #[cfg(test)]
@@ -413,5 +501,21 @@ mod tests {
         assert_eq!(hook.timeout_ms, Some(5));
         assert_eq!(script, "s.sh");
         assert!(hook.run.is_none());
+    }
+
+    #[test]
+    fn declared_repo_hooks_reports_an_unresolvable_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q", path])
+            .status()
+            .unwrap()
+            .success());
+        let err = declared_repo_hooks("r", path, "main").unwrap_err();
+        assert!(
+            err.contains("rev-parse") || err.contains("not found"),
+            "{err}"
+        );
     }
 }

@@ -68,31 +68,44 @@ impl Repo {
     ///
     /// Loads `RepoConfig` once to resolve both fields, avoiding redundant disk reads.
     fn enrich(mut self, global_config: &Config) -> Self {
-        let repo_config = RepoConfig::load(Path::new(&self.local_path)).unwrap_or_else(|e| {
-            tracing::warn!(
-                repo = %self.slug,
-                path = %self.local_path,
-                "failed to load .conductor/config.toml, using defaults: {e}"
-            );
-            RepoConfig::default()
-        });
-        self.default_branch = repo_config
-            .defaults
-            .default_branch
-            .unwrap_or_else(|| global_config.defaults.default_branch.clone());
+        let repo_config = load_repo_config_or_default(&self.slug, &self.local_path);
+        self.default_branch =
+            pick_default_branch(&repo_config, &global_config.defaults.default_branch);
         self.model = repo_config.defaults.model;
         self
     }
 }
 
-/// The default branch of the repo at `local_path`, resolved as [`Repo::default_branch`]
-/// is: `[defaults] default_branch` in the checkout's `.conductor/config.toml`, else
-/// `global_default`.
-pub(crate) fn resolve_default_branch(local_path: &Path, global_default: &str) -> String {
-    RepoConfig::load(local_path)
-        .ok()
-        .and_then(|c| c.defaults.default_branch)
+/// The checkout's `.conductor/config.toml`, or the defaults (with a warning) when it can't
+/// be loaded.
+fn load_repo_config_or_default(slug: &str, local_path: &str) -> RepoConfig {
+    RepoConfig::load(Path::new(local_path)).unwrap_or_else(|e| {
+        tracing::warn!(
+            repo = %slug,
+            path = %local_path,
+            "failed to load .conductor/config.toml, using defaults: {e}"
+        );
+        RepoConfig::default()
+    })
+}
+
+/// The one default-branch rule: the repo config's `[defaults] default_branch`, else the
+/// global default.
+fn pick_default_branch(repo_config: &RepoConfig, global_default: &str) -> String {
+    repo_config
+        .defaults
+        .default_branch
+        .clone()
         .unwrap_or_else(|| global_default.to_string())
+}
+
+/// The default branch of the repo at `local_path`, resolved exactly as
+/// [`Repo::default_branch`] is (a config that fails to load is logged, then ignored).
+pub(crate) fn resolve_default_branch(slug: &str, local_path: &str, global_default: &str) -> String {
+    pick_default_branch(
+        &load_repo_config_or_default(slug, local_path),
+        global_default,
+    )
 }
 
 impl<'a> RepoManager<'a> {

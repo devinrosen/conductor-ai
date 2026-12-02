@@ -370,26 +370,23 @@ pub fn fire_gate_pending_too_long_notification(
 ) {
     const DEFAULT_THRESHOLD_MS: u64 = 1_800_000; // 30 minutes
 
-    let has_qualifying_hook = notify_hooks
-        .effective(conn, params.repo_slug)
-        .iter()
-        .any(|h| {
-            let threshold = h
-                .hook
-                .when_field_gte
-                .as_ref()
-                .and_then(|m| m.get("pending_ms").copied())
-                .unwrap_or(DEFAULT_THRESHOLD_MS as f64);
-            params.pending_ms as f64 >= threshold
-        });
+    let hooks = notify_hooks.effective(conn, params.repo_slug);
+    let has_qualifying_hook = hooks.iter().any(|h| {
+        let threshold = h
+            .hook
+            .when_field_gte
+            .as_ref()
+            .and_then(|m| m.get("pending_ms").copied())
+            .unwrap_or(DEFAULT_THRESHOLD_MS as f64);
+        params.pending_ms as f64 >= threshold
+    });
     if !has_qualifying_hook {
         return;
     }
 
     let event = gate_pending_too_long_event(config.web_url.as_deref(), params);
 
-    notify_hooks
-        .runner_for(conn, &event)
+    super::sources::runner_from(&hooks)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.step_id, "gate.pending_too_long");
 }

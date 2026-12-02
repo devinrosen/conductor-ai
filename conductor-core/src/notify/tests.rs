@@ -1372,8 +1372,18 @@ fn worktree_removed_fires_once_per_worktree() {
         format!("echo $RUNKON_NOTIFY_FIELD_REASON >> {}", out.display()),
     )];
     let reason = crate::notify::WorktreeRemovedReason::Merged;
-    crate::notify::fire_worktree_removed(&conn, (&hooks).into(), &wt_args(), reason);
-    crate::notify::fire_worktree_removed(&conn, (&hooks).into(), &wt_args(), reason);
+    crate::notify::fire_worktree_removed(
+        &conn,
+        crate::notify::NotifyHooks::user_only(&hooks),
+        &wt_args(),
+        reason,
+    );
+    crate::notify::fire_worktree_removed(
+        &conn,
+        crate::notify::NotifyHooks::user_only(&hooks),
+        &wt_args(),
+        reason,
+    );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "merged\n");
 }
 
@@ -1383,11 +1393,15 @@ fn worktree_removed_failing_hook_returns_normally() {
     let hooks = vec![shell_hook("worktree.*", "exit 1".into())];
     crate::notify::fire_worktree_removed(
         &conn,
-        (&hooks).into(),
+        crate::notify::NotifyHooks::user_only(&hooks),
         &wt_args(),
         crate::notify::WorktreeRemovedReason::Abandoned,
     );
-    crate::notify::fire_worktree_created(&conn, (&hooks).into(), &wt_args());
+    crate::notify::fire_worktree_created(
+        &conn,
+        crate::notify::NotifyHooks::user_only(&hooks),
+        &wt_args(),
+    );
 }
 
 #[test]
