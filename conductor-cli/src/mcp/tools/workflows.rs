@@ -1602,4 +1602,98 @@ workflow wt-only-wf {
             "error should name the repo; got: {text}"
         );
     }
+
+    /// A repo with a one-agent-step workflow, and a fresh usage reading of 95%
+    /// in the 5-hour window that resets in four hours. Any run's projection is
+    /// over the threshold and the window outlasts it, so the run is refused.
+    fn admission_fixture() -> (tempfile::TempDir, tempfile::NamedTempFile, Conductor) {
+        use conductor_core::config::Config;
+        use conductor_core::db::open_database;
+        use conductor_core::repo::RepoManager;
+
+        let wf_dir = make_wf_dir_with_workflow(
+            "agentic",
+            r#"
+workflow agentic {
+    meta { description = "Runs an agent" trigger = "manual" targets = ["worktree"] }
+    call agent
+}
+"#,
+        );
+        let (f, mut conductor) = make_test_conductor();
+        conductor.config.usage.probe = false;
+        {
+            let conn = open_database(f.path()).expect("open db");
+            RepoManager::new(&conn, &Config::default())
+                .register(
+                    "adm-repo",
+                    wf_dir.path().to_str().unwrap(),
+                    "https://github.com/x/y",
+                    None,
+                )
+                .expect("register repo");
+            let now = chrono::Utc::now();
+            let reading = conductor_core::usage::parse_rate_limit_event(&serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+                    "five_hour": {"utilization": 0.95, "resetsAt": now.timestamp() + 4 * 3600},
+                    "seven_day": {"utilization": 0.10, "resetsAt": now.timestamp() + 400_000}}}
+            }))
+            .expect("parse reading");
+            conductor_core::usage::record_reading(&conn, None, &reading, now)
+                .expect("record reading");
+        }
+        (wf_dir, f, conductor)
+    }
+
+    fn run_agentic(conductor: &Conductor, force: bool) -> (Option<bool>, String) {
+        let mut args = args_with("workflow", "agentic");
+        args.insert("repo".to_string(), Value::String("adm-repo".to_string()));
+        if force {
+            args.insert("force".to_string(), Value::Bool(true));
+        }
+        let result = tool_run_workflow(conductor, &args);
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.to_string())
+            .unwrap_or_default();
+        (result.is_error, text)
+    }
+
+    #[test]
+    fn test_run_workflow_refused_by_usage_admission() {
+        let (_wf, _f, conductor) = admission_fixture();
+        let (is_error, text) = run_agentic(&conductor, false);
+        assert_eq!(is_error, Some(true));
+        assert!(text.contains("Not starting 'agentic'"), "got: {text}");
+        assert!(text.contains("force: true"), "got: {text}");
+        assert!(
+            !text.contains("failed to start"),
+            "a refusal must not reach the launch; got: {text}"
+        );
+    }
+
+    #[test]
+    fn test_run_workflow_force_overrides_usage_admission() {
+        let (_wf, _f, conductor) = admission_fixture();
+        let (is_error, text) = run_agentic(&conductor, true);
+        // Admitted, so it reaches the launch, which fails under test because
+        // no conductor binary can be spawned.
+        assert_eq!(is_error, Some(true));
+        assert!(text.contains("Workflow failed to start"), "got: {text}");
+    }
+
+    #[test]
+    fn test_run_workflow_dry_run_skips_usage_admission() {
+        let (_wf, _f, conductor) = admission_fixture();
+        let mut args = args_with("workflow", "agentic");
+        args.insert("repo".to_string(), Value::String("adm-repo".to_string()));
+        args.insert("dry_run".to_string(), Value::Bool(true));
+        let result = tool_run_workflow(&conductor, &args);
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.to_string())
+            .unwrap_or_default();
+        assert!(text.contains("Workflow failed to start"), "got: {text}");
+    }
 }

@@ -977,6 +977,28 @@ mod tests {
     }
 
     #[test]
+    fn launch_spec_without_usage_admission_deserializes_to_none() {
+        let run: LaunchSpec = serde_json::from_str(
+            r#"{"kind":"run","workflow_name":"wf","working_dir":"/w","repo_path":"/r"}"#,
+        )
+        .unwrap();
+        match run {
+            LaunchSpec::Run {
+                usage_admission, ..
+            } => assert!(usage_admission.is_none()),
+            _ => panic!("expected a run spec"),
+        }
+        let resume: LaunchSpec =
+            serde_json::from_str(r#"{"kind":"resume","run_id":"01X"}"#).unwrap();
+        match resume {
+            LaunchSpec::Resume {
+                usage_admission, ..
+            } => assert!(usage_admission.is_none()),
+            _ => panic!("expected a resume spec"),
+        }
+    }
+
+    #[test]
     fn launch_detached_is_a_hidden_command_with_a_notify_fd() {
         let cli = parse(os(&["workflow", "launch-detached", "--notify-fd", "5"])).unwrap();
         assert_eq!(notify_fd(&cli.command), Some(5));
