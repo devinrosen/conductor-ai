@@ -381,6 +381,8 @@ pub fn fetch_milestone_issues(
 
     let tickets = all_issues
         .into_iter()
+        // The REST issues endpoint also returns pull requests; they carry a `pull_request` key.
+        .filter(|issue| issue.get("pull_request").is_none())
         .map(|issue| {
             // `gh api /repos/.../issues` returns REST API JSON where `url` is
             // the API endpoint URL. Use `html_url` for the human-facing URL.
@@ -496,6 +498,163 @@ fn check_milestone(requested: &str, open: &[String], repo_slug: &str) -> Result<
     Err(ConductorError::TicketSync(format!(
         "milestone '{requested}' not found in {repo_slug}; {listing}"
     )))
+}
+
+/// Find the number of an open milestone by its exact (trimmed) title.
+/// A miss is an error that lists the repo's open milestones.
+pub fn find_milestone_number(
+    owner: &str,
+    repo: &str,
+    title: &str,
+    token: Option<&str>,
+) -> Result<u64> {
+    let endpoint = format!("repos/{owner}/{repo}/milestones?state=open&per_page=100");
+    let output = run_gh_with_token(&["api", "--paginate", &endpoint], token)?;
+    let raw = String::from_utf8_lossy(&output.stdout);
+    match parse_milestone_number(&raw, title)? {
+        Some(n) => Ok(n),
+        None => {
+            let open = parse_milestones(&raw)?
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>();
+            check_milestone(title.trim(), &open, &repo_slug(owner, repo))?;
+            Err(ConductorError::TicketSync(format!(
+                "milestone '{title}' not found in {}",
+                repo_slug(owner, repo)
+            )))
+        }
+    }
+}
+
+/// Parse `(number, title)` pairs from `gh api --paginate` milestone output (one JSON array
+/// per page, each on its own line or concatenated).
+fn parse_milestones(raw: &str) -> Result<Vec<(u64, String)>> {
+    let mut out = Vec::new();
+    for page in serde_json::Deserializer::from_str(raw).into_iter::<Vec<serde_json::Value>>() {
+        let page = page.map_err(|e| {
+            ConductorError::TicketSync(format!("failed to parse gh api milestone output: {e}"))
+        })?;
+        for m in page {
+            if let (Some(n), Some(t)) = (m["number"].as_u64(), m["title"].as_str()) {
+                out.push((n, t.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The number of the milestone whose title equals `title` (trimmed), if any.
+fn parse_milestone_number(raw: &str, title: &str) -> Result<Option<u64>> {
+    let want = title.trim();
+    Ok(parse_milestones(raw)?
+        .into_iter()
+        .find(|(_, t)| t.trim() == want)
+        .map(|(n, _)| n))
+}
+
+/// Does a PR (a `gh pr list --json number,body,closingIssuesReferences` object) close issue
+/// `issue_number`? True when `closingIssuesReferences` lists it, or the body has a closing
+/// keyword (`close[sd]`, `fix[es|ed]`, `resolve[sd]`, optional colon) followed by `#N` or the
+/// issue's URL, as `.github/workflows/close-linked-issues.yml` matches.
+fn pr_closes_issue(pr: &serde_json::Value, issue_number: i64) -> bool {
+    let linked = pr["closingIssuesReferences"]
+        .as_array()
+        .is_some_and(|refs| refs.iter().any(|r| r["number"].as_i64() == Some(issue_number)));
+    if linked {
+        return true;
+    }
+    let body = pr["body"].as_str().unwrap_or("").to_ascii_lowercase();
+    let hash = format!("#{issue_number}");
+    let url_tail = format!("/issues/{issue_number}");
+    let mut words = body
+        .split(|c: char| c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        let kw = word.trim_end_matches(':');
+        let is_keyword = matches!(
+            kw,
+            "close" | "closes" | "closed" | "fix" | "fixes" | "fixed" | "resolve" | "resolves"
+                | "resolved"
+        );
+        if !is_keyword {
+            continue;
+        }
+        if let Some(target) = words.peek() {
+            let target = target.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            let same_number = target.ends_with(&hash);
+            let same_url = target.ends_with(&url_tail);
+            if same_number || same_url {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// From `gh pr list --json number,body,closingIssuesReferences` output, the number of the
+/// first PR that closes issue `issue_number`.
+fn parse_merged_pr_closing_issue(json: &str, issue_number: i64) -> Result<Option<i64>> {
+    let prs: Vec<serde_json::Value> = serde_json::from_str(json)
+        .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}")))?;
+    Ok(prs
+        .iter()
+        .find(|pr| pr_closes_issue(pr, issue_number))
+        .and_then(|pr| pr["number"].as_i64()))
+}
+
+/// The number of a PR merged into `base` that closes issue `issue_number`, if one exists.
+/// Found by a text search for the number, then filtered on the PR's closing references, so a
+/// PR that mentions the issue without closing it doesn't count.
+pub fn merged_pr_closing_issue(
+    owner: &str,
+    repo: &str,
+    issue_number: i64,
+    base: &str,
+) -> Result<Option<i64>> {
+    let slug = repo_slug(owner, repo);
+    let search = issue_number.to_string();
+    let output = run_gh(&[
+        "pr",
+        "list",
+        "--repo",
+        &slug,
+        "--state",
+        "merged",
+        "--base",
+        base,
+        "--search",
+        &search,
+        "--json",
+        "number,body,closingIssuesReferences",
+        "--limit",
+        "50",
+    ])?;
+    parse_merged_pr_closing_issue(&String::from_utf8_lossy(&output.stdout), issue_number)
+}
+
+/// Is the `gh issue view --json state,stateReason` output a closed-as-completed issue?
+fn parse_closed_as_completed(json: &str) -> Result<bool> {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh output: {e}")))?;
+    Ok(v["state"].as_str() == Some("CLOSED") && v["stateReason"].as_str() == Some("COMPLETED"))
+}
+
+/// Is the issue closed as completed (not "not planned")?
+pub fn issue_closed_as_completed(owner: &str, repo: &str, issue_number: i64) -> Result<bool> {
+    let slug = repo_slug(owner, repo);
+    let number = issue_number.to_string();
+    let output = run_gh(&[
+        "issue",
+        "view",
+        &number,
+        "--repo",
+        &slug,
+        "--json",
+        "state,stateReason",
+    ])?;
+    parse_closed_as_completed(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Create a new GitHub issue via the `gh` CLI.
@@ -1549,5 +1708,53 @@ mod tests {
         ]"#;
         let result = parse_merged_branches_json(json, &["fix/x".to_string()]);
         assert_eq!(result["fix/x"].number, None);
+    }
+
+    #[test]
+    fn test_parse_milestone_number_matches_exact_trimmed_title() {
+        let raw = r#"[{"number":3,"title":"0.22.0"},{"number":65,"title":"0.23.0"}]"#;
+        assert_eq!(parse_milestone_number(raw, " 0.23.0 ").unwrap(), Some(65));
+        assert_eq!(parse_milestone_number(raw, "0.24.0").unwrap(), None);
+        // Two pages, concatenated or on separate lines.
+        let pages = "[{\"number\":1,\"title\":\"a\"}]\n[{\"number\":2,\"title\":\"b\"}]";
+        assert_eq!(parse_milestone_number(pages, "b").unwrap(), Some(2));
+    }
+
+    #[test]
+    fn test_pr_closes_issue_via_references_keyword_and_url() {
+        let by_ref = serde_json::json!({"number": 9, "body": "",
+            "closingIssuesReferences": [{"number": 42}]});
+        assert!(pr_closes_issue(&by_ref, 42));
+        assert!(!pr_closes_issue(&by_ref, 43));
+
+        let by_kw = serde_json::json!({"number": 9, "body": "Closes #42.\nAlso refs #7"});
+        assert!(pr_closes_issue(&by_kw, 42));
+        assert!(!pr_closes_issue(&by_kw, 4));
+        assert!(!pr_closes_issue(&by_kw, 7), "a bare mention doesn't close");
+
+        let by_url = serde_json::json!({"number": 9,
+            "body": "fixes: https://github.com/o/r/issues/42"});
+        assert!(pr_closes_issue(&by_url, 42));
+
+        let prefix = serde_json::json!({"number": 9, "body": "Closes #420"});
+        assert!(!pr_closes_issue(&prefix, 42));
+    }
+
+    #[test]
+    fn test_parse_merged_pr_closing_issue_returns_first_match() {
+        let json = r#"[{"number":5,"body":"unrelated","closingIssuesReferences":[]},
+                       {"number":6,"body":"Fixes #42","closingIssuesReferences":[]}]"#;
+        assert_eq!(parse_merged_pr_closing_issue(json, 42).unwrap(), Some(6));
+        assert_eq!(parse_merged_pr_closing_issue(json, 1).unwrap(), None);
+        assert!(parse_merged_pr_closing_issue("nope", 1).is_err());
+    }
+
+    #[test]
+    fn test_parse_closed_as_completed() {
+        assert!(parse_closed_as_completed(r#"{"state":"CLOSED","stateReason":"COMPLETED"}"#).unwrap());
+        assert!(
+            !parse_closed_as_completed(r#"{"state":"CLOSED","stateReason":"NOT_PLANNED"}"#).unwrap()
+        );
+        assert!(!parse_closed_as_completed(r#"{"state":"OPEN","stateReason":null}"#).unwrap());
     }
 }

@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 92;
+pub const LATEST_SCHEMA_VERSION: u32 = 93;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1471,6 +1471,14 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch(include_str!("migrations/092_workflow_run_usage_limit.sql"))?;
         }
         bump_version(conn, 92)?;
+    }
+
+    // 093: queue_items — the machine-wide milestone queue (#3494).
+    if version < 93 {
+        if !table_exists(conn, "queue_items")? {
+            conn.execute_batch(include_str!("migrations/093_queue_items.sql"))?;
+        }
+        bump_version(conn, 93)?;
     }
 
     Ok(())
@@ -3460,5 +3468,60 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("092 must tolerate existing columns");
+    }
+
+    #[test]
+    fn test_migration_093_creates_queue_items_on_a_fresh_connection() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM _conductor_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, LATEST_SCHEMA_VERSION.to_string());
+        assert!(LATEST_SCHEMA_VERSION >= 93);
+        assert!(conn
+            .prepare(
+                "SELECT id, repo_id, ticket_id, base_branch, workflow, position, state, \
+                 workflow_run_id, worktree_id, pr_number, parked_reason, created_at, updated_at \
+                 FROM queue_items LIMIT 0"
+            )
+            .is_ok());
+
+        conn.execute_batch(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+               VALUES ('r1', 'r', '/tmp/r', 'https://github.com/o/r.git', '/tmp/w', 't');
+             INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, \
+               url, synced_at, raw_json) \
+               VALUES ('t1', 'r1', 'github', '1', 'one', '', 'open', '[]', '', 't', '{}');",
+        )
+        .unwrap();
+        let insert = |id: &str, state: &str| {
+            conn.execute(
+                "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state, \
+                 created_at, updated_at) VALUES (?1, 'r1', 't1', 'main', 0, ?2, 't', 't')",
+                rusqlite::params![id, state],
+            )
+        };
+        assert!(insert("q0", "bogus").is_err(), "state CHECK must reject a bad value");
+        insert("q1", "pending").unwrap();
+        assert!(
+            insert("q2", "ready").is_err(),
+            "a second non-cancelled item for one ticket must be refused"
+        );
+        conn.execute("UPDATE queue_items SET state = 'cancelled' WHERE id = 'q1'", [])
+            .unwrap();
+        insert("q3", "pending").expect("a cancelled item frees the ticket");
+
+        // A re-run of the migration tolerates the existing table.
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '92' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("093 must tolerate an existing table");
     }
 }

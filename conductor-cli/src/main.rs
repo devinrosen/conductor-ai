@@ -120,6 +120,9 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Tickets { command } => {
             handlers::tickets::handle_tickets(command, &conductor.conn, &conductor.config)?
         }
+        Commands::Queue { command } => {
+            handlers::queue::handle_queue(command, &conductor.conn, &conductor.config)?
+        }
         Commands::Workflow { command } => {
             handlers::workflow::handle_workflow(command, &conductor.conn, &conductor.config)?
         }
