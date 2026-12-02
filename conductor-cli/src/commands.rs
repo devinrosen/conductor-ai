@@ -27,6 +27,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: TicketCommands,
     },
+    /// The machine-wide milestone queue: what to work on, in what order
+    Queue {
+        #[command(subcommand)]
+        command: QueueCommands,
+    },
     /// Run Claude agent (used internally as a headless subprocess)
     Agent {
         #[command(subcommand)]
@@ -204,6 +209,51 @@ pub enum SetupCommands {
     Install,
     /// Unregister the conductor MCP server from Claude Code
     Uninstall,
+}
+
+#[derive(Subcommand)]
+pub enum QueueCommands {
+    /// Queue a milestone's open tickets, or the tickets given, behind what is already queued.
+    /// Tickets already queued, or with a merged PR into the base, are skipped
+    Add {
+        /// Repo slug
+        repo: String,
+        /// Tickets to queue (source id, `#n` or ULID), in order
+        #[arg(required_unless_present = "milestone", conflicts_with = "milestone")]
+        tickets: Vec<String>,
+        /// Queue this GitHub milestone's open issues, in issue order
+        #[arg(long)]
+        milestone: Option<String>,
+        /// Branch the PRs target [default: the repo's default branch]
+        #[arg(long)]
+        base: Option<String>,
+        /// Workflow to run for each item [default: ticket-to-pr]
+        #[arg(long)]
+        workflow: Option<String>,
+    },
+    /// Show every queue item: state, run, PR and the dependencies a waiting item waits on
+    Status {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove tickets from the queue (refused while a run, gate or merge is in flight)
+    Remove {
+        /// Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        #[arg(required = true)]
+        tickets: Vec<String>,
+    },
+    /// Move a ticket before or after another in the queue
+    Move {
+        /// The ticket to move
+        ticket: String,
+        /// Place it directly before this ticket
+        #[arg(long, conflicts_with = "after", required_unless_present = "after")]
+        before: Option<String>,
+        /// Place it directly after this ticket
+        #[arg(long)]
+        after: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]

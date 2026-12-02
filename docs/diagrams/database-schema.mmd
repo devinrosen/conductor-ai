@@ -1,4 +1,4 @@
-%% Updated 2026-12-02 — Entity-relationship diagram for conductor.db (93 migrations)
+%% Updated 2026-12-02 — Entity-relationship diagram for conductor.db (94 migrations)
 erDiagram
 
     _conductor_meta {
@@ -102,6 +102,22 @@ erDiagram
         text endpoint
         text p256dh
         text auth
+        text created_at
+        text updated_at
+    }
+
+    queue_items {
+        text id PK
+        text repo_id FK
+        text ticket_id FK
+        text base_branch
+        text workflow
+        int position
+        text state
+        text workflow_run_id FK
+        text worktree_id FK
+        int pr_number
+        text parked_reason
         text created_at
         text updated_at
     }

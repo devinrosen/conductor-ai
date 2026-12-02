@@ -3,6 +3,7 @@ pub mod conversation;
 pub mod dev;
 pub mod mcp;
 pub mod notifications;
+pub mod queue;
 pub mod repo;
 pub mod session;
 pub mod setup;
