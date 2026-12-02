@@ -20,7 +20,7 @@ pub struct TicketSyncer<'a> {
     pub(super) conn: &'a Connection,
     /// `[[notify.hooks]]` for the `worktree.removed` events ticket sync fires. Empty unless
     /// the caller supplies its `Config`'s hooks with [`TicketSyncer::with_hooks`].
-    hooks: &'a [crate::config::HookConfig],
+    hooks: crate::notify::NotifyHooks<'a>,
 }
 
 pub(in crate::tickets) const CLOSED_TICKET_ARTIFACTS_SQL: &str = concat!(
@@ -67,12 +67,15 @@ fn resolve_dep_ticket_id(
 
 impl<'a> TicketSyncer<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        Self { conn, hooks: &[] }
+        Self {
+            conn,
+            hooks: crate::notify::NotifyHooks::none(),
+        }
     }
 
-    /// Fire `worktree.removed` through these hooks (the caller's `config.notify.hooks`)
+    /// Fire `worktree.removed` through these hooks (the caller's `Config::notify_hooks()`)
     /// when ticket sync removes a merged worktree.
-    pub fn with_hooks(mut self, hooks: &'a [crate::config::HookConfig]) -> Self {
+    pub fn with_hooks(mut self, hooks: crate::notify::NotifyHooks<'a>) -> Self {
         self.hooks = hooks;
         self
     }

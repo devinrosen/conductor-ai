@@ -3093,7 +3093,7 @@ fn test_mark_worktrees_for_closed_tickets_fires_worktree_removed() {
         ),
     )];
 
-    let syncer = TicketSyncer::new(&conn).with_hooks(&hooks);
+    let syncer = TicketSyncer::new(&conn).with_hooks(crate::notify::NotifyHooks::user_only(&hooks));
 
     syncer
         .upsert_tickets("r1", &[make_ticket("1", "One"), make_ticket("2", "Two")])

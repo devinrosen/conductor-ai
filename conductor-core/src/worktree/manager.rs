@@ -507,7 +507,8 @@ impl<'a> WorktreeManager<'a> {
         )?;
 
         crate::notify::fire_worktree_created(
-            &self.config.notify.hooks,
+            self.conn,
+            self.config.notify_hooks(),
             &crate::notify::WorktreeEventArgs::from_worktree(
                 &repo.slug,
                 &worktree,
@@ -528,7 +529,7 @@ impl<'a> WorktreeManager<'a> {
     ) {
         crate::notify::fire_worktree_removed(
             self.conn,
-            &self.config.notify.hooks,
+            self.config.notify_hooks(),
             &crate::notify::WorktreeEventArgs::from_worktree(repo_slug, wt, pr_number),
             reason,
         );
@@ -1627,7 +1628,7 @@ impl<'a> WorktreeManager<'a> {
         const PURGE_WHERE: &str =
             "repo_id = :repo_id AND (:slug IS NULL OR slug = :slug) AND status != 'active'";
 
-        if !self.config.notify.hooks.is_empty() {
+        if !self.config.notify_hooks().is_empty() {
             let doomed: Vec<Worktree> = query_collect(
                 self.conn,
                 &format!("SELECT * FROM worktrees WHERE {PURGE_WHERE}"),

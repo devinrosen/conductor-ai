@@ -137,14 +137,23 @@ pub enum ConversationCommands {
 
 #[derive(Subcommand)]
 pub enum NotificationsCommands {
-    /// Fire a synthetic notification event through all configured hooks (for testing)
+    /// Fire a synthetic notification event through the hooks in ~/.conductor/config.toml (for
+    /// testing). A synthetic event belongs to no repo, so repo-declared hooks never see it.
     Test {
         /// Event name to fire; `conductor notify events` lists the valid names
         #[arg(default_value = "workflow_run.completed")]
         event: String,
     },
     /// List the events a `[[notify.hooks]]` entry can match, with the fields each sets
+    /// (`conductor notify hooks` lists the hooks themselves)
     Events {
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the configured hooks: yours, and those each registered repo declares on its
+    /// default branch, with whether you trust them (`[repos.<slug>] trust_hooks`)
+    Hooks {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,

@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use runkon_notify::{DedupStore, Event, HookRunner, Severity};
+use runkon_notify::{DedupStore, Event, Severity};
 
-use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig};
+use crate::config::NotificationConfig;
+
+use super::NotifyHooks;
 
 use super::catalog::{
     GATE_PENDING_TOO_LONG, WORKFLOW_RUN_COST_SPIKE, WORKFLOW_RUN_DURATION_SPIKE,
@@ -10,7 +12,7 @@ use super::catalog::{
 };
 use super::{build_workflow_deep_link, notification_body, parse_target_label};
 
-fn stale_notifications_active(config: &NotificationConfig, notify_hooks: &[HookConfig]) -> bool {
+fn stale_notifications_active(config: &NotificationConfig, notify_hooks: NotifyHooks<'_>) -> bool {
     let legacy_enabled = config
         .workflows
         .as_ref()
@@ -24,7 +26,7 @@ fn stale_notifications_active(config: &NotificationConfig, notify_hooks: &[HookC
 pub fn fire_orphan_resumed_notification(
     conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     run_ids: &[String],
 ) {
@@ -64,7 +66,8 @@ pub fn fire_orphan_resumed_notification(
         target_label.as_deref(),
     );
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, &dedup_key, "workflow_orphan_resumed");
 }
@@ -107,9 +110,9 @@ pub(crate) fn orphan_resumed_event(
 /// Deduped on `(run_id, "workflow_run.reaped")` via SQLite.
 #[allow(clippy::too_many_arguments)]
 pub fn fire_heartbeat_stuck_failed_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     run_id: &str,
     workflow_name: &str,
@@ -122,7 +125,8 @@ pub fn fire_heartbeat_stuck_failed_notification(
 
     let event = reaped_event(run_id, workflow_name, target_label, error);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, run_id, "workflow_run.reaped");
 }
@@ -239,9 +243,9 @@ pub(crate) fn cost_spike_event(web_url: Option<&str>, params: &CostSpikeArgs<'_>
 /// The `when_field_gte: { "multiple" => threshold }` predicate on each hook config
 /// controls which hooks actually fire.
 pub fn fire_cost_spike_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &CostSpikeArgs<'_>,
 ) {
@@ -251,7 +255,8 @@ pub fn fire_cost_spike_notification(
 
     let event = cost_spike_event(config.web_url.as_deref(), params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.common.run_id, "workflow_run.cost_spike");
 }
@@ -278,9 +283,9 @@ pub(crate) fn duration_spike_event(web_url: Option<&str>, params: &DurationSpike
 /// The `when_field_gte: { "multiple" => threshold }` predicate on each hook config
 /// controls which hooks actually fire.
 pub fn fire_duration_spike_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &DurationSpikeArgs<'_>,
 ) {
@@ -290,7 +295,8 @@ pub fn fire_duration_spike_notification(
 
     let event = duration_spike_event(config.web_url.as_deref(), params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.common.run_id, "workflow_run.duration_spike");
 }
@@ -356,24 +362,31 @@ pub(crate) fn gate_pending_too_long_event(
 /// dedup slot is not claimed when no hook would fire. Deduped on
 /// `(step_id, "gate.pending_too_long")` via SQLite.
 pub fn fire_gate_pending_too_long_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &GatePendingTooLongArgs<'_>,
 ) {
     const DEFAULT_THRESHOLD_MS: u64 = 1_800_000; // 30 minutes
 
-    let has_qualifying_hook = notify_hooks
-        .iter()
-        .any(|h| params.pending_ms >= h.gate_pending_ms.unwrap_or(DEFAULT_THRESHOLD_MS));
+    let hooks = notify_hooks.effective(conn, params.repo_slug, "gate.pending_too_long");
+    let has_qualifying_hook = hooks.iter().any(|h| {
+        let threshold = h
+            .hook
+            .when_field_gte
+            .as_ref()
+            .and_then(|m| m.get("pending_ms").copied())
+            .unwrap_or(DEFAULT_THRESHOLD_MS as f64);
+        params.pending_ms as f64 >= threshold
+    });
     if !has_qualifying_hook {
         return;
     }
 
     let event = gate_pending_too_long_event(config.web_url.as_deref(), params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    super::sources::runner_from(&hooks)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.step_id, "gate.pending_too_long");
 }

@@ -9,13 +9,13 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use runkon_notify::{Event, HookRunner, Severity};
+use runkon_notify::{Event, Severity};
 
-use crate::config::HookConfig;
 use crate::worktree::{Worktree, WorktreeStatus};
 
 use super::catalog::{WORKTREE_CREATED, WORKTREE_REMOVED};
-use super::try_claim_notification;
+use super::sources::{runner_from, EffectiveHook};
+use super::{try_claim_notification, NotifyHooks};
 
 /// `notification_log.event_type` for the once-per-worktree `worktree.removed` claim.
 pub const WORKTREE_REMOVED_EVENT_TYPE: &str = "worktree_removed";
@@ -130,11 +130,15 @@ pub(crate) fn worktree_removed_event(
 }
 
 /// Fire `worktree.created`. No-op when no hooks are configured.
-pub fn fire_worktree_created(hooks: &[HookConfig], args: &WorktreeEventArgs<'_>) {
+pub fn fire_worktree_created(
+    conn: &rusqlite::Connection,
+    hooks: NotifyHooks<'_>,
+    args: &WorktreeEventArgs<'_>,
+) {
     if hooks.is_empty() {
         return;
     }
-    dispatch_and_wait(hooks, &worktree_created_event(args), args);
+    dispatch_and_wait(conn, hooks, &worktree_created_event(args), args);
 }
 
 /// Fire `worktree.removed` once per worktree ID.
@@ -152,7 +156,7 @@ pub fn fire_worktree_created(hooks: &[HookConfig], args: &WorktreeEventArgs<'_>)
 /// so a hook added later can still be told about old records when they are purged.
 pub fn fire_worktree_removed(
     conn: &rusqlite::Connection,
-    hooks: &[HookConfig],
+    hooks: NotifyHooks<'_>,
     args: &WorktreeEventArgs<'_>,
     reason: WorktreeRemovedReason,
 ) {
@@ -171,18 +175,24 @@ pub fn fire_worktree_removed(
             );
         }
     }
-    dispatch_and_wait(hooks, &worktree_removed_event(args, reason), args);
+    dispatch_and_wait(conn, hooks, &worktree_removed_event(args, reason), args);
 }
 
 /// Run every hook matching `event` on its own thread and wait for them, up to the longest
 /// `timeout_ms` plus a grace period. Failures and stragglers are logged.
-fn dispatch_and_wait(hooks: &[HookConfig], event: &Event, args: &WorktreeEventArgs<'_>) {
+fn dispatch_and_wait(
+    conn: &rusqlite::Connection,
+    hooks: NotifyHooks<'_>,
+    event: &Event,
+    args: &WorktreeEventArgs<'_>,
+) {
+    let hooks: Vec<EffectiveHook> = hooks.effective(conn, args.repo_slug, &event.kind);
     let (tx, rx) = mpsc::channel::<(usize, Result<(), String>)>();
     let mut max_timeout = DEFAULT_HOOK_TIMEOUT_MS;
     for (i, hook) in hooks.iter().enumerate() {
-        max_timeout = max_timeout.max(hook.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS));
+        max_timeout = max_timeout.max(hook.hook.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS));
         // One runner per hook: `run_test` stops after the first matching hook.
-        let runner = HookRunner::new(&[hook.to_runkon_hook_config()]);
+        let runner = runner_from(std::slice::from_ref(hook));
         let event = event.clone();
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -206,6 +216,7 @@ fn dispatch_and_wait(hooks: &[HookConfig], event: &Event, args: &WorktreeEventAr
                         worktree_id = args.worktree_id,
                         hook_index = i,
                         on = %hooks[i].on,
+                        source = %hooks[i].source,
                         error = %msg,
                         "worktree hook failed"
                     );

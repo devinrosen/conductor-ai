@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
-use runkon_notify::{DedupStore, Event, HookRunner, Severity};
+use runkon_notify::{DedupStore, Event, Severity};
 
-use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig};
+use crate::config::NotificationConfig;
+
+use super::NotifyHooks;
 
 use super::catalog::{
     AGENT_RUN_COMPLETED, AGENT_RUN_FAILED, FEEDBACK_REQUESTED, WORKFLOW_RUN_COMPLETED,
@@ -14,7 +16,7 @@ use super::{build_workflow_deep_link, notification_body, should_notify};
 pub struct NotificationCtx<'a> {
     pub conn: &'a rusqlite::Connection,
     pub config: &'a NotificationConfig,
-    pub hooks: &'a [HookConfig],
+    pub hooks: NotifyHooks<'a>,
     pub dedup_store: Arc<dyn DedupStore>,
 }
 
@@ -139,7 +141,8 @@ pub fn fire_workflow_notification(
     };
     let event = workflow_event(ctx, params);
 
-    HookRunner::new(&hooks_as_runkon(ctx.hooks))
+    ctx.hooks
+        .runner_for(ctx.conn, &event)
         .with_dedup_store(ctx.dedup_store.clone())
         .fire_with_dedup(&event, params.run_id, event_type);
 }
@@ -259,9 +262,9 @@ pub(crate) fn feedback_event(params: &FeedbackNotificationParams<'_>) -> Event {
 ///
 /// Deduped on `(request_id, "feedback_requested")` via SQLite.
 pub fn fire_feedback_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &FeedbackNotificationParams<'_>,
 ) {
@@ -271,7 +274,8 @@ pub fn fire_feedback_notification(
 
     let event = feedback_event(params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.request_id, "feedback_requested");
 }
@@ -280,9 +284,9 @@ pub fn fire_feedback_notification(
 ///
 /// Deduped on `(run_id, "agent_completed"|"agent_failed")` via SQLite.
 pub fn fire_agent_run_notification(
-    _conn: &rusqlite::Connection,
+    conn: &rusqlite::Connection,
     config: &NotificationConfig,
-    notify_hooks: &[HookConfig],
+    notify_hooks: NotifyHooks<'_>,
     dedup_store: Arc<dyn DedupStore>,
     params: &AgentRunNotificationArgs<'_>,
 ) {
@@ -298,7 +302,8 @@ pub fn fire_agent_run_notification(
     };
     let event = agent_run_event(params);
 
-    HookRunner::new(&hooks_as_runkon(notify_hooks))
+    notify_hooks
+        .runner_for(conn, &event)
         .with_dedup_store(dedup_store)
         .fire_with_dedup(&event, params.run_id, event_type);
 }

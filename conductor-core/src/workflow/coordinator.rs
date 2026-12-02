@@ -1265,7 +1265,7 @@ pub fn spawn_heartbeat_resume(p: SpawnHeartbeatResumeParams) -> std::thread::Joi
                             crate::notify::fire_heartbeat_stuck_failed_notification(
                                 &db,
                                 &p.config.notifications,
-                                &p.config.notify.hooks,
+                                p.config.notify_hooks(),
                                 std::sync::Arc::new(crate::notify::SqliteDedupStore::default_db()),
                                 &p.run_id,
                                 &p.workflow_name,

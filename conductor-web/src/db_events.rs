@@ -517,7 +517,7 @@ mod tests {
         add_idle_session(&conn, "s1", IDLE_AT);
         let now = at(IDLE_AT) + Duration::seconds(60);
         let tick = |cfg: &conductor_core::config::Config| {
-            idle_candidates_for_tick(&conn, &cfg.notifications, &cfg.notify.hooks, now)
+            idle_candidates_for_tick(&conn, &cfg.notifications, cfg.notify_hooks(), now)
         };
         assert!(tick(&cfg_with(false, false)).is_empty());
         for cfg in [
