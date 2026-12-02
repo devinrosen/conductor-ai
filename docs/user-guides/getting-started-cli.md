@@ -278,17 +278,28 @@ seven_day_max = 95      # refuse when the 7-day estimate is over this
 size_runs = 10          # a run's size is the median of this many recent runs
 default_run_cost_usd = 5.0   # size when there is no history
 default_run_minutes = 60
+auto_resume = false     # true: resume a run that hit a usage limit once the window resets
+auto_resume_jitter_secs = 60  # random delay added to the reset time
+auto_resume_max = 3     # most automatic resumes per run
 ```
 
 ### Admission check before a run starts
 
-`workflow run` and `workflow resume` (and `conductor_run_workflow` / `conductor_resume_run`, the TUI and the web UI) check that the run fits in the usage window before it starts. The run's size is the median agent cost of the workflow's last `size_runs` completed top-level runs, in the same repo, else in all repos, else `default_run_cost_usd`. The projection is the current estimate plus `k` x that size. A run is refused when the 5-hour projection is over `five_hour_max` and the window doesn't reset before the run would end, or when the 7-day estimate is over `seven_day_max`. Dry runs, smokes, child workflows, workflows with no agent steps and automatic resumes are never checked, and an unknown usage (no reading and no probe result) is admitted.
+`workflow run` and `workflow resume` (and `conductor_run_workflow` / `conductor_resume_run`, the TUI and the web UI) check that the run fits in the usage window before it starts. The run's size is the median agent cost of the workflow's last `size_runs` completed top-level runs, in the same repo, else in all repos, else `default_run_cost_usd`. The projection is the current estimate plus `k` x that size. A run is refused when the 5-hour projection is over `five_hour_max` and the window doesn't reset before the run would end, or when the 7-day estimate is over `seven_day_max`. Dry runs, smokes, child workflows and workflows with no agent steps are never checked (the waiter below does check), and an unknown usage (no reading and no probe result) is admitted.
 
 A refusal names the current estimate, the run's projected points, the threshold and when the window resets (local time):
 
 ```
 Not starting 'ticket-to-pr': 5-hour usage is ~72% now; this run is projected at +15.3 points ($6.10, median of 10 runs in this repo, x 2.50 pts/$) = 87.3%, over the 90% threshold. The window resets 2026-12-02 15:30 local. Re-run with --force (MCP and web API: force: true) to start it anyway.
 ```
+
+### Resuming a run after a usage limit
+
+When a top-level run fails because Claude hit a usage limit, conductor records `resume_after` (the rejected window's reset time) on the run. `workflow run-show`, `workflow active` (under "Waiting for a usage reset"), `conductor_get_run` and the TUI show it. A run with no known reset time stays an ordinary failure.
+
+With `[usage] auto_resume = true`, conductor also starts a detached waiter, `conductor workflow resume <id> --after <ts>` (`--after` takes RFC 3339 or epoch seconds). The waiter records its PID on the run, sleeps until the reset time plus up to `auto_resume_jitter_secs`, runs the admission check and resumes the run from its failed step. If the check refuses, it waits for the next reset. It exits without resuming if the run was resumed, cancelled or deleted in the meantime. A run that keeps hitting the limit is resumed at most `auto_resume_max` times. The waiter's output goes to `<conductor dir>/logs/usage-waiter-<run id>.log`.
+
+`workflow cancel <id>` (and `conductor_cancel_run`) on such a run stops the waiter and marks the run cancelled. `conductor dev processes` lists waiters with the run each one is waiting to resume.
 
 `--force` (or `force: true`) starts the run anyway; the decision, including the override, is recorded on the run and shown by `conductor workflow run-show`.
 

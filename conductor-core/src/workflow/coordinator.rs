@@ -300,6 +300,70 @@ fn deserialize_workflow_snapshot(snapshot: &str) -> Result<runkon_flow::dsl::Wor
     })
 }
 
+/// Watches one engine execution for a usage-limit failure (#3492). After a
+/// top-level run's engine returns a failure it records the failure on the run
+/// and (with `[usage] auto_resume`) starts its waiter. `enabled` is the gate
+/// (top-level, not dry-run, not smoke); a disabled watch does nothing.
+/// Errors are logged, never returned: they must not change the run's result.
+struct UsageLimitWatch<'a> {
+    shared_conn: &'a Arc<std::sync::Mutex<Connection>>,
+    config: &'a Config,
+    run_id: &'a str,
+    since: chrono::DateTime<chrono::Utc>,
+    conductor_bin_dir: Option<std::path::PathBuf>,
+    db_path: std::path::PathBuf,
+    enabled: bool,
+}
+
+impl UsageLimitWatch<'_> {
+    /// The engine returned an error; cancellations and lost leases aren't failures.
+    fn on_engine_error(&self, e: &runkon_flow::engine_error::EngineError) {
+        if !is_cancel_or_lease_lost(e) {
+            self.note();
+        }
+    }
+
+    /// The engine returned a result; a result that didn't succeed may be a limit hit.
+    fn on_result(&self, all_succeeded: bool) {
+        if !all_succeeded {
+            self.note();
+        }
+    }
+
+    fn note(&self) {
+        if !self.enabled {
+            return;
+        }
+        let run_id = self.run_id;
+        let guard = match lock_shared(self.shared_conn) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(run_id, "usage-limit check skipped: {e}");
+                return;
+            }
+        };
+        let spawner = crate::usage::limit::DetachedWaiterSpawner {
+            conductor_bin_dir: self.conductor_bin_dir.clone(),
+            db_path: self.db_path.clone(),
+        };
+        if let Err(e) = crate::usage::limit::record_usage_limit_failure(
+            &guard,
+            self.config,
+            run_id,
+            self.since,
+            chrono::Utc::now(),
+            &spawner,
+        ) {
+            tracing::warn!(run_id, "recording a usage-limit failure failed: {e}");
+        }
+    }
+}
+
+/// Whether an engine error is a cancellation or a lost lease (not a failure to record).
+fn is_cancel_or_lease_lost(e: &runkon_flow::engine_error::EngineError) -> bool {
+    matches!(e, runkon_flow::engine_error::EngineError::Cancelled(_))
+}
+
 /// Acquire the shared SQLite connection mutex, mapping a poison error to a `ConductorError`.
 fn lock_shared(
     conn: &Arc<std::sync::Mutex<Connection>>,
@@ -1074,9 +1138,20 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     )?;
 
     let smoke_stop = params.smoke.as_ref().and_then(|s| s.stopped_at());
+    let exec_started = chrono::Utc::now();
+    let usage_watch = UsageLimitWatch {
+        shared_conn: &shared_conn,
+        config,
+        run_id: &wf_run_id,
+        since: exec_started,
+        conductor_bin_dir: params.conductor_bin_dir.clone(),
+        db_path: db.clone(),
+        enabled: params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run,
+    };
     let rk_result = match engine.run(&rk_def, &mut rk_state) {
         Ok(r) => r,
         Err(e) => {
+            usage_watch.on_engine_error(&e);
             if matches!(
                 &e,
                 runkon_flow::engine_error::EngineError::Cancelled(
@@ -1154,6 +1229,8 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             tracing::warn!("Failed to mark parent run {parent_run_id} failed: {e}");
         }
     }
+
+    usage_watch.on_result(rk_result.all_succeeded);
 
     Ok(rk_result)
 }
@@ -1720,9 +1797,20 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         None,
     )?;
 
+    let exec_started = chrono::Utc::now();
+    let usage_watch = UsageLimitWatch {
+        shared_conn: &shared_conn,
+        config,
+        run_id: &wf_run.id,
+        since: exec_started,
+        conductor_bin_dir: input.conductor_bin_dir.clone(),
+        db_path: db.clone(),
+        enabled: wf_run.parent_workflow_run_id.is_none() && !wf_run.dry_run,
+    };
     let rk_result = match engine.resume(&rk_def, &mut rk_state) {
         Ok(r) => r,
         Err(e) => {
+            usage_watch.on_engine_error(&e);
             if matches!(
                 &e,
                 runkon_flow::engine_error::EngineError::Cancelled(
@@ -1737,6 +1825,8 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             return Err(map_engine_error(e, &wf_run.workflow_name, "resume"));
         }
     };
+
+    usage_watch.on_result(rk_result.all_succeeded);
 
     Ok(rk_result)
 }

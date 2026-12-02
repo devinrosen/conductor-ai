@@ -209,6 +209,47 @@ fn print_processes() {
             r.exe.display()
         );
     }
+    print_waiters(&live);
+}
+
+/// Usage-limit waiters (#3492) with the run each is waiting to resume. Opening
+/// the database is best-effort: without it only the table above is shown.
+fn print_waiters(live: &[conductor_core::process_registry::ProcessRecord]) {
+    use conductor_core::process_registry::ProcessKind;
+    let waiters: Vec<_> = live
+        .iter()
+        .filter(|r| r.kind == ProcessKind::Waiter)
+        .collect();
+    if waiters.is_empty() {
+        return;
+    }
+    let Ok(conn) = conductor_core::db::open_database(&conductor_core::config::db_path()) else {
+        return;
+    };
+    let Ok(pending) = conductor_core::workflow::list_pending_usage_resumes(&conn) else {
+        return;
+    };
+    println!();
+    for w in waiters {
+        let run = pending.iter().find(|r| {
+            r.usage_limit
+                .as_ref()
+                .and_then(|l| l.waiter_pid)
+                .is_some_and(|p| p == i64::from(w.pid))
+        });
+        match run {
+            Some(r) => println!(
+                "waiter {}: run {} ({}) resumes after {}",
+                w.pid,
+                r.id,
+                r.workflow_name,
+                r.usage_limit
+                    .as_ref()
+                    .map_or("-", |l| l.resume_after.as_str())
+            ),
+            None => println!("waiter {}: no run is waiting on it", w.pid),
+        }
+    }
 }
 
 #[cfg(test)]

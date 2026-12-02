@@ -218,7 +218,7 @@ pub fn run_size(
     })
 }
 
-fn local_time(d: &DateTime<Utc>) -> String {
+pub(crate) fn local_time(d: &DateTime<Utc>) -> String {
     d.with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M local")
         .to_string()

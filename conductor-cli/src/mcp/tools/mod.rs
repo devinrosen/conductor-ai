@@ -575,7 +575,8 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             "conductor_cancel_run",
             "Cancel a workflow run that is pending, running, or waiting. \
              In-progress steps and child agent runs are best-effort cancelled before \
-             the run is marked cancelled.",
+             the run is marked cancelled. A run that failed on a usage limit and is waiting \
+             to resume (it has a resume time) can be cancelled too: its waiter is stopped.",
             schema(&[("run_id", "Workflow run ID to cancel", true)]),
         ),
         Tool::new(

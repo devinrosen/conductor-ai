@@ -18,6 +18,21 @@ pub struct ConductorWorkflowRun {
     pub repo_id: Option<String>,
     pub target_label: Option<String>,
     pub default_bot_name: Option<String>,
+    /// Set on a run that failed on a Claude usage limit and can resume later (#3492).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimitState>,
+}
+
+/// A usage-limit failure waiting for its window to reset.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsageLimitState {
+    /// RFC 3339 time the rejected window resets.
+    pub resume_after: String,
+    /// PID of the detached waiter, while one is waiting.
+    pub waiter_pid: Option<i64>,
+    /// Automatic resumes so far.
+    pub auto_resumes: i64,
 }
 
 impl std::ops::Deref for ConductorWorkflowRun {

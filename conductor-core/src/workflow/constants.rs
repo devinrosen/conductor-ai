@@ -11,7 +11,8 @@ pub(super) const CONDUCTOR_METRICS_COLUMNS: &str =
 /// harness-neutral `RUN_COLUMNS`. Appended to `RUN_COLUMNS` when conductor-core
 /// queries need to populate `ConductorWorkflowRun`.
 pub(super) const CONDUCTOR_RUN_EXTRA: &str =
-    ", worktree_id, ticket_id, repo_id, target_label, default_bot_name";
+    ", worktree_id, ticket_id, repo_id, target_label, default_bot_name, \
+     resume_after, resume_waiter_pid, usage_limit_resumes";
 pub use runkon_flow::constants::{STEP_ROLE_FOREACH, STEP_ROLE_WORKFLOW};
 
 /// Minimum number of recent runs required to emit a regression signal.

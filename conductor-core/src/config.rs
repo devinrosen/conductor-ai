@@ -483,6 +483,17 @@ pub struct UsageConfig {
     /// Run duration assumed when there is no history to size a run from.
     #[serde(default = "default_usage_default_run_minutes")]
     pub default_run_minutes: u64,
+    /// Resume a run that failed on a usage limit with a detached waiter after the
+    /// window resets (#3492). Off by default.
+    #[serde(default)]
+    pub auto_resume: bool,
+    /// Random delay, up to this many seconds, added to the reset time before an
+    /// automatic resume.
+    #[serde(default = "default_usage_auto_resume_jitter_secs")]
+    pub auto_resume_jitter_secs: u64,
+    /// Most automatic resumes per run.
+    #[serde(default = "default_usage_auto_resume_max")]
+    pub auto_resume_max: u32,
 }
 
 fn default_usage_enabled() -> bool {
@@ -509,6 +520,14 @@ fn default_usage_default_run_minutes() -> u64 {
     60
 }
 
+fn default_usage_auto_resume_jitter_secs() -> u64 {
+    60
+}
+
+fn default_usage_auto_resume_max() -> u32 {
+    3
+}
+
 fn default_usage_probe() -> bool {
     true
 }
@@ -528,6 +547,9 @@ impl Default for UsageConfig {
             size_runs: default_usage_size_runs(),
             default_run_cost_usd: default_usage_default_run_cost_usd(),
             default_run_minutes: default_usage_default_run_minutes(),
+            auto_resume: false,
+            auto_resume_jitter_secs: default_usage_auto_resume_jitter_secs(),
+            auto_resume_max: default_usage_auto_resume_max(),
         }
     }
 }
@@ -1333,6 +1355,21 @@ mod tests {
 
     /// Serializes tests that mutate CONDUCTOR_DB_PATH to prevent races.
     static DB_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn usage_auto_resume_config_defaults_and_parses() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.usage.auto_resume);
+        assert_eq!(config.usage.auto_resume_jitter_secs, 60);
+        assert_eq!(config.usage.auto_resume_max, 3);
+        let config: Config = toml::from_str(
+            "[usage]\nauto_resume = true\nauto_resume_jitter_secs = 0\nauto_resume_max = 1\n",
+        )
+        .unwrap();
+        assert!(config.usage.auto_resume);
+        assert_eq!(config.usage.auto_resume_jitter_secs, 0);
+        assert_eq!(config.usage.auto_resume_max, 1);
+    }
 
     #[test]
     fn usage_config_defaults_and_parses() {

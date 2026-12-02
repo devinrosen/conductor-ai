@@ -353,6 +353,10 @@ pub(super) fn tool_cancel_run(
         run_id,
         "Cancelled via MCP conductor_cancel_run",
     ) {
+        Ok(()) if run.usage_limit.is_some() => tool_ok(format!(
+            "Workflow run {} ('{}') cancelled; its pending usage-limit waiter was stopped.",
+            run_id, run.workflow_name
+        )),
         Ok(()) => tool_ok(format!(
             "Workflow run {} ('{}') cancelled.",
             run_id, run.workflow_name

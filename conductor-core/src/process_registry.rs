@@ -34,6 +34,8 @@ pub enum ProcessKind {
     Tui,
     Web,
     Workflow,
+    /// A detached usage-limit waiter (`conductor workflow resume --after`, #3492).
+    Waiter,
 }
 
 impl std::fmt::Display for ProcessKind {
@@ -43,6 +45,7 @@ impl std::fmt::Display for ProcessKind {
             Self::Tui => "tui",
             Self::Web => "web",
             Self::Workflow => "workflow",
+            Self::Waiter => "waiter",
         })
     }
 }
