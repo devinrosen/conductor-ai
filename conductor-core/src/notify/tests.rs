@@ -1676,6 +1676,34 @@ mod repo_hooks_tests {
     }
 
     #[test]
+    fn an_unresolvable_branch_is_backed_off_until_the_recheck_window_passes() {
+        use crate::notify::repo_hooks::{age_cache_entry, trusted_repo_hooks};
+        let fx = Fixture::new("rh-headfail", HOOK_TOML);
+        let rename = |from: &str, to: &str| {
+            let out = std::process::Command::new("git")
+                .args(["branch", "-m", from, to])
+                .current_dir(fx.repo())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git branch -m failed");
+        };
+        rename("main", "gone");
+        assert!(trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created").is_none());
+
+        // Fix the cause. The negative entry answers without asking git.
+        rename("gone", "main");
+        assert!(
+            trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created").is_none(),
+            "an unresolvable branch must not be re-resolved inside the window"
+        );
+
+        age_cache_entry(&fx.slug, true);
+        let loaded = trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created")
+            .expect("loaded after the window");
+        assert_eq!(loaded.hooks.len(), 1);
+    }
+
+    #[test]
     fn run_url_and_bad_entries_are_rejected_and_the_rest_load() {
         let toml = format!(
             "{HOOK_TOML}\
