@@ -1815,11 +1815,11 @@ mod usage_probe {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    /// A stub `claude` that records its argv and touches a marker, then emits a
+    /// A stub `claude` that records its argv (not for `--version`, which startup runs), then emits a
     /// rate_limit_event and a result line.
     fn stub_claude(bin_dir: &Path, argv_file: &Path) {
         let script = format!(
-            "#!/bin/sh\necho \"$@\" > '{}'\n\
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\necho \"$@\" > '{}'\n\
              echo '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\",\"unifiedWindows\":{{\"five_hour\":{{\"utilization\":0.42,\"resetsAt\":4102444800}},\"seven_day\":{{\"utilization\":0.1,\"resetsAt\":4102444800}}}}}}}}'\n\
              echo '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
             argv_file.display()
