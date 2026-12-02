@@ -45,13 +45,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             }
         }
         QueueCommands::Remove { tickets } => {
-            // Resolve every ticket first so a typo removes nothing.
-            let items = tickets
-                .iter()
-                .map(|t| queue::resolve_item(conn, t))
-                .collect::<conductor_core::error::Result<Vec<_>>>()?;
-            for item in items {
-                queue::remove_item(conn, &item.id)?;
+            for item in queue::remove_items(conn, &tickets)? {
                 println!("Removed {} from the queue", item.label());
             }
         }
@@ -87,6 +81,9 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     }
     for s in &report.skipped {
         lines.push(format!("Skipped {}: {}", s.ticket, s.reason));
+    }
+    for s in &report.lookup_failed {
+        lines.push(format!("Warning: {}: {}", s.ticket, s.reason));
     }
     if lines.is_empty() {
         lines.push("Nothing to queue.".to_string());

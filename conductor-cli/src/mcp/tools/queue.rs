@@ -34,9 +34,7 @@ fn queue_add(
     lookup: &dyn MergeLookup,
 ) -> CallToolResult {
     let repo_slug = require_arg!(args, "repo");
-    let milestone = get_arg(args, "milestone")
-        .map(str::trim)
-        .filter(|m| !m.is_empty());
+    let milestone = conductor_core::github::normalize_milestone(get_arg(args, "milestone"));
     let tickets = list_arg!(args, "tickets");
     let source = match (milestone, tickets.is_empty()) {
         (Some(_), false) => return tool_err("Give either milestone or tickets, not both"),
@@ -67,31 +65,17 @@ pub(super) fn tool_queue_remove(
     if tickets.is_empty() {
         return tool_err("Missing required argument: tickets");
     }
-    // Resolve every ticket first so a typo removes nothing.
-    let mut items = Vec::new();
-    for t in &tickets {
-        match queue::resolve_item(&conductor.conn, t) {
-            Ok(i) => items.push(i),
-            Err(e) => return tool_err(e),
-        }
+    match queue::remove_items(&conductor.conn, &tickets) {
+        Ok(removed) => tool_ok(format!(
+            "Removed from the queue: {}",
+            removed
+                .iter()
+                .map(queue::QueueItem::label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        Err(e) => tool_err(e),
     }
-    let mut removed = Vec::new();
-    for item in items {
-        match queue::remove_item(&conductor.conn, &item.id) {
-            Ok(i) => removed.push(i.label()),
-            Err(e) => {
-                return tool_err(format!(
-                    "{e} (removed before the error: {})",
-                    if removed.is_empty() {
-                        "none".to_string()
-                    } else {
-                        removed.join(", ")
-                    }
-                ))
-            }
-        }
-    }
-    tool_ok(format!("Removed from the queue: {}", removed.join(", ")))
 }
 
 #[cfg(test)]

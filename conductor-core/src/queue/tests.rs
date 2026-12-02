@@ -459,3 +459,50 @@ fn queue_state_round_trips_through_strings() {
     }
     assert!("nope".parse::<QueueState>().is_err());
 }
+
+#[test]
+fn add_resolved_reports_a_failed_merged_pr_lookup_and_still_queues() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "1");
+    let repo = f.repo("alpha");
+    let lookup = FakeLookup {
+        fail: true,
+        ..Default::default()
+    };
+    let report = add_resolved(&f.conn, &repo, &[a], None, None, &lookup).unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.lookup_failed.len(), 1);
+    assert_eq!(report.lookup_failed[0].ticket, "alpha#1");
+    assert!(
+        report.lookup_failed[0].reason.contains("gh unavailable"),
+        "{}",
+        report.lookup_failed[0].reason
+    );
+}
+
+#[test]
+fn remove_items_resolves_everything_before_deleting() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.queue("alpha", &[&a, &b], "main");
+    let specs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    // A typo after a valid spec removes nothing.
+    assert!(remove_items(&f.conn, &specs(&["alpha#1", "alpha#99"])).is_err());
+    assert_eq!(list_items(&f.conn).unwrap().len(), 2);
+
+    // So does an active item later in the list.
+    let two = resolve_item(&f.conn, "alpha#2").unwrap();
+    set_state(&f.conn, &two.id, QueueState::Running, None).unwrap();
+    let err = remove_items(&f.conn, &specs(&["alpha#1", "alpha#2"]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cancel its run"), "{err}");
+    assert_eq!(list_items(&f.conn).unwrap().len(), 2);
+
+    set_state(&f.conn, &two.id, QueueState::Parked, Some("x")).unwrap();
+    let removed = remove_items(&f.conn, &specs(&["alpha#1", "alpha#2"])).unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}

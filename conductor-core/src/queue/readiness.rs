@@ -8,9 +8,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use rusqlite::{named_params, Connection, OptionalExtension};
+use rusqlite::{named_params, Connection};
 
-use super::{list_items, set_state, QueueItem, QueueState};
+use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState};
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -30,11 +30,12 @@ pub trait MergeLookup {
     fn closed_as_completed(&self, repo: &Repo, ticket_source_id: &str) -> Result<bool>;
 }
 
-/// [`MergeLookup`] backed by `gh`. Remembers each answer, so one `status` call asks `gh`
-/// once per question; a failed call isn't remembered.
+/// [`MergeLookup`] backed by `gh`. Lists a repo's merged PRs once per base branch and matches
+/// every ticket against that list, and remembers each closed-as-completed answer, so one
+/// call asks `gh` once per (repo, base) and per issue; a failed call isn't remembered.
 #[derive(Default)]
 pub struct GhMergeLookup {
-    merged: RefCell<HashMap<(String, String, String), Option<i64>>>,
+    merged: RefCell<HashMap<(String, String), Vec<serde_json::Value>>>,
     closed: RefCell<HashMap<(String, String), bool>>,
 }
 
@@ -62,22 +63,15 @@ impl MergeLookup for GhMergeLookup {
         ticket_source_id: &str,
         base: &str,
     ) -> Result<Option<i64>> {
-        let key = (
-            repo.id.clone(),
-            ticket_source_id.to_string(),
-            base.to_string(),
-        );
-        if let Some(hit) = self.merged.borrow().get(&key) {
-            return Ok(*hit);
+        let issue = issue_number(ticket_source_id)?;
+        let key = (repo.id.clone(), base.to_string());
+        if let Some(prs) = self.merged.borrow().get(&key) {
+            return Ok(crate::github::pr_closing_issue(prs, issue));
         }
         let (owner, name) = owner_repo(repo)?;
-        let found = crate::github::merged_pr_closing_issue(
-            &owner,
-            &name,
-            issue_number(ticket_source_id)?,
-            base,
-        )?;
-        self.merged.borrow_mut().insert(key, found);
+        let prs = crate::github::list_merged_prs(&owner, &name, base)?;
+        let found = crate::github::pr_closing_issue(&prs, issue);
+        self.merged.borrow_mut().insert(key, prs);
         Ok(found)
     }
 
@@ -137,23 +131,16 @@ struct Blocker {
 /// dependent's base when they share a repo, else the blocker repo's default branch (a PR in
 /// another repo can't merge into a branch of this one).
 fn dependency_base(
-    conn: &Connection,
+    own: Option<(String, QueueState)>,
     item: &QueueItem,
     blocker: &Blocker,
     blocker_repo: &Repo,
-) -> Result<String> {
-    let own: Option<String> = conn
-        .query_row(
-            "SELECT base_branch FROM queue_items WHERE ticket_id = :t AND state != 'cancelled'",
-            named_params! { ":t": blocker.id },
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(match own {
-        Some(base) => base,
+) -> String {
+    match own {
+        Some((base, _)) => base,
         None if blocker.repo_id == item.repo_id => item.base_branch.clone(),
         None => blocker_repo.default_branch.clone(),
-    })
+    }
 }
 
 /// Evaluate one item against its `blocks` dependencies. Reads the database and asks
@@ -185,18 +172,12 @@ pub fn evaluate(
     let repos = RepoManager::new(conn, config);
     let mut waiting_on = Vec::new();
     for blocker in &blockers {
-        let own_state: Option<QueueState> = conn
-            .query_row(
-                "SELECT state FROM queue_items WHERE ticket_id = :t AND state != 'cancelled'",
-                named_params! { ":t": blocker.id },
-                |r| r.get(0),
-            )
-            .optional()?;
-        if own_state == Some(QueueState::Merged) {
+        let own = live_item_for_ticket(conn, &blocker.id)?;
+        if matches!(own, Some((_, QueueState::Merged))) {
             continue;
         }
         let blocker_repo = repos.get_by_id(&blocker.repo_id)?;
-        let base = dependency_base(conn, item, blocker, &blocker_repo)?;
+        let base = dependency_base(own, item, blocker, &blocker_repo);
         let reason = if blocker.source_type == "github" {
             match github_done(lookup, &blocker_repo, &blocker.source_id, &base) {
                 Ok(true) => continue,

@@ -465,25 +465,24 @@ pub fn normalize_milestone(milestone: Option<&str>) -> Option<&str> {
     milestone.map(str::trim).filter(|m| !m.is_empty())
 }
 
-/// List the titles of a repo's open milestones via `gh api`.
-pub fn list_open_milestones(owner: &str, repo: &str, token: Option<&str>) -> Result<Vec<String>> {
+/// Fetch a repo's open milestones as `(number, title)` pairs via `gh api`. The one place
+/// that builds the milestones endpoint and parses its output.
+fn fetch_open_milestones(
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<Vec<(u64, String)>> {
     let endpoint = format!("repos/{owner}/{repo}/milestones?state=open&per_page=100");
-    let output = run_gh_with_token(
-        &["api", "--paginate", &endpoint, "--jq", ".[].title"],
-        token,
-    )?;
-    Ok(parse_milestone_titles(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    let output = run_gh_with_token(&["api", "--paginate", &endpoint], token)?;
+    parse_milestones(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_milestone_titles(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect()
+/// List the titles of a repo's open milestones via `gh api`.
+pub fn list_open_milestones(owner: &str, repo: &str, token: Option<&str>) -> Result<Vec<String>> {
+    Ok(fetch_open_milestones(owner, repo, token)?
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect())
 }
 
 fn check_milestone(requested: &str, open: &[String], repo_slug: &str) -> Result<()> {
@@ -508,23 +507,17 @@ pub fn find_milestone_number(
     title: &str,
     token: Option<&str>,
 ) -> Result<u64> {
-    let endpoint = format!("repos/{owner}/{repo}/milestones?state=open&per_page=100");
-    let output = run_gh_with_token(&["api", "--paginate", &endpoint], token)?;
-    let raw = String::from_utf8_lossy(&output.stdout);
-    match parse_milestone_number(&raw, title)? {
-        Some(n) => Ok(n),
-        None => {
-            let open = parse_milestones(&raw)?
-                .into_iter()
-                .map(|(_, t)| t)
-                .collect::<Vec<_>>();
-            check_milestone(title.trim(), &open, &repo_slug(owner, repo))?;
-            Err(ConductorError::TicketSync(format!(
-                "milestone '{title}' not found in {}",
-                repo_slug(owner, repo)
-            )))
-        }
+    let milestones = fetch_open_milestones(owner, repo, token)?;
+    let want = title.trim();
+    if let Some((n, _)) = milestones.iter().find(|(_, t)| t.trim() == want) {
+        return Ok(*n);
     }
+    let open: Vec<String> = milestones.into_iter().map(|(_, t)| t).collect();
+    check_milestone(want, &open, &repo_slug(owner, repo))?;
+    Err(ConductorError::TicketSync(format!(
+        "milestone '{title}' not found in {}",
+        repo_slug(owner, repo)
+    )))
 }
 
 /// Parse `(number, title)` pairs from `gh api --paginate` milestone output (one JSON array
@@ -542,15 +535,6 @@ fn parse_milestones(raw: &str) -> Result<Vec<(u64, String)>> {
         }
     }
     Ok(out)
-}
-
-/// The number of the milestone whose title equals `title` (trimmed), if any.
-fn parse_milestone_number(raw: &str, title: &str) -> Result<Option<u64>> {
-    let want = title.trim();
-    Ok(parse_milestones(raw)?
-        .into_iter()
-        .find(|(_, t)| t.trim() == want)
-        .map(|(n, _)| n))
 }
 
 /// Does a PR (a `gh pr list --json number,body,closingIssuesReferences` object) close issue
@@ -603,29 +587,24 @@ fn pr_closes_issue(pr: &serde_json::Value, issue_number: i64) -> bool {
     false
 }
 
-/// From `gh pr list --json number,body,closingIssuesReferences` output, the number of the
-/// first PR that closes issue `issue_number`.
-fn parse_merged_pr_closing_issue(json: &str, issue_number: i64) -> Result<Option<i64>> {
-    let prs: Vec<serde_json::Value> = serde_json::from_str(json).map_err(|e| {
-        ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}"))
-    })?;
-    Ok(prs
-        .iter()
-        .find(|pr| pr_closes_issue(pr, issue_number))
-        .and_then(|pr| pr["number"].as_i64()))
+/// Parse `gh pr list --json number,body,closingIssuesReferences` output.
+fn parse_merged_prs(json: &str) -> Result<Vec<serde_json::Value>> {
+    serde_json::from_str(json)
+        .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}")))
 }
 
-/// The number of a PR merged into `base` that closes issue `issue_number`, if one exists.
-/// Found by a text search for the number, then filtered on the PR's closing references, so a
-/// PR that mentions the issue without closing it doesn't count.
-pub fn merged_pr_closing_issue(
-    owner: &str,
-    repo: &str,
-    issue_number: i64,
-    base: &str,
-) -> Result<Option<i64>> {
+/// The number of the first PR in `prs` that closes issue `issue_number`.
+pub fn pr_closing_issue(prs: &[serde_json::Value], issue_number: i64) -> Option<i64> {
+    prs.iter()
+        .find(|pr| pr_closes_issue(pr, issue_number))
+        .and_then(|pr| pr["number"].as_i64())
+}
+
+/// The most recent PRs merged into `base`, as `number`, `body` and `closingIssuesReferences`
+/// objects. One call answers "did a PR close issue N?" for every issue of the repo and base;
+/// match with [`pr_closing_issue`].
+pub fn list_merged_prs(owner: &str, repo: &str, base: &str) -> Result<Vec<serde_json::Value>> {
     let slug = repo_slug(owner, repo);
-    let search = issue_number.to_string();
     let output = run_gh(&[
         "pr",
         "list",
@@ -635,14 +614,12 @@ pub fn merged_pr_closing_issue(
         "merged",
         "--base",
         base,
-        "--search",
-        &search,
         "--json",
         "number,body,closingIssuesReferences",
         "--limit",
-        "50",
+        "200",
     ])?;
-    parse_merged_pr_closing_issue(&String::from_utf8_lossy(&output.stdout), issue_number)
+    parse_merged_prs(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Is the `gh issue view --json state,stateReason` output a closed-as-completed issue?
@@ -1272,15 +1249,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_milestone_titles() {
-        assert_eq!(
-            parse_milestone_titles("0.20.0\n\n 0.21.0 \n"),
-            vec!["0.20.0".to_string(), "0.21.0".to_string()]
-        );
-        assert!(parse_milestone_titles("").is_empty());
-    }
-
-    #[test]
     fn test_normalize_milestone() {
         assert_eq!(normalize_milestone(None), None);
         assert_eq!(normalize_milestone(Some("")), None);
@@ -1722,13 +1690,16 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_milestone_number_matches_exact_trimmed_title() {
+    fn test_parse_milestones_pairs_across_pages() {
         let raw = r#"[{"number":3,"title":"0.22.0"},{"number":65,"title":"0.23.0"}]"#;
-        assert_eq!(parse_milestone_number(raw, " 0.23.0 ").unwrap(), Some(65));
-        assert_eq!(parse_milestone_number(raw, "0.24.0").unwrap(), None);
+        assert_eq!(
+            parse_milestones(raw).unwrap(),
+            vec![(3, "0.22.0".to_string()), (65, "0.23.0".to_string())]
+        );
         // Two pages, concatenated or on separate lines.
         let pages = "[{\"number\":1,\"title\":\"a\"}]\n[{\"number\":2,\"title\":\"b\"}]";
-        assert_eq!(parse_milestone_number(pages, "b").unwrap(), Some(2));
+        assert_eq!(parse_milestones(pages).unwrap().len(), 2);
+        assert!(parse_milestones("").unwrap().is_empty());
     }
 
     #[test]
@@ -1752,12 +1723,13 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_merged_pr_closing_issue_returns_first_match() {
+    fn test_pr_closing_issue_returns_first_match() {
         let json = r#"[{"number":5,"body":"unrelated","closingIssuesReferences":[]},
                        {"number":6,"body":"Fixes #42","closingIssuesReferences":[]}]"#;
-        assert_eq!(parse_merged_pr_closing_issue(json, 42).unwrap(), Some(6));
-        assert_eq!(parse_merged_pr_closing_issue(json, 1).unwrap(), None);
-        assert!(parse_merged_pr_closing_issue("nope", 1).is_err());
+        let prs = parse_merged_prs(json).unwrap();
+        assert_eq!(pr_closing_issue(&prs, 42), Some(6));
+        assert_eq!(pr_closing_issue(&prs, 1), None);
+        assert!(parse_merged_prs("nope").is_err());
     }
 
     #[test]

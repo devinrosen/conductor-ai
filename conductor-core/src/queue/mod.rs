@@ -197,11 +197,29 @@ pub struct Skipped {
     pub reason: String,
 }
 
+/// The ticket's live (non-cancelled) queue item as `(base_branch, state)`. The one place
+/// that decides which item counts as the ticket's own.
+pub(crate) fn live_item_for_ticket(
+    conn: &Connection,
+    ticket_id: &str,
+) -> Result<Option<(String, QueueState)>> {
+    Ok(conn
+        .query_row(
+            "SELECT base_branch, state FROM queue_items \
+             WHERE ticket_id = :t AND state != 'cancelled'",
+            named_params! { ":t": ticket_id },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// What an add did: the items it created (in queue order) and the tickets it skipped.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AddReport {
     pub added: Vec<QueueItem>,
     pub skipped: Vec<Skipped>,
+    /// Tickets queued without the merged-PR check, because `gh` couldn't answer.
+    pub lookup_failed: Vec<Skipped>,
 }
 
 /// Append `tickets` (all in `repo`) to the queue as `pending` items.
@@ -226,12 +244,7 @@ pub fn add_items(
     let now = Utc::now().to_rfc3339();
     let mut new_ids = Vec::new();
     for ticket in tickets {
-        let queued: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queue_items WHERE ticket_id = :t AND state != 'cancelled')",
-            named_params! { ":t": ticket.id },
-            |r| r.get(0),
-        )?;
-        if queued {
+        if live_item_for_ticket(&tx, &ticket.id)?.is_some() {
             report.skipped.push(Skipped {
                 ticket: format!("{}#{}", repo.slug, ticket.source_id),
                 reason: "already queued".into(),
@@ -274,6 +287,41 @@ pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
         named_params! { ":id": item_id },
     )?;
     Ok(item)
+}
+
+/// Remove the items `specs` name (see [`resolve_item`]). Every spec is resolved, and checked
+/// for being removable, before anything is deleted, so a typo removes nothing. A failure
+/// while deleting reports what was already removed.
+pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem>> {
+    let items = specs
+        .iter()
+        .map(|s| resolve_item(conn, s))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(busy) = items.iter().find(|i| i.state.is_active()) {
+        return Err(ConductorError::InvalidInput(format!(
+            "{} is {}; cancel its run before removing it from the queue",
+            busy.label(),
+            busy.state
+        )));
+    }
+    let mut removed = Vec::new();
+    for item in items {
+        match remove_item(conn, &item.id) {
+            Ok(i) => removed.push(i),
+            Err(e) => {
+                let done: Vec<String> = removed.iter().map(QueueItem::label).collect();
+                return Err(ConductorError::InvalidInput(format!(
+                    "{e}; removed before the failure: {}",
+                    if done.is_empty() {
+                        "none".to_string()
+                    } else {
+                        done.join(", ")
+                    }
+                )));
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Which side of the anchor [`move_item`] puts the item on.
@@ -450,16 +498,29 @@ pub fn add_resolved(
     let base = base.unwrap_or(&repo.default_branch);
     let workflow = workflow.unwrap_or(DEFAULT_WORKFLOW);
     let mut skipped = Vec::new();
+    let mut lookup_failed = Vec::new();
     let mut to_add = Vec::new();
     for ticket in tickets {
         if ticket.source_type == "github" {
-            // A failed lookup doesn't block the add: the item is only queued, not run.
-            if let Ok(Some(pr)) = lookup.merged_pr_into(repo, &ticket.source_id, base) {
-                skipped.push(Skipped {
-                    ticket: format!("{}#{}", repo.slug, ticket.source_id),
-                    reason: format!("merged PR #{pr} into {base}"),
-                });
-                continue;
+            let label = format!("{}#{}", repo.slug, ticket.source_id);
+            // A failed lookup doesn't block the add (the item is only queued, not run), but
+            // it is reported: the merged-PR check never ran for this ticket.
+            match lookup.merged_pr_into(repo, &ticket.source_id, base) {
+                Ok(Some(pr)) => {
+                    skipped.push(Skipped {
+                        ticket: label,
+                        reason: format!("merged PR #{pr} into {base}"),
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!("merged-PR check for {label} failed: {e}");
+                    lookup_failed.push(Skipped {
+                        ticket: label,
+                        reason: format!("merged-PR check failed: {e}"),
+                    });
+                }
             }
         }
         to_add.push(ticket.clone());
@@ -467,6 +528,7 @@ pub fn add_resolved(
     let mut report = add_items(conn, repo, &to_add, base, workflow)?;
     skipped.extend(report.skipped);
     report.skipped = skipped;
+    report.lookup_failed = lookup_failed;
     Ok(report)
 }
 
