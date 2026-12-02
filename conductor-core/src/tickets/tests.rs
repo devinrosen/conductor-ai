@@ -1215,6 +1215,7 @@ fn make_ticket_with_body(source_id: &str, title: &str, body: &str) -> TicketInpu
         blocked_by: vec![],
         children: vec![],
         parent: None,
+        github_deps: None,
     }
 }
 
@@ -3158,4 +3159,188 @@ fn test_mark_worktrees_for_closed_tickets_fires_worktree_removed() {
         assert!(wt1.contains(want), "missing {want:?} in {wt1}");
     }
     assert!(event_for("wt-wt2").contains("RUNKON_NOTIFY_FIELD_BASE_BRANCH=release/1\n"));
+}
+
+// -----------------------------------------------------------------------
+// GitHub-sourced dependency edges (#3522)
+// -----------------------------------------------------------------------
+
+mod github_deps_upsert {
+    use super::*;
+    use crate::github_deps::{parse_body, DepRef, GithubDeps};
+
+    fn gh_ticket(n: &str, body: &str, relation: Option<Vec<DepRef>>) -> TicketInput {
+        let (header, refs) = parse_body(body);
+        TicketInput {
+            body: body.to_string(),
+            github_deps: Some(GithubDeps {
+                header,
+                body: refs,
+                relation,
+            }),
+            ..make_ticket(n, &format!("Issue {n}"))
+        }
+    }
+
+    fn rel(n: u64) -> DepRef {
+        DepRef::Issue {
+            repo: None,
+            number: n,
+        }
+    }
+
+    /// `(blocker source_id, origin)` pairs for a ticket, sorted by source id.
+    fn blockers(conn: &Connection, source_id: &str) -> Vec<(String, String)> {
+        let syncer = TicketSyncer::new(conn);
+        let t = syncer.get_by_source_id("r1", source_id).unwrap();
+        syncer
+            .get_blocker_origins(&t.id)
+            .unwrap()
+            .into_iter()
+            .map(|(b, o)| (b.source_id, o))
+            .collect()
+    }
+
+    fn pair(id: &str, origin: &str) -> (String, String) {
+        (id.to_string(), origin.to_string())
+    }
+
+    #[test]
+    fn relation_edge_is_recorded_and_replaced() {
+        let conn = setup_db();
+        let syncer = TicketSyncer::new(&conn);
+        let batch = |rel_v| {
+            vec![
+                make_ticket("1", "one"),
+                gh_ticket("2", "", Some(rel_v)),
+            ]
+        };
+        syncer.upsert_tickets("r1", &batch(vec![rel(1)])).unwrap();
+        assert_eq!(blockers(&conn, "2"), vec![pair("1", "github_relation")]);
+
+        // A failed fetch (None) keeps the stored edge.
+        let kept = vec![make_ticket("1", "one"), gh_ticket("2", "", None)];
+        syncer.upsert_tickets("r1", &kept).unwrap();
+        assert_eq!(blockers(&conn, "2"), vec![pair("1", "github_relation")]);
+
+        // GitHub saying "none" removes it.
+        syncer.upsert_tickets("r1", &batch(vec![])).unwrap();
+        assert!(blockers(&conn, "2").is_empty());
+    }
+
+    #[test]
+    fn body_part_and_issue_references_resolve() {
+        let conn = setup_db();
+        let syncer = TicketSyncer::new(&conn);
+        let closed_part1 = TicketInput {
+            state: "closed".to_string(),
+            ..gh_ticket("10", "Part 1/4 of #3146 (design).", Some(vec![]))
+        };
+        let part2 = gh_ticket(
+            "11",
+            "Part 2/4 of #3146. Depends on part 1; Blocked by #20.",
+            Some(vec![]),
+        );
+        let batch = vec![closed_part1, part2, make_ticket("20", "twenty")];
+        syncer.upsert_tickets("r1", &batch).unwrap();
+        assert_eq!(
+            blockers(&conn, "11"),
+            vec![pair("10", "github_body"), pair("20", "github_body")]
+        );
+
+        // Removing the line removes the edges.
+        let edited = vec![
+            gh_ticket("11", "Part 2/4 of #3146.", Some(vec![])),
+            make_ticket("20", "twenty"),
+        ];
+        syncer.upsert_tickets("r1", &edited).unwrap();
+        assert!(blockers(&conn, "11").is_empty());
+    }
+
+    #[test]
+    fn declared_edges_survive_and_take_over() {
+        let conn = setup_db();
+        let syncer = TicketSyncer::new(&conn);
+        let declared = TicketInput {
+            blocked_by: vec!["1".to_string()],
+            ..make_ticket("2", "two")
+        };
+        syncer
+            .upsert_tickets("r1", &[make_ticket("1", "one"), make_ticket("3", "three"), declared])
+            .unwrap();
+        assert_eq!(blockers(&conn, "2"), vec![pair("1", "declared")]);
+
+        // A GitHub pass naming the same blocker never downgrades the declared edge, and
+        // dropping the GitHub line later leaves it.
+        let with_line = gh_ticket("2", "Depends on #1; Blocked by #3.", Some(vec![]));
+        syncer.upsert_tickets("r1", &[with_line]).unwrap();
+        assert_eq!(
+            blockers(&conn, "2"),
+            vec![pair("1", "declared"), pair("3", "github_body")]
+        );
+        syncer
+            .upsert_tickets("r1", &[gh_ticket("2", "", Some(vec![]))])
+            .unwrap();
+        assert_eq!(blockers(&conn, "2"), vec![pair("1", "declared")]);
+
+        // A manual upsert with blocked_by doesn't wipe GitHub edges.
+        syncer
+            .upsert_tickets("r1", &[gh_ticket("2", "Blocked by #3.", Some(vec![]))])
+            .unwrap();
+        let manual = TicketInput {
+            blocked_by: vec!["1".to_string()],
+            ..make_ticket("2", "two")
+        };
+        syncer.upsert_tickets("r1", &[manual]).unwrap();
+        assert_eq!(
+            blockers(&conn, "2"),
+            vec![pair("1", "declared"), pair("3", "github_body")]
+        );
+    }
+
+    #[test]
+    fn cross_repo_reference_needs_a_registered_repo_and_self_edges_are_skipped() {
+        let conn = setup_db();
+        crate::test_helpers::insert_test_repo(&conn, "r2", "lib", "/tmp/lib");
+        conn.execute(
+            "UPDATE repos SET remote_url = 'https://github.com/other/lib.git' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+        let syncer = TicketSyncer::new(&conn);
+        syncer
+            .upsert_tickets("r2", &[make_ticket("7", "lib seven")])
+            .unwrap();
+        let body = "Depends on other/lib#7; Blocked by nobody/unknown#1. Depends on #2.";
+        syncer
+            .upsert_tickets("r1", &[gh_ticket("2", body, Some(vec![rel(2)]))])
+            .unwrap();
+        let t = syncer.get_by_source_id("r1", "2").unwrap();
+        let got = syncer.get_blocker_origins(&t.id).unwrap();
+        assert_eq!(got.len(), 1, "only the registered repo's ticket: {got:?}");
+        assert_eq!(got[0].0.repo_id, "r2");
+        assert_eq!(got[0].1, "github_body");
+    }
+
+    #[test]
+    fn jira_declared_edge_on_another_ticket_is_untouched() {
+        let conn = setup_db();
+        let syncer = TicketSyncer::new(&conn);
+        let jira = |id: &str, blocked: &[&str]| TicketInput {
+            source_type: "jira".to_string(),
+            blocked_by: blocked.iter().map(|s| s.to_string()).collect(),
+            ..make_ticket(id, id)
+        };
+        syncer
+            .upsert_tickets("r1", &[jira("J-1", &[]), jira("J-2", &["J-1"])])
+            .unwrap();
+        syncer
+            .upsert_tickets(
+                "r1",
+                &[make_ticket("1", "one"), gh_ticket("2", "Depends on #1", Some(vec![]))],
+            )
+            .unwrap();
+        let j2 = syncer.get_by_source_id("r1", "J-2").unwrap();
+        assert_eq!(syncer.get_blocker_origins(&j2.id).unwrap().len(), 1);
+    }
 }

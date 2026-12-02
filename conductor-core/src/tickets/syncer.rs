@@ -65,6 +65,144 @@ fn resolve_dep_ticket_id(
     }
 }
 
+/// Find the registered repo whose remote is `owner/name` (case-insensitive).
+fn find_repo_by_remote(
+    tx: &rusqlite::Transaction<'_>,
+    owner: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let mut stmt = tx.prepare("SELECT id, remote_url FROM repos")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>("id")?, row.get::<_, String>("remote_url")?))
+    })?;
+    for row in rows {
+        let (id, remote) = row?;
+        if let Some((o, n)) = crate::github::parse_github_remote(&remote) {
+            if o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name) {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn github_ticket_id(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    number: u64,
+) -> Result<Option<String>> {
+    match tx.query_row(
+        "SELECT id FROM tickets WHERE repo_id = :repo_id AND source_type = 'github' AND source_id = :source_id",
+        named_params! { ":repo_id": repo_id, ":source_id": number.to_string() },
+        |row| row.get("id"),
+    ) {
+        Ok(id) => Ok(Some(id)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Resolve a GitHub dependency reference to the internal id of the blocking ticket, or
+/// `None` (after a warning) when it can't be resolved: an unregistered repo, a ticket
+/// that was never synced, or a part with no header or no matching sibling.
+fn resolve_github_ref(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    owner_source_id: &str,
+    header: Option<&crate::github_deps::PartHeader>,
+    dep: &crate::github_deps::DepRef,
+) -> Result<Option<String>> {
+    use crate::github_deps::DepRef;
+    match dep {
+        DepRef::Issue { repo, number } => {
+            let target_repo = match repo {
+                None => repo_id.to_string(),
+                Some((o, n)) => match find_repo_by_remote(tx, o, n)? {
+                    Some(id) => id,
+                    None => {
+                        warn!(
+                            "ticket #{owner_source_id}: dependency {o}/{n}#{number} is in an unregistered repo, skipping"
+                        );
+                        return Ok(None);
+                    }
+                },
+            };
+            let id = github_ticket_id(tx, &target_repo, *number)?;
+            if id.is_none() {
+                warn!("ticket #{owner_source_id}: dependency #{number} not found, skipping");
+            }
+            Ok(id)
+        }
+        DepRef::Part { part } => {
+            let Some(h) = header else {
+                warn!(
+                    "ticket #{owner_source_id}: 'part {part}' dependency but no 'Part k/M of #U' header, skipping"
+                );
+                return Ok(None);
+            };
+            let umbrella_repo = match &h.umbrella_repo {
+                None => repo_id.to_string(),
+                Some((o, n)) => match find_repo_by_remote(tx, o, n)? {
+                    Some(id) => id,
+                    None => {
+                        warn!(
+                            "ticket #{owner_source_id}: umbrella {o}/{n}#{} is in an unregistered repo, skipping",
+                            h.umbrella
+                        );
+                        return Ok(None);
+                    }
+                },
+            };
+            let pattern = format!("%Part {part}/%#{}%", h.umbrella);
+            let mut stmt = tx.prepare(
+                "SELECT id, source_id, body FROM tickets
+                 WHERE repo_id = :repo_id AND source_type = 'github' AND body LIKE :pattern
+                 ORDER BY CAST(source_id AS INTEGER)",
+            )?;
+            let rows = stmt.query_map(
+                named_params! { ":repo_id": umbrella_repo, ":pattern": pattern },
+                |row| {
+                    Ok((
+                        row.get::<_, String>("id")?,
+                        row.get::<_, String>("source_id")?,
+                        row.get::<_, String>("body")?,
+                    ))
+                },
+            )?;
+            let mut matches = Vec::new();
+            for row in rows {
+                let (id, source_id, body) = row?;
+                let same = crate::github_deps::parse_body(&body).0.is_some_and(|c| {
+                    c.part == *part
+                        && c.umbrella == h.umbrella
+                        && c.umbrella_repo == h.umbrella_repo
+                });
+                if same {
+                    matches.push((id, source_id));
+                }
+            }
+            if matches.len() > 1 {
+                warn!(
+                    "ticket #{owner_source_id}: {} tickets claim 'Part {part}/ of #{}'; using #{}",
+                    matches.len(),
+                    h.umbrella,
+                    matches[0].1
+                );
+            }
+            match matches.into_iter().next() {
+                Some((id, _)) => Ok(Some(id)),
+                None => {
+                    warn!(
+                        "ticket #{owner_source_id}: no sibling 'Part {part}/ of #{}' found, skipping",
+                        h.umbrella
+                    );
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
 impl<'a> TicketSyncer<'a> {
     pub fn new(conn: &'a Connection) -> Self {
         Self {
@@ -196,7 +334,7 @@ impl<'a> TicketSyncer<'a> {
             // `parent` does not accidentally wipe existing `blocked_by` or `children`.
             if !ticket.blocked_by.is_empty() {
                 tx.execute(
-                    "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks'",
+                    "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'declared'",
                     named_params! { ":ticket_id": ticket_id },
                 )?;
             }
@@ -220,7 +358,8 @@ impl<'a> TicketSyncer<'a> {
                 )?;
                 if let Some(id) = blocker_id {
                     tx.execute(
-                        "INSERT OR IGNORE INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) VALUES (:from_id, :to_id, 'blocks')",
+                        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type, origin) VALUES (:from_id, :to_id, 'blocks', 'declared')
+                         ON CONFLICT(from_ticket_id, to_ticket_id, dep_type) DO UPDATE SET origin = 'declared'",
                         named_params! { ":from_id": id, ":to_id": ticket_id },
                     )?;
                 }
@@ -267,6 +406,45 @@ impl<'a> TicketSyncer<'a> {
                         named_params! { ":from_id": id, ":to_id": ticket_id },
                     )?;
                 }
+            }
+        }
+
+        // Third pass: GitHub-sourced `blocks` edges (#3522). Only the GitHub origins of
+        // each synced issue are replaced, so declared edges (Jira, Vantage,
+        // `conductor_upsert_ticket`) survive.
+        for (ticket, ticket_id) in &ticket_ids {
+            let Some(deps) = &ticket.github_deps else {
+                continue;
+            };
+            tx.execute(
+                "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'github_body'",
+                named_params! { ":ticket_id": ticket_id },
+            )?;
+            // `relation: None` means the GraphQL fetch failed: keep the previous edges.
+            if deps.relation.is_some() {
+                tx.execute(
+                    "DELETE FROM ticket_dependencies WHERE to_ticket_id = :ticket_id AND dep_type = 'blocks' AND origin = 'github_relation'",
+                    named_params! { ":ticket_id": ticket_id },
+                )?;
+            }
+            let relation = deps.relation.iter().flatten().map(|r| (r, "github_relation"));
+            let body = deps.body.iter().map(|r| (r, "github_body"));
+            for (dep, origin) in relation.chain(body) {
+                let Some(blocker_id) =
+                    resolve_github_ref(&tx, repo_id, &ticket.source_id, deps.header.as_ref(), dep)?
+                else {
+                    continue;
+                };
+                if &blocker_id == ticket_id {
+                    continue;
+                }
+                // DO NOTHING: a declared edge is never downgraded, and the relation
+                // (written first) wins over a body line naming the same blocker.
+                tx.execute(
+                    "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type, origin) VALUES (:from_id, :to_id, 'blocks', :origin)
+                     ON CONFLICT(from_ticket_id, to_ticket_id, dep_type) DO NOTHING",
+                    named_params! { ":from_id": blocker_id, ":to_id": ticket_id, ":origin": origin },
+                )?;
             }
         }
 
@@ -771,6 +949,22 @@ impl<'a> TicketSyncer<'a> {
             parent,
             children,
         })
+    }
+
+    /// The tickets that block `ticket_id`, each with the origin of its edge
+    /// (`declared`, `github_relation` or `github_body`), ordered by source id.
+    pub fn get_blocker_origins(&self, ticket_id: &str) -> Result<Vec<(Ticket, String)>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {TICKET_COLS}, d.origin AS dep_origin FROM tickets t
+             JOIN ticket_dependencies d ON d.from_ticket_id = t.id
+             WHERE d.to_ticket_id = :ticket_id AND d.dep_type = 'blocks'
+             ORDER BY CAST(t.source_id AS INTEGER), t.source_id"
+        ))?;
+        let rows = stmt.query_map(named_params! { ":ticket_id": ticket_id }, |row| {
+            Ok((map_ticket_row(row)?, row.get::<_, String>("dep_origin")?))
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
     }
 
     /// Batch-loads dependencies for tickets belonging to a single repo.

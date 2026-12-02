@@ -1624,6 +1624,7 @@ mod tests {
             blocked_by: vec![],
             children: vec![],
             parent: None,
+            github_deps: None,
         };
 
         let action = sync_repo(&syncer, "r1", "test-repo", "github", || Ok(vec![ticket]));
@@ -1674,6 +1675,7 @@ mod tests {
             blocked_by: vec![],
             children: vec![],
             parent: None,
+            github_deps: None,
         };
 
         let action = sync_repo(&syncer, "nonexistent-repo", "test-repo", "github", || {

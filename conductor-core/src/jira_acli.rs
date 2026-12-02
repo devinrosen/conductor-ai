@@ -178,6 +178,7 @@ fn parse_jira_issues(json_str: &str, base_url: &str) -> Result<Vec<TicketInput>>
                 blocked_by: vec![],
                 children: vec![],
                 parent: None,
+                github_deps: None,
             }
         })
         .collect();

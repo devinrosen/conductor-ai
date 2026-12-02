@@ -195,6 +195,7 @@ pub(super) fn tool_upsert_ticket(
         blocked_by,
         children,
         parent,
+        github_deps: None,
     };
 
     let syncer = TicketSyncer::new(conn);
@@ -457,6 +458,7 @@ mod tests {
             blocked_by: vec![],
             children: vec![],
             parent: None,
+            github_deps: None,
         };
         let syncer = TicketSyncer::new(&conn);
         syncer.sync_and_close_tickets(&repo.id, "github", &[ticket]);

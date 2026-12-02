@@ -136,6 +136,8 @@ pub struct WaitingOn {
     pub base_branch: String,
     /// `not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked.
     pub reason: String,
+    /// Where the dependency edge came from: `declared`, `github_relation` or `github_body`.
+    pub origin: String,
 }
 
 /// Whether an item can start, and what it waits on if not.
@@ -159,6 +161,7 @@ struct Blocker {
     source_id: String,
     title: String,
     state: String,
+    origin: String,
 }
 
 /// The branch a blocker's PR must merge into: the blocker's own queue item's base, else the
@@ -187,7 +190,7 @@ pub fn evaluate(
 ) -> Result<Readiness> {
     let blockers = query_collect(
         conn,
-        "SELECT t.id, t.repo_id, t.source_type, t.source_id, t.title, t.state \
+        "SELECT t.id, t.repo_id, t.source_type, t.source_id, t.title, t.state, d.origin \
          FROM ticket_dependencies d JOIN tickets t ON t.id = d.from_ticket_id \
          WHERE d.to_ticket_id = :t AND d.dep_type = 'blocks' \
          ORDER BY t.repo_id, t.source_id",
@@ -200,6 +203,7 @@ pub fn evaluate(
                 source_id: r.get("source_id")?,
                 title: r.get("title")?,
                 state: r.get("state")?,
+                origin: r.get("origin")?,
             })
         },
     )?;
@@ -231,6 +235,7 @@ pub fn evaluate(
             title: blocker.title.clone(),
             base_branch: base,
             reason,
+            origin: blocker.origin.clone(),
         });
     }
     Ok(Readiness {

@@ -489,6 +489,7 @@ fn parse_vantage_deliverable(d: &serde_json::Value) -> TicketInput {
         blocked_by,
         children,
         parent: None,
+        github_deps: None,
     }
 }
 

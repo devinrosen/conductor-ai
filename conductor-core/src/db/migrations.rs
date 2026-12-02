@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 93;
+pub const LATEST_SCHEMA_VERSION: u32 = 94;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1479,6 +1479,19 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch(include_str!("migrations/093_queue_items.sql"))?;
         }
         bump_version(conn, 93)?;
+    }
+
+    // 094: ticket_dependencies.origin — which source wrote each edge (#3522).
+    if version < 94 {
+        if conn
+            .prepare("SELECT origin FROM ticket_dependencies LIMIT 0")
+            .is_err()
+        {
+            conn.execute_batch(include_str!(
+                "migrations/094_ticket_dependency_origin.sql"
+            ))?;
+        }
+        bump_version(conn, 94)?;
     }
 
     Ok(())
@@ -3529,5 +3542,51 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("093 must tolerate an existing table");
+    }
+    #[test]
+    fn test_migration_094_adds_ticket_dependency_origin() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        const { assert!(LATEST_SCHEMA_VERSION >= 94) };
+        conn.execute_batch(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+               VALUES ('r1', 'r', '/tmp/r', 'https://github.com/o/r.git', '/tmp/w', 't');
+             INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, \
+               url, synced_at, raw_json) \
+               VALUES ('t1', 'r1', 'github', '1', 'one', '', 'open', '[]', '', 't', '{}'),
+                      ('t2', 'r1', 'github', '2', 'two', '', 'open', '[]', '', 't', '{}');
+             INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
+               VALUES ('t1', 't2', 'blocks');",
+        )
+        .unwrap();
+        let origin: String = conn
+            .query_row(
+                "SELECT origin FROM ticket_dependencies WHERE from_ticket_id = 't1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, "declared");
+        assert!(
+            conn.execute(
+                "UPDATE ticket_dependencies SET origin = 'bogus' WHERE from_ticket_id = 't1'",
+                [],
+            )
+            .is_err(),
+            "origin CHECK must reject an unknown value"
+        );
+        conn.execute(
+            "UPDATE ticket_dependencies SET origin = 'github_body' WHERE from_ticket_id = 't1'",
+            [],
+        )
+        .unwrap();
+
+        // A re-run tolerates the existing column.
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '93' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("094 must tolerate an existing column");
     }
 }

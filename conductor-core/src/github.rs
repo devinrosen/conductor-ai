@@ -33,7 +33,7 @@ pub(crate) fn build_gh_cmd(args: &[&str], token: Option<&str>) -> Command {
 /// Run `gh` with the given arguments and an optional explicit token.
 /// When `token` is `Some`, the `GH_TOKEN` env var is set so that
 /// `gh` authenticates as that identity (e.g. a GitHub App installation).
-fn run_gh_with_token(args: &[&str], token: Option<&str>) -> Result<Output> {
+pub(crate) fn run_gh_with_token(args: &[&str], token: Option<&str>) -> Result<Output> {
     let output = build_gh_cmd(args, token)
         .output()
         .map_err(|e| ConductorError::TicketSync(format!("failed to run gh: {e}")))?;
@@ -294,6 +294,7 @@ fn build_ticket_input(issue: &serde_json::Value, url: &str) -> Result<TicketInpu
         blocked_by: vec![],
         children: vec![],
         parent: None,
+        github_deps: None,
     })
 }
 
@@ -329,7 +330,7 @@ pub fn sync_github_issues(
     let issues: Vec<serde_json::Value> = serde_json::from_str(&json_str)
         .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh output: {e}")))?;
 
-    let tickets = issues
+    let mut tickets = issues
         .into_iter()
         .map(|issue| {
             // `gh issue list --json url` returns the HTML URL directly.
@@ -338,6 +339,7 @@ pub fn sync_github_issues(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    crate::github_deps::attach_github_deps(owner, repo, &mut tickets, token);
     Ok(tickets)
 }
 
@@ -379,7 +381,7 @@ pub fn fetch_milestone_issues(
         all_issues.extend(page);
     }
 
-    let tickets = all_issues
+    let mut tickets = all_issues
         .into_iter()
         // The REST issues endpoint also returns pull requests; they carry a `pull_request` key.
         .filter(|issue| issue.get("pull_request").is_none())
@@ -391,6 +393,7 @@ pub fn fetch_milestone_issues(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    crate::github_deps::attach_github_deps(owner, repo, &mut tickets, token);
     Ok(tickets)
 }
 
@@ -442,7 +445,7 @@ pub fn fetch_github_issue(
         "closed".to_string()
     };
 
-    Ok(TicketInput {
+    let mut tickets = vec![TicketInput {
         source_type: "github".to_string(),
         source_id: number.to_string(),
         title: issue["title"].as_str().unwrap_or("").to_string(),
@@ -457,7 +460,10 @@ pub fn fetch_github_issue(
         blocked_by: vec![],
         children: vec![],
         parent: None,
-    })
+        github_deps: None,
+    }];
+    crate::github_deps::attach_github_deps(owner, repo, &mut tickets, token);
+    Ok(tickets.remove(0))
 }
 
 /// Trim a requested milestone title; a blank or whitespace-only title counts as absent.

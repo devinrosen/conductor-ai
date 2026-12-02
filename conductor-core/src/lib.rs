@@ -41,6 +41,7 @@ pub mod error;
 pub(crate) mod git;
 pub mod github;
 pub mod github_app;
+pub mod github_deps;
 pub(crate) mod graph;
 pub mod hooks;
 pub mod infer;

@@ -338,6 +338,7 @@ pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {
         blocked_by: vec![],
         children: vec![],
         parent: None,
+        github_deps: None,
     }
 }
 

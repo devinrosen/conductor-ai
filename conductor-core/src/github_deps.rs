@@ -1,0 +1,427 @@
+//! Issue dependencies for GitHub tickets (#3522).
+//!
+//! Two sources feed the milestone queue's readiness check:
+//!
+//! 1. GitHub's native `blockedBy` relation, fetched with one batched GraphQL query
+//!    per 50 issues.
+//! 2. `Depends on` / `Blocked by` clauses in the issue body, where `part k` resolves
+//!    through the sibling sub-ticket whose header reads `Part k/M of #U`.
+//!
+//! This module parses and fetches. Resolving a reference to a ticket row needs the
+//! database, so that lives in `tickets::syncer`.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
+
+use crate::error::{ConductorError, Result};
+use crate::github::run_gh_with_token;
+use crate::tickets::TicketInput;
+
+/// Issues per GraphQL query.
+const GRAPHQL_CHUNK: usize = 50;
+
+/// `(owner, repo)` of a GitHub repository.
+pub type RepoRef = (String, String);
+
+/// A reference to the issue that blocks another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepRef {
+    /// `#N` (same repo, `repo: None`) or `owner/repo#N`.
+    Issue { repo: Option<RepoRef>, number: u64 },
+    /// `part k`, resolved through the issue's own [`PartHeader`].
+    Part { part: u32 },
+}
+
+/// The `Part k/M of #U` header of a sub-ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartHeader {
+    pub umbrella_repo: Option<RepoRef>,
+    pub umbrella: u64,
+    pub part: u32,
+    pub of: u32,
+}
+
+/// Dependencies collected for one GitHub issue, resolved during upsert.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GithubDeps {
+    pub header: Option<PartHeader>,
+    /// Refs from `Depends on` / `Blocked by` clauses in the body.
+    pub body: Vec<DepRef>,
+    /// Refs from GitHub's `blockedBy`. `None` means the fetch failed, so the sync keeps
+    /// the `github_relation` edges stored before; `Some(vec![])` means there are none.
+    pub relation: Option<Vec<DepRef>>,
+}
+
+static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bPart\s+(\d+)\s*/\s*(\d+)\s+of\s+(?:([\w.-]+)/([\w.-]+))?#(\d+)").unwrap()
+});
+static CLAUSE_START_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Depends on|Blocked by").unwrap());
+static ISSUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:([\w.-]+)/([\w.-]+))?#(\d+)").unwrap());
+static PART_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bparts?\s+(\d+)(?:\s*(?:–|—|-|to|and)\s*(\d+))?").unwrap()
+});
+static PAREN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
+static CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`]*`").unwrap());
+
+/// Remove fenced code blocks, blockquote lines and inline code spans, so that a ticket
+/// quoting `Depends on #N` doesn't create an edge.
+fn strip_code_and_quotes(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut fence: Option<&str> = None;
+    for line in body.lines() {
+        let t = line.trim_start();
+        if let Some(marker) = fence {
+            if t.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            fence = Some("```");
+            continue;
+        }
+        if t.starts_with("~~~") {
+            fence = Some("~~~");
+            continue;
+        }
+        if t.starts_with('>') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    CODE_SPAN_RE.replace_all(&out, "").into_owned()
+}
+
+fn repo_ref(owner: Option<regex_lite::Match<'_>>, name: Option<regex_lite::Match<'_>>) -> Option<RepoRef> {
+    match (owner, name) {
+        (Some(o), Some(n)) => Some((o.as_str().to_string(), n.as_str().to_string())),
+        _ => None,
+    }
+}
+
+/// The text of a clause: up to the first `;`, newline, or `.` followed by whitespace or
+/// the end of the text.
+fn clause_text(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b';' | b'\n' => return &rest[..i],
+            b'.' => {
+                if bytes.get(i + 1).is_none_or(|n| n.is_ascii_whitespace()) {
+                    return &rest[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    rest
+}
+
+/// Parse an issue body into its `Part k/M of #U` header and the refs named by its
+/// `Depends on` / `Blocked by` clauses, in first-seen order without duplicates.
+///
+/// Clauses must start with the capitalised phrase (the sentence-start convention the
+/// tickets use), so prose like "depends on whether…" doesn't match. A missed edge in odd
+/// prose is preferred to an invented one, because a false edge stalls the queue.
+pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
+    let text = strip_code_and_quotes(body);
+
+    let header = HEADER_RE.captures(&text).and_then(|c| {
+        Some(PartHeader {
+            umbrella_repo: repo_ref(c.get(3), c.get(4)),
+            umbrella: c[5].parse().ok()?,
+            part: c[1].parse().ok()?,
+            of: c[2].parse().ok()?,
+        })
+    });
+    let part_cap = header.as_ref().map_or(50, |h| h.of.clamp(1, 50));
+
+    let mut refs: Vec<DepRef> = Vec::new();
+    let mut push = |r: DepRef| {
+        if !refs.contains(&r) {
+            refs.push(r);
+        }
+    };
+    for m in CLAUSE_START_RE.find_iter(&text) {
+        let clause = clause_text(&text[m.end()..]);
+        let clause = PAREN_RE.replace_all(clause, "");
+
+        let mut found: Vec<(usize, DepRef)> = Vec::new();
+        for c in ISSUE_RE.captures_iter(&clause) {
+            if let Ok(number) = c[3].parse::<u64>() {
+                found.push((
+                    c.get(0).map_or(0, |m| m.start()),
+                    DepRef::Issue {
+                        repo: repo_ref(c.get(1), c.get(2)),
+                        number,
+                    },
+                ));
+            }
+        }
+        for c in PART_RE.captures_iter(&clause) {
+            let at = c.get(0).map_or(0, |m| m.start());
+            let Ok(start) = c[1].parse::<u32>() else {
+                continue;
+            };
+            let end = c
+                .get(2)
+                .and_then(|e| e.as_str().parse::<u32>().ok())
+                .filter(|e| *e >= start)
+                .unwrap_or(start)
+                .min(part_cap.max(start));
+            for part in start..=end {
+                found.push((at, DepRef::Part { part }));
+            }
+        }
+        found.sort_by_key(|(at, _)| *at);
+        for (_, r) in found {
+            push(r);
+        }
+    }
+    (header, refs)
+}
+
+/// Build one GraphQL query fetching `blockedBy` for each issue number, as aliased
+/// `issue(number:)` fields (`i<N>`).
+pub fn build_blocked_by_query(owner: &str, repo: &str, numbers: &[u64]) -> String {
+    let fields: String = numbers
+        .iter()
+        .map(|n| {
+            format!(
+                "i{n}: issue(number:{n}) {{ blockedBy(first:50) {{ nodes {{ number repository {{ owner {{ login }} name }} }} }} }} "
+            )
+        })
+        .collect();
+    format!(
+        "query {{ repository(owner:{owner:?}, name:{repo:?}) {{ {fields}}} }}"
+    )
+}
+
+/// Parse the response to [`build_blocked_by_query`] into blockers per issue number. A
+/// null issue or a missing `blockedBy` maps to an empty list; a node in the same repo
+/// maps to `repo: None`.
+pub fn parse_blocked_by_response(
+    json: &serde_json::Value,
+    owner: &str,
+    repo: &str,
+    numbers: &[u64],
+) -> Result<HashMap<u64, Vec<DepRef>>> {
+    let repo_obj = json
+        .pointer("/data/repository")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| {
+            let detail = json
+                .get("errors")
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no data.repository".to_string());
+            ConductorError::TicketSync(format!("GraphQL blockedBy response: {detail}"))
+        })?;
+    let mut out = HashMap::new();
+    for &n in numbers {
+        let nodes = repo_obj
+            .get(format!("i{n}"))
+            .and_then(|i| i.pointer("/blockedBy/nodes"))
+            .and_then(|v| v.as_array());
+        let refs = nodes
+            .into_iter()
+            .flatten()
+            .filter_map(|node| {
+                let number = node.get("number")?.as_u64()?;
+                let n_owner = node.pointer("/repository/owner/login").and_then(|v| v.as_str());
+                let n_repo = node.pointer("/repository/name").and_then(|v| v.as_str());
+                let repo_ref = match (n_owner, n_repo) {
+                    (Some(o), Some(r))
+                        if !(o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)) =>
+                    {
+                        Some((o.to_string(), r.to_string()))
+                    }
+                    _ => None,
+                };
+                Some(DepRef::Issue {
+                    repo: repo_ref,
+                    number,
+                })
+            })
+            .collect();
+        out.insert(n, refs);
+    }
+    Ok(out)
+}
+
+/// Fetch the `blockedBy` relation for `numbers`, 50 issues per `gh api graphql` call. A
+/// failed chunk logs a warning and yields `None` for its issues; ticket sync never fails
+/// because of it.
+pub fn fetch_blocked_by(
+    owner: &str,
+    repo: &str,
+    numbers: &[u64],
+    token: Option<&str>,
+) -> HashMap<u64, Option<Vec<DepRef>>> {
+    let mut out = HashMap::new();
+    for chunk in numbers.chunks(GRAPHQL_CHUNK) {
+        let query = build_blocked_by_query(owner, repo, chunk);
+        let result = run_gh_with_token(
+            &["api", "graphql", "-f", &format!("query={query}")],
+            token,
+        )
+        .and_then(|output| {
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).map_err(|e| {
+                ConductorError::TicketSync(format!("failed to parse GraphQL output: {e}"))
+            })
+        })
+        .and_then(|json| parse_blocked_by_response(&json, owner, repo, chunk));
+        match result {
+            Ok(map) => out.extend(map.into_iter().map(|(n, v)| (n, Some(v)))),
+            Err(e) => {
+                tracing::warn!(
+                    "could not fetch blockedBy for {owner}/{repo} ({} issues); keeping stored relation edges: {e}",
+                    chunk.len()
+                );
+                out.extend(chunk.iter().map(|n| (*n, None)));
+            }
+        }
+    }
+    out
+}
+
+/// Parse every ticket's body, fetch the relation in one batch, and set
+/// `github_deps` on each ticket.
+pub fn attach_github_deps(
+    owner: &str,
+    repo: &str,
+    tickets: &mut [TicketInput],
+    token: Option<&str>,
+) {
+    let numbers: Vec<u64> = tickets
+        .iter()
+        .filter_map(|t| t.source_id.parse().ok())
+        .collect();
+    if numbers.is_empty() {
+        return;
+    }
+    let mut relations = fetch_blocked_by(owner, repo, &numbers, token);
+    for t in tickets.iter_mut() {
+        let Ok(n) = t.source_id.parse::<u64>() else {
+            continue;
+        };
+        let (header, body) = parse_body(&t.body);
+        t.github_deps = Some(GithubDeps {
+            header,
+            body,
+            relation: relations.remove(&n).flatten(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn issue(n: u64) -> DepRef {
+        DepRef::Issue {
+            repo: None,
+            number: n,
+        }
+    }
+    fn part(k: u32) -> DepRef {
+        DepRef::Part { part: k }
+    }
+
+    #[test]
+    fn real_bodies_of_the_queue_tickets() {
+        let b3494 = "Part 1/4 of #3146 (design: https://github.com/devinrosen/conductor-ai/issues/3146, rfc).";
+        let (h, refs) = parse_body(b3494);
+        let h = h.unwrap();
+        assert_eq!((h.part, h.of, h.umbrella, h.umbrella_repo), (1, 4, 3146, None));
+        assert!(refs.is_empty());
+
+        let b3495 = "Part 2/4 of #3146 (design: x). Depends on part 1; uses the admission check (#3491) when it exists.";
+        let (h, refs) = parse_body(b3495);
+        assert_eq!(h.unwrap().part, 2);
+        assert_eq!(refs, vec![part(1)]);
+
+        let b3496 = "Part 3/4 of #3146 (x). Depends on part 2, and on #3480 (v&m waits for running checks).";
+        assert_eq!(parse_body(b3496).1, vec![issue(3480), part(2)]);
+
+        let b3497 = "Part 4/4 of #3146 (x). Depends on parts 1–2; uses #3492 for usage-limit failures.";
+        assert_eq!(parse_body(b3497).1, vec![part(1), part(2)]);
+    }
+
+    #[test]
+    fn blocked_by_and_cross_repo() {
+        assert_eq!(parse_body("Blocked by #12").1, vec![issue(12)]);
+        assert_eq!(
+            parse_body("Depends on owner/repo#7").1,
+            vec![DepRef::Issue {
+                repo: Some(("owner".into(), "repo".into())),
+                number: 7
+            }]
+        );
+    }
+
+    #[test]
+    fn part_ranges() {
+        assert_eq!(parse_body("Depends on parts 1-3").1, vec![part(1), part(2), part(3)]);
+        assert_eq!(parse_body("Depends on parts 1–2").1, vec![part(1), part(2)]);
+        // A typo can't expand into a huge range.
+        let (_, refs) = parse_body("Part 2/4 of #1. Depends on parts 1-999");
+        assert_eq!(refs.len(), 4);
+    }
+
+    #[test]
+    fn part_without_header_still_parses() {
+        let (h, refs) = parse_body("Depends on part 1");
+        assert!(h.is_none());
+        assert_eq!(refs, vec![part(1)]);
+    }
+
+    #[test]
+    fn code_quotes_prose_and_parentheticals_are_ignored() {
+        assert!(parse_body("Use `Depends on #9` in the body").1.is_empty());
+        assert!(parse_body("```\nDepends on #9\n```\n").1.is_empty());
+        assert!(parse_body("> Depends on #9\n").1.is_empty());
+        assert!(parse_body("it depends on #9 somehow").1.is_empty());
+        assert_eq!(parse_body("Depends on #1 (see #2)").1, vec![issue(1)]);
+        assert_eq!(parse_body("Depends on #1; uses #3491").1, vec![issue(1)]);
+        assert_eq!(parse_body("Depends on #1 and #1").1, vec![issue(1)]);
+    }
+
+    #[test]
+    fn query_builder() {
+        let q = build_blocked_by_query("o", "r", &[1, 22]);
+        assert!(q.starts_with("query { repository(owner:\"o\", name:\"r\") {"));
+        assert!(q.contains("i1: issue(number:1) { blockedBy(first:50)"));
+        assert!(q.contains("i22: issue(number:22)"));
+    }
+
+    #[test]
+    fn response_parser() {
+        let json = serde_json::json!({"data": {"repository": {
+            "i1": {"blockedBy": {"nodes": [
+                {"number": 5, "repository": {"owner": {"login": "O"}, "name": "R"}},
+                {"number": 6, "repository": {"owner": {"login": "x"}, "name": "y"}}
+            ]}},
+            "i2": null,
+            "i3": {}
+        }}});
+        let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3]).unwrap();
+        assert_eq!(
+            m[&1],
+            vec![
+                issue(5),
+                DepRef::Issue {
+                    repo: Some(("x".into(), "y".into())),
+                    number: 6
+                }
+            ]
+        );
+        assert!(m[&2].is_empty());
+        assert!(m[&3].is_empty());
+        assert!(parse_blocked_by_response(&serde_json::json!({"errors": []}), "o", "r", &[1]).is_err());
+    }
+}

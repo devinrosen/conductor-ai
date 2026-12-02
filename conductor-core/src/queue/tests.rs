@@ -123,6 +123,7 @@ fn dependent_is_ready_only_after_the_blocker_merges_into_its_base() {
     assert_eq!(entries[0].waiting_on[0].source_id, "1");
     assert_eq!(entries[0].waiting_on[0].base_branch, "release/1.0");
     assert_eq!(entries[0].waiting_on[0].reason, "not_merged");
+    assert_eq!(entries[0].waiting_on[0].origin, "declared");
 
     // A PR merged into a different base doesn't count.
     let wrong_base = FakeLookup::default().merged("alpha", "1", "main");

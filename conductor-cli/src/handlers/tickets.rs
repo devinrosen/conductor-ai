@@ -148,8 +148,28 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                     .ok_or_else(|| anyhow::anyhow!("Ticket not found: {id}"))
             })?;
 
+            let blockers = syncer.get_blocker_origins(&ticket.id)?;
             if json || format == "json" {
-                println!("{}", serde_json::to_string_pretty(&ticket)?);
+                let mut value = serde_json::to_value(&ticket)?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "blocked_by".to_string(),
+                        serde_json::Value::Array(
+                            blockers
+                                .iter()
+                                .map(|(b, origin)| {
+                                    serde_json::json!({
+                                        "source_id": b.source_id,
+                                        "title": b.title,
+                                        "state": b.state,
+                                        "origin": origin,
+                                    })
+                                })
+                                .collect(),
+                        ),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("ID:         {}", ticket.id);
                 println!("Source:     {} #{}", ticket.source_type, ticket.source_id);
@@ -175,6 +195,15 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 }
                 if let Some(ref am) = ticket.agent_map {
                     println!("Agent Map:  {am}");
+                }
+                for (b, origin) in &blockers {
+                    println!(
+                        "Blocked by: #{} {} [{}] ({})",
+                        b.source_id,
+                        truncate_str(&b.title, 60),
+                        b.state,
+                        origin
+                    );
                 }
             }
         }
@@ -217,6 +246,7 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 blocked_by: vec![],
                 children: vec![],
                 parent,
+                github_deps: None,
             };
 
             let syncer = TicketSyncer::new(conn);
