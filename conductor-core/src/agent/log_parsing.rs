@@ -167,6 +167,7 @@ pub(crate) fn try_recover_running_from_log_at(
 ) -> Option<AgentRun> {
     let log_path = log_dir.join(format!("{run_id}.log"));
     let log_result = scan_log_for_result_at(&log_path)?;
+    record_log_usage(mgr, run_id, &log_path);
     apply_log_result(
         mgr,
         run_id,
@@ -191,6 +192,7 @@ pub(crate) fn try_recover_from_log_at(
 ) -> Option<AgentRun> {
     let log_path = log_dir.join(format!("{run_id}.log"));
     let log_result = scan_log_for_result_at(&log_path)?;
+    record_log_usage(mgr, run_id, &log_path);
     apply_log_result(
         mgr,
         run_id,
@@ -211,6 +213,20 @@ pub(crate) fn try_recover_from_log_at(
             )
         },
     )
+}
+
+/// Record the log's last usage reading for a recovered run. The 60 s rule in
+/// `usage::record_reading` merges it into a row the live loop already wrote.
+fn record_log_usage(
+    mgr: &super::manager::AgentManager<'_>,
+    run_id: &str,
+    log_path: &std::path::Path,
+) {
+    if let Some(reading) = crate::usage::last_reading_in_log(log_path) {
+        if let Err(e) = crate::usage::record_reading(mgr.conn, Some(run_id), &reading, chrono::Utc::now()) {
+            tracing::warn!("failed to record usage reading for run {run_id} during log recovery: {e}");
+        }
+    }
 }
 
 /// Shared tail of the log-recovery functions: pick the failed or completed writer
@@ -408,7 +424,8 @@ pub fn parse_events_from_value(value: &serde_json::Value) -> Vec<AgentEvent> {
                 }
             }
         }
-        // Skip "rate_limit_event" and other unknown types
+        // Skip other unknown types. "rate_limit_event" is not a display event;
+        // crate::usage parses it into usage readings.
         _ => {}
     }
 
