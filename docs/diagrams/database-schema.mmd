@@ -1,4 +1,4 @@
-%% Updated 2026-11-03 — Entity-relationship diagram for conductor.db (90 migrations)
+%% Updated 2026-12-02 — Entity-relationship diagram for conductor.db (91 migrations)
 erDiagram
 
     _conductor_meta {
@@ -152,6 +152,18 @@ erDiagram
         text raw_json
         text workflow
         text agent_map
+    }
+
+    usage_readings {
+        text id PK
+        text observed_at
+        text agent_run_id FK
+        real five_hour_utilization
+        text five_hour_resets_at
+        real seven_day_utilization
+        text seven_day_resets_at
+        text status
+        text raw
     }
 
     workflow_run_step_fan_out_items {

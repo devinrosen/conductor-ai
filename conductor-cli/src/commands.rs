@@ -47,6 +47,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: McpCommands,
     },
+    /// Show the latest Claude usage-window reading recorded from agent runs
+    Usage {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Development utilities
     Dev {
         #[command(subcommand)]

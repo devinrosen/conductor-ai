@@ -447,6 +447,17 @@ pub(super) fn tool_run_stats(
     }
 }
 
+/// `conductor_usage`: the same JSON as `conductor usage --json`.
+pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
+    let report = conductor_core::usage::usage_report(&conductor.conn, chrono::Utc::now())
+        .map_err(|e| e.to_string())
+        .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
+    match report {
+        Ok(t) => tool_ok(t),
+        Err(e) => tool_err(e),
+    }
+}
+
 /// `conductor_get_review`: a review-pr run's findings, scope, reviewers and posted review.
 pub(super) fn tool_get_review(
     conductor: &Conductor,
@@ -487,6 +498,34 @@ mod tests {
     use super::super::test_helpers::{create_list_run, err_text, make_test_conductor};
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn usage_tool_returns_report_json() {
+        let (_f, conductor) = make_test_conductor();
+        let result = tool_usage(&conductor);
+        let text = serde_json::to_value(&result).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            v["reading"].is_null() && v["age_seconds"].is_null(),
+            "{text}"
+        );
+
+        let r = conductor_core::usage::parse_rate_limit_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796227800}}}}"#,
+        )
+        .unwrap();
+        conductor_core::usage::record_reading(&conductor.conn, None, &r, chrono::Utc::now())
+            .unwrap();
+        let text = serde_json::to_value(tool_usage(&conductor)).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["reading"]["five_hour"]["used_percentage"], 50.0);
+    }
 
     fn run_stats_err(args: serde_json::Value) -> String {
         let (_f, conductor) = make_test_conductor();

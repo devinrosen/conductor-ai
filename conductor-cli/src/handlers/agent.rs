@@ -470,6 +470,17 @@ pub(crate) fn run_agent(
                     continue;
                 };
 
+                // Record usage-window readings here, the one place that sees every
+                // raw claude line once; the parent only sees relayed copies.
+                if let Err(e) = conductor_core::usage::observe_stream_value(
+                    conn,
+                    run_id,
+                    &event,
+                    chrono::Utc::now(),
+                ) {
+                    eprintln!("[conductor] Warning: could not record usage reading: {e}");
+                }
+
                 // Display human-readable activity on stderr
                 print_event_summary(&event);
 
