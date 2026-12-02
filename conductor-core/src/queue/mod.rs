@@ -590,6 +590,7 @@ pub fn status_json(entries: &[StatusEntry]) -> Value {
                     "title": w.title,
                     "base_branch": w.base_branch,
                     "reason": w.reason,
+                    "origin": w.origin,
                 })).collect::<Vec<_>>(),
             })
         })

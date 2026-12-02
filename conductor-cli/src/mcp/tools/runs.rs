@@ -1552,6 +1552,7 @@ mod tests {
                 blocked_by: vec![],
                 children: vec![],
                 parent: None,
+                github_deps: None,
             }],
         );
         let ticket = syncer.get_by_source_id(&repo.id, "777").expect("ticket");

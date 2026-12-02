@@ -52,6 +52,10 @@ pub struct TicketInput {
     /// Resolved and written to ticket_dependencies during upsert.
     /// Setting this replaces any existing parent relationship for this ticket.
     pub parent: Option<String>,
+    /// GitHub-sourced dependency edges, resolved and written during upsert with
+    /// origin `github_relation` / `github_body`. `None` means no opinion: the
+    /// ticket's GitHub-origin edges are left alone.
+    pub github_deps: Option<crate::github_deps::GithubDeps>,
 }
 
 pub(super) const VALID_TICKET_STATES: &[&str] = &["open", "in_progress", "closed"];

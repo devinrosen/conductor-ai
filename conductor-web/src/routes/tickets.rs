@@ -274,6 +274,7 @@ mod tests {
                 blocked_by: vec![],
                 children: vec![],
                 parent: None,
+                github_deps: None,
             },
             TicketInput {
                 source_type: "github".to_string(),
@@ -290,6 +291,7 @@ mod tests {
                 blocked_by: vec![],
                 children: vec![],
                 parent: None,
+                github_deps: None,
             },
         ];
         syncer.upsert_tickets("r1", &tickets).unwrap();

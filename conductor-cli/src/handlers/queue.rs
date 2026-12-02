@@ -124,7 +124,15 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
                     } else {
                         format!(" [{}]", w.reason)
                     };
-                    format!("{}#{} ({}){note}", w.repo_slug, w.source_id, w.base_branch)
+                    let origin = match w.origin.as_str() {
+                        "github_body" => " (body)",
+                        "github_relation" => " (gh)",
+                        _ => "",
+                    };
+                    format!(
+                        "{}#{}{origin} ({}){note}",
+                        w.repo_slug, w.source_id, w.base_branch
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
