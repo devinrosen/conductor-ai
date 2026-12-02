@@ -78,15 +78,19 @@ pub struct RunCost {
 }
 
 /// Finished runs with a recorded cost that ended around or after `since`.
-/// Timestamps are parsed here; rows that don't parse are skipped.
+/// Timestamps are parsed here; rows that don't parse are skipped. A workflow
+/// run's parent agent row is left out (see [`super::counted_agent_run`]): its
+/// steps already carry the same spend.
 pub fn load_run_costs(conn: &Connection, since: DateTime<Utc>) -> Result<Vec<RunCost>> {
     // Coarse SQL bound on the date only (formats differ in their zone suffix);
     // the exact filtering happens on the parsed times.
     let bound = (since - Duration::days(1)).format("%Y-%m-%d").to_string();
-    let mut stmt = conn.prepare(
-        "SELECT started_at, ended_at, cost_usd FROM agent_runs \
-         WHERE cost_usd IS NOT NULL AND ended_at IS NOT NULL AND ended_at >= ?1",
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT a.started_at, a.ended_at, a.cost_usd FROM agent_runs a \
+         WHERE a.cost_usd IS NOT NULL AND a.ended_at IS NOT NULL AND a.ended_at >= ?1 \
+         AND {}",
+        super::counted_agent_run("a")
+    ))?;
     let rows = stmt.query_map([bound], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -296,6 +300,46 @@ mod tests {
         let runs = load_run_costs(&conn, parse_time("2026-12-01T00:00:00Z").unwrap()).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].cost_usd, 2.0);
+    }
+
+    #[test]
+    fn load_run_costs_counts_workflow_cost_once() {
+        let conn = crate::test_helpers::create_test_conn_fk_off();
+        let ins_agent = |id: &str, parent: Option<&str>, c: f64| {
+            conn.execute(
+                "INSERT INTO agent_runs (id, worktree_id, prompt, status, started_at, ended_at, cost_usd, parent_run_id) \
+                 VALUES (?1, 'w', 'p', 'completed', '2026-12-01T10:00:00Z', '2026-12-01T11:00:00Z', ?2, ?3)",
+                rusqlite::params![id, c, parent],
+            )
+            .unwrap();
+        };
+        let ins_wf = |id: &str, parent_wf: Option<&str>, parent_run: &str| {
+            conn.execute(
+                "INSERT INTO workflow_runs (id, workflow_name, status, started_at, parent_run_id, parent_workflow_run_id) \
+                 VALUES (?1, 'wf', 'completed', '2026-12-01T10:00:00Z', ?2, ?3)",
+                rusqlite::params![id, parent_run, parent_wf],
+            )
+            .unwrap();
+        };
+        ins_wf("root", None, "P");
+        ins_wf("child", Some("root"), "C");
+        ins_agent("P", None, 5.0); // tree total
+        ins_agent("C", None, 2.0); // child total
+        ins_agent("s1", Some("P"), 3.0);
+        ins_agent("s2", Some("C"), 2.0);
+        ins_agent("x", None, 1.0); // plain run
+        ins_agent("i", Some("x"), 0.5); // interactive take-over
+        let since = parse_time("2026-12-01T00:00:00Z").unwrap();
+        let runs = load_run_costs(&conn, since).unwrap();
+        let total: f64 = runs.iter().map(|r| r.cost_usd).sum();
+        assert_eq!(runs.len(), 4);
+        assert!((total - 6.5).abs() < 1e-9, "{total}");
+        let span = cost_between(
+            &runs,
+            parse_time("2026-12-01T09:00:00Z").unwrap(),
+            parse_time("2026-12-01T12:00:00Z").unwrap(),
+        );
+        assert!((span - 6.5).abs() < 1e-9, "{span}");
     }
 
     #[test]
