@@ -47,11 +47,14 @@ pub enum Commands {
         #[command(subcommand)]
         command: McpCommands,
     },
-    /// Show the latest Claude usage-window reading recorded from agent runs
+    /// Show the latest Claude usage-window reading recorded from agent runs, with an estimate
     Usage {
         /// Output JSON
         #[arg(long)]
         json: bool,
+        /// Run a minimal Claude probe now and record its reading
+        #[arg(long)]
+        refresh: bool,
     },
     /// Development utilities
     Dev {

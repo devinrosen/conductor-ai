@@ -1808,3 +1808,87 @@ fn notify_events_text_lists_gate_waiting() {
         .stdout(predicate::str::contains("gate.waiting"))
         .stdout(predicate::str::contains("RUNKON_NOTIFY_FIELD_STEP_NAME"));
 }
+
+#[cfg(unix)]
+mod usage_probe {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// A stub `claude` that records its argv and touches a marker, then emits a
+    /// rate_limit_event and a result line.
+    fn stub_claude(bin_dir: &Path, argv_file: &Path) {
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\n\
+             echo '{{\"type\":\"rate_limit_event\",\"rate_limit_info\":{{\"status\":\"allowed\",\"unifiedWindows\":{{\"five_hour\":{{\"utilization\":0.42,\"resetsAt\":4102444800}},\"seven_day\":{{\"utilization\":0.1,\"resetsAt\":4102444800}}}}}}}}'\n\
+             echo '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+            argv_file.display()
+        );
+        let p = bin_dir.join("claude");
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn cmd_with_path(home: &Path, extra: &[&Path]) -> Command {
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, home, extra);
+        cmd
+    }
+
+    #[test]
+    fn refresh_records_a_new_reading() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let argv = bin.path().join("argv.txt");
+        stub_claude(bin.path(), &argv);
+
+        let out = cmd_with_path(home.path(), &[bin.path()])
+            .args(["usage", "--refresh", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["reading"]["five_hour"]["used_percentage"], 42.0);
+        assert_eq!(v["estimate"]["probed"], true);
+
+        let args = std::fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("-p"), "{args}");
+        assert!(args.contains("--model haiku"), "{args}");
+        assert!(args.contains("--tools"), "{args}");
+
+        // The reading was stored: a probe-free read sees it.
+        std::fs::write(home.path().join("config.toml"), "[usage]\nprobe = false\n").unwrap();
+        let out = cmd_with_path(home.path(), &[])
+            .args(["usage", "--json"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["reading"]["five_hour"]["used_percentage"], 42.0);
+    }
+
+    #[test]
+    fn no_probe_when_probe_is_false() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let marker = bin.path().join("ran.txt");
+        stub_claude(bin.path(), &marker);
+        std::fs::write(home.path().join("config.toml"), "[usage]\nprobe = false\n").unwrap();
+
+        cmd_with_path(home.path(), &[bin.path()])
+            .arg("usage")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No usage readings recorded yet."));
+        assert!(!marker.exists(), "the stub claude ran");
+    }
+
+    #[test]
+    fn refresh_without_claude_fails() {
+        let home = tempfile::tempdir().unwrap();
+        cmd_with_path(home.path(), &[])
+            .args(["usage", "--refresh"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("claude"));
+    }
+}

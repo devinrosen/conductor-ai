@@ -15,6 +15,16 @@ use serde_json::Value;
 
 use crate::error::Result;
 
+pub mod estimate;
+pub mod probe;
+pub mod rate;
+
+pub use estimate::{
+    current_usage, usage_report_with_estimate, ProbeMode, UsageEstimate, WindowEstimate,
+};
+pub use probe::{ClaudeProber, NoProbe, UsageProber};
+pub use rate::{RateEstimate, RateSource};
+
 /// A reading less than this many seconds after a run's newest row updates that
 /// row instead of adding one.
 const THROTTLE_SECS: i64 = 60;
@@ -244,26 +254,44 @@ pub struct StoredUsageReading {
     pub seven_day: StoredWindow,
 }
 
+fn row_to_reading(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsageReading> {
+    Ok(StoredUsageReading {
+        id: r.get(0)?,
+        observed_at: r.get(1)?,
+        agent_run_id: r.get(2)?,
+        status: r.get(3)?,
+        five_hour: StoredWindow::new(r.get(4)?, r.get(5)?),
+        seven_day: StoredWindow::new(r.get(6)?, r.get(7)?),
+    })
+}
+
+const READING_COLUMNS: &str = "id, observed_at, agent_run_id, status, five_hour_utilization, \
+     five_hour_resets_at, seven_day_utilization, seven_day_resets_at";
+
 /// The newest reading across all runs.
 pub fn latest_reading(conn: &Connection) -> Result<Option<StoredUsageReading>> {
     Ok(conn
         .query_row(
-            "SELECT id, observed_at, agent_run_id, status, five_hour_utilization, \
-             five_hour_resets_at, seven_day_utilization, seven_day_resets_at \
-             FROM usage_readings ORDER BY observed_at DESC, id DESC LIMIT 1",
+            &format!(
+                "SELECT {READING_COLUMNS} FROM usage_readings \
+                 ORDER BY observed_at DESC, id DESC LIMIT 1"
+            ),
             [],
-            |r| {
-                Ok(StoredUsageReading {
-                    id: r.get(0)?,
-                    observed_at: r.get(1)?,
-                    agent_run_id: r.get(2)?,
-                    status: r.get(3)?,
-                    five_hour: StoredWindow::new(r.get(4)?, r.get(5)?),
-                    seven_day: StoredWindow::new(r.get(6)?, r.get(7)?),
-                })
-            },
+            row_to_reading,
         )
         .optional()?)
+}
+
+/// Readings observed at or after `since` (RFC 3339), oldest first.
+pub fn readings_since(conn: &Connection, since: &str) -> Result<Vec<StoredUsageReading>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {READING_COLUMNS} FROM usage_readings WHERE observed_at >= ?1 \
+         ORDER BY observed_at ASC, id ASC"
+    ))?;
+    let rows = stmt
+        .query_map([since], row_to_reading)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// What `conductor usage` and `conductor_usage` report.
@@ -271,6 +299,9 @@ pub fn latest_reading(conn: &Connection) -> Result<Option<StoredUsageReading>> {
 pub struct UsageReport {
     pub reading: Option<StoredUsageReading>,
     pub age_seconds: Option<i64>,
+    /// Estimate of the current usage (#3490); absent from plain readings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<UsageEstimate>,
 }
 
 pub fn usage_report(conn: &Connection, now: DateTime<Utc>) -> Result<UsageReport> {
@@ -282,6 +313,7 @@ pub fn usage_report(conn: &Connection, now: DateTime<Utc>) -> Result<UsageReport
     Ok(UsageReport {
         reading,
         age_seconds,
+        estimate: None,
     })
 }
 
@@ -326,7 +358,11 @@ fn render_window(label: &str, w: &StoredWindow, now: DateTime<Utc>) -> String {
 /// Human-readable form of a [`UsageReport`].
 pub fn render_usage_text(report: &UsageReport, now: DateTime<Utc>) -> String {
     let Some(r) = &report.reading else {
-        return "No usage readings recorded yet.".to_string();
+        let mut text = "No usage readings recorded yet.".to_string();
+        if let Some(err) = report.estimate.as_ref().and_then(|e| e.probe_error.as_ref()) {
+            text.push_str(&format!("\nprobe failed: {err}"));
+        }
+        return text;
     };
     let age = report
         .age_seconds
@@ -337,11 +373,27 @@ pub fn render_usage_text(report: &UsageReport, now: DateTime<Utc>) -> String {
         .as_deref()
         .map(|id| format!(" by agent run {id}"))
         .unwrap_or_default();
-    format!(
-        "{}\n{}\nobserved {age}{by}",
-        render_window("5-hour", &r.five_hour, now),
-        render_window("7-day", &r.seven_day, now),
-    )
+    let mut out = render_window("5-hour", &r.five_hour, now);
+    if let Some(w) = report.estimate.as_ref().and_then(|e| e.five_hour.as_ref()) {
+        out.push('\n');
+        out.push_str(&estimate::render_estimate_line(w));
+    }
+    out.push('\n');
+    out.push_str(&render_window("7-day", &r.seven_day, now));
+    if let Some(w) = report.estimate.as_ref().and_then(|e| e.seven_day.as_ref()) {
+        out.push('\n');
+        out.push_str(&estimate::render_estimate_line(w));
+    }
+    out.push_str(&format!("\nobserved {age}{by}"));
+    if let Some(e) = &report.estimate {
+        if e.probed {
+            out.push_str("\nprobed just now");
+        }
+        if let Some(err) = &e.probe_error {
+            out.push_str(&format!("\nprobe failed: {err}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
