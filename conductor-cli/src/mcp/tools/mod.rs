@@ -27,6 +27,7 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_list_agent_runs",
     "conductor_get_step_log",
     "conductor_run_stats",
+    "conductor_usage",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -588,6 +589,13 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             ]),
         ),
         Tool::new(
+            "conductor_usage",
+            "Latest Claude usage-window reading recorded from conductor's agent runs: 5-hour and \
+             7-day utilization, resets_at for each, and the reading's age in seconds. Read-only. \
+             Same JSON as `conductor usage --json`.",
+            schema(&[]),
+        ),
+        Tool::new(
             "conductor_list_repos",
             "List all registered repos and their slugs. Includes active run counts per repo \
              (running, waiting, pending) so you can triage work across repos at a glance. \
@@ -843,6 +851,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_worktree" => worktrees::tool_get_worktree(conductor, args),
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
+        "conductor_usage" => runs::tool_usage(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),

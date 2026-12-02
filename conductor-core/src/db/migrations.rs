@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 89;
+pub const LATEST_SCHEMA_VERSION: u32 = 90;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1438,6 +1438,12 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch("ALTER TABLE agent_runs ADD COLUMN usage_estimated INTEGER;")?;
         }
         bump_version(conn, 89)?;
+    }
+
+    // 090: usage_readings — Claude usage-window readings from agent streams (#3489).
+    if version < 90 {
+        conn.execute_batch(include_str!("migrations/090_usage_readings.sql"))?;
+        bump_version(conn, 90)?;
     }
 
     Ok(())
@@ -3336,5 +3342,63 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("089 must tolerate a missing agent_runs table");
+    }
+    #[test]
+    fn test_migration_090_creates_usage_readings() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        run(&conn).unwrap();
+        for col in [
+            "id",
+            "observed_at",
+            "agent_run_id",
+            "five_hour_utilization",
+            "five_hour_resets_at",
+            "seven_day_utilization",
+            "seven_day_resets_at",
+            "status",
+            "raw",
+        ] {
+            assert!(
+                conn.prepare(&format!("SELECT {col} FROM usage_readings LIMIT 0"))
+                    .is_ok(),
+                "missing column {col}"
+            );
+        }
+        for idx in [
+            "idx_usage_readings_observed_at",
+            "idx_usage_readings_agent_run",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing index {idx}");
+        }
+        let version: String = conn
+            .query_row(
+                "SELECT value FROM _conductor_meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, LATEST_SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn test_migration_090_from_89_without_agent_runs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO _conductor_meta VALUES ('schema_version', '89');",
+        )
+        .unwrap();
+        run(&conn).expect("090 must tolerate a missing agent_runs table");
+        assert!(conn
+            .prepare("SELECT id FROM usage_readings LIMIT 0")
+            .is_ok());
     }
 }

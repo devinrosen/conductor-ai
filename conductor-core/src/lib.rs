@@ -61,6 +61,7 @@ pub mod stats;
 pub mod text_util;
 pub mod ticket_source;
 pub mod tickets;
+pub mod usage;
 pub mod vantage;
 pub mod workflow;
 pub mod workflow_config;
