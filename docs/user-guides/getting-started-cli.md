@@ -259,6 +259,21 @@ This launches `claude --resume <session_id>` in the run's worktree, in a tmux wi
 - **Headless never resumes it again.** Once a human has continued a session, no headless path (conversation chaining, the structured-output correction, finishing an unfinished turn, the TUI and web prompts) resumes that `session_id`. They start a fresh session instead.
 - Taking over a step's run doesn't change the workflow's state. If the run was already taken over and that session is live, the command focuses it.
 
+## Checking Claude usage
+
+```bash
+conductor usage             # latest reading, an estimate of the current usage, and k
+conductor usage --refresh   # run a minimal Claude probe now and record its reading
+```
+
+Agent runs record the 5-hour and 7-day usage windows as they go. `conductor usage` adds an estimate (the reading plus `k` points per dollar of cost recorded since it, never below the reading, restarting after the window resets) and the `k` it used. `k` is measured from past readings and run costs, falling back to 2.5 (5-hour) and 0.25 (7-day) points per dollar with fewer than 3 measured spans. When the latest reading is older than `probe_after_secs`, `conductor usage` runs a one-turn Haiku probe first; `--refresh` probes regardless of config. The `conductor_usage` MCP tool reports the estimate but never probes.
+
+```toml
+[usage]
+probe = true            # false: never probe automatically
+probe_after_secs = 600  # a reading older than this is stale
+```
+
 ## Tips
 
 - **Model override:** Pass `--model claude-opus-4-6` to any `workflow run` to use a specific model for all agent steps.
