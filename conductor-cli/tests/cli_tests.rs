@@ -1846,7 +1846,11 @@ mod usage_probe {
             .args(["usage", "--refresh", "--json"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(v["reading"]["five_hour"]["used_percentage"], 42.0);
         assert_eq!(v["estimate"]["probed"], true);

@@ -359,7 +359,11 @@ fn render_window(label: &str, w: &StoredWindow, now: DateTime<Utc>) -> String {
 pub fn render_usage_text(report: &UsageReport, now: DateTime<Utc>) -> String {
     let Some(r) = &report.reading else {
         let mut text = "No usage readings recorded yet.".to_string();
-        if let Some(err) = report.estimate.as_ref().and_then(|e| e.probe_error.as_ref()) {
+        if let Some(err) = report
+            .estimate
+            .as_ref()
+            .and_then(|e| e.probe_error.as_ref())
+        {
             text.push_str(&format!("\nprobe failed: {err}"));
         }
         return text;

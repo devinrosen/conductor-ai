@@ -286,7 +286,12 @@ mod tests {
             Some(2.0),
         );
         ins("b", "2026-12-01T10:00:00Z", None, Some(2.0));
-        ins("c", "2026-12-01T10:00:00Z", Some("2026-12-01T11:00:00Z"), None);
+        ins(
+            "c",
+            "2026-12-01T10:00:00Z",
+            Some("2026-12-01T11:00:00Z"),
+            None,
+        );
         ins("d", "garbage", Some("2026-12-01T11:00:00Z"), Some(1.0));
         let runs = load_run_costs(&conn, parse_time("2026-12-01T00:00:00Z").unwrap()).unwrap();
         assert_eq!(runs.len(), 1);

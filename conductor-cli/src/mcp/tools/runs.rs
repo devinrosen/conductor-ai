@@ -458,8 +458,8 @@ pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
         ProbeMode::Off,
         &NoProbe,
     )
-        .map_err(|e| e.to_string())
-        .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
+    .map_err(|e| e.to_string())
+    .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
     match report {
         Ok(t) => tool_ok(t),
         Err(e) => tool_err(e),

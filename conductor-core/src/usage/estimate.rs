@@ -189,11 +189,7 @@ pub(super) fn render_estimate_line(w: &WindowEstimate) -> String {
         .estimated_pct
         .map(|p| format!("{p}%"))
         .unwrap_or_else(|| "unknown".to_string());
-    let what = if w.reset {
-        "window reset; "
-    } else {
-        ""
-    };
+    let what = if w.reset { "window reset; " } else { "" };
     format!(
         "  estimate {pct} ({what}k {:.2} pts/$ {src}, ${:.2} since the {})",
         w.k,
@@ -294,7 +290,11 @@ mod tests {
         assert!(e.probed);
         assert_eq!(e.five_hour.unwrap().reading_pct, Some(50.0));
         assert_eq!(
-            latest_reading(&conn).unwrap().unwrap().five_hour.utilization,
+            latest_reading(&conn)
+                .unwrap()
+                .unwrap()
+                .five_hour
+                .utilization,
             Some(0.5)
         );
         // Off never probes.
@@ -327,8 +327,14 @@ mod tests {
         let conn = create_test_conn();
         record_reading(&conn, None, &event(0.10), at(0)).unwrap();
         // No cost since: equals the reading.
-        let e = current_usage(&conn, &cfg(false), at(100), ProbeMode::Off, &Fake::new(false))
-            .unwrap();
+        let e = current_usage(
+            &conn,
+            &cfg(false),
+            at(100),
+            ProbeMode::Off,
+            &Fake::new(false),
+        )
+        .unwrap();
         let w = e.five_hour.unwrap();
         assert_eq!(w.estimated_pct, Some(10.0));
         assert!(!e.estimated);
@@ -337,8 +343,14 @@ mod tests {
 
         // $2 spread over [100, 200]; at 200, 2.5 * 2 = 5 points more.
         add_run(&conn, 100, 200, 2.0);
-        let e = current_usage(&conn, &cfg(false), at(200), ProbeMode::Off, &Fake::new(false))
-            .unwrap();
+        let e = current_usage(
+            &conn,
+            &cfg(false),
+            at(200),
+            ProbeMode::Off,
+            &Fake::new(false),
+        )
+        .unwrap();
         let w = e.five_hour.unwrap();
         assert_eq!(w.estimated_pct, Some(15.0));
         assert!(e.estimated);
@@ -350,8 +362,14 @@ mod tests {
         let conn = create_test_conn();
         record_reading(&conn, None, &event(0.9), at(0)).unwrap();
         add_run(&conn, 0, 100, 50.0);
-        let e = current_usage(&conn, &cfg(false), at(100), ProbeMode::Off, &Fake::new(false))
-            .unwrap();
+        let e = current_usage(
+            &conn,
+            &cfg(false),
+            at(100),
+            ProbeMode::Off,
+            &Fake::new(false),
+        )
+        .unwrap();
         assert_eq!(e.five_hour.unwrap().estimated_pct, Some(100.0));
     }
 

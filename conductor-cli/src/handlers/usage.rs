@@ -16,7 +16,11 @@ pub fn handle_usage(conn: &Connection, config: &Config, json: bool, refresh: boo
     let prober = ClaudeProber::from_config(config);
     let report = usage_report_with_estimate(conn, &config.usage, now, mode, &prober)?;
     if refresh {
-        if let Some(err) = report.estimate.as_ref().and_then(|e| e.probe_error.as_ref()) {
+        if let Some(err) = report
+            .estimate
+            .as_ref()
+            .and_then(|e| e.probe_error.as_ref())
+        {
             bail!("{err}");
         }
     }
