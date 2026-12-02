@@ -1,8 +1,9 @@
 mod query;
 mod syncer;
+mod umbrella;
 
-pub(crate) use syncer::find_repo_by_remote;
 pub use syncer::TicketSyncer;
+pub use umbrella::umbrella_parts;
 
 use serde::{Deserialize, Serialize};
 

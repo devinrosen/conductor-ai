@@ -781,6 +781,6 @@ fn a_quoted_or_self_naming_header_is_not_an_umbrella() {
     f.ticket_with_body("alpha", "12", "```\nPart 1/1 of #10\n```");
     let b = f.ticket_with_body("alpha", "13", "Part 1/1 of #13");
     let repo = f.repo("alpha");
-    let map = umbrella_parts(&f.conn, &repo, &[a, b]).unwrap();
+    let map = crate::tickets::umbrella_parts(&f.conn, &repo, &[a, b]).unwrap();
     assert!(map.is_empty(), "{map:?}");
 }

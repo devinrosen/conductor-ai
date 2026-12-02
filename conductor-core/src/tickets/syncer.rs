@@ -66,7 +66,7 @@ fn resolve_dep_ticket_id(
 }
 
 /// Find the registered repo whose remote is `owner/name` (case-insensitive).
-pub(crate) fn find_repo_by_remote(
+pub(super) fn find_repo_by_remote(
     tx: &rusqlite::Connection,
     owner: &str,
     name: &str,
