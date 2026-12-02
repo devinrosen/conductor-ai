@@ -3482,7 +3482,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version, LATEST_SCHEMA_VERSION.to_string());
-        assert!(LATEST_SCHEMA_VERSION >= 93);
+        const { assert!(LATEST_SCHEMA_VERSION >= 93) };
         assert!(conn
             .prepare(
                 "SELECT id, repo_id, ticket_id, base_branch, workflow, position, state, \
