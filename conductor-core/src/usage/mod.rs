@@ -310,7 +310,9 @@ fn render_window(label: &str, w: &StoredWindow, now: DateTime<Utc>) -> String {
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
     {
         Some(d) => {
-            let local = d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M local");
+            let local = d
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M local");
             let left = (d.with_timezone(&Utc) - now).num_seconds();
             if left >= 0 {
                 format!("resets {local}, in {}", fmt_duration(left))
@@ -374,7 +376,11 @@ mod tests {
         assert_eq!(r.seven_day.utilization, Some(0.34));
         assert_eq!(
             r.five_hour.resets_at.as_deref(),
-            Some(&*DateTime::from_timestamp(1796227800, 0).unwrap().to_rfc3339())
+            Some(
+                &*DateTime::from_timestamp(1796227800, 0)
+                    .unwrap()
+                    .to_rfc3339()
+            )
         );
         assert_eq!(r.seven_day.status.as_deref(), Some("allowed"));
         assert_eq!(r.status.as_deref(), Some("allowed"));
@@ -523,6 +529,9 @@ mod tests {
         assert!(v["reading"].get("raw").is_none());
         let text = render_usage_text(&report, at(75));
         assert!(text.contains("5-hour: 14%"), "{text}");
-        assert!(text.contains("observed 1m15s ago by agent run r1"), "{text}");
+        assert!(
+            text.contains("observed 1m15s ago by agent run r1"),
+            "{text}"
+        );
     }
 }

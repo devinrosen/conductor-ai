@@ -223,8 +223,12 @@ fn record_log_usage(
     log_path: &std::path::Path,
 ) {
     if let Some(reading) = crate::usage::last_reading_in_log(log_path) {
-        if let Err(e) = crate::usage::record_reading(mgr.conn, Some(run_id), &reading, chrono::Utc::now()) {
-            tracing::warn!("failed to record usage reading for run {run_id} during log recovery: {e}");
+        if let Err(e) =
+            crate::usage::record_reading(mgr.conn, Some(run_id), &reading, chrono::Utc::now())
+        {
+            tracing::warn!(
+                "failed to record usage reading for run {run_id} during log recovery: {e}"
+            );
         }
     }
 }

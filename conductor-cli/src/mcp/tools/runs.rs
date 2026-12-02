@@ -508,7 +508,10 @@ mod tests {
             .unwrap()
             .to_string();
         let v: Value = serde_json::from_str(&text).unwrap();
-        assert!(v["reading"].is_null() && v["age_seconds"].is_null(), "{text}");
+        assert!(
+            v["reading"].is_null() && v["age_seconds"].is_null(),
+            "{text}"
+        );
 
         let r = conductor_core::usage::parse_rate_limit_line(
             r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796227800}}}}"#,
