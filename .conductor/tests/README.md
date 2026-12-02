@@ -2,7 +2,7 @@
 
 Fixture tests for the decision logic in `.conductor/scripts/`: `aggregate-reviews.sh`,
 `show-plan-decisions.sh`, the `detect-*.sh` scripts (including `detect-engine-doc-changes.sh`) with `lib-diff-range.sh`, `fmt-fix.sh`,
-`submit-review.sh`, `reuse-review.sh`, `review-scope.sh` and `fetch-previous-round.sh` (who counts as a trusted reviewer, with `lib-trusted-review.sh`), `check-pr-ready.sh`, `wait-for-pr-checks.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh` and `squash-merge.sh` (verify-and-merge), `pr-body.sh` (the PR description builder) `verify.sh` (which checks run, its failure signature, and the reruns of changed tests, #3485) and `verify-progress.sh` (whether the implement retry shrank the failures, #3486), plus
+`submit-review.sh`, `reuse-review.sh`, `review-scope.sh` and `fetch-previous-round.sh` (who counts as a trusted reviewer, with `lib-trusted-review.sh`), `check-pr-ready.sh`, `wait-for-pr-checks.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh` and `squash-merge.sh` (verify-and-merge), `pr-body.sh` (the PR description builder) `verify.sh` (which checks run, its failure signature, and the reruns of changed tests, #3485) and `verify-progress.sh` (whether the implement retry shrank the failures, #3486), `schema-diagram.sh` (regenerate the schema diagram when a migration changed, #3516), plus
 `scripts/release/bump.sh` (the release commit), and `lib-branch-home.sh` (when a branch build may open the real conductor database, #3469).
 Plain bash (3.2 compatible), plus `jq`, `git`, `cargo`, `rustfmt` and `sqlite3`. CI runs them as the **Pipeline Scripts**
 job when `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**` changes.
@@ -53,6 +53,8 @@ it when `flaky_on` holds that number (naming the test in `flaky_name`).
 `SMOKE_DETECT_ONLY=1`; result classification with a stub `conductor` set through `SMOKE_CONDUCTOR`, driven by
 `$SMOKE_STUB_DIR/<workflow>.out` (the JSON the real CLI prints with `--json`) and `.rc`, logging its arguments to `calls`) and `update-pr-smokes.sh`
 (a stub `gh` driven by `body.md` and `fail_edit`, writing the edited body to `edited.md`).
+
+`test-schema-diagram.sh` has its own small cargo stub: it logs to `$CARGO_STUB_DIR/calls`, writes `$CARGO_STUB_DIR/diagram` (when present) to `docs/diagrams/database-schema.mmd` on `run`, and fails while a `fail_gen` file exists.
 
 ## Recording an aggregator fixture
 
