@@ -809,7 +809,8 @@ mod tests {
         );
         let text = result_text(&result);
         assert!(text.starts_with("outcome: stalled"), "got: {text}");
-        assert!(text.contains("conductor workflow resume"));
+        assert!(text.contains("stall reason:"), "got: {text}");
+        assert!(text.contains("conductor workflow active"));
     }
 
     #[test]
