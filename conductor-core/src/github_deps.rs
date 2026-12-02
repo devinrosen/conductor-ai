@@ -193,7 +193,7 @@ pub fn build_blocked_by_query(owner: &str, repo: &str, numbers: &[u64]) -> Strin
         .iter()
         .map(|n| {
             format!(
-                "i{n}: issue(number:{n}) {{ blockedBy(first:50) {{ nodes {{ number repository {{ owner {{ login }} name }} }} }} }} "
+                "i{n}: issue(number:{n}) {{ blockedBy(first:50) {{ pageInfo {{ hasNextPage }} nodes {{ number repository {{ owner {{ login }} name }} }} }} }} "
             )
         })
         .collect();
@@ -201,14 +201,16 @@ pub fn build_blocked_by_query(owner: &str, repo: &str, numbers: &[u64]) -> Strin
 }
 
 /// Parse the response to [`build_blocked_by_query`] into blockers per issue number. A
-/// null issue or a missing `blockedBy` maps to an empty list; a node in the same repo
-/// maps to `repo: None`.
+/// issue that is null or lacks `blockedBy.nodes` (a partial response), or whose list has
+/// more pages than the query fetched, maps to `None`, so the caller keeps the stored
+/// edges instead of treating it as "no blockers". `Some(vec![])` means a present, empty
+/// list. A node in the same repo maps to `repo: None`.
 pub fn parse_blocked_by_response(
     json: &serde_json::Value,
     owner: &str,
     repo: &str,
     numbers: &[u64],
-) -> Result<HashMap<u64, Vec<DepRef>>> {
+) -> Result<HashMap<u64, Option<Vec<DepRef>>>> {
     let repo_obj = json
         .pointer("/data/repository")
         .filter(|v| v.is_object())
@@ -219,15 +221,42 @@ pub fn parse_blocked_by_response(
                 .unwrap_or_else(|| "no data.repository".to_string());
             ConductorError::TicketSync(format!("GraphQL blockedBy response: {detail}"))
         })?;
+    let errors = json
+        .get("errors")
+        .filter(|e| e.as_array().is_none_or(|a| !a.is_empty()))
+        .map(|e| e.to_string());
     let mut out = HashMap::new();
     for &n in numbers {
-        let nodes = repo_obj
+        let blocked_by = repo_obj
             .get(format!("i{n}"))
-            .and_then(|i| i.pointer("/blockedBy/nodes"))
-            .and_then(|v| v.as_array());
+            .and_then(|i| i.get("blockedBy"));
+        let Some(nodes) = blocked_by
+            .and_then(|b| b.get("nodes"))
+            .and_then(|v| v.as_array())
+        else {
+            tracing::warn!(
+                "no blockedBy data for {owner}/{repo}#{n} in the GraphQL response; keeping stored relation edges{}",
+                errors
+                    .as_deref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            );
+            out.insert(n, None);
+            continue;
+        };
+        if blocked_by
+            .and_then(|b| b.pointer("/pageInfo/hasNextPage"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            tracing::warn!(
+                "{owner}/{repo}#{n} has more than 50 blockers; keeping stored relation edges"
+            );
+            out.insert(n, None);
+            continue;
+        }
         let refs = nodes
-            .into_iter()
-            .flatten()
+            .iter()
             .filter_map(|node| {
                 let number = node.get("number")?.as_u64()?;
                 let n_owner = node
@@ -248,7 +277,7 @@ pub fn parse_blocked_by_response(
                 })
             })
             .collect();
-        out.insert(n, refs);
+        out.insert(n, Some(refs));
     }
     Ok(out)
 }
@@ -273,7 +302,7 @@ pub fn fetch_blocked_by(
             })
             .and_then(|json| parse_blocked_by_response(&json, owner, repo, chunk));
         match result {
-            Ok(map) => out.extend(map.into_iter().map(|(n, v)| (n, Some(v)))),
+            Ok(map) => out.extend(map),
             Err(e) => {
                 tracing::warn!(
                     "could not fetch blockedBy for {owner}/{repo} ({} issues); keeping stored relation edges: {e}",
@@ -416,18 +445,32 @@ mod tests {
         let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3]).unwrap();
         assert_eq!(
             m[&1],
-            vec![
+            Some(vec![
                 issue(5),
                 DepRef::Issue {
                     repo: Some(("x".into(), "y".into())),
                     number: 6
                 }
-            ]
+            ])
         );
-        assert!(m[&2].is_empty());
-        assert!(m[&3].is_empty());
+        assert_eq!(m[&2], None, "null issue keeps stored edges");
+        assert_eq!(m[&3], None, "missing blockedBy keeps stored edges");
         assert!(
             parse_blocked_by_response(&serde_json::json!({"errors": []}), "o", "r", &[1]).is_err()
         );
+    }
+
+    #[test]
+    fn response_parser_empty_and_paged_lists() {
+        let json = serde_json::json!({"data": {"repository": {
+            "i1": {"blockedBy": {"pageInfo": {"hasNextPage": false}, "nodes": []}},
+            "i2": {"blockedBy": {"pageInfo": {"hasNextPage": true}, "nodes": [
+                {"number": 5, "repository": {"owner": {"login": "o"}, "name": "r"}}
+            ]}}
+        }}, "errors": [{"message": "partial"}]});
+        let m = parse_blocked_by_response(&json, "o", "r", &[1, 2, 3]).unwrap();
+        assert_eq!(m[&1], Some(vec![]), "present empty list means no blockers");
+        assert_eq!(m[&2], None, "a second page keeps stored edges");
+        assert_eq!(m[&3], None, "an absent issue keeps stored edges");
     }
 }

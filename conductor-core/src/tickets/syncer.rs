@@ -89,20 +89,57 @@ fn find_repo_by_remote(
     Ok(None)
 }
 
-fn github_ticket_id(
+/// Map an optional `owner/repo` reference to a registered repo id: `None` is the repo
+/// being synced. Warns (with `what` naming the reference) and returns `None` when the
+/// repo isn't registered.
+fn resolve_repo_ref(
     tx: &rusqlite::Transaction<'_>,
-    repo_id: &str,
-    number: u64,
+    default_repo_id: &str,
+    repo: Option<&crate::github_deps::RepoRef>,
+    owner_source_id: &str,
+    what: &str,
 ) -> Result<Option<String>> {
-    match tx.query_row(
-        "SELECT id FROM tickets WHERE repo_id = :repo_id AND source_type = 'github' AND source_id = :source_id",
-        named_params! { ":repo_id": repo_id, ":source_id": number.to_string() },
-        |row| row.get("id"),
-    ) {
-        Ok(id) => Ok(Some(id)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(e.into()),
+    let Some((o, n)) = repo else {
+        return Ok(Some(default_repo_id.to_string()));
+    };
+    let id = find_repo_by_remote(tx, o, n)?;
+    if id.is_none() {
+        warn!("ticket #{owner_source_id}: {what} is in an unregistered repo {o}/{n}, skipping");
     }
+    Ok(id)
+}
+
+/// `(umbrella, part, umbrella repo)` of a `Part k/M of #U` header.
+type PartKey = (u64, u32, Option<crate::github_deps::RepoRef>);
+
+/// For one repo, the `(id, source_id)` of the GitHub tickets claiming each part header,
+/// in ticket-number order. Built once per sync, on first use.
+type PartIndex = HashMap<PartKey, Vec<(String, String)>>;
+
+fn build_part_index(tx: &rusqlite::Transaction<'_>, repo_id: &str) -> Result<PartIndex> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT id, source_id, body FROM tickets
+         WHERE repo_id = :repo_id AND source_type = 'github' AND body LIKE '%Part %/%#%'
+         ORDER BY CAST(source_id AS INTEGER)",
+    )?;
+    let rows = stmt.query_map(named_params! { ":repo_id": repo_id }, |row| {
+        Ok((
+            row.get::<_, String>("id")?,
+            row.get::<_, String>("source_id")?,
+            row.get::<_, String>("body")?,
+        ))
+    })?;
+    let mut index = PartIndex::new();
+    for row in rows {
+        let (id, source_id, body) = row?;
+        if let Some(h) = crate::github_deps::parse_body(&body).0 {
+            index
+                .entry((h.umbrella, h.part, h.umbrella_repo))
+                .or_default()
+                .push((id, source_id));
+        }
+    }
+    Ok(index)
 }
 
 /// Resolve a GitHub dependency reference to the internal id of the blocking ticket, or
@@ -114,27 +151,26 @@ fn resolve_github_ref(
     owner_source_id: &str,
     header: Option<&crate::github_deps::PartHeader>,
     dep: &crate::github_deps::DepRef,
+    part_indexes: &mut HashMap<String, PartIndex>,
 ) -> Result<Option<String>> {
     use crate::github_deps::DepRef;
     match dep {
         DepRef::Issue { repo, number } => {
-            let target_repo = match repo {
-                None => repo_id.to_string(),
-                Some((o, n)) => match find_repo_by_remote(tx, o, n)? {
-                    Some(id) => id,
-                    None => {
-                        warn!(
-                            "ticket #{owner_source_id}: dependency {o}/{n}#{number} is in an unregistered repo, skipping"
-                        );
-                        return Ok(None);
-                    }
-                },
+            let what = format!("dependency #{number}");
+            let Some(target_repo) =
+                resolve_repo_ref(tx, repo_id, repo.as_ref(), owner_source_id, &what)?
+            else {
+                return Ok(None);
             };
-            let id = github_ticket_id(tx, &target_repo, *number)?;
-            if id.is_none() {
-                warn!("ticket #{owner_source_id}: dependency #{number} not found, skipping");
-            }
-            Ok(id)
+            resolve_dep_ticket_id(
+                &HashMap::new(),
+                tx,
+                &target_repo,
+                "github",
+                &number.to_string(),
+                owner_source_id,
+                "github dependency",
+            )
         }
         DepRef::Part { part } => {
             let Some(h) = header else {
@@ -143,47 +179,25 @@ fn resolve_github_ref(
                 );
                 return Ok(None);
             };
-            let umbrella_repo = match &h.umbrella_repo {
-                None => repo_id.to_string(),
-                Some((o, n)) => match find_repo_by_remote(tx, o, n)? {
-                    Some(id) => id,
-                    None => {
-                        warn!(
-                            "ticket #{owner_source_id}: umbrella {o}/{n}#{} is in an unregistered repo, skipping",
-                            h.umbrella
-                        );
-                        return Ok(None);
-                    }
-                },
+            let what = format!("umbrella #{}", h.umbrella);
+            let Some(umbrella_repo) = resolve_repo_ref(
+                tx,
+                repo_id,
+                h.umbrella_repo.as_ref(),
+                owner_source_id,
+                &what,
+            )?
+            else {
+                return Ok(None);
             };
-            let pattern = format!("%Part {part}/%#{}%", h.umbrella);
-            let mut stmt = tx.prepare(
-                "SELECT id, source_id, body FROM tickets
-                 WHERE repo_id = :repo_id AND source_type = 'github' AND body LIKE :pattern
-                 ORDER BY CAST(source_id AS INTEGER)",
-            )?;
-            let rows = stmt.query_map(
-                named_params! { ":repo_id": umbrella_repo, ":pattern": pattern },
-                |row| {
-                    Ok((
-                        row.get::<_, String>("id")?,
-                        row.get::<_, String>("source_id")?,
-                        row.get::<_, String>("body")?,
-                    ))
-                },
-            )?;
-            let mut matches = Vec::new();
-            for row in rows {
-                let (id, source_id, body) = row?;
-                let same = crate::github_deps::parse_body(&body).0.is_some_and(|c| {
-                    c.part == *part
-                        && c.umbrella == h.umbrella
-                        && c.umbrella_repo == h.umbrella_repo
-                });
-                if same {
-                    matches.push((id, source_id));
-                }
+            if !part_indexes.contains_key(&umbrella_repo) {
+                let index = build_part_index(tx, &umbrella_repo)?;
+                part_indexes.insert(umbrella_repo.clone(), index);
             }
+            let matches = part_indexes[&umbrella_repo]
+                .get(&(h.umbrella, *part, h.umbrella_repo.clone()))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             if matches.len() > 1 {
                 warn!(
                     "ticket #{owner_source_id}: {} tickets claim 'Part {part}/ of #{}'; using #{}",
@@ -192,8 +206,8 @@ fn resolve_github_ref(
                     matches[0].1
                 );
             }
-            match matches.into_iter().next() {
-                Some((id, _)) => Ok(Some(id)),
+            match matches.first() {
+                Some((id, _)) => Ok(Some(id.clone())),
                 None => {
                     warn!(
                         "ticket #{owner_source_id}: no sibling 'Part {part}/ of #{}' found, skipping",
@@ -415,6 +429,7 @@ impl<'a> TicketSyncer<'a> {
         // Third pass: GitHub-sourced `blocks` edges (#3522). Only the GitHub origins of
         // each synced issue are replaced, so declared edges (Jira, Vantage,
         // `conductor_upsert_ticket`) survive.
+        let mut part_indexes: HashMap<String, PartIndex> = HashMap::new();
         for (ticket, ticket_id) in &ticket_ids {
             let Some(deps) = &ticket.github_deps else {
                 continue;
@@ -437,8 +452,14 @@ impl<'a> TicketSyncer<'a> {
                 .map(|r| (r, "github_relation"));
             let body = deps.body.iter().map(|r| (r, "github_body"));
             for (dep, origin) in relation.chain(body) {
-                let Some(blocker_id) =
-                    resolve_github_ref(&tx, repo_id, &ticket.source_id, deps.header.as_ref(), dep)?
+                let Some(blocker_id) = resolve_github_ref(
+                    &tx,
+                    repo_id,
+                    &ticket.source_id,
+                    deps.header.as_ref(),
+                    dep,
+                    &mut part_indexes,
+                )?
                 else {
                     continue;
                 };
