@@ -19,15 +19,6 @@ pub trait UsageProber {
     fn probe(&self) -> Result<UsageReading>;
 }
 
-/// A prober that never succeeds; for callers that must not spawn a model call.
-pub struct NoProbe;
-
-impl UsageProber for NoProbe {
-    fn probe(&self) -> Result<UsageReading> {
-        Err(ConductorError::Agent("probing is disabled".into()))
-    }
-}
-
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs `claude -p "reply ok"` with Haiku, no tools and no settings, from a

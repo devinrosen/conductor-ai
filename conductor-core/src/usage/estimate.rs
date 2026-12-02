@@ -8,12 +8,15 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::rate::{compute_rate, cost_between, load_run_costs, RateSource, RunCost, WindowKind};
+use super::rate::{
+    compute_rate, cost_between, load_rate_readings, load_run_costs, RateSource, RunCost, WindowKind,
+};
 use super::{
-    latest_reading, record_reading, usage_report, StoredUsageReading, UsageProber, UsageReport,
+    latest_reading, parse_time, record_reading, usage_report, StoredUsageReading, UsageProber,
+    UsageReport,
 };
 use crate::config::UsageConfig;
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 
 /// Whether to probe for a fresh reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,42 +56,46 @@ pub struct UsageEstimate {
     pub probe_error: Option<String>,
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+/// The reading's `observed_at`, or an error naming the reading: a corrupt row
+/// must not silently pass for "observed just now".
+fn observed_at(reading: &StoredUsageReading) -> Result<DateTime<Utc>> {
+    parse_time(&reading.observed_at).ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "usage reading {} has an unparseable observed_at {:?}",
+            reading.id, reading.observed_at
+        ))
+    })
 }
 
 fn estimate_window(
-    conn: &Connection,
+    readings: &[StoredUsageReading],
     runs: &[RunCost],
     reading: &StoredUsageReading,
+    observed: DateTime<Utc>,
     kind: WindowKind,
     now: DateTime<Utc>,
 ) -> Result<WindowEstimate> {
-    let rate = compute_rate(conn, runs, kind, now)?;
+    let rate = compute_rate(readings, runs, kind);
     let w = kind.window(reading);
-    let observed = parse_time(&reading.observed_at).unwrap_or(now);
     let resets = w.resets_at.as_deref().and_then(parse_time);
-    let reset = resets.is_some_and(|r| r <= now);
+    let reset_at = resets.filter(|r| *r <= now);
+    let reset = reset_at.is_some();
 
-    let (base, from) = if reset {
-        (0.0, resets.unwrap_or(observed))
-    } else {
-        (w.used_percentage.unwrap_or(0.0), observed)
+    // `None` while the window's usage is unknown (and it hasn't reset).
+    let est = match (reset_at, w.used_percentage) {
+        (Some(r), _) => Some((r, 0.0)),
+        (None, Some(p)) => Some((observed, p)),
+        (None, None) => None,
     };
-    let cost_since = cost_between(runs, from, now);
-    let mut est = base + rate.k * cost_since;
-    if !reset {
-        if let Some(p) = w.used_percentage {
-            est = est.max(p);
-        }
-    }
-    let est = est.min(100.0);
-    let known = reset || w.used_percentage.is_some();
+    let cost_since = est.map_or(0.0, |(from, _)| cost_between(runs, from, now));
+    let estimated_pct = est.map(|(_, base)| {
+        // Never below the reading, which `base` is when the window hasn't reset.
+        let e = (base + rate.k * cost_since).min(100.0);
+        (e * 10.0).round() / 10.0
+    });
     Ok(WindowEstimate {
         reading_pct: w.used_percentage,
-        estimated_pct: known.then(|| (est * 10.0).round() / 10.0),
+        estimated_pct,
         k: rate.k,
         k_pairs: rate.pairs,
         k_source: rate.source,
@@ -133,23 +140,13 @@ pub fn current_usage(
 
     let (mut five_hour, mut seven_day) = (None, None);
     if let Some(reading) = &latest {
-        let observed = parse_time(&reading.observed_at).unwrap_or(now);
+        let observed = observed_at(reading)?;
         let lower = (now - Duration::days(7)).min(observed);
         let runs = load_run_costs(conn, lower)?;
-        five_hour = Some(estimate_window(
-            conn,
-            &runs,
-            reading,
-            WindowKind::FiveHour,
-            now,
-        )?);
-        seven_day = Some(estimate_window(
-            conn,
-            &runs,
-            reading,
-            WindowKind::SevenDay,
-            now,
-        )?);
+        let readings = load_rate_readings(conn, now)?;
+        let window = |kind| estimate_window(&readings, &runs, reading, observed, kind, now);
+        five_hour = Some(window(WindowKind::FiveHour)?);
+        seven_day = Some(window(WindowKind::SevenDay)?);
     }
     let estimated = [&five_hour, &seven_day]
         .iter()
@@ -393,6 +390,24 @@ mod tests {
         assert_eq!(w.reading_pct, Some(80.0));
         // The 7-day window has not reset.
         assert!(!e.seven_day.unwrap().reset);
+    }
+
+    #[test]
+    fn unparseable_observed_at_is_an_error_naming_the_reading() {
+        let conn = create_test_conn();
+        record_reading(&conn, None, &event(0.1), at(0)).unwrap();
+        conn.execute("UPDATE usage_readings SET observed_at = 'garbage'", [])
+            .unwrap();
+        let err = current_usage(
+            &conn,
+            &cfg(false),
+            at(10),
+            ProbeMode::Off,
+            &Fake::new(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("garbage"), "{err}");
     }
 
     #[test]

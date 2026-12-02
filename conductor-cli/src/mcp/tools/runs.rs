@@ -448,15 +448,15 @@ pub(super) fn tool_run_stats(
 }
 
 /// `conductor_usage`: the same JSON as `conductor usage --json`, with the
-/// estimate but without probing (the tool is read-only).
+/// estimate but without probing (`ProbeMode::Off`; the tool is read-only).
 pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
-    use conductor_core::usage::{usage_report_with_estimate, NoProbe, ProbeMode};
+    use conductor_core::usage::{usage_report_with_estimate, ClaudeProber, ProbeMode};
     let report = usage_report_with_estimate(
         &conductor.conn,
         &conductor.config.usage,
         chrono::Utc::now(),
         ProbeMode::Off,
-        &NoProbe,
+        &ClaudeProber::from_config(&conductor.config),
     )
     .map_err(|e| e.to_string())
     .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));

@@ -22,8 +22,15 @@ pub mod rate;
 pub use estimate::{
     current_usage, usage_report_with_estimate, ProbeMode, UsageEstimate, WindowEstimate,
 };
-pub use probe::{ClaudeProber, NoProbe, UsageProber};
+pub use probe::{ClaudeProber, UsageProber};
 pub use rate::{RateEstimate, RateSource};
+
+/// Parse an RFC 3339 timestamp; `None` when it doesn't parse.
+fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
 
 /// A reading less than this many seconds after a run's newest row updates that
 /// row instead of adding one.

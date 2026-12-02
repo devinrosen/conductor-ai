@@ -13,7 +13,7 @@ use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::{readings_since, StoredUsageReading, StoredWindow};
+use super::{parse_time, readings_since, StoredUsageReading, StoredWindow};
 use crate::error::Result;
 
 /// Fewer measured spans than this and the fallback rate is used.
@@ -75,12 +75,6 @@ pub struct RunCost {
     pub started: DateTime<Utc>,
     pub ended: DateTime<Utc>,
     pub cost_usd: f64,
-}
-
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
 }
 
 /// Finished runs with a recorded cost that ended around or after `since`.
@@ -212,16 +206,22 @@ pub fn rate_from_spans(spans: &[f64], kind: WindowKind) -> RateEstimate {
     }
 }
 
-/// Measure `k` for a window from the stored readings and run costs.
-pub fn compute_rate(
+/// Readings used for measuring `k`: the last [`LOOKBACK_DAYS`] days up to `now`.
+pub fn load_rate_readings(
     conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<Vec<StoredUsageReading>> {
+    let since = (now - Duration::days(LOOKBACK_DAYS)).to_rfc3339();
+    readings_since(conn, &since)
+}
+
+/// Measure `k` for a window from the loaded readings and run costs.
+pub fn compute_rate(
+    readings: &[StoredUsageReading],
     runs: &[RunCost],
     kind: WindowKind,
-    now: DateTime<Utc>,
-) -> Result<RateEstimate> {
-    let since = (now - Duration::days(LOOKBACK_DAYS)).to_rfc3339();
-    let readings = readings_since(conn, &since)?;
-    Ok(rate_from_spans(&measure_spans(&readings, runs, kind), kind))
+) -> RateEstimate {
+    rate_from_spans(&measure_spans(readings, runs, kind), kind)
 }
 
 #[cfg(test)]
