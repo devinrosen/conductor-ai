@@ -37,16 +37,34 @@ type MergedListing = std::result::Result<Vec<serde_json::Value>, String>;
 /// every ticket against that list, and remembers each closed-as-completed answer, so one
 /// call asks `gh` once per (repo, base) and per issue; a failed listing is remembered too, so
 /// a persistent `gh` failure costs one subprocess, not one per ticket.
-#[derive(Default)]
 pub struct GhMergeLookup {
+    /// Lists a repo's merged PRs for (owner, repo, base); `gh` unless a test injects one.
+    fetch: MergedFetch,
     /// The listing per (repo, base), or the error message of a failed listing.
     merged: RefCell<HashMap<(String, String), MergedListing>>,
     closed: RefCell<HashMap<(String, String), bool>>,
 }
 
+type MergedFetch = Box<dyn Fn(&str, &str, &str) -> Result<Vec<serde_json::Value>>>;
+
+impl Default for GhMergeLookup {
+    fn default() -> Self {
+        Self::with_fetch(Box::new(crate::github::list_merged_prs))
+    }
+}
+
 impl GhMergeLookup {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A lookup that lists merged PRs through `fetch` instead of `gh`.
+    pub(crate) fn with_fetch(fetch: MergedFetch) -> Self {
+        Self {
+            fetch,
+            merged: RefCell::default(),
+            closed: RefCell::default(),
+        }
     }
 }
 
@@ -72,7 +90,7 @@ impl MergeLookup for GhMergeLookup {
         let key = (repo.id.clone(), base.to_string());
         if !self.merged.borrow().contains_key(&key) {
             let listed = owner_repo(repo)
-                .and_then(|(owner, name)| crate::github::list_merged_prs(&owner, &name, base))
+                .and_then(|(owner, name)| (self.fetch)(&owner, &name, base))
                 .map_err(|e| e.to_string());
             self.merged.borrow_mut().insert(key.clone(), listed);
         }

@@ -506,3 +506,76 @@ fn remove_items_resolves_everything_before_deleting() {
     assert_eq!(removed.len(), 2);
     assert!(list_items(&f.conn).unwrap().is_empty());
 }
+
+fn gh_repo() -> Repo {
+    Repo {
+        id: "r1".into(),
+        slug: "alpha".into(),
+        local_path: "/tmp/alpha".into(),
+        remote_url: "https://github.com/test/alpha.git".into(),
+        default_branch: "main".into(),
+        workspace_dir: "/tmp/ws".into(),
+        created_at: "2024-01-01T00:00:00Z".into(),
+        model: None,
+        allow_agent_issue_creation: false,
+        runtime_overrides: None,
+    }
+}
+
+fn unrelated_prs(n: usize) -> Vec<serde_json::Value> {
+    (0..n)
+        .map(|i| serde_json::json!({"number": i + 1000, "body": "", "closingIssuesReferences": []}))
+        .collect()
+}
+
+#[test]
+fn a_full_merged_listing_without_a_match_is_an_error() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| {
+        Ok(unrelated_prs(crate::github::MERGED_PR_LIMIT))
+    }));
+    let err = lookup.merged_pr_into(&gh_repo(), "7", "main").unwrap_err();
+    assert!(err.to_string().contains("may be missing"), "{err}");
+}
+
+#[test]
+fn a_short_merged_listing_without_a_match_is_none() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| Ok(unrelated_prs(3))));
+    assert_eq!(
+        lookup.merged_pr_into(&gh_repo(), "7", "main").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_full_merged_listing_with_a_match_is_found() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| {
+        let mut prs = unrelated_prs(crate::github::MERGED_PR_LIMIT - 1);
+        prs.push(serde_json::json!({
+            "number": 42, "body": "", "closingIssuesReferences": [{"number": 7}]
+        }));
+        Ok(prs)
+    }));
+    assert_eq!(
+        lookup.merged_pr_into(&gh_repo(), "7", "main").unwrap(),
+        Some(42)
+    );
+}
+
+#[test]
+fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
+    let calls = std::rc::Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let lookup = GhMergeLookup::with_fetch(Box::new(move |_, _, _| {
+        seen.set(seen.get() + 1);
+        Err(ConductorError::TicketSync("gh auth expired".into()))
+    }));
+    for ticket in ["1", "2", "3"] {
+        let err = lookup
+            .merged_pr_into(&gh_repo(), ticket, "main")
+            .unwrap_err();
+        assert!(err.to_string().contains("gh auth expired"), "{err}");
+    }
+    assert_eq!(calls.get(), 1);
+    assert!(lookup.merged_pr_into(&gh_repo(), "1", "release/1").is_err());
+    assert_eq!(calls.get(), 2);
+}
