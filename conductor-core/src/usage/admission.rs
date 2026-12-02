@@ -122,7 +122,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 fn tree_cost(conn: &Connection, root_id: &str) -> Result<f64> {
     Ok(conn.query_row(
         &format!(
-        "WITH RECURSIVE tree(id, parent_run_id) AS ( \
+            "WITH RECURSIVE tree(id, parent_run_id) AS ( \
              SELECT id, parent_run_id FROM workflow_runs WHERE id = ?1 \
              UNION ALL \
              SELECT w.id, w.parent_run_id FROM workflow_runs w \
