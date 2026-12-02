@@ -30,12 +30,17 @@ pub trait MergeLookup {
     fn closed_as_completed(&self, repo: &Repo, ticket_source_id: &str) -> Result<bool>;
 }
 
+/// A repo's merged PRs for one base, or the message of the failed listing.
+type MergedListing = std::result::Result<Vec<serde_json::Value>, String>;
+
 /// [`MergeLookup`] backed by `gh`. Lists a repo's merged PRs once per base branch and matches
 /// every ticket against that list, and remembers each closed-as-completed answer, so one
-/// call asks `gh` once per (repo, base) and per issue; a failed call isn't remembered.
+/// call asks `gh` once per (repo, base) and per issue; a failed listing is remembered too, so
+/// a persistent `gh` failure costs one subprocess, not one per ticket.
 #[derive(Default)]
 pub struct GhMergeLookup {
-    merged: RefCell<HashMap<(String, String), Vec<serde_json::Value>>>,
+    /// The listing per (repo, base), or the error message of a failed listing.
+    merged: RefCell<HashMap<(String, String), MergedListing>>,
     closed: RefCell<HashMap<(String, String), bool>>,
 }
 
@@ -65,13 +70,24 @@ impl MergeLookup for GhMergeLookup {
     ) -> Result<Option<i64>> {
         let issue = issue_number(ticket_source_id)?;
         let key = (repo.id.clone(), base.to_string());
-        if let Some(prs) = self.merged.borrow().get(&key) {
-            return Ok(crate::github::pr_closing_issue(prs, issue));
+        if !self.merged.borrow().contains_key(&key) {
+            let listed = owner_repo(repo)
+                .and_then(|(owner, name)| crate::github::list_merged_prs(&owner, &name, base))
+                .map_err(|e| e.to_string());
+            self.merged.borrow_mut().insert(key.clone(), listed);
         }
-        let (owner, name) = owner_repo(repo)?;
-        let prs = crate::github::list_merged_prs(&owner, &name, base)?;
-        let found = crate::github::pr_closing_issue(&prs, issue);
-        self.merged.borrow_mut().insert(key, prs);
+        let merged = self.merged.borrow();
+        let prs = merged[&key]
+            .as_ref()
+            .map_err(|e| ConductorError::TicketSync(e.clone()))?;
+        let found = crate::github::pr_closing_issue(prs, issue);
+        if found.is_none() && prs.len() >= crate::github::MERGED_PR_LIMIT {
+            return Err(ConductorError::TicketSync(format!(
+                "{} merged PRs into {base} were listed, the most gh returns, so an older PR \
+                 closing #{ticket_source_id} may be missing",
+                prs.len()
+            )));
+        }
         Ok(found)
     }
 

@@ -600,6 +600,9 @@ pub fn pr_closing_issue(prs: &[serde_json::Value], issue_number: i64) -> Option<
         .and_then(|pr| pr["number"].as_i64())
 }
 
+/// How many merged PRs [`list_merged_prs`] asks for. A list this long may be cut off.
+pub const MERGED_PR_LIMIT: usize = 200;
+
 /// The most recent PRs merged into `base`, as `number`, `body` and `closingIssuesReferences`
 /// objects. One call answers "did a PR close issue N?" for every issue of the repo and base;
 /// match with [`pr_closing_issue`].
@@ -617,7 +620,7 @@ pub fn list_merged_prs(owner: &str, repo: &str, base: &str) -> Result<Vec<serde_
         "--json",
         "number,body,closingIssuesReferences",
         "--limit",
-        "200",
+        &MERGED_PR_LIMIT.to_string(),
     ])?;
     parse_merged_prs(&String::from_utf8_lossy(&output.stdout))
 }
