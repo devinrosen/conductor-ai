@@ -195,6 +195,7 @@ pub fn run_workflow_on_pr(
     mut inputs: HashMap<String, String>,
     dry_run: bool,
     conductor_bin_dir: Option<std::path::PathBuf>,
+    usage_admission: crate::workflow::UsageAdmission,
 ) -> Result<WorkflowResult> {
     // Create a temp directory; it will be cleaned up when `_temp_dir` is dropped.
     let temp_dir = TempDir::new()
@@ -237,6 +238,7 @@ pub fn run_workflow_on_pr(
 
     let pr_target_label = format!("{}/{}#{}", pr_ref.owner, pr_ref.repo, pr_ref.number);
     let input = WorkflowExecStandalone {
+        usage_admission,
         model: model.map(String::from),
         runtime: runtime.map(String::from),
         inputs,
@@ -372,6 +374,7 @@ mod tests {
 
         let config = Config::default();
         let input = WorkflowResumeInput {
+            usage_admission: Default::default(),
             config: &config,
             workflow_run_id: &run.id,
             restart: false,

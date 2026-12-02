@@ -121,6 +121,7 @@ struct ExecOptions {
     inputs: std::collections::HashMap<String, String>,
     extra_plugin_dirs: Vec<String>,
     db_path: Option<std::path::PathBuf>,
+    usage_admission: conductor_core::workflow::UsageAdmission,
 }
 
 /// Build a top-level (depth 0, no parent) `WorkflowExecStandalone`, filling
@@ -132,6 +133,7 @@ fn exec_params(
     opts: ExecOptions,
 ) -> conductor_core::workflow::WorkflowExecStandalone {
     conductor_core::workflow::WorkflowExecStandalone {
+        usage_admission: opts.usage_admission,
         worktree_id: target.worktree_id,
         ticket_id: target.ticket_id,
         repo_id: target.repo_id,
@@ -149,6 +151,18 @@ fn exec_params(
             opts.exec_config,
         )
     }
+}
+
+/// The admission mode for a launch spec: the decision the MCP server already
+/// made, or `Skip`. The detached child never re-checks (the probe can take
+/// longer than the parent waits for startup).
+#[cfg(unix)]
+fn spec_admission(
+    decision: Option<conductor_core::usage::admission::AdmissionDecision>,
+) -> conductor_core::workflow::UsageAdmission {
+    decision
+        .map(|d| conductor_core::workflow::UsageAdmission::Admitted(Box::new(d)))
+        .unwrap_or_default()
 }
 
 /// Handle `workflow launch-detached`: read the [`LaunchSpec`] from stdin and
@@ -179,6 +193,7 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
             dry_run,
             target_label,
             db_path,
+            usage_admission,
         } => {
             let workflow = conductor_core::workflow::load_def_by_name(
                 &working_dir,
@@ -197,6 +212,7 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
                     target_label,
                 },
                 ExecOptions {
+                    usage_admission: spec_admission(usage_admission),
                     model: None,
                     exec_config: WorkflowExecConfig {
                         dry_run,
@@ -214,8 +230,10 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
             from_step,
             model,
             db_path,
+            usage_admission,
         } => {
             let params = conductor_core::workflow::WorkflowResumeStandalone {
+                usage_admission: spec_admission(usage_admission),
                 config: config.clone(),
                 workflow_run_id: run_id,
                 model,
@@ -698,8 +716,17 @@ pub fn handle_workflow(
             background,
             background_notify_fd,
             plugin_dirs,
+            force,
+            usage_admission: usage_admission_json,
         } => {
             let _process_guard = register_foreground_run();
+            // `--background` parents check before detaching and pass the decision on.
+            let admission = match usage_admission_json {
+                Some(json) => conductor_core::workflow::UsageAdmission::Admitted(Box::new(
+                    serde_json::from_str(&json).context("invalid --usage-admission")?,
+                )),
+                None => conductor_core::workflow::UsageAdmission::Check { force },
+            };
             // Parse input key=value pairs (shared by both paths)
             let mut input_map = std::collections::HashMap::new();
             for input_str in &inputs {
@@ -742,6 +769,7 @@ pub fn handle_workflow(
                     input_map,
                     dry_run,
                     conductor_core::workflow::resolve_conductor_bin_dir(),
+                    admission.clone(),
                 ) {
                     Ok(result) => report_workflow_result(result),
                     Err(e) => {
@@ -780,6 +808,7 @@ pub fn handle_workflow(
                     workflow,
                     ExecTarget::for_repo(&r),
                     ExecOptions {
+                        usage_admission: admission.clone(),
                         model: model.clone(),
                         exec_config: exec_config.clone(),
                         inputs: input_map,
@@ -822,6 +851,7 @@ pub fn handle_workflow(
                         target_label: Some(run_id.clone()),
                     },
                     ExecOptions {
+                        usage_admission: admission.clone(),
                         model: model.clone(),
                         exec_config: exec_config.clone(),
                         inputs: input_map,
@@ -862,6 +892,7 @@ pub fn handle_workflow(
                         target_label: Some(repo.slug.clone()),
                     },
                     ExecOptions {
+                        usage_admission: admission.clone(),
                         model: model.clone(),
                         exec_config: exec_config.clone(),
                         inputs: input_map,
@@ -905,6 +936,7 @@ pub fn handle_workflow(
                             target_label: Some(wt_label),
                         },
                         ExecOptions {
+                            usage_admission: admission.clone(),
                             model,
                             exec_config,
                             inputs: input_map,
@@ -916,7 +948,27 @@ pub fn handle_workflow(
                 }
                 #[cfg(unix)]
                 if background {
-                    let run_id = crate::background::spawn_background_workflow()?;
+                    // Check here, not in the child: the probe can take longer than
+                    // the 30 s the parent waits for the run ID.
+                    let mut extra: Vec<std::ffi::OsString> = Vec::new();
+                    if !dry_run {
+                        if let conductor_core::workflow::UsageAdmission::Check { force } =
+                            &admission
+                        {
+                            let decision = conductor_core::usage::admission::admit_workflow(
+                                conn,
+                                config,
+                                &workflow,
+                                Some(&r.id),
+                                &r.local_path,
+                                &wt.path,
+                                *force,
+                            )?;
+                            extra.push("--usage-admission".into());
+                            extra.push(serde_json::to_string(&decision)?.into());
+                        }
+                    }
+                    let run_id = crate::background::spawn_background_workflow(&extra)?;
                     println!("{}", run_id);
                     return Ok(());
                 }
@@ -942,6 +994,7 @@ pub fn handle_workflow(
                         target_label: Some(wt_label.clone()),
                     },
                     ExecOptions {
+                        usage_admission: admission.clone(),
                         model: model.clone(),
                         exec_config: exec_config.clone(),
                         inputs: input_map,
@@ -1044,6 +1097,14 @@ pub fn handle_workflow(
                         for line in snapshot.lines() {
                             println!("    {line}");
                         }
+                    }
+                    if let Some(d) =
+                        conductor_core::usage::admission::get_run_admission(conn, &run.id)?
+                    {
+                        println!(
+                            "  {}",
+                            conductor_core::usage::admission::render_run_admission(&d)
+                        );
                     }
                     if let Some(ref summary) = run.result_summary {
                         println!("\n{summary}");
@@ -1148,9 +1209,11 @@ pub fn handle_workflow(
             from_step,
             model,
             restart,
+            force,
         } => {
             let _process_guard = register_foreground_run();
             let resume_input = conductor_core::workflow::WorkflowResumeInput {
+                usage_admission: conductor_core::workflow::UsageAdmission::Check { force },
                 config,
                 workflow_run_id: &id,
                 model: model.as_deref(),
@@ -1754,6 +1817,7 @@ fn smoke_one(
         workflow.clone(),
         target,
         ExecOptions {
+            usage_admission: conductor_core::workflow::UsageAdmission::Skip,
             model: None,
             exec_config: WorkflowExecConfig::default(),
             inputs,

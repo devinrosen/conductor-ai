@@ -97,6 +97,7 @@ mod tests {
             from_step: None,
             model: None,
             db_path: None,
+            usage_admission: None,
         }
     }
 

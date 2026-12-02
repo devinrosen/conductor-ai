@@ -382,12 +382,25 @@ pub(super) fn tool_resume_run(
         return tool_err(e);
     }
 
+    // Usage admission (#3491), checked here and passed on: the probe can take
+    // longer than the 2 s this call waits for the child to report a startup error.
+    let usage_admission = match conductor_core::usage::admission::admit_run_resume(
+        conn,
+        &conductor.config,
+        &run,
+        get_bool_arg(args, "force"),
+    ) {
+        Ok(d) => d,
+        Err(e) => return tool_err(e),
+    };
+
     // The resume runs in its own process on the installed binary (#3124).
     let spec = crate::background::LaunchSpec::Resume {
         run_id: run_id.to_string(),
         from_step,
         model,
         db_path: Some(conductor.conn_db_path()),
+        usage_admission,
     };
     let launched = match crate::mcp::launch::launch(&spec) {
         Ok(l) => l,

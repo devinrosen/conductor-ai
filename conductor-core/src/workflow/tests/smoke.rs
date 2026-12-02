@@ -70,6 +70,7 @@ fn params(
 ) -> crate::workflow::types::WorkflowExecStandalone {
     let ws = f.ws.path().to_str().unwrap().to_string();
     crate::workflow::types::WorkflowExecStandalone {
+        usage_admission: Default::default(),
         db_path: Some(f.db_path.clone()),
         ..WorkflowExecStandalone::new(
             Config::default(),

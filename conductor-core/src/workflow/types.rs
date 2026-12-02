@@ -197,6 +197,23 @@ pub struct WorkflowExecInput<'a> {
     pub parent_step_id: Option<String>,
 }
 
+/// Whether a run start or resume goes through the usage admission check (#3491).
+///
+/// `Skip` is the default, so child runs, smokes, dry runs, hook runs and
+/// automatic resumes never check. Hosts that start a run for a person set
+/// `Check`, or `Admitted` when they already ran the check themselves (a
+/// detached child must not repeat a probe that can take a minute).
+#[derive(Debug, Clone, Default)]
+pub enum UsageAdmission {
+    #[default]
+    Skip,
+    Check {
+        /// Start even if the check refuses; recorded on the run.
+        force: bool,
+    },
+    Admitted(Box<crate::usage::admission::AdmissionDecision>),
+}
+
 /// Owned inputs for [`execute_workflow_standalone`], avoiding lifetime issues
 /// when spawning background threads.
 pub struct WorkflowExecStandalone {
@@ -247,6 +264,8 @@ pub struct WorkflowExecStandalone {
     /// step, never running an agent. Inherited by
     /// child workflows. See [`crate::workflow::smoke_run_workflow`].
     pub smoke: Option<crate::workflow::SmokeStop>,
+    /// Usage admission check for a top-level start (#3491).
+    pub usage_admission: UsageAdmission,
 }
 
 impl WorkflowExecStandalone {
@@ -287,6 +306,7 @@ impl WorkflowExecStandalone {
             default_bot_name: None,
             iteration: 0,
             smoke: None,
+            usage_admission: UsageAdmission::Skip,
         }
     }
 }
@@ -328,6 +348,8 @@ pub struct WorkflowResumeStandalone {
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Event sinks for run observability. Defaults to empty (no sinks).
     pub event_sinks: Vec<std::sync::Arc<dyn runkon_flow::events::EventSink>>,
+    /// Usage admission check for a top-level resume (#3491).
+    pub usage_admission: UsageAdmission,
 }
 
 /// Input parameters for resuming a workflow run.
@@ -357,6 +379,8 @@ pub struct WorkflowResumeInput<'a> {
     /// Shutdown signal for graceful cancellation. `None` means the run cannot
     /// be aborted externally (e.g. auto-resume watchdog threads).
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Usage admission check for a top-level resume (#3491).
+    pub usage_admission: UsageAdmission,
 }
 
 /// Resolve the directory containing the current executable.

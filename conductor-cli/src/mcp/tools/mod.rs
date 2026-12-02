@@ -222,7 +222,9 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             "Start a workflow. Returns run_id immediately; block on it with conductor_wait_run. \
              The run executes in its own process on the installed conductor, so it survives an MCP restart. \
              Provide worktree or pr to target a specific context. \
-             Use pr (PR number or URL) as a shortcut — it resolves the linked worktree automatically.",
+             Use pr (PR number or URL) as a shortcut — it resolves the linked worktree automatically. \
+             Refused with an error naming the usage estimate, the run's projected cost and resets_at \
+             when it would not fit in the 5-hour or 7-day usage window; pass force: true to start it anyway.",
             {
                 let mut props = serde_json::Map::new();
                 props.insert(
@@ -260,6 +262,7 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
                         "description": "If true, run in dry-run mode: gates are auto-approved, committing agents are prefixed with 'DO NOT commit or push', and the {{dry_run}} template variable is set to \"true\". No code is pushed and no GitHub side effects occur."
                     }),
                 );
+                props.insert("force".into(), force_property());
                 let mut s = serde_json::Map::new();
                 s.insert("type".into(), Value::String("object".into()));
                 s.insert("properties".into(), Value::Object(props));
@@ -609,8 +612,9 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             "conductor_resume_run",
             "Resume a failed or paused workflow run from its last failed step, in its own process on the installed conductor. \
              Use conductor_get_run to check the run status before resuming. A run waiting at a \
-             gate whose engine is still alive resumes itself after approval, so don't resume it.",
-            schema(&[
+             gate whose engine is still alive resumes itself after approval, so don't resume it. \
+             Refused like conductor_run_workflow when it would not fit in the usage window; pass force: true to override.",
+            with_force(schema(&[
                 ("run_id", "Workflow run ID to resume", true),
                 (
                     "from_step",
@@ -622,7 +626,7 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
                     "Optional: override the Claude model for resumed agent steps",
                     false,
                 ),
-            ]),
+            ])),
         ),
         Tool::new(
             "conductor_submit_agent_feedback",
@@ -872,6 +876,23 @@ pub(super) fn dispatch_tool(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The `force` argument shared by the run and resume tools.
+fn force_property() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "If true, start even if the usage admission check refuses (the run's projected 5-hour usage is over [usage] five_hour_max, or the 7-day estimate is over seven_day_max). The override is recorded on the run. Dry runs are never checked."
+    })
+}
+
+/// `schema` with the boolean `force` property added.
+fn with_force(base: Arc<serde_json::Map<String, Value>>) -> Arc<serde_json::Map<String, Value>> {
+    let mut map = (*base).clone();
+    if let Some(Value::Object(props)) = map.get_mut("properties") {
+        props.insert("force".into(), force_property());
+    }
+    Arc::new(map)
+}
 
 #[cfg(test)]
 mod tests {
