@@ -3209,12 +3209,7 @@ mod github_deps_upsert {
     fn relation_edge_is_recorded_and_replaced() {
         let conn = setup_db();
         let syncer = TicketSyncer::new(&conn);
-        let batch = |rel_v| {
-            vec![
-                make_ticket("1", "one"),
-                gh_ticket("2", "", Some(rel_v)),
-            ]
-        };
+        let batch = |rel_v| vec![make_ticket("1", "one"), gh_ticket("2", "", Some(rel_v))];
         syncer.upsert_tickets("r1", &batch(vec![rel(1)])).unwrap();
         assert_eq!(blockers(&conn, "2"), vec![pair("1", "github_relation")]);
 
@@ -3266,7 +3261,10 @@ mod github_deps_upsert {
             ..make_ticket("2", "two")
         };
         syncer
-            .upsert_tickets("r1", &[make_ticket("1", "one"), make_ticket("3", "three"), declared])
+            .upsert_tickets(
+                "r1",
+                &[make_ticket("1", "one"), make_ticket("3", "three"), declared],
+            )
             .unwrap();
         assert_eq!(blockers(&conn, "2"), vec![pair("1", "declared")]);
 
@@ -3337,7 +3335,10 @@ mod github_deps_upsert {
         syncer
             .upsert_tickets(
                 "r1",
-                &[make_ticket("1", "one"), gh_ticket("2", "Depends on #1", Some(vec![]))],
+                &[
+                    make_ticket("1", "one"),
+                    gh_ticket("2", "Depends on #1", Some(vec![])),
+                ],
             )
             .unwrap();
         let j2 = syncer.get_by_source_id("r1", "J-2").unwrap();

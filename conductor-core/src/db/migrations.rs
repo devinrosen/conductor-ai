@@ -1487,9 +1487,7 @@ pub fn run(conn: &Connection) -> Result<()> {
             .prepare("SELECT origin FROM ticket_dependencies LIMIT 0")
             .is_err()
         {
-            conn.execute_batch(include_str!(
-                "migrations/094_ticket_dependency_origin.sql"
-            ))?;
+            conn.execute_batch(include_str!("migrations/094_ticket_dependency_origin.sql"))?;
         }
         bump_version(conn, 94)?;
     }

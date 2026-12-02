@@ -61,9 +61,8 @@ static CLAUSE_START_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Depends on|Blocked by").unwrap());
 static ISSUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:([\w.-]+)/([\w.-]+))?#(\d+)").unwrap());
-static PART_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bparts?\s+(\d+)(?:\s*(?:–|—|-|to|and)\s*(\d+))?").unwrap()
-});
+static PART_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bparts?\s+(\d+)(?:\s*(?:–|—|-|to|and)\s*(\d+))?").unwrap());
 static PAREN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
 static CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`]*`").unwrap());
 
@@ -97,7 +96,10 @@ fn strip_code_and_quotes(body: &str) -> String {
     CODE_SPAN_RE.replace_all(&out, "").into_owned()
 }
 
-fn repo_ref(owner: Option<regex_lite::Match<'_>>, name: Option<regex_lite::Match<'_>>) -> Option<RepoRef> {
+fn repo_ref(
+    owner: Option<regex_lite::Match<'_>>,
+    name: Option<regex_lite::Match<'_>>,
+) -> Option<RepoRef> {
     match (owner, name) {
         (Some(o), Some(n)) => Some((o.as_str().to_string(), n.as_str().to_string())),
         _ => None,
@@ -197,9 +199,7 @@ pub fn build_blocked_by_query(owner: &str, repo: &str, numbers: &[u64]) -> Strin
             )
         })
         .collect();
-    format!(
-        "query {{ repository(owner:{owner:?}, name:{repo:?}) {{ {fields}}} }}"
-    )
+    format!("query {{ repository(owner:{owner:?}, name:{repo:?}) {{ {fields}}} }}")
 }
 
 /// Parse the response to [`build_blocked_by_query`] into blockers per issue number. A
@@ -232,7 +232,9 @@ pub fn parse_blocked_by_response(
             .flatten()
             .filter_map(|node| {
                 let number = node.get("number")?.as_u64()?;
-                let n_owner = node.pointer("/repository/owner/login").and_then(|v| v.as_str());
+                let n_owner = node
+                    .pointer("/repository/owner/login")
+                    .and_then(|v| v.as_str());
                 let n_repo = node.pointer("/repository/name").and_then(|v| v.as_str());
                 let repo_ref = match (n_owner, n_repo) {
                     (Some(o), Some(r))
@@ -265,16 +267,13 @@ pub fn fetch_blocked_by(
     let mut out = HashMap::new();
     for chunk in numbers.chunks(GRAPHQL_CHUNK) {
         let query = build_blocked_by_query(owner, repo, chunk);
-        let result = run_gh_with_token(
-            &["api", "graphql", "-f", &format!("query={query}")],
-            token,
-        )
-        .and_then(|output| {
-            serde_json::from_slice::<serde_json::Value>(&output.stdout).map_err(|e| {
-                ConductorError::TicketSync(format!("failed to parse GraphQL output: {e}"))
+        let result = run_gh_with_token(&["api", "graphql", "-f", &format!("query={query}")], token)
+            .and_then(|output| {
+                serde_json::from_slice::<serde_json::Value>(&output.stdout).map_err(|e| {
+                    ConductorError::TicketSync(format!("failed to parse GraphQL output: {e}"))
+                })
             })
-        })
-        .and_then(|json| parse_blocked_by_response(&json, owner, repo, chunk));
+            .and_then(|json| parse_blocked_by_response(&json, owner, repo, chunk));
         match result {
             Ok(map) => out.extend(map.into_iter().map(|(n, v)| (n, Some(v)))),
             Err(e) => {
@@ -337,7 +336,10 @@ mod tests {
         let b3494 = "Part 1/4 of #3146 (design: https://github.com/devinrosen/conductor-ai/issues/3146, rfc).";
         let (h, refs) = parse_body(b3494);
         let h = h.unwrap();
-        assert_eq!((h.part, h.of, h.umbrella, h.umbrella_repo), (1, 4, 3146, None));
+        assert_eq!(
+            (h.part, h.of, h.umbrella, h.umbrella_repo),
+            (1, 4, 3146, None)
+        );
         assert!(refs.is_empty());
 
         let b3495 = "Part 2/4 of #3146 (design: x). Depends on part 1; uses the admission check (#3491) when it exists.";
@@ -348,7 +350,8 @@ mod tests {
         let b3496 = "Part 3/4 of #3146 (x). Depends on part 2, and on #3480 (v&m waits for running checks).";
         assert_eq!(parse_body(b3496).1, vec![issue(3480), part(2)]);
 
-        let b3497 = "Part 4/4 of #3146 (x). Depends on parts 1–2; uses #3492 for usage-limit failures.";
+        let b3497 =
+            "Part 4/4 of #3146 (x). Depends on parts 1–2; uses #3492 for usage-limit failures.";
         assert_eq!(parse_body(b3497).1, vec![part(1), part(2)]);
     }
 
@@ -366,7 +369,10 @@ mod tests {
 
     #[test]
     fn part_ranges() {
-        assert_eq!(parse_body("Depends on parts 1-3").1, vec![part(1), part(2), part(3)]);
+        assert_eq!(
+            parse_body("Depends on parts 1-3").1,
+            vec![part(1), part(2), part(3)]
+        );
         assert_eq!(parse_body("Depends on parts 1–2").1, vec![part(1), part(2)]);
         // A typo can't expand into a huge range.
         let (_, refs) = parse_body("Part 2/4 of #1. Depends on parts 1-999");
@@ -422,6 +428,8 @@ mod tests {
         );
         assert!(m[&2].is_empty());
         assert!(m[&3].is_empty());
-        assert!(parse_blocked_by_response(&serde_json::json!({"errors": []}), "o", "r", &[1]).is_err());
+        assert!(
+            parse_blocked_by_response(&serde_json::json!({"errors": []}), "o", "r", &[1]).is_err()
+        );
     }
 }

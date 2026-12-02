@@ -2297,9 +2297,18 @@ fn tickets_sync_records_and_replaces_github_dependency_edges() {
     write_relation(&[3]);
     cmd().args(["tickets", "sync"]).assert().success();
     let shown = get_two();
-    assert!(shown.contains("Blocked by: #1 Issue 1 [open] (github_body)"), "{shown}");
-    assert!(shown.contains("Blocked by: #4 Issue 4 [open] (github_body)"), "{shown}");
-    assert!(shown.contains("Blocked by: #3 Issue 3 [open] (github_relation)"), "{shown}");
+    assert!(
+        shown.contains("Blocked by: #1 Issue 1 [open] (github_body)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Blocked by: #4 Issue 4 [open] (github_body)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Blocked by: #3 Issue 3 [open] (github_relation)"),
+        "{shown}"
+    );
 
     // A declared edge (as `conductor_upsert_ticket` writes) sits alongside.
     let conn = rusqlite::Connection::open(home.path().join("conductor.db")).unwrap();
@@ -2319,5 +2328,8 @@ fn tickets_sync_records_and_replaces_github_dependency_edges() {
     let shown = get_two();
     assert!(!shown.contains("github_body"), "{shown}");
     assert!(!shown.contains("github_relation"), "{shown}");
-    assert!(shown.contains("Blocked by: #5 Issue 5 [open] (declared)"), "{shown}");
+    assert!(
+        shown.contains("Blocked by: #5 Issue 5 [open] (declared)"),
+        "{shown}"
+    );
 }

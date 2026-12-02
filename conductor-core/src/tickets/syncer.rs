@@ -73,7 +73,10 @@ fn find_repo_by_remote(
 ) -> Result<Option<String>> {
     let mut stmt = tx.prepare("SELECT id, remote_url FROM repos")?;
     let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>("id")?, row.get::<_, String>("remote_url")?))
+        Ok((
+            row.get::<_, String>("id")?,
+            row.get::<_, String>("remote_url")?,
+        ))
     })?;
     for row in rows {
         let (id, remote) = row?;
@@ -427,7 +430,11 @@ impl<'a> TicketSyncer<'a> {
                     named_params! { ":ticket_id": ticket_id },
                 )?;
             }
-            let relation = deps.relation.iter().flatten().map(|r| (r, "github_relation"));
+            let relation = deps
+                .relation
+                .iter()
+                .flatten()
+                .map(|r| (r, "github_relation"));
             let body = deps.body.iter().map(|r| (r, "github_body"));
             for (dep, origin) in relation.chain(body) {
                 let Some(blocker_id) =
