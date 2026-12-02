@@ -327,6 +327,28 @@ async fn check_usage_admission(
         .unwrap_or_default())
 }
 
+/// [`check_usage_admission`] for a top-level start; dry runs skip the check.
+#[allow(clippy::too_many_arguments)]
+async fn check_start_admission(
+    state: &AppState,
+    config: &conductor_core::config::Config,
+    def: &WorkflowDef,
+    repo_id: &str,
+    repo_path: &str,
+    working_dir: &str,
+    dry_run: bool,
+    force: bool,
+) -> Result<conductor_core::workflow::UsageAdmission, ApiError> {
+    let job = (!dry_run).then(|| AdmissionJob::Start {
+        def: Box::new(def.clone()),
+        repo_id: repo_id.to_string(),
+        repo_path: repo_path.to_string(),
+        working_dir: working_dir.to_string(),
+        force,
+    });
+    check_usage_admission(state, config, job).await
+}
+
 enum AdmissionJob {
     Start {
         def: Box<WorkflowDef>,
@@ -582,16 +604,15 @@ pub async fn run_workflow(
     // all other API requests).
     let wt_target_label = format!("{repo_slug}/{wt_slug}");
     let config = state.config.read().await.clone();
-    let usage_admission = check_usage_admission(
+    let usage_admission = check_start_admission(
         &state,
         &config,
-        (!dry_run).then(|| AdmissionJob::Start {
-            def: Box::new(def.clone()),
-            repo_id: repo_id.clone(),
-            repo_path: repo_path.clone(),
-            working_dir: wt_path.clone(),
-            force: req.force.unwrap_or(false),
-        }),
+        &def,
+        &repo_id,
+        &repo_path,
+        &wt_path,
+        dry_run,
+        req.force.unwrap_or(false),
     )
     .await?;
     // Slot receives the real workflow run ULID once execute_workflow creates the
@@ -813,16 +834,15 @@ pub async fn post_workflow_run(
         std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
     let response_slot = std::sync::Arc::clone(&run_id_slot);
     let config = state.config.read().await.clone();
-    let usage_admission = check_usage_admission(
+    let usage_admission = check_start_admission(
         &state,
         &config,
-        (!dry_run).then(|| AdmissionJob::Start {
-            def: Box::new(def.clone()),
-            repo_id: repo_id.clone(),
-            repo_path: repo_path.clone(),
-            working_dir: wt_path.clone(),
-            force: req.force.unwrap_or(false),
-        }),
+        &def,
+        &repo_id,
+        &repo_path,
+        &wt_path,
+        dry_run,
+        req.force.unwrap_or(false),
     )
     .await?;
     let db_path = state.db_path.clone();

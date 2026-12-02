@@ -1489,24 +1489,20 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             && !wf_run.dry_run
             && !matches!(input.usage_admission, crate::workflow::UsageAdmission::Skip)
         {
-            let def = deserialize_workflow_snapshot(&snapshot_string)?;
-            let size_repo_id = wf_run.repo_id.clone().or_else(|| {
-                wf_run
-                    .worktree_id
-                    .as_deref()
-                    .and_then(|id| wt_mgr.get_by_id(id).ok())
-                    .map(|w| w.repo_id)
-            });
-            if let Some(d) = usage_admission_for(
-                conn,
-                config,
-                &input.usage_admission,
-                &def,
-                size_repo_id.as_deref(),
-                &repo_path,
-                &worktree_path,
-            )? {
-                crate::usage::admission::set_run_admission(conn, &wf_run.id, &d)?;
+            if let Some(t) =
+                crate::usage::admission::resume_admission_target(conn, config, &wf_run)?
+            {
+                if let Some(d) = usage_admission_for(
+                    conn,
+                    config,
+                    &input.usage_admission,
+                    &t.def,
+                    Some(&t.repo_id),
+                    &t.repo_path,
+                    &t.working_dir,
+                )? {
+                    crate::usage::admission::set_run_admission(conn, &wf_run.id, &d)?;
+                }
             }
         }
 

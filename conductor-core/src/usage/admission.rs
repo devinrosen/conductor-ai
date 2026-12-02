@@ -370,30 +370,25 @@ pub fn decide(
     // After the (possible) probe, so resets_at comes from the probe's reading.
     let latest = latest_reading(conn)?;
 
-    let five_est = usage.five_hour.as_ref().and_then(|w| {
-        w.estimated_pct.map(|e| {
-            (
-                w,
-                e,
-                latest.as_ref().and_then(|r| r.five_hour.resets_at.clone()),
-            )
-        })
-    });
-    let seven_est = usage.seven_day.as_ref().and_then(|w| {
-        w.estimated_pct.map(|e| {
-            (
-                w,
-                e,
-                latest.as_ref().and_then(|r| r.seven_day.resets_at.clone()),
-            )
-        })
-    });
-    let five = five_est
-        .as_ref()
-        .map(|(w, e, r)| window_check(w, *e, size.cost_usd, cfg.five_hour_max, r.as_deref()));
-    let seven = seven_est
-        .as_ref()
-        .map(|(w, e, r)| window_check(w, *e, size.cost_usd, cfg.seven_day_max, r.as_deref()));
+    let check = |w: &Option<WindowEstimate>, resets_at: Option<&str>, max: f64| {
+        let w = w.as_ref()?;
+        let est = w.estimated_pct?;
+        Some(window_check(w, est, size.cost_usd, max, resets_at))
+    };
+    let five = check(
+        &usage.five_hour,
+        latest
+            .as_ref()
+            .and_then(|r| r.five_hour.resets_at.as_deref()),
+        cfg.five_hour_max,
+    );
+    let seven = check(
+        &usage.seven_day,
+        latest
+            .as_ref()
+            .and_then(|r| r.seven_day.resets_at.as_deref()),
+        cfg.seven_day_max,
+    );
 
     let reason = match (&five, &seven) {
         (None, _) => AdmissionReason::UnknownUsage,
@@ -488,31 +483,41 @@ pub fn admit_workflow(
     )
 }
 
-/// [`admit_workflow`] for resuming `run`, from its definition snapshot and its
-/// own repo. `None` (no check) for a child run, a dry run, or when the run's definition or
-/// repo can't be found: the resume itself reports those. The size is the whole
-/// run's, which is conservative when part of it is already done.
-pub fn admit_run_resume(
+/// What a resume's admission check needs: the run's definition and where it runs.
+pub struct ResumeAdmissionTarget {
+    pub def: runkon_flow::dsl::WorkflowDef,
+    pub repo_id: String,
+    pub repo_path: String,
+    pub working_dir: String,
+}
+
+/// The one rule for whether and how a resume is admission-checked, shared by the
+/// coordinator and [`admit_run_resume`]. `None` (no check) for a child run, a dry
+/// run, a run with no definition snapshot or a run with no repo: the resume itself
+/// reports those. A corrupt snapshot or a failed worktree lookup is an error, so
+/// the guard never turns itself off silently.
+pub fn resume_admission_target(
     conn: &Connection,
     config: &Config,
     run: &crate::workflow::ConductorWorkflowRun,
-    force: bool,
-) -> Result<Option<AdmissionDecision>> {
+) -> Result<Option<ResumeAdmissionTarget>> {
     if run.parent_workflow_run_id.is_some() || run.dry_run {
         return Ok(None);
     }
-    let Some(def) = run
-        .definition_snapshot
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<runkon_flow::dsl::WorkflowDef>(s).ok())
-    else {
+    let Some(snapshot) = run.definition_snapshot.as_deref() else {
         return Ok(None);
     };
-    let worktree = run.worktree_id.as_deref().and_then(|id| {
-        crate::worktree::WorktreeManager::new(conn, config)
-            .get_by_id(id)
-            .ok()
-    });
+    let def = serde_json::from_str::<runkon_flow::dsl::WorkflowDef>(snapshot).map_err(|e| {
+        ConductorError::Workflow(format!(
+            "Failed to deserialize workflow definition of run '{}': {e}",
+            run.id
+        ))
+    })?;
+    let worktree = run
+        .worktree_id
+        .as_deref()
+        .map(|id| crate::worktree::WorktreeManager::new(conn, config).get_by_id(id))
+        .transpose()?;
     let Some(repo_id) = run
         .repo_id
         .clone()
@@ -524,13 +529,33 @@ pub fn admit_run_resume(
     let working_dir = worktree
         .map(|w| w.path)
         .unwrap_or_else(|| repo.local_path.clone());
+    Ok(Some(ResumeAdmissionTarget {
+        def,
+        repo_id: repo.id,
+        repo_path: repo.local_path,
+        working_dir,
+    }))
+}
+
+/// [`admit_workflow`] for resuming `run`, from its definition snapshot and its
+/// own repo (see [`resume_admission_target`]). The size is the whole run's, which
+/// is conservative when part of it is already done.
+pub fn admit_run_resume(
+    conn: &Connection,
+    config: &Config,
+    run: &crate::workflow::ConductorWorkflowRun,
+    force: bool,
+) -> Result<Option<AdmissionDecision>> {
+    let Some(t) = resume_admission_target(conn, config, run)? else {
+        return Ok(None);
+    };
     admit_workflow(
         conn,
         config,
-        &def,
-        Some(&repo.id),
-        &repo.local_path,
-        &working_dir,
+        &t.def,
+        Some(&t.repo_id),
+        &t.repo_path,
+        &t.working_dir,
         force,
     )
     .map(Some)
@@ -566,7 +591,13 @@ pub fn workflow_has_agent_steps(
                 &name,
             ) {
                 Ok(child) => walk(&child, repo_path, working_dir, seen),
-                Err(_) => true,
+                Err(e) => {
+                    tracing::warn!(
+                        workflow = %name,
+                        "usage admission: cannot load called workflow, assuming it has agent steps: {e}"
+                    );
+                    true
+                }
             }
         })
     }
@@ -597,7 +628,13 @@ pub fn get_run_admission(conn: &Connection, run_id: &str) -> Result<Option<Admis
             |r| r.get(0),
         )
         .optional()?;
-    Ok(json.flatten().and_then(|j| serde_json::from_str(&j).ok()))
+    Ok(json.flatten().and_then(|j| match serde_json::from_str(&j) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            tracing::warn!(run_id = %run_id, "unreadable usage_admission on run: {e}");
+            None
+        }
+    }))
 }
 
 /// One line for `workflow run-show`.
@@ -605,7 +642,7 @@ pub fn render_run_admission(d: &AdmissionDecision) -> String {
     let what = serde_json::to_value(d.reason)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "unknown".to_string());
     let forced = if d.forced { ", forced" } else { "" };
     match &d.five_hour {
         Some(w) => format!(
