@@ -807,6 +807,30 @@ fn workflow_wait_exit_codes() {
 }
 
 #[test]
+fn workflow_wait_stalled_json_explains_the_stall() {
+    let home = tempfile::tempdir().unwrap();
+    let id = insert_wait_run(
+        home.path(),
+        "running",
+        "-1 hours",
+        "datetime('now','-300 seconds')",
+    );
+    let out = conductor_cmd(home.path())
+        .args(["workflow", "wait", &id, "--json", "--stall-after", "10"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["outcome"], "stalled");
+    assert!(json["stall_reason"].is_string(), "got: {json}");
+    assert!(json["last_signal_age_secs"].is_number());
+    assert!(json["lease_age_secs"].is_number());
+    assert_eq!(json["stall_after_secs"], 10);
+}
+
+#[test]
 fn workflow_wait_gate_exit_code() {
     let home = tempfile::tempdir().unwrap();
     let id = insert_wait_run(

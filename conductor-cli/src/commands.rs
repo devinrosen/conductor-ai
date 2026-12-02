@@ -341,7 +341,7 @@ pub enum WorkflowCommands {
     },
     /// Block until a workflow run (and its child runs) finishes, stalls, waits at a gate, or times out
     #[command(
-        after_help = "Exit codes:\n  0  run completed\n  1  run failed or was cancelled\n  2  timeout\n  3  stalled (no live engine)\n  4  waiting at a gate (in the run or a child run)\n\nExample:\n  conductor workflow wait <run-id> --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  run completed\n  1  run failed or was cancelled\n  2  timeout (the run is still going)\n  3  stalled (no lease or step activity for --stall-after seconds; the run has not necessarily ended)\n  4  waiting at a gate (in the run or a child run)\n\nExits 2, 3 and 4 do not mean the run ended. Wait again, or check `conductor workflow active` before resuming or starting work that conflicts with the run. With --json, a stall carries stall_reason, last_signal_age_secs, lease_age_secs and step_activity_age_secs.\n\nExample:\n  conductor workflow wait <run-id> --timeout 3600 --json"
     )]
     Wait {
         /// Workflow run ID
