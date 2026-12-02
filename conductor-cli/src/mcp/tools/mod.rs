@@ -10,6 +10,7 @@ mod agents;
 mod gates;
 mod issues;
 mod prs;
+mod queue;
 mod repos;
 mod runs;
 mod tickets;
@@ -71,6 +72,11 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_upsert_ticket",
     "conductor_instantiate_template",
     "conductor_create_gh_issue",
+    // Asks `gh` whether each blocker's PR merged, and writes the pending/ready state.
+    "conductor_queue_status",
+    // Writes queue items; a milestone add lists the milestone with `gh`.
+    "conductor_queue_add",
+    "conductor_queue_remove",
 ];
 
 pub(super) fn is_read_only(name: &str) -> bool {
@@ -593,6 +599,60 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             ]),
         ),
         Tool::new(
+            "conductor_queue_status",
+            "The machine-wide milestone queue: every item's state (pending, ready, running, \
+             gated, approved, merging, merged, parked, failed, cancelled), base branch, \
+             workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
+             (any repo). Refreshes pending/ready first, asking `gh` whether each blocker's PR \
+             merged into its base. Same JSON as `conductor queue status --json`.",
+            schema(&[]),
+        ),
+        Tool::new(
+            "conductor_queue_add",
+            "Queue a milestone's open tickets (milestone, in issue order) or the given tickets \
+             (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue. Skips a \
+             ticket already queued or with a PR already merged into the base. Returns the \
+             items added and the tickets skipped with reasons.",
+            schema_typed(&[
+                ("repo", "string", "Repo slug (e.g. my-repo)", true),
+                (
+                    "milestone",
+                    "string",
+                    "GitHub milestone title; give this or tickets, not both",
+                    false,
+                ),
+                (
+                    "tickets",
+                    "string_list",
+                    "Tickets to queue (array of strings or comma-separated)",
+                    false,
+                ),
+                (
+                    "base",
+                    "string",
+                    "Branch the PRs target (default: the repo's default branch)",
+                    false,
+                ),
+                (
+                    "workflow",
+                    "string",
+                    "Workflow to run for each item (default: ticket-to-pr)",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_remove",
+            "Remove tickets from the queue. Each is `<repo>#<n>`, a bare number, a ticket ULID \
+             or a queue item id. Refused while the item's run, gate or merge is in flight.",
+            schema_typed(&[(
+                "tickets",
+                "string_list",
+                "Tickets to remove (array of strings or comma-separated)",
+                true,
+            )]),
+        ),
+        Tool::new(
             "conductor_usage",
             "Latest Claude usage-window reading recorded from conductor's agent runs: 5-hour and \
              7-day utilization, resets_at for each, and the reading's age in seconds, plus an \
@@ -859,6 +919,9 @@ pub(super) fn dispatch_tool(
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
+        "conductor_queue_status" => queue::tool_queue_status(conductor),
+        "conductor_queue_add" => queue::tool_queue_add(conductor, args),
+        "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),

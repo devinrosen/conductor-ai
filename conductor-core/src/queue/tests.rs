@@ -1,0 +1,581 @@
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use rusqlite::Connection;
+
+use super::*;
+use crate::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
+
+/// Answers from fixtures; never calls `gh`.
+#[derive(Default)]
+struct FakeLookup {
+    /// (repo slug, issue number, base)
+    merged: HashSet<(String, String, String)>,
+    /// (repo slug, issue number)
+    closed_completed: HashSet<(String, String)>,
+    fail: bool,
+    /// Any lookup is a test failure.
+    forbidden: bool,
+    calls: Cell<u32>,
+}
+
+impl FakeLookup {
+    fn merged(mut self, repo: &str, n: &str, base: &str) -> Self {
+        self.merged.insert((repo.into(), n.into(), base.into()));
+        self
+    }
+    fn closed_completed(mut self, repo: &str, n: &str) -> Self {
+        self.closed_completed.insert((repo.into(), n.into()));
+        self
+    }
+}
+
+impl MergeLookup for FakeLookup {
+    fn merged_pr_into(&self, repo: &Repo, n: &str, base: &str) -> Result<Option<i64>> {
+        assert!(!self.forbidden, "unexpected lookup for {}#{n}", repo.slug);
+        self.calls.set(self.calls.get() + 1);
+        if self.fail {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        let hit = self
+            .merged
+            .contains(&(repo.slug.clone(), n.to_string(), base.to_string()));
+        Ok(hit.then_some(77))
+    }
+
+    fn closed_as_completed(&self, repo: &Repo, n: &str) -> Result<bool> {
+        assert!(!self.forbidden, "unexpected lookup for {}#{n}", repo.slug);
+        self.calls.set(self.calls.get() + 1);
+        if self.fail {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        Ok(self
+            .closed_completed
+            .contains(&(repo.slug.clone(), n.to_string())))
+    }
+}
+
+struct Fixture {
+    conn: Connection,
+    config: Config,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let conn = create_test_conn();
+        insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-test-alpha");
+        insert_test_repo(&conn, "r2", "beta", "/tmp/queue-test-beta");
+        Fixture {
+            conn,
+            config: Config::default(),
+        }
+    }
+
+    fn repo(&self, slug: &str) -> Repo {
+        find_repo(&self.conn, &self.config, slug).unwrap()
+    }
+
+    fn ticket(&self, repo: &str, n: &str) -> Ticket {
+        let r = self.repo(repo);
+        let syncer = TicketSyncer::new(&self.conn);
+        syncer
+            .upsert_tickets(&r.id, &[make_ticket(n, &format!("ticket {n}"))])
+            .unwrap();
+        syncer.get_by_source_id(&r.id, n).unwrap()
+    }
+
+    /// `blocker` blocks `blocked`.
+    fn block(&self, blocker: &Ticket, blocked: &Ticket) {
+        self.conn
+            .execute(
+                "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
+                 VALUES (?1, ?2, 'blocks')",
+                [&blocker.id, &blocked.id],
+            )
+            .unwrap();
+    }
+
+    fn queue(&self, repo: &str, tickets: &[&Ticket], base: &str) -> AddReport {
+        let r = self.repo(repo);
+        let owned: Vec<Ticket> = tickets.iter().map(|t| (*t).clone()).collect();
+        add_items(&self.conn, &r, &owned, base, DEFAULT_WORKFLOW).unwrap()
+    }
+
+    fn state_of(&self, spec: &str) -> QueueState {
+        resolve_item(&self.conn, spec).unwrap().state
+    }
+
+    fn refresh(&self, lookup: &dyn MergeLookup) -> Vec<StatusEntry> {
+        refresh(&self.conn, &self.config, lookup).unwrap()
+    }
+}
+
+#[test]
+fn dependent_is_ready_only_after_the_blocker_merges_into_its_base() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "release/1.0");
+
+    let entries = f.refresh(&FakeLookup::default());
+    assert_eq!(entries[0].item.state, QueueState::Pending);
+    assert_eq!(entries[0].waiting_on.len(), 1);
+    assert_eq!(entries[0].waiting_on[0].source_id, "1");
+    assert_eq!(entries[0].waiting_on[0].base_branch, "release/1.0");
+    assert_eq!(entries[0].waiting_on[0].reason, "not_merged");
+
+    // A PR merged into a different base doesn't count.
+    let wrong_base = FakeLookup::default().merged("alpha", "1", "main");
+    assert_eq!(f.refresh(&wrong_base)[0].item.state, QueueState::Pending);
+
+    let merged = FakeLookup::default().merged("alpha", "1", "release/1.0");
+    let entries = f.refresh(&merged);
+    assert_eq!(entries[0].item.state, QueueState::Ready);
+    assert!(entries[0].waiting_on.is_empty());
+    assert_eq!(f.state_of("alpha#2"), QueueState::Ready, "persisted");
+}
+
+#[test]
+fn item_without_dependencies_is_ready_without_a_lookup() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "1");
+    f.queue("alpha", &[&a], "main");
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
+}
+
+#[test]
+fn cross_repo_dependency_is_shown_and_checked_against_its_repos_default_branch() {
+    let f = Fixture::new();
+    let (dep, item) = (f.ticket("beta", "9"), f.ticket("alpha", "2"));
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "release/1.0");
+    let default_branch = f.repo("beta").default_branch;
+
+    let entries = f.refresh(&FakeLookup::default());
+    let w = &entries[0].waiting_on[0];
+    assert_eq!((w.repo_slug.as_str(), w.source_id.as_str()), ("beta", "9"));
+    assert_eq!(w.base_branch, default_branch);
+
+    // The dependent's own base is another repo's branch: a PR there doesn't count.
+    let wrong = FakeLookup::default().merged("beta", "9", "release/1.0");
+    assert_eq!(f.refresh(&wrong)[0].item.state, QueueState::Pending);
+
+    let right = FakeLookup::default().merged("beta", "9", &default_branch);
+    assert_eq!(f.refresh(&right)[0].item.state, QueueState::Ready);
+}
+
+#[test]
+fn dependency_with_its_own_queue_item_uses_that_items_base() {
+    let f = Fixture::new();
+    let (dep, item) = (f.ticket("beta", "9"), f.ticket("alpha", "2"));
+    f.block(&dep, &item);
+    f.queue("beta", &[&dep], "release/9");
+    f.queue("alpha", &[&item], "release/1.0");
+
+    let entries = f.refresh(&FakeLookup::default());
+    let waiting = &entries
+        .iter()
+        .find(|e| e.item.ticket_source_id == "2")
+        .unwrap();
+    assert_eq!(waiting.waiting_on[0].base_branch, "release/9");
+
+    let merged = FakeLookup::default().merged("beta", "9", "release/9");
+    f.refresh(&merged);
+    assert_eq!(f.state_of("alpha#2"), QueueState::Ready);
+}
+
+#[test]
+fn blocker_closed_as_completed_counts_but_not_planned_does_not() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "main");
+
+    // Closed as not planned: the fixture says "not completed".
+    assert_eq!(
+        f.refresh(&FakeLookup::default())[0].item.state,
+        QueueState::Pending
+    );
+    let completed = FakeLookup::default().closed_completed("alpha", "1");
+    assert_eq!(f.refresh(&completed)[0].item.state, QueueState::Ready);
+}
+
+#[test]
+fn blocker_whose_queue_item_merged_needs_no_lookup() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&a, &b], "main");
+    let first = resolve_item(&f.conn, "alpha#1").unwrap();
+    set_state(&f.conn, &first.id, QueueState::Merged, None).unwrap();
+
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    f.refresh(&lookup);
+    assert_eq!(f.state_of("alpha#2"), QueueState::Ready);
+}
+
+#[test]
+fn failed_lookup_keeps_the_item_waiting() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "main");
+    let lookup = FakeLookup {
+        fail: true,
+        ..Default::default()
+    };
+    let entries = f.refresh(&lookup);
+    assert_eq!(entries[0].item.state, QueueState::Pending);
+    assert!(entries[0].waiting_on[0].reason.starts_with("lookup_failed"));
+}
+
+#[test]
+fn non_github_blocker_is_done_when_its_ticket_is_closed() {
+    let f = Fixture::new();
+    let r = f.repo("alpha");
+    let mut jira = make_ticket("PROJ-1", "jira one");
+    jira.source_type = "jira".into();
+    TicketSyncer::new(&f.conn)
+        .upsert_tickets(&r.id, &[jira])
+        .unwrap();
+    let dep = TicketSyncer::new(&f.conn)
+        .get_by_source_id(&r.id, "PROJ-1")
+        .unwrap();
+    let item = f.ticket("alpha", "2");
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "main");
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Pending);
+    f.conn
+        .execute(
+            "UPDATE tickets SET state = 'closed' WHERE id = ?1",
+            [&dep.id],
+        )
+        .unwrap();
+    assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
+}
+
+#[test]
+fn refresh_leaves_runner_states_alone() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "main");
+    let item = resolve_item(&f.conn, "alpha#2").unwrap();
+    for state in [QueueState::Running, QueueState::Parked] {
+        set_state(&f.conn, &item.id, state, Some("why")).unwrap();
+        let lookup = FakeLookup {
+            forbidden: true,
+            ..Default::default()
+        };
+        let entries = f.refresh(&lookup);
+        assert_eq!(entries[0].item.state, state);
+        assert!(entries[0].waiting_on.is_empty());
+    }
+}
+
+#[test]
+fn add_skips_queued_tickets_and_appends_in_order() {
+    let f = Fixture::new();
+    let (a, b, c) = (
+        f.ticket("alpha", "1"),
+        f.ticket("alpha", "2"),
+        f.ticket("beta", "3"),
+    );
+    let first = f.queue("alpha", &[&a, &b], "main");
+    assert_eq!(first.added.len(), 2);
+    assert_eq!(
+        first.added.iter().map(|i| i.position).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(first.added[0].workflow, DEFAULT_WORKFLOW);
+    assert_eq!(first.added[0].state, QueueState::Pending);
+
+    let again = f.queue("alpha", &[&b], "main");
+    assert!(again.added.is_empty());
+    assert_eq!(again.skipped[0].ticket, "alpha#2");
+    assert_eq!(again.skipped[0].reason, "already queued");
+
+    assert_eq!(f.queue("beta", &[&c], "main").added[0].position, 2);
+
+    // A cancelled item frees its ticket.
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    set_state(&f.conn, &item.id, QueueState::Cancelled, None).unwrap();
+    assert_eq!(f.queue("alpha", &[&a], "main").added.len(), 1);
+}
+
+#[test]
+fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    let repo = f.repo("alpha");
+    let lookup = FakeLookup::default().merged("alpha", "1", &repo.default_branch);
+    let report = add_resolved(&f.conn, &repo, &[a.clone(), b], None, None, &lookup).unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.added[0].base_branch, repo.default_branch);
+    assert_eq!(report.skipped.len(), 1);
+    assert!(report.skipped[0].reason.starts_with("merged PR #77 into"));
+
+    // Merged into a different base: not skipped there.
+    let report = add_resolved(
+        &f.conn,
+        &repo,
+        &[a],
+        Some("release/1.0"),
+        Some("quick-fix"),
+        &lookup,
+    )
+    .unwrap();
+    assert_eq!(report.added[0].workflow, "quick-fix");
+    assert_eq!(report.added[0].base_branch, "release/1.0");
+}
+
+#[test]
+fn enqueue_tickets_reports_an_unknown_ticket() {
+    let f = Fixture::new();
+    f.ticket("alpha", "1");
+    let repo = f.repo("alpha");
+    let lookup = FakeLookup::default();
+    let report = enqueue(
+        &f.conn,
+        &repo,
+        AddSource::Tickets(&["#1".to_string()]),
+        None,
+        None,
+        &lookup,
+    )
+    .unwrap();
+    assert_eq!(report.added.len(), 1);
+    let err = enqueue(
+        &f.conn,
+        &repo,
+        AddSource::Tickets(&["404".to_string()]),
+        None,
+        None,
+        &lookup,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("404") && err.contains("sync"), "{err}");
+}
+
+#[test]
+fn move_places_an_item_before_or_after_another_and_renumbers() {
+    let f = Fixture::new();
+    let ts: Vec<Ticket> = ["1", "2", "3"]
+        .iter()
+        .map(|n| f.ticket("alpha", n))
+        .collect();
+    f.queue("alpha", &[&ts[0], &ts[1], &ts[2]], "main");
+    let order = |f: &Fixture| -> Vec<String> {
+        list_items(&f.conn)
+            .unwrap()
+            .into_iter()
+            .map(|i| format!("{}:{}", i.ticket_source_id, i.position))
+            .collect()
+    };
+    let id = |f: &Fixture, n: &str| resolve_item(&f.conn, &format!("alpha#{n}")).unwrap().id;
+
+    move_item(&f.conn, &id(&f, "3"), Placement::Before, &id(&f, "1")).unwrap();
+    assert_eq!(order(&f), ["3:0", "1:1", "2:2"]);
+    move_item(&f.conn, &id(&f, "3"), Placement::After, &id(&f, "2")).unwrap();
+    assert_eq!(order(&f), ["1:0", "2:1", "3:2"]);
+    assert!(move_item(&f.conn, &id(&f, "1"), Placement::After, &id(&f, "1")).is_err());
+}
+
+#[test]
+fn remove_deletes_but_refuses_active_states() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "1");
+    f.queue("alpha", &[&a], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    for state in [
+        QueueState::Running,
+        QueueState::Gated,
+        QueueState::Approved,
+        QueueState::Merging,
+    ] {
+        set_state(&f.conn, &item.id, state, None).unwrap();
+        let err = remove_item(&f.conn, &item.id).unwrap_err().to_string();
+        assert!(err.contains("cancel its run"), "{err}");
+    }
+    set_state(&f.conn, &item.id, QueueState::Parked, Some("x")).unwrap();
+    assert_eq!(remove_item(&f.conn, &item.id).unwrap().id, item.id);
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn resolve_item_accepts_each_form_and_reports_ambiguity() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "5"), f.ticket("beta", "5"));
+    let only = f.ticket("alpha", "6");
+    f.queue("alpha", &[&a, &only], "main");
+    f.queue("beta", &[&b], "main");
+
+    assert_eq!(resolve_item(&f.conn, "alpha#5").unwrap().repo_slug, "alpha");
+    assert_eq!(resolve_item(&f.conn, "beta#5").unwrap().repo_slug, "beta");
+    assert_eq!(resolve_item(&f.conn, "6").unwrap().ticket_source_id, "6");
+    assert_eq!(resolve_item(&f.conn, "#6").unwrap().ticket_source_id, "6");
+    assert_eq!(resolve_item(&f.conn, &a.id).unwrap().repo_slug, "alpha");
+    let item = resolve_item(&f.conn, "beta#5").unwrap();
+    assert_eq!(resolve_item(&f.conn, &item.id).unwrap().id, item.id);
+
+    let err = resolve_item(&f.conn, "5").unwrap_err().to_string();
+    assert!(err.contains("alpha#5") && err.contains("beta#5"), "{err}");
+    assert!(resolve_item(&f.conn, "99").is_err());
+}
+
+#[test]
+fn status_json_lists_state_and_waiting_dependencies() {
+    let f = Fixture::new();
+    let (dep, item) = (f.ticket("beta", "9"), f.ticket("alpha", "2"));
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "release/1.0");
+    let json = status_json(&f.refresh(&FakeLookup::default()));
+    let first = &json["items"][0];
+    assert_eq!(first["state"], "pending");
+    assert_eq!(first["repo"], "alpha");
+    assert_eq!(first["ticket"], "2");
+    assert_eq!(first["waiting_on"][0]["repo"], "beta");
+    assert_eq!(first["waiting_on"][0]["ticket"], "9");
+    assert_eq!(first["waiting_on"][0]["reason"], "not_merged");
+    assert_eq!(status_json(&[])["items"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn queue_state_round_trips_through_strings() {
+    for s in QueueState::ALL {
+        assert_eq!(s.as_str().parse::<QueueState>().unwrap(), s);
+    }
+    assert!("nope".parse::<QueueState>().is_err());
+}
+
+#[test]
+fn add_resolved_reports_a_failed_merged_pr_lookup_and_still_queues() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "1");
+    let repo = f.repo("alpha");
+    let lookup = FakeLookup {
+        fail: true,
+        ..Default::default()
+    };
+    let report = add_resolved(&f.conn, &repo, &[a], None, None, &lookup).unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert!(report.skipped.is_empty());
+    assert_eq!(report.lookup_failed.len(), 1);
+    assert_eq!(report.lookup_failed[0].ticket, "alpha#1");
+    assert!(
+        report.lookup_failed[0].reason.contains("gh unavailable"),
+        "{}",
+        report.lookup_failed[0].reason
+    );
+}
+
+#[test]
+fn remove_items_resolves_everything_before_deleting() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.queue("alpha", &[&a, &b], "main");
+    let specs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    // A typo after a valid spec removes nothing.
+    assert!(remove_items(&f.conn, &specs(&["alpha#1", "alpha#99"])).is_err());
+    assert_eq!(list_items(&f.conn).unwrap().len(), 2);
+
+    // So does an active item later in the list.
+    let two = resolve_item(&f.conn, "alpha#2").unwrap();
+    set_state(&f.conn, &two.id, QueueState::Running, None).unwrap();
+    let err = remove_items(&f.conn, &specs(&["alpha#1", "alpha#2"]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cancel its run"), "{err}");
+    assert_eq!(list_items(&f.conn).unwrap().len(), 2);
+
+    set_state(&f.conn, &two.id, QueueState::Parked, Some("x")).unwrap();
+    let removed = remove_items(&f.conn, &specs(&["alpha#1", "alpha#2"])).unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+fn gh_repo() -> Repo {
+    Repo {
+        id: "r1".into(),
+        slug: "alpha".into(),
+        local_path: "/tmp/alpha".into(),
+        remote_url: "https://github.com/test/alpha.git".into(),
+        default_branch: "main".into(),
+        workspace_dir: "/tmp/ws".into(),
+        created_at: "2024-01-01T00:00:00Z".into(),
+        model: None,
+        allow_agent_issue_creation: false,
+        runtime_overrides: None,
+    }
+}
+
+fn unrelated_prs(n: usize) -> Vec<serde_json::Value> {
+    (0..n)
+        .map(|i| serde_json::json!({"number": i + 1000, "body": "", "closingIssuesReferences": []}))
+        .collect()
+}
+
+#[test]
+fn a_full_merged_listing_without_a_match_is_an_error() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| {
+        Ok(unrelated_prs(crate::github::MERGED_PR_LIMIT))
+    }));
+    let err = lookup.merged_pr_into(&gh_repo(), "7", "main").unwrap_err();
+    assert!(err.to_string().contains("may be missing"), "{err}");
+}
+
+#[test]
+fn a_short_merged_listing_without_a_match_is_none() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| Ok(unrelated_prs(3))));
+    assert_eq!(
+        lookup.merged_pr_into(&gh_repo(), "7", "main").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn a_full_merged_listing_with_a_match_is_found() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| {
+        let mut prs = unrelated_prs(crate::github::MERGED_PR_LIMIT - 1);
+        prs.push(serde_json::json!({
+            "number": 42, "body": "", "closingIssuesReferences": [{"number": 7}]
+        }));
+        Ok(prs)
+    }));
+    assert_eq!(
+        lookup.merged_pr_into(&gh_repo(), "7", "main").unwrap(),
+        Some(42)
+    );
+}
+
+#[test]
+fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
+    let calls = std::rc::Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let lookup = GhMergeLookup::with_fetch(Box::new(move |_, _, _| {
+        seen.set(seen.get() + 1);
+        Err(ConductorError::TicketSync("gh auth expired".into()))
+    }));
+    for ticket in ["1", "2", "3"] {
+        let err = lookup
+            .merged_pr_into(&gh_repo(), ticket, "main")
+            .unwrap_err();
+        assert!(err.to_string().contains("gh auth expired"), "{err}");
+    }
+    assert_eq!(calls.get(), 1);
+    assert!(lookup.merged_pr_into(&gh_repo(), "1", "release/1").is_err());
+    assert_eq!(calls.get(), 2);
+}
