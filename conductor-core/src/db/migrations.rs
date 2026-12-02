@@ -1483,9 +1483,10 @@ pub fn run(conn: &Connection) -> Result<()> {
 
     // 094: ticket_dependencies.origin — which source wrote each edge (#3522).
     if version < 94 {
-        if conn
-            .prepare("SELECT origin FROM ticket_dependencies LIMIT 0")
-            .is_err()
+        if table_exists(conn, "ticket_dependencies")?
+            && conn
+                .prepare("SELECT origin FROM ticket_dependencies LIMIT 0")
+                .is_err()
         {
             conn.execute_batch(include_str!("migrations/094_ticket_dependency_origin.sql"))?;
         }

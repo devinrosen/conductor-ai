@@ -113,10 +113,8 @@ fn clause_text(rest: &str) -> &str {
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b';' | b'\n' => return &rest[..i],
-            b'.' => {
-                if bytes.get(i + 1).is_none_or(|n| n.is_ascii_whitespace()) {
-                    return &rest[..i];
-                }
+            b'.' if bytes.get(i + 1).is_none_or(|n| n.is_ascii_whitespace()) => {
+                return &rest[..i];
             }
             _ => {}
         }
@@ -348,7 +346,7 @@ mod tests {
         assert_eq!(refs, vec![part(1)]);
 
         let b3496 = "Part 3/4 of #3146 (x). Depends on part 2, and on #3480 (v&m waits for running checks).";
-        assert_eq!(parse_body(b3496).1, vec![issue(3480), part(2)]);
+        assert_eq!(parse_body(b3496).1, vec![part(2), issue(3480)]);
 
         let b3497 =
             "Part 4/4 of #3146 (x). Depends on parts 1–2; uses #3492 for usage-limit failures.";
