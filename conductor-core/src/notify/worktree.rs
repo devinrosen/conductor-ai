@@ -186,7 +186,7 @@ fn dispatch_and_wait(
     event: &Event,
     args: &WorktreeEventArgs<'_>,
 ) {
-    let hooks: Vec<EffectiveHook> = hooks.effective(conn, args.repo_slug);
+    let hooks: Vec<EffectiveHook> = hooks.effective(conn, args.repo_slug, &event.kind);
     let (tx, rx) = mpsc::channel::<(usize, Result<(), String>)>();
     let mut max_timeout = DEFAULT_HOOK_TIMEOUT_MS;
     for (i, hook) in hooks.iter().enumerate() {

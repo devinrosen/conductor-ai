@@ -370,7 +370,7 @@ pub fn fire_gate_pending_too_long_notification(
 ) {
     const DEFAULT_THRESHOLD_MS: u64 = 1_800_000; // 30 minutes
 
-    let hooks = notify_hooks.effective(conn, params.repo_slug);
+    let hooks = notify_hooks.effective(conn, params.repo_slug, "gate.pending_too_long");
     let has_qualifying_hook = hooks.iter().any(|h| {
         let threshold = h
             .hook

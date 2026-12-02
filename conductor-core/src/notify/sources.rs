@@ -94,7 +94,14 @@ impl NotifyHooks<'_> {
     /// The hooks that apply to an event of repo `repo_slug`: the user's, then that repo's
     /// trusted hooks. An empty slug (an event with no repo) gets the user's hooks only, as
     /// does a repo that isn't trusted (no git is run for it).
-    pub fn effective(&self, conn: &rusqlite::Connection, repo_slug: &str) -> Vec<EffectiveHook> {
+    ///
+    /// `event_kind` lets the repo lookup skip git when no repo hook listens to that event.
+    pub fn effective(
+        &self,
+        conn: &rusqlite::Connection,
+        repo_slug: &str,
+        event_kind: &str,
+    ) -> Vec<EffectiveHook> {
         let mut out: Vec<EffectiveHook> = self
             .user
             .iter()
@@ -108,7 +115,9 @@ impl NotifyHooks<'_> {
         if repo_slug.is_empty() || !self.trusts(repo_slug) {
             return out;
         }
-        if let Some(loaded) = trusted_repo_hooks(conn, repo_slug, self.global_default_branch) {
+        if let Some(loaded) =
+            trusted_repo_hooks(conn, repo_slug, self.global_default_branch, event_kind)
+        {
             for rh in &loaded.hooks {
                 out.push(EffectiveHook {
                     source: HookSource::Repo(repo_slug.to_string()),
@@ -129,7 +138,7 @@ impl NotifyHooks<'_> {
             .get("repo_slug")
             .map(String::as_str)
             .unwrap_or("");
-        runner_from(&self.effective(conn, slug))
+        runner_from(&self.effective(conn, slug, &event.kind))
     }
 }
 

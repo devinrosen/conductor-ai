@@ -1607,6 +1607,46 @@ mod repo_hooks_tests {
     }
 
     #[test]
+    fn changing_the_default_branch_setting_loads_the_other_branchs_hooks() {
+        let fx = Fixture::new("rh-branchmove", HOOK_TOML);
+        fx.fire(true);
+        // Commit a different script on another branch, then point the checkout's
+        // `[defaults] default_branch` at it with an edit that changes the file's stamp.
+        git(&fx.repo(), &["checkout", "-b", "alt"]);
+        write_hook_files(&fx.repo(), HOOK_TOML, &script("alt-branch", &fx.marker));
+        git(&fx.repo(), &["commit", "-am", "alt script"]);
+        git(&fx.repo(), &["checkout", "main"]);
+        std::fs::write(
+            fx.repo().join(".conductor/config.toml"),
+            "[defaults]\ndefault_branch = \"alt\"\n",
+        )
+        .unwrap();
+        fx.fire(true);
+        let lines = fx.lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("committed|"), "{lines:?}");
+        assert!(lines[1].starts_with("alt-branch|"), "{lines:?}");
+    }
+
+    #[test]
+    fn an_event_no_cached_hook_listens_to_is_answered_without_git() {
+        use crate::notify::repo_hooks::trusted_repo_hooks;
+        let fx = Fixture::new("rh-skip", HOOK_TOML);
+        fx.fire(true); // warms the cache with a `worktree.created` hook
+        let two = format!(
+            "{HOOK_TOML}[[notify.hooks]]\non = \"gate.waiting\"\nscript = \".conductor/hooks/h.sh\"\n"
+        );
+        write_hook_files(&fx.repo(), &two, &script("committed", &fx.marker));
+        git(&fx.repo(), &["commit", "-am", "second hook"]);
+        // The branch moved, but nothing cached listens to `gate.waiting`, so no git runs
+        // and the new hook isn't seen yet.
+        assert!(trusted_repo_hooks(&fx.conn, &fx.slug, "main", "gate.waiting").is_none());
+        // An event the cached hook does listen to asks git and picks up the new commit.
+        let loaded = trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created").unwrap();
+        assert_eq!(loaded.hooks.len(), 2);
+    }
+
+    #[test]
     fn run_url_and_bad_entries_are_rejected_and_the_rest_load() {
         let toml = format!(
             "{HOOK_TOML}\

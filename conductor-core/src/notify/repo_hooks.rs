@@ -22,9 +22,27 @@ use rusqlite::Connection;
 
 use crate::config::{conductor_dir, HookConfig};
 
-use super::catalog::unmatched_on_arms;
+use super::catalog::{on_matches_kind, unmatched_on_arms};
 
 const CONFIG_PATH: &str = ".conductor/config.toml";
+
+/// How long a cached result is trusted without asking git whether the branch moved, when no
+/// cached hook listens to the event. Also how long a failed load waits before retrying.
+const RECHECK_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Where a `[[notify.hooks]]` entry lives, for messages. `idx` is 1-based.
+fn hook_location(slug: &str, idx: usize) -> String {
+    format!("[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}")
+}
+
+/// Record a rejected entry whose failure came from git or the filesystem, so the result
+/// isn't treated as final.
+fn reject_transient(loaded: &mut LoadedRepoHooks, slug: &str, idx: usize, e: String) {
+    loaded
+        .rejected
+        .push(format!("{}: {e}", hook_location(slug, idx)));
+    loaded.transient_failure = true;
+}
 
 /// One accepted `[[notify.hooks]]` entry of a repo.
 #[derive(Debug, Clone)]
@@ -47,7 +65,7 @@ pub struct LoadedRepoHooks {
     /// One message per rejected entry (or an unreadable table), for logs and the listing.
     pub rejected: Vec<String>,
     /// A git or filesystem step failed (as opposed to the repo declaring something wrong).
-    /// Such a result isn't cached, so the next call tries again.
+    /// Such a result is cached only briefly, so a later call tries again.
     pub transient_failure: bool,
 }
 
@@ -174,7 +192,7 @@ fn parse_entry(
     idx: usize,
     entry: &toml::Value,
 ) -> Result<(HookConfig, String), String> {
-    let at = format!("[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}");
+    let at = hook_location(slug, idx);
     let Some(table) = entry.as_table() else {
         return Err(format!("{at}: not a table"));
     };
@@ -269,17 +287,14 @@ fn load_from_commit(
             Ok(Some(blob)) => blob,
             Ok(None) => {
                 loaded.rejected.push(format!(
-                    "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: script {script} isn't in \
-                     {branch}@{}",
+                    "{}: script {script} isn't in {branch}@{}",
+                    hook_location(slug, idx),
                     loaded.short_commit()
                 ));
                 continue;
             }
             Err(e) => {
-                loaded.rejected.push(format!(
-                    "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: {e}"
-                ));
-                loaded.transient_failure = true;
+                reject_transient(&mut loaded, slug, idx, e);
                 continue;
             }
         };
@@ -293,10 +308,7 @@ fn load_from_commit(
                     ));
                 }
                 Err(e) => {
-                    loaded.rejected.push(format!(
-                        "[[notify.hooks]] #{idx} in {slug}/{CONFIG_PATH}: {e}"
-                    ));
-                    loaded.transient_failure = true;
+                    reject_transient(&mut loaded, slug, idx, e);
                     continue;
                 }
             }
@@ -384,6 +396,10 @@ struct CacheEntry {
     local_path: String,
     commit: String,
     loaded: Arc<LoadedRepoHooks>,
+    /// When git last confirmed `commit` was the branch tip (or the load happened).
+    verified: std::time::Instant,
+    /// Set for a result that came from a git failure: reuse it until then, then reload.
+    retry_after: Option<std::time::Instant>,
 }
 
 static CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> =
@@ -391,15 +407,32 @@ static CACHE: LazyLock<Mutex<HashMap<String, CacheEntry>>> =
 
 /// The runnable hooks of a repo the user trusts, read from its default branch's commit.
 ///
-/// One `git rev-parse` per call; the parsed hooks are cached per repo until the commit (or
-/// the checkout's path) changes, and a result that came from a git failure isn't cached.
+/// One `git rev-parse` per call, except that an event no cached hook listens to is answered
+/// from the cache while the entry was verified within [`RECHECK_AFTER`]. The parsed hooks are
+/// cached per repo until the commit (or the checkout's path) changes; a result that came
+/// from a git failure is cached too, but only until [`RECHECK_AFTER`] passes.
 /// Returns `None` when the repo isn't registered, its branch can't be resolved, or it
 /// declares nothing. The caller checks trust.
 pub(crate) fn trusted_repo_hooks(
     conn: &Connection,
     slug: &str,
     global_default_branch: &str,
+    event_kind: &str,
 ) -> Option<Arc<LoadedRepoHooks>> {
+    if let Ok(cache) = CACHE.lock() {
+        if let Some(e) = cache.get(slug) {
+            let fresh = e.verified.elapsed() < RECHECK_AFTER;
+            if fresh
+                && !e
+                    .loaded
+                    .hooks
+                    .iter()
+                    .any(|h| on_matches_kind(&h.config.on, event_kind))
+            {
+                return None;
+            }
+        }
+    }
     let local_path: String = match conn.query_row(
         "SELECT local_path FROM repos WHERE slug = ?1",
         [slug],
@@ -422,9 +455,12 @@ pub(crate) fn trusted_repo_hooks(
             return None;
         }
     };
-    if let Ok(cache) = CACHE.lock() {
-        if let Some(e) = cache.get(slug) {
-            if e.commit == commit && e.local_path == local_path {
+    if let Ok(mut cache) = CACHE.lock() {
+        if let Some(e) = cache.get_mut(slug) {
+            let waiting = e.retry_after.is_some_and(|t| std::time::Instant::now() < t);
+            let reusable = e.retry_after.is_none() || waiting;
+            if e.commit == commit && e.local_path == local_path && reusable {
+                e.verified = std::time::Instant::now();
                 return Some(e.loaded.clone()).filter(|l| !l.hooks.is_empty());
             }
         }
@@ -434,17 +470,18 @@ pub(crate) fn trusted_repo_hooks(
     for msg in &loaded.rejected {
         tracing::warn!(repo = slug, "repo hook rejected: {msg}");
     }
-    if !loaded.transient_failure {
-        if let Ok(mut cache) = CACHE.lock() {
-            cache.insert(
-                slug.to_string(),
-                CacheEntry {
-                    local_path,
-                    commit,
-                    loaded: loaded.clone(),
-                },
-            );
-        }
+    let now = std::time::Instant::now();
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.insert(
+            slug.to_string(),
+            CacheEntry {
+                local_path,
+                commit,
+                loaded: loaded.clone(),
+                verified: now,
+                retry_after: loaded.transient_failure.then(|| now + RECHECK_AFTER),
+            },
+        );
     }
     (!loaded.hooks.is_empty()).then_some(loaded)
 }
