@@ -2214,3 +2214,122 @@ fn run_show_and_workflow_active_show_the_resume_time() {
         .stdout(predicate::str::contains("Waiting for a usage reset"))
         .stdout(predicate::str::contains(&run_id));
 }
+
+/// A `gh` stand-in on PATH: `issue list` and `api graphql` answer from payload files the
+/// test rewrites between syncs; everything else answers with an empty list.
+#[cfg(unix)]
+#[test]
+fn tickets_sync_records_and_replaces_github_dependency_edges() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let stub = tempfile::tempdir().unwrap();
+    let issues = stub.path().join("issues.json");
+    let graphql = stub.path().join("graphql.json");
+    let gh = stub.path().join("gh");
+    std::fs::write(
+        &gh,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n  \"issue list\") cat {} ;;\n  \"api graphql\") cat {} ;;\n  *) echo '[]' ;;\nesac\n",
+            issues.display(),
+            graphql.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let issue = |n: u32, body: &str| {
+        serde_json::json!({
+            "number": n, "title": format!("Issue {n}"), "body": body, "labels": [],
+            "assignees": [], "state": "OPEN", "milestone": null,
+            "url": format!("https://github.com/example/myrepo/issues/{n}"),
+        })
+    };
+    let write_issues = |two_body: &str| {
+        let list = serde_json::json!([
+            issue(1, "Part 1/2 of #9."),
+            issue(2, two_body),
+            issue(3, ""),
+            issue(4, ""),
+            issue(5, ""),
+        ]);
+        std::fs::write(&issues, list.to_string()).unwrap();
+    };
+    let write_relation = |blockers: &[u32]| {
+        let nodes: Vec<_> = blockers
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "number": n,
+                    "repository": {"owner": {"login": "example"}, "name": "myrepo"},
+                })
+            })
+            .collect();
+        let mut repository = serde_json::Map::new();
+        for n in 1..=5 {
+            let nodes = if n == 2 { nodes.clone() } else { vec![] };
+            repository.insert(
+                format!("i{n}"),
+                serde_json::json!({"blockedBy": {"nodes": nodes}}),
+            );
+        }
+        let payload = serde_json::json!({"data": {"repository": repository}});
+        std::fs::write(&graphql, payload.to_string()).unwrap();
+    };
+    let cmd = || {
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, home.path(), &[stub.path()]);
+        cmd
+    };
+    let get_two = || {
+        let out = cmd().args(["tickets", "get", "2"]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    cmd()
+        .args(["repo", "register", "https://github.com/example/myrepo.git"])
+        .assert()
+        .success();
+
+    // First sync: a body line and a native relation each record an edge.
+    write_issues("Part 2/2 of #9. Depends on part 1; Blocked by #4.");
+    write_relation(&[3]);
+    cmd().args(["tickets", "sync"]).assert().success();
+    let shown = get_two();
+    assert!(
+        shown.contains("Blocked by: #1 Issue 1 [open] (github_body)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Blocked by: #4 Issue 4 [open] (github_body)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Blocked by: #3 Issue 3 [open] (github_relation)"),
+        "{shown}"
+    );
+
+    // A declared edge (as `conductor_upsert_ticket` writes) sits alongside.
+    let conn = rusqlite::Connection::open(home.path().join("conductor.db")).unwrap();
+    conn.execute(
+        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type, origin) \
+         SELECT f.id, t.id, 'blocks', 'declared' FROM tickets f, tickets t \
+         WHERE f.source_id = '5' AND t.source_id = '2'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Second sync without the line and the relation: the GitHub edges go, the declared one stays.
+    write_issues("Part 2/2 of #9.");
+    write_relation(&[]);
+    cmd().args(["tickets", "sync"]).assert().success();
+    let shown = get_two();
+    assert!(!shown.contains("github_body"), "{shown}");
+    assert!(!shown.contains("github_relation"), "{shown}");
+    assert!(
+        shown.contains("Blocked by: #5 Issue 5 [open] (declared)"),
+        "{shown}"
+    );
+}
