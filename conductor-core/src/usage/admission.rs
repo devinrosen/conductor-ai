@@ -115,18 +115,23 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// Cost and duration of one completed run's whole tree: the agent runs of every
 /// workflow run in it. Agents are matched by the `parent_run_id` the workflow
-/// runs create them under, never the workflow's own parent agent row (which
-/// carries the total), so nothing is counted twice. Same source as
-/// `run_stats`.
+/// runs create them under, and the workflow's own parent agent row (which
+/// carries the total) is left out by [`super::counted_agent_run`], the rule
+/// `rate::load_run_costs` uses too, so nothing is counted twice. Same source
+/// as `run_stats`.
 fn tree_cost(conn: &Connection, root_id: &str) -> Result<f64> {
     Ok(conn.query_row(
+        &format!(
         "WITH RECURSIVE tree(id, parent_run_id) AS ( \
              SELECT id, parent_run_id FROM workflow_runs WHERE id = ?1 \
              UNION ALL \
              SELECT w.id, w.parent_run_id FROM workflow_runs w \
              JOIN tree t ON w.parent_workflow_run_id = t.id) \
          SELECT COALESCE(SUM(a.cost_usd), 0.0) FROM agent_runs a \
-         WHERE a.parent_run_id IN (SELECT parent_run_id FROM tree)",
+         WHERE a.parent_run_id IN (SELECT parent_run_id FROM tree) \
+         AND {}",
+            super::counted_agent_run("a")
+        ),
         params![root_id],
         |r| r.get::<_, f64>(0),
     )?)

@@ -26,6 +26,16 @@ pub use estimate::{
 pub use probe::{ClaudeProber, UsageProber};
 pub use rate::{RateEstimate, RateSource};
 
+/// SQL predicate on an `agent_runs` alias: true unless the row is some workflow
+/// run's parent agent run. Those rows carry the workflow's total
+/// (`LlmRunMetrics.total_cost_usd`), which its step agent runs already record,
+/// so summing them counts the cost twice (more for nested workflows). Step
+/// rows, plain runs and interactive take-over rows are all counted. Every query
+/// that sums `agent_runs.cost_usd` as spend uses this one rule.
+pub(crate) fn counted_agent_run(alias: &str) -> String {
+    format!("NOT EXISTS (SELECT 1 FROM workflow_runs wr_x WHERE wr_x.parent_run_id = {alias}.id)")
+}
+
 /// Parse an RFC 3339 timestamp; `None` when it doesn't parse.
 fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
