@@ -414,6 +414,9 @@ pub struct Config {
     /// `[sessions]`: launching interactive Claude Code sessions in tmux (RFC 021).
     #[serde(default)]
     pub sessions: SessionsConfig,
+    /// `[usage]`: probing Claude's usage windows when the latest reading is stale (#3490).
+    #[serde(default)]
+    pub usage: UsageConfig,
     /// Named runtime configurations for non-Claude agent runtimes (RFC 007).
     /// The built-in "claude" runtime does not require an entry here.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -437,6 +440,41 @@ pub struct RepoUserSettings {
     /// `.conductor/config.toml`. Off unless set here.
     #[serde(default)]
     pub trust_hooks: bool,
+}
+
+/// `[usage]`: automatic probing for `conductor usage`.
+///
+/// ```toml
+/// [usage]
+/// probe = true
+/// probe_after_secs = 600
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageConfig {
+    /// Run a minimal `claude -p` probe when the latest reading is older than
+    /// `probe_after_secs`. `conductor usage --refresh` probes regardless.
+    #[serde(default = "default_usage_probe")]
+    pub probe: bool,
+    /// Age in seconds after which a reading counts as stale.
+    #[serde(default = "default_usage_probe_after_secs")]
+    pub probe_after_secs: u64,
+}
+
+fn default_usage_probe() -> bool {
+    true
+}
+
+fn default_usage_probe_after_secs() -> u64 {
+    600
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            probe: default_usage_probe(),
+            probe_after_secs: default_usage_probe_after_secs(),
+        }
+    }
 }
 
 /// `[sessions]`: how `conductor session open` launches interactive sessions.
@@ -1240,6 +1278,19 @@ mod tests {
 
     /// Serializes tests that mutate CONDUCTOR_DB_PATH to prevent races.
     static DB_PATH_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn usage_config_defaults_and_parses() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(config.usage.probe);
+        assert_eq!(config.usage.probe_after_secs, 600);
+        let config: Config = toml::from_str("[usage]\nprobe = false\n").unwrap();
+        assert!(!config.usage.probe);
+        assert_eq!(config.usage.probe_after_secs, 600);
+        let config: Config = toml::from_str("[usage]\nprobe_after_secs = 30\n").unwrap();
+        assert!(config.usage.probe);
+        assert_eq!(config.usage.probe_after_secs, 30);
+    }
 
     #[test]
     fn sessions_config_defaults_and_parses() {
