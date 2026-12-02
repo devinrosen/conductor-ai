@@ -222,16 +222,14 @@ pub struct StoredWindow {
     pub utilization: Option<f64>,
     pub used_percentage: Option<f64>,
     pub resets_at: Option<String>,
-    pub status: Option<String>,
 }
 
 impl StoredWindow {
-    fn new(utilization: Option<f64>, resets_at: Option<String>, status: Option<String>) -> Self {
+    fn new(utilization: Option<f64>, resets_at: Option<String>) -> Self {
         Self {
             utilization,
             used_percentage: utilization.map(|u| (u * 1000.0).round() / 10.0),
             resets_at,
-            status,
         }
     }
 }
@@ -260,8 +258,8 @@ pub fn latest_reading(conn: &Connection) -> Result<Option<StoredUsageReading>> {
                     observed_at: r.get(1)?,
                     agent_run_id: r.get(2)?,
                     status: r.get(3)?,
-                    five_hour: StoredWindow::new(r.get(4)?, r.get(5)?, None),
-                    seven_day: StoredWindow::new(r.get(6)?, r.get(7)?, None),
+                    five_hour: StoredWindow::new(r.get(4)?, r.get(5)?),
+                    seven_day: StoredWindow::new(r.get(6)?, r.get(7)?),
                 })
             },
         )
