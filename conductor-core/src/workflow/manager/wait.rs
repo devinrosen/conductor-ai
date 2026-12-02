@@ -661,7 +661,8 @@ pub fn wait_for_workflow_run_with_progress(
 }
 
 fn fmt_age(age: Option<i64>) -> String {
-    age.map(|a| format!("{a}s ago")).unwrap_or_else(|| "never".into())
+    age.map(|a| format!("{a}s ago"))
+        .unwrap_or_else(|| "never".into())
 }
 
 /// Human-readable summary, shared by the CLI and the MCP tool. Starts with `outcome: <x>`.
@@ -1270,8 +1271,22 @@ mod tests {
     #[test]
     fn descendant_lease_counts_toward_lease_age() {
         let conn = setup();
-        insert_run(&conn, "root", None, "running", Some("-35 seconds"), "-1 hours");
-        insert_run(&conn, "kid", Some("root"), "running", Some("+20 seconds"), "-1 hours");
+        insert_run(
+            &conn,
+            "root",
+            None,
+            "running",
+            Some("-35 seconds"),
+            "-1 hours",
+        );
+        insert_run(
+            &conn,
+            "kid",
+            Some("root"),
+            "running",
+            Some("+20 seconds"),
+            "-1 hours",
+        );
         let l = run_tree_liveness(&conn, "root").unwrap();
         assert!(l.lease_age_secs.unwrap() <= 12, "{l:?}");
     }
@@ -1310,7 +1325,10 @@ mod tests {
             Some("+20 seconds"),
             "-1 hours",
         );
-        assert_eq!(run_tree_liveness(&conn, "root").unwrap().live_descendants, 0);
+        assert_eq!(
+            run_tree_liveness(&conn, "root").unwrap().live_descendants,
+            0
+        );
         insert_run(
             &conn,
             "kid",
@@ -1319,7 +1337,10 @@ mod tests {
             Some("+20 seconds"),
             "-1 hours",
         );
-        assert_eq!(run_tree_liveness(&conn, "root").unwrap().live_descendants, 1);
+        assert_eq!(
+            run_tree_liveness(&conn, "root").unwrap().live_descendants,
+            1
+        );
     }
 
     #[test]
