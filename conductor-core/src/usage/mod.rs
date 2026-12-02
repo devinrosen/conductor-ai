@@ -17,8 +17,10 @@ use crate::error::Result;
 
 pub mod admission;
 pub mod estimate;
+pub mod limit;
 pub mod probe;
 pub mod rate;
+pub mod waiter;
 
 pub use estimate::{
     current_usage, usage_report_with_estimate, ProbeMode, UsageEstimate, WindowEstimate,

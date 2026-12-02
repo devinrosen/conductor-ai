@@ -15,6 +15,78 @@ fn register_foreground_run() -> Option<conductor_core::process_registry::Process
     )
 }
 
+/// Parse `--after`: RFC 3339, or epoch seconds.
+fn parse_after(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    if let Ok(secs) = s.trim().parse::<i64>() {
+        return chrono::DateTime::from_timestamp(secs, 0)
+            .with_context(|| format!("invalid epoch seconds: {s}"));
+    }
+    Ok(chrono::DateTime::parse_from_rfc3339(s.trim())
+        .with_context(|| format!("--after must be RFC 3339 or epoch seconds, got '{s}'"))?
+        .with_timezone(&chrono::Utc))
+}
+
+/// `conductor workflow resume <id> --after <ts>`: the detached usage-limit waiter (#3492).
+fn run_usage_waiter(conn: &Connection, config: &Config, id: &str, after: &str) -> Result<()> {
+    use conductor_core::usage::waiter::{run_waiter, SystemClock, WaiterOutcome};
+
+    let after = parse_after(after)?;
+    let _guard = conductor_core::process_registry::register_or_warn(
+        conductor_core::process_registry::ProcessKind::Waiter,
+    );
+    println!(
+        "Usage waiter for run {id}: resuming after {} (pid {})",
+        after.to_rfc3339(),
+        std::process::id()
+    );
+    let bin_dir = conductor_core::workflow::resolve_conductor_bin_dir();
+    let mut resume = || {
+        let input = conductor_core::workflow::WorkflowResumeInput {
+            config,
+            workflow_run_id: id,
+            model: None,
+            runtime: None,
+            from_step: None,
+            restart: false,
+            conductor_bin_dir: bin_dir.clone(),
+            event_sinks: vec![],
+            db_path: None,
+            shutdown: None,
+            usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
+        };
+        conductor_core::workflow::resume_workflow(&input)
+    };
+    let outcome = run_waiter(
+        conn,
+        config,
+        id,
+        after,
+        std::process::id(),
+        &SystemClock,
+        &mut resume,
+    );
+    match outcome {
+        Ok(WaiterOutcome::NotClaimed(why)) => println!("Not waiting: {why}."),
+        Ok(WaiterOutcome::Abandoned(why)) => println!("Not resuming: {why}."),
+        Ok(WaiterOutcome::GaveUp(why)) => {
+            eprintln!("Gave up resuming run {id}: {why}");
+            std::process::exit(1);
+        }
+        Ok(WaiterOutcome::Resumed(result)) if result.all_succeeded => {
+            println!("Workflow resumed and completed successfully.")
+        }
+        Ok(WaiterOutcome::Resumed(_)) => {
+            eprintln!("Workflow resumed but finished with failures.");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Usage waiter for run {id} failed: {e}");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
 /// Where a standalone workflow run executes.
 #[derive(Clone)]
 struct ExecTarget {
@@ -595,8 +667,9 @@ pub fn handle_workflow(
     match command {
         WorkflowCommands::Active => {
             let runs = conductor_core::workflow::list_active_workflow_runs(conn, &[])?;
+            let pending = conductor_core::workflow::list_pending_usage_resumes(conn)?;
 
-            if runs.is_empty() {
+            if runs.is_empty() && pending.is_empty() {
                 println!("No active workflow runs.");
             } else {
                 for run in &runs {
@@ -608,6 +681,23 @@ pub fn handle_workflow(
                         run.workflow_name,
                         run.status,
                     );
+                }
+                if !pending.is_empty() {
+                    println!("Waiting for a usage reset:");
+                    let now = chrono::Utc::now();
+                    for run in &pending {
+                        let label = run.target_label.as_deref().unwrap_or("-");
+                        println!(
+                            "  {:<26}  {:<30}  {label}",
+                            &run.id[..26.min(run.id.len())],
+                            run.workflow_name,
+                        );
+                        if let Some(line) =
+                            conductor_core::usage::limit::render_usage_limit(run, now)
+                        {
+                            println!("    {line}");
+                        }
+                    }
                 }
             }
         }
@@ -1106,6 +1196,11 @@ pub fn handle_workflow(
                             conductor_core::usage::admission::render_run_admission(&d)
                         );
                     }
+                    if let Some(line) =
+                        conductor_core::usage::limit::render_usage_limit(&run, chrono::Utc::now())
+                    {
+                        println!("  {line}");
+                    }
                     if let Some(ref summary) = run.result_summary {
                         println!("\n{summary}");
                     }
@@ -1210,7 +1305,11 @@ pub fn handle_workflow(
             model,
             restart,
             force,
+            after,
         } => {
+            if let Some(after) = after {
+                return run_usage_waiter(conn, config, &id, &after);
+            }
             let _process_guard = register_foreground_run();
             let resume_input = conductor_core::workflow::WorkflowResumeInput {
                 usage_admission: conductor_core::workflow::UsageAdmission::Check { force },
@@ -1273,7 +1372,14 @@ pub fn handle_workflow(
             }
         }
         WorkflowCommands::Cancel { id } => {
+            let pending_waiter = conductor_core::workflow::get_workflow_run(conn, &id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.usage_limit.is_some());
             match conductor_core::workflow::cancel_run(conn, &id, "Cancelled by user") {
+                Ok(()) if pending_waiter => {
+                    println!("Workflow run {id} cancelled; its pending usage-limit waiter was stopped.")
+                }
                 Ok(()) => println!("Workflow run {id} cancelled."),
                 Err(e) => {
                     eprintln!("Failed to cancel workflow run {id}: {e}");

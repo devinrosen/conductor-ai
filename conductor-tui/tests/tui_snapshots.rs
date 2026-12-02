@@ -335,6 +335,7 @@ fn snap_workflow_run_detail_with_steps() {
         repo_id: None,
         target_label: None,
         default_bot_name: None,
+        usage_limit: None,
     };
 
     let steps = vec![
@@ -477,6 +478,7 @@ fn snap_workflow_run_detail_ticket_targeted() {
         repo_id: None,
         target_label: None,
         default_bot_name: None,
+        usage_limit: None,
     };
 
     state.selected_workflow_run_id = Some(run.id.clone());

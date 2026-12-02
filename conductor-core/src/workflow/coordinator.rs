@@ -300,6 +300,45 @@ fn deserialize_workflow_snapshot(snapshot: &str) -> Result<runkon_flow::dsl::Wor
     })
 }
 
+/// After a top-level run's engine returned a failure, record a usage-limit
+/// failure on the run and (with `[usage] auto_resume`) start its waiter (#3492).
+/// Errors are logged, never returned: they must not change the run's result.
+fn note_usage_limit_failure(
+    shared_conn: &Arc<std::sync::Mutex<Connection>>,
+    config: &Config,
+    run_id: &str,
+    since: chrono::DateTime<chrono::Utc>,
+    conductor_bin_dir: Option<std::path::PathBuf>,
+    db_path: std::path::PathBuf,
+) {
+    let guard = match lock_shared(shared_conn) {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!(run_id, "usage-limit check skipped: {e}");
+            return;
+        }
+    };
+    let spawner = crate::usage::limit::DetachedWaiterSpawner {
+        conductor_bin_dir,
+        db_path,
+    };
+    if let Err(e) = crate::usage::limit::record_usage_limit_failure(
+        &guard,
+        config,
+        run_id,
+        since,
+        chrono::Utc::now(),
+        &spawner,
+    ) {
+        tracing::warn!(run_id, "recording a usage-limit failure failed: {e}");
+    }
+}
+
+/// Whether an engine error is a cancellation or a lost lease (not a failure to record).
+fn is_cancel_or_lease_lost(e: &runkon_flow::engine_error::EngineError) -> bool {
+    matches!(e, runkon_flow::engine_error::EngineError::Cancelled(_))
+}
+
 /// Acquire the shared SQLite connection mutex, mapping a poison error to a `ConductorError`.
 fn lock_shared(
     conn: &Arc<std::sync::Mutex<Connection>>,
@@ -1074,9 +1113,22 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     )?;
 
     let smoke_stop = params.smoke.as_ref().and_then(|s| s.stopped_at());
+    let exec_started = chrono::Utc::now();
+    let check_usage_limit =
+        params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run;
     let rk_result = match engine.run(&rk_def, &mut rk_state) {
         Ok(r) => r,
         Err(e) => {
+            if check_usage_limit && !is_cancel_or_lease_lost(&e) {
+                note_usage_limit_failure(
+                    &shared_conn,
+                    config,
+                    &wf_run_id,
+                    exec_started,
+                    params.conductor_bin_dir.clone(),
+                    db.clone(),
+                );
+            }
             if matches!(
                 &e,
                 runkon_flow::engine_error::EngineError::Cancelled(
@@ -1153,6 +1205,17 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         ) {
             tracing::warn!("Failed to mark parent run {parent_run_id} failed: {e}");
         }
+    }
+
+    if check_usage_limit && !rk_result.all_succeeded {
+        note_usage_limit_failure(
+            &shared_conn,
+            config,
+            &wf_run_id,
+            exec_started,
+            params.conductor_bin_dir.clone(),
+            db.clone(),
+        );
     }
 
     Ok(rk_result)
@@ -1720,9 +1783,21 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         None,
     )?;
 
+    let exec_started = chrono::Utc::now();
+    let check_usage_limit = wf_run.parent_workflow_run_id.is_none() && !wf_run.dry_run;
     let rk_result = match engine.resume(&rk_def, &mut rk_state) {
         Ok(r) => r,
         Err(e) => {
+            if check_usage_limit && !is_cancel_or_lease_lost(&e) {
+                note_usage_limit_failure(
+                    &shared_conn,
+                    config,
+                    &wf_run.id,
+                    exec_started,
+                    input.conductor_bin_dir.clone(),
+                    db.clone(),
+                );
+            }
             if matches!(
                 &e,
                 runkon_flow::engine_error::EngineError::Cancelled(
@@ -1737,6 +1812,17 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             return Err(map_engine_error(e, &wf_run.workflow_name, "resume"));
         }
     };
+
+    if check_usage_limit && !rk_result.all_succeeded {
+        note_usage_limit_failure(
+            &shared_conn,
+            config,
+            &wf_run.id,
+            exec_started,
+            input.conductor_bin_dir.clone(),
+            db.clone(),
+        );
+    }
 
     Ok(rk_result)
 }

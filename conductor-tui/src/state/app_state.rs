@@ -1175,6 +1175,7 @@ mod tests {
             repo_id: None,
             target_label: None,
             default_bot_name: None,
+            usage_limit: None,
         }
     }
 

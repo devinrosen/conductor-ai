@@ -107,6 +107,7 @@ pub fn create_workflow_run_with_targets(
         repo_id: repo_id.map(String::from),
         target_label: target_label.map(String::from),
         default_bot_name: None,
+        usage_limit: None,
     })
 }
 
@@ -165,7 +166,8 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     update_workflow_status(&tx, workflow_run_id, WorkflowRunStatus::Running, None, None)?;
     tx.execute(
         "UPDATE workflow_runs SET owner_token = NULL, \
-             lease_until = datetime('now', '+' || :grace || ' seconds') \
+             lease_until = datetime('now', '+' || :grace || ' seconds'), \
+             resume_after = NULL, resume_waiter_pid = NULL \
          WHERE id = :id",
         named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
     )?;
@@ -227,9 +229,50 @@ pub fn set_waiting_blocked_on(
     Ok(())
 }
 
+/// Stop a pending usage-limit resume: kill its waiter (if it is a live registered
+/// waiter, so a recycled PID is never signalled) and mark the failed run cancelled.
+/// Even if the signal misses, the waiter exits at its next re-check because the run
+/// is no longer `failed`.
+fn cancel_pending_usage_resume(
+    conn: &Connection,
+    run_id: &str,
+    waiter_pid: Option<i64>,
+    reason: &str,
+) -> Result<()> {
+    if let Some(pid) = waiter_pid.and_then(|p| u32::try_from(p).ok()) {
+        let live_waiter = crate::process_registry::list_live().iter().any(|r| {
+            r.pid == pid && r.kind == crate::process_registry::ProcessKind::Waiter
+        });
+        #[cfg(unix)]
+        if live_waiter {
+            // SAFETY: plain signal to a PID verified against the process registry.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = live_waiter;
+    }
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'cancelled', ended_at = :now, error = :reason, \
+             resume_after = NULL, resume_waiter_pid = NULL \
+         WHERE id = :id",
+        named_params![":now": now, ":reason": reason, ":id": run_id],
+    )?;
+    Ok(())
+}
+
 pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
     let run = super::queries::get_workflow_run(conn, run_id)?
         .ok_or_else(|| ConductorError::Workflow(format!("Workflow run not found: {run_id}")))?;
+
+    // A run failed by a usage limit that is waiting to resume: cancel that instead.
+    if run.status == WorkflowRunStatus::Failed {
+        if let Some(limit) = &run.usage_limit {
+            return cancel_pending_usage_resume(conn, run_id, limit.waiter_pid, reason);
+        }
+    }
 
     if matches!(
         run.status,

@@ -113,6 +113,7 @@ pub(crate) fn make_wf_run_full(
         repo_id: None,
         target_label: None,
         default_bot_name: None,
+        usage_limit: None,
     }
 }
 

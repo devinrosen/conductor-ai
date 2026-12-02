@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 91;
+pub const LATEST_SCHEMA_VERSION: u32 = 92;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1458,6 +1458,21 @@ pub fn run(conn: &Connection) -> Result<()> {
             ))?;
         }
         bump_version(conn, 91)?;
+    }
+
+    // 092: workflow_runs.resume_after / resume_waiter_pid / usage_limit_resumes — a run failed by a
+    // usage limit and its detached waiter (#3492).
+    if version < 92 {
+        if table_exists(conn, "workflow_runs")?
+            && conn
+                .prepare("SELECT resume_after FROM workflow_runs LIMIT 0")
+                .is_err()
+        {
+            conn.execute_batch(include_str!(
+                "migrations/092_workflow_run_usage_limit.sql"
+            ))?;
+        }
+        bump_version(conn, 92)?;
     }
 
     Ok(())
@@ -3431,5 +3446,21 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("091 must tolerate an existing column");
+    }
+
+    #[test]
+    fn test_migration_092_adds_usage_limit_columns_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        run(&conn).unwrap();
+        assert!(conn
+            .prepare("SELECT resume_after, resume_waiter_pid, usage_limit_resumes FROM workflow_runs LIMIT 0")
+            .is_ok());
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '91' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("092 must tolerate existing columns");
     }
 }

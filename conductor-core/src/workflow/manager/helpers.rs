@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::workflow::types::{ConductorWorkflowRun, PendingGateRow};
+use crate::workflow::types::{ConductorWorkflowRun, PendingGateRow, UsageLimitState};
 use crate::workflow::{BlockedOn, WorkflowRun, WorkflowRunStep};
 
 /// Execute a single SQL `UPDATE` and map the rusqlite error to [`crate::error::ConductorError`].
@@ -113,8 +113,18 @@ pub(in crate::workflow) fn row_to_conductor_run(
     row: &rusqlite::Row,
 ) -> rusqlite::Result<ConductorWorkflowRun> {
     let run = row_to_workflow_run(row)?;
+    let resume_after: Option<String> = row.get("resume_after")?;
+    let usage_limit = match resume_after {
+        Some(resume_after) => Some(UsageLimitState {
+            resume_after,
+            waiter_pid: row.get("resume_waiter_pid")?,
+            auto_resumes: row.get("usage_limit_resumes")?,
+        }),
+        None => None,
+    };
     Ok(ConductorWorkflowRun {
         run,
+        usage_limit,
         worktree_id: row.get("worktree_id")?,
         ticket_id: row.get("ticket_id")?,
         repo_id: row.get("repo_id")?,

@@ -2025,3 +2025,175 @@ mod usage_admission {
         assert!(admission.is_none(), "dry runs skip the admission check");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Usage-limit waiter (#3492)
+// ---------------------------------------------------------------------------
+
+/// A failed run of the `hello` workflow (its script fails until `marker` exists),
+/// attached to a registered repo and worktree so it can be resumed, with a
+/// `resume_after` of `resume_after`. Returns the fixture dir (kept alive) and the run id.
+#[cfg(unix)]
+fn failed_usage_limit_run(
+    home: &std::path::Path,
+    resume_after: Option<&str>,
+) -> (tempfile::TempDir, std::path::PathBuf, String) {
+    std::fs::write(
+        home.join("config.toml"),
+        "[usage]\nenabled = false\nprobe = false\nauto_resume_jitter_secs = 0\n",
+    )
+    .unwrap();
+    let fixture = setup_valid_workflow_fixture();
+    let marker = fixture.path().join("marker");
+    std::fs::write(
+        fixture.path().join(".conductor/scripts/greet.sh"),
+        format!("#!/bin/sh\n[ -f {} ] || exit 1\necho hi\n", marker.display()),
+    )
+    .unwrap();
+    let dir = fixture.path().to_str().unwrap();
+    let spec = serde_json::json!({
+        "kind": "run", "workflow_name": "hello", "working_dir": dir, "repo_path": dir,
+    });
+    let out = launch_detached(home, &spec.to_string());
+    let reply = String::from_utf8(out.stderr).unwrap();
+    let run_id = reply.split_whitespace().next().unwrap().to_string();
+    let wt_id = register_repo_and_worktree_fixture(home, fixture.path(), Some(fixture.path()))
+        .unwrap();
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    let status: String = conn
+        .query_row("SELECT status FROM workflow_runs WHERE id = ?1", [&run_id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "failed", "the first attempt must fail: {reply}");
+    conn.execute(
+        "UPDATE workflow_runs SET worktree_id = ?1, \
+         repo_id = (SELECT repo_id FROM worktrees WHERE id = ?1), resume_after = ?2 WHERE id = ?3",
+        rusqlite::params![wt_id, resume_after, run_id],
+    )
+    .unwrap();
+    (fixture, marker, run_id)
+}
+
+#[cfg(unix)]
+fn run_cols(home: &std::path::Path, run_id: &str) -> (String, Option<String>, Option<i64>, i64) {
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    conn.query_row(
+        "SELECT status, resume_after, resume_waiter_pid, usage_limit_resumes \
+         FROM workflow_runs WHERE id = ?1",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_waiter_resumes_the_run_after_the_reset_time() {
+    let home = tempfile::tempdir().unwrap();
+    let after = chrono::Utc::now() + chrono::Duration::seconds(3);
+    let after_ts = after.to_rfc3339();
+    let (_fx, marker, run_id) = failed_usage_limit_run(home.path(), Some(&after_ts));
+    std::fs::write(&marker, "").unwrap();
+
+    let started = std::time::Instant::now();
+    conductor_cmd(home.path())
+        .args(["workflow", "resume", &run_id, "--after", &after_ts])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("completed successfully"));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "the waiter must sleep until the reset time"
+    );
+    let (status, resume_after, pid, resumes) = run_cols(home.path(), &run_id);
+    assert_eq!(status, "completed");
+    assert_eq!((resume_after, pid, resumes), (None, None, 1));
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_waiter_does_nothing_when_the_run_was_cancelled_or_resumed_first() {
+    let home = tempfile::tempdir().unwrap();
+    let after = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), Some(&after));
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+
+    // Resumed by someone else: the pending resume was cleared.
+    conn.execute("UPDATE workflow_runs SET resume_after = NULL", []).unwrap();
+    conductor_cmd(home.path())
+        .args(["workflow", "resume", &run_id, "--after", &after])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Not waiting"));
+    assert_eq!(run_cols(home.path(), &run_id).0, "failed");
+
+    // Cancelled.
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'cancelled', resume_after = ?1",
+        [&after],
+    )
+    .unwrap();
+    conductor_cmd(home.path())
+        .args(["workflow", "resume", &run_id, "--after", &after])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Not waiting"));
+    assert_eq!(run_cols(home.path(), &run_id).0, "cancelled");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_kills_the_usage_waiter() {
+    let home = tempfile::tempdir().unwrap();
+    let after = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), Some(&after));
+
+    let mut waiter = conductor_cmd(home.path())
+        .args(["workflow", "resume", &run_id, "--after", &after])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The waiter records its pid on the run when it claims it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while run_cols(home.path(), &run_id).2.is_none() {
+        assert!(std::time::Instant::now() < deadline, "the waiter never claimed the run");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(run_cols(home.path(), &run_id).2, Some(i64::from(waiter.id())));
+
+    conductor_cmd(home.path())
+        .args(["workflow", "cancel", &run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("waiter was stopped"));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while waiter.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = waiter.kill();
+            panic!("cancelling the run did not stop the waiter");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let (status, resume_after, pid, _) = run_cols(home.path(), &run_id);
+    assert_eq!((status.as_str(), resume_after, pid), ("cancelled", None, None));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_show_and_workflow_active_show_the_resume_time() {
+    let home = tempfile::tempdir().unwrap();
+    let after = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let (_fx, _marker, run_id) = failed_usage_limit_run(home.path(), Some(&after));
+    conductor_cmd(home.path())
+        .args(["workflow", "run-show", &run_id])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Usage limit: can resume after"));
+    conductor_cmd(home.path())
+        .args(["workflow", "active"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Waiting for a usage reset"))
+        .stdout(predicate::str::contains(&run_id));
+}

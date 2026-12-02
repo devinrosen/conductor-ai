@@ -1238,6 +1238,14 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                             ));
                         }
                     }
+                    if let Some(limit) = run.usage_limit.as_ref().filter(|_| {
+                        run.status == WorkflowRunStatus::Failed
+                    }) {
+                        spans.push(Span::styled(
+                            format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
+                            Style::default().fg(state.theme.label_warning),
+                        ));
+                    }
 
                     ListItem::new(Line::from(spans))
                 }
@@ -1299,6 +1307,14 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                                 Style::default().fg(state.theme.label_error),
                             ));
                         }
+                    }
+                    if let Some(limit) = run.usage_limit.as_ref().filter(|_| {
+                        run.status == WorkflowRunStatus::Failed
+                    }) {
+                        spans.push(Span::styled(
+                            format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
+                            Style::default().fg(state.theme.label_warning),
+                        ));
                     }
 
                     ListItem::new(Line::from(spans))
@@ -1415,11 +1431,23 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Error pane: visible only for Failed runs with a non-empty error field
     let has_error = state.selected_run_has_error();
-    let error_text = if has_error {
-        run_info.and_then(|r| r.error.as_deref()).unwrap_or("")
+    let mut error_text = if has_error {
+        run_info
+            .and_then(|r| r.error.as_deref())
+            .unwrap_or("")
+            .to_string()
     } else {
-        ""
+        String::new()
     };
+    // A pending usage-limit resume goes in the pane as a last line.
+    if has_error {
+        if let Some(line) =
+            run_info.and_then(|r| conductor_core::usage::limit::render_usage_limit(r, chrono::Utc::now()))
+        {
+            error_text.push('\n');
+            error_text.push_str(&line);
+        }
+    }
     let error_height: u16 = if has_error {
         // Estimate wrapped line count: each line of text wraps within available width
         let avail_width = area.width.saturating_sub(4).max(1) as usize; // borders + padding
@@ -1685,7 +1713,7 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Render error pane (chunk 2) when visible
     if has_error {
-        render_error_pane(frame, chunks[2], state, error_text);
+        render_error_pane(frame, chunks[2], state, &error_text);
     }
 
     // Determine if the selected step has agent activity to show
@@ -1714,6 +1742,18 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
         };
         render_step_list(frame, chunks[3], state, effective_focus);
     }
+}
+
+/// `HH:MM` local time of a stored `resume_after` (RFC 3339), for the run row.
+fn resume_time_label(resume_after: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(resume_after)
+        .map(|d| {
+            format!(
+                "resumes {}",
+                d.with_timezone(&chrono::Local).format("%H:%M")
+            )
+        })
+        .unwrap_or_else(|_| "resumes later".to_string())
 }
 
 fn render_error_pane(frame: &mut Frame, area: Rect, state: &AppState, error_text: &str) {
