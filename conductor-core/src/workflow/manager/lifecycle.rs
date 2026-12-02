@@ -4,6 +4,7 @@ use chrono::Utc;
 use rusqlite::{named_params, Connection};
 use serde_json;
 
+use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
 use crate::agent::AgentManager;
 use crate::error::{ConductorError, Result};
 
@@ -165,10 +166,12 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     let tx = conn.unchecked_transaction()?;
     update_workflow_status(&tx, workflow_run_id, WorkflowRunStatus::Running, None, None)?;
     tx.execute(
-        "UPDATE workflow_runs SET owner_token = NULL, \
-             lease_until = datetime('now', '+' || :grace || ' seconds'), \
-             resume_after = NULL, resume_waiter_pid = NULL \
-         WHERE id = :id",
+        &format!(
+            "UPDATE workflow_runs SET owner_token = NULL, \
+                 lease_until = datetime('now', '+' || :grace || ' seconds'), \
+                 {CLEAR_USAGE_LIMIT_SET} \
+             WHERE id = :id"
+        ),
         named_params![":grace": RESUME_GRACE_LEASE_SECS, ":id": workflow_run_id],
     )?;
     tx.commit()?;
@@ -255,9 +258,11 @@ fn cancel_pending_usage_resume(
     }
     let now = Utc::now().to_rfc3339();
     conn.execute(
-        "UPDATE workflow_runs SET status = 'cancelled', ended_at = :now, error = :reason, \
-             resume_after = NULL, resume_waiter_pid = NULL \
-         WHERE id = :id",
+        &format!(
+            "UPDATE workflow_runs SET status = 'cancelled', ended_at = :now, error = :reason, \
+                 {CLEAR_USAGE_LIMIT_SET} \
+             WHERE id = :id"
+        ),
         named_params![":now": now, ":reason": reason, ":id": run_id],
     )?;
     Ok(())

@@ -26,6 +26,28 @@ fn parse_after(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
         .with_timezone(&chrono::Utc))
 }
 
+/// The CLI's `WorkflowResumeInput` for resuming `id` from the failed step with
+/// no overrides; the Resume handler overrides model, step and restart.
+fn cli_resume_input<'a>(
+    config: &'a Config,
+    id: &'a str,
+    usage_admission: conductor_core::workflow::UsageAdmission,
+) -> conductor_core::workflow::WorkflowResumeInput<'a> {
+    conductor_core::workflow::WorkflowResumeInput {
+        config,
+        workflow_run_id: id,
+        model: None,
+        runtime: None,
+        from_step: None,
+        restart: false,
+        conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
+        event_sinks: vec![],
+        db_path: None,
+        shutdown: None,
+        usage_admission,
+    }
+}
+
 /// `conductor workflow resume <id> --after <ts>`: the detached usage-limit waiter (#3492).
 fn run_usage_waiter(conn: &Connection, config: &Config, id: &str, after: &str) -> Result<()> {
     use conductor_core::usage::waiter::{run_waiter, SystemClock, WaiterOutcome};
@@ -39,21 +61,12 @@ fn run_usage_waiter(conn: &Connection, config: &Config, id: &str, after: &str) -
         after.to_rfc3339(),
         std::process::id()
     );
-    let bin_dir = conductor_core::workflow::resolve_conductor_bin_dir();
     let mut resume = || {
-        let input = conductor_core::workflow::WorkflowResumeInput {
+        let input = cli_resume_input(
             config,
-            workflow_run_id: id,
-            model: None,
-            runtime: None,
-            from_step: None,
-            restart: false,
-            conductor_bin_dir: bin_dir.clone(),
-            event_sinks: vec![],
-            db_path: None,
-            shutdown: None,
-            usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
-        };
+            id,
+            conductor_core::workflow::UsageAdmission::Check { force: false },
+        );
         conductor_core::workflow::resume_workflow(&input)
     };
     let outcome = run_waiter(
@@ -1312,17 +1325,14 @@ pub fn handle_workflow(
             }
             let _process_guard = register_foreground_run();
             let resume_input = conductor_core::workflow::WorkflowResumeInput {
-                usage_admission: conductor_core::workflow::UsageAdmission::Check { force },
-                config,
-                workflow_run_id: &id,
                 model: model.as_deref(),
-                runtime: None,
                 from_step: from_step.as_deref(),
                 restart,
-                conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
-                event_sinks: vec![],
-                db_path: None,
-                shutdown: None,
+                ..cli_resume_input(
+                    config,
+                    &id,
+                    conductor_core::workflow::UsageAdmission::Check { force },
+                )
             };
 
             if restart {

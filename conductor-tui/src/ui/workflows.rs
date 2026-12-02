@@ -1238,16 +1238,7 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                             ));
                         }
                     }
-                    if let Some(limit) = run
-                        .usage_limit
-                        .as_ref()
-                        .filter(|_| run.status == WorkflowRunStatus::Failed)
-                    {
-                        spans.push(Span::styled(
-                            format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
-                            Style::default().fg(state.theme.label_warning),
-                        ));
-                    }
+                    push_usage_limit_span(&mut spans, run, state.theme.label_warning);
 
                     ListItem::new(Line::from(spans))
                 }
@@ -1310,16 +1301,7 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                             ));
                         }
                     }
-                    if let Some(limit) = run
-                        .usage_limit
-                        .as_ref()
-                        .filter(|_| run.status == WorkflowRunStatus::Failed)
-                    {
-                        spans.push(Span::styled(
-                            format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
-                            Style::default().fg(state.theme.label_warning),
-                        ));
-                    }
+                    push_usage_limit_span(&mut spans, run, state.theme.label_warning);
 
                     ListItem::new(Line::from(spans))
                 }
@@ -2261,6 +2243,24 @@ fn ordinal_suffix(n: i64) -> &'static str {
         2 => "nd",
         3 => "rd",
         _ => "th",
+    }
+}
+
+/// Appends the "⏲ resume time" span for a run failed by a usage limit.
+fn push_usage_limit_span(
+    spans: &mut Vec<Span<'static>>,
+    run: &conductor_core::workflow::ConductorWorkflowRun,
+    color: ratatui::style::Color,
+) {
+    if let Some(limit) = run
+        .usage_limit
+        .as_ref()
+        .filter(|_| run.status == WorkflowRunStatus::Failed)
+    {
+        spans.push(Span::styled(
+            format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
+            Style::default().fg(color),
+        ));
     }
 }
 

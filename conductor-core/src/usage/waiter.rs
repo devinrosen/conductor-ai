@@ -5,11 +5,12 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use super::parse_time;
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
+use crate::workflow::manager::usage_resume::{self, UsageResumeState};
 use crate::workflow::WorkflowResult;
 
 /// How often the waiter re-reads the run while it sleeps.
@@ -58,17 +59,10 @@ enum RunCheck {
 }
 
 fn check_run(conn: &Connection, run_id: &str, pid: u32) -> Result<RunCheck> {
-    let row: Option<(String, Option<i64>)> = conn
-        .query_row(
-            "SELECT status, resume_waiter_pid FROM workflow_runs WHERE id = ?1",
-            [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(match row {
+    Ok(match usage_resume::get_usage_resume_state(conn, run_id)? {
         None => RunCheck::Gone,
-        Some((status, _)) if status != "failed" => RunCheck::NotFailed(status),
-        Some((_, Some(p))) if p == i64::from(pid) => RunCheck::Mine,
+        Some(st) if st.status != "failed" => RunCheck::NotFailed(st.status),
+        Some(st) if st.waiter_pid == Some(i64::from(pid)) => RunCheck::Mine,
         Some(_) => RunCheck::Other,
     })
 }
@@ -109,39 +103,34 @@ pub fn run_waiter(
     resume: &mut dyn FnMut() -> Result<WorkflowResult>,
 ) -> Result<WaiterOutcome> {
     // Claim: only a failed run whose `resume_after` is the time we were given.
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT status, resume_after FROM workflow_runs WHERE id = ?1",
-            [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let row = usage_resume::get_usage_resume_state(conn, run_id)?;
     let stored = match row {
         None => return Ok(WaiterOutcome::NotClaimed("the run does not exist".into())),
-        Some((status, _)) if status != "failed" => {
+        Some(st) if st.status != "failed" => {
             return Ok(WaiterOutcome::NotClaimed(format!(
-                "the run is {status}, not failed"
+                "the run is {}, not failed",
+                st.status
             )))
         }
-        Some((_, None)) => {
+        Some(UsageResumeState {
+            resume_after: None, ..
+        }) => {
             return Ok(WaiterOutcome::NotClaimed(
                 "the run has no pending usage resume (it was resumed)".into(),
             ))
         }
-        Some((_, Some(s))) => s,
+        Some(UsageResumeState {
+            resume_after: Some(s),
+            ..
+        }) => s,
     };
     if parse_time(&stored) != Some(after) {
         return Ok(WaiterOutcome::NotClaimed(format!(
             "the run's resume time is now {stored}, not the one this waiter was started for"
         )));
     }
-    let claimed = conn.execute(
-        "UPDATE workflow_runs SET resume_waiter_pid = ?1 \
-         WHERE id = ?2 AND status = 'failed' AND resume_after = ?3 \
-         AND (resume_waiter_pid IS NULL OR resume_waiter_pid = ?1)",
-        params![i64::from(pid), run_id, stored],
-    )?;
-    if claimed == 0 {
+    let claimed = usage_resume::claim_usage_waiter(conn, run_id, &stored, pid)?;
+    if !claimed {
         return Ok(WaiterOutcome::NotClaimed(
             "another waiter already holds the run".into(),
         ));
@@ -185,13 +174,8 @@ pub fn run_waiter(
         }
 
         // Hand off: from here the resume owns the run.
-        let handed = conn.execute(
-            "UPDATE workflow_runs SET resume_waiter_pid = NULL, resume_after = NULL, \
-             usage_limit_resumes = usage_limit_resumes + 1 \
-             WHERE id = ?1 AND status = 'failed' AND resume_waiter_pid = ?2",
-            params![run_id, i64::from(pid)],
-        )?;
-        if handed == 0 {
+        let handed = usage_resume::hand_off_usage_resume(conn, run_id, pid)?;
+        if !handed {
             return Ok(WaiterOutcome::Abandoned(
                 "the run was resumed or cancelled at the last moment".into(),
             ));
@@ -207,15 +191,11 @@ pub fn run_waiter(
                 target = refusal_reset(&d, now)
                     .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_RETRY_SECS));
                 let give_up = refusals >= MAX_REFUSALS;
-                conn.execute(
-                    "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = ?2, \
-                     usage_limit_resumes = MAX(usage_limit_resumes - 1, 0) \
-                     WHERE id = ?3 AND status = 'failed' AND resume_after IS NULL",
-                    params![
-                        target.to_rfc3339(),
-                        if give_up { None } else { Some(i64::from(pid)) },
-                        run_id
-                    ],
+                usage_resume::restore_usage_resume(
+                    conn,
+                    run_id,
+                    &target.to_rfc3339(),
+                    if give_up { None } else { Some(pid) },
                 )?;
                 if give_up {
                     return Ok(WaiterOutcome::GaveUp(d.message.clone()));

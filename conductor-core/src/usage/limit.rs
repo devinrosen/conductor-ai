@@ -205,12 +205,21 @@ impl WaiterSpawner for DetachedWaiterSpawner {
             .parent()
             .map(|p| p.join("logs"))
             .unwrap_or_else(|| PathBuf::from("logs"));
-        std::fs::create_dir_all(&log_dir)?;
+        let log_path = log_dir.join(format!("usage-waiter-{run_id}.log"));
+        let io_err = |what: &str, path: &std::path::Path, e: std::io::Error| {
+            ConductorError::Workflow(format!(
+                "usage waiter for run {run_id} not started: failed to {what} {path:?}: {e}"
+            ))
+        };
+        std::fs::create_dir_all(&log_dir).map_err(|e| io_err("create log dir", &log_dir, e))?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(log_dir.join(format!("usage-waiter-{run_id}.log")))?;
-        let log_err = log.try_clone()?;
+            .open(&log_path)
+            .map_err(|e| io_err("open log", &log_path, e))?;
+        let log_err = log
+            .try_clone()
+            .map_err(|e| io_err("duplicate log handle for", &log_path, e))?;
 
         let mut cmd = Command::new(&exe);
         cmd.args(["workflow", "resume", run_id, "--after", resume_after])
@@ -269,15 +278,8 @@ pub fn record_usage_limit_failure(
         return Ok(None);
     };
     let resume_after = resets_at.to_rfc3339();
-    conn.execute(
-        "UPDATE workflow_runs SET resume_after = ?1, resume_waiter_pid = NULL WHERE id = ?2",
-        params![resume_after, run_id],
-    )?;
-    let auto_resumes = conn.query_row(
-        "SELECT usage_limit_resumes FROM workflow_runs WHERE id = ?1",
-        [run_id],
-        |r| r.get::<_, i64>(0),
-    )?;
+    let auto_resumes =
+        crate::workflow::manager::usage_resume::record_usage_limit(conn, run_id, &resume_after)?;
     if config.usage.auto_resume && auto_resumes < i64::from(config.usage.auto_resume_max) {
         spawner.spawn(run_id, &resume_after)?;
     }
