@@ -196,6 +196,18 @@ pub struct WaitSummary {
     pub elapsed_secs: u64,
     /// Seconds since the newest sign of life in the run tree, if any. Never negative.
     pub last_signal_age_secs: Option<i64>,
+    /// Why the run counts as stalled. Only set for `Stalled`.
+    pub stall_reason: Option<String>,
+    /// Time of the newest sign of life, `YYYY-MM-DD HH:MM:SS` UTC.
+    pub last_signal_at: Option<String>,
+    /// Seconds since the newest lease renewal in the run tree (`lease_until` minus the
+    /// engine lease TTL), if any run has a lease.
+    pub lease_age_secs: Option<i64>,
+    /// Seconds since the newest step start or end in the run tree, if any step exists.
+    pub step_activity_age_secs: Option<i64>,
+    pub step_activity_at: Option<String>,
+    /// The stall threshold in force, in seconds.
+    pub stall_after_secs: u64,
     pub last_step: Option<WaitStepSummary>,
     /// Gates waiting for a person, oldest first. Only set for `GateWaiting`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -222,26 +234,62 @@ const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
            SELECT r.id FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
          )";
 
-/// Returns `(age of newest sign of life in secs, non-terminal descendants with a fresh lease)`.
-fn run_tree_liveness(conn: &Connection, run_id: &str) -> Result<(Option<i64>, usize)> {
-    let age: Option<i64> = conn.query_row(
-        &format!(
-            "{RUN_TREE_CTE},
-         signals(ts) AS (
-           SELECT MIN(datetime(lease_until, '-' || :ttl || ' seconds'), datetime('now'))
+/// Signs of life in a run tree, from one query so every age shares one `now`.
+#[derive(Debug, Clone, Default)]
+struct Liveness {
+    /// Seconds since the newest of all signals. Never negative.
+    last_signal_age_secs: Option<i64>,
+    /// That signal's time, normalized `YYYY-MM-DD HH:MM:SS` UTC.
+    last_signal_at: Option<String>,
+    /// Seconds since the newest derived lease renewal across the tree.
+    lease_age_secs: Option<i64>,
+    /// Seconds since the newest step `started_at` / `ended_at` across the tree.
+    step_activity_age_secs: Option<i64>,
+    step_activity_at: Option<String>,
+    /// Non-terminal descendants with a fresh lease.
+    live_descendants: usize,
+}
+
+fn run_tree_liveness(conn: &Connection, run_id: &str) -> Result<Liveness> {
+    const AGE: &str = "CAST((julianday('now') - julianday({c})) * 86400 AS INTEGER)";
+    let age = |c: &str| AGE.replace("{c}", c);
+    let sql = format!(
+        "{RUN_TREE_CTE},
+         signals(kind, ts) AS (
+           SELECT 'lease', MIN(datetime(lease_until, '-' || :ttl || ' seconds'), datetime('now'))
              FROM workflow_runs WHERE id IN (SELECT id FROM tree)
-           UNION ALL SELECT datetime(started_at) FROM workflow_runs WHERE id IN (SELECT id FROM tree)
-           UNION ALL SELECT datetime(started_at) FROM workflow_run_steps
+           UNION ALL SELECT 'run', datetime(started_at) FROM workflow_runs
+             WHERE id IN (SELECT id FROM tree)
+           UNION ALL SELECT 'step', datetime(started_at) FROM workflow_run_steps
              WHERE workflow_run_id IN (SELECT id FROM tree)
-           UNION ALL SELECT datetime(ended_at) FROM workflow_run_steps
+           UNION ALL SELECT 'step', datetime(ended_at) FROM workflow_run_steps
              WHERE workflow_run_id IN (SELECT id FROM tree)
+         ),
+         agg(last_at, lease_at, step_at) AS (
+           SELECT MAX(ts),
+                  MAX(CASE WHEN kind = 'lease' THEN ts END),
+                  MAX(CASE WHEN kind = 'step' THEN ts END)
+           FROM signals
          )
-         SELECT CAST((julianday('now') - julianday(MAX(ts))) * 86400 AS INTEGER) FROM signals"
-        ),
+         SELECT last_at, {last_age}, {lease_age}, step_at, {step_age} FROM agg",
+        last_age = age("last_at"),
+        lease_age = age("lease_at"),
+        step_age = age("step_at"),
+    );
+    let mut liveness = conn.query_row(
+        &sql,
         named_params![":root": run_id, ":ttl": engine_lease_ttl_secs()],
-        |row| row.get(0),
+        |row| {
+            Ok(Liveness {
+                last_signal_at: row.get(0)?,
+                last_signal_age_secs: row.get::<_, Option<i64>>(1)?.map(|a| a.max(0)),
+                lease_age_secs: row.get::<_, Option<i64>>(2)?.map(|a| a.max(0)),
+                step_activity_at: row.get(3)?,
+                step_activity_age_secs: row.get::<_, Option<i64>>(4)?.map(|a| a.max(0)),
+                live_descendants: 0,
+            })
+        },
     )?;
-    let age = age.map(|a| a.max(0));
 
     let live_descendants: i64 = conn.query_row(
         &format!(
@@ -256,8 +304,25 @@ fn run_tree_liveness(conn: &Connection, run_id: &str) -> Result<(Option<i64>, us
         named_params![":root": run_id],
         |row| row.get(0),
     )?;
+    liveness.live_descendants = live_descendants.max(0) as usize;
+    Ok(liveness)
+}
 
-    Ok((age, live_descendants.max(0) as usize))
+/// One sentence saying why a run counts as stalled, from the signal breakdown.
+fn stall_reason(l: &Liveness, stall_after: Duration) -> String {
+    let lease = match l.lease_age_secs {
+        Some(a) => format!("lease last renewed {a}s ago"),
+        None => "no lease recorded".into(),
+    };
+    let step = match l.step_activity_age_secs {
+        Some(a) => format!("newest step activity {a}s ago"),
+        None => "no step activity".into(),
+    };
+    format!(
+        "no lease renewal or step activity for {}s (stall threshold {}s): {lease}, {step}",
+        l.last_signal_age_secs.unwrap_or(0),
+        stall_after.as_secs()
+    )
 }
 
 fn load_run(conn: &Connection, run_id: &str) -> Result<ConductorWorkflowRun> {
@@ -301,10 +366,13 @@ fn build_summary(
     conn: &Connection,
     run: &ConductorWorkflowRun,
     outcome: WaitOutcome,
+    opts: &WaitOptions,
     started: Instant,
 ) -> Result<WaitSummary> {
     let run_id = run.id.as_str();
-    let (age, _) = run_tree_liveness(conn, run_id)?;
+    let liveness = run_tree_liveness(conn, run_id)?;
+    let stall_reason =
+        (outcome == WaitOutcome::Stalled).then(|| stall_reason(&liveness, opts.stall_after));
     Ok(WaitSummary {
         run_id: run.id.clone(),
         workflow_name: run.workflow_name.clone(),
@@ -312,7 +380,13 @@ fn build_summary(
         status: run.status.to_string(),
         error: run.error.clone(),
         elapsed_secs: started.elapsed().as_secs(),
-        last_signal_age_secs: age,
+        last_signal_age_secs: liveness.last_signal_age_secs,
+        stall_reason,
+        last_signal_at: liveness.last_signal_at,
+        lease_age_secs: liveness.lease_age_secs,
+        step_activity_age_secs: liveness.step_activity_age_secs,
+        step_activity_at: liveness.step_activity_at,
+        stall_after_secs: opts.stall_after.as_secs(),
         last_step: last_step_summary(conn, run_id)?,
         gates: Vec::new(),
     })
@@ -430,7 +504,8 @@ fn evaluate(
 ) -> Result<Option<WaitSummary>> {
     let run = load_run(conn, run_id)?;
     let status = run.status.clone();
-    let (age, live_descendants) = run_tree_liveness(conn, run_id)?;
+    let liveness = run_tree_liveness(conn, run_id)?;
+    let (age, live_descendants) = (liveness.last_signal_age_secs, liveness.live_descendants);
 
     if status.is_terminal() {
         // A descendant still driven by a live engine keeps the wait open; orphans with
@@ -443,7 +518,7 @@ fn evaluate(
             WorkflowRunStatus::Cancelled => WaitOutcome::Cancelled,
             _ => WaitOutcome::Failed,
         };
-        return Ok(Some(build_summary(conn, &run, outcome, started)?));
+        return Ok(Some(build_summary(conn, &run, outcome, opts, started)?));
     }
 
     if age.is_some_and(|a| a > opts.stall_after.as_secs() as i64) {
@@ -451,13 +526,14 @@ fn evaluate(
             conn,
             &run,
             WaitOutcome::Stalled,
+            opts,
             started,
         )?));
     }
     if !opts.through_gates {
         let gates = waiting_gates_in_tree(conn, run_id)?;
         if !gates.is_empty() {
-            let mut summary = build_summary(conn, &run, WaitOutcome::GateWaiting, started)?;
+            let mut summary = build_summary(conn, &run, WaitOutcome::GateWaiting, opts, started)?;
             summary.gates = gates;
             return Ok(Some(summary));
         }
@@ -558,6 +634,7 @@ pub fn wait_for_workflow_run_with_progress(
                     conn,
                     &load_run(conn, run_id)?,
                     WaitOutcome::Timeout,
+                    opts,
                     started,
                 );
             }
@@ -581,6 +658,11 @@ pub fn wait_for_workflow_run_with_progress(
         }
         std::thread::sleep(opts.poll_interval);
     }
+}
+
+fn fmt_age(age: Option<i64>) -> String {
+    age.map(|a| format!("{a}s ago"))
+        .unwrap_or_else(|| "never".into())
 }
 
 /// Human-readable summary, shared by the CLI and the MCP tool. Starts with `outcome: <x>`.
@@ -616,10 +698,13 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
     }
     match s.outcome {
         WaitOutcome::Stalled => {
-            let age = s.last_signal_age_secs.unwrap_or(0);
+            if let Some(r) = &s.stall_reason {
+                out.push_str(&format!("stall reason: {r}\n"));
+            }
             out.push_str(&format!(
-                "hint: no live engine (no lease or step activity for {age}s). \
-                 Resume with `conductor workflow resume {}`.\n",
+                "hint: the run has not necessarily ended: the engine may be dead, or the \
+                 stall rule may have fired on a slow step. Check `conductor workflow active` \
+                 or wait again before `conductor workflow resume {}`.\n",
                 s.run_id
             ));
         }
@@ -659,6 +744,12 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
             ));
         }
         WaitOutcome::Timeout => {
+            out.push_str(&format!(
+                "signals: last signal {}, lease renewed {}, newest step activity {}\n",
+                fmt_age(s.last_signal_age_secs),
+                fmt_age(s.lease_age_secs),
+                fmt_age(s.step_activity_age_secs)
+            ));
             out.push_str("hint: run is still in progress; wait again to keep waiting.\n");
         }
         _ => {}
@@ -903,7 +994,7 @@ mod tests {
             Some("+20 seconds"),
             "-30 seconds",
         );
-        let (age, _) = run_tree_liveness(&conn, "r").unwrap();
+        let age = run_tree_liveness(&conn, "r").unwrap().last_signal_age_secs;
         // Newest signal is the lease renewal (~10s ago), so never negative and never ~a day.
         assert!((0..=12).contains(&age.unwrap()), "age was {age:?}");
         assert!(eval(&conn, "r").is_none());
@@ -914,7 +1005,7 @@ mod tests {
         let conn = setup();
         insert_run(&conn, "r", None, "running", Some("+25 seconds"), "-1 hours");
         insert_step(&conn, "s", "r", "old", "-1 hours", Some("-59 minutes"));
-        let (age, _) = run_tree_liveness(&conn, "r").unwrap();
+        let age = run_tree_liveness(&conn, "r").unwrap().last_signal_age_secs;
         assert!((0..=8).contains(&age.unwrap()), "age was {age:?}");
     }
 
@@ -923,7 +1014,7 @@ mod tests {
         let conn = setup();
         insert_run(&conn, "r", None, "running", Some("+60 seconds"), "-1 hours");
         insert_step(&conn, "s", "r", "old", "-1 hours", Some("-59 minutes"));
-        let (age, _) = run_tree_liveness(&conn, "r").unwrap();
+        let age = run_tree_liveness(&conn, "r").unwrap().last_signal_age_secs;
         assert_eq!(age, Some(0));
         assert!(eval(&conn, "r").is_none());
     }
@@ -1086,6 +1177,12 @@ mod tests {
             error: None,
             elapsed_secs: 5,
             last_signal_age_secs: Some(123),
+            stall_reason: None,
+            last_signal_at: None,
+            lease_age_secs: None,
+            step_activity_age_secs: None,
+            step_activity_at: None,
+            stall_after_secs: 60,
             last_step: None,
             gates: Vec::new(),
         }
@@ -1118,11 +1215,80 @@ mod tests {
     }
 
     #[test]
-    fn format_stalled_hint_has_resume_command() {
-        let text = format_wait_summary(&summary(WaitOutcome::Stalled));
+    fn format_stalled_names_reason_and_does_not_say_resume_unconditionally() {
+        let text = format_wait_summary(&WaitSummary {
+            stall_reason: Some("no lease renewal or step activity for 123s".into()),
+            ..summary(WaitOutcome::Stalled)
+        });
         assert!(text.starts_with("outcome: stalled"));
-        assert!(text.contains("for 123s"));
-        assert!(text.contains("conductor workflow resume run1"));
+        assert!(text.contains("stall reason: no lease renewal or step activity for 123s"));
+        assert!(text.contains("conductor workflow active"));
+        assert!(text.contains("not necessarily ended"));
+    }
+
+    #[test]
+    fn stalled_summary_carries_reason_and_breakdown() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "running", Some("-35 seconds"), "-1 hours");
+        insert_step(&conn, "s", "r", "old", "-10 minutes", Some("-5 minutes"));
+        let s = eval(&conn, "r").unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Stalled);
+        let reason = s.stall_reason.clone().unwrap();
+        assert!(reason.contains("lease last renewed"), "{reason}");
+        assert!(reason.contains("newest step activity"), "{reason}");
+        assert!(reason.contains("threshold 60s"), "{reason}");
+        assert_eq!(s.stall_after_secs, 60);
+        assert!(s.lease_age_secs.unwrap() >= 64);
+        assert!((299..=305).contains(&s.step_activity_age_secs.unwrap()));
+        assert_eq!(s.last_signal_age_secs, s.lease_age_secs);
+        assert!(s.last_signal_at.is_some() && s.step_activity_at.is_some());
+    }
+
+    #[test]
+    fn fresh_lease_old_steps_reports_small_lease_age_on_timeout() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "running", Some("+20 seconds"), "-1 hours");
+        insert_step(&conn, "s", "r", "old", "-1 hours", Some("-59 minutes"));
+        let run = load_run(&conn, "r").unwrap();
+        let s = build_summary(&conn, &run, WaitOutcome::Timeout, &opts(), Instant::now()).unwrap();
+        assert!(s.stall_reason.is_none());
+        assert!(s.lease_age_secs.unwrap() <= 12);
+        assert!(s.step_activity_age_secs.unwrap() >= 3500);
+        let text = format_wait_summary(&s);
+        assert!(text.contains("signals: last signal"), "{text}");
+    }
+
+    #[test]
+    fn run_without_steps_has_no_step_activity() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "running", Some("-35 seconds"), "-1 hours");
+        let s = eval(&conn, "r").unwrap();
+        assert!(s.step_activity_age_secs.is_none());
+        assert!(s.step_activity_at.is_none());
+        assert!(s.stall_reason.unwrap().contains("no step activity"));
+    }
+
+    #[test]
+    fn descendant_lease_counts_toward_lease_age() {
+        let conn = setup();
+        insert_run(
+            &conn,
+            "root",
+            None,
+            "running",
+            Some("-35 seconds"),
+            "-1 hours",
+        );
+        insert_run(
+            &conn,
+            "kid",
+            Some("root"),
+            "running",
+            Some("+20 seconds"),
+            "-1 hours",
+        );
+        let l = run_tree_liveness(&conn, "root").unwrap();
+        assert!(l.lease_age_secs.unwrap() <= 12, "{l:?}");
     }
 
     #[test]
@@ -1159,7 +1325,10 @@ mod tests {
             Some("+20 seconds"),
             "-1 hours",
         );
-        assert_eq!(run_tree_liveness(&conn, "root").unwrap().1, 0);
+        assert_eq!(
+            run_tree_liveness(&conn, "root").unwrap().live_descendants,
+            0
+        );
         insert_run(
             &conn,
             "kid",
@@ -1168,7 +1337,10 @@ mod tests {
             Some("+20 seconds"),
             "-1 hours",
         );
-        assert_eq!(run_tree_liveness(&conn, "root").unwrap().1, 1);
+        assert_eq!(
+            run_tree_liveness(&conn, "root").unwrap().live_descendants,
+            1
+        );
     }
 
     #[test]
