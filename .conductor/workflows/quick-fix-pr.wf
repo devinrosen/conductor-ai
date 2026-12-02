@@ -80,6 +80,13 @@ workflow quick-fix-pr {
     run = ".conductor/scripts/fmt-fix.sh"
   }
 
+
+  // Regenerate the schema diagram when a migration changed, so CI's Schema
+  // Diagram checks pass on the first run (#3516).
+  script schema-diagram {
+    run = ".conductor/scripts/schema-diagram.sh"
+    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+  }
   script push-and-pr {
     run = ".conductor/scripts/push-and-pr.sh"
     as  = "developer"
@@ -172,6 +179,13 @@ workflow quick-fix-pr {
 
         script fmt-fix-review {
           run = ".conductor/scripts/fmt-fix.sh"
+        }
+
+        // Regenerate the schema diagram when a migration changed, so CI's Schema
+        // Diagram checks pass on the first run (#3516).
+        script schema-diagram-review {
+          run = ".conductor/scripts/schema-diagram.sh"
+          env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
         }
 
         script push {
