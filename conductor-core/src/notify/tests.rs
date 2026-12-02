@@ -1647,6 +1647,35 @@ mod repo_hooks_tests {
     }
 
     #[test]
+    fn a_failed_load_is_reused_until_its_retry_deadline_then_reloaded() {
+        use crate::notify::repo_hooks::{age_cache_entry, trusted_repo_hooks};
+        let fx = Fixture::new("rh-backoff", HOOK_TOML);
+        // A regular file where the script cache directory belongs makes materializing fail.
+        let cache_dir = crate::config::conductor_dir()
+            .join("cache")
+            .join("repo-hooks")
+            .join(&fx.slug);
+        std::fs::create_dir_all(cache_dir.parent().unwrap()).unwrap();
+        std::fs::write(&cache_dir, "in the way").unwrap();
+        assert!(trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created").is_none());
+
+        // Fix the cause. The failure is still inside its deadline, so it is reused
+        // even though the entry is old enough that git is asked about the branch tip.
+        std::fs::remove_file(&cache_dir).unwrap();
+        age_cache_entry(&fx.slug, false);
+        assert!(
+            trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created").is_none(),
+            "a failed load must not reload before its retry deadline"
+        );
+
+        // Once the deadline passes the load runs again and picks up the fix.
+        age_cache_entry(&fx.slug, true);
+        let loaded = trusted_repo_hooks(&fx.conn, &fx.slug, "main", "worktree.created")
+            .expect("reloaded after the deadline");
+        assert_eq!(loaded.hooks.len(), 1);
+    }
+
+    #[test]
     fn run_url_and_bad_entries_are_rejected_and_the_rest_load() {
         let toml = format!(
             "{HOOK_TOML}\

@@ -486,6 +486,22 @@ pub(crate) fn trusted_repo_hooks(
     (!loaded.hooks.is_empty()).then_some(loaded)
 }
 
+/// Test hook: age a repo's cache entry so [`RECHECK_AFTER`] has passed since git last
+/// confirmed it (`verified`), and, when `expire_retry` is set, so a failed load's retry
+/// deadline has passed too. Avoids sleeping in tests.
+#[cfg(test)]
+pub(crate) fn age_cache_entry(slug: &str, expire_retry: bool) {
+    let past = std::time::Instant::now()
+        .checked_sub(RECHECK_AFTER * 2)
+        .expect("monotonic clock far enough from its origin");
+    let mut cache = CACHE.lock().unwrap();
+    let e = cache.get_mut(slug).expect("cache entry for slug");
+    e.verified = past;
+    if expire_retry {
+        e.retry_after = e.retry_after.map(|_| past);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
