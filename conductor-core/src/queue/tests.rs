@@ -339,7 +339,8 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
         None,
         UmbrellaRule::Skip,
         &lookup,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(report.added.len(), 1);
     assert_eq!(report.added[0].base_branch, repo.default_branch);
     assert_eq!(report.skipped.len(), 1);
@@ -499,7 +500,8 @@ fn add_resolved_reports_a_failed_merged_pr_lookup_and_still_queues() {
         None,
         UmbrellaRule::Skip,
         &lookup,
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(report.added.len(), 1);
     assert!(report.skipped.is_empty());
     assert_eq!(report.lookup_failed.len(), 1);
@@ -618,7 +620,10 @@ fn add_resolved_skips_an_umbrella_and_queues_its_parts() {
     let p2 = f.ticket_with_body("alpha", "12", "Part 2/3 of #10\n\nwork");
     f.ticket_with_body("alpha", "13", "Part 3/3 of #10\n\nwork");
     f.conn
-        .execute("UPDATE tickets SET state = 'closed' WHERE source_id = '13'", [])
+        .execute(
+            "UPDATE tickets SET state = 'closed' WHERE source_id = '13'",
+            [],
+        )
         .unwrap();
     let repo = f.repo("alpha");
     // A lookup for the umbrella would fail the test.
@@ -638,7 +643,11 @@ fn add_resolved_skips_an_umbrella_and_queues_its_parts() {
     assert_eq!(report.skipped.len(), 1);
     assert_eq!(report.skipped[0].ticket, "alpha#10");
     assert_eq!(report.skipped[0].reason, "umbrella of #11, #12, #13");
-    assert_eq!(lookup.calls.get(), 2, "no merged-PR lookup for the umbrella");
+    assert_eq!(
+        lookup.calls.get(),
+        2,
+        "no merged-PR lookup for the umbrella"
+    );
 }
 
 #[test]
@@ -714,7 +723,10 @@ fn named_umbrella_is_refused_without_force() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("alpha#10") && err.contains("umbrella of #11"), "{err}");
+    assert!(
+        err.contains("alpha#10") && err.contains("umbrella of #11"),
+        "{err}"
+    );
     assert!(list_items(&f.conn).unwrap().is_empty(), "all or nothing");
     let report = add_resolved(
         &f.conn,
