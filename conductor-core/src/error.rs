@@ -153,6 +153,11 @@ pub enum ConductorError {
     #[error("cannot delete conversation {id}: it has an active or waiting agent run")]
     ConversationHasActiveRun { id: String },
 
+    /// The usage admission check refused to start a run (#3491). The message is
+    /// the full refusal sentence, naming the numbers and `--force`.
+    #[error("{}", .0.message)]
+    UsageAdmissionRefused(Box<crate::usage::admission::AdmissionDecision>),
+
     #[error("notification error: {0}")]
     Notification(String),
 }
@@ -220,6 +225,7 @@ impl ConductorError {
             Self::ConversationNotFound { .. } => 57,
             Self::ConversationHasActiveRun { .. } => 58,
             Self::Notification(_) => 70,
+            Self::UsageAdmissionRefused(_) => 71,
         }
     }
 }

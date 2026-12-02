@@ -272,7 +272,31 @@ Agent runs record the 5-hour and 7-day usage windows as they go. `conductor usag
 [usage]
 probe = true            # false: never probe automatically
 probe_after_secs = 600  # a reading older than this is stale
+enabled = true          # false: never check a run before it starts
+five_hour_max = 90      # refuse a run projected over this 5-hour percentage
+seven_day_max = 95      # refuse when the 7-day estimate is over this
+size_runs = 10          # a run's size is the median of this many recent runs
+default_run_cost_usd = 5.0   # size when there is no history
+default_run_minutes = 60
 ```
+
+### Admission check before a run starts
+
+`workflow run` and `workflow resume` (and `conductor_run_workflow` / `conductor_resume_run`, the TUI and the web UI) check that the run fits in the usage window before it starts. The run's size is the median agent cost of the workflow's last `size_runs` completed top-level runs, in the same repo, else in all repos, else `default_run_cost_usd`. The projection is the current estimate plus `k` x that size. A run is refused when the 5-hour projection is over `five_hour_max` and the window doesn't reset before the run would end, or when the 7-day estimate is over `seven_day_max`. Dry runs, smokes, child workflows, workflows with no agent steps and automatic resumes are never checked, and an unknown usage (no reading and no probe result) is admitted.
+
+A refusal names the current estimate, the run's projected points, the threshold and when the window resets (local time):
+
+```
+Not starting 'ticket-to-pr': 5-hour usage is ~72% now; this run is projected at +15.3 points ($6.10, median of 10 runs in this repo, x 2.50 pts/$) = 87.3%, over the 90% threshold. The window resets 2026-12-02 15:30 local. Re-run with --force (MCP and web API: force: true) to start it anyway.
+```
+
+`--force` (or `force: true`) starts the run anyway; the decision, including the override, is recorded on the run and shown by `conductor workflow run-show`.
+
+```bash
+conductor usage check ticket-to-pr --repo my-repo --json   # the decision `workflow run` would make
+```
+
+`usage check` makes the same decision through the same code and exits 0 whether or not the run would be admitted; read `admitted` in the JSON.
 
 ## Tips
 

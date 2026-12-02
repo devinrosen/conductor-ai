@@ -1177,6 +1177,7 @@ impl App {
             };
 
             let params = WorkflowExecStandalone {
+                usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
                 worktree_id,
                 ticket_id,
                 model,
@@ -1231,6 +1232,7 @@ impl App {
             let working_dir = repo_path.clone();
 
             let params = WorkflowExecStandalone {
+                usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
                 ticket_id,
                 repo_id,
                 model,
@@ -1285,6 +1287,7 @@ impl App {
             };
 
             let params = WorkflowExecStandalone {
+                usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
                 repo_id,
                 model,
                 runtime,
@@ -1335,6 +1338,7 @@ impl App {
             };
 
             let params = WorkflowExecStandalone {
+                usage_admission: conductor_core::workflow::UsageAdmission::Check { force: false },
                 model,
                 runtime,
                 inputs,
@@ -1474,6 +1478,7 @@ impl App {
                 inputs,
                 false,
                 conductor_core::workflow::resolve_conductor_bin_dir(),
+                conductor_core::workflow::UsageAdmission::Check { force: false },
             );
 
             send_workflow_result(&bg_tx, &workflow_display_name, Some(&pr_label), result);

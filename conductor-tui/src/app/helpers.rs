@@ -272,6 +272,10 @@ pub(super) fn send_workflow_result(
                 };
                 tx.send(Action::BackgroundSuccess { message: msg });
             }
+            // A usage admission refusal is not a failure: nothing was started.
+            Err(conductor_core::error::ConductorError::UsageAdmissionRefused(d)) => {
+                tx.send(Action::BackgroundError { message: d.message });
+            }
             Err(e) => {
                 tx.send(Action::BackgroundError {
                     message: format!("Workflow '{workflow_name}'{on_label} failed: {e}"),

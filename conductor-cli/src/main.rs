@@ -11,7 +11,7 @@ mod helpers;
 mod mcp;
 mod setup;
 
-use commands::{AgentCommands, Cli, Commands, SessionCommands, WorkflowCommands};
+use commands::{AgentCommands, Cli, Commands, SessionCommands, UsageCommands, WorkflowCommands};
 
 fn main() -> Result<()> {
     conductor_core::build_info::init(conductor_core::git_build_info!());
@@ -125,9 +125,26 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Setup { command } => handlers::setup::handle_setup(command)?,
         Commands::Mcp { command } => handlers::mcp::handle_mcp(command)?,
-        Commands::Usage { json, refresh } => {
-            handlers::usage::handle_usage(&conductor.conn, &conductor.config, json, refresh)?
-        }
+        Commands::Usage {
+            command:
+                Some(UsageCommands::Check {
+                    workflow,
+                    repo,
+                    json,
+                }),
+            ..
+        } => handlers::usage::handle_usage_check(
+            &conductor.conn,
+            &conductor.config,
+            &workflow,
+            repo.as_deref(),
+            json,
+        )?,
+        Commands::Usage {
+            command: None,
+            json,
+            refresh,
+        } => handlers::usage::handle_usage(&conductor.conn, &conductor.config, json, refresh)?,
         Commands::Dev { command } => handlers::dev::handle_dev(command)?,
         Commands::Notifications { command } => handlers::notifications::handle_notifications(
             command,

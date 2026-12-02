@@ -261,6 +261,7 @@ mod tests {
         UsageConfig {
             probe,
             probe_after_secs: 600,
+            ..UsageConfig::default()
         }
     }
 

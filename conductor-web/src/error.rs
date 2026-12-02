@@ -52,7 +52,8 @@ impl IntoResponse for ApiError {
                     | ConductorError::IssueSourceAlreadyExists { .. }
                     | ConductorError::TicketAlreadyLinked
                     | ConductorError::WorkflowRunAlreadyActive { .. }
-                    | ConductorError::ConversationHasActiveRun { .. } => StatusCode::CONFLICT,
+                    | ConductorError::ConversationHasActiveRun { .. }
+                    | ConductorError::UsageAdmissionRefused(_) => StatusCode::CONFLICT,
                     ConductorError::TicketSync(_) => StatusCode::BAD_GATEWAY,
                     ConductorError::Agent(_)
                     | ConductorError::InvalidInput(_)

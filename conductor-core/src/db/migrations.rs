@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 90;
+pub const LATEST_SCHEMA_VERSION: u32 = 91;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1444,6 +1444,20 @@ pub fn run(conn: &Connection) -> Result<()> {
     if version < 90 {
         conn.execute_batch(include_str!("migrations/090_usage_readings.sql"))?;
         bump_version(conn, 90)?;
+    }
+
+    // 091: workflow_runs.usage_admission — the usage admission decision recorded on a run (#3491).
+    if version < 91 {
+        if table_exists(conn, "workflow_runs")?
+            && conn
+                .prepare("SELECT usage_admission FROM workflow_runs LIMIT 0")
+                .is_err()
+        {
+            conn.execute_batch(include_str!(
+                "migrations/091_workflow_run_usage_admission.sql"
+            ))?;
+        }
+        bump_version(conn, 91)?;
     }
 
     Ok(())
@@ -3400,5 +3414,22 @@ mod tests {
         assert!(conn
             .prepare("SELECT id FROM usage_readings LIMIT 0")
             .is_ok());
+    }
+
+    #[test]
+    fn test_migration_091_adds_usage_admission_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        run(&conn).unwrap();
+        assert!(conn
+            .prepare("SELECT usage_admission FROM workflow_runs LIMIT 0")
+            .is_ok());
+        // A DB at 90 whose column already exists (a re-run after a crash) migrates.
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '90' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("091 must tolerate an existing column");
     }
 }
