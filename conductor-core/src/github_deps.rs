@@ -473,4 +473,30 @@ mod tests {
         assert_eq!(m[&2], None, "a second page keeps stored edges");
         assert_eq!(m[&3], None, "an absent issue keeps stored edges");
     }
+
+    /// A `gh` that exits non-zero (stubbed on PATH, no network) must yield `None` for every
+    /// issue in the chunk, which makes the syncer keep the stored `github_relation` edges
+    /// (see `github_deps_upsert` in tickets/tests.rs).
+    #[test]
+    #[cfg(unix)]
+    fn failing_gh_keeps_stored_edges() {
+        use std::os::unix::fs::PermissionsExt;
+        static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\necho 'HTTP 502 from stub' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![dir.path().to_path_buf()];
+        paths.extend(std::env::split_paths(&old_path));
+        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        let out = fetch_blocked_by("o", "r", &[1, 2, 3], None);
+        std::env::set_var("PATH", old_path);
+
+        assert_eq!(out.len(), 3);
+        assert!(out.values().all(|v| v.is_none()), "{out:?}");
+    }
 }
