@@ -329,7 +329,7 @@ async fn check_usage_admission(
 
 enum AdmissionJob {
     Start {
-        def: WorkflowDef,
+        def: Box<WorkflowDef>,
         repo_id: String,
         repo_path: String,
         working_dir: String,
@@ -586,7 +586,7 @@ pub async fn run_workflow(
         &state,
         &config,
         (!dry_run).then(|| AdmissionJob::Start {
-            def: def.clone(),
+            def: Box::new(def.clone()),
             repo_id: repo_id.clone(),
             repo_path: repo_path.clone(),
             working_dir: wt_path.clone(),
@@ -817,7 +817,7 @@ pub async fn post_workflow_run(
         &state,
         &config,
         (!dry_run).then(|| AdmissionJob::Start {
-            def: def.clone(),
+            def: Box::new(def.clone()),
             repo_id: repo_id.clone(),
             repo_path: repo_path.clone(),
             working_dir: wt_path.clone(),
