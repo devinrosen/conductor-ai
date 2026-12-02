@@ -2047,7 +2047,10 @@ fn failed_usage_limit_run(
     let marker = fixture.path().join("marker");
     std::fs::write(
         fixture.path().join(".conductor/scripts/greet.sh"),
-        format!("#!/bin/sh\n[ -f {} ] || exit 1\necho hi\n", marker.display()),
+        format!(
+            "#!/bin/sh\n[ -f {} ] || exit 1\necho hi\n",
+            marker.display()
+        ),
     )
     .unwrap();
     let dir = fixture.path().to_str().unwrap();
@@ -2057,11 +2060,15 @@ fn failed_usage_limit_run(
     let out = launch_detached(home, &spec.to_string());
     let reply = String::from_utf8(out.stderr).unwrap();
     let run_id = reply.split_whitespace().next().unwrap().to_string();
-    let wt_id = register_repo_and_worktree_fixture(home, fixture.path(), Some(fixture.path()))
-        .unwrap();
+    let wt_id =
+        register_repo_and_worktree_fixture(home, fixture.path(), Some(fixture.path())).unwrap();
     let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
     let status: String = conn
-        .query_row("SELECT status FROM workflow_runs WHERE id = ?1", [&run_id], |r| r.get(0))
+        .query_row(
+            "SELECT status FROM workflow_runs WHERE id = ?1",
+            [&run_id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(status, "failed", "the first attempt must fail: {reply}");
     conn.execute(
@@ -2118,7 +2125,8 @@ fn usage_waiter_does_nothing_when_the_run_was_cancelled_or_resumed_first() {
     let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
 
     // Resumed by someone else: the pending resume was cleared.
-    conn.execute("UPDATE workflow_runs SET resume_after = NULL", []).unwrap();
+    conn.execute("UPDATE workflow_runs SET resume_after = NULL", [])
+        .unwrap();
     conductor_cmd(home.path())
         .args(["workflow", "resume", &run_id, "--after", &after])
         .assert()
@@ -2156,10 +2164,16 @@ fn cancel_kills_the_usage_waiter() {
     // The waiter records its pid on the run when it claims it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while run_cols(home.path(), &run_id).2.is_none() {
-        assert!(std::time::Instant::now() < deadline, "the waiter never claimed the run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the waiter never claimed the run"
+        );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert_eq!(run_cols(home.path(), &run_id).2, Some(i64::from(waiter.id())));
+    assert_eq!(
+        run_cols(home.path(), &run_id).2,
+        Some(i64::from(waiter.id()))
+    );
 
     conductor_cmd(home.path())
         .args(["workflow", "cancel", &run_id])
@@ -2176,7 +2190,10 @@ fn cancel_kills_the_usage_waiter() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let (status, resume_after, pid, _) = run_cols(home.path(), &run_id);
-    assert_eq!((status.as_str(), resume_after, pid), ("cancelled", None, None));
+    assert_eq!(
+        (status.as_str(), resume_after, pid),
+        ("cancelled", None, None)
+    );
 }
 
 #[cfg(unix)]

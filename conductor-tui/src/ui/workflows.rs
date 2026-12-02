@@ -1238,9 +1238,11 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                             ));
                         }
                     }
-                    if let Some(limit) = run.usage_limit.as_ref().filter(|_| {
-                        run.status == WorkflowRunStatus::Failed
-                    }) {
+                    if let Some(limit) = run
+                        .usage_limit
+                        .as_ref()
+                        .filter(|_| run.status == WorkflowRunStatus::Failed)
+                    {
                         spans.push(Span::styled(
                             format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
                             Style::default().fg(state.theme.label_warning),
@@ -1308,9 +1310,11 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                             ));
                         }
                     }
-                    if let Some(limit) = run.usage_limit.as_ref().filter(|_| {
-                        run.status == WorkflowRunStatus::Failed
-                    }) {
+                    if let Some(limit) = run
+                        .usage_limit
+                        .as_ref()
+                        .filter(|_| run.status == WorkflowRunStatus::Failed)
+                    {
                         spans.push(Span::styled(
                             format!("  ⏲ {}", resume_time_label(&limit.resume_after)),
                             Style::default().fg(state.theme.label_warning),
@@ -1441,8 +1445,8 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
     };
     // A pending usage-limit resume goes in the pane as a last line.
     if has_error {
-        if let Some(line) =
-            run_info.and_then(|r| conductor_core::usage::limit::render_usage_limit(r, chrono::Utc::now()))
+        if let Some(line) = run_info
+            .and_then(|r| conductor_core::usage::limit::render_usage_limit(r, chrono::Utc::now()))
         {
             error_text.push('\n');
             error_text.push_str(&line);

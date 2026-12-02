@@ -1468,9 +1468,7 @@ pub fn run(conn: &Connection) -> Result<()> {
                 .prepare("SELECT resume_after FROM workflow_runs LIMIT 0")
                 .is_err()
         {
-            conn.execute_batch(include_str!(
-                "migrations/092_workflow_run_usage_limit.sql"
-            ))?;
+            conn.execute_batch(include_str!("migrations/092_workflow_run_usage_limit.sql"))?;
         }
         bump_version(conn, 92)?;
     }

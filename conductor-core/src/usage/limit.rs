@@ -262,7 +262,10 @@ pub fn record_usage_limit_failure(
         return Ok(None);
     };
     let Some(resets_at) = hit.resets_at else {
-        tracing::warn!(run_id, "run failed on a usage limit but no reset time is known");
+        tracing::warn!(
+            run_id,
+            "run failed on a usage limit but no reset time is known"
+        );
         return Ok(None);
     };
     let resume_after = resets_at.to_rfc3339();
@@ -414,9 +417,11 @@ mod tests {
     }
 
     fn resume_after_of(conn: &Connection) -> Option<String> {
-        conn.query_row("SELECT resume_after FROM workflow_runs WHERE id='r1'", [], |r| {
-            r.get(0)
-        })
+        conn.query_row(
+            "SELECT resume_after FROM workflow_runs WHERE id='r1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
     }
 
@@ -427,23 +432,33 @@ mod tests {
         add_agent(&conn, "a1", "p1", "failed", "boom", 10);
         add_reading(&conn, "a1", &rejected_raw(3600), 11);
         let rec = Recorder::default();
-        let hit =
-            record_usage_limit_failure(&conn, &Config::default(), "r1", at(0), at(20), &rec)
-                .unwrap()
-                .unwrap();
+        let hit = record_usage_limit_failure(&conn, &Config::default(), "r1", at(0), at(20), &rec)
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.resets_at, Some(at(3600)));
         assert_eq!(resume_after_of(&conn), Some(at(3600).to_rfc3339()));
         // auto_resume is off by default: nothing is spawned.
         assert!(rec.0.borrow().is_empty());
-        let run = crate::workflow::get_workflow_run(&conn, "r1").unwrap().unwrap();
-        assert!(render_usage_limit(&run, at(20)).unwrap().contains("can resume after"));
+        let run = crate::workflow::get_workflow_run(&conn, "r1")
+            .unwrap()
+            .unwrap();
+        assert!(render_usage_limit(&run, at(20))
+            .unwrap()
+            .contains("can resume after"));
     }
 
     #[test]
     fn records_from_error_text_with_the_latest_reading_reset() {
         let conn = create_test_conn();
         failed_run(&conn);
-        add_agent(&conn, "a1", "p1", "failed", "You've hit your 5-hour limit", 10);
+        add_agent(
+            &conn,
+            "a1",
+            "p1",
+            "failed",
+            "You've hit your 5-hour limit",
+            10,
+        );
         add_reading(
             &conn,
             "a1",
@@ -458,10 +473,9 @@ mod tests {
         )
         .unwrap();
         let rec = Recorder::default();
-        let hit =
-            record_usage_limit_failure(&conn, &auto_config(3), "r1", at(0), at(20), &rec)
-                .unwrap()
-                .unwrap();
+        let hit = record_usage_limit_failure(&conn, &auto_config(3), "r1", at(0), at(20), &rec)
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.window, Some("five_hour"));
         assert_eq!(
             rec.0.borrow().as_slice(),
@@ -525,7 +539,9 @@ mod tests {
         .unwrap();
         add_agent(&conn, "a1", "pc", "failed", "boom", 10);
         add_reading(&conn, "a1", &rejected_raw(3600), 11);
-        let hit = detect_usage_limit(&conn, "r1", at(0), at(20)).unwrap().unwrap();
+        let hit = detect_usage_limit(&conn, "r1", at(0), at(20))
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.resets_at, Some(at(3600)));
     }
 
@@ -533,7 +549,9 @@ mod tests {
     fn render_without_a_state_is_none() {
         let conn = create_test_conn();
         failed_run(&conn);
-        let run = crate::workflow::get_workflow_run(&conn, "r1").unwrap().unwrap();
+        let run = crate::workflow::get_workflow_run(&conn, "r1")
+            .unwrap()
+            .unwrap();
         assert!(render_usage_limit(&run, at(0)).is_none());
     }
 
@@ -569,7 +587,9 @@ mod tests {
         )
         .unwrap();
         crate::workflow::mark_run_resuming(&conn, "r3").unwrap();
-        let run = crate::workflow::get_workflow_run(&conn, "r3").unwrap().unwrap();
+        let run = crate::workflow::get_workflow_run(&conn, "r3")
+            .unwrap()
+            .unwrap();
         assert!(run.usage_limit.is_none());
     }
 }

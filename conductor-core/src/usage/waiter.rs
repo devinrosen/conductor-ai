@@ -85,10 +85,7 @@ fn refusal_reset(
             .and_then(parse_time)
             .filter(|t| *t > now)
     };
-    let windows: Vec<_> = [&d.five_hour, &d.seven_day]
-        .into_iter()
-        .flatten()
-        .collect();
+    let windows: Vec<_> = [&d.five_hour, &d.seven_day].into_iter().flatten().collect();
     windows
         .iter()
         .filter(|w| w.projected_pct > w.threshold_pct)

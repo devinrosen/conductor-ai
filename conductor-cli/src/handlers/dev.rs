@@ -243,7 +243,9 @@ fn print_waiters(live: &[conductor_core::process_registry::ProcessRecord]) {
                 w.pid,
                 r.id,
                 r.workflow_name,
-                r.usage_limit.as_ref().map_or("-", |l| l.resume_after.as_str())
+                r.usage_limit
+                    .as_ref()
+                    .map_or("-", |l| l.resume_after.as_str())
             ),
             None => println!("waiter {}: no run is waiting on it", w.pid),
         }

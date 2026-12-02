@@ -240,9 +240,9 @@ fn cancel_pending_usage_resume(
     reason: &str,
 ) -> Result<()> {
     if let Some(pid) = waiter_pid.and_then(|p| u32::try_from(p).ok()) {
-        let live_waiter = crate::process_registry::list_live().iter().any(|r| {
-            r.pid == pid && r.kind == crate::process_registry::ProcessKind::Waiter
-        });
+        let live_waiter = crate::process_registry::list_live()
+            .iter()
+            .any(|r| r.pid == pid && r.kind == crate::process_registry::ProcessKind::Waiter);
         #[cfg(unix)]
         if live_waiter {
             // SAFETY: plain signal to a PID verified against the process registry.
