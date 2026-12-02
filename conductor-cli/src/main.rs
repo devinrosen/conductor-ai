@@ -125,7 +125,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Setup { command } => handlers::setup::handle_setup(command)?,
         Commands::Mcp { command } => handlers::mcp::handle_mcp(command)?,
-        Commands::Usage { json } => handlers::usage::handle_usage(&conductor.conn, json)?,
+        Commands::Usage { json, refresh } => {
+            handlers::usage::handle_usage(&conductor.conn, &conductor.config, json, refresh)?
+        }
         Commands::Dev { command } => handlers::dev::handle_dev(command)?,
         Commands::Notifications { command } => handlers::notifications::handle_notifications(
             command,

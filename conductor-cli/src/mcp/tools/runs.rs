@@ -447,11 +447,19 @@ pub(super) fn tool_run_stats(
     }
 }
 
-/// `conductor_usage`: the same JSON as `conductor usage --json`.
+/// `conductor_usage`: the same JSON as `conductor usage --json`, with the
+/// estimate but without probing (`ProbeMode::Off`; the tool is read-only).
 pub(super) fn tool_usage(conductor: &Conductor) -> CallToolResult {
-    let report = conductor_core::usage::usage_report(&conductor.conn, chrono::Utc::now())
-        .map_err(|e| e.to_string())
-        .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
+    use conductor_core::usage::{usage_report_with_estimate, ClaudeProber, ProbeMode};
+    let report = usage_report_with_estimate(
+        &conductor.conn,
+        &conductor.config.usage,
+        chrono::Utc::now(),
+        ProbeMode::Off,
+        &ClaudeProber::from_config(&conductor.config),
+    )
+    .map_err(|e| e.to_string())
+    .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
     match report {
         Ok(t) => tool_ok(t),
         Err(e) => tool_err(e),
@@ -514,7 +522,7 @@ mod tests {
         );
 
         let r = conductor_core::usage::parse_rate_limit_line(
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796227800}}}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":4102444800}}}}"#,
         )
         .unwrap();
         conductor_core::usage::record_reading(&conductor.conn, None, &r, chrono::Utc::now())
@@ -525,6 +533,8 @@ mod tests {
             .to_string();
         let v: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(v["reading"]["five_hour"]["used_percentage"], 50.0);
+        assert_eq!(v["estimate"]["five_hour"]["estimated_pct"], 50.0);
+        assert_eq!(v["estimate"]["probed"], false);
     }
 
     fn run_stats_err(args: serde_json::Value) -> String {

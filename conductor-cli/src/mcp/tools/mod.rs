@@ -591,8 +591,10 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_usage",
             "Latest Claude usage-window reading recorded from conductor's agent runs: 5-hour and \
-             7-day utilization, resets_at for each, and the reading's age in seconds. Read-only. \
-             Same JSON as `conductor usage --json`.",
+             7-day utilization, resets_at for each, and the reading's age in seconds, plus an \
+             `estimate` of the current usage (the reading plus k points per dollar of cost \
+             recorded since it, and k). Read-only: never probes. Same JSON as `conductor usage \
+             --json`, which probes when the reading is stale.",
             schema(&[]),
         ),
         Tool::new(
