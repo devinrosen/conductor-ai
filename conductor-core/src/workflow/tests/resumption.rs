@@ -204,6 +204,7 @@ fn make_resume_input<'a>(
     restart: bool,
 ) -> WorkflowResumeInput<'a> {
     WorkflowResumeInput {
+        usage_admission: Default::default(),
         config,
         workflow_run_id: run_id,
         model: None,
@@ -748,6 +749,7 @@ fn test_resume_allows_restart_on_completed_run() {
 
     // Without restart, completed run should be rejected
     let input = WorkflowResumeInput {
+        usage_admission: Default::default(),
         config,
         workflow_run_id: &run.id,
         model: None,
@@ -764,6 +766,7 @@ fn test_resume_allows_restart_on_completed_run() {
     // With restart, completed run should pass the status check
     // (will fail later due to missing worktree, but the status check should pass)
     let input = WorkflowResumeInput {
+        usage_admission: Default::default(),
         config,
         workflow_run_id: &run.id,
         model: None,
@@ -872,6 +875,7 @@ fn test_resume_workflow_ephemeral_run_rejected() {
     .unwrap();
 
     let result = resume_workflow(&WorkflowResumeInput {
+        usage_admission: Default::default(),
         config: &config,
         workflow_run_id: &run.id,
         model: None,
@@ -924,6 +928,7 @@ fn test_resume_workflow_repo_target() {
     .unwrap();
 
     let resume_result = resume_workflow(&WorkflowResumeInput {
+        usage_admission: Default::default(),
         config: &config,
         workflow_run_id: &run.id,
         model: None,
@@ -977,6 +982,7 @@ fn test_resume_workflow_ticket_target() {
     .unwrap();
 
     let resume_result = resume_workflow(&WorkflowResumeInput {
+        usage_admission: Default::default(),
         config: &config,
         workflow_run_id: &run.id,
         model: None,
@@ -1063,6 +1069,7 @@ fn test_resume_deletes_orphaned_pending_steps() {
     // resume_workflow calls delete_orphaned_pending_steps before building the
     // skip set, so the orphaned row must be gone by the time execution starts.
     let result = resume_workflow(&WorkflowResumeInput {
+        usage_admission: Default::default(),
         config,
         workflow_run_id: &run.id,
         model: None,
@@ -1151,6 +1158,7 @@ fn test_resume_workflow_skips_completed_steps_via_flow_engine() {
 
     // Pass the temp DB path so FlowEngine opens the same on-disk DB.
     let result = resume_workflow(&WorkflowResumeInput {
+        usage_admission: Default::default(),
         config: &config,
         workflow_run_id: &run.id,
         model: None,
@@ -1263,6 +1271,7 @@ fn test_resume_runs_second_occurrence_of_repeated_step_name() {
     .unwrap();
 
     let result = resume_workflow(&WorkflowResumeInput {
+        usage_admission: Default::default(),
         config: &config,
         workflow_run_id: &run.id,
         model: None,
@@ -1478,6 +1487,7 @@ mod child_resume {
     fn run_parent(f: &Fixture) -> crate::workflow::WorkflowResult {
         let ws_str = f.ws.path().to_str().unwrap().to_string();
         let params = crate::workflow::types::WorkflowExecStandalone {
+            usage_admission: Default::default(),
             worktree_id: Some("w1".to_string()),
             repo_id: Some("r1".to_string()),
             db_path: Some(f.db_path.clone()),
@@ -1724,6 +1734,7 @@ mod stale_rows {
     fn run_first(f: &Fx) -> (Connection, String) {
         let w = f.ws.path().to_str().unwrap().to_string();
         let params = crate::workflow::types::WorkflowExecStandalone {
+            usage_admission: Default::default(),
             worktree_id: Some("w1".to_string()),
             repo_id: Some("r1".to_string()),
             db_path: Some(f.db_path.clone()),

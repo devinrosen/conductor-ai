@@ -118,6 +118,10 @@ pub enum LaunchSpec {
         target_label: Option<String>,
         #[serde(default)]
         db_path: Option<PathBuf>,
+        /// The usage admission decision the server already made; the child
+        /// doesn't check again.
+        #[serde(default)]
+        usage_admission: Option<conductor_core::usage::admission::AdmissionDecision>,
     },
     Resume {
         run_id: String,
@@ -127,6 +131,8 @@ pub enum LaunchSpec {
         model: Option<String>,
         #[serde(default)]
         db_path: Option<PathBuf>,
+        #[serde(default)]
+        usage_admission: Option<conductor_core::usage::admission::AdmissionDecision>,
     },
 }
 
@@ -169,9 +175,13 @@ pub struct DetachedChild {
 
 /// Start this same `conductor workflow run` invocation as a detached background
 /// process and wait for it to report the run ID. Returns the run ID string.
-pub fn spawn_background_workflow() -> Result<String> {
+///
+/// `extra_args` are appended to the child's arguments (the usage admission
+/// decision the parent made, so the child doesn't probe again).
+pub fn spawn_background_workflow(extra_args: &[OsString]) -> Result<String> {
     let exe = std::env::current_exe().context("Failed to locate the conductor executable")?;
-    let parent_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut parent_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    parent_args.extend(extra_args.iter().cloned());
     let started = spawn_detached(&exe, |write_fd| child_args(parent_args, write_fd), None)?;
     Ok(started.run_id)
 }
@@ -930,12 +940,14 @@ mod tests {
             dry_run: true,
             target_label: Some("repo/wt".into()),
             db_path: Some(PathBuf::from("/tmp/db")),
+            usage_admission: None,
         };
         let resume = LaunchSpec::Resume {
             run_id: "01X".into(),
             from_step: Some("plan".into()),
             model: None,
             db_path: None,
+            usage_admission: None,
         };
         for spec in [run, resume] {
             let json = serde_json::to_vec(&spec).unwrap();

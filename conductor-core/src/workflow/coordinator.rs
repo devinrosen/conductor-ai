@@ -718,6 +718,37 @@ fn make_schema_resolver(
     })
 }
 
+/// Run the usage admission check for a top-level start or resume (#3491).
+///
+/// `Skip` never checks; `Admitted` reuses a decision the host already made;
+/// `Check` decides here and returns the refusal as
+/// [`ConductorError::UsageAdmissionRefused`].
+fn usage_admission_for(
+    conn: &Connection,
+    config: &crate::config::Config,
+    mode: &crate::workflow::UsageAdmission,
+    workflow: &WorkflowDef,
+    repo_id: Option<&str>,
+    repo_path: &str,
+    working_dir: &str,
+) -> Result<Option<crate::usage::admission::AdmissionDecision>> {
+    use crate::usage::admission;
+    match mode {
+        crate::workflow::UsageAdmission::Skip => Ok(None),
+        crate::workflow::UsageAdmission::Admitted(d) => Ok(Some((**d).clone())),
+        crate::workflow::UsageAdmission::Check { force } => admission::admit_workflow(
+            conn,
+            config,
+            workflow,
+            repo_id,
+            repo_path,
+            working_dir,
+            *force,
+        )
+        .map(Some),
+    }
+}
+
 /// Execute a workflow in a self-contained manner using `runkon_flow::FlowEngine::run()`.
 ///
 /// Opens its own database connection and builds all bridge adapters so the
@@ -780,14 +811,6 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             }
         }
 
-        // Create parent agent run.
-        let parent_prompt = format!("Workflow: {} — {}", workflow.name, workflow.description);
-        let parent_run = agent_mgr.create_run(
-            params.worktree_id.as_deref(),
-            &parent_prompt,
-            params.model.as_deref(),
-        )?;
-
         // Derive repo_id from worktree when not explicitly provided.
         // Cache the fetched Worktree to avoid a second DB lookup during variable injection below.
         let mut fetched_worktree: Option<crate::worktree::Worktree> = None;
@@ -810,6 +833,31 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             _ => None,
         };
         let effective_repo_id: Option<String> = params.repo_id.clone().or(derived_repo_id);
+
+        // Usage admission (#3491): before any row exists, so a refusal leaves
+        // nothing behind. Top-level, non-smoke, non-dry runs only.
+        let usage_decision: Option<crate::usage::admission::AdmissionDecision> =
+            if params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run {
+                usage_admission_for(
+                    conn,
+                    config,
+                    &params.usage_admission,
+                    workflow,
+                    effective_repo_id.as_deref(),
+                    &params.repo_path,
+                    &params.working_dir,
+                )?
+            } else {
+                None
+            };
+
+        // Create parent agent run.
+        let parent_prompt = format!("Workflow: {} — {}", workflow.name, workflow.description);
+        let parent_run = agent_mgr.create_run(
+            params.worktree_id.as_deref(),
+            &parent_prompt,
+            params.model.as_deref(),
+        )?;
 
         let trigger_str = if params.triggered_by_hook {
             "hook".to_string()
@@ -846,6 +894,10 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         // Persist default_bot_name so it can be restored on resume.
         if let Some(ref bot_name) = params.default_bot_name {
             crate::workflow::set_workflow_run_default_bot_name(conn, &wf_run.id, bot_name)?;
+        }
+
+        if let Some(ref d) = usage_decision {
+            crate::usage::admission::set_run_admission(conn, &wf_run.id, d)?;
         }
 
         // Persist loop iteration number for sub-workflow runs.
@@ -1160,6 +1212,7 @@ pub fn resume_workflow_standalone(params: &WorkflowResumeStandalone) -> Result<W
         event_sinks: params.event_sinks.clone(),
         db_path: Some(db),
         shutdown: params.shutdown.clone(),
+        usage_admission: params.usage_admission.clone(),
     };
 
     resume_workflow(&input)
@@ -1186,6 +1239,7 @@ fn make_resume_params(
         conductor_bin_dir,
         shutdown: None,
         event_sinks: vec![],
+        usage_admission: crate::workflow::UsageAdmission::Skip,
     }
 }
 
@@ -1427,6 +1481,34 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             let path = repo.local_path.clone();
             (path.clone(), String::new(), path, owner)
         };
+
+        // Usage admission (#3491) for a person-initiated resume of a top-level run,
+        // before any status change so a refusal leaves the run as it was. The size
+        // is the whole run's (conservative: part of it may already be done).
+        if wf_run.parent_workflow_run_id.is_none()
+            && !wf_run.dry_run
+            && !matches!(input.usage_admission, crate::workflow::UsageAdmission::Skip)
+        {
+            let def = deserialize_workflow_snapshot(&snapshot_string)?;
+            let size_repo_id = wf_run.repo_id.clone().or_else(|| {
+                wf_run
+                    .worktree_id
+                    .as_deref()
+                    .and_then(|id| wt_mgr.get_by_id(id).ok())
+                    .map(|w| w.repo_id)
+            });
+            if let Some(d) = usage_admission_for(
+                conn,
+                config,
+                &input.usage_admission,
+                &def,
+                size_repo_id.as_deref(),
+                &repo_path,
+                &worktree_path,
+            )? {
+                crate::usage::admission::set_run_admission(conn, &wf_run.id, &d)?;
+            }
+        }
 
         // Warn if any running steps have live subprocesses — terminate_subprocesses
         // (called inside mark_interrupted_steps_failed below) will kill them, but the warning
@@ -2491,6 +2573,7 @@ mod tests {
         run_id_notify: Option<crate::workflow::types::RunIdSlot>,
     ) -> WorkflowExecStandalone {
         WorkflowExecStandalone {
+            usage_admission: Default::default(),
             worktree_id: if ticket_id.is_some() {
                 Some("w1".into())
             } else {
@@ -2557,6 +2640,7 @@ mod tests {
         restart: bool,
     ) -> WorkflowResumeInput<'a> {
         WorkflowResumeInput {
+            usage_admission: Default::default(),
             config,
             workflow_run_id: run_id,
             model: None,
@@ -2778,6 +2862,7 @@ mod tests {
         db_path: std::path::PathBuf,
     ) -> crate::workflow::types::WorkflowResumeStandalone {
         crate::workflow::types::WorkflowResumeStandalone {
+            usage_admission: Default::default(),
             config: crate::config::Config::default(),
             workflow_run_id: run_id.to_string(),
             model: None,
@@ -3089,5 +3174,114 @@ mod tests {
             result.is_err(),
             "lock_shared on poisoned mutex must return Err"
         );
+    }
+}
+
+#[cfg(test)]
+mod usage_admission_tests {
+    use super::*;
+    use crate::usage::admission::AdmissionReason;
+    use crate::workflow::UsageAdmission;
+    use chrono::Utc;
+
+    fn agent_def() -> WorkflowDef {
+        runkon_flow::dsl::parse_workflow_str(
+            r#"workflow wf {
+                meta { trigger = "manual" targets = ["worktree"] }
+                call reviewer
+            }"#,
+            "<test>",
+        )
+        .expect("agent workflow should parse")
+    }
+
+    /// A reading at 89% (5-hour) that resets in 5 hours, with `probe = false`,
+    /// and no run history, so the default size ($5 x 2.5 = 12.5 points) pushes
+    /// the projection over 90%.
+    fn nearly_full() -> (Connection, Config) {
+        let conn = crate::test_helpers::create_test_conn();
+        let now = Utc::now();
+        let reset = (now + chrono::Duration::hours(5)).timestamp();
+        let reading = crate::usage::parse_rate_limit_event(&serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+                "five_hour": {"utilization": 0.89, "resetsAt": reset},
+                "seven_day": {"utilization": 0.10, "resetsAt": reset + 400_000}}}
+        }))
+        .unwrap();
+        crate::usage::record_reading(&conn, None, &reading, now).unwrap();
+        let mut config = Config::default();
+        config.usage.probe = false;
+        (conn, config)
+    }
+
+    fn check(
+        conn: &Connection,
+        config: &Config,
+        mode: &UsageAdmission,
+    ) -> Result<Option<crate::usage::admission::AdmissionDecision>> {
+        usage_admission_for(conn, config, mode, &agent_def(), None, "/tmp", "/tmp")
+    }
+
+    #[test]
+    fn check_refuses_when_the_projection_is_over_the_threshold() {
+        let (conn, config) = nearly_full();
+        let err = check(&conn, &config, &UsageAdmission::Check { force: false }).unwrap_err();
+        match err {
+            ConductorError::UsageAdmissionRefused(d) => {
+                assert_eq!(d.reason, AdmissionReason::FiveHourOver);
+                assert!(!d.admitted);
+            }
+            other => panic!("expected a refusal, got {other}"),
+        }
+    }
+
+    #[test]
+    fn force_admits_and_marks_the_decision_forced() {
+        let (conn, config) = nearly_full();
+        let d = check(&conn, &config, &UsageAdmission::Check { force: true })
+            .unwrap()
+            .expect("a decision");
+        assert!(d.admitted && d.forced);
+    }
+
+    #[test]
+    fn skip_never_checks_and_admitted_passes_the_decision_through() {
+        let (conn, config) = nearly_full();
+        assert!(check(&conn, &config, &UsageAdmission::Skip)
+            .unwrap()
+            .is_none());
+        let forced = check(&conn, &config, &UsageAdmission::Check { force: true })
+            .unwrap()
+            .unwrap();
+        let passed = check(
+            &conn,
+            &config,
+            &UsageAdmission::Admitted(Box::new(forced.clone())),
+        )
+        .unwrap();
+        assert_eq!(passed, Some(forced));
+    }
+
+    #[test]
+    fn a_workflow_without_agent_steps_is_admitted_even_when_full() {
+        let (conn, config) = nearly_full();
+        let def = runkon_flow::dsl::parse_workflow_str(
+            r#"workflow wf { meta { trigger = "manual" targets = ["worktree"] } }"#,
+            "<test>",
+        )
+        .unwrap();
+        let d = usage_admission_for(
+            &conn,
+            &config,
+            &UsageAdmission::Check { force: false },
+            &def,
+            None,
+            "/tmp",
+            "/tmp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(d.reason, AdmissionReason::NoAgentSteps);
     }
 }

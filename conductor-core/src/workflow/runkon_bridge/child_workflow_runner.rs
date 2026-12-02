@@ -270,6 +270,7 @@ impl ConductorChildWorkflowRunner {
             ..parent_ctx.exec_config.clone()
         };
         crate::workflow::types::WorkflowExecStandalone {
+            usage_admission: Default::default(),
             config: self.config.clone(),
             workflow,
             worktree_id: target.worktree_id,
@@ -318,6 +319,7 @@ impl ConductorChildWorkflowRunner {
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
     ) -> crate::workflow::types::WorkflowResumeInput<'a> {
         crate::workflow::types::WorkflowResumeInput {
+            usage_admission: Default::default(),
             config: &self.config,
             workflow_run_id,
             model,

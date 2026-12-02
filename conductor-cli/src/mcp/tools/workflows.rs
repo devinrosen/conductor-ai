@@ -289,9 +289,30 @@ pub(super) fn tool_run_workflow(
     };
 
     // Validate the definition here so a bad workflow name fails before spawning.
-    if let Err(e) = load_run_workflow_def(&working_dir, &repo.local_path, workflow_name) {
-        return e;
-    }
+    let workflow_def = match load_run_workflow_def(&working_dir, &repo.local_path, workflow_name) {
+        Ok(def) => def,
+        Err(e) => return e,
+    };
+
+    // Usage admission (#3491), checked here and passed on: the probe can take
+    // longer than the 30 s this call waits for the child to report its run ID.
+    // A dry run uses no usage and is never checked.
+    let usage_admission = if dry_run {
+        None
+    } else {
+        match conductor_core::usage::admission::admit_workflow(
+            conn,
+            config,
+            &workflow_def,
+            Some(&repo.id),
+            &repo.local_path,
+            &working_dir,
+            get_bool_arg(args, "force"),
+        ) {
+            Ok(d) => Some(d),
+            Err(e) => return tool_err(e),
+        }
+    };
 
     // The run executes in its own process on the installed binary (#3124); this
     // call waits for that process to report the run ID, or the startup error.
@@ -306,6 +327,7 @@ pub(super) fn tool_run_workflow(
         dry_run,
         target_label: Some(target_label),
         db_path: Some(conductor.conn_db_path()),
+        usage_admission,
     };
     let launched = match crate::mcp::launch::launch(&spec) {
         Ok(l) => l,

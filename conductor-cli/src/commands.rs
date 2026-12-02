@@ -49,6 +49,8 @@ pub enum Commands {
     },
     /// Show the latest Claude usage-window reading recorded from agent runs, with an estimate
     Usage {
+        #[command(subcommand)]
+        command: Option<UsageCommands>,
         /// Output JSON
         #[arg(long)]
         json: bool,
@@ -205,6 +207,22 @@ pub enum SetupCommands {
 }
 
 #[derive(Subcommand)]
+pub enum UsageCommands {
+    /// Would a run of a workflow be admitted? Makes the decision `workflow run` makes
+    /// (exit 0 either way; read `admitted`)
+    Check {
+        /// Workflow name
+        workflow: String,
+        /// Repo slug: sizes the run from this repo's history and finds the workflow's definition there
+        #[arg(long)]
+        repo: Option<String>,
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum AgentCommands {
     /// Run a Claude agent for a worktree (spawned as a headless subprocess)
     Run {
@@ -325,6 +343,12 @@ pub enum WorkflowCommands {
         /// Additional plugin directories to pass to agent sessions (appended to repo-level plugin_dirs)
         #[arg(long = "plugin-dir")]
         plugin_dirs: Vec<String>,
+        /// Start even if the usage admission check refuses (recorded on the run)
+        #[arg(long)]
+        force: bool,
+        /// Internal: the admission decision (JSON) a `--background` parent already made
+        #[arg(long, hide = true)]
+        usage_admission: Option<String>,
     },
     /// Internal: start the run or resume a JSON spec on stdin describes, detached.
     /// Used by `conductor mcp serve`; the name and spec are a contract between builds.
@@ -459,6 +483,9 @@ pub enum WorkflowCommands {
         /// Restart from the beginning (reuse same run record)
         #[arg(long)]
         restart: bool,
+        /// Resume even if the usage admission check refuses (recorded on the run)
+        #[arg(long)]
+        force: bool,
     },
     /// Cancel a running or waiting workflow
     Cancel {

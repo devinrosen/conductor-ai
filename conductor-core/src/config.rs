@@ -448,6 +448,12 @@ pub struct RepoUserSettings {
 /// [usage]
 /// probe = true
 /// probe_after_secs = 600
+/// enabled = true          # admission check before a run starts (#3491)
+/// five_hour_max = 90.0
+/// seven_day_max = 95.0
+/// size_runs = 10
+/// default_run_cost_usd = 5.0
+/// default_run_minutes = 60
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageConfig {
@@ -458,6 +464,49 @@ pub struct UsageConfig {
     /// Age in seconds after which a reading counts as stale.
     #[serde(default = "default_usage_probe_after_secs")]
     pub probe_after_secs: u64,
+    /// Check that a run fits in the usage windows before it starts. `false`
+    /// skips the check.
+    #[serde(default = "default_usage_enabled")]
+    pub enabled: bool,
+    /// Refuse a run whose projected 5-hour usage (percent) is over this.
+    #[serde(default = "default_usage_five_hour_max")]
+    pub five_hour_max: f64,
+    /// Refuse a run when the 7-day usage estimate (percent) is over this.
+    #[serde(default = "default_usage_seven_day_max")]
+    pub seven_day_max: f64,
+    /// How many recent completed runs of a workflow its size is the median of.
+    #[serde(default = "default_usage_size_runs")]
+    pub size_runs: usize,
+    /// Run cost assumed when there is no history to size a run from.
+    #[serde(default = "default_usage_default_run_cost_usd")]
+    pub default_run_cost_usd: f64,
+    /// Run duration assumed when there is no history to size a run from.
+    #[serde(default = "default_usage_default_run_minutes")]
+    pub default_run_minutes: u64,
+}
+
+fn default_usage_enabled() -> bool {
+    true
+}
+
+fn default_usage_five_hour_max() -> f64 {
+    90.0
+}
+
+fn default_usage_seven_day_max() -> f64 {
+    95.0
+}
+
+fn default_usage_size_runs() -> usize {
+    10
+}
+
+fn default_usage_default_run_cost_usd() -> f64 {
+    5.0
+}
+
+fn default_usage_default_run_minutes() -> u64 {
+    60
 }
 
 fn default_usage_probe() -> bool {
@@ -473,6 +522,12 @@ impl Default for UsageConfig {
         Self {
             probe: default_usage_probe(),
             probe_after_secs: default_usage_probe_after_secs(),
+            enabled: default_usage_enabled(),
+            five_hour_max: default_usage_five_hour_max(),
+            seven_day_max: default_usage_seven_day_max(),
+            size_runs: default_usage_size_runs(),
+            default_run_cost_usd: default_usage_default_run_cost_usd(),
+            default_run_minutes: default_usage_default_run_minutes(),
         }
     }
 }
@@ -1290,6 +1345,26 @@ mod tests {
         let config: Config = toml::from_str("[usage]\nprobe_after_secs = 30\n").unwrap();
         assert!(config.usage.probe);
         assert_eq!(config.usage.probe_after_secs, 30);
+    }
+
+    #[test]
+    fn usage_admission_config_defaults_and_parses() {
+        let u = toml::from_str::<Config>("").unwrap().usage;
+        assert!(u.enabled);
+        assert_eq!(u.five_hour_max, 90.0);
+        assert_eq!(u.seven_day_max, 95.0);
+        assert_eq!(u.size_runs, 10);
+        assert_eq!(u.default_run_cost_usd, 5.0);
+        assert_eq!(u.default_run_minutes, 60);
+        let u = toml::from_str::<Config>(
+            "[usage]\nenabled = false\nfive_hour_max = 80\nsize_runs = 5\n",
+        )
+        .unwrap()
+        .usage;
+        assert!(!u.enabled);
+        assert_eq!(u.five_hour_max, 80.0);
+        assert_eq!(u.size_runs, 5);
+        assert_eq!(u.seven_day_max, 95.0);
     }
 
     #[test]

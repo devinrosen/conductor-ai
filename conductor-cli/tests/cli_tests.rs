@@ -1896,3 +1896,132 @@ mod usage_probe {
             .stderr(predicate::str::contains("claude"));
     }
 }
+
+/// #3491: the usage admission check before a run starts, and `usage check`.
+#[cfg(unix)]
+mod usage_admission {
+    use super::*;
+
+    /// A worktree fixture with an `agentic` workflow (one agent step), a home
+    /// with `probe = false`, and a 5-hour reading of 89% that resets in 5 hours:
+    /// the default run size ($5 x 2.5 pts/$) pushes the projection over 90%.
+    fn nearly_full_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+        let wt = tempfile::tempdir().unwrap();
+        let wf_dir = wt.path().join(".conductor").join("workflows");
+        let agents_dir = wt.path().join(".conductor").join("agents");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            wf_dir.join("agentic.wf"),
+            "workflow agentic {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  call reviewer\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents_dir.join("reviewer.md"),
+            "---\nrole: reviewer\n---\n\nReview the change.\n",
+        )
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "[usage]\nprobe = false\n").unwrap();
+        register_worktree_fixture(home.path(), wt.path());
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let now = chrono::Utc::now();
+        let reset = (now + chrono::Duration::hours(5)).timestamp();
+        let reading = conductor_core::usage::parse_rate_limit_event(&serde_json::json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+                "five_hour": {"utilization": 0.89, "resetsAt": reset},
+                "seven_day": {"utilization": 0.10, "resetsAt": reset + 400_000}}}
+        }))
+        .unwrap();
+        conductor_core::usage::record_reading(&conn, None, &reading, now).unwrap();
+        (home, wt)
+    }
+
+    fn check_json(home: &std::path::Path) -> serde_json::Value {
+        let out = conductor_cmd(home)
+            .args(["usage", "check", "agentic", "--repo", "r", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "usage check must exit 0 even when refusing: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    #[test]
+    fn usage_check_reports_a_refusal_as_json_and_exits_zero() {
+        let (home, _wt) = nearly_full_fixture();
+        let v = check_json(home.path());
+        assert_eq!(v["admitted"], false);
+        assert_eq!(v["reason"], "five_hour_over");
+        assert_eq!(v["five_hour"]["threshold_pct"], 90.0);
+        assert!(v["five_hour"]["resets_at"].is_string());
+    }
+
+    #[test]
+    fn run_is_refused_with_the_numbers_and_creates_no_run() {
+        let (home, _wt) = nearly_full_fixture();
+        conductor_cmd(home.path())
+            .args(["workflow", "run", "agentic", "r", "wt"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Not starting 'agentic'"))
+            .stderr(predicate::str::contains("90%"))
+            .stderr(predicate::str::contains("--force"));
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "a refused run must leave no run record");
+    }
+
+    #[test]
+    fn force_starts_the_run_and_records_the_decision_check_would_make() {
+        let (home, _wt) = nearly_full_fixture();
+        let checked = check_json(home.path());
+        // The run itself fails (no `claude` on the pinned PATH); only the
+        // recorded admission matters here.
+        let _ = conductor_cmd(home.path())
+            .args(["workflow", "run", "agentic", "r", "wt", "--force"])
+            .output()
+            .unwrap();
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let json: String = conn
+            .query_row(
+                "SELECT usage_admission FROM workflow_runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("the forced run records its admission");
+        let recorded: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(recorded["forced"], true);
+        assert_eq!(recorded["admitted"], true);
+        assert_eq!(recorded["reason"], checked["reason"]);
+        assert_eq!(
+            recorded["five_hour"]["projected_pct"],
+            checked["five_hour"]["projected_pct"]
+        );
+    }
+
+    #[test]
+    fn dry_runs_are_never_checked() {
+        let (home, _wt) = nearly_full_fixture();
+        let _ = conductor_cmd(home.path())
+            .args(["workflow", "run", "agentic", "r", "wt", "--dry-run"])
+            .output()
+            .unwrap();
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let admission: Option<String> = conn
+            .query_row(
+                "SELECT usage_admission FROM workflow_runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .expect("a dry run was started");
+        assert!(admission.is_none(), "dry runs skip the admission check");
+    }
+}

@@ -354,6 +354,7 @@ fn spawn_standalone(
     String,
 ) {
     let params = crate::workflow::types::WorkflowExecStandalone {
+        usage_admission: Default::default(),
         db_path: Some(db_path.to_path_buf()),
         ..WorkflowExecStandalone::new(
             Config::default(),

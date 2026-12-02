@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use crate::error::Result;
 
+pub mod admission;
 pub mod estimate;
 pub mod probe;
 pub mod rate;

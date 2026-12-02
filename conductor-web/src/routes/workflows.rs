@@ -242,6 +242,8 @@ pub struct RunWorkflowRequest {
     pub model: Option<String>,
     pub dry_run: Option<bool>,
     pub inputs: Option<HashMap<String, String>>,
+    /// Start even if the usage admission check refuses; recorded on the run.
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -253,6 +255,8 @@ pub struct PostWorkflowRunRequest {
     pub inputs: Option<HashMap<String, String>>,
     pub dry_run: Option<bool>,
     pub model: Option<String>,
+    /// Start even if the usage admission check refuses; recorded on the run.
+    pub force: Option<bool>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -260,6 +264,81 @@ pub struct ResumeWorkflowRequest {
     pub from_step: Option<String>,
     pub model: Option<String>,
     pub restart: Option<bool>,
+    /// Resume even if the usage admission check refuses; recorded on the run.
+    pub force: Option<bool>,
+}
+
+/// A usage admission refusal as a 409 with `{error, admission}`; other errors
+/// pass through.
+fn admission_api_error(e: ConductorError) -> ApiError {
+    match e {
+        ConductorError::UsageAdmissionRefused(d) => ApiError::Conflict(serde_json::json!({
+            "error": d.message,
+            "admission": *d,
+        })),
+        e => ApiError::Core(e),
+    }
+}
+
+/// Run the usage admission check (#3491) off the async runtime, on its own
+/// connection (the probe can take a minute), before the run thread is spawned
+/// so a refusal is an immediate 409. The run then gets the decision as
+/// `Admitted`. `None` skips the check (dry runs).
+async fn check_usage_admission(
+    state: &AppState,
+    config: &conductor_core::config::Config,
+    job: Option<AdmissionJob>,
+) -> Result<conductor_core::workflow::UsageAdmission, ApiError> {
+    use conductor_core::workflow::UsageAdmission;
+    let Some(job) = job else {
+        return Ok(UsageAdmission::Skip);
+    };
+    let db_path = state.db_path.clone();
+    let config = config.clone();
+    let decision = tokio::task::spawn_blocking(move || -> Result<_, ConductorError> {
+        let conn = conductor_core::db::open_database(&db_path)?;
+        match job {
+            AdmissionJob::Start {
+                def,
+                repo_id,
+                repo_path,
+                working_dir,
+                force,
+            } => conductor_core::usage::admission::admit_workflow(
+                &conn,
+                &config,
+                &def,
+                Some(&repo_id),
+                &repo_path,
+                &working_dir,
+                force,
+            )
+            .map(Some),
+            AdmissionJob::Resume { run, force } => {
+                conductor_core::usage::admission::admit_run_resume(&conn, &config, &run, force)
+            }
+        }
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("usage admission task failed: {e}")))?
+    .map_err(admission_api_error)?;
+    Ok(decision
+        .map(|d| UsageAdmission::Admitted(Box::new(d)))
+        .unwrap_or_default())
+}
+
+enum AdmissionJob {
+    Start {
+        def: WorkflowDef,
+        repo_id: String,
+        repo_path: String,
+        working_dir: String,
+        force: bool,
+    },
+    Resume {
+        run: Box<WorkflowRun>,
+        force: bool,
+    },
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -503,6 +582,18 @@ pub async fn run_workflow(
     // all other API requests).
     let wt_target_label = format!("{repo_slug}/{wt_slug}");
     let config = state.config.read().await.clone();
+    let usage_admission = check_usage_admission(
+        &state,
+        &config,
+        (!dry_run).then(|| AdmissionJob::Start {
+            def: def.clone(),
+            repo_id: repo_id.clone(),
+            repo_path: repo_path.clone(),
+            working_dir: wt_path.clone(),
+            force: req.force.unwrap_or(false),
+        }),
+    )
+    .await?;
     // Slot receives the real workflow run ULID once execute_workflow creates the
     // DB record. On the error path we prefer the real ULID (so dedup aligns with
     // any concurrent TUI notification keyed on the same ID); we fall back to the
@@ -514,6 +605,7 @@ pub async fn run_workflow(
     let db_path = state.db_path.clone();
     tokio::task::spawn_blocking(move || {
         let params = conductor_core::workflow::WorkflowExecStandalone {
+            usage_admission,
             worktree_id: Some(wt_id),
             ticket_id: wt_ticket_id,
             model,
@@ -721,6 +813,18 @@ pub async fn post_workflow_run(
         std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
     let response_slot = std::sync::Arc::clone(&run_id_slot);
     let config = state.config.read().await.clone();
+    let usage_admission = check_usage_admission(
+        &state,
+        &config,
+        (!dry_run).then(|| AdmissionJob::Start {
+            def: def.clone(),
+            repo_id: repo_id.clone(),
+            repo_path: repo_path.clone(),
+            working_dir: wt_path.clone(),
+            force: req.force.unwrap_or(false),
+        }),
+    )
+    .await?;
     let db_path = state.db_path.clone();
     let state_clone = state.clone();
     tokio::task::spawn_blocking(move || {
@@ -757,6 +861,7 @@ pub async fn post_workflow_run(
             None
         };
         let input = WorkflowExecStandalone {
+            usage_admission,
             worktree_id: wt_id_clone.clone(),
             ticket_id: wt_ticket_id,
             repo_id: repo_id_for_exec,
@@ -1708,7 +1813,7 @@ pub async fn resume_workflow_endpoint(
 
     // Validate the run exists and is in a resumable state before spawning.
     // Also capture the workflow name and target label for the completion notification.
-    let (workflow_name, target_label, run_repo_id, run_worktree_id) = {
+    let (workflow_name, target_label, run_repo_id, run_worktree_id, resume_run) = {
         let db = state.db.lock().await;
         let run = conductor_core::workflow::get_workflow_run(&db, &id)?.ok_or_else(|| {
             ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() })
@@ -1720,14 +1825,26 @@ pub async fn resume_workflow_endpoint(
             run.target_label.clone(),
             run.repo_id.clone(),
             run.worktree_id.clone(),
+            run,
         )
     }; // DB lock released here
+
+    let usage_admission = check_usage_admission(
+        &state,
+        &config,
+        Some(AdmissionJob::Resume {
+            run: Box::new(resume_run),
+            force: req.force.unwrap_or(false),
+        }),
+    )
+    .await?;
 
     // Spawn blocking task with its own DB connection (same pattern as run_workflow)
     let state_clone = state.clone();
     let run_id = id.clone();
     tokio::task::spawn_blocking(move || {
         let params = WorkflowResumeStandalone {
+            usage_admission,
             config,
             workflow_run_id: run_id,
             model,
