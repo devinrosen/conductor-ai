@@ -1485,10 +1485,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         // Usage admission (#3491) for a person-initiated resume of a top-level run,
         // before any status change so a refusal leaves the run as it was. The size
         // is the whole run's (conservative: part of it may already be done).
-        if wf_run.parent_workflow_run_id.is_none()
-            && !wf_run.dry_run
-            && !matches!(input.usage_admission, crate::workflow::UsageAdmission::Skip)
-        {
+        if !matches!(input.usage_admission, crate::workflow::UsageAdmission::Skip) {
             if let Some(t) =
                 crate::usage::admission::resume_admission_target(conn, config, &wf_run)?
             {

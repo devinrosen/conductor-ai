@@ -484,6 +484,7 @@ pub fn admit_workflow(
 }
 
 /// What a resume's admission check needs: the run's definition and where it runs.
+#[derive(Debug)]
 pub struct ResumeAdmissionTarget {
     pub def: runkon_flow::dsl::WorkflowDef,
     pub repo_id: String,
@@ -922,5 +923,113 @@ mod tests {
         set_run_admission(&conn, "r", &d).unwrap();
         assert_eq!(get_run_admission(&conn, "r").unwrap(), Some(d.clone()));
         assert!(render_run_admission(&d).starts_with("usage admission: unknown_usage"));
+    }
+
+    /// A stored top-level run, updated with `set` (a SQL `SET` list), loaded back.
+    fn stored_run(conn: &Connection, id: &str, set: &str) -> crate::workflow::ConductorWorkflowRun {
+        crate::test_helpers::insert_test_wf_run(conn, id, "wf", "failed", None);
+        conn.execute(
+            &format!("UPDATE workflow_runs SET {set} WHERE id = ?1"),
+            [id],
+        )
+        .unwrap();
+        crate::workflow::get_workflow_run(conn, id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn snapshot_json() -> String {
+        let def = runkon_flow::dsl::WorkflowDef {
+            name: "wf".into(),
+            title: None,
+            description: "test".into(),
+            trigger: runkon_flow::dsl::WorkflowTrigger::Manual,
+            targets: vec![],
+            group: None,
+            inputs: vec![],
+            body: vec![],
+            always: vec![],
+            source_path: "test.wf".into(),
+            schedule: None,
+        };
+        serde_json::to_string(&def).unwrap()
+    }
+
+    fn snapshot_set(extra: &str) -> String {
+        format!(
+            "definition_snapshot = '{}'{extra}",
+            snapshot_json().replace('\'', "''")
+        )
+    }
+
+    #[test]
+    fn resume_target_skips_child_and_dry_runs() {
+        let conn = create_test_conn();
+        let cfg = config();
+        let child = stored_run(
+            &conn,
+            "child",
+            &snapshot_set(", repo_id = 'r1', parent_workflow_run_id = 'parent'"),
+        );
+        assert!(resume_admission_target(&conn, &cfg, &child)
+            .unwrap()
+            .is_none());
+        assert!(admit_run_resume(&conn, &cfg, &child, false)
+            .unwrap()
+            .is_none());
+
+        let dry = stored_run(&conn, "dry", &snapshot_set(", repo_id = 'r1', dry_run = 1"));
+        assert!(resume_admission_target(&conn, &cfg, &dry)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn resume_target_uses_run_repo_and_repo_path() {
+        let conn = create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "repo-one", "/tmp/repo-one");
+        let run = stored_run(&conn, "top", &snapshot_set(", repo_id = 'r1'"));
+        let t = resume_admission_target(&conn, &config(), &run)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.repo_id, "r1");
+        assert_eq!(t.repo_path, "/tmp/repo-one");
+        assert_eq!(t.working_dir, "/tmp/repo-one");
+    }
+
+    #[test]
+    fn resume_target_falls_back_to_worktree_repo() {
+        let conn = create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "repo-one", "/tmp/repo-one");
+        crate::test_helpers::insert_test_worktree(&conn, "w1", "r1", "feat-x", "/tmp/ws/feat-x");
+        let run = stored_run(&conn, "top", &snapshot_set(", worktree_id = 'w1'"));
+        assert!(run.repo_id.is_none());
+        let t = resume_admission_target(&conn, &config(), &run)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.repo_id, "r1");
+        assert_eq!(t.repo_path, "/tmp/repo-one");
+        assert_eq!(t.working_dir, "/tmp/ws/feat-x");
+    }
+
+    #[test]
+    fn resume_target_none_without_snapshot_or_repo_and_errors_on_corrupt_snapshot() {
+        let conn = create_test_conn();
+        let cfg = config();
+        let no_snapshot = stored_run(&conn, "a", "repo_id = 'r1'");
+        assert!(resume_admission_target(&conn, &cfg, &no_snapshot)
+            .unwrap()
+            .is_none());
+        let no_repo = stored_run(&conn, "b", &snapshot_set(""));
+        assert!(resume_admission_target(&conn, &cfg, &no_repo)
+            .unwrap()
+            .is_none());
+        let corrupt = stored_run(
+            &conn,
+            "c",
+            "definition_snapshot = '{not json', repo_id = 'r1'",
+        );
+        let err = resume_admission_target(&conn, &cfg, &corrupt).unwrap_err();
+        assert!(err.to_string().contains("'c'"), "{err}");
     }
 }
