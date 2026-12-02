@@ -127,9 +127,11 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Mcp { command } => handlers::mcp::handle_mcp(command)?,
         Commands::Usage { json } => handlers::usage::handle_usage(&conductor.conn, json)?,
         Commands::Dev { command } => handlers::dev::handle_dev(command)?,
-        Commands::Notifications { command } => {
-            handlers::notifications::handle_notifications(command, &conductor.config)?
-        }
+        Commands::Notifications { command } => handlers::notifications::handle_notifications(
+            command,
+            &conductor.conn,
+            &conductor.config,
+        )?,
         Commands::Session { command } => match command {
             SessionCommands::Hook => unreachable!("session hook is dispatched in main()"),
             SessionCommands::Open {

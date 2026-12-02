@@ -11,14 +11,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
-use runkon_notify::{DedupStore, Event, HookRunner, Severity};
+use runkon_notify::{DedupStore, Event, Severity};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig};
+use crate::config::NotificationConfig;
 use crate::error::Result;
 use crate::session::hook::{stop_turn_details, PLACEHOLDER_PROMPT, RUNTIME_INTERACTIVE};
 
-use super::{is_recent, notification_sink_configured, try_claim_notification, NOTIFY_MAX_AGE_SECS};
+use super::{
+    is_recent, notification_sink_configured, try_claim_notification, NotifyHooks,
+    NOTIFY_MAX_AGE_SECS,
+};
 
 /// `notification_log.event_type` for hook delivery of `session.idle`.
 pub const SESSION_IDLE_EVENT_TYPE: &str = "session_idle";
@@ -200,7 +203,7 @@ pub fn load_idle_session_or_skip(
 pub fn idle_candidates_for_tick(
     conn: &Connection,
     config: &NotificationConfig,
-    hooks: &[HookConfig],
+    hooks: NotifyHooks<'_>,
     now: DateTime<Utc>,
 ) -> Vec<IdleCandidate> {
     if !(notification_sink_configured(config, hooks) || config.session_idle.web_push) {
@@ -384,7 +387,7 @@ impl SessionIdleNotifier {
         &mut self,
         conn: &Connection,
         config: &NotificationConfig,
-        hooks: &[HookConfig],
+        hooks: NotifyHooks<'_>,
         dedup_store: Arc<dyn DedupStore>,
         now: DateTime<Utc>,
     ) -> usize {
@@ -408,7 +411,7 @@ impl SessionIdleNotifier {
         &mut self,
         conn: &Connection,
         config: &NotificationConfig,
-        hooks: &[HookConfig],
+        hooks: NotifyHooks<'_>,
         dedup_store: Arc<dyn DedupStore>,
         now: DateTime<Utc>,
         candidates: &[IdleCandidate],
@@ -417,8 +420,6 @@ impl SessionIdleNotifier {
             return 0;
         }
         let max_age = chrono::Duration::seconds(NOTIFY_MAX_AGE_SECS);
-        let runner = HookRunner::new(&hooks_as_runkon(hooks)).with_dedup_store(dedup_store);
-
         let mut fired = 0;
         self.seen.visit_unseen(candidates, |c, key| {
             if !is_recent(&c.idle_since, now, max_age) {
@@ -431,7 +432,11 @@ impl SessionIdleNotifier {
                 Ok(s) => s,
                 Err(v) => return v,
             };
-            runner.fire_with_dedup(&session_idle_event(&session), key, SESSION_IDLE_EVENT_TYPE);
+            let event = session_idle_event(&session);
+            hooks
+                .runner_for(conn, &event)
+                .with_dedup_store(dedup_store.clone())
+                .fire_with_dedup(&event, key, SESSION_IDLE_EVENT_TYPE);
             fired += 1;
             IdleVisit::Handled
         });
@@ -670,13 +675,46 @@ mod tests {
         let store = Arc::new(RecordingStore::default());
         let mut n = SessionIdleNotifier::new();
         let cfg = enabled();
-        assert_eq!(n.poll(&conn, &cfg, &[], store.clone(), secs(T_STOP, 29)), 0);
-        assert_eq!(n.poll(&conn, &cfg, &[], store.clone(), secs(T_STOP, 30)), 1);
-        assert_eq!(n.poll(&conn, &cfg, &[], store.clone(), secs(T_STOP, 32)), 0);
+        assert_eq!(
+            n.poll(
+                &conn,
+                &cfg,
+                NotifyHooks::none(),
+                store.clone(),
+                secs(T_STOP, 29)
+            ),
+            0
+        );
+        assert_eq!(
+            n.poll(
+                &conn,
+                &cfg,
+                NotifyHooks::none(),
+                store.clone(),
+                secs(T_STOP, 30)
+            ),
+            1
+        );
+        assert_eq!(
+            n.poll(
+                &conn,
+                &cfg,
+                NotifyHooks::none(),
+                store.clone(),
+                secs(T_STOP, 32)
+            ),
+            0
+        );
         // A second poller (TUI + web) shares the dedup store: claimed, so it does not
         // dispatch... but it still counts as an attempt; the store sees one claim.
         let mut other = SessionIdleNotifier::new();
-        other.poll(&conn, &cfg, &[], store.clone(), secs(T_STOP, 33));
+        other.poll(
+            &conn,
+            &cfg,
+            NotifyHooks::none(),
+            store.clone(),
+            secs(T_STOP, 33),
+        );
         assert_eq!(store.0.lock().unwrap().len(), 1);
     }
 
@@ -688,7 +726,13 @@ mod tests {
         let mut n = SessionIdleNotifier::new();
         let cfg = NotificationConfig::default();
         assert_eq!(
-            n.poll(&conn, &cfg, &[], store.clone(), secs(T_STOP, 600)),
+            n.poll(
+                &conn,
+                &cfg,
+                NotifyHooks::none(),
+                store.clone(),
+                secs(T_STOP, 600)
+            ),
             0
         );
         assert!(store.0.lock().unwrap().is_empty());
@@ -702,10 +746,16 @@ mod tests {
         let mut n = SessionIdleNotifier::new();
         let mut cfg = enabled();
         cfg.session_idle.delay_secs = 0;
-        assert_eq!(n.poll(&conn, &cfg, &[], store.clone(), at(T_STOP)), 1);
+        assert_eq!(
+            n.poll(&conn, &cfg, NotifyHooks::none(), store.clone(), at(T_STOP)),
+            1
+        );
         let stop2 = "2026-11-02T10:05:00+00:00";
         turn(&conn, "2026-11-02T10:04:00+00:00", stop2, json!({}));
-        assert_eq!(n.poll(&conn, &cfg, &[], store.clone(), at(stop2)), 1);
+        assert_eq!(
+            n.poll(&conn, &cfg, NotifyHooks::none(), store.clone(), at(stop2)),
+            1
+        );
         assert_eq!(store.0.lock().unwrap().len(), 2);
     }
 
@@ -716,7 +766,10 @@ mod tests {
         let store = Arc::new(RecordingStore::default());
         let mut n = SessionIdleNotifier::new();
         let later = secs(T_STOP, NOTIFY_MAX_AGE_SECS + 60);
-        assert_eq!(n.poll(&conn, &enabled(), &[], store.clone(), later), 0);
+        assert_eq!(
+            n.poll(&conn, &enabled(), NotifyHooks::none(), store.clone(), later),
+            0
+        );
         let claimed: i64 = conn
             .query_row("SELECT COUNT(*) FROM notification_log", [], |r| r.get(0))
             .unwrap();
@@ -943,7 +996,14 @@ mod tests {
         cands: &[IdleCandidate],
         now: DateTime<Utc>,
     ) -> usize {
-        n.poll_candidates(conn, &enabled(), &[], store.clone(), now, cands)
+        n.poll_candidates(
+            conn,
+            &enabled(),
+            NotifyHooks::none(),
+            store.clone(),
+            now,
+            cands,
+        )
     }
 
     #[test]

@@ -299,7 +299,7 @@ async fn main() -> Result<()> {
                     conductor_web::notify::fire_agent_run_notification(
                         &conn,
                         &cfg.notifications,
-                        &cfg.notify.hooks,
+                        cfg.notify_hooks(),
                         Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
                         &conductor_web::notify::AgentRunNotificationArgs {
                             run_id: &t.run_id,
@@ -352,7 +352,7 @@ async fn main() -> Result<()> {
                     let wf_ctx = conductor_web::notify::NotificationCtx {
                         conn: &conn,
                         config: &cfg.notifications,
-                        hooks: &cfg.notify.hooks,
+                        hooks: cfg.notify_hooks(),
                         dedup_store: Arc::new(
                             conductor_core::notify::SqliteDedupStore::default_db(),
                         ),
@@ -424,7 +424,7 @@ async fn main() -> Result<()> {
                                             conductor_web::notify::fire_cost_spike_notification(
                                                 &conn,
                                                 &cfg.notifications,
-                                                &cfg.notify.hooks,
+                                                cfg.notify_hooks(),
                                                 Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
                                                 &conductor_web::notify::CostSpikeArgs {
                                                     common: conductor_web::notify::SpikeCommon {
@@ -452,7 +452,7 @@ async fn main() -> Result<()> {
                                             conductor_web::notify::fire_duration_spike_notification(
                                                 &conn,
                                                 &cfg.notifications,
-                                                &cfg.notify.hooks,
+                                                cfg.notify_hooks(),
                                                 Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
                                                 &conductor_web::notify::DurationSpikeArgs {
                                                     common: conductor_web::notify::SpikeCommon {
@@ -500,7 +500,7 @@ async fn main() -> Result<()> {
                             conductor_web::notify::fire_gate_pending_too_long_notification(
                                 &conn,
                                 &cfg.notifications,
-                                &cfg.notify.hooks,
+                                cfg.notify_hooks(),
                                 Arc::new(conductor_core::notify::SqliteDedupStore::default_db()),
                                 &conductor_web::notify::GatePendingTooLongArgs {
                                     step_id: &step.id,
@@ -697,13 +697,13 @@ async fn main() -> Result<()> {
                 let candidates = conductor_core::notify::idle_candidates_for_tick(
                     &conn,
                     &cfg.notifications,
-                    &cfg.notify.hooks,
+                    cfg.notify_hooks(),
                     now,
                 );
                 idle_notifier.poll_candidates(
                     &conn,
                     &cfg.notifications,
-                    &cfg.notify.hooks,
+                    cfg.notify_hooks(),
                     Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
                     now,
                     &candidates,

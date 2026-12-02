@@ -427,6 +427,21 @@ pub fn field_env_var(field: &str) -> String {
     format!("RUNKON_NOTIFY_FIELD_{}", field.to_uppercase())
 }
 
+/// Whether one arm of an `on` pattern (`*`, `prefix.*`, an exact name, any with a `:root`
+/// suffix) matches the event name `kind`. The one matcher dispatch, warnings and the
+/// repo-hook skip share.
+fn arm_matches(arm: &str, kind: &str) -> bool {
+    let pat = arm.strip_suffix(":root").unwrap_or(arm);
+    runkon_notify::hooks::on_pattern_matches(pat, kind)
+}
+
+/// Whether a comma-separated `on` pattern can match an event named `kind`.
+pub fn on_matches_kind(on: &str, kind: &str) -> bool {
+    on.split(',')
+        .map(str::trim)
+        .any(|arm| arm_matches(arm, kind))
+}
+
 /// The arms of a comma-separated `on` pattern that match no registered event.
 ///
 /// Uses the matcher dispatch uses, so `*`, `prefix.*`, exact names and a `:root` suffix
@@ -434,12 +449,7 @@ pub fn field_env_var(field: &str) -> String {
 pub fn unmatched_on_arms(on: &str) -> Vec<String> {
     on.split(',')
         .map(str::trim)
-        .filter(|arm| {
-            let pat = arm.strip_suffix(":root").unwrap_or(arm);
-            !EVENTS
-                .iter()
-                .any(|e| runkon_notify::hooks::on_pattern_matches(pat, e.name))
-        })
+        .filter(|arm| !EVENTS.iter().any(|e| arm_matches(arm, e.name)))
         .map(str::to_string)
         .collect()
 }

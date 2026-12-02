@@ -589,6 +589,38 @@ See `docs/examples/hooks/` for working shell and HTTP hook examples.
 
 ---
 
+## Repo hooks (`.conductor/config.toml`)
+
+A registered repo can ship `[[notify.hooks]]` of its own, so a hook one repo needs (say, pruning DerivedData when its worktrees are removed) doesn't have to be installed by hand on every machine. They are off until you opt in per repo.
+
+```toml
+# ~/.conductor/config.toml (yours)
+[repos.aperture-live-ios]
+trust_hooks = true
+```
+
+```toml
+# <repo>/.conductor/config.toml (committed to the repo's default branch)
+[[notify.hooks]]
+on = "worktree.removed"
+script = ".conductor/hooks/prune-derived-data.sh"   # repo-relative path
+timeout_ms = 30000
+```
+
+**Rules**
+
+- **Trust.** Without `[repos.<slug>] trust_hooks = true` the repo's hooks never run. `conductor notify hooks` still lists them, marked "declared but not trusted". Hooks aren't pinned: anyone who can merge to the default branch can already run code through `.conductor/scripts/*` and `postinstall`.
+- **Committed default branch only.** The table and each script are read with `git show` from the commit the repo's **local** default branch points at (`[defaults] default_branch`, resolved as for the repo itself). Worktrees, other branches, a `--from-pr` checkout and uncommitted edits in the main checkout can't add or change a hook. The local branch moves when you pull, not when you fetch. (The branch name itself comes from the main checkout's working-tree `.conductor/config.toml`, as everywhere else; an uncommitted edit there can pick another local branch, never uncommitted hook content.)
+- **Scripts, not shell strings.** A hook names a `script`. Conductor copies that blob to `~/.conductor/cache/repo-hooks/<slug>/<blob-sha>` (mode 0755) and runs the copy from the main checkout, with the same `RUNKON_NOTIFY_*` environment as any shell hook. A script that calls other repo files reads them from the main checkout's working tree. Cached copies are not pruned.
+- **Rejected entries.** `run` is rejected, so a command can't reach an uncommitted file through a relative path. `url` (and `headers`) is rejected too: `$VAR` headers could send environment secrets to a URL the repo picks. A missing `script`, an absolute path or one containing `..`, and a script that isn't in the commit are rejected as well. Each rejection is logged and listed by `conductor notify hooks`; the other hooks in the file still load.
+- **Own repo only.** Every repo hook gets an automatic `repo = <slug>` filter that the repo can't override. It never sees another repo's events, or events that belong to no repo (so `conductor notify test` doesn't reach it).
+- **Same runtime as your hooks.** Same `on`, `timeout_ms` and filter fields, same dedup, same failure handling: a failing or slow hook is logged and never blocks the event or the operation. Repo hooks sit after yours in the same runner. Every firing is logged with `source = "repo:<slug>"`.
+- **Caching.** Parsed hooks are cached per repo by the default branch's commit SHA. An event for a trusted repo costs one `git rev-parse`.
+
+**Not the same as `[hooks.<workflow>]`.** The repo's `.conductor/config.toml` also has `[hooks.<workflow>]` (`on_complete` / `on_fail`), which chains one workflow after another (see `conductor-core/src/hooks.rs`). `[[notify.hooks]]` is a separate table that reacts to notification events.
+
+---
+
 ## Security model
 
 Shell hooks run user-configured commands via `sh -c <hook.run>`. The command string is read directly from `config.toml` and is **not** validated, sandboxed, or restricted to an allow-list. Event data is passed safely through environment variables, but the hook body itself executes with full shell privileges as the conductor user.
@@ -601,3 +633,4 @@ Shell hooks run user-configured commands via `sh -c <hook.run>`. The command str
 - Untrusted PRs that modify `.conductor/config.toml` should be reviewed for hook additions/changes the same way you would review a `Makefile` change — they are equivalent in privilege.
 - HTTP hooks have a smaller blast radius (only the configured URL is reachable; secrets in `$VAR` headers come from the host process environment), but the URL itself is still arbitrary — apply the same trust model to the config file.
 - Conductor does not currently provide a hook allow-list, sandbox, or signed-config mechanism. Defense relies on filesystem permissions on the config file.
+- **Repo-declared hooks** are the one case where a repo supplies hooks: they run only for repos you opt in with `[repos.<slug>] trust_hooks = true`, only from the default branch's committed tree, and only as committed scripts (no `run`, no `url`). Opting in trusts everyone who can merge to that branch, which is the trust `.conductor/scripts/*` already needs. See [Repo hooks](#repo-hooks-conductorconfigtoml).

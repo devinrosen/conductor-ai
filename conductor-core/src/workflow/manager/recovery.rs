@@ -575,7 +575,7 @@ fn cas_claim_ids_and_notify(
         crate::notify::fire_orphan_resumed_notification(
             conn,
             &config.notifications,
-            &config.notify.hooks,
+            config.notify_hooks(),
             std::sync::Arc::new(crate::notify::SqliteDedupStore::default_db()),
             &claimed,
         );

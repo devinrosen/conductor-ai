@@ -6,6 +6,9 @@ use crate::workflow::WorkflowRunStatus;
 
 /// Per-workflow hook configuration parsed from `.conductor/config.toml`.
 ///
+/// This chains workflows (`on_complete` / `on_fail`). It is not `[[notify.hooks]]`, the
+/// notification-event hooks a repo can also commit there (`notify::repo_hooks`).
+///
 /// Example config:
 /// ```toml
 /// [hooks.ticket-to-pr]

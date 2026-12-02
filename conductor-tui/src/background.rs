@@ -136,7 +136,7 @@ pub fn spawn_db_poller(
                             let wf_ctx = crate::notify::NotificationCtx {
                                 conn,
                                 config: &config.notifications,
-                                hooks: &config.notify.hooks,
+                                hooks: config.notify_hooks(),
                                 dedup_store: dedup_store.clone(),
                             };
                             crate::notify::fire_workflow_notification(
@@ -181,7 +181,7 @@ pub fn spawn_db_poller(
                                                 crate::notify::fire_cost_spike_notification(
                                                     conn,
                                                     &config.notifications,
-                                                    &config.notify.hooks,
+                                                    config.notify_hooks(),
                                                     dedup_store.clone(),
                                                     &crate::notify::CostSpikeArgs {
                                                         common: crate::notify::SpikeCommon {
@@ -211,7 +211,7 @@ pub fn spawn_db_poller(
                                                 crate::notify::fire_duration_spike_notification(
                                                     conn,
                                                     &config.notifications,
-                                                    &config.notify.hooks,
+                                                    config.notify_hooks(),
                                                     dedup_store.clone(),
                                                     &crate::notify::DurationSpikeArgs {
                                                         common: crate::notify::SpikeCommon {
@@ -268,7 +268,7 @@ pub fn spawn_db_poller(
                                 crate::notify::fire_feedback_notification(
                                     conn,
                                     &config.notifications,
-                                    &config.notify.hooks,
+                                    config.notify_hooks(),
                                     dedup_store.clone(),
                                     &crate::notify::FeedbackNotificationParams {
                                         request_id: &req.id,
@@ -286,7 +286,7 @@ pub fn spawn_db_poller(
                         session_idle_notifier.poll(
                             conn,
                             &config.notifications,
-                            &config.notify.hooks,
+                            config.notify_hooks(),
                             dedup_store.clone(),
                             chrono::Utc::now(),
                         );
@@ -327,7 +327,7 @@ pub fn spawn_db_poller(
                                     crate::notify::fire_gate_notification(
                                         conn,
                                         &config.notifications,
-                                        &config.notify.hooks,
+                                        config.notify_hooks(),
                                         dedup_store.clone(),
                                         &crate::notify::GateNotificationParams {
                                             step_id: &step.id,
@@ -360,7 +360,7 @@ pub fn spawn_db_poller(
                                     crate::notify::fire_grouped_gate_notification(
                                         conn,
                                         &config.notifications,
-                                        &config.notify.hooks,
+                                        config.notify_hooks(),
                                         dedup_store.clone(),
                                         &crate::notify::GroupedGateNotificationParams {
                                             run_id,
@@ -403,7 +403,7 @@ pub fn spawn_db_poller(
                                     crate::notify::fire_gate_pending_too_long_notification(
                                         conn,
                                         &config.notifications,
-                                        &config.notify.hooks,
+                                        config.notify_hooks(),
                                         dedup_store.clone(),
                                         &crate::notify::GatePendingTooLongArgs {
                                             step_id: &step.id,
@@ -446,7 +446,7 @@ pub fn spawn_db_poller(
                                 crate::notify::fire_agent_run_notification(
                                     conn,
                                     &config.notifications,
-                                    &config.notify.hooks,
+                                    config.notify_hooks(),
                                     dedup_store.clone(),
                                     &crate::notify::AgentRunNotificationArgs {
                                         run_id: &t.run_id,
@@ -943,7 +943,7 @@ fn sync_all_tickets(tx: &BackgroundSender) {
     let repo_mgr = RepoManager::new(&conn, &config);
     let Ok(repos) = repo_mgr.list() else { return };
 
-    let syncer = TicketSyncer::new(&conn).with_hooks(&config.notify.hooks);
+    let syncer = TicketSyncer::new(&conn).with_hooks(config.notify_hooks());
     let source_mgr = IssueSourceManager::new(&conn);
 
     for repo in repos {
