@@ -349,7 +349,7 @@ pub fn render_usage_text(report: &UsageReport, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::create_test_conn;
+    use crate::test_helpers::create_test_conn_fk_off as create_test_conn;
     use serde_json::json;
 
     fn full_event(five: f64, seven: f64) -> Value {

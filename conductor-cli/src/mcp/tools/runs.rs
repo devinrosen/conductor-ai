@@ -519,7 +519,7 @@ mod tests {
         .unwrap();
         conductor_core::usage::record_reading(&conductor.conn, None, &r, chrono::Utc::now())
             .unwrap();
-        let text = serde_json::to_value(&tool_usage(&conductor)).unwrap()["content"][0]["text"]
+        let text = serde_json::to_value(tool_usage(&conductor)).unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
             .to_string();
