@@ -802,13 +802,7 @@ fn an_approved_item_is_merged_and_its_dependent_starts() {
     let f = Fixture::new(2);
     // #1 blocks #2.
     let (a, b) = (f.item(1).ticket_id, f.item(2).ticket_id);
-    f.conn
-        .execute(
-            "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-             VALUES (?1, ?2, 'blocks')",
-            [&a, &b],
-        )
-        .unwrap();
+    crate::test_helpers::insert_blocks_edge(&f.conn, &a, &b);
 
     let merge_run = f.to_merging(1);
     assert_eq!(
@@ -1089,13 +1083,7 @@ impl Fixture {
             resolve_item(&self.conn, from).unwrap().ticket_id,
             resolve_item(&self.conn, to).unwrap().ticket_id,
         );
-        self.conn
-            .execute(
-                "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-                 VALUES (?1, ?2, 'blocks')",
-                [&a, &b],
-            )
-            .unwrap();
+        crate::test_helpers::insert_blocks_edge(&self.conn, &a, &b);
     }
 
     /// Queue `n` more tickets in a second repo, `beta`.
@@ -1605,13 +1593,7 @@ fn reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_starte
         (mid, f.item(3).ticket_id),
         (f.item(1).ticket_id, f.item(4).ticket_id),
     ] {
-        f.conn
-            .execute(
-                "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-                 VALUES (?1, ?2, 'blocks')",
-                [&from, &to],
-            )
-            .unwrap();
+        crate::test_helpers::insert_blocks_edge(&f.conn, &from, &to);
     }
     crate::queue::set_state(&f.conn, &f.item(4).id, QueueState::Running, None).unwrap();
     crate::queue::park_item(

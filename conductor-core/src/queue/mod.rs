@@ -483,6 +483,11 @@ pub fn move_item(
     Ok(())
 }
 
+/// The assignments that clear everything a park records. Interpolated into the `UPDATE`s
+/// that leave `parked`, so a new park column is added in one place. ([`set_state`] clears the
+/// lane and root conditionally, so it spells them out.)
+const CLEAR_PARK_SQL: &str = "parked_reason = NULL, parked_from = NULL, parked_on = NULL";
+
 /// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
 /// also clears the park lane and root, so a stale lane never outlives the park. Parking goes
 /// through [`park_item`].
@@ -677,9 +682,10 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
     }
     // One statement that rechecks the state, so a runner moving the item meanwhile wins.
     let n = conn.execute(
-        "UPDATE queue_items SET state = 'approved', sign_off = 'given', parked_reason = NULL, \
-         parked_from = NULL, parked_on = NULL, updated_at = :now \
-         WHERE id = :id AND state = 'parked' AND sign_off = 'needed'",
+        &format!(
+            "UPDATE queue_items SET state = 'approved', sign_off = 'given', {CLEAR_PARK_SQL}, \
+             updated_at = :now WHERE id = :id AND state = 'parked' AND sign_off = 'needed'"
+        ),
         named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id },
     )?;
     if n == 0 {
@@ -761,19 +767,18 @@ pub fn retry_item(conn: &Connection, spec: &str, from_step: Option<&str>) -> Res
 
     // Every UPDATE rechecks the state, so a runner moving the item meanwhile wins.
     let guard = "AND state IN ('parked', 'failed')";
-    let clear = "parked_reason = NULL, parked_from = NULL, parked_on = NULL";
     let now = Utc::now().to_rfc3339();
     let n = match (lane, from_step) {
         (ParkedFrom::Merge, _) => conn.execute(
             &format!(
-                "UPDATE queue_items SET state = 'approved', {clear}, merge_run_id = NULL, \
+                "UPDATE queue_items SET state = 'approved', {CLEAR_PARK_SQL}, merge_run_id = NULL, \
                  updated_at = :now WHERE id = :id {guard}"
             ),
             named_params! { ":now": now, ":id": item.id },
         )?,
         (_, None) => conn.execute(
             &format!(
-                "UPDATE queue_items SET state = 'pending', {clear}, workflow_run_id = NULL, \
+                "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, workflow_run_id = NULL, \
                  resume_from_step = NULL, updated_at = :now WHERE id = :id {guard}"
             ),
             named_params! { ":now": now, ":id": item.id },
@@ -782,7 +787,7 @@ pub fn retry_item(conn: &Connection, spec: &str, from_step: Option<&str>) -> Res
             check_resumable(conn, &item, step)?;
             conn.execute(
                 &format!(
-                    "UPDATE queue_items SET state = 'ready', {clear}, resume_from_step = :step, \
+                    "UPDATE queue_items SET state = 'ready', {CLEAR_PARK_SQL}, resume_from_step = :step, \
                      updated_at = :now WHERE id = :id {guard}"
                 ),
                 named_params! { ":step": step, ":now": now, ":id": item.id },

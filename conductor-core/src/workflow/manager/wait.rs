@@ -602,11 +602,7 @@ fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool>
             return Ok(true);
         }
     }
-    let parse = |s: &str| {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|d| d.with_timezone(&chrono::Utc))
-    };
+    let parse = crate::usage::parse_time;
     let now = chrono::Utc::now();
     let Some(ended) = run.ended_at.as_deref().and_then(parse) else {
         return Ok(false);

@@ -49,6 +49,7 @@ use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
+use crate::usage::parse_time;
 use crate::worktree::{Worktree, WorktreeCreateOptions, WorktreeManager, WorktreeStatus};
 
 /// The fewest seconds without a heartbeat after which a runner counts as dead.
@@ -229,12 +230,6 @@ pub struct RunnerStatus {
     pub admission_hold_until: Option<String>,
     pub admission_message: Option<String>,
     pub last_error: Option<String>,
-}
-
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
 }
 
 fn read_row(conn: &Connection) -> Result<RunnerStatus> {
@@ -602,20 +597,7 @@ fn watch_item(
         if let Err(e) = record_pr_number(conn, config, host, item) {
             tracing::warn!("queue: PR number for {}: {e}", item.label());
         }
-        let item = super::get_item(conn, &item.id)?;
-        park(
-            conn,
-            config,
-            host,
-            &item,
-            &ParkSpec {
-                reason,
-                from: ParkedFrom::Run,
-                sign_off_needed: false,
-                run_id: Some(run_id),
-                failed_step,
-            },
-        )?;
+        park_run(conn, config, host, item, run_id, reason, failed_step)?;
         Ok(true)
     };
     let class = classify_run(conn, run_id)?;
@@ -872,6 +854,33 @@ fn park(
         },
     );
     Ok(())
+}
+
+/// Park an item whose run failed, was cancelled or couldn't be resumed. The item is read
+/// afresh, so a PR number recorded just before shows in the notification.
+fn park_run(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    run_id: &str,
+    reason: &str,
+    failed_step: Option<&str>,
+) -> Result<()> {
+    let item = super::get_item(conn, &item.id)?;
+    park(
+        conn,
+        config,
+        host,
+        &item,
+        &ParkSpec {
+            reason,
+            from: ParkedFrom::Run,
+            sign_off_needed: false,
+            run_id: Some(run_id),
+            failed_step,
+        },
+    )
 }
 
 /// Park an item from the merge lane.
@@ -1256,20 +1265,7 @@ fn resume_item(
     step: &str,
 ) -> std::result::Result<bool, StartError> {
     let park_run = |reason: &str| -> std::result::Result<bool, StartError> {
-        let item = super::get_item(conn, &item.id)?;
-        park(
-            conn,
-            config,
-            host,
-            &item,
-            &ParkSpec {
-                reason,
-                from: ParkedFrom::Run,
-                sign_off_needed: false,
-                run_id: Some(run_id),
-                failed_step: None,
-            },
-        )?;
+        park_run(conn, config, host, item, run_id, reason, None)?;
         Ok(false)
     };
     let Some(run) = crate::workflow::get_workflow_run(conn, run_id)? else {

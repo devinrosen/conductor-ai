@@ -360,13 +360,7 @@ mod tests {
         );
         let t1 = queue::resolve_item(&c.conn, "alpha#1").unwrap().ticket_id;
         let t2 = queue::resolve_item(&c.conn, "alpha#2").unwrap().ticket_id;
-        c.conn
-            .execute(
-                "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-                 VALUES (?1, ?2, 'blocks')",
-                rusqlite::params![t1, t2],
-            )
-            .unwrap();
+        conductor_core::test_helpers::insert_blocks_edge(&c.conn, &t1, &t2);
         let root = park(&c, "alpha#1", queue::ParkedFrom::Run, None);
         queue::parking::reconcile_parked(&c.conn).unwrap();
         assert_eq!(

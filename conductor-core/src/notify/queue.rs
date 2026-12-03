@@ -124,6 +124,26 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
     }
 }
 
+/// Fire `event` of `kind` through the configured sinks, deduped on `(dedup_key, kind)`. Does
+/// nothing when no notification sink is configured.
+fn fire_queue_event(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    event: &Event,
+    kind: &str,
+) {
+    if !notification_sink_configured(config, notify_hooks) {
+        return;
+    }
+    notify_hooks
+        .runner_for(conn, event)
+        .with_dedup_store(dedup_store)
+        .fire_with_dedup(event, dedup_key, kind);
+}
+
 /// Fire `queue.item_parked` for `args`, deduped on `(dedup_key, "queue.item_parked")` so a
 /// runner that restarts mid-tick doesn't announce the same park twice. Does nothing when no
 /// notification sink is configured.
@@ -135,14 +155,16 @@ pub fn fire_queue_item_parked(
     dedup_key: &str,
     args: &QueueParkedArgs<'_>,
 ) {
-    if !notification_sink_configured(config, notify_hooks) {
-        return;
-    }
     let event = queue_parked_event(args);
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, dedup_key, QUEUE_ITEM_PARKED);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_ITEM_PARKED,
+    );
 }
 
 /// Fire `queue.empty` for `args`, deduped on `(dedup_key, "queue.empty")` so two runners or a
@@ -156,12 +178,14 @@ pub fn fire_queue_empty(
     dedup_key: &str,
     args: &QueueEmptyArgs<'_>,
 ) {
-    if !notification_sink_configured(config, notify_hooks) {
-        return;
-    }
     let event = queue_empty_event(args);
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, dedup_key, QUEUE_EMPTY);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_EMPTY,
+    );
 }

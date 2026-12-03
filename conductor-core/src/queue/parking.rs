@@ -78,7 +78,12 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
     for item in &items {
         let root = reached.get(&item.ticket_id).copied();
         match (item.state, root) {
-            (QueueState::Pending | QueueState::Ready, Some(root)) => {
+            (state, Some(root))
+                if matches!(state, QueueState::Pending | QueueState::Ready)
+                    || (state == QueueState::Parked
+                        && item.parked_from == Some(ParkedFrom::Dependency)
+                        && item.parked_on.as_deref() != Some(root.id.as_str())) =>
+            {
                 park_item(
                     &tx,
                     &item.id,
@@ -88,21 +93,6 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
                     None,
                 )?;
                 report.parked.push((item.id.clone(), root.id.clone()));
-            }
-            (QueueState::Parked, Some(root))
-                if item.parked_from == Some(ParkedFrom::Dependency) =>
-            {
-                if item.parked_on.as_deref() != Some(root.id.as_str()) {
-                    park_item(
-                        &tx,
-                        &item.id,
-                        &waiting_reason(root),
-                        ParkedFrom::Dependency,
-                        Some(&root.id),
-                        None,
-                    )?;
-                    report.parked.push((item.id.clone(), root.id.clone()));
-                }
             }
             (QueueState::Parked, None) if item.parked_from == Some(ParkedFrom::Dependency) => {
                 set_state(&tx, &item.id, QueueState::Pending, None)?;

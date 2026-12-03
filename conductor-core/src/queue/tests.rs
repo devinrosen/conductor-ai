@@ -101,13 +101,7 @@ impl Fixture {
 
     /// `blocker` blocks `blocked`.
     fn block(&self, blocker: &Ticket, blocked: &Ticket) {
-        self.conn
-            .execute(
-                "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-                 VALUES (?1, ?2, 'blocks')",
-                [&blocker.id, &blocked.id],
-            )
-            .unwrap();
+        crate::test_helpers::insert_blocks_edge(&self.conn, &blocker.id, &blocked.id);
     }
 
     fn queue(&self, repo: &str, tickets: &[&Ticket], base: &str) -> AddReport {
