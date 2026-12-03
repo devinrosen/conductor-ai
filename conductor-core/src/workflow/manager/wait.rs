@@ -556,6 +556,61 @@ fn evaluate(
     Ok(None)
 }
 
+/// Where a run stands right now, for a caller that polls many runs without blocking (the
+/// milestone queue runner, #3495). The rules match [`wait_for_workflow_run`]'s, except that
+/// there is no stall rule: a run whose engine died without a terminal status stays
+/// [`RunClass::Live`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunClass {
+    /// The run, or a descendant still driven by a live engine, is not finished. `gated` is
+    /// true while a human gate in the run tree is waiting.
+    Live { gated: bool },
+    Completed,
+    /// The run failed. `resume_after` is set while a usage-limit resume is pending for it
+    /// (#3492): it will be resumed, so it isn't over.
+    Failed {
+        resume_after: Option<String>,
+        reason: String,
+    },
+    Cancelled,
+    /// The run row doesn't exist (deleted).
+    Missing,
+}
+
+/// Classify `run_id` from the database alone. See [`RunClass`].
+pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
+    let Some(run) = get_workflow_run(conn, run_id)? else {
+        return Ok(RunClass::Missing);
+    };
+    if run.status.is_terminal() {
+        // A descendant still driven by a live engine keeps the run open, as in `wait`.
+        if run_tree_liveness(conn, run_id)?.live_descendants > 0 {
+            return Ok(RunClass::Live { gated: false });
+        }
+        return Ok(match run.status {
+            WorkflowRunStatus::Completed => RunClass::Completed,
+            WorkflowRunStatus::Cancelled => RunClass::Cancelled,
+            _ => {
+                let resume_after = super::usage_resume::get_usage_resume_state(conn, run_id)?
+                    .and_then(|st| st.resume_after);
+                let reason = run
+                    .error
+                    .clone()
+                    .or_else(|| run.result_summary.clone())
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "the run failed".to_string());
+                RunClass::Failed {
+                    resume_after,
+                    reason,
+                }
+            }
+        });
+    }
+    Ok(RunClass::Live {
+        gated: !waiting_gates_in_tree(conn, run_id)?.is_empty(),
+    })
+}
+
 /// Names the step currently running, following `call workflow` steps into child runs.
 ///
 /// Returns the step names from the root down, plus seconds since the deepest step started.

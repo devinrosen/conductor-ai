@@ -3,7 +3,8 @@
 //! `queue_items` records which tickets are queued, in what order, against which base branch
 //! and with which workflow. This module holds the records and the commands over them (add,
 //! list, remove, move) and the readiness rule ([`readiness`]) that the commands and the
-//! future runner share. There is no runner here: nothing starts a workflow from a queue item.
+//! runner ([`runner`], #3495) share. The runner is the one thing that starts a workflow from
+//! a queue item and moves the item along as its run does.
 //!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
@@ -24,13 +25,17 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 
 pub mod readiness;
+pub mod runner;
 
+#[cfg(test)]
+mod runner_tests;
 #[cfg(test)]
 mod tests;
 
 pub use readiness::{
     evaluate, refresh, GhMergeLookup, MergeLookup, Readiness, StatusEntry, WaitingOn,
 };
+pub use runner::RunnerStatus;
 
 /// The workflow a queue item runs when none is given.
 pub const DEFAULT_WORKFLOW: &str = "ticket-to-pr";
@@ -396,6 +401,53 @@ pub fn set_state(
     Ok(())
 }
 
+/// Record the worktree an item's run executes in.
+pub(crate) fn set_worktree(conn: &Connection, item_id: &str, worktree_id: &str) -> Result<()> {
+    update_one(
+        conn,
+        "UPDATE queue_items SET worktree_id = :v, updated_at = :now WHERE id = :id",
+        item_id,
+        worktree_id,
+    )
+}
+
+/// Record the workflow run an item started.
+pub(crate) fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<()> {
+    update_one(
+        conn,
+        "UPDATE queue_items SET workflow_run_id = :v, updated_at = :now WHERE id = :id",
+        item_id,
+        run_id,
+    )
+}
+
+/// Record the PR number of an item whose run opened one.
+pub(crate) fn set_pr_number(conn: &Connection, item_id: &str, pr_number: i64) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE queue_items SET pr_number = :v, updated_at = :now WHERE id = :id",
+        named_params! { ":v": pr_number, ":now": Utc::now().to_rfc3339(), ":id": item_id },
+    )?;
+    if n == 0 {
+        return Err(ConductorError::InvalidInput(format!(
+            "queue item {item_id} not found"
+        )));
+    }
+    Ok(())
+}
+
+fn update_one(conn: &Connection, sql: &str, item_id: &str, value: &str) -> Result<()> {
+    let n = conn.execute(
+        sql,
+        named_params! { ":v": value, ":now": Utc::now().to_rfc3339(), ":id": item_id },
+    )?;
+    if n == 0 {
+        return Err(ConductorError::InvalidInput(format!(
+            "queue item {item_id} not found"
+        )));
+    }
+    Ok(())
+}
+
 /// Find the queue item a user means. `spec` is an item id, a ticket id (both 26-character
 /// ULIDs), `<repo-slug>#<n>`, or a bare `<n>` / `#<n>`. A bare number that matches items in
 /// more than one repo is an error that lists the `<repo>#<n>` forms. A cancelled item is
@@ -618,7 +670,7 @@ pub fn find_repo(conn: &Connection, config: &Config, slug: &str) -> Result<Repo>
 }
 
 /// The JSON shared by `conductor queue status --json` and `conductor_queue_status`.
-pub fn status_json(entries: &[StatusEntry]) -> Value {
+pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Value {
     let items: Vec<Value> = entries
         .iter()
         .map(|e| {
@@ -652,5 +704,5 @@ pub fn status_json(entries: &[StatusEntry]) -> Value {
             })
         })
         .collect();
-    json!({ "items": items })
+    json!({ "runner": runner, "items": items })
 }

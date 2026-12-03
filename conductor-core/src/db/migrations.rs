@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 94;
+pub const LATEST_SCHEMA_VERSION: u32 = 95;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1491,6 +1491,14 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch(include_str!("migrations/094_ticket_dependency_origin.sql"))?;
         }
         bump_version(conn, 94)?;
+    }
+
+    // 095: queue_runner — the milestone queue runner's state (#3495).
+    if version < 95 {
+        if !table_exists(conn, "queue_runner")? {
+            conn.execute_batch(include_str!("migrations/095_queue_runner.sql"))?;
+        }
+        bump_version(conn, 95)?;
     }
 
     Ok(())
@@ -3587,5 +3595,33 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("094 must tolerate an existing column");
+    }
+
+    #[test]
+    fn test_migration_095_creates_queue_runner() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        const { assert!(LATEST_SCHEMA_VERSION >= 95) };
+        assert!(conn
+            .prepare(
+                "SELECT id, pid, started_at, heartbeat_at, build, stop_requested_at, \
+                 admission_hold_until, admission_message, last_error FROM queue_runner LIMIT 0"
+            )
+            .is_ok());
+        conn.execute("INSERT INTO queue_runner (id, pid) VALUES (1, 5)", [])
+            .unwrap();
+        assert!(
+            conn.execute("INSERT INTO queue_runner (id, pid) VALUES (2, 6)", [])
+                .is_err(),
+            "the runner table holds one row"
+        );
+
+        // A re-run tolerates the existing table.
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '94' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("095 must tolerate an existing table");
     }
 }

@@ -15,7 +15,7 @@ mod tools;
 
 use anyhow::Context as _;
 
-mod launch;
+pub(crate) mod launch;
 
 pub use server::ConductorMcpServer;
 

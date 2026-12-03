@@ -17,15 +17,23 @@ static RUN_EXE: OnceLock<PathBuf> = OnceLock::new();
 /// `current_exe()` reads `/proc/self/exe`, which resolves to `"... (deleted)"`
 /// once a reinstall replaced the file; the path captured at start still names
 /// the installed binary.
-pub(super) fn pin_run_exe() {
+pub(crate) fn pin_run_exe() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = RUN_EXE.set(exe);
     }
 }
 
 /// The `conductor` binary runs are started with.
-#[cfg_attr(test, allow(dead_code))]
-fn run_exe() -> anyhow::Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn run_exe() -> anyhow::Result<PathBuf> {
+    // Unit tests run in the test harness binary, which must never be exec'd as
+    // `conductor`.
+    Ok(PathBuf::from("/nonexistent/conductor-under-test"))
+}
+
+/// The `conductor` binary runs are started with.
+#[cfg(not(test))]
+pub(crate) fn run_exe() -> anyhow::Result<PathBuf> {
     match RUN_EXE.get() {
         Some(exe) => Ok(exe.clone()),
         None => std::env::current_exe()
@@ -36,15 +44,10 @@ fn run_exe() -> anyhow::Result<PathBuf> {
 /// Start the run `spec` describes in a detached process and wait for it to
 /// report its run ID. A thread reaps the child when it exits, so the long-lived
 /// server doesn't collect zombies.
-pub(super) fn launch(spec: &LaunchSpec) -> anyhow::Result<LaunchedRun> {
-    #[cfg(not(test))]
-    let exe = run_exe()?;
-    // Unit tests run in the test harness binary, which must never be exec'd as
-    // `conductor`. Pointing at a missing path makes any test that reaches the
-    // spawn fail with a clear error instead.
-    #[cfg(test)]
-    let exe = PathBuf::from("/nonexistent/conductor-under-test");
-    launch_with(&exe, spec)
+pub(crate) fn launch(spec: &LaunchSpec) -> anyhow::Result<LaunchedRun> {
+    // Under test `run_exe` names a missing path, so any test that reaches the spawn
+    // fails with a clear error instead of running the harness binary.
+    launch_with(&run_exe()?, spec)
 }
 
 fn launch_with(exe: &std::path::Path, spec: &LaunchSpec) -> anyhow::Result<LaunchedRun> {
@@ -71,7 +74,7 @@ fn launch_with(exe: &std::path::Path, spec: &LaunchSpec) -> anyhow::Result<Launc
     Ok(LaunchedRun { run_id, build })
 }
 
-pub(super) struct LaunchedRun {
+pub(crate) struct LaunchedRun {
     pub run_id: String,
     /// The child's `<version> <sha>`, if it reported one.
     pub build: Option<String>,

@@ -77,6 +77,9 @@ const OTHER_TOOLS: &[&str] = &[
     // Writes queue items; a milestone add lists the milestone with `gh`.
     "conductor_queue_add",
     "conductor_queue_remove",
+    // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
+    "conductor_queue_run",
+    "conductor_queue_stop",
 ];
 
 pub(super) fn is_read_only(name: &str) -> bool {
@@ -661,6 +664,24 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             )]),
         ),
         Tool::new(
+            "conductor_queue_run",
+            "Start the queue runner, a detached process (one per machine) that starts ready \
+             queue items while fewer than `[queue] max_concurrent` (default 1) are running, \
+             watches their runs and moves each item along: running, gated while a human gate \
+             waits (which frees the slot), approved when the run completes with an approved \
+             review, failed with a reason otherwise. A usage-admission refusal holds starts \
+             until the window resets. If a runner is already running, reports it and cancels \
+             its pending stop. See the runner's state in `conductor_queue_status`.",
+            schema(&[]),
+        ),
+        Tool::new(
+            "conductor_queue_stop",
+            "Ask the queue runner to stop starting items and exit at its next poll. Runs \
+             already started keep going in their own processes; `conductor_queue_run` \
+             starts a new runner, which picks them up again.",
+            schema(&[]),
+        ),
+        Tool::new(
             "conductor_usage",
             "Latest Claude usage-window reading recorded from conductor's agent runs: 5-hour and \
              7-day utilization, resets_at for each, and the reading's age in seconds, plus an \
@@ -930,6 +951,8 @@ pub(super) fn dispatch_tool(
         "conductor_queue_status" => queue::tool_queue_status(conductor),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
+        "conductor_queue_run" => queue::tool_queue_run(conductor),
+        "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),
