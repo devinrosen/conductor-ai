@@ -715,11 +715,7 @@ pub struct RetryOutcome {
 ///
 /// The item's dependents parked behind it go back to `pending` and become `ready` once it
 /// merges.
-pub fn retry_item(
-    conn: &Connection,
-    spec: &str,
-    from_step: Option<&str>,
-) -> Result<RetryOutcome> {
+pub fn retry_item(conn: &Connection, spec: &str, from_step: Option<&str>) -> Result<RetryOutcome> {
     let item = resolve_item(conn, spec)?;
     let label = item.label();
     if !matches!(item.state, QueueState::Parked | QueueState::Failed) {
@@ -737,9 +733,9 @@ pub fn retry_item(
             .map(|r| r.label());
         return Err(ConductorError::InvalidInput(match root {
             Some(root) => format!("{label} waits on parked {root}; retry that instead"),
-            None => format!(
-                "{label} waits on a parked item; it is released at the runner's next poll"
-            ),
+            None => {
+                format!("{label} waits on a parked item; it is released at the runner's next poll")
+            }
         }));
     }
     if item.sign_off == Some(SignOff::Needed) {

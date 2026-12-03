@@ -101,15 +101,16 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
     let parked = if args.parked == 0 {
         String::new()
     } else {
-        format!(", {} parked ({})", args.parked, args.parked_tickets.join(", "))
+        format!(
+            ", {} parked ({})",
+            args.parked,
+            args.parked_tickets.join(", ")
+        )
     };
     Event {
         kind: QUEUE_EMPTY.into(),
         title: "Conductor \u{2014} Queue empty".into(),
-        body: format!(
-            "Milestone queue is empty: {} merged{parked}",
-            args.merged
-        ),
+        body: format!("Milestone queue is empty: {} merged{parked}", args.merged),
         severity: Severity::Info,
         fields: [
             ("merged".to_string(), args.merged.to_string()),

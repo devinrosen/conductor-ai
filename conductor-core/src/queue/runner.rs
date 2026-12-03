@@ -731,7 +731,11 @@ fn resume_progress(
 
     if matches!(
         class,
-        RunClass::Live { .. } | RunClass::Failed { pending_resume: true, .. }
+        RunClass::Live { .. }
+            | RunClass::Failed {
+                pending_resume: true,
+                ..
+            }
     ) {
         return Ok(Resume::Started);
     }
@@ -1271,7 +1275,12 @@ fn resume_item(
     let Some(run) = crate::workflow::get_workflow_run(conn, run_id)? else {
         return park_run(&format!("the run {run_id} to resume no longer exists"));
     };
-    let admitted = hold_on_refusal(conn, host, item, host.admit_resume(conn, config, item, &run))?;
+    let admitted = hold_on_refusal(
+        conn,
+        host,
+        item,
+        host.admit_resume(conn, config, item, &run),
+    )?;
     if super::item_worktree(conn, config, item)?.is_none() {
         return park_run("no worktree recorded for the item; resume its run by hand");
     }

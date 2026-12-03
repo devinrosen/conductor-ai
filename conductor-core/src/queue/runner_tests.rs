@@ -273,13 +273,7 @@ impl QueueHost for FakeHost {
         Ok(())
     }
 
-    fn notify_parked(
-        &self,
-        _: &Connection,
-        _: &Config,
-        item: &QueueItem,
-        notice: &ParkNotice<'_>,
-    ) {
+    fn notify_parked(&self, _: &Connection, _: &Config, item: &QueueItem, notice: &ParkNotice<'_>) {
         self.parked.borrow_mut().push((
             item.label(),
             notice.reason.to_string(),
@@ -1160,7 +1154,12 @@ fn a_failed_run_parks_its_item_and_dependents_while_an_independent_item_starts()
     let run = f.item(1).workflow_run_id.unwrap();
     assert_eq!(f.item(2).state, QueueState::Pending);
 
-    f.fail_step(&run, "verify", "Script 'verify' exited with code 1\nlint failed", 0);
+    f.fail_step(
+        &run,
+        "verify",
+        "Script 'verify' exited with code 1\nlint failed",
+        0,
+    );
     let report = f.tick();
 
     let root = f.item(1);
@@ -1193,7 +1192,10 @@ fn a_failed_run_parks_its_item_and_dependents_while_an_independent_item_starts()
     let details = f.host.park_details.borrow();
     assert_eq!(details[0].0.as_deref(), Some(run.as_str()));
     assert_eq!(details[0].1.as_deref(), Some("verify"));
-    assert_eq!(details[0].2, vec!["alpha#2".to_string(), "beta#1".to_string()]);
+    assert_eq!(
+        details[0].2,
+        vec!["alpha#2".to_string(), "beta#1".to_string()]
+    );
 }
 
 #[test]
@@ -1321,7 +1323,10 @@ fn retry_from_a_step_resumes_the_parked_run_and_the_dependents_follow_the_merge(
     // The runner resumes the same run (not a new one) from the step.
     let report = f.tick();
     assert_eq!(report.started, vec![one.id.clone()]);
-    assert_eq!(*f.host.resumes.borrow(), vec![(run.clone(), "verify".into())]);
+    assert_eq!(
+        *f.host.resumes.borrow(),
+        vec![(run.clone(), "verify".into())]
+    );
     assert_eq!(f.launches(), 1, "no new run was launched");
     let running = f.item(1);
     assert_eq!(running.state, QueueState::Running);
@@ -1376,7 +1381,10 @@ fn a_resume_that_fails_again_parks_the_item_again() {
     f.conn
         .execute(
             "UPDATE workflow_runs SET status = 'failed', ended_at = ?2 WHERE id = ?1",
-            rusqlite::params![run, (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339()],
+            rusqlite::params![
+                run,
+                (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339()
+            ],
         )
         .unwrap();
     f.tick();
@@ -1499,9 +1507,8 @@ fn retry_of_a_merge_park_runs_verify_and_merge_again() {
 #[test]
 fn retry_refuses_what_it_cannot_retry() {
     let f = parked_chain();
-    let msg = |spec: &str, step: Option<&str>| {
-        retry_item(&f.conn, spec, step).unwrap_err().to_string()
-    };
+    let msg =
+        |spec: &str, step: Option<&str>| retry_item(&f.conn, spec, step).unwrap_err().to_string();
 
     // A dependency park names its root.
     assert!(msg("alpha#2", None).contains("waits on parked alpha#1; retry that instead"));
@@ -1523,7 +1530,10 @@ fn retry_refuses_what_it_cannot_retry() {
         .unwrap();
     // No run to resume.
     f.conn
-        .execute("UPDATE queue_items SET workflow_run_id = NULL WHERE id = ?1", [&f.item(1).id])
+        .execute(
+            "UPDATE queue_items SET workflow_run_id = NULL WHERE id = ?1",
+            [&f.item(1).id],
+        )
         .unwrap();
     assert!(msg("alpha#1", Some("verify")).contains("has no run to resume"));
     // A pending item.
@@ -1536,10 +1546,7 @@ fn reconcile_releases_dependents_when_the_root_is_removed_or_approved() {
     let f = parked_chain();
     remove_item(&f.conn, &f.item(1).id).unwrap();
     let report = parking::reconcile_parked(&f.conn).unwrap();
-    assert_eq!(
-        report.unparked,
-        vec![f.item(2).id, f.item_of("beta#1").id]
-    );
+    assert_eq!(report.unparked, vec![f.item(2).id, f.item_of("beta#1").id]);
     assert_eq!(f.item(2).state, QueueState::Pending);
     assert_eq!(f.item(2).parked_on, None);
     // beta#1 hangs off alpha#2, which is pending again.
@@ -1573,7 +1580,10 @@ fn a_dependent_of_two_parked_roots_waits_on_the_other_when_one_is_retried() {
     let three = f.item(3);
     assert_eq!(three.state, QueueState::Parked);
     assert_eq!(three.parked_on, Some(f.item(2).id));
-    assert_eq!(three.parked_reason.as_deref(), Some("waiting on parked alpha#2"));
+    assert_eq!(
+        three.parked_reason.as_deref(),
+        Some("waiting on parked alpha#2")
+    );
 }
 
 #[test]
@@ -1616,8 +1626,16 @@ fn reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_starte
 
     parking::reconcile_parked(&f.conn).unwrap();
     assert_eq!(f.item(2).state, QueueState::Parked);
-    assert_eq!(f.item(3).state, QueueState::Parked, "through the unqueued ticket");
-    assert_eq!(f.item(4).state, QueueState::Running, "a started item is never parked");
+    assert_eq!(
+        f.item(3).state,
+        QueueState::Parked,
+        "through the unqueued ticket"
+    );
+    assert_eq!(
+        f.item(4).state,
+        QueueState::Running,
+        "a started item is never parked"
+    );
     assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Run));
 }
 

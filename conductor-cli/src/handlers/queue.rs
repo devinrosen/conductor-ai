@@ -210,7 +210,11 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
         let waits = if e.waiting_on.is_empty() {
-            match (i.state, i.parked_reason.as_deref(), i.resume_from_step.as_deref()) {
+            match (
+                i.state,
+                i.parked_reason.as_deref(),
+                i.resume_from_step.as_deref(),
+            ) {
                 (QueueState::Parked | QueueState::Failed, Some(r), _) => r.to_string(),
                 // A retry with --from-step: the runner resumes the run when it has a slot.
                 (QueueState::Ready | QueueState::Running, _, Some(step)) => {

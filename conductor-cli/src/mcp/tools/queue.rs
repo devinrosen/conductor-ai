@@ -396,7 +396,12 @@ mod tests {
             &NothingMerged,
         );
         let root = park(&c, "alpha#1", queue::ParkedFrom::Run, None);
-        park(&c, "alpha#2", queue::ParkedFrom::Dependency, Some(root.as_str()));
+        park(
+            &c,
+            "alpha#2",
+            queue::ParkedFrom::Dependency,
+            Some(root.as_str()),
+        );
         let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#2"})));
         assert!(
             err_text(&refused).contains("waits on parked alpha#1"),

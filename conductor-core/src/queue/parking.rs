@@ -89,7 +89,9 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
                 )?;
                 report.parked.push((item.id.clone(), root.id.clone()));
             }
-            (QueueState::Parked, Some(root)) if item.parked_from == Some(ParkedFrom::Dependency) => {
+            (QueueState::Parked, Some(root))
+                if item.parked_from == Some(ParkedFrom::Dependency) =>
+            {
                 if item.parked_on.as_deref() != Some(root.id.as_str()) {
                     park_item(
                         &tx,

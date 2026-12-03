@@ -1879,7 +1879,10 @@ fn queue_empty_event_counts_the_outcome() {
         parked_tickets: &["alpha#7".to_string()],
     });
     assert_eq!(ev.kind, "queue.empty");
-    assert_eq!(ev.body, "Milestone queue is empty: 5 merged, 1 parked (alpha#7)");
+    assert_eq!(
+        ev.body,
+        "Milestone queue is empty: 5 merged, 1 parked (alpha#7)"
+    );
     assert_eq!(ev.fields["merged"], "5");
     assert_eq!(ev.fields["parked"], "1");
     assert_eq!(ev.fields["cancelled"], "2");
