@@ -4,7 +4,9 @@
 //! and with which workflow. This module holds the records and the commands over them (add,
 //! list, remove, move) and the readiness rule ([`readiness`]) that the commands and the
 //! runner ([`runner`], #3495) share. The runner is the one thing that starts a workflow from
-//! a queue item and moves the item along as its run does.
+//! a queue item and moves the item along as its run does. Once the run's PR is approved the
+//! same runner merges it (#3496): one `verify-and-merge` run at a time, and a person's
+//! sign-off ([`approve_item`]) resumes an item parked on a COMMENT review.
 //!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
@@ -115,6 +117,44 @@ impl FromStr for QueueState {
 
 crate::impl_sql_enum!(QueueState);
 
+/// Whether a parked item waits for a person's sign-off on a review that was posted as a
+/// COMMENT (`needed`), or already has it (`given`, set by `queue approve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignOff {
+    Needed,
+    Given,
+}
+
+impl SignOff {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignOff::Needed => "needed",
+            SignOff::Given => "given",
+        }
+    }
+}
+
+impl fmt::Display for SignOff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SignOff {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "needed" => Ok(SignOff::Needed),
+            "given" => Ok(SignOff::Given),
+            other => Err(format!("unknown sign-off state: {other}")),
+        }
+    }
+}
+
+crate::impl_sql_enum!(SignOff);
+
 /// A row of `queue_items`, joined with the repo slug and the ticket's identifying fields.
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueItem {
@@ -135,6 +175,9 @@ pub struct QueueItem {
     pub parked_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// The `verify-and-merge` run for the item's PR (the merge lane, #3496).
+    pub merge_run_id: Option<String>,
+    pub sign_off: Option<SignOff>,
 }
 
 impl QueueItem {
@@ -147,7 +190,7 @@ impl QueueItem {
 const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket_id, \
      t.source_id AS ticket_source_id, t.title AS ticket_title, t.url AS ticket_url, \
      q.base_branch, q.workflow, q.position, q.state, q.workflow_run_id, q.worktree_id, \
-     q.pr_number, q.parked_reason, q.created_at, q.updated_at \
+     q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off \
      FROM queue_items q \
      JOIN repos r ON r.id = q.repo_id \
      JOIN tickets t ON t.id = q.ticket_id";
@@ -171,6 +214,8 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         parked_reason: row.get("parked_reason")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        merge_run_id: row.get("merge_run_id")?,
+        sign_off: row.get("sign_off")?,
     })
 }
 
@@ -419,6 +464,114 @@ pub(crate) fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<
         item_id,
         &run_id,
     )
+}
+
+/// Record the `verify-and-merge` run an item's merge started (`None` clears it).
+pub(crate) fn set_merge_run(conn: &Connection, item_id: &str, run_id: Option<&str>) -> Result<()> {
+    update_one(
+        conn,
+        "UPDATE queue_items SET merge_run_id = :v, updated_at = :now WHERE id = :id",
+        item_id,
+        &run_id,
+    )
+}
+
+/// Record that an item waits for a person's sign-off (`None` clears it).
+pub(crate) fn set_sign_off(
+    conn: &Connection,
+    item_id: &str,
+    sign_off: Option<SignOff>,
+) -> Result<()> {
+    update_one(
+        conn,
+        "UPDATE queue_items SET sign_off = :v, updated_at = :now WHERE id = :id",
+        item_id,
+        &sign_off,
+    )
+}
+
+/// The item's recorded worktree: `None` when it has none or the row is gone. Any other lookup
+/// failure (a busy or corrupt database) is an error, not a missing worktree.
+pub fn item_worktree(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+) -> Result<Option<crate::worktree::Worktree>> {
+    let Some(id) = item.worktree_id.as_deref() else {
+        return Ok(None);
+    };
+    match crate::worktree::WorktreeManager::new(conn, config).get_by_id(id) {
+        Ok(wt) => Ok(Some(wt)),
+        Err(ConductorError::WorktreeNotFound { .. }) => Ok(None),
+        Err(e) => Err(ConductorError::InvalidInput(format!(
+            "failed to load worktree {id} for {}: {e}",
+            item.label()
+        ))),
+    }
+}
+
+/// The GitHub URL of the item's PR, when it has a PR number and a GitHub remote. Every host
+/// names the PR the same way in notifications.
+pub fn item_pr_url(conn: &Connection, config: &Config, item: &QueueItem) -> Result<Option<String>> {
+    let Some(n) = item.pr_number else {
+        return Ok(None);
+    };
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    Ok(crate::github::parse_github_remote(&repo.remote_url)
+        .map(|(owner, name)| format!("https://github.com/{owner}/{name}/pull/{n}")))
+}
+
+/// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
+/// runner reruns `verify-and-merge` with the sign-off. Refused unless the item is parked
+/// waiting for sign-off, and when the item's `verify-and-merge` has no `sign_off` input (a
+/// copy older than template 1.5.0): the rerun would fail on the unknown input. The one path
+/// `queue approve` and `conductor_queue_approve` share.
+pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
+    let item = resolve_item(conn, spec)?;
+    if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
+        let why = match (&item.state, &item.parked_reason) {
+            (QueueState::Parked, Some(reason)) => {
+                format!("it is parked, but not for sign-off ({reason})")
+            }
+            (state, _) => format!("it is {state}, not parked for sign-off"),
+        };
+        return Err(ConductorError::InvalidInput(format!(
+            "{} can't be approved: {why}",
+            item.label()
+        )));
+    }
+    let repo = find_repo(conn, config, &item.repo_slug)?;
+    let worktree_path = match item_worktree(conn, config, &item)? {
+        Some(wt) => wt.path,
+        None => repo.local_path.clone(),
+    };
+    let def = crate::workflow::load_def_by_name(
+        &worktree_path,
+        &repo.local_path,
+        runner::MERGE_WORKFLOW,
+    )?;
+    if !def.inputs.iter().any(|i| i.name == "sign_off") {
+        return Err(ConductorError::InvalidInput(format!(
+            "{}'s {} workflow has no `sign_off` input, so the queue can't pass the sign-off to \
+             it: update it from the template (v1.5.0 or later), or approve the PR on GitHub and \
+             run it by hand with confirm=true",
+            repo.slug,
+            runner::MERGE_WORKFLOW
+        )));
+    }
+    // One statement that rechecks the state, so a runner moving the item meanwhile wins.
+    let n = conn.execute(
+        "UPDATE queue_items SET state = 'approved', sign_off = 'given', parked_reason = NULL, \
+         updated_at = :now WHERE id = :id AND state = 'parked' AND sign_off = 'needed'",
+        named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id },
+    )?;
+    if n == 0 {
+        return Err(ConductorError::InvalidInput(format!(
+            "{} changed while it was being approved; check `conductor queue status`",
+            item.label()
+        )));
+    }
+    get_item(conn, &item.id)
 }
 
 /// Record the PR number of an item whose run opened one.
@@ -691,6 +844,8 @@ pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Va
                 "worktree_id": i.worktree_id,
                 "pr_number": i.pr_number,
                 "parked_reason": i.parked_reason,
+                "merge_run_id": i.merge_run_id,
+                "sign_off": i.sign_off,
                 "created_at": i.created_at,
                 "updated_at": i.updated_at,
                 "waiting_on": e.waiting_on.iter().map(|w| json!({

@@ -17,8 +17,8 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::runner::{self, QueueHost};
-use conductor_core::queue::{GhMergeLookup, MergeLookup, QueueItem};
+use conductor_core::queue::runner::{self, LaunchRequest, QueueHost};
+use conductor_core::queue::{self, GhMergeLookup, MergeLookup, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
 use conductor_core::worktree::Worktree;
@@ -49,15 +49,16 @@ impl QueueHost for CliQueueHost {
         &self,
         conn: &Connection,
         config: &Config,
-        item: &QueueItem,
+        _item: &QueueItem,
+        workflow: &str,
         repo: &Repo,
     ) -> CoreResult<AdmissionDecision> {
-        // The worktree doesn't exist yet: the repo checkout locates the definition and any
+        // The worktree may not exist yet: the repo checkout locates the definition and any
         // workflows it calls.
         let def = conductor_core::workflow::load_def_by_name(
             &repo.local_path,
             &repo.local_path,
-            &item.workflow,
+            workflow,
         )?;
         admit_workflow(
             conn,
@@ -74,19 +75,22 @@ impl QueueHost for CliQueueHost {
         &self,
         conn: &Connection,
         _config: &Config,
-        item: &QueueItem,
+        request: &LaunchRequest<'_>,
         repo: &Repo,
         worktree: &Worktree,
         admitted: &AdmissionDecision,
     ) -> CoreResult<String> {
+        let item = request.item;
+        let mut inputs = HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]);
+        inputs.extend(request.inputs.clone());
         let spec = LaunchSpec::Run {
-            workflow_name: item.workflow.clone(),
+            workflow_name: request.workflow.to_string(),
             worktree_id: Some(worktree.id.clone()),
             working_dir: worktree.path.clone(),
             repo_path: repo.local_path.clone(),
             ticket_id: Some(item.ticket_id.clone()),
             repo_id: Some(repo.id.clone()),
-            inputs: HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]),
+            inputs,
             dry_run: false,
             target_label: Some(repo.slug.clone()),
             db_path: conductor_core::db::connection_db_path(conn),
@@ -100,6 +104,66 @@ impl QueueHost for CliQueueHost {
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64> {
         conductor_core::github::detect_pr_number(&repo.remote_url, branch)
     }
+
+    fn notify_parked(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+        reason: &str,
+        sign_off_needed: bool,
+    ) {
+        use conductor_core::notify::{fire_queue_item_parked, QueueParkedArgs, SqliteDedupStore};
+
+        let pr_url = queue::item_pr_url(conn, config, item).unwrap_or_else(|e| {
+            eprintln!(
+                "warning: couldn't build the PR URL for {}: {e}",
+                item.label()
+            );
+            None
+        });
+        // The dedup claim goes through the database the runner works on, not the default.
+        let store = match conductor_core::db::connection_db_path(conn) {
+            Some(path) => SqliteDedupStore::new(path),
+            None => SqliteDedupStore::default_db(),
+        };
+        // One park of one merge run is announced once, whichever runner process sees it.
+        let dedup_key = format!("{}:{}", item.id, item.merge_run_id.as_deref().unwrap_or(""));
+        fire_queue_item_parked(
+            conn,
+            &config.notifications,
+            config.notify_hooks(),
+            std::sync::Arc::new(store),
+            &dedup_key,
+            &QueueParkedArgs {
+                repo_slug: &item.repo_slug,
+                ticket: &item.ticket_source_id,
+                ticket_url: &item.ticket_url,
+                pr_number: item.pr_number,
+                pr_url: pr_url.as_deref(),
+                reason,
+                sign_off_needed,
+                merge_run_id: item.merge_run_id.as_deref(),
+            },
+        );
+    }
+}
+
+/// `queue approve`: record a person's sign-off on an item parked because its PR's review was
+/// a COMMENT (the checks live in [`queue::approve_item`]). The one path the CLI and
+/// `conductor_queue_approve` share. Returns the message to print.
+pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
+    let approved = queue::approve_item(conn, config, spec)?;
+    let runner = runner::runner_status(conn, config)?;
+    let next = if runner.running {
+        "The queue runner will verify and merge it at its next poll."
+    } else {
+        "The queue runner isn't running; start it with `conductor queue run`."
+    };
+    Ok(format!(
+        "Approved {}: it will be verified and merged with your sign-off. {next}",
+        approved.label()
+    ))
 }
 
 /// What [`start_runner`] did.

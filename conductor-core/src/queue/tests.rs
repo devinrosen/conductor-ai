@@ -58,16 +58,21 @@ impl MergeLookup for FakeLookup {
 struct Fixture {
     conn: Connection,
     config: Config,
+    /// Holds alpha's checkout, with a `verify-and-merge` that has the `sign_off` input.
+    alpha_dir: tempfile::TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
         let conn = create_test_conn();
-        insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-test-alpha");
+        let alpha_dir = tempfile::tempdir().unwrap();
+        crate::test_helpers::write_merge_def(alpha_dir.path(), true);
+        insert_test_repo(&conn, "r1", "alpha", alpha_dir.path().to_str().unwrap());
         insert_test_repo(&conn, "r2", "beta", "/tmp/queue-test-beta");
         Fixture {
             conn,
             config: Config::default(),
+            alpha_dir,
         }
     }
 
@@ -825,4 +830,151 @@ fn a_quoted_or_self_naming_header_is_not_an_umbrella() {
     let repo = f.repo("alpha");
     let map = crate::tickets::umbrella_parts(&f.conn, &repo, &[a, b]).unwrap();
     assert!(map.is_empty(), "{map:?}");
+}
+
+#[test]
+fn approve_item_resumes_only_an_item_parked_for_sign_off() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    assert_eq!(item.sign_off, None);
+    assert_eq!(item.merge_run_id, None);
+
+    // Not parked: refused, with its state.
+    let err = approve_item(&f.conn, &f.config, "alpha#1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is pending, not parked for sign-off"), "{err}");
+
+    // Parked for another reason: refused, with the reason.
+    set_state(
+        &f.conn,
+        &item.id,
+        QueueState::Parked,
+        Some("checks failing"),
+    )
+    .unwrap();
+    let err = approve_item(&f.conn, &f.config, "alpha#1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not for sign-off (checks failing)"), "{err}");
+
+    // Parked for sign-off, but the repo's verify-and-merge predates the input: refused, and
+    // the item stays parked.
+    crate::test_helpers::write_merge_def(f.alpha_dir.path(), false);
+    set_state(
+        &f.conn,
+        &item.id,
+        QueueState::Parked,
+        Some("needs sign-off"),
+    )
+    .unwrap();
+    set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
+    let err = approve_item(&f.conn, &f.config, "alpha#1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("has no `sign_off` input"), "{err}");
+    assert_eq!(
+        resolve_item(&f.conn, "alpha#1").unwrap().state,
+        QueueState::Parked
+    );
+    crate::test_helpers::write_merge_def(f.alpha_dir.path(), true);
+
+    // Parked for sign-off: back to approved with the sign-off given and no reason.
+    set_state(
+        &f.conn,
+        &item.id,
+        QueueState::Parked,
+        Some("needs sign-off"),
+    )
+    .unwrap();
+    set_sign_off(&f.conn, &item.id, Some(SignOff::Needed)).unwrap();
+    let approved = approve_item(&f.conn, &f.config, "alpha#1").unwrap();
+    assert_eq!(approved.state, QueueState::Approved);
+    assert_eq!(approved.sign_off, Some(SignOff::Given));
+    assert_eq!(approved.parked_reason, None);
+
+    // A second approve finds it approved already.
+    let err = approve_item(&f.conn, &f.config, "alpha#1")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is approved"), "{err}");
+}
+
+#[test]
+fn merge_run_and_sign_off_round_trip_and_show_in_status_json() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    crate::test_helpers::insert_test_wf_run(&f.conn, "mrun", "verify-and-merge", "running", None);
+    set_merge_run(&f.conn, &item.id, Some("mrun")).unwrap();
+    set_sign_off(&f.conn, &item.id, Some(SignOff::Given)).unwrap();
+    let got = get_item(&f.conn, &item.id).unwrap();
+    assert_eq!(got.merge_run_id.as_deref(), Some("mrun"));
+    assert_eq!(got.sign_off, Some(SignOff::Given));
+
+    let entries = refresh(&f.conn, &f.config, &FakeLookup::default()).unwrap();
+    let json = status_json(&entries, &runner::RunnerStatus::default());
+    assert_eq!(json["items"][0]["merge_run_id"], "mrun");
+    assert_eq!(json["items"][0]["sign_off"], "given");
+
+    // The run's deletion clears the link instead of failing.
+    f.conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    f.conn
+        .execute("DELETE FROM workflow_runs WHERE id = 'mrun'", [])
+        .unwrap();
+    assert_eq!(get_item(&f.conn, &item.id).unwrap().merge_run_id, None);
+}
+
+#[test]
+fn item_worktree_is_none_without_a_recorded_or_existing_worktree() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let mut item = resolve_item(&f.conn, "alpha#1").unwrap();
+    assert!(item_worktree(&f.conn, &f.config, &item).unwrap().is_none());
+    item.worktree_id = Some("gone".into());
+    assert!(item_worktree(&f.conn, &f.config, &item).unwrap().is_none());
+}
+
+#[test]
+fn item_worktree_error_names_the_worktree_and_item() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let mut item = resolve_item(&f.conn, "alpha#1").unwrap();
+    item.worktree_id = Some("wt-broken".into());
+    f.conn.execute("DROP TABLE worktrees", []).unwrap();
+    let err = item_worktree(&f.conn, &f.config, &item)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("wt-broken"), "{err}");
+    assert!(err.contains(&item.label()), "{err}");
+}
+
+#[test]
+fn item_pr_url_is_none_without_a_pr_or_a_github_remote_and_names_the_pr_otherwise() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let mut item = resolve_item(&f.conn, "alpha#1").unwrap();
+
+    item.pr_number = None;
+    assert_eq!(item_pr_url(&f.conn, &f.config, &item).unwrap(), None);
+
+    item.pr_number = Some(42);
+    assert_eq!(
+        item_pr_url(&f.conn, &f.config, &item).unwrap().as_deref(),
+        Some("https://github.com/test/repo/pull/42")
+    );
+
+    f.conn
+        .execute(
+            "UPDATE repos SET remote_url = 'https://example.com/test/repo.git' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(item_pr_url(&f.conn, &f.config, &item).unwrap(), None);
 }

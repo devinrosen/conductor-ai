@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.4.0
+// Generated from template: verify-and-merge v1.5.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -13,11 +13,14 @@ workflow verify-and-merge {
     auto_rereview default = "true"
     // "false" restores the refusal when required checks are still running (#3480).
     wait_for_checks default = "true"
+    // "true" accepts a review posted as a COMMENT (a withheld approval) without the confirm gate:
+    // the milestone queue passes it after `conductor queue approve` (#3496).
+    sign_off default = "false"
   }
 
   script check-pr-ready {
     run = ".conductor/scripts/check-pr-ready.sh"
-    env = { CONFIRM = "{{confirm}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "{{auto_rereview}}" WAIT_FOR_CHECKS = "{{wait_for_checks}}" }
+    env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "{{auto_rereview}}" WAIT_FOR_CHECKS = "{{wait_for_checks}}" }
   }
 
   // The base was merged in and pushed: the new head has no review and no CI yet (#3436).
@@ -34,7 +37,7 @@ workflow verify-and-merge {
 
     script recheck-pr-ready {
       run = ".conductor/scripts/check-pr-ready.sh"
-      env = { CONFIRM = "{{confirm}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
     }
   }
 
@@ -50,7 +53,7 @@ workflow verify-and-merge {
 
     script recheck-after-checks {
       run = ".conductor/scripts/check-pr-ready.sh"
-      env = { CONFIRM = "{{confirm}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
     }
   }
 

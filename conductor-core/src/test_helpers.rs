@@ -695,3 +695,22 @@ mod template_tests {
         seed_test_db_file(tmp.path());
     }
 }
+
+/// Write a minimal `verify-and-merge` definition under `dir`, with or without the `sign_off`
+/// input (templates older than 1.5.0 lack it), so queue tests can load it.
+pub fn write_merge_def(dir: &std::path::Path, with_sign_off: bool) {
+    let wf_dir = dir.join(".conductor").join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    let input = if with_sign_off {
+        "sign_off default = \"false\""
+    } else {
+        "confirm boolean"
+    };
+    std::fs::write(
+        wf_dir.join("verify-and-merge.wf"),
+        format!(
+            "workflow verify-and-merge {{\n  meta {{\n    description = \"test\"\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  inputs {{\n    {input}\n  }}\n  script check {{\n    run = \"true.sh\"\n  }}\n}}\n"
+        ),
+    )
+    .unwrap();
+}

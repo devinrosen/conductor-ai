@@ -143,7 +143,7 @@ new_case() {
 set_pr() { jq -c "$1" "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"; }
 
 run_ready() {
-  run_script check-pr-ready.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 CONFIRM=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=true "$@"
+  run_script check-pr-ready.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 CONFIRM=false SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=true "$@"
 }
 
 case_begin "ready: emits pr_ready and the same-repo linked issues"
@@ -277,6 +277,16 @@ echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"
 run_ready CONFIRM=true
 assert_exit 0
 
+case_begin "withheld approval: allowed with the queue's sign-off, and the pipeline's own wording survives (#3496)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"
+run_ready SIGNED_OFF=true
+assert_exit 0
+# The queue runner parks an item for sign-off on this phrase in the refusal.
+run_ready SIGNED_OFF=false
+assert_exit 1
+assert_stderr_contains "a person must approve"
+
 case_begin "withheld approval: allowed when a person approved"
 new_case
 echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"
@@ -409,6 +419,15 @@ assert_stderr_contains "CONFIRM must be true or false"
 run_ready CONFIRM="{{confirm}}"
 assert_exit 1
 assert_stderr_contains "CONFIRM must be true or false"
+
+case_begin "SIGNED_OFF empty or an unresolved placeholder: refused up front (#3496)"
+new_case
+run_ready SIGNED_OFF=
+assert_exit 1
+assert_stderr_contains "SIGNED_OFF must be true or false"
+run_ready SIGNED_OFF="{{sign_off}}"
+assert_exit 1
+assert_stderr_contains "SIGNED_OFF must be true or false"
 
 case_begin "WAIT_FOR_CHECKS empty or an unresolved placeholder: refused up front (#3480)"
 new_case
