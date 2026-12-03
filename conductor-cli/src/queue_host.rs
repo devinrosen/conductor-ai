@@ -92,7 +92,7 @@ impl QueueHost for CliQueueHost {
             db_path: conductor_core::db::connection_db_path(conn),
             usage_admission: Some(admitted.clone()),
         };
-        crate::mcp::launch::launch(&spec)
+        crate::background::launch::launch(&spec)
             .map(|launched| launched.run_id)
             .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
     }
@@ -114,6 +114,41 @@ pub enum StartOutcome {
     },
     /// The process started but hadn't claimed the queue in time; see the log.
     NoClaim { pid: u32, log: std::path::PathBuf },
+}
+
+impl StartOutcome {
+    /// The line `queue run` and `conductor_queue_run` report, and whether it is a failure.
+    pub fn describe(&self) -> (String, bool) {
+        match self {
+            StartOutcome::Started { pid } => (format!("Queue runner started (pid {pid})"), false),
+            StartOutcome::AlreadyRunning { pid, heartbeat_at } => (
+                format!(
+                    "Queue runner already running (pid {pid}, heartbeat {})",
+                    heartbeat_at.as_deref().unwrap_or("unknown")
+                ),
+                false,
+            ),
+            StartOutcome::NoClaim { pid, log } => (
+                format!(
+                    "The queue runner (pid {pid}) hasn't claimed the queue yet; see {}",
+                    log.display()
+                ),
+                true,
+            ),
+        }
+    }
+}
+
+/// What `queue stop` and `conductor_queue_stop` report: the stopped runner's PID, or that
+/// none is running.
+pub fn stop_message(stopped: Option<u32>) -> String {
+    match stopped {
+        Some(pid) => format!(
+            "Stop requested; the queue runner (pid {pid}) exits at its next poll. \
+             Runs already started keep going."
+        ),
+        None => "No queue runner is running.".to_string(),
+    }
 }
 
 /// How long to wait for a started runner to claim the queue.

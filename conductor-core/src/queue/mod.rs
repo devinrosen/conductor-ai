@@ -407,7 +407,7 @@ pub(crate) fn set_worktree(conn: &Connection, item_id: &str, worktree_id: &str) 
         conn,
         "UPDATE queue_items SET worktree_id = :v, updated_at = :now WHERE id = :id",
         item_id,
-        worktree_id,
+        &worktree_id,
     )
 }
 
@@ -417,25 +417,26 @@ pub(crate) fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<
         conn,
         "UPDATE queue_items SET workflow_run_id = :v, updated_at = :now WHERE id = :id",
         item_id,
-        run_id,
+        &run_id,
     )
 }
 
 /// Record the PR number of an item whose run opened one.
 pub(crate) fn set_pr_number(conn: &Connection, item_id: &str, pr_number: i64) -> Result<()> {
-    let n = conn.execute(
+    update_one(
+        conn,
         "UPDATE queue_items SET pr_number = :v, updated_at = :now WHERE id = :id",
-        named_params! { ":v": pr_number, ":now": Utc::now().to_rfc3339(), ":id": item_id },
-    )?;
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "queue item {item_id} not found"
-        )));
-    }
-    Ok(())
+        item_id,
+        &pr_number,
+    )
 }
 
-fn update_one(conn: &Connection, sql: &str, item_id: &str, value: &str) -> Result<()> {
+fn update_one(
+    conn: &Connection,
+    sql: &str,
+    item_id: &str,
+    value: &dyn rusqlite::ToSql,
+) -> Result<()> {
     let n = conn.execute(
         sql,
         named_params! { ":v": value, ":now": Utc::now().to_rfc3339(), ":id": item_id },

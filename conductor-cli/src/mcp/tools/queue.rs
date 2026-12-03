@@ -29,22 +29,17 @@ fn queue_status(conductor: &Conductor, lookup: &dyn MergeLookup) -> CallToolResu
 
 /// Start the detached queue runner, or report the live one (and cancel its pending stop).
 pub(super) fn tool_queue_run(conductor: &Conductor) -> CallToolResult {
-    use crate::queue_host::{start_runner, StartOutcome};
+    use crate::queue_host::start_runner;
 
-    let exe = match crate::mcp::launch::run_exe() {
+    let exe = match crate::background::launch::run_exe() {
         Ok(exe) => exe,
         Err(e) => return tool_err(format!("{e:#}")),
     };
     match start_runner(&conductor.conn, &conductor.config, &exe) {
-        Ok(StartOutcome::Started { pid }) => tool_ok(format!("Queue runner started (pid {pid})")),
-        Ok(StartOutcome::AlreadyRunning { pid, heartbeat_at }) => tool_ok(format!(
-            "Queue runner already running (pid {pid}, heartbeat {})",
-            heartbeat_at.as_deref().unwrap_or("unknown")
-        )),
-        Ok(StartOutcome::NoClaim { pid, log }) => tool_err(format!(
-            "The queue runner (pid {pid}) hasn't claimed the queue yet; see {}",
-            log.display()
-        )),
+        Ok(outcome) => match outcome.describe() {
+            (message, false) => tool_ok(message),
+            (message, true) => tool_err(message),
+        },
         Err(e) => tool_err(format!("{e:#}")),
     }
 }
@@ -52,11 +47,7 @@ pub(super) fn tool_queue_run(conductor: &Conductor) -> CallToolResult {
 /// Ask the live queue runner to stop starting items and exit; started runs keep going.
 pub(super) fn tool_queue_stop(conductor: &Conductor) -> CallToolResult {
     match runner::request_stop(&conductor.conn, &conductor.config) {
-        Ok(Some(pid)) => tool_ok(format!(
-            "Stop requested; the queue runner (pid {pid}) exits at its next poll. \
-             Runs already started keep going."
-        )),
-        Ok(None) => tool_ok("No queue runner is running."),
+        Ok(stopped) => tool_ok(crate::queue_host::stop_message(stopped)),
         Err(e) => tool_err(e),
     }
 }

@@ -1,7 +1,7 @@
 //! Starting workflow runs in their own process (#3124).
 //!
-//! `conductor_run_workflow` and `conductor_resume_run` validate and resolve the
-//! target in the server, then exec the installed `conductor` through its hidden
+//! `conductor_run_workflow`, `conductor_resume_run` and the milestone queue runner
+//! validate and resolve the target, then exec the installed `conductor` through its hidden
 //! `workflow launch-detached` command. The run is owned by that process, so it
 //! uses the binary installed when it started and survives the server restarting.
 
@@ -9,7 +9,7 @@ use anyhow::Context;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use crate::background::{spawn_detached, DetachedChild, LaunchSpec};
+use super::{spawn_detached, DetachedChild, LaunchSpec};
 
 static RUN_EXE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -24,16 +24,12 @@ pub(crate) fn pin_run_exe() {
 }
 
 /// The `conductor` binary runs are started with.
-#[cfg(test)]
 pub(crate) fn run_exe() -> anyhow::Result<PathBuf> {
     // Unit tests run in the test harness binary, which must never be exec'd as
     // `conductor`.
-    Ok(PathBuf::from("/nonexistent/conductor-under-test"))
-}
-
-/// The `conductor` binary runs are started with.
-#[cfg(not(test))]
-pub(crate) fn run_exe() -> anyhow::Result<PathBuf> {
+    #[cfg(test)]
+    return Ok(PathBuf::from("/nonexistent/conductor-under-test"));
+    #[cfg(not(test))]
     match RUN_EXE.get() {
         Some(exe) => Ok(exe.clone()),
         None => std::env::current_exe()

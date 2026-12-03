@@ -367,6 +367,9 @@ pub fn tick(
         if !matches!(item.state, QueueState::Running | QueueState::Gated) {
             continue;
         }
+        if !beat(conn, host, pid, &mut report)? {
+            return Ok(report);
+        }
         match watch_item(conn, config, host, &item) {
             Ok(true) => report.moved.push(item.id.clone()),
             Ok(false) => {}
@@ -379,9 +382,29 @@ pub fn tick(
         return Ok(report);
     }
 
-    start_ready(conn, config, host, state, &mut report)?;
+    start_ready(conn, config, host, pid, state, &mut report)?;
+    if report.lost {
+        return Ok(report);
+    }
     set_last_error(conn, pid, report.error.as_deref())?;
     Ok(report)
+}
+
+/// Refresh the heartbeat in the middle of a tick. A tick can block on `gh` lookups and
+/// worktree dependency installs for longer than the stale threshold, and a runner that looks
+/// dead lets a second one take the claim and start runs past `max_concurrent`. False (and
+/// `report.lost` set) when another runner already holds the claim.
+fn beat(
+    conn: &Connection,
+    host: &dyn QueueHost,
+    pid: u32,
+    report: &mut TickReport,
+) -> Result<bool> {
+    if heartbeat(conn, pid, host.now())?.is_none() {
+        report.lost = true;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn note_error(report: &mut TickReport, message: String) {
@@ -516,6 +539,7 @@ fn start_ready(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    pid: u32,
     state: &mut RunnerState,
     report: &mut TickReport,
 ) -> Result<()> {
@@ -549,9 +573,15 @@ fn start_ready(
         .iter()
         .any(|i| matches!(i.state, QueueState::Pending | QueueState::Ready));
     if due && waiting {
+        if !beat(conn, host, pid, report)? {
+            return Ok(());
+        }
         match readiness::refresh(conn, config, host.lookup()) {
             Ok(_) => state.last_readiness = Some(now),
             Err(e) => note_error(report, format!("checking readiness: {e}")),
+        }
+        if !beat(conn, host, pid, report)? {
+            return Ok(());
         }
         items = list_items(conn)?;
     }
@@ -559,6 +589,9 @@ fn start_ready(
     let mut running_now = running(&items);
     for item in items.iter().filter(|i| i.state == QueueState::Ready) {
         if running_now >= max {
+            break;
+        }
+        if !beat(conn, host, pid, report)? {
             break;
         }
         match start_item(conn, config, host, item) {

@@ -10,7 +10,7 @@ use conductor_core::queue::{
 
 use crate::commands::QueueCommands;
 use crate::helpers::truncate_str;
-use crate::queue_host::{start_runner, CliQueueHost, StartOutcome};
+use crate::queue_host::{start_runner, stop_message, CliQueueHost};
 
 pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) -> Result<()> {
     match command {
@@ -74,25 +74,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Run { foreground: true } => run_foreground(conn, config)?,
         QueueCommands::Run { foreground: false } => {
             let exe = std::env::current_exe().context("failed to locate the conductor binary")?;
-            match start_runner(conn, config, &exe)? {
-                StartOutcome::Started { pid } => println!("Queue runner started (pid {pid})"),
-                StartOutcome::AlreadyRunning { pid, heartbeat_at } => println!(
-                    "Queue runner already running (pid {pid}, heartbeat {})",
-                    heartbeat_at.as_deref().unwrap_or("unknown")
-                ),
-                StartOutcome::NoClaim { pid, log } => bail!(
-                    "the queue runner (pid {pid}) hasn't claimed the queue yet; see {}",
-                    log.display()
-                ),
+            match start_runner(conn, config, &exe)?.describe() {
+                (message, false) => println!("{message}"),
+                (message, true) => bail!("{message}"),
             }
         }
-        QueueCommands::Stop => match runner::request_stop(conn, config)? {
-            Some(pid) => println!(
-                "Stop requested; the queue runner (pid {pid}) exits at its next poll. \
-                 Runs already started keep going."
-            ),
-            None => println!("No queue runner is running."),
-        },
+        QueueCommands::Stop => println!("{}", stop_message(runner::request_stop(conn, config)?)),
     }
     Ok(())
 }
@@ -103,7 +90,7 @@ fn run_foreground(conn: &Connection, config: &Config) -> Result<()> {
         conductor_core::process_registry::ProcessKind::QueueRunner,
     );
     // Runs start from the binary this runner started from, even after a reinstall.
-    crate::mcp::launch::pin_run_exe();
+    crate::background::launch::pin_run_exe();
     let pid = std::process::id();
     let build = format!(
         "{} {}",
