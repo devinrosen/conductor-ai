@@ -568,15 +568,57 @@ pub enum RunClass {
         gated: bool,
     },
     Completed,
-    /// The run failed. `resume_after` is set while a usage-limit resume is pending for it
-    /// (#3492): it will be resumed, so it isn't over.
+    /// The run failed. `pending_resume` is true while a usage-limit resume is coming for it
+    /// (#3492): it will be resumed, so it isn't over. That covers three moments: `resume_after`
+    /// is recorded; the waiter handed the run to the resume (`resume_after` is cleared but its
+    /// live pid stays until the run is `running` again); and the run just failed on a usage
+    /// limit and the engine hasn't recorded `resume_after` yet ([`USAGE_RECORD_SETTLE_SECS`]).
     Failed {
-        resume_after: Option<String>,
+        pending_resume: bool,
         reason: String,
     },
     Cancelled,
     /// The run row doesn't exist (deleted).
     Missing,
+}
+
+/// How long after a run failed on a usage limit it may take the engine to record
+/// `resume_after`: a failed run younger than this with a usage-limit failure and a known
+/// reset time is still counted as pending a resume.
+const USAGE_RECORD_SETTLE_SECS: i64 = 30;
+
+/// Whether a usage-limit resume is coming for the failed `run`: see [`RunClass::Failed`].
+fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool> {
+    let state = super::usage_resume::get_usage_resume_state(conn, &run.id)?;
+    if let Some(st) = &state {
+        if st.resume_after.is_some() {
+            return Ok(true);
+        }
+        let waiter_alive = st
+            .waiter_pid
+            .and_then(|p| u32::try_from(p).ok())
+            .is_some_and(crate::process_utils::pid_is_alive);
+        if waiter_alive {
+            return Ok(true);
+        }
+    }
+    let parse = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&chrono::Utc))
+    };
+    let now = chrono::Utc::now();
+    let Some(ended) = run.ended_at.as_deref().and_then(parse) else {
+        return Ok(false);
+    };
+    if (now - ended).num_seconds() >= USAGE_RECORD_SETTLE_SECS {
+        return Ok(false);
+    }
+    let since = parse(&run.started_at).unwrap_or(ended - chrono::Duration::days(1));
+    Ok(
+        crate::usage::limit::detect_usage_limit(conn, &run.id, since, now)?
+            .is_some_and(|hit| hit.resets_at.is_some()),
+    )
 }
 
 /// Classify `run_id` from the database alone. See [`RunClass`].
@@ -593,8 +635,7 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
             WorkflowRunStatus::Completed => RunClass::Completed,
             WorkflowRunStatus::Cancelled => RunClass::Cancelled,
             _ => {
-                let resume_after = super::usage_resume::get_usage_resume_state(conn, run_id)?
-                    .and_then(|st| st.resume_after);
+                let pending_resume = resume_pending(conn, &run)?;
                 let reason = run
                     .error
                     .clone()
@@ -602,7 +643,7 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
                     .filter(|r| !r.trim().is_empty())
                     .unwrap_or_else(|| "the run failed".to_string());
                 RunClass::Failed {
-                    resume_after,
+                    pending_resume,
                     reason,
                 }
             }

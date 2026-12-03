@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (97 migrations)
+%% Entity-relationship diagram for conductor.db (98 migrations)
 erDiagram
 
     _conductor_meta {
@@ -122,6 +122,9 @@ erDiagram
         text updated_at
         text merge_run_id FK
         text sign_off
+        text parked_from
+        text parked_on FK
+        text resume_from_step
     }
 
     queue_runner {

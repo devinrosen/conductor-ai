@@ -8,6 +8,10 @@
 //! same runner merges it (#3496): one `verify-and-merge` run at a time, and a person's
 //! sign-off ([`approve_item`]) resumes an item parked on a COMMENT review.
 //!
+//! A failure parks the item instead of ending it (#3497): [`parking`] parks every queued item
+//! downstream of a parked one, and [`retry_item`] re-queues a parked item (resuming its run
+//! from a step, or starting over) and lets the dependents go back to `pending`.
+//!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
@@ -26,6 +30,7 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 
+pub mod parking;
 pub mod readiness;
 pub mod runner;
 
@@ -155,6 +160,49 @@ impl FromStr for SignOff {
 
 crate::impl_sql_enum!(SignOff);
 
+/// Which lane parked an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParkedFrom {
+    /// The ticket run failed, was cancelled or never got an approved review.
+    Run,
+    /// `verify-and-merge` refused, a sign-off is needed or the worktree is gone.
+    Merge,
+    /// An item it waits on is parked (`parked_on`).
+    Dependency,
+}
+
+impl ParkedFrom {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParkedFrom::Run => "run",
+            ParkedFrom::Merge => "merge",
+            ParkedFrom::Dependency => "dependency",
+        }
+    }
+}
+
+impl fmt::Display for ParkedFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ParkedFrom {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "run" => Ok(ParkedFrom::Run),
+            "merge" => Ok(ParkedFrom::Merge),
+            "dependency" => Ok(ParkedFrom::Dependency),
+            other => Err(format!("unknown parked lane: {other}")),
+        }
+    }
+}
+
+crate::impl_sql_enum!(ParkedFrom);
+
 /// A row of `queue_items`, joined with the repo slug and the ticket's identifying fields.
 #[derive(Debug, Clone, Serialize)]
 pub struct QueueItem {
@@ -178,6 +226,12 @@ pub struct QueueItem {
     /// The `verify-and-merge` run for the item's PR (the merge lane, #3496).
     pub merge_run_id: Option<String>,
     pub sign_off: Option<SignOff>,
+    /// The lane that parked the item; `None` unless it is parked (or a legacy `failed` row).
+    pub parked_from: Option<ParkedFrom>,
+    /// The parked item a `dependency` park waits on.
+    pub parked_on: Option<String>,
+    /// Set by `queue retry --from-step`: the runner resumes the item's run from this step.
+    pub resume_from_step: Option<String>,
 }
 
 impl QueueItem {
@@ -190,7 +244,8 @@ impl QueueItem {
 const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket_id, \
      t.source_id AS ticket_source_id, t.title AS ticket_title, t.url AS ticket_url, \
      q.base_branch, q.workflow, q.position, q.state, q.workflow_run_id, q.worktree_id, \
-     q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off \
+     q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off, \
+     q.parked_from, q.parked_on, q.resume_from_step \
      FROM queue_items q \
      JOIN repos r ON r.id = q.repo_id \
      JOIN tickets t ON t.id = q.ticket_id";
@@ -216,6 +271,9 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         updated_at: row.get("updated_at")?,
         merge_run_id: row.get("merge_run_id")?,
         sign_off: row.get("sign_off")?,
+        parked_from: row.get("parked_from")?,
+        parked_on: row.get("parked_on")?,
+        resume_from_step: row.get("resume_from_step")?,
     })
 }
 
@@ -425,7 +483,9 @@ pub fn move_item(
     Ok(())
 }
 
-/// Set an item's state (and its parked reason: cleared when `None`).
+/// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
+/// also clears the park lane and root, so a stale lane never outlives the park. Parking goes
+/// through [`park_item`].
 pub fn set_state(
     conn: &Connection,
     item_id: &str,
@@ -433,7 +493,10 @@ pub fn set_state(
     parked_reason: Option<&str>,
 ) -> Result<()> {
     let n = conn.execute(
-        "UPDATE queue_items SET state = :s, parked_reason = :r, updated_at = :now WHERE id = :id",
+        "UPDATE queue_items SET state = :s, parked_reason = :r, updated_at = :now, \
+         parked_from = CASE WHEN :s = 'parked' THEN parked_from ELSE NULL END, \
+         parked_on = CASE WHEN :s = 'parked' THEN parked_on ELSE NULL END \
+         WHERE id = :id",
         named_params! {
             ":s": state, ":r": parked_reason, ":now": Utc::now().to_rfc3339(), ":id": item_id,
         },
@@ -444,6 +507,47 @@ pub fn set_state(
         )));
     }
     Ok(())
+}
+
+/// Park an item in one statement: its reason, the lane that parked it, the root a dependency
+/// park waits on and whether it waits for a sign-off (any other park clears a sign-off left
+/// from an earlier approval).
+pub(crate) fn park_item(
+    conn: &Connection,
+    item_id: &str,
+    reason: &str,
+    from: ParkedFrom,
+    parked_on: Option<&str>,
+    sign_off: Option<SignOff>,
+) -> Result<()> {
+    let n = conn.execute(
+        "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
+         parked_on = :on, sign_off = :so, updated_at = :now WHERE id = :id",
+        named_params! {
+            ":r": reason, ":f": from, ":on": parked_on, ":so": sign_off,
+            ":now": Utc::now().to_rfc3339(), ":id": item_id,
+        },
+    )?;
+    if n == 0 {
+        return Err(ConductorError::InvalidInput(format!(
+            "queue item {item_id} not found"
+        )));
+    }
+    Ok(())
+}
+
+/// Record (or, with `None`, clear) the step a retry resumes the item's run from.
+pub(crate) fn set_resume_from_step(
+    conn: &Connection,
+    item_id: &str,
+    step: Option<&str>,
+) -> Result<()> {
+    update_one(
+        conn,
+        "UPDATE queue_items SET resume_from_step = :v, updated_at = :now WHERE id = :id",
+        item_id,
+        &step,
+    )
 }
 
 /// Record the worktree an item's run executes in.
@@ -466,6 +570,16 @@ pub(crate) fn set_run(conn: &Connection, item_id: &str, run_id: &str) -> Result<
     )
 }
 
+/// Forget the workflow run an item started (a retry starts a new one).
+pub(crate) fn clear_run(conn: &Connection, item_id: &str) -> Result<()> {
+    update_one(
+        conn,
+        "UPDATE queue_items SET workflow_run_id = :v, updated_at = :now WHERE id = :id",
+        item_id,
+        &None::<&str>,
+    )
+}
+
 /// Record the `verify-and-merge` run an item's merge started (`None` clears it).
 pub(crate) fn set_merge_run(conn: &Connection, item_id: &str, run_id: Option<&str>) -> Result<()> {
     update_one(
@@ -476,7 +590,9 @@ pub(crate) fn set_merge_run(conn: &Connection, item_id: &str, run_id: Option<&st
     )
 }
 
-/// Record that an item waits for a person's sign-off (`None` clears it).
+/// Record that an item waits for a person's sign-off (`None` clears it). Tests set up a
+/// parked item with it; the runner parks through [`park_item`].
+#[cfg(test)]
 pub(crate) fn set_sign_off(
     conn: &Connection,
     item_id: &str,
@@ -562,7 +678,8 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
     // One statement that rechecks the state, so a runner moving the item meanwhile wins.
     let n = conn.execute(
         "UPDATE queue_items SET state = 'approved', sign_off = 'given', parked_reason = NULL, \
-         updated_at = :now WHERE id = :id AND state = 'parked' AND sign_off = 'needed'",
+         parked_from = NULL, parked_on = NULL, updated_at = :now \
+         WHERE id = :id AND state = 'parked' AND sign_off = 'needed'",
         named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id },
     )?;
     if n == 0 {
@@ -571,7 +688,146 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
             item.label()
         )));
     }
+    // Its dependents were parked behind the sign-off; they wait on the merge now.
+    parking::reconcile_parked(conn)?;
     get_item(conn, &item.id)
+}
+
+/// What [`retry_item`] did.
+#[derive(Debug, Clone)]
+pub struct RetryOutcome {
+    /// The item after the retry.
+    pub item: QueueItem,
+    /// The labels of the dependents parked behind it that go back to `pending`.
+    pub unparked: Vec<String>,
+    /// The step the item's run resumes from, when the retry resumes it.
+    pub resume_from_step: Option<String>,
+}
+
+/// Re-queue a parked item (`conductor queue retry`; the one path the CLI and MCP share).
+///
+/// - A `run` park (or a legacy `failed` item) starts a fresh run (`pending`; readiness makes it
+///   `ready`), or with `from_step` resumes the parked run from that step (`ready`, the runner
+///   does the resume through its admission check and cap).
+/// - A `merge` park reruns `verify-and-merge` (`approved`). `from_step` doesn't apply to it.
+/// - A `dependency` park is refused (retry the item it waits on), and so is a park waiting for
+///   a sign-off (`queue approve`).
+///
+/// The item's dependents parked behind it go back to `pending` and become `ready` once it
+/// merges.
+pub fn retry_item(
+    conn: &Connection,
+    spec: &str,
+    from_step: Option<&str>,
+) -> Result<RetryOutcome> {
+    let item = resolve_item(conn, spec)?;
+    let label = item.label();
+    if !matches!(item.state, QueueState::Parked | QueueState::Failed) {
+        return Err(ConductorError::InvalidInput(format!(
+            "{label} is {}, not parked; only a parked item can be retried",
+            item.state
+        )));
+    }
+    let lane = item.parked_from.unwrap_or(ParkedFrom::Run);
+    if lane == ParkedFrom::Dependency {
+        let root = item
+            .parked_on
+            .as_deref()
+            .and_then(|id| get_item(conn, id).ok())
+            .map(|r| r.label());
+        return Err(ConductorError::InvalidInput(match root {
+            Some(root) => format!("{label} waits on parked {root}; retry that instead"),
+            None => format!(
+                "{label} waits on a parked item; it is released at the runner's next poll"
+            ),
+        }));
+    }
+    if item.sign_off == Some(SignOff::Needed) {
+        return Err(ConductorError::InvalidInput(format!(
+            "{label} is waiting for a sign-off; run `conductor queue approve {label}`"
+        )));
+    }
+    if lane == ParkedFrom::Merge && from_step.is_some() {
+        return Err(ConductorError::InvalidInput(format!(
+            "{label} was parked by verify-and-merge, which reruns from the start; \
+             --from-step applies only to a parked ticket run"
+        )));
+    }
+    let unparked: Vec<String> = query_collect(
+        conn,
+        &format!("{ITEM_SELECT} WHERE q.parked_on = :id AND q.state = 'parked'"),
+        named_params! { ":id": item.id },
+        row_to_item,
+    )?
+    .iter()
+    .map(QueueItem::label)
+    .collect();
+
+    // Every UPDATE rechecks the state, so a runner moving the item meanwhile wins.
+    let guard = "AND state IN ('parked', 'failed')";
+    let clear = "parked_reason = NULL, parked_from = NULL, parked_on = NULL";
+    let now = Utc::now().to_rfc3339();
+    let n = match (lane, from_step) {
+        (ParkedFrom::Merge, _) => conn.execute(
+            &format!(
+                "UPDATE queue_items SET state = 'approved', {clear}, merge_run_id = NULL, \
+                 updated_at = :now WHERE id = :id {guard}"
+            ),
+            named_params! { ":now": now, ":id": item.id },
+        )?,
+        (_, None) => conn.execute(
+            &format!(
+                "UPDATE queue_items SET state = 'pending', {clear}, workflow_run_id = NULL, \
+                 resume_from_step = NULL, updated_at = :now WHERE id = :id {guard}"
+            ),
+            named_params! { ":now": now, ":id": item.id },
+        )?,
+        (_, Some(step)) => {
+            check_resumable(conn, &item, step)?;
+            conn.execute(
+                &format!(
+                    "UPDATE queue_items SET state = 'ready', {clear}, resume_from_step = :step, \
+                     updated_at = :now WHERE id = :id {guard}"
+                ),
+                named_params! { ":step": step, ":now": now, ":id": item.id },
+            )?
+        }
+    };
+    if n == 0 {
+        return Err(ConductorError::InvalidInput(format!(
+            "{label} changed while it was being retried; check `conductor queue status`"
+        )));
+    }
+    parking::reconcile_parked(conn)?;
+    Ok(RetryOutcome {
+        item: get_item(conn, &item.id)?,
+        unparked,
+        resume_from_step: from_step.map(str::to_string),
+    })
+}
+
+/// A `--from-step` retry resumes the item's recorded run: it must exist, be resumable and
+/// have a step with that name, or the runner would only park the item again.
+fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()> {
+    let label = item.label();
+    let run_id = item.workflow_run_id.as_deref().ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "{label} has no run to resume; retry it without --from-step to start a new run"
+        ))
+    })?;
+    let run = crate::workflow::get_workflow_run(conn, run_id)?.ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "{label}'s run {run_id} no longer exists; retry it without --from-step"
+        ))
+    })?;
+    crate::workflow::validate_resume_preconditions(&run.status, false, Some(step))?;
+    let steps = crate::workflow::get_workflow_steps(conn, run_id)?;
+    if !steps.iter().any(|s| s.step_name == step) {
+        return Err(ConductorError::InvalidInput(format!(
+            "step '{step}' not found in {label}'s run {run_id}"
+        )));
+    }
+    Ok(())
 }
 
 /// Record the PR number of an item whose run opened one.
@@ -846,6 +1102,9 @@ pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Va
                 "parked_reason": i.parked_reason,
                 "merge_run_id": i.merge_run_id,
                 "sign_off": i.sign_off,
+                "parked_from": i.parked_from,
+                "parked_on": i.parked_on,
+                "resume_from_step": i.resume_from_step,
                 "created_at": i.created_at,
                 "updated_at": i.updated_at,
                 "waiting_on": e.waiting_on.iter().map(|w| json!({

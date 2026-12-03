@@ -301,7 +301,10 @@ mod tests {
             &[SLICE, SLICE, Duration::from_secs(10)]
         );
         assert_eq!(col(&conn, "usage_limit_resumes"), Some(1));
-        assert_eq!(col(&conn, "resume_waiter_pid"), None);
+        // The pid stays until the resume marks the run running, so a watcher sees the
+        // hand-off window as a resume under way.
+        assert_eq!(col(&conn, "resume_waiter_pid"), Some(i64::from(PID)));
+        assert_eq!(col_text(&conn, "resume_after"), None);
     }
 
     #[test]

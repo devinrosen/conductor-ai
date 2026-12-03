@@ -5,8 +5,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, Placement, QueueItem, QueueState, RunnerStatus,
-    SignOff, StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, ParkedFrom, Placement, QueueItem, QueueState,
+    RunnerStatus, SignOff, StatusEntry,
 };
 
 use crate::commands::QueueCommands;
@@ -75,6 +75,10 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Approve { ticket } => {
             println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
         }
+        QueueCommands::Retry { ticket, from_step } => println!(
+            "{}",
+            crate::queue_host::retry(conn, config, &ticket, from_step.as_deref())?
+        ),
         QueueCommands::Run { foreground: true } => run_foreground(conn, config)?,
         QueueCommands::Run { foreground: false } => {
             let exe = std::env::current_exe().context("failed to locate the conductor binary")?;
@@ -174,11 +178,12 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     lines.join("\n")
 }
 
-/// The STATE column: the state, and for a parked item that waits for `queue approve`, the
-/// sign-off it needs.
+/// The STATE column: the state, the sign-off a parked item needs from `queue approve`, and
+/// `waiting` for an item parked only because an item it depends on is.
 fn state_label(item: &QueueItem) -> String {
-    match (item.state, item.sign_off) {
-        (QueueState::Parked, Some(SignOff::Needed)) => "sign-off".to_string(),
+    match (item.state, item.sign_off, item.parked_from) {
+        (QueueState::Parked, Some(SignOff::Needed), _) => "sign-off".to_string(),
+        (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => "waiting".to_string(),
         _ => item.state.as_str().to_string(),
     }
 }
@@ -205,8 +210,12 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
         let waits = if e.waiting_on.is_empty() {
-            match (i.state, i.parked_reason.as_deref()) {
-                (QueueState::Parked | QueueState::Failed, Some(r)) => r.to_string(),
+            match (i.state, i.parked_reason.as_deref(), i.resume_from_step.as_deref()) {
+                (QueueState::Parked | QueueState::Failed, Some(r), _) => r.to_string(),
+                // A retry with --from-step: the runner resumes the run when it has a slot.
+                (QueueState::Ready | QueueState::Running, _, Some(step)) => {
+                    format!("resume from step {step}")
+                }
                 _ => "-".to_string(),
             }
         } else {
@@ -299,6 +308,9 @@ mod tests {
                 updated_at: String::new(),
                 merge_run_id: Some("MERGERUN2".into()),
                 sign_off,
+                parked_from: None,
+                parked_on: None,
+                resume_from_step: None,
             },
             waiting_on: vec![],
         }
@@ -322,6 +334,24 @@ mod tests {
 
         let plain = render_status_text(&[entry(QueueState::Parked, None)]);
         assert!(plain.contains("parked"), "{plain}");
+    }
+
+    #[test]
+    fn status_text_shows_dependency_parks_and_pending_resumes() {
+        let mut waiting = entry(QueueState::Parked, None);
+        waiting.item.parked_from = Some(ParkedFrom::Dependency);
+        waiting.item.parked_reason = Some("waiting on parked alpha#3".into());
+        let text = render_status_text(&[waiting]);
+        assert!(
+            text.contains("waiting ") && text.contains("waiting on parked alpha#3"),
+            "{text}"
+        );
+
+        let mut resuming = entry(QueueState::Ready, None);
+        resuming.item.parked_reason = None;
+        resuming.item.resume_from_step = Some("verify".into());
+        let text = render_status_text(&[resuming]);
+        assert!(text.contains("resume from step verify"), "{text}");
     }
 
     #[test]

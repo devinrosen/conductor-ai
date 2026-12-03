@@ -2,7 +2,8 @@
 
 Part of the milestone queue ([#3146](https://github.com/devinrosen/conductor-ai/issues/3146)).
 `conductor queue add|status|remove|move` manage the queue (`queue_items`); this page covers the
-runner (#3495) that works through it, and the merge lane (#3496) that merges what it approves.
+runner (#3495) that works through it, the merge lane (#3496) that merges what it approves, and
+parking and retry (#3497) for what fails.
 
 ## Commands
 
@@ -18,7 +19,10 @@ runner (#3495) that works through it, and the merge lane (#3496) that merges wha
   a `runner` object.
 - `conductor queue approve <ticket>` signs off on an item parked because its PR's review was
   posted as a COMMENT (see [Merging](#merging)). `queue status` shows such an item as `sign-off`.
-- MCP: `conductor_queue_run`, `conductor_queue_stop` and `conductor_queue_approve`.
+- `conductor queue retry <ticket> [--from-step <step>]` re-queues a parked item (see
+  [Parking and retry](#parking-and-retry)).
+- MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_approve` and
+  `conductor_queue_retry`.
 
 ## Config
 
@@ -39,19 +43,25 @@ poll_secs = 10       # seconds between polls
    | live, a human gate waiting | `gated` (frees its slot) |
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
-   | completed without an approved review | `failed`, with the reason |
-   | failed, or cancelled, or deleted | `failed`, with the reason |
+   | completed without an approved review | `parked`, with the reason, with a notification |
+   | failed | `parked` with `failed at <step>: <its error>`, with a notification |
+   | cancelled, or deleted | `parked` with the reason, with a notification |
    | failed on a usage limit with a resume pending (#3492) | stays `running`: it will be resumed |
 
-   `failed` is where part 4 (#3497) takes over; until then nothing retries it. A `merging`
-   item is watched too: see [Merging](#merging).
-3. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
+   A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
+   failure, see [Usage limits](#usage-limits).
+3. Re-derives which queued items depend on a parked one and parks them too (see
+   [Parking and retry](#parking-and-retry)). It reads only the database, so it also covers a
+   retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
+4. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
    unblocks its dependents.
-4. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
+5. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
    usage admission check (#3491), a worktree from the item's base branch, then the item's
    workflow through `workflow launch-detached`. A refusal leaves the item `ready` and holds
    starts until the window resets (15 minutes when the refusal names no reset time); the hold
-   shows in `queue status`.
+   shows in `queue status`. An item readied by `queue retry --from-step` resumes its run
+   instead (see below), through the same checks.
+6. When the queue goes from something to run to nothing, fires `queue.empty`.
 
 The item is marked `running` with its worktree before the run is launched. After a crash the
 new runner matches an item that has no recorded run to the run started in its worktree, so
@@ -91,8 +101,8 @@ parked too.
 a worktree is created by fetching `origin` and fast-forwarding the base branch before it is cut,
 so a dependent that starts after a merge starts from a base that contains it.
 
-**A parked item blocks its dependents** (they aren't `merged`), and they stay `pending`.
-Parking them, and retrying a parked item, is part 4 (#3497).
+**A parked item blocks its dependents** (they aren't `merged`), and they are parked behind it:
+see [Parking and retry](#parking-and-retry).
 
 ### Sign-off
 
@@ -112,11 +122,59 @@ runner reruns v&m with `sign_off=true`: `check-pr-ready` accepts the COMMENT rev
 refuses an item that isn't parked for sign-off, and a repo whose `verify-and-merge` has no
 `sign_off` input (a copy older than template 1.5.0): update it from the template.
 
-### Notification
+## Parking and retry
 
-A park fires `queue.item_parked` ([notification hooks](notification-hooks.md)) with the repo,
-ticket, PR number and URL, the reason, `sign_off_needed` and the merge run. It is deduped on the
-item and its merge run, so a restarted runner doesn't announce it twice.
+An item that needs a person is *parked* with a reason, and the lane that parked it
+(`parked_from` in `queue status --json`):
+
+| Lane | Parked when |
+|---|---|
+| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review |
+| `merge` | `verify-and-merge` refused, a sign-off is needed, or the item has no worktree |
+| `dependency` | an item it waits on is parked (`waiting on parked <repo>#<n>`) |
+
+**Dependents.** Every queued item downstream of a parked item (a `blocks` edge, transitively,
+across repos, through tickets that aren't queued too) is parked as a `dependency` park, with
+`parked_on` naming the root: the parked item that actually needs a person, even for a
+dependent of a dependent. Only `pending` and `ready` items are parked this way; one that
+already started had its blockers merged. The set is recomputed from the database on every
+poll, so it also follows a second parked root, a runner restart, and a root that is retried,
+approved or removed: its dependents go back to `pending`. Independent items keep starting.
+
+**Notification.** The root's park fires `queue.item_parked` ([notification
+hooks](notification-hooks.md)) with the repo, ticket, PR number and URL, the reason, the
+failing `run_id` and `failed_step`, `sign_off_needed`, and the `dependents` parked with it.
+Dependents get none of their own, so one failure doesn't page five times. It is deduped on the
+item, the run and the park time, so a restarted runner doesn't announce it twice. A COMMENT
+review that needs a sign-off fires the same event with `sign_off_needed` true.
+`queue.empty` fires once when no item is left to run (every item merged, parked or cancelled),
+with the counts and the parked tickets.
+
+**Retry.** `conductor queue retry <ticket>` (or `conductor_queue_retry`):
+
+- A parked ticket run starts over: the item goes to `pending` (the readiness check makes it
+  `ready` at its next poll) and a new run starts in the same worktree.
+- `--from-step <step>` resumes the parked run from that step instead (`conductor workflow
+  resume --from-step`). The item goes to `ready` with `resume_from_step` set, and the runner
+  resumes it through the usage admission check and `max_concurrent`, like any start. A resume
+  that doesn't take effect within a minute, or can't launch, parks the item again with the
+  reason.
+- An item parked by `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
+  to it.
+- Retrying a `dependency` park is refused (retry the item it waits on, which the message
+  names), and so is a park waiting for a sign-off (`queue approve`).
+
+The retried item's dependents go back to `pending` and become `ready` once it merges.
+
+## Usage limits
+
+A run that failed on a Claude usage limit isn't a failure: the #3492 waiter resumes it after the
+reset, and the item stays `running` (or `merging`) and keeps its slot. Two short windows used to
+look like failures and are closed in `classify_run`: the seconds between the engine marking the
+run failed and recording the reset time (a failure with a usage-limit message and a known reset
+that ended less than 30 seconds ago still counts as pending), and the moment the waiter hands
+the run to the resume (the waiter's pid stays on the run until the resume marks it `running`
+again).
 
 ## Running a build from a branch with a new migration
 

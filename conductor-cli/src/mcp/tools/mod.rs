@@ -79,6 +79,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_remove",
     // Writes the sign-off; reads the repo's verify-and-merge definition from disk.
     "conductor_queue_approve",
+    // Writes the retry; a --from-step retry reads the parked run's steps.
+    "conductor_queue_retry",
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
@@ -608,7 +610,9 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             "The machine-wide milestone queue: every item's state (pending, ready, running, \
              gated, approved, merging, merged, parked, failed, cancelled), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
-             (any repo). Refreshes pending/ready first, asking `gh` whether each blocker's PR \
+             (any repo). A parked item has `parked_reason` and `parked_from` (`run`, `merge` \
+             or `dependency`); a `dependency` park names the parked item it waits on in \
+             `parked_on`. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`.",
             schema(&[]),
         ),
@@ -681,15 +685,47 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             )]),
         ),
         Tool::new(
+            "conductor_queue_retry",
+            "Re-queue a parked queue item (`conductor_queue_status` shows `parked_from`). A \
+             parked ticket run (`run`) starts a new run once its blockers are done, or with \
+             `from_step` resumes the parked run from that step through the runner's usage \
+             check and concurrency cap; an item parked by verify-and-merge (`merge`) runs it \
+             again (`from_step` doesn't apply). The items parked behind it (`dependency`) \
+             return to pending and become ready once it merges. Refused for a `dependency` \
+             park (retry the item it waits on), for an item waiting for a sign-off \
+             (`conductor_queue_approve`) and for one that isn't parked. Same as `conductor \
+             queue retry`.",
+            schema_typed(&[
+                (
+                    "ticket",
+                    "string",
+                    "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                    true,
+                ),
+                (
+                    "from_step",
+                    "string",
+                    "Resume the parked run from this step instead of starting a new run",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_queue_run",
             "Start the queue runner, a detached process (one per machine) that starts ready \
              queue items while fewer than `[queue] max_concurrent` (default 1) are running, \
              watches their runs and moves each item along: running, gated while a human gate \
              waits (which frees the slot), approved when the run completes with an approved \
-             review, failed with a reason otherwise. An approved item is merged next, one at \
-             a time, by verify-and-merge (merging, then merged; parked with the reason and a \
+             review. A run that fails (or is cancelled, or ends without an approved review) \
+             parks its item with the failing step and error and a `queue.item_parked` \
+             notification, and parks every item that depends on it (waiting on parked \
+             <repo>#<n>) while independent items keep starting; `conductor_queue_retry` \
+             re-queues it. A usage-limit failure is not a failure: the item keeps running \
+             and resumes after the reset. An approved item is merged next, one at a time, by \
+             verify-and-merge (merging, then merged; parked with the reason and a \
              notification when it refuses or the review was a COMMENT, which \
-             `conductor_queue_approve` resumes). A usage-admission refusal holds starts \
+             `conductor_queue_approve` resumes). `queue.empty` fires when nothing is left to \
+             run. A usage-admission refusal holds starts \
              until the window resets. If a runner is already running, reports it and cancels \
              its pending stop. See the runner's state in `conductor_queue_status`.",
             schema(&[]),
@@ -972,6 +1008,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
+        "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
