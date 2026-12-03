@@ -201,8 +201,17 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 reason: "needs sign-off: the review was posted as a COMMENT",
                 sign_off_needed: true,
                 merge_run_id: Some(&run_id),
+                run_id: Some(&run_id),
+                failed_step: Some("verify"),
+                dependents: &["test-repo#44".to_string()],
             })
         }
+        catalog::QUEUE_EMPTY => super::queue::queue_empty_event(&super::queue::QueueEmptyArgs {
+            merged: 3,
+            parked: 1,
+            cancelled: 0,
+            parked_tickets: &["test-repo#42".to_string()],
+        }),
         other => {
             return Err(ConductorError::InvalidInput(format!(
                 "unknown event name: '{other}'. Valid events: {}",

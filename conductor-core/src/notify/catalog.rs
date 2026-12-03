@@ -23,6 +23,7 @@ pub const SESSION_IDLE: &str = "session.idle";
 pub const WORKTREE_CREATED: &str = "worktree.created";
 pub const WORKTREE_REMOVED: &str = "worktree.removed";
 pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
+pub const QUEUE_EMPTY: &str = "queue.empty";
 
 /// One field of an event, exposed to shell hooks as `RUNKON_NOTIFY_FIELD_<UPPER_NAME>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +300,26 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
         "merge_run_id",
         "The `verify-and-merge` run that refused; empty when none ran",
     ),
+    f(
+        "run_id",
+        "The run that failed (the ticket run or `verify-and-merge`); empty when none",
+    ),
+    f("failed_step", "The step the run failed at; empty when not known"),
+    f(
+        "dependents",
+        "Comma-separated `<repo>#<n>` of the items parked with it because they depend on it; empty when none",
+    ),
+    TIMESTAMP,
+];
+
+const QUEUE_EMPTY_FIELDS: &[EventField] = &[
+    f("merged", "How many items merged"),
+    f("parked", "How many items are parked"),
+    f("cancelled", "How many items were cancelled"),
+    f(
+        "parked_tickets",
+        "Comma-separated `<repo>#<n>` of the parked items; empty when none",
+    ),
     TIMESTAMP,
 ];
 
@@ -427,9 +448,16 @@ pub const EVENTS: &[EventSpec] = &[
     EventSpec {
         name: QUEUE_ITEM_PARKED,
         label: "Queue item parked",
-        description: "The milestone queue parked an item for a person: its review was a COMMENT, or `verify-and-merge` refused to merge its PR",
+        description: "The milestone queue parked an item for a person: its ticket run failed, its review was a COMMENT, or `verify-and-merge` refused to merge its PR",
         is_workflow: false,
         fields: QUEUE_ITEM_PARKED_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_EMPTY,
+        label: "Queue empty",
+        description: "The milestone queue has nothing left to run: every item merged, parked or cancelled",
+        is_workflow: false,
+        fields: QUEUE_EMPTY_FIELDS,
     },
 ];
 

@@ -130,6 +130,20 @@ pub(super) fn tool_queue_approve(
     }
 }
 
+/// Re-queue a parked item, optionally resuming its run from a step. Same path as
+/// `conductor queue retry`.
+pub(super) fn tool_queue_retry(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    let from_step = get_arg(args, "from_step").filter(|s| !s.trim().is_empty());
+    match crate::queue_host::retry(&conductor.conn, &conductor.config, ticket, from_step) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +315,92 @@ mod tests {
         );
         let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert!(status["runner"]["stop_requested_at"].is_string());
+    }
+
+    /// Park the queue item of `ticket` in `repo` by hand.
+    fn park(c: &Conductor, label: &str, from: queue::ParkedFrom, on: Option<&str>) -> String {
+        let item = queue::resolve_item(&c.conn, label).unwrap();
+        c.conn
+            .execute(
+                "UPDATE queue_items SET state = 'parked', parked_reason = 'failed at verify', \
+                 parked_from = ?2, parked_on = ?3 WHERE id = ?1",
+                rusqlite::params![item.id, from, on],
+            )
+            .unwrap();
+        item.id
+    }
+
+    #[test]
+    fn retry_refuses_an_item_that_is_not_parked_and_a_missing_ticket() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1"})));
+        assert!(
+            err_text(&refused).contains("not parked"),
+            "{}",
+            err_text(&refused)
+        );
+        let missing = tool_queue_retry(&c, &args(json!({})));
+        assert!(err_text(&missing).contains("ticket"));
+        let unknown = tool_queue_retry(&c, &args(json!({"ticket": "alpha#99"})));
+        assert_eq!(unknown.is_error, Some(true));
+    }
+
+    #[test]
+    fn retry_requeues_a_parked_run_and_releases_its_dependent() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        let t1 = queue::resolve_item(&c.conn, "alpha#1").unwrap().ticket_id;
+        let t2 = queue::resolve_item(&c.conn, "alpha#2").unwrap().ticket_id;
+        conductor_core::test_helpers::insert_blocks_edge(&c.conn, &t1, &t2);
+        let root = park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        queue::parking::reconcile_parked(&c.conn).unwrap();
+        assert_eq!(
+            queue::resolve_item(&c.conn, "alpha#2").unwrap().parked_on,
+            Some(root)
+        );
+
+        let msg = text(&tool_queue_retry(&c, &args(json!({"ticket": "alpha#1"}))));
+        assert!(
+            msg.contains("alpha#1") && msg.contains("alpha#2") && msg.contains("pending"),
+            "{msg}"
+        );
+        let one = queue::resolve_item(&c.conn, "alpha#1").unwrap();
+        assert_eq!(one.state, queue::QueueState::Pending);
+        assert_eq!(one.parked_from, None);
+        let two = queue::resolve_item(&c.conn, "alpha#2").unwrap();
+        assert_eq!(two.state, queue::QueueState::Pending);
+        assert_eq!(two.parked_on, None);
+    }
+
+    #[test]
+    fn retry_refuses_a_dependency_park_and_names_its_root() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        let root = park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        park(
+            &c,
+            "alpha#2",
+            queue::ParkedFrom::Dependency,
+            Some(root.as_str()),
+        );
+        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#2"})));
+        assert!(
+            err_text(&refused).contains("waits on parked alpha#1"),
+            "{}",
+            err_text(&refused)
+        );
     }
 }

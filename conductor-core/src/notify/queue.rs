@@ -1,4 +1,5 @@
-//! `queue.item_parked`: the milestone queue stopped on an item and needs a person (#3496).
+//! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
+//! person (#3496, #3497), or has nothing left to run (#3497).
 
 use std::sync::Arc;
 
@@ -6,7 +7,7 @@ use runkon_notify::{DedupStore, Event, Severity};
 
 use crate::config::NotificationConfig;
 
-use super::catalog::QUEUE_ITEM_PARKED;
+use super::catalog::{QUEUE_EMPTY, QUEUE_ITEM_PARKED};
 use super::{notification_sink_configured, NotifyHooks};
 
 /// What a `queue.item_parked` event describes.
@@ -23,6 +24,12 @@ pub struct QueueParkedArgs<'a> {
     /// The item waits for a person's sign-off (`conductor queue approve`).
     pub sign_off_needed: bool,
     pub merge_run_id: Option<&'a str>,
+    /// The failed run: the ticket run or the `verify-and-merge` run.
+    pub run_id: Option<&'a str>,
+    /// The step the run failed at, when known.
+    pub failed_step: Option<&'a str>,
+    /// `<repo>#<n>` of the items parked with this one because they depend on it.
+    pub dependents: &'a [String],
 }
 
 /// Build the `queue.item_parked` event. The body names the repo, the ticket and the PR.
@@ -39,7 +46,17 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
     Event {
         kind: QUEUE_ITEM_PARKED.into(),
         title: title.into(),
-        body: format!("{}#{}{pr}: {}", args.repo_slug, args.ticket, args.reason),
+        body: format!(
+            "{}#{}{pr}: {}{}",
+            args.repo_slug,
+            args.ticket,
+            args.reason,
+            if args.dependents.is_empty() {
+                String::new()
+            } else {
+                format!("; also parked: {}", args.dependents.join(", "))
+            }
+        ),
         severity: Severity::Warning,
         fields: [
             ("repo_slug".to_string(), args.repo_slug.to_string()),
@@ -56,11 +73,75 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
                 "merge_run_id".into(),
                 args.merge_run_id.unwrap_or("").to_string(),
             ),
+            ("run_id".into(), args.run_id.unwrap_or("").to_string()),
+            (
+                "failed_step".into(),
+                args.failed_step.unwrap_or("").to_string(),
+            ),
+            ("dependents".into(), args.dependents.join(",")),
             ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
         ]
         .into_iter()
         .collect(),
     }
+}
+
+/// What a `queue.empty` event describes: where the queue ended up.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueEmptyArgs<'a> {
+    pub merged: usize,
+    pub parked: usize,
+    pub cancelled: usize,
+    /// `<repo>#<n>` of the parked items.
+    pub parked_tickets: &'a [String],
+}
+
+/// Build the `queue.empty` event: nothing is left to run.
+pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
+    let parked = if args.parked == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {} parked ({})",
+            args.parked,
+            args.parked_tickets.join(", ")
+        )
+    };
+    Event {
+        kind: QUEUE_EMPTY.into(),
+        title: "Conductor \u{2014} Queue empty".into(),
+        body: format!("Milestone queue is empty: {} merged{parked}", args.merged),
+        severity: Severity::Info,
+        fields: [
+            ("merged".to_string(), args.merged.to_string()),
+            ("parked".into(), args.parked.to_string()),
+            ("cancelled".into(), args.cancelled.to_string()),
+            ("parked_tickets".into(), args.parked_tickets.join(",")),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
+/// Fire `event` of `kind` through the configured sinks, deduped on `(dedup_key, kind)`. Does
+/// nothing when no notification sink is configured.
+fn fire_queue_event(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    event: &Event,
+    kind: &str,
+) {
+    if !notification_sink_configured(config, notify_hooks) {
+        return;
+    }
+    notify_hooks
+        .runner_for(conn, event)
+        .with_dedup_store(dedup_store)
+        .fire_with_dedup(event, dedup_key, kind);
 }
 
 /// Fire `queue.item_parked` for `args`, deduped on `(dedup_key, "queue.item_parked")` so a
@@ -74,12 +155,37 @@ pub fn fire_queue_item_parked(
     dedup_key: &str,
     args: &QueueParkedArgs<'_>,
 ) {
-    if !notification_sink_configured(config, notify_hooks) {
-        return;
-    }
     let event = queue_parked_event(args);
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, dedup_key, QUEUE_ITEM_PARKED);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_ITEM_PARKED,
+    );
+}
+
+/// Fire `queue.empty` for `args`, deduped on `(dedup_key, "queue.empty")` so two runners or a
+/// restart mid-tick announce one emptying once. Does nothing when no notification sink is
+/// configured.
+pub fn fire_queue_empty(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &QueueEmptyArgs<'_>,
+) {
+    let event = queue_empty_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_EMPTY,
+    );
 }

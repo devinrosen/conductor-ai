@@ -39,7 +39,7 @@ pub(crate) fn counted_agent_run(alias: &str) -> String {
 }
 
 /// Parse an RFC 3339 timestamp; `None` when it doesn't parse.
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))

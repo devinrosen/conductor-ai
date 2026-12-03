@@ -1288,8 +1288,20 @@ fn every_produced_event_matches_registry() {
             reason: "r",
             sign_off_needed: false,
             merge_run_id: None,
+            run_id: None,
+            failed_step: None,
+            dependents: &[],
         }),
         "queue_parked_event",
+    );
+    check(
+        crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
+            merged: 0,
+            parked: 0,
+            cancelled: 0,
+            parked_tickets: &[],
+        }),
+        "queue_empty_event",
     );
 
     for spec in EVENTS {
@@ -1817,6 +1829,9 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         reason: "needs sign-off",
         sign_off_needed: true,
         merge_run_id: Some("RUN1"),
+        run_id: Some("RUN1"),
+        failed_step: None,
+        dependents: &[],
     });
     assert_eq!(ev.kind, "queue.item_parked");
     assert_eq!(ev.title, "Conductor \u{2014} PR needs sign-off");
@@ -1838,8 +1853,47 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         reason: "checks failing",
         sign_off_needed: false,
         merge_run_id: None,
+        run_id: Some("RUN2"),
+        failed_step: Some("verify"),
+        dependents: &["alpha#8".to_string(), "beta#9".to_string()],
     });
+    assert_eq!(plain.fields["run_id"], "RUN2");
+    assert_eq!(plain.fields["failed_step"], "verify");
+    assert_eq!(plain.fields["dependents"], "alpha#8,beta#9");
+    assert!(
+        plain.body.ends_with("; also parked: alpha#8, beta#9"),
+        "{}",
+        plain.body
+    );
     assert_eq!(plain.title, "Conductor \u{2014} Queue item parked");
     assert_eq!(plain.fields["pr_number"], "");
     assert!(!plain.body.contains("PR #"));
+}
+
+#[test]
+fn queue_empty_event_counts_the_outcome() {
+    let ev = crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
+        merged: 5,
+        parked: 1,
+        cancelled: 2,
+        parked_tickets: &["alpha#7".to_string()],
+    });
+    assert_eq!(ev.kind, "queue.empty");
+    assert_eq!(
+        ev.body,
+        "Milestone queue is empty: 5 merged, 1 parked (alpha#7)"
+    );
+    assert_eq!(ev.fields["merged"], "5");
+    assert_eq!(ev.fields["parked"], "1");
+    assert_eq!(ev.fields["cancelled"], "2");
+    assert_eq!(ev.fields["parked_tickets"], "alpha#7");
+
+    let clean = crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
+        merged: 3,
+        parked: 0,
+        cancelled: 0,
+        parked_tickets: &[],
+    });
+    assert_eq!(clean.body, "Milestone queue is empty: 3 merged");
+    assert_eq!(clean.fields["parked_tickets"], "");
 }

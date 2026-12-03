@@ -7,7 +7,7 @@ use rusqlite::{named_params, Connection};
 
 use super::runner::{
     claim, release, request_stop, run_loop, runner_status_with, tick, Claim, LaunchRequest,
-    LoopEnd, QueueHost, RunnerState, TickReport, MERGE_WORKFLOW,
+    LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MERGE_WORKFLOW,
 };
 use super::*;
 use crate::test_helpers::{
@@ -38,6 +38,9 @@ impl MergeLookup for NoLookup {
 /// One `notify_parked` call: label, reason, sign-off needed, PR number.
 type ParkedCall = (String, String, bool, Option<i64>);
 
+/// What a `notify_parked` call said besides [`ParkedCall`]: run, failed step, dependents.
+type ParkDetail = (Option<String>, Option<String>, Vec<String>);
+
 struct FakeHost {
     now: Cell<DateTime<Utc>>,
     /// Pids `pid_alive` reports as running.
@@ -48,6 +51,14 @@ struct FakeHost {
     merge_launches: RefCell<Vec<(String, HashMap<String, String>)>>,
     /// Each `notify_parked` call: label, reason, sign-off needed, PR number.
     parked: RefCell<Vec<ParkedCall>>,
+    park_details: RefCell<Vec<ParkDetail>>,
+    /// Each `resume` call: run id and step.
+    resumes: RefCell<Vec<(String, String)>>,
+    /// Each `queue.empty` announcement.
+    empties: RefCell<Vec<QueueEmptySummary>>,
+    /// `admit_resume` refuses, naming this reset time.
+    refuse_resume: RefCell<Option<Option<DateTime<Utc>>>>,
+    resume_fails: Cell<bool>,
     /// The workflow names `admit` was asked about.
     admitted_workflows: RefCell<Vec<String>>,
     admit_calls: Cell<u32>,
@@ -71,6 +82,11 @@ impl FakeHost {
             launches: RefCell::default(),
             merge_launches: RefCell::default(),
             parked: RefCell::default(),
+            park_details: RefCell::default(),
+            resumes: RefCell::default(),
+            empties: RefCell::default(),
+            refuse_resume: RefCell::new(None),
+            resume_fails: Cell::new(false),
             admitted_workflows: RefCell::default(),
             admit_calls: Cell::new(0),
             refuse: RefCell::new(None),
@@ -225,20 +241,54 @@ impl QueueHost for FakeHost {
         Some(42)
     }
 
-    fn notify_parked(
+    fn admit_resume(
         &self,
         _: &Connection,
         _: &Config,
-        item: &QueueItem,
-        reason: &str,
-        sign_off_needed: bool,
-    ) {
+        _: &QueueItem,
+        _: &crate::workflow::ConductorWorkflowRun,
+    ) -> Result<Option<AdmissionDecision>> {
+        match *self.refuse_resume.borrow() {
+            Some(resets_at) => Err(ConductorError::UsageAdmissionRefused(Box::new(refusal(
+                resets_at,
+            )))),
+            None => Ok(None),
+        }
+    }
+
+    fn resume(
+        &self,
+        _: &Connection,
+        _: &Config,
+        run_id: &str,
+        from_step: &str,
+        _: Option<&AdmissionDecision>,
+    ) -> Result<()> {
+        if self.resume_fails.get() {
+            return Err(ConductorError::Workflow("spawn failed".into()));
+        }
+        self.resumes
+            .borrow_mut()
+            .push((run_id.to_string(), from_step.to_string()));
+        Ok(())
+    }
+
+    fn notify_parked(&self, _: &Connection, _: &Config, item: &QueueItem, notice: &ParkNotice<'_>) {
         self.parked.borrow_mut().push((
             item.label(),
-            reason.to_string(),
-            sign_off_needed,
+            notice.reason.to_string(),
+            notice.sign_off_needed,
             item.pr_number,
         ));
+        self.park_details.borrow_mut().push((
+            notice.run_id.map(str::to_string),
+            notice.failed_step.map(str::to_string),
+            notice.dependents.to_vec(),
+        ));
+    }
+
+    fn notify_queue_empty(&self, _: &Connection, _: &Config, summary: &QueueEmptySummary) {
+        self.empties.borrow_mut().push(summary.clone());
     }
 }
 
@@ -578,7 +628,7 @@ fn admission_refusal_without_a_reset_time_holds_for_fifteen_minutes() {
 }
 
 #[test]
-fn a_run_that_ends_without_approval_fails_the_item_with_a_reason() {
+fn a_run_that_ends_without_approval_parks_the_item_with_a_reason() {
     let mut f = Fixture::new(4);
     f.config.queue.max_concurrent = 2;
     f.tick();
@@ -597,10 +647,11 @@ fn a_run_that_ends_without_approval_fails_the_item_with_a_reason() {
         .unwrap();
     f.tick();
     let one = f.item(1);
-    assert_eq!(one.state, QueueState::Failed);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Run));
     assert!(one.parked_reason.unwrap().contains("approved review"));
     let two = f.item(2);
-    assert_eq!(two.state, QueueState::Failed);
+    assert_eq!(two.state, QueueState::Parked);
     assert!(two.parked_reason.unwrap().contains("step build failed"));
     // Their slots are free: the next two items started.
     assert_eq!(f.item(3).state, QueueState::Running);
@@ -608,14 +659,14 @@ fn a_run_that_ends_without_approval_fails_the_item_with_a_reason() {
 }
 
 #[test]
-fn a_cancelled_run_fails_the_item() {
+fn a_cancelled_run_parks_the_item() {
     let f = Fixture::new(1);
     f.tick();
     let run = f.item(1).workflow_run_id.unwrap();
     f.set_run_status(&run, "cancelled");
     f.tick();
     let item = f.item(1);
-    assert_eq!(item.state, QueueState::Failed);
+    assert_eq!(item.state, QueueState::Parked);
     assert!(item.parked_reason.unwrap().contains("cancelled"));
 }
 
@@ -751,13 +802,7 @@ fn an_approved_item_is_merged_and_its_dependent_starts() {
     let f = Fixture::new(2);
     // #1 blocks #2.
     let (a, b) = (f.item(1).ticket_id, f.item(2).ticket_id);
-    f.conn
-        .execute(
-            "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-             VALUES (?1, ?2, 'blocks')",
-            [&a, &b],
-        )
-        .unwrap();
+    crate::test_helpers::insert_blocks_edge(&f.conn, &a, &b);
 
     let merge_run = f.to_merging(1);
     assert_eq!(
@@ -1025,4 +1070,612 @@ fn a_stop_request_starts_no_merge() {
     assert!(report.stop);
     assert_eq!(f.item(1).state, QueueState::Approved);
     assert!(f.host.merge_launches.borrow().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Parking, usage-limit windows and retry (#3497)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// `from` blocks `to`: queue items named by label.
+    fn block(&self, from: &str, to: &str) {
+        let (a, b) = (
+            resolve_item(&self.conn, from).unwrap().ticket_id,
+            resolve_item(&self.conn, to).unwrap().ticket_id,
+        );
+        crate::test_helpers::insert_blocks_edge(&self.conn, &a, &b);
+    }
+
+    /// Queue `n` more tickets in a second repo, `beta`.
+    fn add_beta(&self, n: usize) {
+        insert_test_repo(&self.conn, "r2", "beta", "/tmp/queue-beta");
+        let repo = find_repo(&self.conn, &self.config, "beta").unwrap();
+        let syncer = TicketSyncer::new(&self.conn);
+        let mut tickets = Vec::new();
+        for i in 1..=n {
+            let src = i.to_string();
+            syncer
+                .upsert_tickets(&repo.id, &[make_ticket(&src, &format!("beta {src}"))])
+                .unwrap();
+            tickets.push(syncer.get_by_source_id(&repo.id, &src).unwrap());
+        }
+        add_items(&self.conn, &repo, &tickets, "main", DEFAULT_WORKFLOW).unwrap();
+    }
+
+    /// End `run_id` as failed at step `step` with `text`, `ago_secs` seconds ago.
+    fn fail_step(&self, run_id: &str, step: &str, text: &str, ago_secs: i64) {
+        let ended = Utc::now() - chrono::Duration::seconds(ago_secs);
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'failed', error = 'Step failed', \
+                 ended_at = ?2 WHERE id = ?1",
+                rusqlite::params![run_id, ended.to_rfc3339()],
+            )
+            .unwrap();
+        crate::test_helpers::insert_test_wf_step(
+            &self.conn,
+            &format!("{run_id}-{step}"),
+            run_id,
+            step,
+            "script",
+            "failed",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some(text),
+        );
+    }
+
+    fn item_of(&self, label: &str) -> QueueItem {
+        resolve_item(&self.conn, label).unwrap()
+    }
+}
+
+#[test]
+fn a_failed_run_parks_its_item_and_dependents_while_an_independent_item_starts() {
+    let f = Fixture::new(3);
+    f.add_beta(1);
+    // alpha#1 blocks alpha#2, which blocks beta#1; alpha#3 is independent.
+    f.block("alpha#1", "alpha#2");
+    f.block("alpha#2", "beta#1");
+    assert_eq!(f.tick().started, vec![f.item(1).id]);
+    let run = f.item(1).workflow_run_id.unwrap();
+    assert_eq!(f.item(2).state, QueueState::Pending);
+
+    f.fail_step(
+        &run,
+        "verify",
+        "Script 'verify' exited with code 1\nlint failed",
+        0,
+    );
+    let report = f.tick();
+
+    let root = f.item(1);
+    assert_eq!(root.state, QueueState::Parked);
+    assert_eq!(root.parked_from, Some(ParkedFrom::Run));
+    assert_eq!(
+        root.parked_reason.as_deref(),
+        Some("failed at verify: lint failed")
+    );
+    for label in ["alpha#2", "beta#1"] {
+        let dep = f.item_of(label);
+        assert_eq!(dep.state, QueueState::Parked, "{label}");
+        assert_eq!(dep.parked_from, Some(ParkedFrom::Dependency), "{label}");
+        assert_eq!(dep.parked_on.as_deref(), Some(root.id.as_str()), "{label}");
+        assert_eq!(
+            dep.parked_reason.as_deref(),
+            Some("waiting on parked alpha#1"),
+            "{label}"
+        );
+    }
+    // The independent item took the freed slot in the same tick.
+    assert_eq!(report.started, vec![f.item(3).id]);
+    assert_eq!(f.item(3).state, QueueState::Running);
+
+    // One notification: the root's, naming the run, the step and its dependents.
+    let parked = f.host.parked.borrow();
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0].0, "alpha#1");
+    assert_eq!(parked[0].3, Some(42));
+    let details = f.host.park_details.borrow();
+    assert_eq!(details[0].0.as_deref(), Some(run.as_str()));
+    assert_eq!(details[0].1.as_deref(), Some("verify"));
+    assert_eq!(
+        details[0].2,
+        vec!["alpha#2".to_string(), "beta#1".to_string()]
+    );
+}
+
+#[test]
+fn a_usage_limit_failure_stays_running_in_every_window() {
+    // 1. `resume_after` recorded.
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.fail_step(&run, "implement", "You've hit your 5-hour limit", 0);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET resume_after = '2099-01-01T00:00:00Z' WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(2).state, QueueState::Pending);
+    assert!(f.host.parked.borrow().is_empty());
+
+    // 2. The hand-off window: `resume_after` cleared, the waiter's pid still on the run.
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET resume_after = NULL, resume_waiter_pid = ?2 WHERE id = ?1",
+            rusqlite::params![run, i64::from(std::process::id())],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert!(f.host.parked.borrow().is_empty());
+
+    // 3. The resumed run comes back, completes with an approved review and goes on.
+    f.set_run_status(&run, "running");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_fresh_usage_limit_failure_with_no_resume_recorded_yet_stays_running_briefly() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    let (parent, started): (String, String) = f
+        .conn
+        .query_row(
+            "SELECT parent_run_id, started_at FROM workflow_runs WHERE id = ?1",
+            [&run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // The failed agent run that carries the limit text, with a reset an hour away.
+    let reset = (Utc::now() + chrono::Duration::hours(1)).timestamp();
+    let at = DateTime::parse_from_rfc3339(&started).unwrap() + chrono::Duration::seconds(1);
+    crate::test_helpers::insert_test_agent_run_with(
+        &f.conn,
+        &crate::test_helpers::TestAgentRun {
+            id: "limit-agent",
+            worktree_id: None,
+            session_id: None,
+            status: "failed",
+            runtime: "claude",
+            parent_run_id: Some(&parent),
+            started_at: &at.to_rfc3339(),
+        },
+    );
+    f.conn
+        .execute(
+            "UPDATE agent_runs SET result_text = ?1 WHERE id = 'limit-agent'",
+            [format!("Claude AI usage limit reached|{reset}")],
+        )
+        .unwrap();
+
+    // Failed a moment ago: the engine hasn't recorded `resume_after` yet.
+    f.fail_step(&run, "implement", "usage limit", 5);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert!(f.host.parked.borrow().is_empty());
+
+    // Ten minutes on with still nothing recorded, it is an ordinary failure.
+    f.fail_step(&run, "implement2", "usage limit", 600);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(f.host.parked.borrow().len(), 1);
+}
+
+/// Park alpha#1 (failed at `verify`), with alpha#2 and beta#1 parked behind it.
+fn parked_chain() -> Fixture {
+    let f = Fixture::new(2);
+    f.add_beta(1);
+    f.block("alpha#1", "alpha#2");
+    f.block("alpha#2", "beta#1");
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "checks failed", 0);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    f
+}
+
+#[test]
+fn retry_from_a_step_resumes_the_parked_run_and_the_dependents_follow_the_merge() {
+    let f = parked_chain();
+    let run = f.item(1).workflow_run_id.unwrap();
+
+    let outcome = retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    assert_eq!(
+        outcome.unparked,
+        vec!["alpha#2".to_string(), "beta#1".to_string()]
+    );
+    assert_eq!(outcome.resume_from_step.as_deref(), Some("verify"));
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Ready);
+    assert_eq!(one.resume_from_step.as_deref(), Some("verify"));
+    assert_eq!(one.parked_reason, None);
+    assert_eq!(f.item_of("alpha#2").state, QueueState::Pending);
+    assert_eq!(f.item_of("beta#1").state, QueueState::Pending);
+
+    // The runner resumes the same run (not a new one) from the step.
+    let report = f.tick();
+    assert_eq!(report.started, vec![one.id.clone()]);
+    assert_eq!(
+        *f.host.resumes.borrow(),
+        vec![(run.clone(), "verify".into())]
+    );
+    assert_eq!(f.launches(), 1, "no new run was launched");
+    let running = f.item(1);
+    assert_eq!(running.state, QueueState::Running);
+    assert_eq!(running.workflow_run_id.as_deref(), Some(run.as_str()));
+
+    // The run still shows the old failure: wait, don't park again.
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(1).resume_from_step.as_deref(), Some("verify"));
+    assert_eq!(f.host.parked.borrow().len(), 1);
+
+    // The resume marks the run running again (clearing its end time).
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'running', ended_at = NULL WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(1).resume_from_step, None);
+
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    f.tick();
+    let merge_run = f.item(1).merge_run_id.unwrap();
+    assert_eq!(f.item(2).state, QueueState::Pending);
+
+    f.set_run_status(&merge_run, "completed");
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    // The dependent became ready with the merge, and started.
+    assert_eq!(report.started, vec![f.item(2).id]);
+    assert_eq!(f.item(2).state, QueueState::Running);
+    assert_eq!(f.item_of("beta#1").state, QueueState::Pending);
+}
+
+#[test]
+fn a_resume_that_fails_again_parks_the_item_again() {
+    let f = parked_chain();
+    let run = f.item(1).workflow_run_id.unwrap();
+    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    f.tick();
+    // The resumed run went live and failed again, later than the retry.
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'running', ended_at = NULL WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.tick();
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed', ended_at = ?2 WHERE id = ?1",
+            rusqlite::params![
+                run,
+                (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339()
+            ],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(f.item(1).resume_from_step, None);
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    assert_eq!(f.host.parked.borrow().len(), 2, "each park is announced");
+}
+
+#[test]
+fn a_resume_that_never_starts_parks_after_the_grace_period() {
+    let f = parked_chain();
+    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+
+    f.host.advance(30);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+
+    f.host.advance(120);
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(
+        item.parked_reason
+            .as_deref()
+            .unwrap()
+            .contains("from step verify didn't start"),
+        "{item:?}"
+    );
+    assert_eq!(f.item(2).state, QueueState::Parked);
+}
+
+#[test]
+fn a_resume_launch_error_parks_the_item_instead_of_looping() {
+    let f = parked_chain();
+    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    f.host.resume_fails.set(true);
+    let report = f.tick();
+    assert!(report.started.is_empty());
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(
+        item.parked_reason
+            .as_deref()
+            .unwrap()
+            .contains("resuming from step verify failed: "),
+        "{item:?}"
+    );
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    f.tick();
+    assert!(f.host.resumes.borrow().is_empty());
+}
+
+#[test]
+fn a_resume_is_held_by_the_admission_check_and_keeps_its_retry() {
+    let f = parked_chain();
+    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    let resets = f.host.now() + chrono::Duration::seconds(600);
+    *f.host.refuse_resume.borrow_mut() = Some(Some(resets));
+
+    let report = f.tick();
+    assert!(report.started.is_empty());
+    assert!(f.host.resumes.borrow().is_empty());
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Ready);
+    assert_eq!(item.resume_from_step.as_deref(), Some("verify"));
+    assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+
+    *f.host.refuse_resume.borrow_mut() = None;
+    f.host.advance(601);
+    f.tick();
+    assert_eq!(f.host.resumes.borrow().len(), 1);
+}
+
+#[test]
+fn retry_without_a_step_starts_a_new_run() {
+    let f = parked_chain();
+    let old_run = f.item(1).workflow_run_id.unwrap();
+    retry_item(&f.conn, "alpha#1", None).unwrap();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert_eq!(one.workflow_run_id, None);
+    assert!(one.worktree_id.is_some(), "the worktree is reused");
+    assert_eq!(f.item(2).state, QueueState::Pending);
+
+    // Readiness decides `ready`, at its next poll.
+    f.host.advance(61);
+    let report = f.tick();
+    assert_eq!(report.started, vec![one.id]);
+    assert_eq!(f.launches(), 2);
+    assert_ne!(f.item(1).workflow_run_id.unwrap(), old_run);
+    assert!(f.host.resumes.borrow().is_empty());
+}
+
+#[test]
+fn retry_of_a_merge_park_runs_verify_and_merge_again() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_merge(&run, "verify-and-merge: required checks failing: Test");
+    f.tick();
+    assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Merge));
+
+    let err = retry_item(&f.conn, "alpha#1", Some("verify"))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("reruns from the start"), "{err}");
+
+    retry_item(&f.conn, "alpha#1", None).unwrap();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Approved);
+    assert_eq!(item.merge_run_id, None);
+    assert_eq!(item.parked_reason, None);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.host.merge_launches.borrow().len(), 2);
+}
+
+#[test]
+fn retry_refuses_what_it_cannot_retry() {
+    let f = parked_chain();
+    let msg =
+        |spec: &str, step: Option<&str>| retry_item(&f.conn, spec, step).unwrap_err().to_string();
+
+    // A dependency park names its root.
+    assert!(msg("alpha#2", None).contains("waits on parked alpha#1; retry that instead"));
+    // A dependent further down names the same root.
+    f.tick();
+    assert!(msg("beta#1", None).contains("waits on parked alpha#1"));
+    // An unknown step.
+    assert!(msg("alpha#1", Some("nope")).contains("step 'nope' not found"));
+    // A sign-off park.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET sign_off = 'needed' WHERE ticket_id = ?1",
+            [&f.item(1).ticket_id],
+        )
+        .unwrap();
+    assert!(msg("alpha#1", None).contains("conductor queue approve alpha#1"));
+    f.conn
+        .execute("UPDATE queue_items SET sign_off = NULL", [])
+        .unwrap();
+    // No run to resume.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET workflow_run_id = NULL WHERE id = ?1",
+            [&f.item(1).id],
+        )
+        .unwrap();
+    assert!(msg("alpha#1", Some("verify")).contains("has no run to resume"));
+    // A pending item.
+    retry_item(&f.conn, "alpha#1", None).unwrap();
+    assert!(msg("alpha#1", None).contains("is pending, not parked"));
+}
+
+#[test]
+fn reconcile_releases_dependents_when_the_root_is_removed_or_approved() {
+    let f = parked_chain();
+    remove_item(&f.conn, &f.item(1).id).unwrap();
+    let report = parking::reconcile_parked(&f.conn).unwrap();
+    assert_eq!(report.unparked, vec![f.item(2).id, f.item_of("beta#1").id]);
+    assert_eq!(f.item(2).state, QueueState::Pending);
+    assert_eq!(f.item(2).parked_on, None);
+    // beta#1 hangs off alpha#2, which is pending again.
+    assert_eq!(f.item_of("beta#1").state, QueueState::Pending);
+}
+
+#[test]
+fn a_dependent_of_two_parked_roots_waits_on_the_other_when_one_is_retried() {
+    let f = Fixture::new(3);
+    f.block("alpha#1", "alpha#3");
+    f.block("alpha#2", "alpha#3");
+    for n in [1, 2] {
+        crate::queue::park_item(
+            &f.conn,
+            &f.item(n).id,
+            "failed at verify: x",
+            ParkedFrom::Run,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    parking::reconcile_parked(&f.conn).unwrap();
+    assert_eq!(f.item(3).parked_on, Some(f.item(1).id));
+
+    // Re-running the pass changes nothing.
+    assert!(parking::reconcile_parked(&f.conn).unwrap().is_empty());
+
+    crate::queue::set_state(&f.conn, &f.item(1).id, QueueState::Pending, None).unwrap();
+    parking::reconcile_parked(&f.conn).unwrap();
+    let three = f.item(3);
+    assert_eq!(three.state, QueueState::Parked);
+    assert_eq!(three.parked_on, Some(f.item(2).id));
+    assert_eq!(
+        three.parked_reason.as_deref(),
+        Some("waiting on parked alpha#2")
+    );
+}
+
+#[test]
+fn reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_started_items() {
+    let f = Fixture::new(4);
+    // A cycle between 1 and 2, and 1 -> (unqueued 99) -> 3, and 1 -> 4 which already runs.
+    f.block("alpha#1", "alpha#2");
+    f.block("alpha#2", "alpha#1");
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    TicketSyncer::new(&f.conn)
+        .upsert_tickets(&repo.id, &[make_ticket("99", "unqueued")])
+        .unwrap();
+    let mid = TicketSyncer::new(&f.conn)
+        .get_by_source_id(&repo.id, "99")
+        .unwrap()
+        .id;
+    for (from, to) in [
+        (f.item(1).ticket_id, mid.clone()),
+        (mid, f.item(3).ticket_id),
+        (f.item(1).ticket_id, f.item(4).ticket_id),
+    ] {
+        crate::test_helpers::insert_blocks_edge(&f.conn, &from, &to);
+    }
+    crate::queue::set_state(&f.conn, &f.item(4).id, QueueState::Running, None).unwrap();
+    crate::queue::park_item(
+        &f.conn,
+        &f.item(1).id,
+        "failed",
+        ParkedFrom::Run,
+        None,
+        None,
+    )
+    .unwrap();
+
+    parking::reconcile_parked(&f.conn).unwrap();
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    assert_eq!(
+        f.item(3).state,
+        QueueState::Parked,
+        "through the unqueued ticket"
+    );
+    assert_eq!(
+        f.item(4).state,
+        QueueState::Running,
+        "a started item is never parked"
+    );
+    assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Run));
+}
+
+#[test]
+fn approving_a_sign_off_park_releases_its_dependents() {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    let run = f.to_merging(1);
+    f.fail_merge(
+        &run,
+        "Script 'check-pr-ready' exited with code 1\nverify-and-merge: review pipeline changed; a person must approve the PR on GitHub",
+    );
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    assert_eq!(f.item(2).parked_on, Some(f.item(1).id));
+    let details = f.host.park_details.borrow().clone();
+    assert_eq!(details[0].2, vec!["alpha#2".to_string()]);
+
+    approve_item(&f.conn, &f.config, "alpha#1").unwrap();
+    assert_eq!(f.item(2).state, QueueState::Pending);
+}
+
+#[test]
+fn queue_empty_fires_once_when_the_last_item_is_done() {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    let merge_run = f.to_merging(1);
+    f.set_run_status(&merge_run, "completed");
+    f.tick();
+    assert!(f.host.empties.borrow().is_empty(), "alpha#2 still runs");
+
+    let run = f.item(2).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "boom", 0);
+    f.tick();
+    {
+        let empties = f.host.empties.borrow();
+        assert_eq!(empties.len(), 1, "{empties:?}");
+        assert_eq!(empties[0].merged, 1);
+        assert_eq!(empties[0].parked, 1);
+        assert_eq!(empties[0].parked_tickets, vec!["alpha#2".to_string()]);
+    }
+    f.tick();
+    f.tick();
+    assert_eq!(f.host.empties.borrow().len(), 1);
+
+    // A runner started on an idle queue says nothing.
+    *f.state.borrow_mut() = RunnerState::default();
+    f.tick();
+    f.tick();
+    assert_eq!(f.host.empties.borrow().len(), 1);
+
+    // Retrying the parked item makes the queue busy again, and empty once more.
+    retry_item(&f.conn, "alpha#2", None).unwrap();
+    f.host.advance(61);
+    f.tick();
+    let run = f.item(2).workflow_run_id.unwrap();
+    assert_eq!(f.item(2).state, QueueState::Running);
+    f.fail_step(&run, "verify", "boom again", 0);
+    f.tick();
+    assert_eq!(f.host.empties.borrow().len(), 2);
 }

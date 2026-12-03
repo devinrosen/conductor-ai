@@ -17,7 +17,9 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::runner::{self, LaunchRequest, QueueHost};
+use conductor_core::queue::runner::{
+    self, LaunchRequest, ParkNotice, QueueEmptySummary, QueueHost,
+};
 use conductor_core::queue::{self, GhMergeLookup, MergeLookup, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
@@ -105,15 +107,44 @@ impl QueueHost for CliQueueHost {
         conductor_core::github::detect_pr_number(&repo.remote_url, branch)
     }
 
+    fn admit_resume(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        _item: &QueueItem,
+        run: &conductor_core::workflow::ConductorWorkflowRun,
+    ) -> CoreResult<Option<AdmissionDecision>> {
+        conductor_core::usage::admission::admit_run_resume(conn, config, run, false)
+    }
+
+    fn resume(
+        &self,
+        conn: &Connection,
+        _config: &Config,
+        run_id: &str,
+        from_step: &str,
+        admitted: Option<&AdmissionDecision>,
+    ) -> CoreResult<()> {
+        let spec = LaunchSpec::Resume {
+            run_id: run_id.to_string(),
+            from_step: Some(from_step.to_string()),
+            model: None,
+            db_path: conductor_core::db::connection_db_path(conn),
+            usage_admission: admitted.cloned(),
+        };
+        crate::background::launch::launch(&spec)
+            .map(|_| ())
+            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
+    }
+
     fn notify_parked(
         &self,
         conn: &Connection,
         config: &Config,
         item: &QueueItem,
-        reason: &str,
-        sign_off_needed: bool,
+        notice: &ParkNotice<'_>,
     ) {
-        use conductor_core::notify::{fire_queue_item_parked, QueueParkedArgs, SqliteDedupStore};
+        use conductor_core::notify::{fire_queue_item_parked, QueueParkedArgs};
 
         let pr_url = queue::item_pr_url(conn, config, item).unwrap_or_else(|e| {
             eprintln!(
@@ -122,18 +153,19 @@ impl QueueHost for CliQueueHost {
             );
             None
         });
-        // The dedup claim goes through the database the runner works on, not the default.
-        let store = match conductor_core::db::connection_db_path(conn) {
-            Some(path) => SqliteDedupStore::new(path),
-            None => SqliteDedupStore::default_db(),
-        };
-        // One park of one merge run is announced once, whichever runner process sees it.
-        let dedup_key = format!("{}:{}", item.id, item.merge_run_id.as_deref().unwrap_or(""));
+        // One park is announced once, whichever runner process sees it. A retried run that
+        // parks again on the same run id parks at a later time, so it still notifies.
+        let dedup_key = format!(
+            "{}:{}:{}",
+            item.id,
+            notice.run_id.unwrap_or(""),
+            item.updated_at
+        );
         fire_queue_item_parked(
             conn,
             &config.notifications,
             config.notify_hooks(),
-            std::sync::Arc::new(store),
+            dedup_store(conn),
             &dedup_key,
             &QueueParkedArgs {
                 repo_slug: &item.repo_slug,
@@ -141,12 +173,75 @@ impl QueueHost for CliQueueHost {
                 ticket_url: &item.ticket_url,
                 pr_number: item.pr_number,
                 pr_url: pr_url.as_deref(),
-                reason,
-                sign_off_needed,
+                reason: notice.reason,
+                sign_off_needed: notice.sign_off_needed,
                 merge_run_id: item.merge_run_id.as_deref(),
+                run_id: notice.run_id,
+                failed_step: notice.failed_step,
+                dependents: notice.dependents,
             },
         );
     }
+
+    fn notify_queue_empty(&self, conn: &Connection, config: &Config, summary: &QueueEmptySummary) {
+        use conductor_core::notify::{fire_queue_empty, QueueEmptyArgs};
+
+        fire_queue_empty(
+            conn,
+            &config.notifications,
+            config.notify_hooks(),
+            dedup_store(conn),
+            &summary.dedup_key,
+            &QueueEmptyArgs {
+                merged: summary.merged,
+                parked: summary.parked,
+                cancelled: summary.cancelled,
+                parked_tickets: &summary.parked_tickets,
+            },
+        );
+    }
+}
+
+/// The dedup claim goes through the database the runner works on, not the default.
+fn dedup_store(conn: &Connection) -> std::sync::Arc<conductor_core::notify::SqliteDedupStore> {
+    use conductor_core::notify::SqliteDedupStore;
+
+    std::sync::Arc::new(match conductor_core::db::connection_db_path(conn) {
+        Some(path) => SqliteDedupStore::new(path),
+        None => SqliteDedupStore::default_db(),
+    })
+}
+
+/// `queue retry`: re-queue a parked item (the checks live in [`queue::retry_item`]). The one
+/// path the CLI and `conductor_queue_retry` share. Returns the message to print.
+pub fn retry(
+    conn: &Connection,
+    config: &Config,
+    spec: &str,
+    from_step: Option<&str>,
+) -> anyhow::Result<String> {
+    let outcome = queue::retry_item(conn, spec, from_step)?;
+    let label = outcome.item.label();
+    let what = match (&outcome.resume_from_step, outcome.item.state) {
+        (Some(step), _) => format!("its run resumes from step {step}"),
+        (None, queue::QueueState::Approved) => "verify-and-merge runs again".to_string(),
+        (None, _) => "it starts a new run once its blockers are done".to_string(),
+    };
+    let dependents = if outcome.unparked.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " {} go back to pending and become ready once it merges.",
+            outcome.unparked.join(", ")
+        )
+    };
+    let runner = runner::runner_status(conn, config)?;
+    let next = if runner.running {
+        "The queue runner picks it up at its next poll."
+    } else {
+        "The queue runner isn't running; start it with `conductor queue run`."
+    };
+    Ok(format!("Retrying {label}: {what}.{dependents} {next}"))
 }
 
 /// `queue approve`: record a person's sign-off on an item parked because its PR's review was

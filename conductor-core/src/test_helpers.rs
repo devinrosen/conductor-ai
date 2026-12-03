@@ -178,6 +178,16 @@ pub fn insert_test_repo(conn: &Connection, id: &str, slug: &str, local_path: &st
 
 /// Insert a single worktree row. `id`, `repo_id`, `slug`, and `path` are parameterised;
 /// other fields use test defaults (`branch = 'feat/test'`, `status = 'active'`).
+/// Record that ticket `from` blocks ticket `to` (a `blocks` row in `ticket_dependencies`).
+pub fn insert_blocks_edge(conn: &Connection, from: &str, to: &str) {
+    conn.execute(
+        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
+         VALUES (?1, ?2, 'blocks')",
+        [from, to],
+    )
+    .unwrap();
+}
+
 pub fn insert_test_worktree(conn: &Connection, id: &str, repo_id: &str, slug: &str, path: &str) {
     conn.execute(
         "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
