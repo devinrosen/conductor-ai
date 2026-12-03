@@ -217,31 +217,8 @@ fn main() {
 
     let (_, relationship_section) = split_mmd(&existing);
 
-    // Build updated date
-    let today = {
-        // Use a simple date via env or derive from build time.
-        // We use the SOURCE_DATE_EPOCH env var for reproducibility in CI,
-        // falling back to the system date via a simple epoch calculation.
-        std::env::var("DIAGRAM_DATE").unwrap_or_else(|_| {
-            // Derive from SystemTime
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            // Simple Gregorian date calculation
-            let days = secs / 86400;
-            // Days since 1970-01-01
-            let (y, m, d) = days_to_ymd(days);
-            format!("{:04}-{:02}-{:02}", y, m, d)
-        })
-    };
-
     // Compose output
-    let header = format!(
-        "%% Updated {} — Entity-relationship diagram for conductor.db ({} migrations)\nerDiagram",
-        today, migration_count
-    );
+    let header = header_line(migration_count);
 
     let mut output_lines = vec![header];
     for block in &entity_blocks {
@@ -266,18 +243,29 @@ fn main() {
     eprintln!("Wrote {}", output_path.display());
 }
 
-/// Convert days since Unix epoch (1970-01-01) to (year, month, day).
-fn days_to_ymd(days: u64) -> (u64, u64, u64) {
-    // Algorithm from https://howardhinnant.github.io/date_algorithms.html
-    let z = days + 719468;
-    let era = z / 146097;
-    let doe = z % 146097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+/// Header for the generated diagram. It carries no date, so the output depends
+/// only on the migrations. `Schema Diagram Count` reads the `N migrations` text.
+fn header_line(migration_count: usize) -> String {
+    format!(
+        "%% Entity-relationship diagram for conductor.db ({} migrations)\nerDiagram",
+        migration_count
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_has_count_and_no_date() {
+        let h = header_line(95);
+        assert_eq!(
+            h,
+            "%% Entity-relationship diagram for conductor.db (95 migrations)\nerDiagram"
+        );
+        assert!(h.contains("95 migrations"));
+        assert!(!h.contains("Updated"));
+        assert!(!h.chars().any(|c| c == '—'));
+        assert_eq!(h, header_line(95));
+    }
 }
