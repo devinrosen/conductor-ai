@@ -490,10 +490,40 @@ pub(crate) fn set_sign_off(
     )
 }
 
+/// The item's recorded worktree: `None` when it has none or the row is gone. Any other lookup
+/// failure (a busy or corrupt database) is an error, not a missing worktree.
+pub fn item_worktree(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+) -> Result<Option<crate::worktree::Worktree>> {
+    let Some(id) = item.worktree_id.as_deref() else {
+        return Ok(None);
+    };
+    match crate::worktree::WorktreeManager::new(conn, config).get_by_id(id) {
+        Ok(wt) => Ok(Some(wt)),
+        Err(ConductorError::WorktreeNotFound { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The GitHub URL of the item's PR, when it has a PR number and a GitHub remote. Every host
+/// names the PR the same way in notifications.
+pub fn item_pr_url(conn: &Connection, config: &Config, item: &QueueItem) -> Result<Option<String>> {
+    let Some(n) = item.pr_number else {
+        return Ok(None);
+    };
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    Ok(crate::github::parse_github_remote(&repo.remote_url)
+        .map(|(owner, name)| format!("https://github.com/{owner}/{name}/pull/{n}")))
+}
+
 /// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
 /// runner reruns `verify-and-merge` with the sign-off. Refused unless the item is parked
-/// waiting for sign-off. The one path `queue approve` and `conductor_queue_approve` share.
-pub fn approve_item(conn: &Connection, spec: &str) -> Result<QueueItem> {
+/// waiting for sign-off, and when the item's `verify-and-merge` has no `sign_off` input (a
+/// copy older than template 1.5.0): the rerun would fail on the unknown input. The one path
+/// `queue approve` and `conductor_queue_approve` share.
+pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
     let item = resolve_item(conn, spec)?;
     if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
         let why = match (&item.state, &item.parked_reason) {
@@ -505,6 +535,25 @@ pub fn approve_item(conn: &Connection, spec: &str) -> Result<QueueItem> {
         return Err(ConductorError::InvalidInput(format!(
             "{} can't be approved: {why}",
             item.label()
+        )));
+    }
+    let repo = find_repo(conn, config, &item.repo_slug)?;
+    let worktree_path = match item_worktree(conn, config, &item)? {
+        Some(wt) => wt.path,
+        None => repo.local_path.clone(),
+    };
+    let def = crate::workflow::load_def_by_name(
+        &worktree_path,
+        &repo.local_path,
+        runner::MERGE_WORKFLOW,
+    )?;
+    if !def.inputs.iter().any(|i| i.name == "sign_off") {
+        return Err(ConductorError::InvalidInput(format!(
+            "{}'s {} workflow has no `sign_off` input, so the queue can't pass the sign-off to \
+             it: update it from the template (v1.5.0 or later), or approve the PR on GitHub and \
+             run it by hand with confirm=true",
+            repo.slug,
+            runner::MERGE_WORKFLOW
         )));
     }
     // One statement that rechecks the state, so a runner moving the item meanwhile wins.

@@ -245,6 +245,8 @@ impl QueueHost for FakeHost {
 struct Fixture {
     conn: Connection,
     config: Config,
+    /// Holds alpha's checkout, with a `verify-and-merge` that has the `sign_off` input.
+    _alpha_dir: tempfile::TempDir,
     host: FakeHost,
     state: RefCell<RunnerState>,
 }
@@ -253,7 +255,9 @@ impl Fixture {
     /// A queue of `n` tickets in `alpha`, with the runner already claimed by [`RUNNER`].
     fn new(n: usize) -> Self {
         let conn = create_test_conn();
-        insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-runner-test-alpha");
+        let alpha_dir = tempfile::tempdir().unwrap();
+        crate::test_helpers::write_merge_def(alpha_dir.path(), true);
+        insert_test_repo(&conn, "r1", "alpha", alpha_dir.path().to_str().unwrap());
         let config = Config::default();
         let repo = find_repo(&conn, &config, "alpha").unwrap();
         let syncer = TicketSyncer::new(&conn);
@@ -269,6 +273,7 @@ impl Fixture {
         let f = Fixture {
             conn,
             config,
+            _alpha_dir: alpha_dir,
             host: FakeHost::new(),
             state: RefCell::default(),
         };
@@ -871,7 +876,7 @@ fn a_comment_review_parks_for_sign_off_and_approve_merges_it() {
     f.tick();
     assert_eq!(f.host.merge_launches.borrow().len(), 1);
 
-    let approved = approve_item(&f.conn, "alpha#1").unwrap();
+    let approved = approve_item(&f.conn, &f.config, "alpha#1").unwrap();
     assert_eq!(approved.state, QueueState::Approved);
     f.tick();
     let item = f.item(1);

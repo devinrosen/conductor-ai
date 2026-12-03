@@ -751,10 +751,7 @@ fn merge_item(
 ) -> std::result::Result<bool, StartError> {
     let label = item.label();
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
-    let worktree = match item.worktree_id.as_deref() {
-        None => None,
-        Some(id) => WorktreeManager::new(conn, config).get_by_id(id).ok(),
-    };
+    let worktree = super::item_worktree(conn, config, item)?;
     let Some(worktree) = worktree else {
         park(
             conn,

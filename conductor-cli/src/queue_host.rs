@@ -17,7 +17,7 @@ use rusqlite::Connection;
 
 use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::runner::{self, LaunchRequest, QueueHost, MERGE_WORKFLOW};
+use conductor_core::queue::runner::{self, LaunchRequest, QueueHost};
 use conductor_core::queue::{self, GhMergeLookup, MergeLookup, QueueItem};
 use conductor_core::repo::Repo;
 use conductor_core::usage::admission::{admit_workflow, AdmissionDecision};
@@ -115,9 +115,12 @@ impl QueueHost for CliQueueHost {
     ) {
         use conductor_core::notify::{fire_queue_item_parked, QueueParkedArgs, SqliteDedupStore};
 
-        let pr_url = item.pr_number.and_then(|n| {
-            conductor_core::github::parse_github_remote(&repo_remote(conn, &item.repo_id)?)
-                .map(|(owner, name)| format!("https://github.com/{owner}/{name}/pull/{n}"))
+        let pr_url = queue::item_pr_url(conn, config, item).unwrap_or_else(|e| {
+            eprintln!(
+                "warning: couldn't build the PR URL for {}: {e}",
+                item.label()
+            );
+            None
         });
         // The dedup claim goes through the database the runner works on, not the default.
         let store = match conductor_core::db::connection_db_path(conn) {
@@ -146,50 +149,11 @@ impl QueueHost for CliQueueHost {
     }
 }
 
-fn repo_remote(conn: &Connection, repo_id: &str) -> Option<String> {
-    conn.query_row(
-        "SELECT remote_url FROM repos WHERE id = ?1",
-        [repo_id],
-        |r| r.get(0),
-    )
-    .ok()
-}
-
 /// `queue approve`: record a person's sign-off on an item parked because its PR's review was
-/// a COMMENT, so the runner reruns `verify-and-merge` with it. The one path the CLI and
-/// `conductor_queue_approve` share. Refused when the repo's `verify-and-merge` has no
-/// `sign_off` input (a copy older than template 1.5.0): the rerun would fail on the unknown
-/// input. Returns the message to print.
+/// a COMMENT (the checks live in [`queue::approve_item`]). The one path the CLI and
+/// `conductor_queue_approve` share. Returns the message to print.
 pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
-    let item = queue::resolve_item(conn, spec)?;
-    // An item that isn't parked for sign-off gets `approve_item`'s own refusal below.
-    if item.state == queue::QueueState::Parked && item.sign_off == Some(queue::SignOff::Needed) {
-        let repo = queue::find_repo(conn, config, &item.repo_slug)?;
-        let worktree_path = item
-            .worktree_id
-            .as_deref()
-            .and_then(|id| {
-                conductor_core::worktree::WorktreeManager::new(conn, config)
-                    .get_by_id(id)
-                    .ok()
-            })
-            .map(|wt| wt.path)
-            .unwrap_or_else(|| repo.local_path.clone());
-        let def = conductor_core::workflow::load_def_by_name(
-            &worktree_path,
-            &repo.local_path,
-            MERGE_WORKFLOW,
-        )?;
-        if !def.inputs.iter().any(|i| i.name == "sign_off") {
-            anyhow::bail!(
-                "{}'s {MERGE_WORKFLOW} workflow has no `sign_off` input, so the queue can't pass \
-                 the sign-off to it: update it from the template (v1.5.0 or later), or approve \
-                 the PR on GitHub and run it by hand with confirm=true",
-                repo.slug
-            );
-        }
-    }
-    let approved = queue::approve_item(conn, spec)?;
+    let approved = queue::approve_item(conn, config, spec)?;
     let runner = runner::runner_status(conn, config)?;
     let next = if runner.running {
         "The queue runner will verify and merge it at its next poll."
