@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 95;
+pub const LATEST_SCHEMA_VERSION: u32 = 96;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1499,6 +1499,18 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch(include_str!("migrations/095_queue_runner.sql"))?;
         }
         bump_version(conn, 95)?;
+    }
+
+    // 096: queue_items.merge_run_id, sign_off — the queue's merge lane (#3496).
+    if version < 96 {
+        if table_exists(conn, "queue_items")?
+            && conn
+                .prepare("SELECT merge_run_id, sign_off FROM queue_items LIMIT 0")
+                .is_err()
+        {
+            conn.execute_batch(include_str!("migrations/096_queue_merge.sql"))?;
+        }
+        bump_version(conn, 96)?;
     }
 
     Ok(())
@@ -3623,5 +3635,44 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("095 must tolerate an existing table");
+    }
+
+    #[test]
+    fn test_migration_096_adds_queue_merge_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        const { assert!(LATEST_SCHEMA_VERSION >= 96) };
+        assert!(conn
+            .prepare("SELECT merge_run_id, sign_off FROM queue_items LIMIT 0")
+            .is_ok());
+
+        crate::test_helpers::insert_test_repo(&conn, "r", "r", "/tmp/r");
+        conn.execute(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, url, synced_at) \
+             VALUES ('t', 'r', 'github', '1', 't', 'u', 'now')",
+            [],
+        )
+        .unwrap();
+        let insert = |sign_off: &str| {
+            conn.execute(
+                "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, \
+                 created_at, updated_at, sign_off) \
+                 VALUES (?1, 'r', 't', 'main', 0, 'now', 'now', ?2)",
+                rusqlite::params![crate::new_id(), sign_off],
+            )
+        };
+        assert!(insert("needed").is_ok());
+        assert!(
+            insert("maybe").is_err(),
+            "sign_off accepts only needed or given"
+        );
+
+        // A re-run tolerates the existing columns.
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '95' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("096 must tolerate existing columns");
     }
 }

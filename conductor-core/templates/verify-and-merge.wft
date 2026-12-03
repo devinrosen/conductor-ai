@@ -1,13 +1,13 @@
 ---
 name: verify-and-merge
 description: Check a conductor-reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence as a PR comment, then squash-merge it
-version: "1.4.0"
+version: "1.5.0"
 target_types:
   - worktree
 hints:
   - "The scripts (check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, squash-merge.sh), the briefs (.conductor/agents/verify-acceptance.md, .conductor/agents/refresh-summary.md) and the output schemas (.conductor/schemas/verify-acceptance.yaml, .conductor/schemas/refresh-summary.yaml) are generic: copy them from conductor-ai as the reference implementation, together with lib-gh-retry.sh, lib-git-retry.sh, lib-pr-checks.sh and lib-trusted-review.sh, which they source. The base-merge path calls the iterate-pr workflow (the iterate-pr template): without one in the repo, drop the `if check-pr-ready.base_merged` block and set the auto_rereview default to \"false\". Adapt the `as` identities to the ones the repo has (developer, reviewer, merger)"
   - "The repo must supply .conductor/verify-recipe.md: how to build the branch, how to exercise each kind of change (CLI, API, UI), what never to touch (production data, real config homes) and which pipeline checks to run. check-pr-ready refuses without it, and the verify-acceptance brief fails clearly on its own"
-  - "check-pr-ready trusts only the latest <!-- conductor-review --> review on the head commit that is not dismissed, from an OWNER, MEMBER or COLLABORATOR author or from a bot named in TRUSTED_REVIEW_BOTS (set it in the check-pr-ready env to the repo's reviewer GitHub App login, e.g. conductor-ai-reviewer[bot]: GitHub reports app reviewers as author_association NONE, so without it their reviews never count), and reads approval from the conductor-review-data:v1 payload. If the repo's submit-review differs, keep those checks. A review posted as a COMMENT because the PR changed the review pipeline (withheld approval) needs reviewDecision APPROVED or the confirm input"
+  - "check-pr-ready trusts only the latest <!-- conductor-review --> review on the head commit that is not dismissed, from an OWNER, MEMBER or COLLABORATOR author or from a bot named in TRUSTED_REVIEW_BOTS (set it in the check-pr-ready env to the repo's reviewer GitHub App login, e.g. conductor-ai-reviewer[bot]: GitHub reports app reviewers as author_association NONE, so without it their reviews never count), and reads approval from the conductor-review-data:v1 payload. If the repo's submit-review differs, keep those checks. A review posted as a COMMENT because the PR changed the review pipeline (withheld approval) needs reviewDecision APPROVED, the confirm input (which also opens the pre-merge gate) or the sign_off input (set by the milestone queue after `conductor queue approve`, no gate). Pass the sign_off input as SIGNED_OFF in every check-pr-ready env; check-pr-ready refuses unless it is true or false. The queue parks an item on the refusal containing \"a person must approve\", so keep that wording"
   - "Every refusal is a one-line reason on stderr and exit 1, which becomes the step error: a release PR into the default branch, a draft, a stale or missing review, a failing required check (or a pending one with wait_for_checks=false), a conflict, a branch that does not contain its base. The base is merged in and pushed; with auto_rereview (default true) the run then calls iterate-pr on the new head, waits for the required checks with wait-for-pr-checks.sh, re-runs check-pr-ready and verifies. The same round covers a head that an earlier run or a person already moved by merging the base: when every commit since the last review is a merge of the base, a stale review or still-running required checks do not refuse; a head with any other commit since the review still refuses. With auto_rereview=false it stops there so the new head gets reviewed by hand. An approved head whose only blocker is still-running required checks emits checks_pending: the run waits with wait-for-pr-checks.sh (the same script, so it is needed even without iterate-pr) and re-runs check-pr-ready with auto_rereview and wait_for_checks off before verifying; wait_for_checks=false refuses instead"
   - "Head pinning: check-pr-ready captures head_sha once, post-verification refuses if the head or working tree changed, and squash-merge passes --match-head-commit, so a push during verification is never merged unverified"
   - "If the repo uses release branches, the recipe confirms the PR targets the open release branch, and a release to default-branch PR stays a manual rebase-merge"
@@ -28,11 +28,14 @@ workflow verify-and-merge {
     auto_rereview default = "true"
     // "false" restores the refusal when required checks are still running (#3480).
     wait_for_checks default = "true"
+    // "true" accepts a review posted as a COMMENT (a withheld approval) without the confirm gate:
+    // the milestone queue passes it after `conductor queue approve` (#3496).
+    sign_off default = "false"
   }
 
   script check-pr-ready {
     run = ".conductor/scripts/check-pr-ready.sh"
-    env = { CONFIRM = "{{confirm}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "{{auto_rereview}}" WAIT_FOR_CHECKS = "{{wait_for_checks}}" }
+    env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "{{auto_rereview}}" WAIT_FOR_CHECKS = "{{wait_for_checks}}" }
   }
 
   // The base was merged in and pushed: the new head has no review and no CI yet (#3436).
@@ -49,7 +52,7 @@ workflow verify-and-merge {
 
     script recheck-pr-ready {
       run = ".conductor/scripts/check-pr-ready.sh"
-      env = { CONFIRM = "{{confirm}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
     }
   }
 
@@ -65,7 +68,7 @@ workflow verify-and-merge {
 
     script recheck-after-checks {
       run = ".conductor/scripts/check-pr-ready.sh"
-      env = { CONFIRM = "{{confirm}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
     }
   }
 

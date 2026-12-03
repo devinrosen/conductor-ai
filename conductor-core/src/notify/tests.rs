@@ -1278,6 +1278,19 @@ fn every_produced_event_matches_registry() {
         ),
         "worktree_removed_event",
     );
+    check(
+        crate::notify::queue::queue_parked_event(&crate::notify::QueueParkedArgs {
+            repo_slug: "repo",
+            ticket: "1",
+            ticket_url: "u",
+            pr_number: None,
+            pr_url: None,
+            reason: "r",
+            sign_off_needed: false,
+            merge_run_id: None,
+        }),
+        "queue_parked_event",
+    );
 
     for spec in EVENTS {
         assert!(
@@ -1791,4 +1804,42 @@ mod repo_hooks_tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(fx.lines().len(), 1, "{:?}", fx.lines());
     }
+}
+
+#[test]
+fn queue_parked_event_names_the_pr_and_flags_sign_off() {
+    let ev = crate::notify::queue::queue_parked_event(&crate::notify::QueueParkedArgs {
+        repo_slug: "alpha",
+        ticket: "7",
+        ticket_url: "https://example.com/7",
+        pr_number: Some(9),
+        pr_url: Some("https://example.com/pull/9"),
+        reason: "needs sign-off",
+        sign_off_needed: true,
+        merge_run_id: Some("RUN1"),
+    });
+    assert_eq!(ev.kind, "queue.item_parked");
+    assert_eq!(ev.title, "Conductor \u{2014} PR needs sign-off");
+    assert!(
+        ev.body.contains("alpha#7") && ev.body.contains("PR #9"),
+        "{}",
+        ev.body
+    );
+    assert_eq!(ev.fields["sign_off_needed"], "true");
+    assert_eq!(ev.fields["pr_url"], "https://example.com/pull/9");
+    assert_eq!(ev.fields["merge_run_id"], "RUN1");
+
+    let plain = crate::notify::queue::queue_parked_event(&crate::notify::QueueParkedArgs {
+        repo_slug: "alpha",
+        ticket: "7",
+        ticket_url: "",
+        pr_number: None,
+        pr_url: None,
+        reason: "checks failing",
+        sign_off_needed: false,
+        merge_run_id: None,
+    });
+    assert_eq!(plain.title, "Conductor \u{2014} Queue item parked");
+    assert_eq!(plain.fields["pr_number"], "");
+    assert!(!plain.body.contains("PR #"));
 }

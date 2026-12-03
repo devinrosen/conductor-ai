@@ -5,7 +5,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, Placement, QueueState, RunnerStatus, StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, Placement, QueueItem, QueueState, RunnerStatus,
+    SignOff, StatusEntry,
 };
 
 use crate::commands::QueueCommands;
@@ -70,6 +71,9 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             let anchor = queue::resolve_item(conn, &anchor)?;
             queue::move_item(conn, &item.id, placement, &anchor.id)?;
             println!("Moved {} next to {}", item.label(), anchor.label());
+        }
+        QueueCommands::Approve { ticket } => {
+            println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
         }
         QueueCommands::Run { foreground: true } => run_foreground(conn, config)?,
         QueueCommands::Run { foreground: false } => {
@@ -170,6 +174,15 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     lines.join("\n")
 }
 
+/// The STATE column: the state, and for a parked item that waits for `queue approve`, the
+/// sign-off it needs.
+fn state_label(item: &QueueItem) -> String {
+    match (item.state, item.sign_off) {
+        (QueueState::Parked, Some(SignOff::Needed)) => "sign-off".to_string(),
+        _ => item.state.as_str().to_string(),
+    }
+}
+
 pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
     if entries.is_empty() {
         return "Queue is empty.".to_string();
@@ -180,11 +193,13 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
     );
     for e in entries {
         let i = &e.item;
-        let run = i
-            .workflow_run_id
-            .as_deref()
-            .map(|r| r.chars().take(8).collect::<String>())
-            .unwrap_or_else(|| "-".into());
+        // A merging item shows its verify-and-merge run, not the ticket run it came from.
+        let run = match i.state {
+            QueueState::Merging => i.merge_run_id.as_deref().or(i.workflow_run_id.as_deref()),
+            _ => i.workflow_run_id.as_deref(),
+        }
+        .map(|r| r.chars().take(8).collect::<String>())
+        .unwrap_or_else(|| "-".into());
         let pr = i
             .pr_number
             .map(|n| format!("#{n}"))
@@ -221,7 +236,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
             i.position,
             truncate_str(&i.label(), 22),
             truncate_str(&i.ticket_title, 30),
-            i.state.as_str(),
+            state_label(i),
             truncate_str(&i.base_branch, 16),
             run,
             pr,
@@ -260,6 +275,53 @@ mod tests {
             text.contains("starts held until 2099-01-01T00:00:00+00:00: over the 5-hour threshold")
         );
         assert!(text.contains("last error: boom"));
+    }
+
+    fn entry(state: QueueState, sign_off: Option<SignOff>) -> StatusEntry {
+        StatusEntry {
+            item: QueueItem {
+                id: "i".into(),
+                repo_id: "r".into(),
+                repo_slug: "alpha".into(),
+                ticket_id: "t".into(),
+                ticket_source_id: "7".into(),
+                ticket_title: "seven".into(),
+                ticket_url: String::new(),
+                base_branch: "main".into(),
+                workflow: "ticket-to-pr".into(),
+                position: 0,
+                state,
+                workflow_run_id: Some("TICKETRUN1".into()),
+                worktree_id: None,
+                pr_number: Some(9),
+                parked_reason: Some("needs sign-off".into()),
+                created_at: String::new(),
+                updated_at: String::new(),
+                merge_run_id: Some("MERGERUN2".into()),
+                sign_off,
+            },
+            waiting_on: vec![],
+        }
+    }
+
+    #[test]
+    fn status_text_shows_the_merge_run_and_marks_a_sign_off_park() {
+        let merging = render_status_text(&[entry(QueueState::Merging, None)]);
+        assert!(
+            merging.contains("merging") && merging.contains("MERGERUN"),
+            "{merging}"
+        );
+        assert!(!merging.contains("TICKETRU"), "{merging}");
+
+        let parked = render_status_text(&[entry(QueueState::Parked, Some(SignOff::Needed))]);
+        assert!(
+            parked.contains("sign-off") && parked.contains("needs sign-off"),
+            "{parked}"
+        );
+        assert!(parked.contains("TICKETRU"), "{parked}");
+
+        let plain = render_status_text(&[entry(QueueState::Parked, None)]);
+        assert!(plain.contains("parked"), "{plain}");
     }
 
     #[test]

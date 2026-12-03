@@ -575,3 +575,51 @@ fn scan_run_env_reports_a_database_open_failure() {
     let (w, e) = crate::workflow::smoke::scan_run_env(Err(&err), None, path);
     assert!(w.is_empty() && e.is_empty());
 }
+
+/// Give run `id` a failed step whose `result_text` is `text`.
+fn fail_step_with_text(conn: &rusqlite::Connection, run_id: &str, text: &str) {
+    conn.execute(
+        "UPDATE workflow_run_steps SET result_text = ?1 WHERE workflow_run_id = ?2",
+        rusqlite::params![text, run_id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn failed_step_message_drops_the_exit_line_and_joins_the_rest() {
+    let f = fixture();
+    let conn = seed_failed_chain(&f, 0, None);
+    fail_step_with_text(
+        &conn,
+        "top",
+        "Script 'check-pr-ready' exited with code 1\nverify-and-merge: required checks failing: Test\n\nsee the PR",
+    );
+    assert_eq!(
+        crate::workflow::failed_step_message(&conn, "top").as_deref(),
+        Some("verify-and-merge: required checks failing: Test; see the PR")
+    );
+}
+
+#[test]
+fn failed_step_message_follows_the_failed_child_run() {
+    let f = fixture();
+    let conn = seed_failed_chain(&f, 1, None);
+    fail_step_with_text(&conn, "top", "Sub-workflow 'wf-c1' failed");
+    fail_step_with_text(&conn, "c1", "the child's own reason");
+    assert_eq!(
+        crate::workflow::failed_step_message(&conn, "top").as_deref(),
+        Some("the child's own reason")
+    );
+}
+
+#[test]
+fn failed_step_message_is_none_without_a_failed_step_or_text() {
+    let f = fixture();
+    let conn = seed_failed_chain(&f, 0, Some("top"));
+    assert_eq!(crate::workflow::failed_step_message(&conn, "top"), None);
+
+    let f = fixture();
+    let conn = seed_failed_chain(&f, 0, None);
+    fail_step_with_text(&conn, "top", "Script 'x' exited with code 2");
+    assert_eq!(crate::workflow::failed_step_message(&conn, "top"), None);
+}

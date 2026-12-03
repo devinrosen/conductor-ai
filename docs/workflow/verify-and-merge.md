@@ -7,7 +7,10 @@ conductor workflow run verify-and-merge <repo> <worktree>                    # m
 conductor workflow run verify-and-merge <repo> <worktree> --input confirm=true   # stops at a human gate first
 conductor workflow run verify-and-merge <repo> <worktree> --input auto_rereview=false   # stop after a base merge, as before
 conductor workflow run verify-and-merge <repo> <worktree> --input wait_for_checks=false   # refuse while required checks are running, as before
+conductor workflow run verify-and-merge <repo> <worktree> --input sign_off=true   # accept a COMMENT review (a withheld approval) without a gate
 ```
+
+The [milestone queue](../queue.md) runs it for each approved item, one at a time, and passes `sign_off=true` after `conductor queue approve`.
 
 It ships as the embedded template `verify-and-merge` (`conductor_instantiate_template`); conductor-ai's own copy is `.conductor/workflows/verify-and-merge.wf`.
 
@@ -52,12 +55,16 @@ Each is one line, which becomes the step error:
 - no `.conductor/verify-recipe.md`
 - the local branch is not the PR head
 - no conductor review by a trusted author (OWNER, MEMBER, COLLABORATOR, or a bot login listed in `TRUSTED_REVIEW_BOTS`, which conductor-ai sets to `conductor-ai-reviewer[bot]`; not dismissed; the rule lives in `lib-trusted-review.sh`), or the latest one predates the head commit, or it is not All Clear
-- the review was posted as a comment because the PR changes the review pipeline, and nobody approved it (approve the PR, or run with `confirm=true`)
+- the review was posted as a comment because the PR changes the review pipeline, and nobody approved it (approve the PR, run with `confirm=true`, or with `sign_off=true`). The refusal reads `review pipeline changed; a person must approve, or re-run with confirm=true`; the queue runner parks an item for sign-off on the phrase `a person must approve`, and `test-verify-and-merge.sh` fails if the script stops saying it
 - a required check failing, or still running with `wait_for_checks=false` (or at a recheck)
 - merge conflicts
 - the branch does not contain its base, with `auto_rereview=false`: the base is merged in and pushed, then the run stops so the new head gets reviewed (`iterate-pr`), and you re-run verify-and-merge. With the default, see below; the same refusal applies if the base moves again during the re-review
 
 A `dry_run` of the workflow skips every script step (the engine records "dry-run: script not executed", `runkon-flow` `src/executors/script.rs`), so `check-pr-ready`, `post-verification`, `check-summary` and `squash-merge` never run and nothing is posted, merged or pushed. Their `DRY_RUN=true` branches apply only when you run a script by hand, where it prints what it would do.
+
+## Sign-off
+
+`sign_off` (default `"false"`, template 1.5.0) is passed to every `check-pr-ready` run as `SIGNED_OFF`. When `true` it lets the withheld-approval COMMENT review through, like `confirm=true`, but it opens no gate: it records a person's say-so that happened elsewhere. The milestone queue sets it after `conductor queue approve <ticket>`, so a person decides once, not again at `human_review`. It bypasses only that one refusal: a stale review, a failing check, a conflict and an unmet acceptance criterion still refuse. `check-pr-ready` refuses when `SIGNED_OFF` is not `true` or `false`.
 
 ## Waiting for CI
 
@@ -90,8 +97,9 @@ It does not delete the worktree or branch, because the run executes in that work
 
 1. `conductor_instantiate_template verify-and-merge` into the repo.
 2. Copy `check-pr-ready.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh`, `squash-merge.sh`, `lib-gh-retry.sh`, `wait-for-pr-checks.sh`, `lib-git-retry.sh`, `lib-pr-checks.sh` and `lib-trusted-review.sh` from conductor-ai's `.conductor/scripts/`, plus `.conductor/agents/verify-acceptance.md`, `.conductor/agents/refresh-summary.md`, `.conductor/schemas/verify-acceptance.yaml` and `.conductor/schemas/refresh-summary.yaml`. For the marker, take the summary-head lines of `push-and-pr.sh` too; without it `check-summary` uses the `createdAt` fallback.
-3. `wait-for-pr-checks.sh` is needed even without `iterate-pr`: the `if check-pr-ready.checks_pending` block uses it too. The base-merge path calls the `iterate-pr` workflow (the `iterate-pr` template). Without one, drop the `if check-pr-ready.base_merged` block and set the `auto_rereview` default to `"false"`.
-4. Write `.conductor/verify-recipe.md`, and adapt the `as` identities and, for issues outside GitHub, the issue closing in `squash-merge.sh`.
-5. Smoke it: `conductor workflow validate --dry-run verify-and-merge` from a worktree.
+3. The queue needs the `sign_off` input: a copy instantiated before template 1.5.0 has none, and `conductor queue approve` refuses for that repo until the workflow is updated (add the input and `SIGNED_OFF = "{{sign_off}}"` to the env of each `check-pr-ready` script, and copy the current `check-pr-ready.sh`). A copy whose refusal doesn't contain `a person must approve` still works, but its COMMENT reviews park the queue item as a plain refusal.
+4. `wait-for-pr-checks.sh` is needed even without `iterate-pr`: the `if check-pr-ready.checks_pending` block uses it too. The base-merge path calls the `iterate-pr` workflow (the `iterate-pr` template). Without one, drop the `if check-pr-ready.base_merged` block and set the `auto_rereview` default to `"false"`.
+5. Write `.conductor/verify-recipe.md`, and adapt the `as` identities and, for issues outside GitHub, the issue closing in `squash-merge.sh`.
+6. Smoke it: `conductor workflow validate --dry-run verify-and-merge` from a worktree.
 
 The decision logic of the scripts is covered by `.conductor/tests/test-verify-and-merge.sh`.

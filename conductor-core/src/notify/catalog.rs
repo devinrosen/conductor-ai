@@ -22,6 +22,7 @@ pub const FEEDBACK_REQUESTED: &str = "feedback.requested";
 pub const SESSION_IDLE: &str = "session.idle";
 pub const WORKTREE_CREATED: &str = "worktree.created";
 pub const WORKTREE_REMOVED: &str = "worktree.removed";
+pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 
 /// One field of an event, exposed to shell hooks as `RUNKON_NOTIFY_FIELD_<UPPER_NAME>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +284,24 @@ const WORKTREE_CREATED_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
+    REPO_SLUG,
+    f("ticket", "The ticket's source ID, e.g. `3496`"),
+    TICKET_URL,
+    f("pr_number", "The PR's number; empty when not known"),
+    f("pr_url", "The PR's URL; empty when not known"),
+    f("reason", "Why the item was parked, one line"),
+    f(
+        "sign_off_needed",
+        "`true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false`",
+    ),
+    f(
+        "merge_run_id",
+        "The `verify-and-merge` run that refused; empty when none ran",
+    ),
+    TIMESTAMP,
+];
+
 const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     REPO_SLUG,
     f("worktree_slug", "Worktree slug"),
@@ -404,6 +423,13 @@ pub const EVENTS: &[EventSpec] = &[
         description: "A worktree's folder and branch were removed (delete, cleanup, ticket sync or purge); fires once per worktree",
         is_workflow: false,
         fields: WORKTREE_REMOVED_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_ITEM_PARKED,
+        label: "Queue item parked",
+        description: "The milestone queue parked an item for a person: its review was a COMMENT, or `verify-and-merge` refused to merge its PR",
+        is_workflow: false,
+        fields: QUEUE_ITEM_PARKED_FIELDS,
     },
 ];
 
