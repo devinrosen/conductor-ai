@@ -9,6 +9,7 @@ mod commands;
 mod handlers;
 mod helpers;
 mod mcp;
+mod queue_host;
 mod setup;
 
 use commands::{AgentCommands, Cli, Commands, SessionCommands, UsageCommands, WorkflowCommands};

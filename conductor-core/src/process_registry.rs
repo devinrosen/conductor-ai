@@ -36,6 +36,8 @@ pub enum ProcessKind {
     Workflow,
     /// A detached usage-limit waiter (`conductor workflow resume --after`, #3492).
     Waiter,
+    /// The milestone queue runner (`conductor queue run`, #3495).
+    QueueRunner,
 }
 
 impl std::fmt::Display for ProcessKind {
@@ -46,6 +48,7 @@ impl std::fmt::Display for ProcessKind {
             Self::Web => "web",
             Self::Workflow => "workflow",
             Self::Waiter => "waiter",
+            Self::QueueRunner => "queue",
         })
     }
 }

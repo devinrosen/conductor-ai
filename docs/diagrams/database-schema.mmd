@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (95 migrations)
+%% Entity-relationship diagram for conductor.db (96 migrations)
 erDiagram
 
     _conductor_meta {
@@ -120,6 +120,18 @@ erDiagram
         text parked_reason
         text created_at
         text updated_at
+    }
+
+    queue_runner {
+        int id PK
+        int pid
+        text started_at
+        text heartbeat_at
+        text build
+        text stop_requested_at
+        text admission_hold_until
+        text admission_message
+        text last_error
     }
 
     repo_issue_sources {

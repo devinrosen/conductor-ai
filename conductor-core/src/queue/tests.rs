@@ -464,7 +464,11 @@ fn status_json_lists_state_and_waiting_dependencies() {
     let (dep, item) = (f.ticket("beta", "9"), f.ticket("alpha", "2"));
     f.block(&dep, &item);
     f.queue("alpha", &[&item], "release/1.0");
-    let json = status_json(&f.refresh(&FakeLookup::default()));
+    let json = status_json(
+        &f.refresh(&FakeLookup::default()),
+        &runner::RunnerStatus::default(),
+    );
+    assert_eq!(json["runner"]["running"], false);
     let first = &json["items"][0];
     assert_eq!(first["state"], "pending");
     assert_eq!(first["repo"], "alpha");
@@ -472,7 +476,13 @@ fn status_json_lists_state_and_waiting_dependencies() {
     assert_eq!(first["waiting_on"][0]["repo"], "beta");
     assert_eq!(first["waiting_on"][0]["ticket"], "9");
     assert_eq!(first["waiting_on"][0]["reason"], "not_merged");
-    assert_eq!(status_json(&[])["items"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        status_json(&[], &runner::RunnerStatus::default())["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[test]

@@ -69,7 +69,7 @@ fn check_run(conn: &Connection, run_id: &str, pid: u32) -> Result<RunCheck> {
 
 /// The reset time to wait for after an admission refusal: the latest future
 /// `resets_at` among the windows that were over their threshold.
-fn refusal_reset(
+pub(crate) fn refusal_reset(
     d: &super::admission::AdmissionDecision,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {

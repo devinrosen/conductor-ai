@@ -47,6 +47,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod launch;
+
 use conductor_core::agent::AgentManager;
 use conductor_core::workflow::{
     execute_workflow_standalone, resume_workflow_standalone, WorkflowExecStandalone,

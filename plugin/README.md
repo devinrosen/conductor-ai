@@ -33,7 +33,7 @@ The wrapper always exits 0 with no output. Set `CONDUCTOR_SESSION_HOOK_DEBUG=1` 
 
 ## Milestone queue tools
 
-`conductor_queue_status` (every item's state, run, PR and the blockers a waiting item waits on, in any repo; refreshes pending/ready through `gh`), `conductor_queue_add` (a milestone's open tickets or a list of tickets, skipping those already queued or already merged into the base, and umbrella issues that other issues name in a `Part k/M of #U` header; a named umbrella needs `force: true`) and `conductor_queue_remove`. They share their logic with `conductor queue status|add|remove`. Nothing runs the queue yet (#3146).
+`conductor_queue_status` (the runner's state, and every item's state, run, PR and the blockers a waiting item waits on, in any repo; refreshes pending/ready through `gh`), `conductor_queue_add` (a milestone's open tickets or a list of tickets, skipping those already queued or already merged into the base, and umbrella issues that other issues name in a `Part k/M of #U` header; a named umbrella needs `force: true`) `conductor_queue_remove`, `conductor_queue_run` (starts the detached queue runner, one per machine, or reports the live one) and `conductor_queue_stop` (the runner stops starting items and exits; started runs keep going). They share their logic with `conductor queue status|add|remove|run|stop`. The status JSON has a `runner` object (pid, heartbeat, stop request, admission hold, last error). The runner starts ready items up to `[queue] max_concurrent` (default 1) and moves each along as its run does; merging and failure handling are still to come (#3146).
 
 ## Skills
 
