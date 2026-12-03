@@ -938,3 +938,43 @@ fn item_worktree_is_none_without_a_recorded_or_existing_worktree() {
     item.worktree_id = Some("gone".into());
     assert!(item_worktree(&f.conn, &f.config, &item).unwrap().is_none());
 }
+
+#[test]
+fn item_worktree_error_names_the_worktree_and_item() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let mut item = resolve_item(&f.conn, "alpha#1").unwrap();
+    item.worktree_id = Some("wt-broken".into());
+    f.conn.execute("DROP TABLE worktrees", []).unwrap();
+    let err = item_worktree(&f.conn, &f.config, &item)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("wt-broken"), "{err}");
+    assert!(err.contains(&item.label()), "{err}");
+}
+
+#[test]
+fn item_pr_url_is_none_without_a_pr_or_a_github_remote_and_names_the_pr_otherwise() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let mut item = resolve_item(&f.conn, "alpha#1").unwrap();
+
+    item.pr_number = None;
+    assert_eq!(item_pr_url(&f.conn, &f.config, &item).unwrap(), None);
+
+    item.pr_number = Some(42);
+    assert_eq!(
+        item_pr_url(&f.conn, &f.config, &item).unwrap().as_deref(),
+        Some("https://github.com/test/repo/pull/42")
+    );
+
+    f.conn
+        .execute(
+            "UPDATE repos SET remote_url = 'https://example.com/test/repo.git' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(item_pr_url(&f.conn, &f.config, &item).unwrap(), None);
+}

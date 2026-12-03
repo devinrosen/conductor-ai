@@ -503,7 +503,10 @@ pub fn item_worktree(
     match crate::worktree::WorktreeManager::new(conn, config).get_by_id(id) {
         Ok(wt) => Ok(Some(wt)),
         Err(ConductorError::WorktreeNotFound { .. }) => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(ConductorError::InvalidInput(format!(
+            "failed to load worktree {id} for {}: {e}",
+            item.label()
+        ))),
     }
 }
 
