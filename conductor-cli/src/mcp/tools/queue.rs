@@ -117,6 +117,19 @@ pub(super) fn tool_queue_remove(
     }
 }
 
+/// Sign off on an item parked for a COMMENT review so the runner merges it. Same path as
+/// `conductor queue approve`.
+pub(super) fn tool_queue_approve(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    match crate::queue_host::approve(&conductor.conn, &conductor.config, ticket) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +244,26 @@ mod tests {
         let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert_eq!(status["items"].as_array().unwrap().len(), 1);
         assert!(tool_queue_remove(&c, &args(json!({}))).is_error == Some(true));
+    }
+
+    #[test]
+    fn approve_refuses_an_item_that_is_not_parked_for_sign_off() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        let refused = tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"})));
+        assert!(
+            err_text(&refused).contains("not parked for sign-off"),
+            "{}",
+            err_text(&refused)
+        );
+        let missing = tool_queue_approve(&c, &args(json!({})));
+        assert!(err_text(&missing).contains("ticket"));
+        let unknown = tool_queue_approve(&c, &args(json!({"ticket": "alpha#99"})));
+        assert_eq!(unknown.is_error, Some(true));
     }
 
     #[test]

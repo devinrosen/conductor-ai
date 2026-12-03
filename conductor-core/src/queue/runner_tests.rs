@@ -1,13 +1,13 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection};
 
 use super::runner::{
-    claim, release, request_stop, run_loop, runner_status_with, tick, Claim, LoopEnd, QueueHost,
-    RunnerState, TickReport,
+    claim, release, request_stop, run_loop, runner_status_with, tick, Claim, LaunchRequest,
+    LoopEnd, QueueHost, RunnerState, TickReport, MERGE_WORKFLOW,
 };
 use super::*;
 use crate::test_helpers::{
@@ -39,8 +39,14 @@ struct FakeHost {
     now: Cell<DateTime<Utc>>,
     /// Pids `pid_alive` reports as running.
     alive: RefCell<HashSet<u32>>,
-    /// Ids of the items whose runs were launched.
+    /// Ids of the items whose ticket runs were launched.
     launches: RefCell<Vec<String>>,
+    /// Each `verify-and-merge` launch: the item's id and the inputs passed.
+    merge_launches: RefCell<Vec<(String, HashMap<String, String>)>>,
+    /// Each `notify_parked` call: label, reason, sign-off needed, PR number.
+    parked: RefCell<Vec<(String, String, bool, Option<i64>)>>,
+    /// The workflow names `admit` was asked about.
+    admitted_workflows: RefCell<Vec<String>>,
     admit_calls: Cell<u32>,
     /// `Some(resets_at)`: admission refuses, naming that reset time.
     refuse: RefCell<Option<Option<DateTime<Utc>>>>,
@@ -60,6 +66,9 @@ impl FakeHost {
             now: Cell::new(Utc::now()),
             alive: RefCell::new(HashSet::from([RUNNER])),
             launches: RefCell::default(),
+            merge_launches: RefCell::default(),
+            parked: RefCell::default(),
+            admitted_workflows: RefCell::default(),
             admit_calls: Cell::new(0),
             refuse: RefCell::new(None),
             launch_fails: Cell::new(false),
@@ -127,10 +136,12 @@ impl QueueHost for FakeHost {
         &self,
         _: &Connection,
         _: &Config,
-        item: &QueueItem,
+        _: &QueueItem,
+        workflow: &str,
         _: &Repo,
     ) -> Result<AdmissionDecision> {
         self.admit_calls.set(self.admit_calls.get() + 1);
+        self.admitted_workflows.borrow_mut().push(workflow.into());
         match *self.refuse.borrow() {
             Some(resets_at) => Err(ConductorError::UsageAdmissionRefused(Box::new(refusal(
                 resets_at,
@@ -138,7 +149,7 @@ impl QueueHost for FakeHost {
             None => {
                 let mut d = refusal(None);
                 d.admitted = true;
-                d.workflow = item.workflow.clone();
+                d.workflow = workflow.into();
                 Ok(d)
             }
         }
@@ -182,7 +193,7 @@ impl QueueHost for FakeHost {
         &self,
         conn: &Connection,
         _: &Config,
-        item: &QueueItem,
+        request: &LaunchRequest<'_>,
         _: &Repo,
         worktree: &Worktree,
         _: &AdmissionDecision,
@@ -190,11 +201,17 @@ impl QueueHost for FakeHost {
         if self.launch_fails.get() {
             return Err(ConductorError::Workflow("spawn failed".into()));
         }
-        self.launches.borrow_mut().push(item.id.clone());
+        if request.workflow == MERGE_WORKFLOW {
+            self.merge_launches
+                .borrow_mut()
+                .push((request.item.id.clone(), request.inputs.clone()));
+        } else {
+            self.launches.borrow_mut().push(request.item.id.clone());
+        }
         Ok(seed_workflow_run_on_worktree(
             conn,
             &worktree.id,
-            &item.workflow,
+            request.workflow,
             WorkflowRunStatus::Running,
             None,
             None,
@@ -203,6 +220,22 @@ impl QueueHost for FakeHost {
 
     fn pr_number(&self, _: &Repo, _: &str) -> Option<i64> {
         Some(42)
+    }
+
+    fn notify_parked(
+        &self,
+        _: &Connection,
+        _: &Config,
+        item: &QueueItem,
+        reason: &str,
+        sign_off_needed: bool,
+    ) {
+        self.parked.borrow_mut().push((
+            item.label(),
+            reason.to_string(),
+            sign_off_needed,
+            item.pr_number,
+        ));
     }
 }
 
@@ -353,9 +386,11 @@ fn one_run_at_a_time_and_the_next_starts_when_it_finishes() {
     f.set_run_status(&run, "completed");
     f.review(&run, true);
     let report = f.tick();
+    // Approved, and the merge lane takes it on in the same tick.
     let first = f.item(1);
-    assert_eq!(first.state, QueueState::Approved);
+    assert_eq!(first.state, QueueState::Merging);
     assert_eq!(first.pr_number, Some(42));
+    assert_eq!(report.merges_started, vec![first.id.clone()]);
     assert_eq!(report.started, vec![f.item(2).id]);
     assert_eq!(f.item(2).state, QueueState::Running);
     assert_eq!(f.item(3).state, QueueState::Ready);
@@ -657,4 +692,329 @@ fn claim_taken_mid_tick_stops_further_starts() {
     assert_eq!(report.started, vec![f.item(1).id]);
     assert_eq!(f.launches(), 1);
     assert_eq!(f.item(2).state, QueueState::Ready);
+}
+
+// ---------------------------------------------------------------------------------------
+// The merge lane (#3496)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// Run item `n` through its ticket run to `approved`, and let the tick that notices it
+    /// launch the merge. Returns the merge run's id.
+    fn to_merging(&self, n: usize) -> String {
+        if self.item(n).workflow_run_id.is_none() {
+            self.tick();
+        }
+        let run = self.item(n).workflow_run_id.unwrap();
+        self.set_run_status(&run, "completed");
+        self.review(&run, true);
+        self.tick();
+        let item = self.item(n);
+        assert_eq!(item.state, QueueState::Merging, "{item:?}");
+        item.merge_run_id.unwrap()
+    }
+
+    /// End a merge run as failed, with the failed step's text.
+    fn fail_merge(&self, run_id: &str, text: &str) {
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'failed', error = 'Step failed after 1 attempts' \
+                 WHERE id = ?1",
+                [run_id],
+            )
+            .unwrap();
+        crate::test_helpers::insert_test_wf_step(
+            &self.conn,
+            &format!("{run_id}-step"),
+            run_id,
+            "check-pr-ready",
+            "script",
+            "failed",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some(text),
+        );
+    }
+}
+
+#[test]
+fn an_approved_item_is_merged_and_its_dependent_starts() {
+    let f = Fixture::new(2);
+    // #1 blocks #2.
+    let (a, b) = (f.item(1).ticket_id, f.item(2).ticket_id);
+    f.conn
+        .execute(
+            "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
+             VALUES (?1, ?2, 'blocks')",
+            [&a, &b],
+        )
+        .unwrap();
+
+    let merge_run = f.to_merging(1);
+    assert_eq!(
+        *f.host.admitted_workflows.borrow().last().unwrap(),
+        MERGE_WORKFLOW
+    );
+    let launches = f.host.merge_launches.borrow().clone();
+    assert_eq!(launches.len(), 1);
+    assert_eq!(launches[0].0, f.item(1).id);
+    assert!(launches[0].1.is_empty(), "no sign-off was given");
+    // The dependent waits while the merge is live.
+    assert_eq!(f.item(2).state, QueueState::Pending);
+    assert!(f.tick().started.is_empty());
+
+    f.set_run_status(&merge_run, "completed");
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    assert_eq!(f.item(1).parked_reason, None);
+    // The same tick's readiness pass unblocks the dependent and starts it.
+    assert_eq!(report.started, vec![f.item(2).id]);
+    assert_eq!(f.item(2).state, QueueState::Running);
+}
+
+#[test]
+fn only_one_merge_runs_at_a_time_and_it_is_outside_max_concurrent() {
+    let mut f = Fixture::new(2);
+    f.config.queue.max_concurrent = 2;
+    f.tick();
+    for n in [1, 2] {
+        let run = f.item(n).workflow_run_id.unwrap();
+        f.set_run_status(&run, "completed");
+        f.review(&run, true);
+    }
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.item(2).state, QueueState::Approved);
+    assert_eq!(f.host.merge_launches.borrow().len(), 1);
+    f.tick();
+    assert_eq!(f.host.merge_launches.borrow().len(), 1);
+
+    let run = f.item(1).merge_run_id.unwrap();
+    f.set_run_status(&run, "completed");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    assert_eq!(f.item(2).state, QueueState::Merging);
+    assert_eq!(f.host.merge_launches.borrow().len(), 2);
+}
+
+#[test]
+fn a_live_merge_run_at_a_gate_keeps_the_lane() {
+    let f = Fixture::new(2);
+    let merge_run = f.to_merging(1);
+    f.gate(&merge_run, true);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+}
+
+#[test]
+fn a_refused_merge_parks_the_item_with_the_refusal_and_notifies() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_merge(
+        &run,
+        "Script 'check-pr-ready' exited with code 1\nverify-and-merge: required checks failing: Test",
+    );
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(
+        item.parked_reason.as_deref(),
+        Some("verify-and-merge: required checks failing: Test")
+    );
+    assert_eq!(item.sign_off, None);
+    let parked = f.host.parked.borrow();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].0, "alpha#1");
+    assert!(!parked[0].2);
+    assert_eq!(parked[0].3, Some(42));
+}
+
+#[test]
+fn a_refusal_without_the_verify_and_merge_prefix_gets_one() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_merge(&run, "acceptance not met: criterion 2");
+    f.tick();
+    assert_eq!(
+        f.item(1).parked_reason.as_deref(),
+        Some("verify-and-merge: acceptance not met: criterion 2")
+    );
+}
+
+#[test]
+fn a_comment_review_parks_for_sign_off_and_approve_merges_it() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_merge(
+        &run,
+        "Script 'check-pr-ready' exited with code 1\nverify-and-merge: review pipeline changed; a person must approve the PR on GitHub, or re-run with confirm=true",
+    );
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(item.sign_off, Some(SignOff::Needed));
+    assert!(item
+        .parked_reason
+        .as_deref()
+        .unwrap()
+        .contains("conductor queue approve alpha#1"));
+    {
+        let parked = f.host.parked.borrow();
+        assert_eq!(parked.len(), 1);
+        assert!(parked[0].2, "the notification flags the sign-off");
+    }
+    // Parked items are left alone.
+    f.tick();
+    assert_eq!(f.host.merge_launches.borrow().len(), 1);
+
+    let approved = approve_item(&f.conn, "alpha#1").unwrap();
+    assert_eq!(approved.state, QueueState::Approved);
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Merging);
+    let launches = f.host.merge_launches.borrow().clone();
+    assert_eq!(launches.len(), 2);
+    assert_eq!(
+        launches[1].1.get("sign_off").map(String::as_str),
+        Some("true")
+    );
+
+    let run = item.merge_run_id.unwrap();
+    f.set_run_status(&run, "completed");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+}
+
+#[test]
+fn a_cancelled_merge_run_parks_the_item() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.set_run_status(&run, "cancelled");
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(item.parked_reason.unwrap().contains("cancelled"));
+    assert_eq!(f.host.parked.borrow().len(), 1);
+}
+
+#[test]
+fn a_merge_run_with_a_usage_limit_resume_pending_stays_merging() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed', error = 'usage limit', \
+             resume_after = '2099-01-01T00:00:00Z' WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn an_admission_refusal_holds_the_merge_and_leaves_the_item_approved() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    let resets = f.host.now() + chrono::Duration::seconds(600);
+    *f.host.refuse.borrow_mut() = Some(Some(resets));
+
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(f.host.merge_launches.borrow().is_empty());
+    assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+
+    *f.host.refuse.borrow_mut() = None;
+    f.host.advance(601);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+}
+
+#[test]
+fn a_merge_launch_failure_puts_the_item_back_to_approved() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    f.host.launch_fails.set(true);
+
+    let report = f.tick();
+    assert!(report.error.unwrap().contains("spawn failed"));
+    assert_eq!(f.item(1).state, QueueState::Approved);
+
+    f.host.launch_fails.set(false);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+}
+
+#[test]
+fn a_merging_item_with_no_recorded_run_attaches_or_falls_back_to_approved() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.conn
+        .execute("UPDATE queue_items SET merge_run_id = NULL", [])
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).merge_run_id.as_deref(), Some(run.as_str()));
+    assert_eq!(f.host.merge_launches.borrow().len(), 1);
+
+    // The launch never happened: after the grace period the item goes back and starts again.
+    f.conn
+        .execute("UPDATE queue_items SET merge_run_id = NULL", [])
+        .unwrap();
+    f.conn
+        .execute(
+            "DELETE FROM workflow_runs WHERE workflow_name = 'verify-and-merge'",
+            [],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.host.merge_launches.borrow().len(), 1);
+    f.host.advance(120);
+    f.tick();
+    assert_eq!(f.host.merge_launches.borrow().len(), 2);
+    assert!(f.item(1).merge_run_id.is_some());
+}
+
+#[test]
+fn an_approved_item_without_a_worktree_is_parked() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    f.conn
+        .execute("UPDATE queue_items SET worktree_id = NULL", [])
+        .unwrap();
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(item.parked_reason.unwrap().contains("no worktree"));
+    assert!(f.host.merge_launches.borrow().is_empty());
+}
+
+#[test]
+fn a_stop_request_starts_no_merge() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.set_run_status(&run, "completed");
+    f.review(&run, true);
+    f.conn
+        .execute(
+            "UPDATE queue_runner SET stop_requested_at = ?1",
+            [f.host.now().to_rfc3339()],
+        )
+        .unwrap();
+    let report = f.tick();
+    assert!(report.stop);
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(f.host.merge_launches.borrow().is_empty());
 }

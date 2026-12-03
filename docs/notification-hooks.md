@@ -45,6 +45,10 @@ flowchart TD
         WTC["worktree.created"]
         WTR["worktree.removed"]
     end
+
+    subgraph QU["queue domain"]
+        QIP["queue.item_parked"]
+    end
 ```
 
 The `EVENTS` registry in `conductor-core/src/notify/catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. The hook × event matrix UI uses the non-threshold events; `workflow_run.cost_spike`, `workflow_run.duration_spike`, and `gate.pending_too_long` require threshold filter fields and are excluded from it.
@@ -504,7 +508,27 @@ A worktree's folder and branch were removed (delete, cleanup, ticket sync or pur
 | `RUNKON_NOTIFY_FIELD_REASON` | yes | `merged`, `abandoned` or `deleted` (record purged without an earlier removal event) |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `queue.item_parked`
+
+The milestone queue parked an item for a person: its review was a COMMENT, or `verify-and-merge` refused to merge its PR.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_TICKET` | yes | The ticket's source ID, e.g. `3496` |
+| `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
+| `RUNKON_NOTIFY_FIELD_PR_NUMBER` | yes | The PR's number; empty when not known |
+| `RUNKON_NOTIFY_FIELD_PR_URL` | yes | The PR's URL; empty when not known |
+| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the item was parked, one line |
+| `RUNKON_NOTIFY_FIELD_SIGN_OFF_NEEDED` | yes | `true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false` |
+| `RUNKON_NOTIFY_FIELD_MERGE_RUN_ID` | yes | The `verify-and-merge` run that refused; empty when none ran |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 <!-- END GENERATED: notify-events -->
+
+### Queue events
+
+`queue.item_parked` fires from the queue runner (`conductor queue run`) when the merge lane parks an item: the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it) or `verify-and-merge` refused (`reason` carries its one-line refusal). The body and `pr_number` name the PR. It is deduped on the item and its merge run, so a restarted runner doesn't announce a park twice. See [queue.md](queue.md).
 
 ### Worktree events
 

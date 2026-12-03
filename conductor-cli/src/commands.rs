@@ -260,9 +260,16 @@ pub enum QueueCommands {
         #[arg(long)]
         after: Option<String>,
     },
+    /// Sign off on an item parked because its PR's review was posted as a COMMENT: the queue
+    /// runner then reruns verify-and-merge with the sign-off and merges the PR
+    Approve {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
+    },
     /// Start the queue runner: one detached process per machine that starts ready items
-    /// (up to `[queue] max_concurrent` at a time), watches their runs and moves each item
-    /// along. Reports the runner already running, and cancels its pending stop
+    /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
+    /// one at a time with verify-and-merge and moves each item along. Reports the runner
+    /// already running, and cancels its pending stop
     Run {
         /// Run the loop in this process instead of starting a detached one
         #[arg(long)]
@@ -1003,5 +1010,14 @@ mod tests {
             QueueCommands::Run { foreground: true }
         ));
         assert!(matches!(queue_command(&["stop"]), QueueCommands::Stop));
+    }
+
+    #[test]
+    fn test_queue_approve_parses() {
+        match queue_command(&["approve", "alpha#7"]) {
+            QueueCommands::Approve { ticket } => assert_eq!(ticket, "alpha#7"),
+            _ => panic!("expected approve"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
     }
 }

@@ -2,7 +2,9 @@
 # check-pr-ready.sh — first step of verify-and-merge (#3407). Refuses, with a one-line
 # reason on stderr and exit 1, unless the current branch's PR is ready to be verified
 # and merged. The reason becomes the step error.
-# Env vars: CONFIRM (the workflow's confirm input; must be true or false), DRY_RUN, TICKET_SOURCE_ID (fallback
+# Env vars: CONFIRM (the workflow's confirm input; must be true or false), SIGNED_OFF (the
+# sign_off input, "true" when the milestone queue reruns the merge after `queue approve`,
+# #3496; must be true or false), DRY_RUN, TICKET_SOURCE_ID (fallback
 # for the linked issue), RECIPE_PATH (default .conductor/verify-recipe.md),
 # AUTO_REREVIEW (must be true or false; "true" turns on the base-merge path below),
 # WAIT_FOR_CHECKS (must be true or false; "true" emits checks_pending instead of refusing
@@ -14,7 +16,7 @@
 # Checks, in order: an open non-draft PR; not a release/* -> default branch PR; the
 # repo's verify recipe exists; the local HEAD is the PR head; the latest trusted,
 # non-dismissed conductor review is on the head and All Clear (a withheld approval
-# needs a person's APPROVE, or confirm); required checks pass; no conflicts; the
+# needs a person's APPROVE, confirm, or sign_off); required checks pass; no conflicts; the
 # branch contains its base (otherwise the base is merged in and pushed; the new head is
 # unreviewed, so with AUTO_REREVIEW=true it emits base_merged and the workflow re-reviews
 # and waits for CI, and otherwise the run stops).
@@ -93,9 +95,11 @@ PENDING=""
 CONFIRM="${CONFIRM:-}"
 AUTO_REREVIEW="${AUTO_REREVIEW:-}"
 WAIT_FOR_CHECKS="${WAIT_FOR_CHECKS:-}"
+SIGNED_OFF="${SIGNED_OFF:-}"
 case "${CONFIRM}" in true | false) ;; *) refuse "CONFIRM must be true or false, got '${CONFIRM}' (the workflow's confirm input has no value)" ;; esac
 case "${AUTO_REREVIEW}" in true | false) ;; *) refuse "AUTO_REREVIEW must be true or false, got '${AUTO_REREVIEW}' (the workflow's auto_rereview input has no value)" ;; esac
 case "${WAIT_FOR_CHECKS}" in true | false) ;; *) refuse "WAIT_FOR_CHECKS must be true or false, got '${WAIT_FOR_CHECKS}' (the workflow's wait_for_checks input has no value)" ;; esac
+case "${SIGNED_OFF}" in true | false) ;; *) refuse "SIGNED_OFF must be true or false, got '${SIGNED_OFF}' (the workflow's sign_off input has no value)" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
 DRY_RUN="${DRY_RUN:-}"
 # ticket_source_id is injected only when the run has a ticket; it isn't a declared input.
@@ -174,9 +178,11 @@ APPROVED=$(printf '%s' "${REVIEW}" | jq -r '
 [ "${APPROVED}" = "true" ] || refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear"
 
 # submit-review posts an All Clear as a COMMENT, not an APPROVE, when the PR changes
-# the review pipeline: a person must approve it.
+# the review pipeline: a person must approve it. sign_off (the queue's `queue approve`,
+# #3496) is that person's say-so without the pre-merge gate confirm opens. The queue runner
+# parks an item on this refusal's "a person must approve" wording.
 if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review pipeline") or contains("Couldn'"'"'t check whether this PR changes the review pipeline")' >/dev/null; then
-  if [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
+  if [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}" && ! is_true "${SIGNED_OFF}"; then
     refuse "review pipeline changed; a person must approve, or re-run with confirm=true"
   fi
 fi

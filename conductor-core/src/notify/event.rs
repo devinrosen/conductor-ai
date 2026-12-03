@@ -191,6 +191,18 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 )
             }
         }
+        catalog::QUEUE_ITEM_PARKED => {
+            super::queue::queue_parked_event(&super::queue::QueueParkedArgs {
+                repo_slug: "test-repo",
+                ticket: "42",
+                ticket_url: &ticket_url,
+                pr_number: Some(43),
+                pr_url: Some("https://github.com/example-org/example-repo/pull/43"),
+                reason: "needs sign-off: the review was posted as a COMMENT",
+                sign_off_needed: true,
+                merge_run_id: Some(&run_id),
+            })
+        }
         other => {
             return Err(ConductorError::InvalidInput(format!(
                 "unknown event name: '{other}'. Valid events: {}",

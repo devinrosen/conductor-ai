@@ -1,9 +1,17 @@
-//! The milestone queue runner (#3495, part 2 of #3146).
+//! The milestone queue runner (#3495, part 2 of #3146; the merge lane is part 3, #3496).
 //!
 //! One detached process per machine starts the queue's `ready` items, watches their runs
 //! through the database and moves each item along: `running` -> `gated` while a human gate
 //! waits (which frees the slot) -> `approved` when the run completes with an approved
 //! review, or `failed` with a reason (part 4, #3497, takes failures from there).
+//!
+//! The merge lane takes an `approved` item to `merging` by launching `verify-and-merge` on
+//! its PR, one item at a time machine-wide so each merge sees the previous one's base, and
+//! outside `max_concurrent`. A completed merge run makes the item `merged`, which the same
+//! tick's readiness pass turns into `ready` dependents. A failed run parks the item with
+//! the run's one-line refusal and a `queue.item_parked` notification; a refusal that says a
+//! person must approve (the review was posted as a COMMENT) parks it for sign-off, which
+//! [`super::approve_item`] records and the next merge launch passes on as `sign_off=true`.
 //!
 //! The runner's identity is the single `queue_runner` row: its PID and heartbeat (one runner
 //! at a time, [`claim`]), a stop request (`conductor queue stop`), the admission hold that a
@@ -16,6 +24,7 @@
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -23,8 +32,8 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::{
-    list_items, readiness, set_pr_number, set_run, set_state, set_worktree, MergeLookup, QueueItem,
-    QueueState,
+    list_items, readiness, set_merge_run, set_pr_number, set_run, set_sign_off, set_state,
+    set_worktree, MergeLookup, QueueItem, QueueState, SignOff,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -43,6 +52,24 @@ const DEFAULT_HOLD_SECS: i64 = 15 * 60;
 /// never happened: the launched process reports its run only after it started.
 const UNRECORDED_RUN_GRACE_SECS: i64 = 60;
 
+/// The workflow the merge lane runs on an approved item's PR.
+pub const MERGE_WORKFLOW: &str = "verify-and-merge";
+/// The phrase `check-pr-ready.sh` puts in its refusal of a COMMENT review ("review pipeline
+/// changed; a person must approve ..."). A merge run that fails with it parks the item for
+/// sign-off instead of as a plain refusal; `test-verify-and-merge.sh` asserts the script
+/// still says it.
+pub const SIGN_OFF_REFUSAL: &str = "a person must approve";
+
+/// What [`QueueHost::launch`] starts.
+#[derive(Debug, Clone)]
+pub struct LaunchRequest<'a> {
+    pub item: &'a QueueItem,
+    /// The workflow to run: the item's own, or [`MERGE_WORKFLOW`].
+    pub workflow: &'a str,
+    /// Inputs besides `ticket_id`, which every launch passes.
+    pub inputs: HashMap<String, String>,
+}
+
 /// Seconds without a heartbeat after which the runner is considered dead.
 pub fn stale_after_secs(config: &Config) -> u64 {
     (config.queue.poll_secs.saturating_mul(3)).max(MIN_STALE_SECS)
@@ -58,13 +85,14 @@ pub trait QueueHost {
     }
     /// Answers the readiness rule's GitHub questions.
     fn lookup(&self) -> &dyn MergeLookup;
-    /// The usage admission check for starting `item`'s workflow. A refusal is
-    /// `Err(ConductorError::UsageAdmissionRefused)`.
+    /// The usage admission check for starting `workflow` (the item's own, or the merge
+    /// lane's) for `item`. A refusal is `Err(ConductorError::UsageAdmissionRefused)`.
     fn admit(
         &self,
         conn: &Connection,
         config: &Config,
         item: &QueueItem,
+        workflow: &str,
         repo: &Repo,
     ) -> Result<AdmissionDecision>;
     /// The worktree `item`'s run executes in, created from the item's base branch (or the
@@ -77,16 +105,26 @@ pub trait QueueHost {
     ) -> Result<Worktree> {
         ensure_worktree(conn, config, item)
     }
-    /// Start `item`'s workflow in its own process and return the run's id.
+    /// Start the requested workflow in its own process and return the run's id.
     fn launch(
         &self,
         conn: &Connection,
         config: &Config,
-        item: &QueueItem,
+        request: &LaunchRequest<'_>,
         repo: &Repo,
         worktree: &Worktree,
         admitted: &AdmissionDecision,
     ) -> Result<String>;
+    /// Tell a person that `item` was parked with `reason` (`sign_off_needed`: `queue approve`
+    /// resumes it). Best effort: a failure to notify never stops the runner.
+    fn notify_parked(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+        reason: &str,
+        sign_off_needed: bool,
+    );
     /// The PR number for `branch`, when GitHub can say.
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
 }
@@ -339,14 +377,17 @@ pub struct TickReport {
     pub stop: bool,
     /// Ids of the items whose runs this tick launched.
     pub started: Vec<String>,
+    /// Ids of the items whose `verify-and-merge` run this tick launched.
+    pub merges_started: Vec<String>,
     /// Ids of the items this tick moved to another state.
     pub moved: Vec<String>,
     /// The first error that stopped something this tick (also stored for `queue status`).
     pub error: Option<String>,
 }
 
-/// One pass: heartbeat, watch the running and gated items, then start ready items while
-/// fewer than `[queue] max_concurrent` are running. `pid` is this runner's claimed PID.
+/// One pass: heartbeat, watch the running, gated and merging items, start the next merge,
+/// then start ready items while fewer than `[queue] max_concurrent` are running. Merges go
+/// first because a merged item unblocks its dependents. `pid` is this runner's claimed PID.
 pub fn tick(
     conn: &Connection,
     config: &Config,
@@ -364,13 +405,21 @@ pub fn tick(
     // Watching comes first and runs even when a stop is pending: it only records what the
     // runs already did.
     for item in list_items(conn)? {
-        if !matches!(item.state, QueueState::Running | QueueState::Gated) {
+        if !matches!(
+            item.state,
+            QueueState::Running | QueueState::Gated | QueueState::Merging
+        ) {
             continue;
         }
         if !beat(conn, host, pid, &mut report)? {
             return Ok(report);
         }
-        match watch_item(conn, config, host, &item) {
+        let watched = if item.state == QueueState::Merging {
+            watch_merging(conn, config, host, &item)
+        } else {
+            watch_item(conn, config, host, &item)
+        };
+        match watched {
             Ok(true) => report.moved.push(item.id.clone()),
             Ok(false) => {}
             Err(e) => note_error(&mut report, format!("watching {}: {e}", item.label())),
@@ -379,6 +428,11 @@ pub fn tick(
 
     if stop {
         report.stop = true;
+        return Ok(report);
+    }
+
+    start_merge(conn, config, host, pid, &mut report)?;
+    if report.lost {
         return Ok(report);
     }
 
@@ -424,7 +478,7 @@ fn watch_item(
     use crate::workflow::{classify_run, RunClass};
 
     let Some(run_id) = item.workflow_run_id.as_deref() else {
-        return attach_unrecorded_run(conn, host, item);
+        return attach_unrecorded_run(conn, host, item, RunKind::Start);
     };
     let fail = |reason: String| -> Result<bool> {
         set_state(conn, &item.id, QueueState::Failed, Some(&reason))?;
@@ -495,16 +549,34 @@ fn run_approved(conn: &Connection, run_id: &str) -> Result<bool> {
     }
 }
 
-/// An item `running` with no recorded run: the runner died between marking it and recording
-/// its run. Match the run the launch started in the item's worktree; when none shows up
-/// within [`UNRECORDED_RUN_GRACE_SECS`], the launch never happened and the item goes back to
-/// `ready`. True when the item changed.
+/// Which of an item's two runs [`attach_unrecorded_run`] looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    /// The item's own workflow (`running`, back to `ready`).
+    Start,
+    /// The merge lane's `verify-and-merge` (`merging`, back to `approved`).
+    Merge,
+}
+
+/// An item `running` (or `merging`) with no recorded run: the runner died between marking it
+/// and recording its run. Match the run the launch started in the item's worktree; when none
+/// shows up within [`UNRECORDED_RUN_GRACE_SECS`], the launch never happened and the item
+/// goes back to `ready` (`approved`). True when the item changed.
 fn attach_unrecorded_run(
     conn: &Connection,
     host: &dyn QueueHost,
     item: &QueueItem,
+    kind: RunKind,
 ) -> Result<bool> {
-    if item.state != QueueState::Running {
+    let (marked, workflow, fallback) = match kind {
+        RunKind::Start => (
+            QueueState::Running,
+            item.workflow.as_str(),
+            QueueState::Ready,
+        ),
+        RunKind::Merge => (QueueState::Merging, MERGE_WORKFLOW, QueueState::Approved),
+    };
+    if item.state != marked {
         return Ok(false);
     }
     if let Some(wt_id) = item.worktree_id.as_deref() {
@@ -515,12 +587,15 @@ fn attach_unrecorded_run(
                    AND parent_workflow_run_id IS NULL \
                    AND datetime(started_at) >= datetime(:since, '-5 seconds') \
                  ORDER BY started_at DESC, id DESC LIMIT 1",
-                named_params! { ":wt": wt_id, ":wf": item.workflow, ":since": item.updated_at },
+                named_params! { ":wt": wt_id, ":wf": workflow, ":since": item.updated_at },
                 |r| r.get(0),
             )
             .optional()?;
         if let Some(run_id) = found {
-            set_run(conn, &item.id, &run_id)?;
+            match kind {
+                RunKind::Start => set_run(conn, &item.id, &run_id)?,
+                RunKind::Merge => set_merge_run(conn, &item.id, Some(&run_id))?,
+            }
             return Ok(true);
         }
     }
@@ -530,8 +605,194 @@ fn attach_unrecorded_run(
     if age < UNRECORDED_RUN_GRACE_SECS {
         return Ok(false);
     }
-    set_state(conn, &item.id, QueueState::Ready, None)?;
+    set_state(conn, &item.id, fallback, None)?;
     Ok(true)
+}
+
+/// Park `item` with `reason` and tell a person. `sign_off_needed` marks it as waiting for
+/// `queue approve`; any other park clears a sign-off left from an earlier approval.
+fn park(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    reason: &str,
+    sign_off_needed: bool,
+) -> Result<()> {
+    set_state(conn, &item.id, QueueState::Parked, Some(reason))?;
+    set_sign_off(conn, &item.id, sign_off_needed.then_some(SignOff::Needed))?;
+    let parked = super::get_item(conn, &item.id)?;
+    host.notify_parked(conn, config, &parked, reason, sign_off_needed);
+    Ok(())
+}
+
+/// Bring one `merging` item up to date with its `verify-and-merge` run. True when its state
+/// changed.
+fn watch_merging(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+) -> Result<bool> {
+    use crate::workflow::{classify_run, failed_step_message, RunClass};
+
+    let Some(run_id) = item.merge_run_id.as_deref() else {
+        return attach_unrecorded_run(conn, host, item, RunKind::Merge);
+    };
+    match classify_run(conn, run_id)? {
+        // A gate in a merge run (an `iterate-pr` pushback, say) keeps the lane: merging the
+        // next PR would change the base under it.
+        RunClass::Live { .. } => Ok(false),
+        RunClass::Completed => {
+            set_state(conn, &item.id, QueueState::Merged, None)?;
+            Ok(true)
+        }
+        // A usage-limit failure with a resume pending is the #3492 waiter's.
+        RunClass::Failed {
+            resume_after: Some(_),
+            ..
+        } => Ok(false),
+        RunClass::Failed {
+            resume_after: None,
+            reason,
+        } => {
+            let refusal = failed_step_message(conn, run_id).unwrap_or(reason);
+            if refusal.contains(SIGN_OFF_REFUSAL) {
+                let reason = format!(
+                    "needs sign-off: the review was posted as a COMMENT; run \
+                     `conductor queue approve {}` to verify and merge",
+                    item.label()
+                );
+                park(conn, config, host, item, &reason, true)?;
+            } else {
+                let reason = if refusal.starts_with("verify-and-merge:") {
+                    refusal
+                } else {
+                    format!("verify-and-merge: {refusal}")
+                };
+                park(conn, config, host, item, &reason, false)?;
+            }
+            Ok(true)
+        }
+        RunClass::Cancelled => {
+            park(
+                conn,
+                config,
+                host,
+                item,
+                "the verify-and-merge run was cancelled",
+                false,
+            )?;
+            Ok(true)
+        }
+        RunClass::Missing => {
+            park(
+                conn,
+                config,
+                host,
+                item,
+                "the verify-and-merge run no longer exists",
+                false,
+            )?;
+            Ok(true)
+        }
+    }
+}
+
+/// True while an admission refusal holds new launches.
+fn admission_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
+    Ok(read_row(conn)?
+        .admission_hold_until
+        .as_deref()
+        .and_then(parse_time)
+        .is_some_and(|until| until > now))
+}
+
+/// Start the next merge: when no item is `merging`, the first `approved` one in queue order.
+/// One at a time, so each merge sees the previous one's base; the lane is outside
+/// `max_concurrent`.
+fn start_merge(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    pid: u32,
+    report: &mut TickReport,
+) -> Result<()> {
+    let items = list_items(conn)?;
+    if items.iter().any(|i| i.state == QueueState::Merging) {
+        return Ok(());
+    }
+    let Some(item) = items.iter().find(|i| i.state == QueueState::Approved) else {
+        return Ok(());
+    };
+    if admission_held(conn, host.now())? {
+        return Ok(());
+    }
+    if !beat(conn, host, pid, report)? {
+        return Ok(());
+    }
+    match merge_item(conn, config, host, item) {
+        Ok(true) => report.merges_started.push(item.id.clone()),
+        Ok(false) => report.moved.push(item.id.clone()),
+        Err(StartError::Held) => {}
+        Err(StartError::Failed(message)) => note_error(report, message),
+    }
+    Ok(())
+}
+
+/// Admission, then the `verify-and-merge` launch in the item's worktree. The item is marked
+/// `merging` before the launch, so a runner that dies mid-start leaves a record to re-attach
+/// from. `Ok(false)` when the item was parked instead.
+fn merge_item(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+) -> std::result::Result<bool, StartError> {
+    let label = item.label();
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    let worktree = match item.worktree_id.as_deref() {
+        None => None,
+        Some(id) => WorktreeManager::new(conn, config).get_by_id(id).ok(),
+    };
+    let Some(worktree) = worktree else {
+        park(
+            conn,
+            config,
+            host,
+            item,
+            "no worktree recorded for the item; verify and merge its PR by hand",
+            false,
+        )?;
+        return Ok(false);
+    };
+
+    let admitted = admit_or_hold(conn, config, host, item, MERGE_WORKFLOW, &repo)?;
+
+    set_merge_run(conn, &item.id, None)?;
+    set_state(conn, &item.id, QueueState::Merging, None)?;
+    let mut inputs = HashMap::new();
+    if item.sign_off == Some(SignOff::Given) {
+        inputs.insert("sign_off".to_string(), "true".to_string());
+    }
+    let request = LaunchRequest {
+        item,
+        workflow: MERGE_WORKFLOW,
+        inputs,
+    };
+    match host.launch(conn, config, &request, &repo, &worktree, &admitted) {
+        Ok(run_id) => {
+            set_merge_run(conn, &item.id, Some(&run_id))?;
+            Ok(true)
+        }
+        Err(e) => {
+            // The run never started; the next tick tries again.
+            set_state(conn, &item.id, QueueState::Approved, None)?;
+            Err(StartError::Failed(format!(
+                "starting the merge for {label}: {e}"
+            )))
+        }
+    }
 }
 
 /// Start `ready` items, in queue order, while fewer than `max_concurrent` are running.
@@ -556,14 +817,8 @@ fn start_ready(
     if running(&items) >= max {
         return Ok(());
     }
-    if let Some(until) = read_row(conn)?
-        .admission_hold_until
-        .as_deref()
-        .and_then(parse_time)
-    {
-        if until > now {
-            return Ok(());
-        }
+    if admission_held(conn, now)? {
+        return Ok(());
     }
 
     // Which pending items became ready asks GitHub, so it isn't asked every poll.
@@ -621,6 +876,36 @@ impl From<ConductorError> for StartError {
     }
 }
 
+/// The admission check for launching `workflow` for `item`. A refusal holds every launch
+/// until the window resets (`Held`); success clears the hold.
+fn admit_or_hold(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    workflow: &str,
+    repo: &Repo,
+) -> std::result::Result<AdmissionDecision, StartError> {
+    let admitted = match host.admit(conn, config, item, workflow, repo) {
+        Ok(d) => d,
+        Err(ConductorError::UsageAdmissionRefused(d)) => {
+            let now = host.now();
+            let until = crate::usage::waiter::refusal_reset(&d, now)
+                .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_HOLD_SECS));
+            set_hold(conn, Some(until), Some(&d.message))?;
+            return Err(StartError::Held);
+        }
+        Err(e) => {
+            return Err(StartError::Failed(format!(
+                "admission check for {}: {e}",
+                item.label()
+            )))
+        }
+    };
+    set_hold(conn, None, None)?;
+    Ok(admitted)
+}
+
 /// Admission, worktree, then the launch. The item is marked `running` with its worktree
 /// before the launch, so a runner that dies mid-start leaves a record to re-attach from.
 fn start_item(
@@ -632,22 +917,7 @@ fn start_item(
     let label = item.label();
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
 
-    let admitted = match host.admit(conn, config, item, &repo) {
-        Ok(d) => d,
-        Err(ConductorError::UsageAdmissionRefused(d)) => {
-            let now = host.now();
-            let until = crate::usage::waiter::refusal_reset(&d, now)
-                .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_HOLD_SECS));
-            set_hold(conn, Some(until), Some(&d.message))?;
-            return Err(StartError::Held);
-        }
-        Err(e) => {
-            return Err(StartError::Failed(format!(
-                "admission check for {label}: {e}"
-            )))
-        }
-    };
-    set_hold(conn, None, None)?;
+    let admitted = admit_or_hold(conn, config, host, item, &item.workflow, &repo)?;
 
     let worktree = host
         .create_worktree(conn, config, item)
@@ -655,7 +925,12 @@ fn start_item(
     set_worktree(conn, &item.id, &worktree.id)?;
     set_state(conn, &item.id, QueueState::Running, None)?;
 
-    match host.launch(conn, config, item, &repo, &worktree, &admitted) {
+    let request = LaunchRequest {
+        item,
+        workflow: &item.workflow,
+        inputs: HashMap::new(),
+    };
+    match host.launch(conn, config, &request, &repo, &worktree, &admitted) {
         Ok(run_id) => {
             set_run(conn, &item.id, &run_id)?;
             Ok(())

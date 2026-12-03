@@ -354,21 +354,23 @@ impl SmokeOutcome {
     }
 }
 
-/// The deepest failed step of a run: a failed child run's step wins over the
-/// parent's `call workflow` step that merely reports it.
-pub(crate) fn find_failed_step(
+/// The deepest failed step of a run, with the names of the child workflows it sits in
+/// (innermost first): a failed child run's step wins over the parent's `call workflow` step
+/// that merely reports it.
+fn deepest_failed_step(
     conn: &rusqlite::Connection,
     run_id: &str,
     depth: u32,
-) -> Option<String> {
+) -> Option<(crate::workflow::WorkflowRunStep, Vec<String>)> {
     if depth > 16 {
         return None;
     }
     if let Ok(children) = crate::workflow::list_child_workflow_runs(conn, run_id) {
         for child in children.iter().rev() {
             if child.status == WorkflowRunStatus::Failed {
-                if let Some(found) = find_failed_step(conn, &child.id, depth + 1) {
-                    return Some(format!("{} (in {})", found, child.workflow_name));
+                if let Some((step, mut path)) = deepest_failed_step(conn, &child.id, depth + 1) {
+                    path.push(child.workflow_name.clone());
+                    return Some((step, path));
                 }
             }
         }
@@ -376,7 +378,34 @@ pub(crate) fn find_failed_step(
     crate::workflow::manager::queries::get_last_failed_step(conn, run_id)
         .ok()
         .flatten()
-        .map(|s| s.step_name)
+        .map(|s| (s, Vec::new()))
+}
+
+/// The deepest failed step of a run, named, with the child workflows it ran in.
+pub(crate) fn find_failed_step(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    depth: u32,
+) -> Option<String> {
+    deepest_failed_step(conn, run_id, depth).map(|(step, path)| {
+        path.iter()
+            .fold(step.step_name, |acc, name| format!("{acc} (in {name})"))
+    })
+}
+
+/// The one-line reason the deepest failed step of a run recorded: its `result_text` without
+/// the `Script '...' exited with code N` line the engine adds, the remaining lines joined
+/// with `; `. `None` when the run has no failed step or the step recorded no text.
+pub fn failed_step_message(conn: &rusqlite::Connection, run_id: &str) -> Option<String> {
+    let (step, _) = deepest_failed_step(conn, run_id, 0)?;
+    let text = step.result_text?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| !(l.starts_with("Script ") && l.contains(" exited with code ")))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("; "))
 }
 
 /// Make sure a smoke run that stopped on purpose ends `cancelled`, whatever

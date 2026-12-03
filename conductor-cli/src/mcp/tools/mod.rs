@@ -77,6 +77,8 @@ const OTHER_TOOLS: &[&str] = &[
     // Writes queue items; a milestone add lists the milestone with `gh`.
     "conductor_queue_add",
     "conductor_queue_remove",
+    // Writes the sign-off; reads the repo's verify-and-merge definition from disk.
+    "conductor_queue_approve",
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
@@ -664,12 +666,30 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             )]),
         ),
         Tool::new(
+            "conductor_queue_approve",
+            "Sign off on a queue item parked because its PR's review was posted as a COMMENT \
+             (state `parked`, `sign_off` `needed` in `conductor_queue_status`): the item goes \
+             back to `approved`, and the queue runner reruns verify-and-merge on its PR with \
+             the sign-off and squash-merges it. Refused for any other item, and when the \
+             repo's verify-and-merge workflow has no `sign_off` input (update it from the \
+             template). Same as `conductor queue approve`.",
+            schema_typed(&[(
+                "ticket",
+                "string",
+                "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                true,
+            )]),
+        ),
+        Tool::new(
             "conductor_queue_run",
             "Start the queue runner, a detached process (one per machine) that starts ready \
              queue items while fewer than `[queue] max_concurrent` (default 1) are running, \
              watches their runs and moves each item along: running, gated while a human gate \
              waits (which frees the slot), approved when the run completes with an approved \
-             review, failed with a reason otherwise. A usage-admission refusal holds starts \
+             review, failed with a reason otherwise. An approved item is merged next, one at \
+             a time, by verify-and-merge (merging, then merged; parked with the reason and a \
+             notification when it refuses or the review was a COMMENT, which \
+             `conductor_queue_approve` resumes). A usage-admission refusal holds starts \
              until the window resets. If a runner is already running, reports it and cancels \
              its pending stop. See the runner's state in `conductor_queue_status`.",
             schema(&[]),
@@ -951,6 +971,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_status" => queue::tool_queue_status(conductor),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
+        "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),
