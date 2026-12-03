@@ -269,9 +269,9 @@ mod tests {
             text.contains("running (pid 77, heartbeat 12s ago, stopping)"),
             "{text}"
         );
-        assert!(text.contains(
-            "starts held until 2099-01-01T00:00:00+00:00: over the 5-hour threshold"
-        ));
+        assert!(
+            text.contains("starts held until 2099-01-01T00:00:00+00:00: over the 5-hour threshold")
+        );
         assert!(text.contains("last error: boom"));
     }
 

@@ -564,7 +564,9 @@ fn evaluate(
 pub enum RunClass {
     /// The run, or a descendant still driven by a live engine, is not finished. `gated` is
     /// true while a human gate in the run tree is waiting.
-    Live { gated: bool },
+    Live {
+        gated: bool,
+    },
     Completed,
     /// The run failed. `resume_after` is set while a usage-limit resume is pending for it
     /// (#3492): it will be resumed, so it isn't over.

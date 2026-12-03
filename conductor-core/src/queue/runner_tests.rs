@@ -62,7 +62,8 @@ impl FakeHost {
     }
 
     fn advance(&self, secs: i64) {
-        self.now.set(self.now.get() + chrono::Duration::seconds(secs));
+        self.now
+            .set(self.now.get() + chrono::Duration::seconds(secs));
     }
 }
 
@@ -285,7 +286,10 @@ impl Fixture {
     /// A human gate in `run_id`'s tree: waiting, or approved when `waiting` is false.
     fn gate(&self, run_id: &str, waiting: bool) {
         self.conn
-            .execute("DELETE FROM workflow_run_steps WHERE id = ?1", [format!("{run_id}-gate")])
+            .execute(
+                "DELETE FROM workflow_run_steps WHERE id = ?1",
+                [format!("{run_id}-gate")],
+            )
             .unwrap();
         self.conn
             .execute(
@@ -374,14 +378,7 @@ fn a_restarted_runner_attaches_to_a_live_run_instead_of_starting_it_again() {
     f.host.alive.borrow_mut().insert(2000);
     assert_eq!(f.claim(2000), Claim::Claimed);
     *f.state.borrow_mut() = RunnerState::default();
-    let report = tick(
-        &f.conn,
-        &f.config,
-        &f.host,
-        2000,
-        &mut f.state.borrow_mut(),
-    )
-    .unwrap();
+    let report = tick(&f.conn, &f.config, &f.host, 2000, &mut f.state.borrow_mut()).unwrap();
     assert!(report.started.is_empty());
     assert_eq!(f.launches(), 1);
     assert_eq!(f.item(1).workflow_run_id.as_deref(), Some(run.as_str()));
@@ -411,9 +408,7 @@ fn an_item_whose_launch_never_happened_goes_back_to_ready_after_the_grace_period
     f.conn
         .execute("UPDATE queue_items SET workflow_run_id = NULL", [])
         .unwrap();
-    f.conn
-        .execute("DELETE FROM workflow_runs", [])
-        .unwrap();
+    f.conn.execute("DELETE FROM workflow_runs", []).unwrap();
 
     // Within the grace period the launch may still be starting: wait.
     f.tick();
@@ -588,14 +583,7 @@ fn a_stop_request_ends_the_runner_without_starting_anything() {
     assert_eq!(request_stop(&f.conn, &f.config).unwrap(), Some(me));
     assert!(f.runner().stop_requested_at.is_some());
 
-    let report = tick(
-        &f.conn,
-        &f.config,
-        &f.host,
-        me,
-        &mut f.state.borrow_mut(),
-    )
-    .unwrap();
+    let report = tick(&f.conn, &f.config, &f.host, me, &mut f.state.borrow_mut()).unwrap();
     assert!(report.stop);
     assert_eq!(f.launches(), 0);
 

@@ -271,7 +271,10 @@ mod tests {
         assert_eq!(status["runner"]["pid"], std::process::id());
 
         let stopped = text(&tool_queue_stop(&c));
-        assert!(stopped.contains(&std::process::id().to_string()), "{stopped}");
+        assert!(
+            stopped.contains(&std::process::id().to_string()),
+            "{stopped}"
+        );
         let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert!(status["runner"]["stop_requested_at"].is_string());
     }
