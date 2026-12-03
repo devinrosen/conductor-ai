@@ -266,6 +266,17 @@ pub enum QueueCommands {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
     },
+    /// Re-queue a parked item: a parked ticket run starts a new run, or with --from-step
+    /// resumes the parked run from that step; an item parked by verify-and-merge runs it
+    /// again. The items parked behind it return to pending and become ready once it merges
+    Retry {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
+        /// Resume the parked run from this step instead of starting a new run (not for an
+        /// item parked by verify-and-merge)
+        #[arg(long, value_name = "STEP")]
+        from_step: Option<String>,
+    },
     /// Start the queue runner: one detached process per machine that starts ready items
     /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
     /// one at a time with verify-and-merge and moves each item along. Reports the runner
@@ -1019,5 +1030,24 @@ mod tests {
             _ => panic!("expected approve"),
         }
         assert!(Cli::try_parse_from(["conductor", "queue", "approve"]).is_err());
+    }
+
+    #[test]
+    fn test_queue_retry_parses() {
+        match queue_command(&["retry", "alpha#7"]) {
+            QueueCommands::Retry { ticket, from_step } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(from_step, None);
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--from-step", "verify"]) {
+            QueueCommands::Retry { ticket, from_step } => {
+                assert_eq!(ticket, "7");
+                assert_eq!(from_step.as_deref(), Some("verify"));
+            }
+            _ => panic!("expected retry"),
+        }
+        assert!(Cli::try_parse_from(["conductor", "queue", "retry"]).is_err());
     }
 }

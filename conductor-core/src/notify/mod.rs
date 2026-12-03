@@ -20,7 +20,7 @@ pub use catalog::{event_spec, matrix_events, EventField, EventSpec, EVENTS};
 pub use dedup::{try_claim_notification, SqliteDedupStore};
 pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;
-pub use queue::{fire_queue_item_parked, QueueParkedArgs};
+pub use queue::{fire_queue_empty, fire_queue_item_parked, QueueEmptyArgs, QueueParkedArgs};
 pub use runkon_notify::HookRunner;
 pub use runs::*;
 pub use session_idle::*;

@@ -101,13 +101,7 @@ impl Fixture {
 
     /// `blocker` blocks `blocked`.
     fn block(&self, blocker: &Ticket, blocked: &Ticket) {
-        self.conn
-            .execute(
-                "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) \
-                 VALUES (?1, ?2, 'blocks')",
-                [&blocker.id, &blocked.id],
-            )
-            .unwrap();
+        crate::test_helpers::insert_blocks_edge(&self.conn, &blocker.id, &blocked.id);
     }
 
     fn queue(&self, repo: &str, tickets: &[&Ticket], base: &str) -> AddReport {
@@ -977,4 +971,45 @@ fn item_pr_url_is_none_without_a_pr_or_a_github_remote_and_names_the_pr_otherwis
         )
         .unwrap();
     assert_eq!(item_pr_url(&f.conn, &f.config, &item).unwrap(), None);
+}
+
+#[test]
+fn parked_from_round_trips_and_the_park_fields_show_in_status_json() {
+    for lane in [ParkedFrom::Run, ParkedFrom::Merge, ParkedFrom::Dependency] {
+        assert_eq!(lane.as_str().parse::<ParkedFrom>(), Ok(lane));
+    }
+    assert!("elsewhere".parse::<ParkedFrom>().is_err());
+
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    assert_eq!(item.parked_from, None);
+    assert_eq!(item.parked_on, None);
+    assert_eq!(item.resume_from_step, None);
+
+    park_item(
+        &f.conn,
+        &item.id,
+        "failed at verify: x",
+        ParkedFrom::Run,
+        None,
+        None,
+    )
+    .unwrap();
+    set_resume_from_step(&f.conn, &item.id, Some("verify")).unwrap();
+    let got = get_item(&f.conn, &item.id).unwrap();
+    assert_eq!(got.state, QueueState::Parked);
+    assert_eq!(got.parked_from, Some(ParkedFrom::Run));
+    assert_eq!(got.resume_from_step.as_deref(), Some("verify"));
+
+    let entries = refresh(&f.conn, &f.config, &FakeLookup::default()).unwrap();
+    let json = status_json(&entries, &runner::RunnerStatus::default());
+    assert_eq!(json["items"][0]["parked_from"], "run");
+    assert_eq!(json["items"][0]["parked_on"], Value::Null);
+    assert_eq!(json["items"][0]["resume_from_step"], "verify");
+
+    // Any state but parked drops the lane.
+    set_state(&f.conn, &item.id, QueueState::Pending, None).unwrap();
+    assert_eq!(get_item(&f.conn, &item.id).unwrap().parked_from, None);
 }

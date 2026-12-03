@@ -150,6 +150,7 @@ pub use runkon_flow::traits::persistence::{
     WorkflowPersistence,
 };
 pub use runkon_flow::types::FanOutItemRow;
+pub(crate) use smoke::find_failed_step;
 pub use smoke::{
     failed_step_message, smoke_run_workflow, SmokeOutcome, SmokeResult, SmokeStop, SmokeStopKind,
     SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,

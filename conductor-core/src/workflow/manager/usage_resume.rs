@@ -61,11 +61,17 @@ pub fn claim_usage_waiter(conn: &Connection, run_id: &str, stored: &str, pid: u3
     Ok(n > 0)
 }
 
-/// The waiter hands the run to the resume: clears the pending state and counts
-/// the auto-resume. False when the run was resumed or cancelled meanwhile.
+/// The waiter hands the run to the resume: clears `resume_after` and counts the
+/// auto-resume. False when the run was resumed or cancelled meanwhile.
+///
+/// The waiter's pid stays on the run until the resume marks it running
+/// ([`CLEAR_USAGE_LIMIT_SET`]) or the waiter gives up ([`restore_usage_resume`]). Between the
+/// hand-off and that mark the run is still `failed` with no `resume_after`, and a live
+/// waiter pid is what tells a watcher (the queue runner, via `classify_run`) that a resume
+/// is under way rather than that the run is over.
 pub fn hand_off_usage_resume(conn: &Connection, run_id: &str, pid: u32) -> Result<bool> {
     let n = conn.execute(
-        "UPDATE workflow_runs SET resume_waiter_pid = NULL, resume_after = NULL, \
+        "UPDATE workflow_runs SET resume_after = NULL, \
          usage_limit_resumes = usage_limit_resumes + 1 \
          WHERE id = ?1 AND status = 'failed' AND resume_waiter_pid = ?2",
         params![run_id, i64::from(pid)],

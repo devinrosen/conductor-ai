@@ -3,7 +3,15 @@
 //! One detached process per machine starts the queue's `ready` items, watches their runs
 //! through the database and moves each item along: `running` -> `gated` while a human gate
 //! waits (which frees the slot) -> `approved` when the run completes with an approved
-//! review, or `failed` with a reason (part 4, #3497, takes failures from there).
+//! review, or `parked` with a reason when the run failed, was cancelled or never got an
+//! approved review (#3497). A park is announced (`queue.item_parked`, which names the failing
+//! step and the dependents parked with it), and every tick re-derives which queued items
+//! depend on a parked one ([`super::parking::reconcile_parked`]) so they wait too while
+//! independent items keep starting. `conductor queue retry` re-queues a parked item; with
+//! `--from-step` the runner resumes its run from that step, through the same admission check
+//! and `max_concurrent` as a start. A usage-limit failure is not a failure: the item stays
+//! `running` while the #3492 waiter (or its hand-off to the resume) is pending. When nothing is
+//! left to run, `queue.empty` fires once.
 //!
 //! The merge lane takes an `approved` item to `merging` by launching `verify-and-merge` on
 //! its PR, one item at a time machine-wide so each merge sees the previous one's base, and
@@ -31,14 +39,17 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use super::parking::reconcile_parked;
 use super::{
-    list_items, readiness, set_merge_run, set_pr_number, set_run, set_sign_off, set_state,
-    set_worktree, MergeLookup, QueueItem, QueueState, SignOff,
+    clear_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
+    set_resume_from_step, set_run, set_state, set_worktree, MergeLookup, ParkedFrom, QueueItem,
+    QueueState, SignOff,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
+use crate::usage::parse_time;
 use crate::worktree::{Worktree, WorktreeCreateOptions, WorktreeManager, WorktreeStatus};
 
 /// The fewest seconds without a heartbeat after which a runner counts as dead.
@@ -68,6 +79,33 @@ pub struct LaunchRequest<'a> {
     pub workflow: &'a str,
     /// Inputs besides `ticket_id`, which every launch passes.
     pub inputs: HashMap<String, String>,
+}
+
+/// What a `queue.item_parked` notification says about one park.
+#[derive(Debug, Clone, Copy)]
+pub struct ParkNotice<'a> {
+    pub reason: &'a str,
+    /// The item waits for `queue approve`.
+    pub sign_off_needed: bool,
+    /// The run that failed: the ticket run or the `verify-and-merge` run.
+    pub run_id: Option<&'a str>,
+    /// The step the run failed at, when known.
+    pub failed_step: Option<&'a str>,
+    /// `<repo>#<n>` of the items parked with this one because they depend on it.
+    pub dependents: &'a [String],
+}
+
+/// Where the queue ended up when nothing was left to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEmptySummary {
+    pub merged: usize,
+    pub parked: usize,
+    pub cancelled: usize,
+    /// `<repo>#<n>` of the parked items.
+    pub parked_tickets: Vec<String>,
+    /// Identifies this emptying (the newest item change), so two runners or a restart
+    /// mid-tick announce it once.
+    pub dedup_key: String,
 }
 
 /// Seconds without a heartbeat after which the runner is considered dead.
@@ -115,16 +153,36 @@ pub trait QueueHost {
         worktree: &Worktree,
         admitted: &AdmissionDecision,
     ) -> Result<String>;
-    /// Tell a person that `item` was parked with `reason` (`sign_off_needed`: `queue approve`
-    /// resumes it). Best effort: a failure to notify never stops the runner.
+    /// The usage admission check for resuming `run`, the ticket run of `item`, from a step.
+    /// `None` when the run needs none (it has no agent step left to run). A refusal is
+    /// `Err(ConductorError::UsageAdmissionRefused)`.
+    fn admit_resume(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+        run: &crate::workflow::ConductorWorkflowRun,
+    ) -> Result<Option<AdmissionDecision>>;
+    /// Resume the failed run `run_id` from step `from_step` in its own process.
+    fn resume(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        run_id: &str,
+        from_step: &str,
+        admitted: Option<&AdmissionDecision>,
+    ) -> Result<()>;
+    /// Tell a person that `item` was parked (see [`ParkNotice`]). Best effort: a failure to
+    /// notify never stops the runner.
     fn notify_parked(
         &self,
         conn: &Connection,
         config: &Config,
         item: &QueueItem,
-        reason: &str,
-        sign_off_needed: bool,
+        notice: &ParkNotice<'_>,
     );
+    /// Tell a person that the queue has nothing left to run. Best effort.
+    fn notify_queue_empty(&self, conn: &Connection, config: &Config, summary: &QueueEmptySummary);
     /// The PR number for `branch`, when GitHub can say.
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
 }
@@ -172,12 +230,6 @@ pub struct RunnerStatus {
     pub admission_hold_until: Option<String>,
     pub admission_message: Option<String>,
     pub last_error: Option<String>,
-}
-
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
 }
 
 fn read_row(conn: &Connection) -> Result<RunnerStatus> {
@@ -366,6 +418,9 @@ fn set_last_error(conn: &Connection, pid: u32, error: Option<&str>) -> Result<()
 #[derive(Debug, Default)]
 pub struct RunnerState {
     last_readiness: Option<DateTime<Utc>>,
+    /// Whether the previous tick left something to run; `None` before the first tick, so a
+    /// runner started on an idle queue says nothing.
+    was_busy: Option<bool>,
 }
 
 /// What one [`tick`] did.
@@ -426,6 +481,16 @@ pub fn tick(
         }
     }
 
+    // Dependents of a parked item wait, and are released when the item is retried, approved
+    // or removed (from the CLI, with no runner involved) or the runner restarted.
+    match reconcile_parked(conn) {
+        Ok(r) => {
+            report.moved.extend(r.parked.into_iter().map(|(id, _)| id));
+            report.moved.extend(r.unparked);
+        }
+        Err(e) => note_error(&mut report, format!("parking dependents: {e}")),
+    }
+
     if stop {
         report.stop = true;
         return Ok(report);
@@ -439,6 +504,9 @@ pub fn tick(
     start_ready(conn, config, host, pid, state, &mut report)?;
     if report.lost {
         return Ok(report);
+    }
+    if let Err(e) = check_queue_empty(conn, config, host, state) {
+        note_error(&mut report, format!("checking for an empty queue: {e}"));
     }
     set_last_error(conn, pid, report.error.as_deref())?;
     Ok(report)
@@ -461,6 +529,50 @@ fn beat(
     Ok(true)
 }
 
+/// Fire `queue.empty` when the queue went from something to run to nothing. Busy means an
+/// item is `pending`, `ready`, `running`, `gated`, `approved` or `merging`.
+fn check_queue_empty(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+) -> Result<()> {
+    let items = list_items(conn)?;
+    let busy = items.iter().any(|i| {
+        matches!(
+            i.state,
+            QueueState::Pending
+                | QueueState::Ready
+                | QueueState::Running
+                | QueueState::Gated
+                | QueueState::Approved
+                | QueueState::Merging
+        )
+    });
+    let was_busy = state.was_busy.replace(busy);
+    if busy || was_busy != Some(true) || items.is_empty() {
+        return Ok(());
+    }
+    let count = |s: QueueState| items.iter().filter(|i| i.state == s).count();
+    let parked: Vec<&QueueItem> = items
+        .iter()
+        .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
+        .collect();
+    let newest = items
+        .iter()
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
+        .expect("items is not empty");
+    let summary = QueueEmptySummary {
+        merged: count(QueueState::Merged),
+        parked: parked.len(),
+        cancelled: count(QueueState::Cancelled),
+        parked_tickets: parked.iter().map(|i| i.label()).collect(),
+        dedup_key: format!("{}:{}", newest.id, newest.updated_at),
+    };
+    host.notify_queue_empty(conn, config, &summary);
+    Ok(())
+}
+
 fn note_error(report: &mut TickReport, message: String) {
     tracing::warn!("queue runner: {message}");
     if report.error.is_none() {
@@ -475,16 +587,33 @@ fn watch_item(
     host: &dyn QueueHost,
     item: &QueueItem,
 ) -> Result<bool> {
-    use crate::workflow::{classify_run, RunClass};
+    use crate::workflow::{classify_run, failed_step_message, find_failed_step, RunClass};
 
     let Some(run_id) = item.workflow_run_id.as_deref() else {
         return attach_unrecorded_run(conn, host, item, RunKind::Start);
     };
-    let fail = |reason: String| -> Result<bool> {
-        set_state(conn, &item.id, QueueState::Failed, Some(&reason))?;
+    let park_run = |reason: &str, failed_step: Option<&str>| -> Result<bool> {
+        // The notification names the PR, when the run got as far as opening one.
+        if let Err(e) = record_pr_number(conn, config, host, item) {
+            tracing::warn!("queue: PR number for {}: {e}", item.label());
+        }
+        park_run(conn, config, host, item, run_id, reason, failed_step)?;
         Ok(true)
     };
-    match classify_run(conn, run_id)? {
+    let class = classify_run(conn, run_id)?;
+    if let Some(step) = item.resume_from_step.as_deref() {
+        match resume_progress(conn, host, item, run_id, &class)? {
+            Resume::Wait => return Ok(false),
+            Resume::NeverStarted => {
+                return park_run(
+                    &format!("resuming {run_id} from step {step} didn't start"),
+                    None,
+                );
+            }
+            Resume::Started => set_resume_from_step(conn, &item.id, None)?,
+        }
+    }
+    match class {
         RunClass::Live { gated } => {
             let want = if gated {
                 QueueState::Gated
@@ -499,29 +628,17 @@ fn watch_item(
         }
         RunClass::Completed => {
             if run_approved(conn, run_id)? {
-                let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
-                if let Some(wt_id) = item.worktree_id.as_deref() {
-                    let branch: Option<String> = conn
-                        .query_row(
-                            "SELECT branch FROM worktrees WHERE id = :id",
-                            named_params! { ":id": wt_id },
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if let Some(pr) = branch.and_then(|b| host.pr_number(&repo, &b)) {
-                        set_pr_number(conn, &item.id, pr)?;
-                    }
-                }
+                record_pr_number(conn, config, host, item)?;
                 set_state(conn, &item.id, QueueState::Approved, None)?;
                 Ok(true)
             } else {
-                fail("the run completed without an approved review".into())
+                park_run("the run completed without an approved review", None)
             }
         }
-        // A usage-limit failure with a resume pending is the #3492 waiter's: the run will
+        // A usage-limit failure with a resume coming is the #3492 waiter's: the run will
         // come back, so the item keeps its slot.
         RunClass::Failed {
-            resume_after: Some(_),
+            pending_resume: true,
             ..
         } => {
             if item.state == QueueState::Running {
@@ -531,12 +648,92 @@ fn watch_item(
             Ok(true)
         }
         RunClass::Failed {
-            resume_after: None,
+            pending_resume: false,
             reason,
-        } => fail(format!("the run failed: {reason}")),
-        RunClass::Cancelled => fail("the run was cancelled".into()),
-        RunClass::Missing => fail("the run no longer exists".into()),
+        } => {
+            let step = find_failed_step(conn, run_id, 0);
+            let message = failed_step_message(conn, run_id).unwrap_or(reason);
+            let reason = match &step {
+                Some(step) => format!("failed at {step}: {message}"),
+                None => format!("the run failed: {message}"),
+            };
+            park_run(&reason, step.as_deref())
+        }
+        RunClass::Cancelled => park_run("the run was cancelled", None),
+        RunClass::Missing => park_run("the run no longer exists", None),
     }
+}
+
+/// Record the PR the item's worktree branch has, when GitHub can say.
+fn record_pr_number(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+) -> Result<()> {
+    let Some(wt_id) = item.worktree_id.as_deref() else {
+        return Ok(());
+    };
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    let branch: Option<String> = conn
+        .query_row(
+            "SELECT branch FROM worktrees WHERE id = :id",
+            named_params! { ":id": wt_id },
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(pr) = branch.and_then(|b| host.pr_number(&repo, &b)) {
+        set_pr_number(conn, &item.id, pr)?;
+    }
+    Ok(())
+}
+
+/// Where a resume that `queue retry --from-step` asked for stands.
+enum Resume {
+    /// The run is live again, or failed again after the resume: watch it as usual.
+    Started,
+    /// The run still shows the failure the resume was asked about; the resumed process
+    /// hasn't marked it running yet.
+    Wait,
+    /// Nothing happened within [`UNRECORDED_RUN_GRACE_SECS`].
+    NeverStarted,
+}
+
+/// A resumed run is live once the resume marks it `running` (which clears its end time). A
+/// run that ended before the item was last updated still shows the old failure: the resume
+/// has only been launched, and gets [`UNRECORDED_RUN_GRACE_SECS`] to take effect.
+fn resume_progress(
+    conn: &Connection,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    run_id: &str,
+    class: &crate::workflow::RunClass,
+) -> Result<Resume> {
+    use crate::workflow::RunClass;
+
+    if matches!(
+        class,
+        RunClass::Live { .. }
+            | RunClass::Failed {
+                pending_resume: true,
+                ..
+            }
+    ) {
+        return Ok(Resume::Started);
+    }
+    let ended = crate::workflow::get_workflow_run(conn, run_id)?
+        .and_then(|r| r.ended_at.as_deref().and_then(parse_time));
+    let marked = parse_time(&item.updated_at);
+    let predates = matches!((ended, marked), (Some(e), Some(m)) if e <= m);
+    if !predates {
+        return Ok(Resume::Started);
+    }
+    let age = marked.map_or(i64::MAX, |m| (host.now() - m).num_seconds());
+    Ok(if age < UNRECORDED_RUN_GRACE_SECS {
+        Resume::Wait
+    } else {
+        Resume::NeverStarted
+    })
 }
 
 /// Did the run's newest review approve it? A run with no `review-pr` run under it didn't.
@@ -609,9 +806,85 @@ fn attach_unrecorded_run(
     Ok(true)
 }
 
-/// Park `item` with `reason` and tell a person. `sign_off_needed` marks it as waiting for
-/// `queue approve`; any other park clears a sign-off left from an earlier approval.
+/// How [`park`] parks an item.
+struct ParkSpec<'a> {
+    reason: &'a str,
+    from: ParkedFrom,
+    /// The item waits for `queue approve`; any other park clears a sign-off left from an
+    /// earlier approval.
+    sign_off_needed: bool,
+    run_id: Option<&'a str>,
+    failed_step: Option<&'a str>,
+}
+
+/// Park `item`, park the queued items that depend on it and tell a person. The notification
+/// is the root's: it lists the dependents, which get none of their own.
 fn park(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    spec: &ParkSpec<'_>,
+) -> Result<()> {
+    park_item(
+        conn,
+        &item.id,
+        spec.reason,
+        spec.from,
+        None,
+        spec.sign_off_needed.then_some(SignOff::Needed),
+    )?;
+    let dependents: Vec<String> = reconcile_parked(conn)?
+        .parked
+        .iter()
+        .filter(|(_, root)| *root == item.id)
+        .map(|(id, _)| super::get_item(conn, id).map(|i| i.label()))
+        .collect::<Result<_>>()?;
+    let parked = super::get_item(conn, &item.id)?;
+    host.notify_parked(
+        conn,
+        config,
+        &parked,
+        &ParkNotice {
+            reason: spec.reason,
+            sign_off_needed: spec.sign_off_needed,
+            run_id: spec.run_id,
+            failed_step: spec.failed_step,
+            dependents: &dependents,
+        },
+    );
+    Ok(())
+}
+
+/// Park an item whose run failed, was cancelled or couldn't be resumed. The item is read
+/// afresh, so a PR number recorded just before shows in the notification.
+fn park_run(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    run_id: &str,
+    reason: &str,
+    failed_step: Option<&str>,
+) -> Result<()> {
+    let item = super::get_item(conn, &item.id)?;
+    park(
+        conn,
+        config,
+        host,
+        &item,
+        &ParkSpec {
+            reason,
+            from: ParkedFrom::Run,
+            sign_off_needed: false,
+            run_id: Some(run_id),
+            failed_step,
+        },
+    )
+}
+
+/// Park an item from the merge lane.
+fn park_merge(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
@@ -619,11 +892,19 @@ fn park(
     reason: &str,
     sign_off_needed: bool,
 ) -> Result<()> {
-    set_state(conn, &item.id, QueueState::Parked, Some(reason))?;
-    set_sign_off(conn, &item.id, sign_off_needed.then_some(SignOff::Needed))?;
-    let parked = super::get_item(conn, &item.id)?;
-    host.notify_parked(conn, config, &parked, reason, sign_off_needed);
-    Ok(())
+    park(
+        conn,
+        config,
+        host,
+        item,
+        &ParkSpec {
+            reason,
+            from: ParkedFrom::Merge,
+            sign_off_needed,
+            run_id: item.merge_run_id.as_deref(),
+            failed_step: None,
+        },
+    )
 }
 
 /// Bring one `merging` item up to date with its `verify-and-merge` run. True when its state
@@ -649,11 +930,11 @@ fn watch_merging(
         }
         // A usage-limit failure with a resume pending is the #3492 waiter's.
         RunClass::Failed {
-            resume_after: Some(_),
+            pending_resume: true,
             ..
         } => Ok(false),
         RunClass::Failed {
-            resume_after: None,
+            pending_resume: false,
             reason,
         } => {
             let refusal = failed_step_message(conn, run_id).unwrap_or(reason);
@@ -663,19 +944,19 @@ fn watch_merging(
                      `conductor queue approve {}` to verify and merge",
                     item.label()
                 );
-                park(conn, config, host, item, &reason, true)?;
+                park_merge(conn, config, host, item, &reason, true)?;
             } else {
                 let reason = if refusal.starts_with("verify-and-merge:") {
                     refusal
                 } else {
                     format!("verify-and-merge: {refusal}")
                 };
-                park(conn, config, host, item, &reason, false)?;
+                park_merge(conn, config, host, item, &reason, false)?;
             }
             Ok(true)
         }
         RunClass::Cancelled => {
-            park(
+            park_merge(
                 conn,
                 config,
                 host,
@@ -686,7 +967,7 @@ fn watch_merging(
             Ok(true)
         }
         RunClass::Missing => {
-            park(
+            park_merge(
                 conn,
                 config,
                 host,
@@ -753,7 +1034,7 @@ fn merge_item(
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
     let worktree = super::item_worktree(conn, config, item)?;
     let Some(worktree) = worktree else {
-        park(
+        park_merge(
             conn,
             config,
             host,
@@ -847,10 +1128,12 @@ fn start_ready(
             break;
         }
         match start_item(conn, config, host, item) {
-            Ok(()) => {
+            Ok(true) => {
                 running_now += 1;
                 report.started.push(item.id.clone());
             }
+            // Parked instead of started.
+            Ok(false) => report.moved.push(item.id.clone()),
             Err(StartError::Held) => break,
             Err(StartError::Failed(message)) => {
                 note_error(report, message);
@@ -883,7 +1166,22 @@ fn admit_or_hold(
     workflow: &str,
     repo: &Repo,
 ) -> std::result::Result<AdmissionDecision, StartError> {
-    let admitted = match host.admit(conn, config, item, workflow, repo) {
+    hold_on_refusal(
+        conn,
+        host,
+        item,
+        host.admit(conn, config, item, workflow, repo),
+    )
+}
+
+/// Turn the outcome of an admission check into a hold (a refusal) or a cleared hold.
+fn hold_on_refusal<T>(
+    conn: &Connection,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    admitted: Result<T>,
+) -> std::result::Result<T, StartError> {
+    let admitted = match admitted {
         Ok(d) => d,
         Err(ConductorError::UsageAdmissionRefused(d)) => {
             let now = host.now();
@@ -903,16 +1201,25 @@ fn admit_or_hold(
     Ok(admitted)
 }
 
-/// Admission, worktree, then the launch. The item is marked `running` with its worktree
-/// before the launch, so a runner that dies mid-start leaves a record to re-attach from.
+/// Admission, worktree, then the launch (or, for an item `queue retry --from-step` readied,
+/// the resume of its run). The item is marked `running` with its worktree before the launch,
+/// so a runner that dies mid-start leaves a record to re-attach from. `Ok(false)` when the
+/// item was parked instead.
 fn start_item(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
     item: &QueueItem,
-) -> std::result::Result<(), StartError> {
+) -> std::result::Result<bool, StartError> {
     let label = item.label();
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+
+    if let (Some(step), Some(run_id)) = (
+        item.resume_from_step.as_deref(),
+        item.workflow_run_id.as_deref(),
+    ) {
+        return resume_item(conn, config, host, item, run_id, step);
+    }
 
     let admitted = admit_or_hold(conn, config, host, item, &item.workflow, &repo)?;
 
@@ -920,6 +1227,9 @@ fn start_item(
         .create_worktree(conn, config, item)
         .map_err(|e| StartError::Failed(format!("creating the worktree for {label}: {e}")))?;
     set_worktree(conn, &item.id, &worktree.id)?;
+    // A retry starts over: the old run must not be re-watched if the runner dies before the
+    // new one is recorded.
+    clear_run(conn, &item.id)?;
     set_state(conn, &item.id, QueueState::Running, None)?;
 
     let request = LaunchRequest {
@@ -930,7 +1240,7 @@ fn start_item(
     match host.launch(conn, config, &request, &repo, &worktree, &admitted) {
         Ok(run_id) => {
             set_run(conn, &item.id, &run_id)?;
-            Ok(())
+            Ok(true)
         }
         Err(e) => {
             // The run never started; the next tick tries again.
@@ -939,6 +1249,41 @@ fn start_item(
                 "starting the run for {label}: {e}"
             )))
         }
+    }
+}
+
+/// Resume the item's failed run from `step`: the usage admission check, then the resume. The
+/// item is marked `running` first, with `resume_from_step` kept until the run is seen live
+/// ([`watch_item`]). A resume that can't start parks the item: trying again every tick would
+/// loop.
+fn resume_item(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    run_id: &str,
+    step: &str,
+) -> std::result::Result<bool, StartError> {
+    let park_run = |reason: &str| -> std::result::Result<bool, StartError> {
+        park_run(conn, config, host, item, run_id, reason, None)?;
+        Ok(false)
+    };
+    let Some(run) = crate::workflow::get_workflow_run(conn, run_id)? else {
+        return park_run(&format!("the run {run_id} to resume no longer exists"));
+    };
+    let admitted = hold_on_refusal(
+        conn,
+        host,
+        item,
+        host.admit_resume(conn, config, item, &run),
+    )?;
+    if super::item_worktree(conn, config, item)?.is_none() {
+        return park_run("no worktree recorded for the item; resume its run by hand");
+    }
+    set_state(conn, &item.id, QueueState::Running, None)?;
+    match host.resume(conn, config, run_id, step, admitted.as_ref()) {
+        Ok(()) => Ok(true),
+        Err(e) => park_run(&format!("resuming from step {step} failed: {e}")),
     }
 }
 
