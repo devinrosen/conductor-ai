@@ -233,6 +233,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn describe_reports_each_outcome_and_only_no_claim_fails() {
+        let (msg, failed) = StartOutcome::Started { pid: 7 }.describe();
+        assert_eq!(
+            (msg.as_str(), failed),
+            ("Queue runner started (pid 7)", false)
+        );
+
+        let running = |heartbeat_at| StartOutcome::AlreadyRunning {
+            pid: 8,
+            heartbeat_at,
+        };
+        let (msg, failed) = running(Some("2026-12-03T10:00:00Z".into())).describe();
+        assert_eq!(
+            msg,
+            "Queue runner already running (pid 8, heartbeat 2026-12-03T10:00:00Z)"
+        );
+        assert!(!failed);
+        let (msg, failed) = running(None).describe();
+        assert!(msg.ends_with("heartbeat unknown)"), "{msg}");
+        assert!(!failed);
+
+        let (msg, failed) = StartOutcome::NoClaim {
+            pid: 9,
+            log: "/tmp/q.log".into(),
+        }
+        .describe();
+        assert!(msg.contains("pid 9") && msg.contains("/tmp/q.log"), "{msg}");
+        assert!(failed);
+    }
+
+    #[test]
+    fn stop_message_names_the_pid_or_says_none_is_running() {
+        let msg = stop_message(Some(42));
+        assert!(msg.contains("pid 42") && msg.contains("Runs already started keep going"));
+        assert_eq!(stop_message(None), "No queue runner is running.");
+    }
+
+    #[test]
     fn spawning_a_missing_binary_is_an_error_not_a_panic() {
         let dir = tempfile::tempdir().unwrap();
         let err = spawn_queue_runner(

@@ -45,6 +45,12 @@ struct FakeHost {
     /// `Some(resets_at)`: admission refuses, naming that reset time.
     refuse: RefCell<Option<Option<DateTime<Utc>>>>,
     launch_fails: Cell<bool>,
+    /// The runner's heartbeat as `create_worktree` saw it, one entry per call.
+    heartbeats_seen: RefCell<Vec<Option<String>>>,
+    /// Seconds the (slow) `create_worktree` takes, as the fake clock sees it.
+    worktree_secs: Cell<i64>,
+    /// Another runner takes the claim during the first `create_worktree`.
+    steal_claim: Cell<bool>,
     lookup: NoLookup,
 }
 
@@ -57,6 +63,9 @@ impl FakeHost {
             admit_calls: Cell::new(0),
             refuse: RefCell::new(None),
             launch_fails: Cell::new(false),
+            heartbeats_seen: RefCell::default(),
+            worktree_secs: Cell::new(0),
+            steal_claim: Cell::new(false),
             lookup: NoLookup,
         }
     }
@@ -141,6 +150,19 @@ impl QueueHost for FakeHost {
         config: &Config,
         item: &QueueItem,
     ) -> Result<Worktree> {
+        let seen: Option<String> = conn
+            .query_row(
+                "SELECT heartbeat_at FROM queue_runner WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        self.heartbeats_seen.borrow_mut().push(seen);
+        self.advance(self.worktree_secs.get());
+        if self.steal_claim.replace(false) {
+            conn.execute("UPDATE queue_runner SET pid = 2000 WHERE id = 1", [])
+                .unwrap();
+        }
         let id = format!("w-{}", item.ticket_source_id);
         let manager = WorktreeManager::new(conn, config);
         if let Ok(wt) = manager.get_by_id(&id) {
@@ -607,4 +629,32 @@ fn a_launch_failure_puts_the_item_back_and_is_reported() {
     f.host.launch_fails.set(false);
     assert_eq!(f.tick().started.len(), 1);
     assert_eq!(f.runner().last_error, None);
+}
+
+#[test]
+fn heartbeat_advances_between_starts_within_one_tick() {
+    let mut f = Fixture::new(2);
+    f.config.queue.max_concurrent = 2;
+    f.host.worktree_secs.set(100);
+
+    let report = f.tick();
+    assert_eq!(report.started.len(), 2);
+    let seen = f.host.heartbeats_seen.borrow();
+    assert_eq!(seen.len(), 2);
+    let first = DateTime::parse_from_rfc3339(seen[0].as_deref().unwrap()).unwrap();
+    let second = DateTime::parse_from_rfc3339(seen[1].as_deref().unwrap()).unwrap();
+    assert_eq!((second - first).num_seconds(), 100);
+}
+
+#[test]
+fn claim_taken_mid_tick_stops_further_starts() {
+    let mut f = Fixture::new(2);
+    f.config.queue.max_concurrent = 2;
+    f.host.steal_claim.set(true);
+
+    let report = f.tick();
+    assert!(report.lost);
+    assert_eq!(report.started, vec![f.item(1).id]);
+    assert_eq!(f.launches(), 1);
+    assert_eq!(f.item(2).state, QueueState::Ready);
 }
