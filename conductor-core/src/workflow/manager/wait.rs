@@ -15,6 +15,12 @@
 //! rather than OR, because long agent steps legitimately emit no step events for a
 //! long time while the engine keeps refreshing its lease.
 //!
+//! [`evaluate`] classifies one snapshot. The wait loop reports a stall only after it
+//! has held for `stall_confirm` of monotonic (awake) time, and clears it when a later
+//! poll sees a renewal. A machine that slept comes back with a lease that is stale by
+//! the whole sleep, and the engine's refresh thread needs a moment to renew it; a
+//! single poll in that gap looked like a dead engine (#3504).
+//!
 //! ## Gates
 //!
 //! A wait also ends with [`WaitOutcome::GateWaiting`] when a step in the run or a
@@ -97,6 +103,9 @@ pub struct WaitOptions {
     pub timeout: Option<Duration>,
     /// A non-terminal run with no sign of life for this long is reported as stalled.
     pub stall_after: Duration,
+    /// A stall must hold this long, in time the host is awake, before the wait reports
+    /// it. Lets the engine renew its lease after the machine wakes from sleep (#3504).
+    pub stall_confirm: Duration,
     pub poll_interval: Duration,
     /// How often the progress callback fires while the run is still going.
     pub progress_interval: Duration,
@@ -114,11 +123,17 @@ fn engine_lease_ttl_secs() -> i64 {
         .max(1)
 }
 
+/// The engine's lease refresh interval. See [`engine_lease_ttl_secs`].
+fn engine_lease_refresh_interval() -> Duration {
+    runkon_flow::types::WorkflowExecConfig::default().lease_refresh_interval
+}
+
 impl Default for WaitOptions {
     fn default() -> Self {
         Self {
             timeout: None,
             stall_after: Duration::from_secs(engine_lease_ttl_secs() as u64 * 2),
+            stall_confirm: engine_lease_refresh_interval() * 2 + Duration::from_secs(5),
             poll_interval: DEFAULT_POLL_INTERVAL,
             progress_interval: DEFAULT_PROGRESS_INTERVAL,
             through_gates: false,
@@ -624,9 +639,24 @@ pub fn wait_for_workflow_run_with_progress(
 ) -> Result<WaitSummary> {
     let started = Instant::now();
     let mut last_progress = Instant::now();
+    // `Instant` doesn't advance while the host sleeps, so the confirmation window only
+    // counts time the engine could have renewed its lease.
+    let mut stall_seen: Option<Instant> = None;
     loop {
-        if let Some(summary) = evaluate(conn, run_id, opts, started)? {
-            return Ok(summary);
+        match evaluate(conn, run_id, opts, started)? {
+            Some(summary) if summary.outcome == WaitOutcome::Stalled => {
+                let since = *stall_seen.get_or_insert_with(|| {
+                    tracing::debug!("wait {run_id}: stall seen, confirming");
+                    Instant::now()
+                });
+                // Prefer Stalled over a timeout that passes on the same iteration:
+                // it is the more informative answer.
+                if since.elapsed() >= opts.stall_confirm {
+                    return Ok(summary);
+                }
+            }
+            Some(summary) => return Ok(summary),
+            None => stall_seen = None,
         }
         if let Some(timeout) = opts.timeout {
             if started.elapsed() >= timeout {
@@ -834,6 +864,7 @@ mod tests {
         WaitOptions {
             timeout: None,
             stall_after: Duration::from_secs(60),
+            stall_confirm: Duration::ZERO,
             poll_interval: Duration::ZERO,
             progress_interval: DEFAULT_PROGRESS_INTERVAL,
             through_gates: false,
@@ -973,6 +1004,70 @@ mod tests {
         let s = wait_for_workflow_run(&conn, "r", &o).unwrap();
         assert_eq!(s.outcome, WaitOutcome::Timeout);
         assert_eq!(s.outcome.exit_code(), 2);
+    }
+
+    /// The #3504 wake case: the lease was last renewed ~600 s ago (the machine slept), and
+    /// the engine renews it right after the first poll. Before the confirmation window the
+    /// first poll returned `Stalled`; now the run is still going when the timeout passes.
+    #[test]
+    fn wake_from_sleep_does_not_report_stall_when_lease_is_renewed() {
+        let conn = setup();
+        insert_run(
+            &conn,
+            "r",
+            None,
+            "running",
+            Some("-570 seconds"),
+            "-10 minutes",
+        );
+        let o = WaitOptions {
+            timeout: Some(Duration::from_millis(600)),
+            stall_confirm: Duration::from_millis(300),
+            progress_interval: Duration::ZERO,
+            poll_interval: Duration::from_millis(10),
+            ..opts()
+        };
+        let s = wait_for_workflow_run_with_progress(&conn, "r", &o, &mut |_| {
+            conn.execute(
+                "UPDATE workflow_runs SET lease_until = datetime('now', '+30 seconds')",
+                [],
+            )
+            .unwrap();
+        })
+        .unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn stall_that_persists_is_reported_after_confirm_window() {
+        let conn = setup();
+        insert_run(
+            &conn,
+            "r",
+            None,
+            "running",
+            Some("-570 seconds"),
+            "-10 minutes",
+        );
+        let confirm = Duration::from_millis(100);
+        let o = WaitOptions {
+            timeout: Some(Duration::from_secs(5)),
+            stall_confirm: confirm,
+            poll_interval: Duration::from_millis(10),
+            ..opts()
+        };
+        let started = Instant::now();
+        let s = wait_for_workflow_run(&conn, "r", &o).unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Stalled);
+        assert!(started.elapsed() >= confirm);
+        assert!(s.stall_reason.is_some());
+    }
+
+    #[test]
+    fn default_stall_confirm_exceeds_lease_refresh_interval() {
+        let d = WaitOptions::default();
+        assert!(d.stall_confirm > engine_lease_refresh_interval());
+        assert!(d.stall_confirm < d.stall_after);
     }
 
     #[test]
