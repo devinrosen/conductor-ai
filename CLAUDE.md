@@ -114,7 +114,7 @@ SQLite at `~/.conductor/conductor.db` with WAL mode, foreign keys on, 5s busy ti
 - **Tickets:** `tickets`, `ticket_labels`, `ticket_dependencies`
 - **Agent runs:** `agent_runs`, `agent_run_events`, `agent_created_issues`, `conversations`
 - **Workflows:** `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`
-- **Queue:** `queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`)
+- **Queue:** `queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`), `queue_runner` (one row: the runner's PID, heartbeat, stop request, admission hold and last error)
 - **Misc:** `notification_log`, `push_subscriptions`, `usage_readings`
 
 **Schema compatibility:** a binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, web and the `conductor` that workflow script steps call. Upgrade them together (see **Releases and milestones**), and never run a new-migration branch's build against the real home.

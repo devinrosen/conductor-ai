@@ -417,6 +417,9 @@ pub struct Config {
     /// `[usage]`: probing Claude's usage windows when the latest reading is stale (#3490).
     #[serde(default)]
     pub usage: UsageConfig,
+    /// `[queue]`: the milestone queue runner (#3495).
+    #[serde(default)]
+    pub queue: QueueConfig,
     /// Named runtime configurations for non-Claude agent runtimes (RFC 007).
     /// The built-in "claude" runtime does not require an entry here.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -440,6 +443,41 @@ pub struct RepoUserSettings {
     /// `.conductor/config.toml`. Off unless set here.
     #[serde(default)]
     pub trust_hooks: bool,
+}
+
+/// `[queue]`: the milestone queue runner (#3495).
+///
+/// ```toml
+/// [queue]
+/// max_concurrent = 1
+/// poll_secs = 10
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConfig {
+    /// Most queue items running at once. A run waiting at a human gate doesn't count. `0`
+    /// is treated as `1`.
+    #[serde(default = "default_queue_max_concurrent")]
+    pub max_concurrent: u32,
+    /// Seconds between the runner's polls.
+    #[serde(default = "default_queue_poll_secs")]
+    pub poll_secs: u64,
+}
+
+fn default_queue_max_concurrent() -> u32 {
+    1
+}
+
+fn default_queue_poll_secs() -> u64 {
+    10
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: default_queue_max_concurrent(),
+            poll_secs: default_queue_poll_secs(),
+        }
+    }
 }
 
 /// `[usage]`: automatic probing for `conductor usage`.

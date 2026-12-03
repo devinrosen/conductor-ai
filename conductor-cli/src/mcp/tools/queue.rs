@@ -1,3 +1,4 @@
+use conductor_core::queue::runner;
 use conductor_core::queue::{self, AddSource, GhMergeLookup, MergeLookup};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
@@ -12,11 +13,41 @@ pub(super) fn tool_queue_status(conductor: &Conductor) -> CallToolResult {
 /// Refresh readiness through `lookup` and return the status JSON `conductor queue status
 /// --json` prints.
 fn queue_status(conductor: &Conductor, lookup: &dyn MergeLookup) -> CallToolResult {
-    match queue::refresh(&conductor.conn, &conductor.config, lookup) {
-        Ok(entries) => match serde_json::to_string_pretty(&queue::status_json(&entries)) {
-            Ok(json) => tool_ok(json),
-            Err(e) => tool_err(e),
+    let entries = match queue::refresh(&conductor.conn, &conductor.config, lookup) {
+        Ok(entries) => entries,
+        Err(e) => return tool_err(e),
+    };
+    let runner = match runner::runner_status(&conductor.conn, &conductor.config) {
+        Ok(r) => r,
+        Err(e) => return tool_err(e),
+    };
+    match serde_json::to_string_pretty(&queue::status_json(&entries, &runner)) {
+        Ok(json) => tool_ok(json),
+        Err(e) => tool_err(e),
+    }
+}
+
+/// Start the detached queue runner, or report the live one (and cancel its pending stop).
+pub(super) fn tool_queue_run(conductor: &Conductor) -> CallToolResult {
+    use crate::queue_host::start_runner;
+
+    let exe = match crate::background::launch::run_exe() {
+        Ok(exe) => exe,
+        Err(e) => return tool_err(format!("{e:#}")),
+    };
+    match start_runner(&conductor.conn, &conductor.config, &exe) {
+        Ok(outcome) => match outcome.describe() {
+            (message, false) => tool_ok(message),
+            (message, true) => tool_err(message),
         },
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
+/// Ask the live queue runner to stop starting items and exit; started runs keep going.
+pub(super) fn tool_queue_stop(conductor: &Conductor) -> CallToolResult {
+    match runner::request_stop(&conductor.conn, &conductor.config) {
+        Ok(stopped) => tool_ok(crate::queue_host::stop_message(stopped)),
         Err(e) => tool_err(e),
     }
 }
@@ -207,5 +238,35 @@ mod tests {
         let (_f, c) = make_test_conductor();
         let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
         assert_eq!(status["items"].as_array().unwrap().len(), 0);
+        assert_eq!(status["runner"]["running"], false);
+    }
+
+    #[test]
+    fn stop_reaches_a_live_runner_and_says_so_when_there_is_none() {
+        let (_f, c) = make_test_conductor();
+        assert!(text(&tool_queue_stop(&c)).contains("No queue runner is running"));
+
+        // A runner claimed by this (live) process with a fresh heartbeat.
+        c.conn
+            .execute(
+                "INSERT INTO queue_runner (id, pid, started_at, heartbeat_at) \
+                 VALUES (1, ?1, ?2, ?2)",
+                rusqlite::params![
+                    i64::from(std::process::id()),
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        assert_eq!(status["runner"]["running"], true);
+        assert_eq!(status["runner"]["pid"], std::process::id());
+
+        let stopped = text(&tool_queue_stop(&c));
+        assert!(
+            stopped.contains(&std::process::id().to_string()),
+            "{stopped}"
+        );
+        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        assert!(status["runner"]["stop_requested_at"].is_string());
     }
 }

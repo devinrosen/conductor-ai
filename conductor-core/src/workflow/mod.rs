@@ -135,9 +135,9 @@ pub use manager::steps::{
     update_step_child_run_id, update_step_status, update_step_status_full,
 };
 pub use manager::wait::{
-    format_wait_progress, format_wait_summary, wait_for_workflow_run,
-    wait_for_workflow_run_with_progress, WaitGateSummary, WaitOptions, WaitOutcome, WaitProgress,
-    WaitStepSummary, WaitSummary,
+    classify_run, format_wait_progress, format_wait_summary, wait_for_workflow_run,
+    wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
+    WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub use manager::InvalidWorkflowEntry;
 pub use output::{parse_flow_output, FlowOutput};

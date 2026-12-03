@@ -260,6 +260,16 @@ pub enum QueueCommands {
         #[arg(long)]
         after: Option<String>,
     },
+    /// Start the queue runner: one detached process per machine that starts ready items
+    /// (up to `[queue] max_concurrent` at a time), watches their runs and moves each item
+    /// along. Reports the runner already running, and cancels its pending stop
+    Run {
+        /// Run the loop in this process instead of starting a detached one
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Ask the queue runner to stop starting items and exit. Runs already started keep going
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -971,5 +981,27 @@ mod tests {
             create_issue_milestone(&["--milestone", "0.20.0"]),
             Some("0.20.0".to_string())
         );
+    }
+
+    fn queue_command(argv: &[&str]) -> QueueCommands {
+        let mut full = vec!["conductor", "queue"];
+        full.extend_from_slice(argv);
+        match Cli::try_parse_from(full).unwrap().command {
+            Commands::Queue { command } => command,
+            _ => panic!("expected a queue command"),
+        }
+    }
+
+    #[test]
+    fn test_queue_run_and_stop_parse() {
+        assert!(matches!(
+            queue_command(&["run"]),
+            QueueCommands::Run { foreground: false }
+        ));
+        assert!(matches!(
+            queue_command(&["run", "--foreground"]),
+            QueueCommands::Run { foreground: true }
+        ));
+        assert!(matches!(queue_command(&["stop"]), QueueCommands::Stop));
     }
 }
