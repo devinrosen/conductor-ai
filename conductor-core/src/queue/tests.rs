@@ -889,6 +889,7 @@ fn merge_run_and_sign_off_round_trip_and_show_in_status_json() {
     assert_eq!(json["items"][0]["sign_off"], "given");
 
     // The run's deletion clears the link instead of failing.
+    f.conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     f.conn
         .execute("DELETE FROM workflow_runs WHERE id = 'mrun'", [])
         .unwrap();

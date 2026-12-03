@@ -35,6 +35,9 @@ impl MergeLookup for NoLookup {
     }
 }
 
+/// One `notify_parked` call: label, reason, sign-off needed, PR number.
+type ParkedCall = (String, String, bool, Option<i64>);
+
 struct FakeHost {
     now: Cell<DateTime<Utc>>,
     /// Pids `pid_alive` reports as running.
@@ -44,7 +47,7 @@ struct FakeHost {
     /// Each `verify-and-merge` launch: the item's id and the inputs passed.
     merge_launches: RefCell<Vec<(String, HashMap<String, String>)>>,
     /// Each `notify_parked` call: label, reason, sign-off needed, PR number.
-    parked: RefCell<Vec<(String, String, bool, Option<i64>)>>,
+    parked: RefCell<Vec<ParkedCall>>,
     /// The workflow names `admit` was asked about.
     admitted_workflows: RefCell<Vec<String>>,
     admit_calls: Cell<u32>,
