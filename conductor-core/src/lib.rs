@@ -47,6 +47,7 @@ pub mod hooks;
 pub mod infer;
 pub mod issue_source;
 pub mod jira_acli;
+pub mod keep_awake;
 pub mod models;
 pub mod notify;
 pub mod process_registry;
