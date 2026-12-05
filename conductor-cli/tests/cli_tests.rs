@@ -18,10 +18,13 @@ fn repo_list_empty() {
 #[test]
 fn repo_register_and_list() {
     let dir = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
 
-    // Register a repo using a fake remote URL
+    // Register a repo using a fake remote URL and an existing checkout dir
     conductor_cmd(dir.path())
         .args(["repo", "register", "https://github.com/example/myrepo.git"])
+        .arg("--local-path")
+        .arg(checkout.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("myrepo"));
@@ -32,6 +35,91 @@ fn repo_register_and_list() {
         .assert()
         .success()
         .stdout(predicate::str::contains("myrepo"));
+}
+
+fn repo_list_is_empty(home: &std::path::Path) {
+    conductor_cmd(home)
+        .args(["repo", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No repos registered"));
+}
+
+#[test]
+fn repo_register_checkout_path_uses_it_as_local_path() {
+    let home = tempfile::tempdir().unwrap();
+    let co = tempfile::tempdir().unwrap();
+    conductor_core::test_helpers::checkout_with_origin(
+        co.path(),
+        "https://github.com/example/qtest.git",
+    );
+    let canon = std::fs::canonicalize(co.path()).unwrap();
+    conductor_cmd(home.path())
+        .args(["repo", "register"])
+        .arg(co.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("qtest"))
+        .stdout(predicate::str::contains(
+            "https://github.com/example/qtest.git",
+        ))
+        .stdout(predicate::str::contains(
+            canon.to_string_lossy().to_string(),
+        ));
+}
+
+#[test]
+fn repo_register_checkout_without_origin_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let co = tempfile::tempdir().unwrap();
+    conductor_core::test_helpers::git_fixture(co.path(), &["init", "-q"]);
+    conductor_cmd(home.path())
+        .args(["repo", "register"])
+        .arg(co.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--local-path"));
+    repo_list_is_empty(home.path());
+}
+
+#[test]
+fn repo_register_url_clones_into_derived_path() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let bare = conductor_core::test_helpers::bare_remote_with_commit(src.path(), "proj");
+    conductor_cmd(home.path())
+        .args(["repo", "register"])
+        .arg(&bare)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("proj"));
+    assert!(home.path().join("workspaces/proj/main/.git").exists());
+}
+
+#[test]
+fn repo_register_unreachable_url_records_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let missing = src.path().join("nope.git");
+    conductor_cmd(home.path())
+        .args(["repo", "register"])
+        .arg(&missing)
+        .assert()
+        .failure();
+    repo_list_is_empty(home.path());
+}
+
+#[test]
+fn repo_register_missing_local_path_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    conductor_cmd(home.path())
+        .args(["repo", "register", "https://github.com/example/myrepo.git"])
+        .arg("--local-path")
+        .arg(src.path().join("absent"))
+        .assert()
+        .failure();
+    repo_list_is_empty(home.path());
 }
 
 #[test]
@@ -2287,8 +2375,11 @@ fn tickets_sync_records_and_replaces_github_dependency_edges() {
         String::from_utf8(out.stdout).unwrap()
     };
 
+    let checkout = tempfile::tempdir().unwrap();
     cmd()
         .args(["repo", "register", "https://github.com/example/myrepo.git"])
+        .arg("--local-path")
+        .arg(checkout.path())
         .assert()
         .success();
 

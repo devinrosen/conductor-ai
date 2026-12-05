@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::github;
 use conductor_core::issue_source::IssueSourceManager;
-use conductor_core::repo::{derive_local_path, derive_slug_from_url, RepoManager};
+use conductor_core::repo::RepoManager;
 use conductor_core::ticket_source::TicketSource;
 
 use crate::commands::{RepoCommands, SourceCommands};
@@ -17,13 +17,18 @@ pub fn handle_repo(command: RepoCommands, conn: &Connection, config: &Config) ->
             local_path,
             workspace,
         } => {
-            let slug = slug.unwrap_or_else(|| derive_slug_from_url(&remote_url));
-
-            let local = local_path.unwrap_or_else(|| derive_local_path(config, &slug));
-
             let mgr = RepoManager::new(conn, config);
-            let repo = mgr.register(&slug, &local, &remote_url, workspace.as_deref())?;
-            println!("Registered repo: {} ({})", repo.slug, repo.remote_url);
+            let repo = mgr.register_checked(
+                slug.as_deref(),
+                &remote_url,
+                local_path.as_deref(),
+                workspace.as_deref(),
+                |url, path| eprintln!("Cloning {url} into {path}…"),
+            )?;
+            println!(
+                "Registered repo: {} ({}) at {}",
+                repo.slug, repo.remote_url, repo.local_path
+            );
         }
         RepoCommands::List => {
             let mgr = RepoManager::new(conn, config);
