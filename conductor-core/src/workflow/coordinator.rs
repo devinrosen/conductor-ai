@@ -598,6 +598,30 @@ fn cancel_smoke_driver(agent_mgr: &AgentManager, parent_run_id: &str, reason: &s
     }
 }
 
+/// The reason to record on the driving agent run when the engine cancelled the run,
+/// read from [`runkon_flow::RunCancellationCause`]. `None` when there is no cause, or
+/// when the lease was lost: the run's new owner decides its fate, so this host must
+/// not record a cancel.
+fn cancellation_reason_text(
+    result: &WorkflowResult,
+    workflow_name: &str,
+) -> Option<String> {
+    use runkon_flow::cancellation_reason::CancellationReason as R;
+    let cause = result
+        .extensions
+        .get::<runkon_flow::RunCancellationCause>()?;
+    let text = match &cause.reason {
+        R::LeaseLost => return None,
+        R::UserRequested(Some(msg)) => msg.clone(),
+        R::UserRequested(None) => format!("Workflow '{workflow_name}' cancelled"),
+        R::Timeout => format!("Workflow '{workflow_name}' cancelled: timed out"),
+        R::FailFast => format!("Workflow '{workflow_name}' cancelled: fail-fast"),
+        R::ParentCancelled => format!("Workflow '{workflow_name}' cancelled: parent cancelled"),
+        R::EngineShutdown => format!("Workflow '{workflow_name}' cancelled: engine shutdown"),
+    };
+    Some(text)
+}
+
 /// Build a [`runkon_flow::FlowEngine`] with all gate resolvers registered.
 #[allow(clippy::too_many_arguments)]
 fn build_flow_engine(
@@ -1223,6 +1247,12 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         } else if let Some(point) = &smoke_stop {
             // A smoke stopped on purpose: the run didn't fail.
             cancel_smoke_driver(&agent_mgr, &parent_run_id, &point.reason());
+        } else if let Some(reason) = cancellation_reason_text(&rk_result, &workflow.name) {
+            // The engine cancelled the run (user cancel, timeout, ...): the driving
+            // agent run is cancelled, not failed.
+            if let Err(e) = agent_mgr.update_run_cancelled_with_reason(&parent_run_id, &reason) {
+                tracing::warn!("Failed to mark parent run {parent_run_id} cancelled: {e}");
+            }
         } else if let Err(e) = agent_mgr.update_run_failed(
             &parent_run_id,
             &format!("Workflow '{}' failed", workflow.name),
@@ -1857,6 +1887,39 @@ pub(crate) fn gate_test_def(gate_type: &str, extra: &str) -> runkon_flow::dsl::W
 
 #[cfg(test)]
 mod tests {
+    fn result_with_cause(
+        reason: Option<runkon_flow::cancellation_reason::CancellationReason>,
+    ) -> super::WorkflowResult {
+        let mut extensions = runkon_flow::Extensions::default();
+        if let Some(reason) = reason {
+            extensions.insert(runkon_flow::RunCancellationCause { reason });
+        }
+        super::WorkflowResult {
+            workflow_run_id: "r".into(),
+            workflow_name: "w".into(),
+            all_succeeded: false,
+            total_duration_ms: 0,
+            extensions,
+        }
+    }
+
+    #[test]
+    fn cancellation_reason_text_reads_the_cause() {
+        use runkon_flow::cancellation_reason::CancellationReason as R;
+        let text = |r| super::cancellation_reason_text(&result_with_cause(r), "w");
+        assert_eq!(
+            text(Some(R::UserRequested(Some("stop".into())))).as_deref(),
+            Some("stop")
+        );
+        assert_eq!(
+            text(Some(R::UserRequested(None))).as_deref(),
+            Some("Workflow 'w' cancelled")
+        );
+        assert!(text(Some(R::Timeout)).is_some());
+        assert_eq!(text(Some(R::LeaseLost)), None);
+        assert_eq!(text(None), None);
+    }
+
     #[test]
     fn map_engine_error_distinguishes_lease_lost_from_cancel() {
         use runkon_flow::cancellation_reason::CancellationReason;
