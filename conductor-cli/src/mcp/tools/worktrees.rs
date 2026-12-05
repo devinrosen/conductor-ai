@@ -192,9 +192,13 @@ pub(super) fn tool_create_worktree(
     ) {
         Ok((wt, warnings)) => {
             let mut msg = format!(
-                "Worktree created.\nslug: {}\nbranch: {}\npath: {}\n",
-                wt.slug, wt.branch, wt.path
+                "Worktree created.\nslug: {}\nbranch: {}\n",
+                wt.slug, wt.branch
             );
+            if let Some(base) = wt.base_branch.as_deref().filter(|b| !b.is_empty()) {
+                msg.push_str(&format!("base: {base}\n"));
+            }
+            msg.push_str(&format!("path: {}\n", wt.path));
             for w in warnings {
                 msg.push_str(&format!("warning: {w}\n"));
             }
