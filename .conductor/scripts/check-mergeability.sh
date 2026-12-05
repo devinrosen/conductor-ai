@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=lib-gh-retry.sh
+source "$(dirname "$0")/lib-gh-retry.sh"
+
 max_attempts=3
+delay="${CHECK_MERGEABILITY_DELAY:-5}"
 attempt=0
+mergeable=UNKNOWN
+merge_state=UNKNOWN
 
 while [ $attempt -lt $max_attempts ]; do
-  json=$(gh pr view --json mergeable,mergeStateStatus 2>/dev/null || echo "")
+  # A failed lookup (auth, network, no PR) fails the step with gh's own error.
+  # It must not read as an empty, mergeable PR (#3537).
+  json=$(gh_retry gh pr view --json mergeable,mergeStateStatus)
   mergeable=$(echo "$json" | jq -r '.mergeable // "UNKNOWN"')
   merge_state=$(echo "$json" | jq -r '.mergeStateStatus // "UNKNOWN"')
 
@@ -15,22 +23,25 @@ while [ $attempt -lt $max_attempts ]; do
 
   attempt=$((attempt + 1))
   if [ $attempt -lt $max_attempts ]; then
-    sleep 5
+    sleep "$delay"
   fi
 done
 
 if [ "$mergeable" = "CONFLICTING" ]; then
-  cat <<EOF
-<<<FLOW_OUTPUT>>>
-{"markers": ["has_conflicts"], "context": "PR is CONFLICTING (mergeStateStatus: $merge_state) — rebase needed"}
-<<<END_FLOW_OUTPUT>>>
-EOF
+  context="PR is CONFLICTING (mergeStateStatus: $merge_state) — rebase needed"
+  markers='["has_conflicts"]'
+elif [ "$mergeable" = "UNKNOWN" ]; then
+  # Deliberate skip: every lookup succeeded, but GitHub was still computing
+  # mergeability. Failing here would break rebase-worktree for a transient
+  # state, so report no rebase needed and say the result is unconfirmed.
+  context="mergeability UNKNOWN after $max_attempts lookups (mergeStateStatus: $merge_state) — treating as no rebase needed"
+  markers='[]'
 else
-  cat <<EOF
-<<<FLOW_OUTPUT>>>
-{"markers": [], "context": "PR is mergeable (mergeStateStatus: $merge_state) — no rebase needed"}
-<<<END_FLOW_OUTPUT>>>
-EOF
+  context="PR is mergeable (mergeStateStatus: $merge_state) — no rebase needed"
+  markers='[]'
 fi
 
+output=$(jq -n --argjson markers "$markers" --arg context "$context" \
+  '{"markers": $markers, "context": $context}')
+printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$output"
 exit 0
