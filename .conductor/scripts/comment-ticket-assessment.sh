@@ -63,21 +63,21 @@ if check_marker "should_close"; then
   LABEL_COLOR="d93f0b"
   LABEL_DESC="Ticket is invalid, resolved, or no longer actionable"
   MARKERS='["should_close"]'
-  printf '## ⚠️ Pending Close\n\n%s\n' "$PRIOR_CONTENT" > "$tmp"
+  printf '<!-- conductor:assessment -->\n## ⚠️ Pending Close\n\n%s\n' "$PRIOR_CONTENT" > "$tmp"
 elif check_marker "has_open_questions"; then
   VERDICT="NOT_READY"
   LABEL="needs-work"
   LABEL_COLOR="e4e669"
   LABEL_DESC="Ticket requires clarification before implementation"
   MARKERS='["has_open_questions"]'
-  printf '## ❓ Open Questions\n\nThe following questions or issues must be resolved before this ticket can be handed off to an autonomous agent:\n\n%s\n' "$PRIOR_CONTENT" > "$tmp"
+  printf '<!-- conductor:assessment -->\n## ❓ Open Questions\n\nThe following questions or issues must be resolved before this ticket can be handed off to an autonomous agent:\n\n%s\n' "$PRIOR_CONTENT" > "$tmp"
 elif check_marker "ticket_ready"; then
   VERDICT="READY"
   LABEL="qualified"
   LABEL_COLOR="0075ca"
   LABEL_DESC="Ticket is ready for autonomous implementation"
   MARKERS='["ticket_ready"]'
-  printf '## ✅ Ready for Implementation\n\n%s\n' "$PRIOR_CONTENT" > "$tmp"
+  printf '<!-- conductor:assessment -->\n## ✅ Ready for Implementation\n\n%s\n' "$PRIOR_CONTENT" > "$tmp"
 else
   # Deliberate skip: the input is valid, the assess agent just gave no verdict.
   # Failing here would fail every qualify-all-tickets fan-out item over it.
@@ -86,19 +86,56 @@ else
   exit 0
 fi
 
-# Post comment using --body-file to safely handle multi-line content
-gh issue comment "$ISSUE_NUMBER" --repo "$OWNER/$REPO" --body-file "$tmp"
+# One assessment comment per ticket, found by a hidden marker: a resume or a
+# re-run edits it instead of posting a duplicate (#3538). Only a trusted
+# author's comment counts, since a match is edited.
+# shellcheck source=lib-gh-retry.sh
+source "$(dirname "$0")/lib-gh-retry.sh"
+# shellcheck source=lib-trusted-review.sh
+source "$(dirname "$0")/lib-trusted-review.sh"
+
+err=$(mktemp)
+trap 'rm -f "$tmp" "$err"' EXIT
+if ! comments=$(gh_retry gh api --paginate "repos/$OWNER/$REPO/issues/$ISSUE_NUMBER/comments" 2>"$err"); then
+  echo "ERROR: could not list the comments of issue #${ISSUE_NUMBER}" >&2
+  cat "$err" >&2
+  exit 1
+fi
+JQ_PROG="$(trusted_author_jq)"' [add // [] | .[] | select(trusted_author($bots) and ((.body // "") | contains("<!-- conductor:assessment -->")))] | last // empty'
+if ! found=$(printf '%s\n' "$comments" | jq -s -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$JQ_PROG" 2>"$err"); then
+  echo "ERROR: could not read the comments of issue #${ISSUE_NUMBER}" >&2
+  cat "$err" >&2
+  exit 1
+fi
+
+ACTION="Posted"
+if [ -z "$found" ]; then
+  # Post comment using --body-file to safely handle multi-line content
+  gh issue comment "$ISSUE_NUMBER" --repo "$OWNER/$REPO" --body-file "$tmp"
+else
+  existing_id=$(printf '%s' "$found" | jq -r '.id')
+  existing_body=$(printf '%s' "$found" | jq -r '.body // ""')
+  new_body=$(cat "$tmp")
+  # $(...) trims trailing newlines on both sides.
+  if [ "$existing_body" = "$new_body" ]; then
+    echo "Assessment already posted on #${ISSUE_NUMBER}; not posting another." >&2
+    ACTION="Kept"
+  else
+    gh api -X PATCH "repos/$OWNER/$REPO/issues/comments/$existing_id" -F body=@"$tmp" > /dev/null
+    ACTION="Updated"
+  fi
+fi
 
 # shellcheck source=lib-labels.sh
 source "$(dirname "$0")/lib-labels.sh"
 apply_exclusive_label "$OWNER" "$REPO" "$ISSUE_NUMBER" "$LABEL" "$LABEL_COLOR" "$LABEL_DESC"
 
 if [ "$VERDICT" = "READY" ]; then
-  CONTEXT_MSG="Posted READY comment and applied 'qualified' label to ticket #${ISSUE_NUMBER}"
+  CONTEXT_MSG="${ACTION} READY comment and applied 'qualified' label to ticket #${ISSUE_NUMBER}"
 elif [ "$VERDICT" = "NOT_READY" ]; then
-  CONTEXT_MSG="Posted NOT READY comment and applied 'needs-work' label to ticket #${ISSUE_NUMBER}"
+  CONTEXT_MSG="${ACTION} NOT READY comment and applied 'needs-work' label to ticket #${ISSUE_NUMBER}"
 else
-  CONTEXT_MSG="Posted SHOULD CLOSE comment and applied 'pending-close' label to ticket #${ISSUE_NUMBER}"
+  CONTEXT_MSG="${ACTION} SHOULD CLOSE comment and applied 'pending-close' label to ticket #${ISSUE_NUMBER}"
 fi
 
 emit_output "$MARKERS" "$CONTEXT_MSG"

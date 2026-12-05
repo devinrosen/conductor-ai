@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+source "$(dirname "$0")/lib-gh-retry.sh"
+
 err_pr=$(mktemp)
 err_auto=$(mktemp)
 err_merge=$(mktemp)
@@ -52,7 +54,11 @@ echo "Merged PR #${PR_NUMBER}"
 # Close linked issue if TICKET_NUMBER was provided and is a valid number
 if [ -n "${TICKET_NUMBER:-}" ] && [[ "${TICKET_NUMBER}" =~ ^#?[0-9]+$ ]]; then
   ISSUE_NUMBER="${TICKET_NUMBER#\#}"
-  if ! gh issue close "${ISSUE_NUMBER}"; then
+  # Resuming after the close or the comment must not repeat either (#3538).
+  issue_state=$(gh issue view "${ISSUE_NUMBER}" --json state -q .state 2>/dev/null || true)
+  if [ "${issue_state}" = "CLOSED" ]; then
+    echo "Issue #${ISSUE_NUMBER} already closed"
+  elif ! gh issue close "${ISSUE_NUMBER}"; then
     # An issue that is already closed (for example by close-linked-issues.yml)
     # counts as done, whatever this gh version's exit status for it.
     issue_state=$(gh issue view "${ISSUE_NUMBER}" --json state -q .state 2>/dev/null || true)
@@ -61,7 +67,31 @@ if [ -n "${TICKET_NUMBER:-}" ] && [[ "${TICKET_NUMBER}" =~ ^#?[0-9]+$ ]]; then
       exit 1
     fi
   fi
-  if ! gh issue comment "${ISSUE_NUMBER}" --body "Closed by #${PR_NUMBER} (merged)."; then
+
+  if ! OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner 2>"$err_pr") || [ -z "${OWNER_REPO}" ]; then
+    echo "ERROR: PR #${PR_NUMBER} merged, but could not resolve the repository" >&2
+    cat "$err_pr" >&2
+    exit 1
+  fi
+  marker="<!-- conductor:closed-by:${PR_NUMBER} -->"
+  legacy="Closed by #${PR_NUMBER} (merged)."
+  if ! comments=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${ISSUE_NUMBER}/comments" 2>"$err_pr"); then
+    echo "ERROR: PR #${PR_NUMBER} merged, but could not list the comments of issue #${ISSUE_NUMBER}" >&2
+    cat "$err_pr" >&2
+    exit 1
+  fi
+  # The legacy text (no marker) counts, so a resume right after an upgrade doesn't duplicate.
+  if ! existing=$(printf '%s\n' "$comments" | jq -s --arg m "$marker" --arg l "$legacy" \
+      '[add // [] | .[] | (.body // "") as $b | select(($b | contains($m)) or ($b | gsub("^\\s+|\\s+$"; "")) == $l)] | length' 2>"$err_pr"); then
+    echo "ERROR: PR #${PR_NUMBER} merged, but could not read the comments of issue #${ISSUE_NUMBER}" >&2
+    cat "$err_pr" >&2
+    exit 1
+  fi
+  if [ "${existing}" -gt 0 ]; then
+    echo "Issue #${ISSUE_NUMBER} already has the closed-by comment; not posting another." >&2
+  elif ! gh issue comment "${ISSUE_NUMBER}" --body "${legacy}
+
+${marker}"; then
     echo "ERROR: PR #${PR_NUMBER} merged, but could not comment on issue #${ISSUE_NUMBER}" >&2
     exit 1
   fi
