@@ -51,7 +51,10 @@ pub fn hold(enabled: bool) -> KeepAwake {
     {
         match spawn_caffeinate(std::process::id()) {
             Ok(child) => {
-                tracing::debug!("holding idle-sleep assertion (caffeinate pid {})", child.id());
+                tracing::debug!(
+                    "holding idle-sleep assertion (caffeinate pid {})",
+                    child.id()
+                );
                 KeepAwake { child: Some(child) }
             }
             Err(e) => {
