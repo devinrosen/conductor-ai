@@ -48,6 +48,7 @@ never recurses into itself. The stub's `run` branch also answers the smoke call
 or a JSON fail object (`01TESTFAIL`) while a `fail_smoke` file exists.
 A `nextest` call with `-E` is a rerun of changed tests (#3485): the stub counts it in `rerun_count` and fails
 it when `flaky_on` holds that number (naming the test in `flaky_name`).
+A `pass_nextest` file is the output of a passing (non-rerun) nextest call, for the leaky-test cases (#3535); `fail_nextest` is the failing one.
 
 `test-smoke-workflows.sh` covers `smoke-workflows.sh` (changed-file and caller detection (transitive) with
 `SMOKE_DETECT_ONLY=1`; result classification with a stub `conductor` set through `SMOKE_CONDUCTOR`, driven by
