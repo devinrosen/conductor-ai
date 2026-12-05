@@ -2424,3 +2424,65 @@ fn tickets_sync_records_and_replaces_github_dependency_edges() {
         "{shown}"
     );
 }
+
+fn git_fixture(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+fn write_fixture(root: &std::path::Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+#[test]
+fn pipeline_drift_exit_status_and_json() {
+    let home = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    git_fixture(base.path(), &["init", "-q", "-b", "main"]);
+    write_fixture(base.path(), ".conductor/scripts/a.sh", "echo a\n");
+    write_fixture(base.path(), ".conductor/workflows/t.wf", "one\n");
+    git_fixture(base.path(), &["add", "-A"]);
+    git_fixture(base.path(), &["commit", "-q", "-m", "base"]);
+    git_fixture(base.path(), &["tag", "v9.9.9"]);
+
+    let repo = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q", "-b", "main"]);
+    write_fixture(repo.path(), ".conductor/scripts/a.sh", "echo a\n");
+    write_fixture(repo.path(), ".conductor/workflows/t.wf", "one\ntwo\n");
+    write_fixture(repo.path(), ".conductor/prompts/mine.md", "mine\n");
+
+    let out = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .env("CONDUCTOR_PIPELINE_BASE_URL", base.path())
+        .args(["pipeline", "drift", "--base", "v9.9.9", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["unchanged"], serde_json::json!(["scripts/a.sh"]));
+    assert_eq!(v["overrides"][0]["path"], "workflows/t.wf");
+    assert_eq!(v["overrides"][0]["added"], 1);
+    assert_eq!(v["repo_only"], serde_json::json!(["prompts/mine.md"]));
+    assert_eq!(v["missing"], serde_json::json!([]));
+    assert_eq!(v["drift"], true);
+
+    // Identical tree: exit 0.
+    write_fixture(repo.path(), ".conductor/workflows/t.wf", "one\n");
+    conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .env("CONDUCTOR_PIPELINE_BASE_URL", base.path())
+        .args(["pipeline", "drift", "--base", "v9.9.9"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 repo-only"));
+}

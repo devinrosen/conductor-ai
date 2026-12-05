@@ -10,6 +10,7 @@ use crate::mcp::helpers::{check_unknown_args, schema, schema_typed, tool_err};
 mod agents;
 mod gates;
 mod issues;
+mod pipeline;
 mod prs;
 mod queue;
 mod repos;
@@ -85,6 +86,8 @@ const OTHER_TOOLS: &[&str] = &[
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
+    // Shells out to git, and may clone or fetch conductor-ai over the network.
+    "conductor_pipeline_drift",
 ];
 
 pub(super) fn is_read_only(name: &str) -> bool {
@@ -881,6 +884,23 @@ fn all_tools() -> Vec<Tool> {
             ]),
         ),
         Tool::new(
+            "conductor_pipeline_drift",
+            "Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests) \
+             with conductor-ai's at a git ref. Returns the same JSON as \
+             `conductor pipeline drift --json`: unchanged copies, overrides (lines added and \
+             removed), missing and repo-only files, and `drift` (true when there are overrides \
+             or missing files). The first use without a registered conductor-ai checkout clones \
+             it over the network.",
+            schema(&[
+                ("repo", "Repo slug (e.g. my-repo)", true),
+                (
+                    "base",
+                    "conductor-ai git ref to compare with (default: the installed version's tag, vX.Y.Z)",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_register_repo",
             "Register a repo with conductor. The slug is derived from the remote URL \
              (e.g. 'https://github.com/acme/my-repo' → slug 'my-repo'). \
@@ -1055,6 +1075,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_review" => runs::tool_get_review(conductor, args),
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),
+        "conductor_pipeline_drift" => pipeline::tool_pipeline_drift(conductor, args),
         "conductor_register_repo" => repos::tool_register_repo(conductor, args),
         "conductor_unregister_repo" => repos::tool_unregister_repo(conductor, args),
         "conductor_delete_ticket" => tickets::tool_delete_ticket(conductor, args),
