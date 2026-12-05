@@ -615,7 +615,7 @@ fn watch_item(
         if let Err(e) = record_pr_number(conn, config, host, item) {
             tracing::warn!("queue: PR number for {}: {e}", item.label());
         }
-        park_run(conn, config, host, item, run_id, reason, failed_step)?;
+        park_run(conn, config, host, item, Some(run_id), reason, failed_step)?;
         Ok(true)
     };
     let class = classify_run(conn, run_id)?;
@@ -874,14 +874,15 @@ fn park(
     Ok(())
 }
 
-/// Park an item whose run failed, was cancelled or couldn't be resumed. The item is read
+/// Park an item whose run failed, was cancelled, couldn't be resumed or couldn't start.
+/// `run_id` is `None` for a fresh start that failed before its run existed. The item is read
 /// afresh, so a PR number recorded just before shows in the notification.
 fn park_run(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
     item: &QueueItem,
-    run_id: &str,
+    run_id: Option<&str>,
     reason: &str,
     failed_step: Option<&str>,
 ) -> Result<()> {
@@ -895,37 +896,8 @@ fn park_run(
             reason,
             from: ParkedFrom::Run,
             sign_off_needed: false,
-            run_id: Some(run_id),
-            failed_step,
-        },
-    )
-}
-
-/// Park an item whose start failed before its run existed. The item is read afresh. A
-/// resume keeps its run id; a fresh start has none to report.
-fn park_start(
-    conn: &Connection,
-    config: &Config,
-    host: &dyn QueueHost,
-    item: &QueueItem,
-    reason: &str,
-) -> Result<()> {
-    let item = super::get_item(conn, &item.id)?;
-    let run_id = item
-        .resume_from_step
-        .as_ref()
-        .and(item.workflow_run_id.as_deref());
-    park(
-        conn,
-        config,
-        host,
-        &item,
-        &ParkSpec {
-            reason,
-            from: ParkedFrom::Run,
-            sign_off_needed: false,
             run_id,
-            failed_step: None,
+            failed_step,
         },
     )
 }
@@ -1205,10 +1177,20 @@ fn start_ready(
                 };
                 match reason {
                     Some(reason) => {
-                        state.start_failures.remove(&item.id);
-                        match park_start(conn, config, host, item, &reason) {
-                            Ok(()) => report.moved.push(item.id.clone()),
-                            Err(e) => note_error(report, format!("parking {}: {e}", item.label())),
+                        // A resume keeps its run id; a fresh start has none to report.
+                        let run_id = item
+                            .resume_from_step
+                            .as_ref()
+                            .and(item.workflow_run_id.as_deref());
+                        match park_run(conn, config, host, item, run_id, &reason, None) {
+                            Ok(()) => {
+                                state.start_failures.remove(&item.id);
+                                report.moved.push(item.id.clone());
+                            }
+                            Err(e) => note_error(
+                                report,
+                                format!("parking {} ({reason}): {e}", item.label()),
+                            ),
                         }
                     }
                     None => note_error(report, message),
@@ -1372,7 +1354,7 @@ fn resume_item(
     step: &str,
 ) -> std::result::Result<bool, StartError> {
     let park_run = |reason: &str| -> std::result::Result<bool, StartError> {
-        park_run(conn, config, host, item, run_id, reason, None)?;
+        park_run(conn, config, host, item, Some(run_id), reason, None)?;
         Ok(false)
     };
     let Some(run) = crate::workflow::get_workflow_run(conn, run_id)? else {
