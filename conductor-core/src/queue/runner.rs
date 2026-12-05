@@ -1256,10 +1256,9 @@ pub(super) fn start_failure_is_transient(e: &ConductorError) -> bool {
     use std::io::ErrorKind;
     match e {
         ConductorError::Database(_) | ConductorError::GhCli(_) | ConductorError::Git(_) => true,
-        ConductorError::Io(io) => !matches!(
-            io.kind(),
-            ErrorKind::NotFound | ErrorKind::PermissionDenied
-        ),
+        ConductorError::Io(io) => {
+            !matches!(io.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied)
+        }
         _ => false,
     }
 }
@@ -1331,11 +1330,9 @@ fn start_item(
 
     let admitted = admit_or_hold(conn, config, host, item, &item.workflow, &repo)?;
 
-    let worktree = host
-        .create_worktree(conn, config, item)
-        .map_err(|e| {
-            StartError::classified(format!("creating the worktree for {label}: {e}"), &e)
-        })?;
+    let worktree = host.create_worktree(conn, config, item).map_err(|e| {
+        StartError::classified(format!("creating the worktree for {label}: {e}"), &e)
+    })?;
     set_worktree(conn, &item.id, &worktree.id)?;
     // A retry starts over: the old run must not be re-watched if the runner dies before the
     // new one is recorded.

@@ -7,7 +7,8 @@ use rusqlite::{named_params, Connection};
 
 use super::runner::{
     claim, release, request_stop, run_loop, runner_status_with, tick, Claim, LaunchRequest,
-    LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MAX_START_FAILURES, MERGE_WORKFLOW,
+    LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MAX_START_FAILURES,
+    MERGE_WORKFLOW,
 };
 use super::*;
 use crate::test_helpers::{
@@ -767,7 +768,10 @@ impl Fixture {
                 [self.item(n).id],
             )
             .unwrap();
-        self.host.missing_workflows.borrow_mut().insert("nope".into());
+        self.host
+            .missing_workflows
+            .borrow_mut()
+            .insert("nope".into());
     }
 }
 
@@ -798,7 +802,10 @@ fn a_parked_start_failure_parks_its_dependents() {
     let two = f.item(2);
     assert_eq!(two.state, QueueState::Parked);
     assert_eq!(two.parked_from, Some(ParkedFrom::Dependency));
-    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#2".to_string()]);
+    assert_eq!(
+        f.host.park_details.borrow()[0].2,
+        vec!["alpha#2".to_string()]
+    );
 }
 
 #[test]
@@ -871,9 +878,14 @@ fn retry_requeues_an_item_parked_before_its_run_started() {
 fn start_failures_are_classified() {
     use super::runner::start_failure_is_transient as t;
     use std::io::{Error, ErrorKind};
-    assert!(t(&ConductorError::Database(rusqlite::Error::QueryReturnedNoRows)));
+    assert!(t(&ConductorError::Database(
+        rusqlite::Error::QueryReturnedNoRows
+    )));
     assert!(t(&ConductorError::Io(Error::new(ErrorKind::TimedOut, "x"))));
-    assert!(!t(&ConductorError::Io(Error::new(ErrorKind::NotFound, "x"))));
+    assert!(!t(&ConductorError::Io(Error::new(
+        ErrorKind::NotFound,
+        "x"
+    ))));
     assert!(!t(&ConductorError::Workflow("missing".into())));
     assert!(!t(&ConductorError::RepoNotFound { slug: "x".into() }));
 }
