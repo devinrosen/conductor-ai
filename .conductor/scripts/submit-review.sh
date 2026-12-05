@@ -268,7 +268,7 @@ ${MESSAGE}"
           echo "Applied labels ${MISSING_CSV} to #${ISSUE_NUMBER} after create dropped them"
         else
           echo "Warning: issue #${ISSUE_NUMBER} was created without labels [${MISSING_CSV}]: ${LABEL_ERR}" >&2
-          echo "         The reviewer identity likely lacks permission to label issues."
+          echo "         The reviewer identity likely lacks permission to label issues." >&2
         fi
       fi
     fi
