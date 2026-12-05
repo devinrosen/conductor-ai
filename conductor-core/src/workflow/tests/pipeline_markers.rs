@@ -70,6 +70,15 @@ fn rereview_runs(check: &str, sync: &str) -> bool {
         .map(|l| format!("{l}\n"))
         .collect();
     std::fs::write(wf_dir.join("rebase-worktree.wf"), child_src).unwrap();
+    // The engine checks every agent the workflow names before it starts, so
+    // resolve-conflicts must exist even though these stubs never reach it.
+    let agents = ws.path().join(".conductor/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("resolve-conflicts.md"),
+        "---\nrole: actor\n---\n\nStub: never called by these tests.\n",
+    )
+    .unwrap();
     let scripts = ws.path().join(".conductor/scripts");
     write_script(&scripts.join("check-mergeability.sh"), &emit(check));
     write_script(&scripts.join("sync-with-base.sh"), &emit(sync));
