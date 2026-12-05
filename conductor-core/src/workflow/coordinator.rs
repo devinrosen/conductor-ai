@@ -602,10 +602,7 @@ fn cancel_smoke_driver(agent_mgr: &AgentManager, parent_run_id: &str, reason: &s
 /// read from [`runkon_flow::RunCancellationCause`]. `None` when there is no cause, or
 /// when the lease was lost: the run's new owner decides its fate, so this host must
 /// not record a cancel.
-fn cancellation_reason_text(
-    result: &WorkflowResult,
-    workflow_name: &str,
-) -> Option<String> {
+fn cancellation_reason_text(result: &WorkflowResult, workflow_name: &str) -> Option<String> {
     use runkon_flow::cancellation_reason::CancellationReason as R;
     let cause = result
         .extensions

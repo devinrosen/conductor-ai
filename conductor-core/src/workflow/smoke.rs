@@ -777,7 +777,11 @@ mod tests {
     }
 
     /// A child run of `parent_id` with the given status, driven by its own agent run.
-    fn child_run(conn: &rusqlite::Connection, parent_id: &str, status: WorkflowRunStatus) -> String {
+    fn child_run(
+        conn: &rusqlite::Connection,
+        parent_id: &str,
+        status: WorkflowRunStatus,
+    ) -> String {
         let child = new_run(conn);
         conn.execute(
             "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
