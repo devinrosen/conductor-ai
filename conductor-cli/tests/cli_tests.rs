@@ -4,6 +4,7 @@ use std::process::Command;
 
 mod common;
 use common::conductor_cmd;
+use conductor_core::test_helpers::{git_fixture, write_fixture};
 
 #[test]
 fn repo_list_empty() {
@@ -2423,25 +2424,6 @@ fn tickets_sync_records_and_replaces_github_dependency_edges() {
         shown.contains("Blocked by: #5 Issue 5 [open] (declared)"),
         "{shown}"
     );
-}
-
-fn git_fixture(dir: &std::path::Path, args: &[&str]) {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
-
-fn write_fixture(root: &std::path::Path, rel: &str, content: &str) {
-    let p = root.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
 }
 
 #[test]

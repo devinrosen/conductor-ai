@@ -6,9 +6,6 @@ use rusqlite::Connection;
 
 use crate::commands::PipelineCommands;
 
-/// Test/advanced override for where the cached conductor-ai clone is cloned from.
-const BASE_URL_ENV: &str = "CONDUCTOR_PIPELINE_BASE_URL";
-
 /// Run a `pipeline` subcommand and return the process exit code.
 pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
     match command {
@@ -47,20 +44,7 @@ pub fn handle_drift(
         }
         None => git_toplevel(&std::env::current_dir()?)?,
     };
-    let source_checkout = match conn {
-        Some(conn) => pipeline::find_source_checkout(conn, config)?,
-        None => None,
-    };
-    let base_ref = base.unwrap_or_else(pipeline::default_base_ref);
-    let clone_url =
-        std::env::var(BASE_URL_ENV).unwrap_or_else(|_| pipeline::BASE_CLONE_URL.to_string());
-    let report = pipeline::drift(
-        &repo_root,
-        &base_ref,
-        source_checkout.as_deref(),
-        &pipeline::default_cache_dir(),
-        &clone_url,
-    )?;
+    let report = pipeline::drift_for_repo(conn, config, &repo_root, base.as_deref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

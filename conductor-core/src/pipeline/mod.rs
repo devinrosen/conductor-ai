@@ -109,23 +109,41 @@ pub fn read_repo_tree(repo_root: &Path) -> Result<FileTree> {
     Ok(tree)
 }
 
+fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorError {
+    ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
+}
+
 fn walk(dir: &Path, rel: &str, tree: &mut FileTree) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    let entries = std::fs::read_dir(dir).map_err(|e| io_err("read directory", dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err("read directory", dir, e))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == ".DS_Store" {
             continue;
         }
         let path = entry.path();
         let rel_path = format!("{rel}/{name}");
-        let file_type = entry.file_type()?;
+        let file_type = entry.file_type().map_err(|e| io_err("stat", &path, e))?;
         if file_type.is_dir() {
             walk(&path, &rel_path, tree)?;
         } else if file_type.is_file() {
-            tree.insert(rel_path, std::fs::read(&path)?);
-        } else if file_type.is_symlink() && path.is_file() {
+            tree.insert(
+                rel_path,
+                std::fs::read(&path).map_err(|e| io_err("read", &path, e))?,
+            );
+        } else if file_type.is_symlink() {
             // A symlinked file is read through; a symlinked directory is not followed.
-            tree.insert(rel_path, std::fs::read(&path)?);
+            // A symlink that points nowhere is an error, not a silently missing file.
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => {
+                    tree.insert(
+                        rel_path,
+                        std::fs::read(&path).map_err(|e| io_err("read", &path, e))?,
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => return Err(io_err("follow symlink", &path, e)),
+            }
         }
     }
     Ok(())
@@ -203,14 +221,42 @@ pub fn read_ref_tree(git_dir: &Path, base_ref: &str) -> Result<(String, FileTree
     });
 
     let mut reader = BufReader::new(stdout);
-    let mut read_result: Result<()> = Ok(());
-    for (rel, oid) in &entries {
+    let read_result = read_blobs(&mut reader, &entries, &mut tree);
+    if read_result.is_err() {
+        let _ = child.kill();
+    }
+    let _ = writer.join();
+    let mut stderr_text = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+    let _ = child.wait();
+    if let Err(e) = read_result {
+        let stderr_text = stderr_text.trim();
+        return Err(if stderr_text.is_empty() {
+            e
+        } else {
+            ConductorError::InvalidInput(format!("{e}; git said: {stderr_text}"))
+        });
+    }
+    Ok((commit, tree))
+}
+
+/// Read one `git cat-file --batch` response per entry into `tree`.
+fn read_blobs(
+    reader: &mut impl BufRead,
+    entries: &[(String, String)],
+    tree: &mut FileTree,
+) -> Result<()> {
+    for (rel, oid) in entries {
+        let read_err = |e: std::io::Error| {
+            ConductorError::InvalidInput(format!("failed to read blob {oid} for {rel}: {e}"))
+        };
         let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
-            read_result = Err(ConductorError::InvalidInput(format!(
-                "git cat-file ended early before {oid}"
+        if reader.read_line(&mut header).map_err(read_err)? == 0 {
+            return Err(ConductorError::InvalidInput(format!(
+                "git cat-file ended early before {oid} ({rel})"
             )));
-            break;
         }
         let fields: Vec<&str> = header.split_whitespace().collect();
         let size = match fields.as_slice() {
@@ -218,25 +264,18 @@ pub fn read_ref_tree(git_dir: &Path, base_ref: &str) -> Result<(String, FileTree
             _ => None,
         };
         let Some(size) = size else {
-            read_result = Err(ConductorError::InvalidInput(format!(
+            return Err(ConductorError::InvalidInput(format!(
                 "unexpected git cat-file header for {rel}: {}",
                 header.trim()
             )));
-            break;
         };
         let mut buf = vec![0u8; size];
-        reader.read_exact(&mut buf)?;
+        reader.read_exact(&mut buf).map_err(read_err)?;
         let mut nl = [0u8; 1];
-        reader.read_exact(&mut nl)?;
+        reader.read_exact(&mut nl).map_err(read_err)?;
         tree.insert(rel.clone(), buf);
     }
-    let _ = writer.join();
-    if read_result.is_err() {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-    read_result?;
-    Ok((commit, tree))
+    Ok(())
 }
 
 /// Categorize files. Returns `(unchanged, overrides, missing, repo_only)`, each sorted.
@@ -367,6 +406,35 @@ pub fn default_cache_dir() -> PathBuf {
         .join("conductor-ai.git")
 }
 
+/// Env var that overrides where the cached conductor-ai clone is cloned from (tests and
+/// advanced use).
+pub const BASE_URL_ENV: &str = "CONDUCTOR_PIPELINE_BASE_URL";
+
+/// Compare `repo_root`'s pipeline files with conductor-ai's at `base`, defaulting to the
+/// installed conductor's tag. Owns the source-checkout lookup, the cache dir and the
+/// clone-URL override, so every consumer (CLI, MCP) resolves them the same way. `conn` is
+/// optional: without it no registered checkout is used and the cached clone is read.
+pub fn drift_for_repo(
+    conn: Option<&Connection>,
+    config: &Config,
+    repo_root: &Path,
+    base: Option<&str>,
+) -> Result<DriftReport> {
+    let source_checkout = match conn {
+        Some(conn) => find_source_checkout(conn, config)?,
+        None => None,
+    };
+    let base_ref = base.map(str::to_string).unwrap_or_else(default_base_ref);
+    let clone_url = std::env::var(BASE_URL_ENV).unwrap_or_else(|_| BASE_CLONE_URL.to_string());
+    drift(
+        repo_root,
+        &base_ref,
+        source_checkout.as_deref(),
+        &default_cache_dir(),
+        &clone_url,
+    )
+}
+
 /// Compare `repo_root`'s pipeline files with conductor-ai's at `base_ref`.
 pub fn drift(
     repo_root: &Path,
@@ -397,8 +465,7 @@ pub fn drift(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::process::Command;
+    use crate::test_helpers::{git_fixture, write_fixture};
 
     fn tree(files: &[(&str, &[u8])]) -> FileTree {
         files
@@ -407,58 +474,30 @@ mod tests {
             .collect()
     }
 
-    /// Run git with no global config and a fixed identity.
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn write(root: &Path, rel: &str, content: &[u8]) {
-        let p = root.join(rel);
-        fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, content).unwrap();
-    }
-
     /// A fixture "conductor-ai" repo tagged v9.9.9.
     fn fixture_base() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        write(dir.path(), ".conductor/scripts/same.sh", b"echo same\n");
-        write(dir.path(), ".conductor/workflows/t.wf", b"a\nb\nc\n");
-        write(dir.path(), ".conductor/agents/gone.md", b"agent\n");
-        write(
-            dir.path(),
-            ".conductor/prompts/bin.bin",
-            &[0, 159, 146, 150],
-        );
-        write(dir.path(), ".conductor/config.toml", b"top = 1\n");
-        write(dir.path(), "src/ignored.rs", b"x\n");
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-q", "-m", "base"]);
-        git(dir.path(), &["tag", "v9.9.9"]);
+        git_fixture(dir.path(), &["init", "-q", "-b", "main"]);
+        write_fixture(dir.path(), ".conductor/scripts/same.sh", b"echo same\n");
+        write_fixture(dir.path(), ".conductor/workflows/t.wf", b"a\nb\nc\n");
+        write_fixture(dir.path(), ".conductor/agents/gone.md", b"agent\n");
+        write_fixture(dir.path(), ".conductor/prompts/bin.bin", [0, 159, 146, 150]);
+        write_fixture(dir.path(), ".conductor/config.toml", b"top = 1\n");
+        write_fixture(dir.path(), "src/ignored.rs", b"x\n");
+        git_fixture(dir.path(), &["add", "-A"]);
+        git_fixture(dir.path(), &["commit", "-q", "-m", "base"]);
+        git_fixture(dir.path(), &["tag", "v9.9.9"]);
         dir
     }
 
     fn fixture_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), ".conductor/scripts/same.sh", b"echo same\n");
-        write(dir.path(), ".conductor/workflows/t.wf", b"a\nB\nc\nd\n");
-        write(dir.path(), ".conductor/prompts/bin.bin", &[0, 1, 2]);
-        write(dir.path(), ".conductor/prompts/mine.md", b"mine\n");
-        write(dir.path(), ".conductor/config.toml", b"top = 2\n");
-        write(dir.path(), ".conductor/scripts/.DS_Store", b"junk");
+        write_fixture(dir.path(), ".conductor/scripts/same.sh", b"echo same\n");
+        write_fixture(dir.path(), ".conductor/workflows/t.wf", b"a\nB\nc\nd\n");
+        write_fixture(dir.path(), ".conductor/prompts/bin.bin", [0, 1, 2]);
+        write_fixture(dir.path(), ".conductor/prompts/mine.md", b"mine\n");
+        write_fixture(dir.path(), ".conductor/config.toml", b"top = 2\n");
+        write_fixture(dir.path(), ".conductor/scripts/.DS_Store", b"junk");
         dir
     }
 
@@ -502,8 +541,8 @@ mod tests {
     #[test]
     fn read_repo_tree_scope() {
         let repo = fixture_repo();
-        write(repo.path(), ".conductor/workflows/x/agents/y.md", b"y");
-        write(repo.path(), ".conductor/other/skip.txt", b"s");
+        write_fixture(repo.path(), ".conductor/workflows/x/agents/y.md", b"y");
+        write_fixture(repo.path(), ".conductor/other/skip.txt", b"s");
         let t = read_repo_tree(repo.path()).unwrap();
         let keys: Vec<&str> = t.keys().map(String::as_str).collect();
         assert_eq!(
@@ -559,13 +598,13 @@ mod tests {
 
         // An identical tree has no drift.
         let same = tempfile::tempdir().unwrap();
-        write(same.path(), ".conductor/scripts/same.sh", b"echo same\n");
-        write(same.path(), ".conductor/workflows/t.wf", b"a\nb\nc\n");
-        write(same.path(), ".conductor/agents/gone.md", b"agent\n");
-        write(
+        write_fixture(same.path(), ".conductor/scripts/same.sh", b"echo same\n");
+        write_fixture(same.path(), ".conductor/workflows/t.wf", b"a\nb\nc\n");
+        write_fixture(same.path(), ".conductor/agents/gone.md", b"agent\n");
+        write_fixture(
             same.path(),
             ".conductor/prompts/bin.bin",
-            &[0, 159, 146, 150],
+            [0, 159, 146, 150],
         );
         let report = drift(
             same.path(),
@@ -588,17 +627,17 @@ mod tests {
 
         // A checkout lacking the ref falls back to the cache.
         let other = tempfile::tempdir().unwrap();
-        git(other.path(), &["init", "-q", "-b", "main"]);
+        git_fixture(other.path(), &["init", "-q", "-b", "main"]);
         let (dir, source) =
             resolve_base_source(Some(other.path()), "v9.9.9", &cache_dir, &url).unwrap();
         assert_eq!(source, BaseSource::Cache);
         assert_eq!(dir, cache_dir);
 
         // A tag created after the clone is fetched.
-        write(base.path(), ".conductor/scripts/new.sh", b"new\n");
-        git(base.path(), &["add", "-A"]);
-        git(base.path(), &["commit", "-q", "-m", "more"]);
-        git(base.path(), &["tag", "v9.9.10"]);
+        write_fixture(base.path(), ".conductor/scripts/new.sh", b"new\n");
+        git_fixture(base.path(), &["add", "-A"]);
+        git_fixture(base.path(), &["commit", "-q", "-m", "more"]);
+        git_fixture(base.path(), &["tag", "v9.9.10"]);
         let repo = fixture_repo();
         let report = drift(repo.path(), "v9.9.10", None, &cache_dir, &url).unwrap();
         assert_eq!(report.base_source, BaseSource::Cache);
@@ -608,5 +647,33 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("v0.0.0-nope"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_is_an_error_naming_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), ".conductor/scripts/ok.sh", "echo\n");
+        std::os::unix::fs::symlink(
+            dir.path().join("nowhere"),
+            dir.path().join(".conductor/scripts/dangling.sh"),
+        )
+        .unwrap();
+        let err = read_repo_tree(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("dangling.sh"), "{err}");
+    }
+
+    #[test]
+    fn read_blobs_reports_the_blob_on_truncated_output() {
+        let entries = vec![("scripts/a.sh".to_string(), "abc123".to_string())];
+        let mut tree = FileTree::new();
+        let mut short: &[u8] = b"abc123 blob 10\nhi";
+        let err = read_blobs(&mut short, &entries, &mut tree)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("abc123") && err.contains("scripts/a.sh"),
+            "{err}"
+        );
     }
 }

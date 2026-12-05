@@ -17,22 +17,11 @@ pub(super) fn tool_pipeline_drift(
         Ok(r) => r,
         Err(e) => return tool_err(e),
     };
-    let source_checkout =
-        match conductor_core::pipeline::find_source_checkout(&conductor.conn, &conductor.config) {
-            Ok(c) => c,
-            Err(e) => return tool_err(e),
-        };
-    let base_ref = get_arg(args, "base")
-        .map(str::to_string)
-        .unwrap_or_else(conductor_core::pipeline::default_base_ref);
-    let clone_url = std::env::var("CONDUCTOR_PIPELINE_BASE_URL")
-        .unwrap_or_else(|_| conductor_core::pipeline::BASE_CLONE_URL.to_string());
-    let report = match conductor_core::pipeline::drift(
+    let report = match conductor_core::pipeline::drift_for_repo(
+        Some(&conductor.conn),
+        &conductor.config,
         std::path::Path::new(&repo.local_path),
-        &base_ref,
-        source_checkout.as_deref(),
-        &conductor_core::pipeline::default_cache_dir(),
-        &clone_url,
+        get_arg(args, "base"),
     ) {
         Ok(r) => r,
         Err(e) => return tool_err(e),
@@ -47,25 +36,7 @@ pub(super) fn tool_pipeline_drift(
 mod tests {
     use super::super::test_helpers::{err_text, make_test_conductor};
     use super::*;
-
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {out:?}");
-    }
-
-    fn write(root: &std::path::Path, rel: &str, content: &str) {
-        let p = root.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, content).unwrap();
-    }
+    use conductor_core::test_helpers::{git_fixture, write_fixture};
 
     #[test]
     fn requires_repo() {
@@ -87,8 +58,8 @@ mod tests {
     fn returns_report_json_for_a_registered_conductor_ai_checkout() {
         // The registered repo is itself the conductor-ai checkout that holds the ref.
         let dir = tempfile::tempdir().unwrap();
-        git(dir.path(), &["init", "-q", "-b", "main"]);
-        git(
+        git_fixture(dir.path(), &["init", "-q", "-b", "main"]);
+        git_fixture(
             dir.path(),
             &[
                 "remote",
@@ -97,11 +68,11 @@ mod tests {
                 "https://github.com/devinrosen/conductor-ai.git",
             ],
         );
-        write(dir.path(), ".conductor/scripts/a.sh", "echo a\n");
-        git(dir.path(), &["add", "-A"]);
-        git(dir.path(), &["commit", "-q", "-m", "base"]);
-        git(dir.path(), &["tag", "v9.9.9"]);
-        write(dir.path(), ".conductor/scripts/a.sh", "echo b\n");
+        write_fixture(dir.path(), ".conductor/scripts/a.sh", "echo a\n");
+        git_fixture(dir.path(), &["add", "-A"]);
+        git_fixture(dir.path(), &["commit", "-q", "-m", "base"]);
+        git_fixture(dir.path(), &["tag", "v9.9.9"]);
+        write_fixture(dir.path(), ".conductor/scripts/a.sh", "echo b\n");
 
         let (_f, conductor) = make_test_conductor();
         conductor
