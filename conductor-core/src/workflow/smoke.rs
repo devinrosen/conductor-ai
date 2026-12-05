@@ -13,7 +13,9 @@
 //! A smoke that stops on purpose ends with no `failed` run row. The root is set
 //! `cancelled`. Since runkon 0.11 the engine ends a `parallel` branch's smoke stop
 //! `cancelled` too (runkon#209), so a child run holding a `parallel` block (e.g.
-//! `review-pr`) is no longer left `failed`. [`cancel_smoke_descendants`] still
+//! `review-pr`) is no longer left `failed`. Since 0.11.1 a user cancel (which a smoke
+//! stop is) inside a `call workflow` or `foreach` child cancels the parent instead of
+//! failing its `call workflow` step (runkon#218). [`cancel_smoke_descendants`] still
 //! finalizes the driver agent runs, which conductor owns, and stays as a guarded
 //! fallback for run rows: it logs a warning for any descendant it has to fix.
 //!
@@ -458,7 +460,9 @@ pub(super) fn cancel_driver(
 /// by `ensure_cancelled`; only its driver is finalized here.
 ///
 /// Before runkon 0.11 the parallel executor recorded a branch's smoke stop as a
-/// failure, so this also had to turn child runs `cancelled`. runkon#209 fixed that;
+/// failure, and before 0.11.1 a child workflow's user cancel failed the parent's
+/// `call workflow` step, so this also had to turn child runs `cancelled`. runkon#209
+/// and runkon#218 fixed those;
 /// the run-row flip remains a safety net and warns when it finds a child that is
 /// neither `completed` nor `cancelled`, so a regression is visible.
 fn cancel_smoke_descendants(
@@ -488,7 +492,7 @@ fn cancel_smoke_descendants(
             WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled
         ) {
             tracing::warn!(
-                "engine left smoke child run {} {}; runkon#209 should have cancelled it",
+                "engine left smoke child run {} {}; runkon#209/#218 should have cancelled it",
                 child.id,
                 child.status
             );
@@ -770,6 +774,42 @@ mod tests {
         .unwrap();
         cancel_smoke_descendants(&conn, &id, "smoke", 0).unwrap();
         assert_eq!(driver_of(&conn, &id).0, "completed");
+    }
+
+    /// A child run of `parent_id` with the given status, driven by its own agent run.
+    fn child_run(
+        conn: &rusqlite::Connection,
+        parent_id: &str,
+        status: WorkflowRunStatus,
+    ) -> String {
+        let child = new_run(conn);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
+            [parent_id, &child],
+        )
+        .unwrap();
+        crate::workflow::update_workflow_status(conn, &child, status, None, None).unwrap();
+        child
+    }
+
+    #[test]
+    fn cancel_smoke_descendants_leaves_cancelled_children_alone() {
+        let conn = crate::test_helpers::setup_db();
+        let root = new_run(&conn);
+        let child = child_run(&conn, &root, WorkflowRunStatus::Cancelled);
+        cancel_smoke_descendants(&conn, &root, "smoke", 0).unwrap();
+        assert_eq!(status_of(&conn, &child).as_deref(), Some("cancelled"));
+        assert_eq!(driver_of(&conn, &child).0, "cancelled");
+    }
+
+    #[test]
+    fn cancel_smoke_descendants_flips_a_failed_child() {
+        let conn = crate::test_helpers::setup_db();
+        let root = new_run(&conn);
+        let child = child_run(&conn, &root, WorkflowRunStatus::Failed);
+        cancel_smoke_descendants(&conn, &root, "smoke", 0).unwrap();
+        assert_eq!(status_of(&conn, &child).as_deref(), Some("cancelled"));
+        assert_eq!(driver_of(&conn, &child).0, "cancelled");
     }
 
     #[test]

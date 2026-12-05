@@ -598,6 +598,81 @@ fn cancel_smoke_driver(agent_mgr: &AgentManager, parent_run_id: &str, reason: &s
     }
 }
 
+/// The reason to record on the driving agent run when the engine cancelled the run,
+/// read from [`runkon_flow::RunCancellationCause`]. `None` when there is no cause, or
+/// when the lease was lost: the run's new owner decides its fate, so this host must
+/// not record a cancel.
+fn cancellation_reason_text(result: &WorkflowResult, workflow_name: &str) -> Option<String> {
+    use runkon_flow::cancellation_reason::CancellationReason as R;
+    let cause = result
+        .extensions
+        .get::<runkon_flow::RunCancellationCause>()?;
+    let text = match &cause.reason {
+        R::LeaseLost => return None,
+        R::UserRequested(Some(msg)) => msg.clone(),
+        R::UserRequested(None) => format!("Workflow '{workflow_name}' cancelled"),
+        R::Timeout => format!("Workflow '{workflow_name}' cancelled: timed out"),
+        R::FailFast => format!("Workflow '{workflow_name}' cancelled: fail-fast"),
+        R::ParentCancelled => format!("Workflow '{workflow_name}' cancelled: parent cancelled"),
+        R::EngineShutdown => format!("Workflow '{workflow_name}' cancelled: engine shutdown"),
+    };
+    Some(text)
+}
+
+/// End the agent run driving a workflow run once the engine returns: `completed`
+/// when every step succeeded, `cancelled` for a smoke stop or an engine cancel
+/// (see [`cancellation_reason_text`]), `failed` otherwise.
+fn finalize_driver(
+    agent_mgr: &AgentManager,
+    parent_run_id: &str,
+    workflow_name: &str,
+    rk_result: &WorkflowResult,
+    smoke_stop: Option<&super::SmokeStopPoint>,
+) {
+    let summary = format!("Workflow '{}' completed", workflow_name);
+    if rk_result.all_succeeded {
+        let metrics = rk_result.extensions.get::<crate::workflow::LlmRunMetrics>();
+        let total_cost_usd = metrics.as_ref().and_then(|m| m.total_cost_usd);
+        let total_turns = metrics.as_ref().and_then(|m| m.total_turns);
+        let total_input_tokens = metrics.as_ref().and_then(|m| m.total_input_tokens);
+        let total_output_tokens = metrics.as_ref().and_then(|m| m.total_output_tokens);
+        let total_cache_read = metrics
+            .as_ref()
+            .and_then(|m| m.total_cache_read_input_tokens);
+        let total_cache_create = metrics
+            .as_ref()
+            .and_then(|m| m.total_cache_creation_input_tokens);
+        if let Err(e) = agent_mgr.update_run_completed(
+            parent_run_id,
+            None,
+            Some(&summary),
+            total_cost_usd,
+            total_turns,
+            Some(rk_result.total_duration_ms),
+            total_input_tokens,
+            total_output_tokens,
+            total_cache_read,
+            total_cache_create,
+        ) {
+            tracing::warn!("Failed to mark parent run {parent_run_id} completed: {e}");
+        }
+    } else if let Some(point) = smoke_stop {
+        // A smoke stopped on purpose: the run didn't fail.
+        cancel_smoke_driver(agent_mgr, parent_run_id, &point.reason());
+    } else if let Some(reason) = cancellation_reason_text(rk_result, workflow_name) {
+        // The engine cancelled the run (user cancel, timeout, ...): the driving
+        // agent run is cancelled, not failed.
+        if let Err(e) = agent_mgr.update_run_cancelled_with_reason(parent_run_id, &reason) {
+            tracing::warn!("Failed to mark parent run {parent_run_id} cancelled: {e}");
+        }
+    } else if let Err(e) = agent_mgr.update_run_failed(
+        parent_run_id,
+        &format!("Workflow '{}' failed", workflow_name),
+    ) {
+        tracing::warn!("Failed to mark parent run {parent_run_id} failed: {e}");
+    }
+}
+
 /// Build a [`runkon_flow::FlowEngine`] with all gate resolvers registered.
 #[allow(clippy::too_many_arguments)]
 fn build_flow_engine(
@@ -1192,43 +1267,13 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     // moment the workflow_run becomes terminal unless we explicitly mark it done here.
     {
         let guard = lock_shared(&shared_conn)?;
-        let agent_mgr = AgentManager::new(&guard);
-        let summary = format!("Workflow '{}' completed", workflow.name);
-        if rk_result.all_succeeded {
-            let metrics = rk_result.extensions.get::<crate::workflow::LlmRunMetrics>();
-            let total_cost_usd = metrics.as_ref().and_then(|m| m.total_cost_usd);
-            let total_turns = metrics.as_ref().and_then(|m| m.total_turns);
-            let total_input_tokens = metrics.as_ref().and_then(|m| m.total_input_tokens);
-            let total_output_tokens = metrics.as_ref().and_then(|m| m.total_output_tokens);
-            let total_cache_read = metrics
-                .as_ref()
-                .and_then(|m| m.total_cache_read_input_tokens);
-            let total_cache_create = metrics
-                .as_ref()
-                .and_then(|m| m.total_cache_creation_input_tokens);
-            if let Err(e) = agent_mgr.update_run_completed(
-                &parent_run_id,
-                None,
-                Some(&summary),
-                total_cost_usd,
-                total_turns,
-                Some(rk_result.total_duration_ms),
-                total_input_tokens,
-                total_output_tokens,
-                total_cache_read,
-                total_cache_create,
-            ) {
-                tracing::warn!("Failed to mark parent run {parent_run_id} completed: {e}");
-            }
-        } else if let Some(point) = &smoke_stop {
-            // A smoke stopped on purpose: the run didn't fail.
-            cancel_smoke_driver(&agent_mgr, &parent_run_id, &point.reason());
-        } else if let Err(e) = agent_mgr.update_run_failed(
+        finalize_driver(
+            &AgentManager::new(&guard),
             &parent_run_id,
-            &format!("Workflow '{}' failed", workflow.name),
-        ) {
-            tracing::warn!("Failed to mark parent run {parent_run_id} failed: {e}");
-        }
+            &workflow.name,
+            &rk_result,
+            smoke_stop.as_ref(),
+        );
     }
 
     usage_watch.on_result(rk_result.all_succeeded);
@@ -1857,6 +1902,103 @@ pub(crate) fn gate_test_def(gate_type: &str, extra: &str) -> runkon_flow::dsl::W
 
 #[cfg(test)]
 mod tests {
+    fn result_with_cause(
+        reason: Option<runkon_flow::cancellation_reason::CancellationReason>,
+    ) -> super::WorkflowResult {
+        let mut extensions = runkon_flow::Extensions::default();
+        if let Some(reason) = reason {
+            extensions.insert(runkon_flow::RunCancellationCause { reason });
+        }
+        super::WorkflowResult {
+            workflow_run_id: "r".into(),
+            workflow_name: "w".into(),
+            all_succeeded: false,
+            total_duration_ms: 0,
+            extensions,
+        }
+    }
+
+    #[test]
+    fn cancellation_reason_text_reads_the_cause() {
+        use runkon_flow::cancellation_reason::CancellationReason as R;
+        let text = |r| super::cancellation_reason_text(&result_with_cause(r), "w");
+        assert_eq!(
+            text(Some(R::UserRequested(Some("stop".into())))).as_deref(),
+            Some("stop")
+        );
+        assert_eq!(
+            text(Some(R::UserRequested(None))).as_deref(),
+            Some("Workflow 'w' cancelled")
+        );
+        assert!(text(Some(R::Timeout)).is_some());
+        assert_eq!(text(Some(R::LeaseLost)), None);
+        assert_eq!(text(None), None);
+    }
+
+    /// Run `finalize_driver` on a fresh running driver and return its
+    /// (status, result_text).
+    fn finalize(
+        result: &super::WorkflowResult,
+        smoke: Option<&crate::workflow::SmokeStopPoint>,
+    ) -> (String, Option<String>) {
+        let conn = crate::test_helpers::setup_db();
+        let mgr = crate::agent::AgentManager::new(&conn);
+        let run = mgr.create_run(Some("w1"), "workflow", None).unwrap();
+        super::finalize_driver(&mgr, &run.id, "w", result, smoke);
+        conn.query_row(
+            "SELECT status, result_text FROM agent_runs WHERE id = ?1",
+            [&run.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn finalize_driver_completes_a_successful_run() {
+        let mut result = result_with_cause(None);
+        result.all_succeeded = true;
+        let (status, text) = finalize(&result, None);
+        assert_eq!(status, "completed");
+        assert_eq!(text.as_deref(), Some("Workflow 'w' completed"));
+    }
+
+    #[test]
+    fn finalize_driver_cancels_a_smoke_stop() {
+        let point = crate::workflow::SmokeStopPoint {
+            workflow: "w".into(),
+            step: "a".into(),
+            kind: crate::workflow::SmokeStopKind::Agent,
+        };
+        let (status, text) = finalize(&result_with_cause(None), Some(&point));
+        assert_eq!(status, "cancelled");
+        assert_eq!(text, Some(point.reason()));
+    }
+
+    #[test]
+    fn finalize_driver_cancels_with_the_engine_cancellation_cause() {
+        use runkon_flow::cancellation_reason::CancellationReason as R;
+        let (status, text) = finalize(
+            &result_with_cause(Some(R::UserRequested(Some("stop".into())))),
+            None,
+        );
+        assert_eq!(status, "cancelled");
+        assert_eq!(text.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn finalize_driver_fails_a_lease_lost_run_when_no_cancel_is_recorded() {
+        use runkon_flow::cancellation_reason::CancellationReason as R;
+        let (status, _) = finalize(&result_with_cause(Some(R::LeaseLost)), None);
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn finalize_driver_fails_a_run_without_a_cause() {
+        let (status, text) = finalize(&result_with_cause(None), None);
+        assert_eq!(status, "failed");
+        assert_eq!(text.as_deref(), Some("Workflow 'w' failed"));
+    }
+
     #[test]
     fn map_engine_error_distinguishes_lease_lost_from_cancel() {
         use runkon_flow::cancellation_reason::CancellationReason;
