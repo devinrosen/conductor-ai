@@ -184,11 +184,17 @@ mod tests {
             binary: false,
         };
         let text = render_drift_text(&report(vec![o], vec!["agents/a.md".into()]));
-        assert!(text.contains("conductor-ai v1.0.0 (abcdef0, from cache)"), "{text}");
+        assert!(
+            text.contains("conductor-ai v1.0.0 (abcdef0, from cache)"),
+            "{text}"
+        );
         assert!(text.contains("workflows/t.wf  +12 -3"), "{text}");
         assert!(text.contains("Missing (1)"), "{text}");
         assert!(text.contains("Repo-only (1)"), "{text}");
         assert!(text.contains("Unchanged copies (1)"), "{text}");
-        assert!(text.contains("1 unchanged, 1 overrides, 1 missing, 1 repo-only"), "{text}");
+        assert!(
+            text.contains("1 unchanged, 1 overrides, 1 missing, 1 repo-only"),
+            "{text}"
+        );
     }
 }

@@ -19,7 +19,12 @@ use crate::git::{check_output, git_in};
 /// The directories under `.conductor/` that hold pipeline copies. Top-level
 /// `.conductor/*` files are per-repo configuration and are not compared.
 pub const PIPELINE_DIRS: &[&str] = &[
-    "workflows", "scripts", "agents", "prompts", "schemas", "tests",
+    "workflows",
+    "scripts",
+    "agents",
+    "prompts",
+    "schemas",
+    "tests",
 ];
 
 pub const BASE_OWNER: &str = "devinrosen";
@@ -433,7 +438,11 @@ mod tests {
         write(dir.path(), ".conductor/scripts/same.sh", b"echo same\n");
         write(dir.path(), ".conductor/workflows/t.wf", b"a\nb\nc\n");
         write(dir.path(), ".conductor/agents/gone.md", b"agent\n");
-        write(dir.path(), ".conductor/prompts/bin.bin", &[0, 159, 146, 150]);
+        write(
+            dir.path(),
+            ".conductor/prompts/bin.bin",
+            &[0, 159, 146, 150],
+        );
         write(dir.path(), ".conductor/config.toml", b"top = 1\n");
         write(dir.path(), "src/ignored.rs", b"x\n");
         git(dir.path(), &["add", "-A"]);
@@ -461,7 +470,12 @@ mod tests {
             ("c", b"x\n"),
             ("d", &[0xff]),
         ]);
-        let repo = tree(&[("a", b"1\n"), ("b", b"1\n3\n4\n"), ("d", &[0xfe]), ("z", b"")]);
+        let repo = tree(&[
+            ("a", b"1\n"),
+            ("b", b"1\n3\n4\n"),
+            ("d", &[0xfe]),
+            ("z", b""),
+        ]);
         let (unchanged, overrides, missing, repo_only) = compare(&reference, &repo);
         assert_eq!(unchanged, ["a"]);
         assert_eq!(missing, ["c"]);
@@ -548,7 +562,11 @@ mod tests {
         write(same.path(), ".conductor/scripts/same.sh", b"echo same\n");
         write(same.path(), ".conductor/workflows/t.wf", b"a\nb\nc\n");
         write(same.path(), ".conductor/agents/gone.md", b"agent\n");
-        write(same.path(), ".conductor/prompts/bin.bin", &[0, 159, 146, 150]);
+        write(
+            same.path(),
+            ".conductor/prompts/bin.bin",
+            &[0, 159, 146, 150],
+        );
         let report = drift(
             same.path(),
             "v9.9.9",

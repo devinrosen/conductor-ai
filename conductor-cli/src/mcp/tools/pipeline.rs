@@ -110,10 +110,7 @@ mod tests {
                 "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
                  VALUES ('r1', 'cai', ?1, 'https://github.com/devinrosen/conductor-ai.git', ?2, \
                  '2026-01-01T00:00:00Z')",
-                rusqlite::params![
-                    dir.path().to_string_lossy(),
-                    dir.path().to_string_lossy()
-                ],
+                rusqlite::params![dir.path().to_string_lossy(), dir.path().to_string_lossy()],
             )
             .unwrap();
         let mut args = serde_json::Map::new();
