@@ -203,7 +203,7 @@ impl QueueHost for FakeHost {
         self.advance(self.worktree_secs.get());
         if self.worktree_failures.get() > 0 {
             self.worktree_failures.set(self.worktree_failures.get() - 1);
-            return Err(ConductorError::Workflow("transient".into()));
+            return Err(ConductorError::Io(std::io::Error::other("transient")));
         }
         if self.steal_claim.replace(false) {
             conn.execute("UPDATE queue_runner SET pid = 2000 WHERE id = 1", [])
