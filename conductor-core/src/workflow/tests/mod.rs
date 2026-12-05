@@ -4,6 +4,8 @@ pub(super) mod common;
 mod gates;
 mod manager;
 mod output;
+#[cfg(unix)]
+mod pipeline_markers;
 mod resumption;
 mod smoke;
 mod types;

@@ -196,7 +196,7 @@ workflow ticket-to-pr {
 
       call workflow rebase-worktree
 
-      if rebase-worktree.has_conflicts {
+      if rebase-worktree.pulled_new_commits {
         call workflow iterate-pr {
           inputs {
             plan_decisions = "{{plan_decisions}}"
