@@ -1148,6 +1148,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         db_path: db.clone(),
         enabled: params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run,
     };
+    let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
     let rk_result = match engine.run(&rk_def, &mut rk_state) {
         Ok(r) => r,
         Err(e) => {
@@ -1807,6 +1808,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         db_path: db.clone(),
         enabled: wf_run.parent_workflow_run_id.is_none() && !wf_run.dry_run,
     };
+    let _keep_awake = crate::keep_awake::hold(config.general.keep_awake && usage_watch.enabled);
     let rk_result = match engine.resume(&rk_def, &mut rk_state) {
         Ok(r) => r,
         Err(e) => {

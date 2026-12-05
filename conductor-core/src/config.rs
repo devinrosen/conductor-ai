@@ -714,6 +714,11 @@ pub struct GeneralConfig {
     /// after orphan detection. Set to 0 to disable automatic resume. Defaults to 3.
     #[serde(default = "default_auto_resume_limit")]
     pub auto_resume_limit: u32,
+    /// macOS only: hold an idle-sleep assertion (`caffeinate -i`) while a top-level
+    /// workflow run's engine is active, gate waits included. The display may still
+    /// sleep, and lid-close sleep isn't prevented. Defaults to true.
+    #[serde(default = "default_true")]
+    pub keep_awake: bool,
     /// User-defined custom model IDs stored in insertion order.
     /// Displayed in the model picker after built-in models.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -781,6 +786,7 @@ impl Default for GeneralConfig {
             stale_workflow_minutes: default_stale_workflow_minutes(),
             claude_config_dir: None,
             auto_resume_limit: default_auto_resume_limit(),
+            keep_awake: true,
             custom_models: Vec::new(),
             default_runtime: None,
         }
@@ -1388,6 +1394,14 @@ impl RepoConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keep_awake_defaults_true_and_parses_false() {
+        let c: super::Config = toml::from_str("").unwrap();
+        assert!(c.general.keep_awake);
+        let c: super::Config = toml::from_str("[general]\nkeep_awake = false\n").unwrap();
+        assert!(!c.general.keep_awake);
+    }
+
     use super::*;
     use std::sync::Mutex;
 
