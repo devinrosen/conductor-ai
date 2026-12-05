@@ -37,18 +37,6 @@ fn repo_register_and_list() {
         .stdout(predicate::str::contains("myrepo"));
 }
 
-fn git_fixture(dir: &std::path::Path, args: &[&str]) {
-    let st = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-        .args(["-c", "init.defaultBranch=main"])
-        .args(args)
-        .status()
-        .unwrap();
-    assert!(st.success(), "git {args:?} failed");
-}
-
 fn repo_list_is_empty(home: &std::path::Path) {
     conductor_cmd(home)
         .args(["repo", "list"])
@@ -61,8 +49,8 @@ fn repo_list_is_empty(home: &std::path::Path) {
 fn repo_register_checkout_path_uses_it_as_local_path() {
     let home = tempfile::tempdir().unwrap();
     let co = tempfile::tempdir().unwrap();
-    git_fixture(co.path(), &["init", "-q"]);
-    git_fixture(
+    conductor_core::test_helpers::git_fixture(co.path(), &["init", "-q"]);
+    conductor_core::test_helpers::git_fixture(
         co.path(),
         &[
             "remote",
@@ -90,7 +78,7 @@ fn repo_register_checkout_path_uses_it_as_local_path() {
 fn repo_register_checkout_without_origin_refuses() {
     let home = tempfile::tempdir().unwrap();
     let co = tempfile::tempdir().unwrap();
-    git_fixture(co.path(), &["init", "-q"]);
+    conductor_core::test_helpers::git_fixture(co.path(), &["init", "-q"]);
     conductor_cmd(home.path())
         .args(["repo", "register"])
         .arg(co.path())
@@ -104,18 +92,7 @@ fn repo_register_checkout_without_origin_refuses() {
 fn repo_register_url_clones_into_derived_path() {
     let home = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
-    let seed = src.path().join("seed");
-    std::fs::create_dir_all(&seed).unwrap();
-    git_fixture(&seed, &["init", "-q"]);
-    git_fixture(&seed, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    let bare = src.path().join("proj.git");
-    let st = Command::new("git")
-        .args(["clone", "-q", "--bare"])
-        .arg(&seed)
-        .arg(&bare)
-        .status()
-        .unwrap();
-    assert!(st.success());
+    let bare = conductor_core::test_helpers::bare_remote_with_commit(src.path(), "proj");
     conductor_cmd(home.path())
         .args(["repo", "register"])
         .arg(&bare)

@@ -237,17 +237,6 @@ mod tests {
         assert!(text.contains("Missing required argument"), "got: {text}");
     }
 
-    fn git_ok(dir: &std::path::Path, args: &[&str]) {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    }
-
     /// A conductor whose workspace_root is inside `root`, plus a local bare remote
     /// named `<name>.git` with one commit.
     fn conductor_with_bare_remote(
@@ -256,27 +245,16 @@ mod tests {
     ) -> (tempfile::NamedTempFile, Conductor, String) {
         let (f, mut conductor) = make_test_conductor();
         conductor.config.general.workspace_root = root.join("ws");
-        let seed = root.join("seed");
-        std::fs::create_dir_all(&seed).unwrap();
-        git_ok(&seed, &["init", "-q"]);
-        git_ok(&seed, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        let bare = root.join(format!("{name}.git"));
-        let st = std::process::Command::new("git")
-            .args(["clone", "-q", "--bare"])
-            .arg(&seed)
-            .arg(&bare)
-            .status()
-            .unwrap();
-        assert!(st.success());
-        (f, conductor, bare.to_string_lossy().to_string())
+        let bare = conductor_core::test_helpers::bare_remote_with_commit(root, name);
+        (f, conductor, bare)
     }
 
     #[test]
     fn test_dispatch_register_repo_checkout_path() {
         let (_f, conductor) = make_test_conductor();
         let co = tempfile::tempdir().unwrap();
-        git_ok(co.path(), &["init", "-q"]);
-        git_ok(
+        conductor_core::test_helpers::git_fixture(co.path(), &["init", "-q"]);
+        conductor_core::test_helpers::git_fixture(
             co.path(),
             &[
                 "remote",

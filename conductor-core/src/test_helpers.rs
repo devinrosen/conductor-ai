@@ -724,3 +724,30 @@ pub fn write_merge_def(dir: &std::path::Path, with_sign_off: bool) {
     )
     .unwrap();
 }
+
+/// Run `git -C <dir> <args>` with a fixed identity and `main` as the default branch;
+/// panics on failure. For building test repos.
+pub fn git_fixture(dir: &Path, args: &[&str]) {
+    let st = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(st.success(), "git {args:?} failed");
+}
+
+/// Build `<root>/<name>.git`, a bare repo cloned from a one-commit seed work tree
+/// at `<root>/seed`. Returns the bare repo's path.
+pub fn bare_remote_with_commit(root: &Path, name: &str) -> String {
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git_fixture(&seed, &["init", "-q"]);
+    git_fixture(&seed, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let bare = root.join(format!("{name}.git"));
+    let bare_str = bare.to_string_lossy().to_string();
+    git_fixture(root, &["clone", "-q", "--bare", "seed", &bare_str]);
+    bare_str
+}

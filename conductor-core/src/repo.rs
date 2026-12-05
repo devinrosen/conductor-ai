@@ -160,6 +160,7 @@ impl<'a> RepoManager<'a> {
         let slug = slug
             .map(str::to_string)
             .unwrap_or_else(|| derive_slug_from_url(remote_url));
+        validate_slug(&slug)?;
         self.ensure_slug_free(&slug)?;
 
         let local = if let Some(c) = &checkout {
@@ -178,7 +179,12 @@ impl<'a> RepoManager<'a> {
             if !Path::new(&p).exists() {
                 on_clone(remote_url, &p);
                 if let Some(parent) = Path::new(&p).parent() {
-                    std::fs::create_dir_all(parent)?;
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ConductorError::InvalidInput(format!(
+                            "failed to create {} for cloning {remote_url} into {p}: {e}",
+                            parent.display()
+                        ))
+                    })?;
                 }
                 crate::worktree::clone_repo(remote_url, &p)?;
             }
@@ -368,46 +374,58 @@ pub struct LocalCheckout {
     pub remote_url: String,
 }
 
-fn git_stdout(dir: &str, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+fn git_stdout(dir: &str, args: &[&str]) -> Result<String> {
+    let out = crate::git::check_output(crate::git::git_in(dir).args(args))?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// If `arg` is an existing directory that is a non-bare git work tree with an
 /// `origin` remote, return it. `Ok(None)` when `arg` isn't a directory (a URL) or
 /// is a bare repo (a valid remote). Other directories are refused with a hint
-/// naming `--local-path`.
+/// naming `--local-path`, followed by what git reported.
 pub fn detect_local_checkout(arg: &str) -> Result<Option<LocalCheckout>> {
     if !Path::new(arg).is_dir() {
         return Ok(None);
     }
-    let hint = format!(
-        "`{arg}` is a local directory, not a remote URL, and it has no `origin` remote. \
-         Run `conductor repo register <remote-url> --local-path {arg}`."
-    );
-    match git_stdout(arg, &["rev-parse", "--is-bare-repository"]).as_deref() {
-        Some("true") => return Ok(None),
-        Some(_) => {}
-        None => return Err(ConductorError::InvalidInput(hint)),
-    }
-    let Some(top) = git_stdout(arg, &["rev-parse", "--show-toplevel"]).filter(|t| !t.is_empty())
-    else {
-        return Err(ConductorError::InvalidInput(hint));
+    let refuse = |cause: &dyn std::fmt::Display| {
+        ConductorError::InvalidInput(format!(
+            "`{arg}` is a local directory, not a remote URL, and it is not a git checkout \
+             with an `origin` remote ({cause}). \
+             Run `conductor repo register <remote-url> --local-path {arg}`."
+        ))
     };
-    match git_stdout(arg, &["remote", "get-url", "origin"]).filter(|u| !u.is_empty()) {
-        Some(url) => Ok(Some(LocalCheckout {
-            path: top,
-            remote_url: url,
-        })),
-        None => Err(ConductorError::InvalidInput(hint)),
+    match git_stdout(arg, &["rev-parse", "--is-bare-repository"]) {
+        Ok(v) if v == "true" => return Ok(None),
+        Ok(_) => {}
+        Err(e) => return Err(refuse(&e)),
+    }
+    let top = git_stdout(arg, &["rev-parse", "--show-toplevel"]).map_err(|e| refuse(&e))?;
+    let url = git_stdout(arg, &["remote", "get-url", "origin"]).map_err(|e| refuse(&e))?;
+    if top.is_empty() || url.is_empty() {
+        return Err(refuse(&"git returned an empty path or URL"));
+    }
+    Ok(Some(LocalCheckout {
+        path: top,
+        remote_url: url,
+    }))
+}
+
+/// Reject a slug that could make `<workspace_root>/<slug>/...` leave the workspace:
+/// only `[A-Za-z0-9._-]`, and not `.` or `..`.
+fn validate_slug(slug: &str) -> Result<()> {
+    let ok = !slug.is_empty()
+        && slug != "."
+        && slug != ".."
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(ConductorError::InvalidInput(format!(
+            "invalid repo slug `{slug}`: use only letters, digits, `.`, `_` and `-` \
+             (and not `.` or `..`); pass --slug to choose one"
+        )))
     }
 }
 
@@ -431,32 +449,7 @@ mod tests {
         crate::test_helpers::create_test_conn_fk_off()
     }
 
-    fn git_in(dir: &Path, args: &[&str]) {
-        let st = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(args)
-            .status()
-            .unwrap();
-        assert!(st.success(), "git {args:?} failed");
-    }
-
-    fn bare_remote_with_commit(root: &Path) -> String {
-        let work = root.join("seed");
-        std::fs::create_dir_all(&work).unwrap();
-        git_in(&work, &["init", "-q", "-b", "main"]);
-        git_in(&work, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        let bare = root.join("remote.git");
-        let st = std::process::Command::new("git")
-            .args(["clone", "-q", "--bare"])
-            .arg(&work)
-            .arg(&bare)
-            .status()
-            .unwrap();
-        assert!(st.success());
-        bare.to_string_lossy().to_string()
-    }
+    use crate::test_helpers::{bare_remote_with_commit, git_fixture};
 
     fn config_in(root: &Path) -> Config {
         let mut config = Config::default();
@@ -467,8 +460,8 @@ mod tests {
     #[test]
     fn detect_checkout_with_origin_from_subdir() {
         let dir = tempfile::tempdir().unwrap();
-        git_in(dir.path(), &["init", "-q"]);
-        git_in(
+        git_fixture(dir.path(), &["init", "-q"]);
+        git_fixture(
             dir.path(),
             &[
                 "remote",
@@ -492,7 +485,7 @@ mod tests {
     #[test]
     fn detect_checkout_bare_and_url_are_none() {
         let dir = tempfile::tempdir().unwrap();
-        let bare = bare_remote_with_commit(dir.path());
+        let bare = bare_remote_with_commit(dir.path(), "remote");
         assert_eq!(detect_local_checkout(&bare).unwrap(), None);
         assert_eq!(
             detect_local_checkout("https://github.com/acme/x.git").unwrap(),
@@ -510,15 +503,34 @@ mod tests {
 
         let wt = dir.path().join("wt");
         std::fs::create_dir_all(&wt).unwrap();
-        git_in(&wt, &["init", "-q"]);
+        git_fixture(&wt, &["init", "-q"]);
         let e = detect_local_checkout(wt.to_str().unwrap()).unwrap_err();
         assert!(e.to_string().contains("--local-path"), "{e}");
     }
 
     #[test]
+    fn register_checked_rejects_slugs_that_escape_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let conn = setup_db();
+        let mgr = RepoManager::new(&conn, &config);
+        for (slug, url) in [
+            (None, "https://example.com/acme/.."),
+            (Some("../x"), "https://example.com/acme/x.git"),
+            (Some("a/b"), "https://example.com/acme/x.git"),
+        ] {
+            let e = mgr
+                .register_checked(slug, url, None, None, |_, _| panic!("must not clone"))
+                .unwrap_err();
+            assert!(e.to_string().contains("invalid repo slug"), "{e}");
+        }
+        assert!(!dir.path().join("main").exists());
+    }
+
+    #[test]
     fn register_checked_clones_into_derived_path() {
         let dir = tempfile::tempdir().unwrap();
-        let remote = bare_remote_with_commit(dir.path());
+        let remote = bare_remote_with_commit(dir.path(), "remote");
         let conn = setup_db();
         let config = config_in(dir.path());
         let mgr = RepoManager::new(&conn, &config);
@@ -552,7 +564,7 @@ mod tests {
     #[test]
     fn register_checked_duplicate_slug_does_not_clone() {
         let dir = tempfile::tempdir().unwrap();
-        let remote = bare_remote_with_commit(dir.path());
+        let remote = bare_remote_with_commit(dir.path(), "remote");
         let conn = setup_db();
         let config = config_in(dir.path());
         let mgr = RepoManager::new(&conn, &config);
@@ -594,8 +606,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join("co");
         std::fs::create_dir_all(&wt).unwrap();
-        git_in(&wt, &["init", "-q"]);
-        git_in(
+        git_fixture(&wt, &["init", "-q"]);
+        git_fixture(
             &wt,
             &[
                 "remote",
