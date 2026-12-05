@@ -79,6 +79,109 @@ pub(crate) fn schema_typed(
     Arc::new(schema_obj)
 }
 
+/// Edit distance between two strings (Levenshtein, by chars).
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Lowercase a key and drop `_`/`-`, so `fromBranch`, `from_branch` and `from-branch` agree.
+fn norm_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Number of suggestion tiers `suggest_arg` tries, in order.
+const SUGGEST_TIERS: usize = 4;
+
+/// Pick the valid key closest to an unknown one. Tiers, in order: prefix either way,
+/// containment (both need an unknown key of 3+ chars), equal after lowercasing and
+/// dropping `_`/`-`, then a small edit distance. Ties go to the shortest edit distance,
+/// then alphabetical order.
+pub(crate) fn suggest_arg<'a>(unknown: &str, valid: &'a [String]) -> Option<&'a str> {
+    let long_enough = unknown.chars().count() >= 3;
+    let unknown_norm = norm_key(unknown);
+    for tier in 0..SUGGEST_TIERS {
+        let mut best: Option<(usize, &str)> = None;
+        for v in valid {
+            let d = levenshtein(v, unknown);
+            let matched = match tier {
+                0 => long_enough && (v.starts_with(unknown) || unknown.starts_with(v.as_str())),
+                1 => long_enough && (v.contains(unknown) || unknown.contains(v.as_str())),
+                2 => norm_key(v) == unknown_norm,
+                _ => {
+                    let longest = v.chars().count().max(unknown.chars().count());
+                    d <= 2 && d * 3 <= longest
+                }
+            };
+            if matched && best.is_none_or(|(bd, bv)| (d, v.as_str()) < (bd, bv)) {
+                best = Some((d, v.as_str()));
+            }
+        }
+        if let Some((_, v)) = best {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Reject any top-level argument key that is not in `valid` (the tool's schema properties,
+/// sorted). Returns a tool error naming every unknown key, the tool and the valid keys.
+pub(crate) fn check_unknown_args(
+    tool: &str,
+    valid: &[String],
+    args: &serde_json::Map<String, Value>,
+) -> Option<CallToolResult> {
+    let mut unknown: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !valid.iter().any(|v| v == k))
+        .collect();
+    if unknown.is_empty() {
+        return None;
+    }
+    unknown.sort_unstable();
+    let names = unknown
+        .iter()
+        .map(|k| format!("\"{k}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let valid_list = if valid.is_empty() {
+        "(none)".to_string()
+    } else {
+        valid.join(", ")
+    };
+    let hints: Vec<String> = unknown
+        .iter()
+        .filter_map(|k| suggest_arg(k, valid))
+        .map(|s| format!("did you mean \"{s}\"?"))
+        .collect();
+    let hint = if hints.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", hints.join(" "))
+    };
+    let noun = if unknown.len() == 1 {
+        "argument"
+    } else {
+        "arguments"
+    };
+    Some(tool_err(format!(
+        "unknown {noun} {names} for {tool}; valid: {valid_list}{hint}"
+    )))
+}
+
 /// Helper: extract an optional string arg from tool call arguments.
 pub(crate) fn get_arg<'a>(args: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
@@ -299,5 +402,56 @@ mod tests {
     #[test]
     fn get_bool_arg_returns_false_for_unrecognised_string() {
         assert!(!get_bool_arg(&bool_args(json!("yes")), "flag"));
+    }
+
+    fn keys(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn suggest_arg_tiers() {
+        let valid = keys(&[
+            "force",
+            "from_branch",
+            "name",
+            "repo",
+            "ticket_id",
+            "dry_run",
+        ]);
+        assert_eq!(suggest_arg("from", &valid), Some("from_branch"));
+        assert_eq!(suggest_arg("branch", &valid), Some("from_branch"));
+        assert_eq!(suggest_arg("fromBranch", &valid), Some("from_branch"));
+        assert_eq!(suggest_arg("from-branch", &valid), Some("from_branch"));
+        assert_eq!(suggest_arg("forse", &valid), Some("force"));
+        assert_eq!(suggest_arg("dryrun", &valid), Some("dry_run"));
+        assert_eq!(suggest_arg("zzz", &valid), None);
+        // Too short for prefix/contains matching.
+        assert_eq!(suggest_arg("f", &valid), None);
+    }
+
+    #[test]
+    fn check_unknown_args_message() {
+        let valid = keys(&["force", "from_branch", "name", "repo", "ticket_id"]);
+        let mut a = serde_json::Map::new();
+        a.insert("repo".into(), json!("r"));
+        assert!(check_unknown_args("t", &valid, &a).is_none());
+        a.insert("from".into(), json!("x"));
+        let r = check_unknown_args("conductor_create_worktree", &valid, &a).unwrap();
+        assert_eq!(r.is_error, Some(true));
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert_eq!(
+            text,
+            "unknown argument \"from\" for conductor_create_worktree; valid: force, from_branch, name, repo, ticket_id (did you mean \"from_branch\"?)"
+        );
+    }
+
+    #[test]
+    fn check_unknown_args_none_valid_and_multiple() {
+        let mut a = serde_json::Map::new();
+        a.insert("b".into(), json!(1));
+        a.insert("a".into(), json!(1));
+        let r = check_unknown_args("t", &[], &a).unwrap();
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert_eq!(text, "unknown arguments \"a\", \"b\" for t; valid: (none)");
     }
 }

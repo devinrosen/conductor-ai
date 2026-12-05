@@ -191,17 +191,36 @@ pub(super) fn tool_create_worktree(
         },
     ) {
         Ok((wt, warnings)) => {
-            let mut msg = format!(
-                "Worktree created.\nslug: {}\nbranch: {}\npath: {}\n",
-                wt.slug, wt.branch, wt.path
+            let msg = format_create_reply(
+                &wt.slug,
+                &wt.branch,
+                wt.base_branch.as_deref(),
+                &wt.path,
+                &warnings,
             );
-            for w in warnings {
-                msg.push_str(&format!("warning: {w}\n"));
-            }
             tool_ok(msg)
         }
         Err(e) => tool_err(e),
     }
+}
+
+/// Build the success reply for `conductor_create_worktree`. Names the base branch when known.
+fn format_create_reply(
+    slug: &str,
+    branch: &str,
+    base: Option<&str>,
+    path: &str,
+    warnings: &[String],
+) -> String {
+    let mut msg = format!("Worktree created.\nslug: {slug}\nbranch: {branch}\n");
+    if let Some(base) = base.filter(|b| !b.is_empty()) {
+        msg.push_str(&format!("base: {base}\n"));
+    }
+    msg.push_str(&format!("path: {path}\n"));
+    for w in warnings {
+        msg.push_str(&format!("warning: {w}\n"));
+    }
+    msg
 }
 
 pub(super) fn tool_delete_worktree(
@@ -378,6 +397,19 @@ mod tests {
     use super::super::test_helpers::make_test_conductor;
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn test_create_reply_names_default_base() {
+        let msg = format_create_reply("feat-x", "feat/x", Some("main"), "/tmp/x", &[]);
+        assert!(msg.contains("base: main\n"), "missing base line: {msg}");
+        assert!(msg.contains("branch: feat/x\n"));
+    }
+
+    #[test]
+    fn test_create_reply_omits_empty_base() {
+        let msg = format_create_reply("feat-x", "feat/x", Some(""), "/tmp/x", &[]);
+        assert!(!msg.contains("base:"), "{msg}");
+    }
 
     fn empty_args() -> serde_json::Map<String, Value> {
         serde_json::Map::new()
