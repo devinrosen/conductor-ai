@@ -157,4 +157,15 @@ payload=$(printf '%s' "$posted_body" | sed -n 's/.*conductor-review-data:v1 \([A
 assert_eq "1" "$(printf '%s' "$payload" | jq '.decided_findings | length' 2>/dev/null)" "decided_findings in the payload"
 assert_eq "true" "$(printf '%s' "$payload" | jq '.overall_approved' 2>/dev/null)" "approved in the payload"
 
+case_begin "warnings go to stderr, not next to the FLOW_OUTPUT on stdout (#3537)"
+new_case
+# origin/same points at HEAD, so the diff against it is empty.
+git update-ref refs/remotes/origin/same HEAD
+run_script submit-review.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+  PR_NUMBER=7 BASE_BRANCH=same FILE_OFF_DIFF=false PRIOR_OUTPUT="$PRIOR"
+assert_exit 0
+assert_stderr_contains "skipping off-diff filter"
+assert_stdout_not_contains "Warning:"
+require_flow_output
+
 finish

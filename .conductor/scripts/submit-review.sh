@@ -75,8 +75,8 @@ if [ -z "${BASE_BRANCH:-}" ] || [[ "${BASE_BRANCH}" == *"{{"* ]]; then
   BASE_BRANCH=$(gh pr view "${PR_NUMBER}" --json baseRefName -q .baseRefName 2>/dev/null || true)
 fi
 if [ -z "${BASE_BRANCH}" ]; then
-  echo "Warning: could not resolve PR base branch for PR #${PR_NUMBER} — skipping off-diff filter."
-  echo "         Findings will pass through unfiltered (not silently filtered against the wrong base)."
+  echo "Warning: could not resolve PR base branch for PR #${PR_NUMBER} — skipping off-diff filter." >&2
+  echo "         Findings will pass through unfiltered (not silently filtered against the wrong base)." >&2
   DIFF_FILE_COUNT=0
 else
   DIFF_FILES_JSON=$(git diff --name-only "origin/${BASE_BRANCH}...HEAD" 2>/dev/null \
@@ -85,7 +85,7 @@ else
 fi
 
 if [ "${DIFF_FILE_COUNT}" -eq 0 ]; then
-  echo "Warning: git diff returned no files for origin/${BASE_BRANCH:-<unresolved>}...HEAD — skipping off-diff filter to avoid silently dropping legitimate findings."
+  echo "Warning: git diff returned no files for origin/${BASE_BRANCH:-<unresolved>}...HEAD — skipping off-diff filter to avoid silently dropping legitimate findings." >&2
 else
   PRIOR_OUTPUT_FILTERED=$(echo "${PRIOR_OUTPUT}" | jq --argjson diff "${DIFF_FILES_JSON}" '
     ((.blocking_findings // []) | length) as $before
@@ -176,7 +176,7 @@ ensure_label() {
   fi
   case "${err}" in
     *"already exists"*) ;;
-    *) echo "Warning: could not create label ${name}: ${err}" ;;
+    *) echo "Warning: could not create label ${name}: ${err}" >&2 ;;
   esac
   return 0
 }
@@ -188,7 +188,7 @@ if [ "${FINDING_COUNT}" -gt 0 ] && [ "${FILE_OFF_DIFF_ENABLED}" = "true" ]; then
   # Deliberately not filtered by label: the reviewer identity can create issues
   # that GitHub then drops labels from, so a label filter never finds them (#3081).
   if ! EXISTING_ISSUES=$(gh issue list --state open --limit 1000 --json title,url); then
-    echo "Warning: could not list open issues for dedup — already-tracked findings may be filed again."
+    echo "Warning: could not list open issues for dedup — already-tracked findings may be filed again." >&2
     EXISTING_ISSUES="[]"
   fi
 
@@ -239,7 +239,7 @@ ${MESSAGE}"
       --title "${TITLE} (${FILE_LINE_REF})" \
       "${LABEL_ARGS[@]}" \
       --body "${ISSUE_BODY}"); then
-      echo "Warning: could not file off-diff issue for ${FILE_LINE_REF} — skipping."
+      echo "Warning: could not file off-diff issue for ${FILE_LINE_REF} — skipping." >&2
       continue
     fi
     ISSUE_URL=$(echo "${ISSUE_URL}" | tail -n 1)
@@ -267,7 +267,7 @@ ${MESSAGE}"
         if LABEL_ERR=$(gh issue edit "${ISSUE_NUMBER}" --add-label "${MISSING_CSV}" 2>&1); then
           echo "Applied labels ${MISSING_CSV} to #${ISSUE_NUMBER} after create dropped them"
         else
-          echo "Warning: issue #${ISSUE_NUMBER} was created without labels [${MISSING_CSV}]: ${LABEL_ERR}"
+          echo "Warning: issue #${ISSUE_NUMBER} was created without labels [${MISSING_CSV}]: ${LABEL_ERR}" >&2
           echo "         The reviewer identity likely lacks permission to label issues."
         fi
       fi
@@ -291,7 +291,7 @@ ${MESSAGE}"
         --url "${ISSUE_URL}" \
         --labels "${UPSERT_LABELS}" \
         --parent "${TICKET_SOURCE_ID}" \
-        2>/dev/null || echo "Warning: conductor ticket upsert failed for issue #${ISSUE_NUMBER} (non-fatal)"
+        2>/dev/null || echo "Warning: conductor ticket upsert failed for issue #${ISSUE_NUMBER} (non-fatal)" >&2
     fi
   done < <(echo "${OFF_DIFF_FINDINGS}" | jq -c '.[]')
 elif [ "${FINDING_COUNT}" -gt 0 ]; then
