@@ -470,7 +470,12 @@ mod tests {
         git_in(dir.path(), &["init", "-q"]);
         git_in(
             dir.path(),
-            &["remote", "add", "origin", "https://example.com/acme/qtest.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.com/acme/qtest.git",
+            ],
         );
         let sub = dir.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
@@ -590,7 +595,15 @@ mod tests {
         let wt = dir.path().join("co");
         std::fs::create_dir_all(&wt).unwrap();
         git_in(&wt, &["init", "-q"]);
-        git_in(&wt, &["remote", "add", "origin", "https://example.com/acme/qtest.git"]);
+        git_in(
+            &wt,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.com/acme/qtest.git",
+            ],
+        );
         let conn = setup_db();
         let config = config_in(dir.path());
         let mgr = RepoManager::new(&conn, &config);

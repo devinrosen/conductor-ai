@@ -64,7 +64,12 @@ fn repo_register_checkout_path_uses_it_as_local_path() {
     git_fixture(co.path(), &["init", "-q"]);
     git_fixture(
         co.path(),
-        &["remote", "add", "origin", "https://github.com/example/qtest.git"],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/qtest.git",
+        ],
     );
     let canon = std::fs::canonicalize(co.path()).unwrap();
     conductor_cmd(home.path())
@@ -73,8 +78,12 @@ fn repo_register_checkout_path_uses_it_as_local_path() {
         .assert()
         .success()
         .stdout(predicate::str::contains("qtest"))
-        .stdout(predicate::str::contains("https://github.com/example/qtest.git"))
-        .stdout(predicate::str::contains(canon.to_string_lossy().to_string()));
+        .stdout(predicate::str::contains(
+            "https://github.com/example/qtest.git",
+        ))
+        .stdout(predicate::str::contains(
+            canon.to_string_lossy().to_string(),
+        ));
 }
 
 #[test]
@@ -113,10 +122,7 @@ fn repo_register_url_clones_into_derived_path() {
         .assert()
         .success()
         .stdout(predicate::str::contains("proj"));
-    assert!(home
-        .path()
-        .join("workspaces/proj/main/.git")
-        .exists());
+    assert!(home.path().join("workspaces/proj/main/.git").exists());
 }
 
 #[test]

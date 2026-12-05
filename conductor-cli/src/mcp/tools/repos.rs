@@ -278,7 +278,12 @@ mod tests {
         git_ok(co.path(), &["init", "-q"]);
         git_ok(
             co.path(),
-            &["remote", "add", "origin", "https://github.com/acme/qtest.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/qtest.git",
+            ],
         );
         let args = args_with("remote_url", co.path().to_str().unwrap());
         let result = tool_register_repo(&conductor, &args);
@@ -316,10 +321,7 @@ mod tests {
             text.contains("my-repo"),
             "slug missing from output, got: {text}"
         );
-        assert!(
-            text.contains(&remote),
-            "remote_url missing, got: {text}"
-        );
+        assert!(text.contains(&remote), "remote_url missing, got: {text}");
         assert!(
             root.path().join("ws/my-repo/main/.git").exists(),
             "derived path should have been cloned"
