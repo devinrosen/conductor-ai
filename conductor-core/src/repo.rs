@@ -113,14 +113,7 @@ impl<'a> RepoManager<'a> {
         Self { conn, config }
     }
 
-    pub fn register(
-        &self,
-        slug: &str,
-        local_path: &str,
-        remote_url: &str,
-        workspace_dir: Option<&str>,
-    ) -> Result<Repo> {
-        // Check for duplicates
+    fn ensure_slug_free(&self, slug: &str) -> Result<()> {
         let exists: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM repos WHERE slug = :slug)",
             named_params! { ":slug": slug },
@@ -131,6 +124,78 @@ impl<'a> RepoManager<'a> {
                 slug: slug.to_string(),
             });
         }
+        Ok(())
+    }
+
+    /// Register a repo, never recording a `local_path` that doesn't exist.
+    ///
+    /// - `arg` that is a local non-bare git checkout with an `origin` remote is
+    ///   registered as that checkout (its origin URL is the remote). A directory
+    ///   without `origin`, or one that isn't a git repo, is refused with a hint
+    ///   naming `--local-path`. A bare repo directory is treated as a remote URL.
+    /// - An explicit `local_path` must exist.
+    /// - Without `local_path`, the derived `<workspace_root>/<slug>/main` is cloned
+    ///   first when missing (`on_clone(url, path)` is called before the clone).
+    ///   A failed clone records nothing.
+    pub fn register_checked(
+        &self,
+        slug: Option<&str>,
+        arg: &str,
+        local_path: Option<&str>,
+        workspace_dir: Option<&str>,
+        on_clone: impl FnOnce(&str, &str),
+    ) -> Result<Repo> {
+        let checkout = detect_local_checkout(arg)?;
+        if checkout.is_some() && local_path.is_some() {
+            return Err(ConductorError::InvalidInput(format!(
+                "`{arg}` is a local checkout; don't also pass --local-path. \
+                 To register a different remote at another path, pass the remote URL \
+                 as the argument."
+            )));
+        }
+        let remote_url = checkout
+            .as_ref()
+            .map(|c| c.remote_url.as_str())
+            .unwrap_or(arg);
+        let slug = slug
+            .map(str::to_string)
+            .unwrap_or_else(|| derive_slug_from_url(remote_url));
+        self.ensure_slug_free(&slug)?;
+
+        let local = if let Some(c) = &checkout {
+            c.path.clone()
+        } else if let Some(p) = local_path {
+            if !Path::new(p).exists() {
+                return Err(ConductorError::InvalidInput(format!(
+                    "--local-path {p} does not exist; clone the repo there first, or omit \
+                     --local-path and conductor will clone it to {}",
+                    derive_local_path(self.config, &slug)
+                )));
+            }
+            p.to_string()
+        } else {
+            let p = derive_local_path(self.config, &slug);
+            if !Path::new(&p).exists() {
+                on_clone(remote_url, &p);
+                if let Some(parent) = Path::new(&p).parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                crate::worktree::clone_repo(remote_url, &p)?;
+            }
+            p
+        };
+
+        self.register(&slug, &local, remote_url, workspace_dir)
+    }
+
+    pub fn register(
+        &self,
+        slug: &str,
+        local_path: &str,
+        remote_url: &str,
+        workspace_dir: Option<&str>,
+    ) -> Result<Repo> {
+        self.ensure_slug_free(slug)?;
 
         let id = crate::new_id();
         let now = Utc::now().to_rfc3339();
@@ -294,6 +359,58 @@ pub fn derive_slug_from_url(remote_url: &str) -> String {
     last.strip_suffix(".git").unwrap_or(last).to_string()
 }
 
+/// A local git work tree given where a remote URL was expected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalCheckout {
+    /// Top level of the work tree.
+    pub path: String,
+    /// URL of its `origin` remote.
+    pub remote_url: String,
+}
+
+fn git_stdout(dir: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// If `arg` is an existing directory that is a non-bare git work tree with an
+/// `origin` remote, return it. `Ok(None)` when `arg` isn't a directory (a URL) or
+/// is a bare repo (a valid remote). Other directories are refused with a hint
+/// naming `--local-path`.
+pub fn detect_local_checkout(arg: &str) -> Result<Option<LocalCheckout>> {
+    if !Path::new(arg).is_dir() {
+        return Ok(None);
+    }
+    let hint = format!(
+        "`{arg}` is a local directory, not a remote URL, and it has no `origin` remote. \
+         Run `conductor repo register <remote-url> --local-path {arg}`."
+    );
+    match git_stdout(arg, &["rev-parse", "--is-bare-repository"]).as_deref() {
+        Some("true") => return Ok(None),
+        Some(_) => {}
+        None => return Err(ConductorError::InvalidInput(hint)),
+    }
+    let Some(top) = git_stdout(arg, &["rev-parse", "--show-toplevel"]).filter(|t| !t.is_empty())
+    else {
+        return Err(ConductorError::InvalidInput(hint));
+    };
+    match git_stdout(arg, &["remote", "get-url", "origin"]).filter(|u| !u.is_empty()) {
+        Some(url) => Ok(Some(LocalCheckout {
+            path: top,
+            remote_url: url,
+        })),
+        None => Err(ConductorError::InvalidInput(hint)),
+    }
+}
+
 /// Derive a default local path for a repo from the config workspace root and slug.
 pub fn derive_local_path(config: &Config, slug: &str) -> String {
     config
@@ -312,6 +429,180 @@ mod tests {
 
     fn setup_db() -> Connection {
         crate::test_helpers::create_test_conn_fk_off()
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    fn bare_remote_with_commit(root: &Path) -> String {
+        let work = root.join("seed");
+        std::fs::create_dir_all(&work).unwrap();
+        git_in(&work, &["init", "-q", "-b", "main"]);
+        git_in(&work, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let bare = root.join("remote.git");
+        let st = std::process::Command::new("git")
+            .args(["clone", "-q", "--bare"])
+            .arg(&work)
+            .arg(&bare)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        bare.to_string_lossy().to_string()
+    }
+
+    fn config_in(root: &Path) -> Config {
+        let mut config = Config::default();
+        config.general.workspace_root = root.join("ws");
+        config
+    }
+
+    #[test]
+    fn detect_checkout_with_origin_from_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "-q"]);
+        git_in(
+            dir.path(),
+            &["remote", "add", "origin", "https://example.com/acme/qtest.git"],
+        );
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let c = detect_local_checkout(sub.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.remote_url, "https://example.com/acme/qtest.git");
+        assert_eq!(
+            std::fs::canonicalize(&c.path).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn detect_checkout_bare_and_url_are_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let bare = bare_remote_with_commit(dir.path());
+        assert_eq!(detect_local_checkout(&bare).unwrap(), None);
+        assert_eq!(
+            detect_local_checkout("https://github.com/acme/x.git").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_checkout_without_origin_or_non_git_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let e = detect_local_checkout(plain.to_str().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("--local-path"), "{e}");
+
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q"]);
+        let e = detect_local_checkout(wt.to_str().unwrap()).unwrap_err();
+        assert!(e.to_string().contains("--local-path"), "{e}");
+    }
+
+    #[test]
+    fn register_checked_clones_into_derived_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = bare_remote_with_commit(dir.path());
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let mgr = RepoManager::new(&conn, &config);
+        let mut cloned = false;
+        let repo = mgr
+            .register_checked(Some("proj"), &remote, None, None, |_, _| cloned = true)
+            .unwrap();
+        assert!(cloned);
+        assert!(Path::new(&repo.local_path).join(".git").exists());
+        assert_eq!(repo.local_path, derive_local_path(&config, "proj"));
+    }
+
+    #[test]
+    fn register_checked_clone_failure_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.git");
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let mgr = RepoManager::new(&conn, &config);
+        let res = mgr.register_checked(
+            Some("proj"),
+            missing.to_str().unwrap(),
+            None,
+            None,
+            |_, _| {},
+        );
+        assert!(res.is_err());
+        assert!(mgr.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn register_checked_duplicate_slug_does_not_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = bare_remote_with_commit(dir.path());
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let mgr = RepoManager::new(&conn, &config);
+        mgr.register("proj", dir.path().to_str().unwrap(), &remote, None)
+            .unwrap();
+        let mut cloned = false;
+        let res = mgr.register_checked(Some("proj"), &remote, None, None, |_, _| cloned = true);
+        assert!(matches!(res, Err(ConductorError::RepoAlreadyExists { .. })));
+        assert!(!cloned);
+        assert!(!derive_local_path_exists(&config, "proj"));
+    }
+
+    fn derive_local_path_exists(config: &Config, slug: &str) -> bool {
+        Path::new(&derive_local_path(config, slug)).exists()
+    }
+
+    #[test]
+    fn register_checked_missing_explicit_local_path_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let mgr = RepoManager::new(&conn, &config);
+        let missing = dir.path().join("absent");
+        let e = mgr
+            .register_checked(
+                Some("proj"),
+                "https://example.com/acme/proj.git",
+                Some(missing.to_str().unwrap()),
+                None,
+                |_, _| {},
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("--local-path"), "{e}");
+        assert!(mgr.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn register_checked_checkout_uses_it_as_local_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("co");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_in(&wt, &["init", "-q"]);
+        git_in(&wt, &["remote", "add", "origin", "https://example.com/acme/qtest.git"]);
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let mgr = RepoManager::new(&conn, &config);
+        let repo = mgr
+            .register_checked(None, wt.to_str().unwrap(), None, None, |_, _| {})
+            .unwrap();
+        assert_eq!(repo.slug, "qtest");
+        assert_eq!(repo.remote_url, "https://example.com/acme/qtest.git");
+        assert_eq!(
+            std::fs::canonicalize(&repo.local_path).unwrap(),
+            std::fs::canonicalize(&wt).unwrap()
+        );
     }
 
     #[test]

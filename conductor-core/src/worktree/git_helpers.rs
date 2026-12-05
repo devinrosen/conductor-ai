@@ -877,7 +877,7 @@ pub(super) fn delete_remote_branch(repo_path: &str, branch: &str) {
 /// Clone a remote repository into `local_path`.
 /// Uses `git clone -- <remote_url> <local_path>` so that a `remote_url`
 /// starting with `-` cannot be misinterpreted as a flag.
-pub(super) fn clone_repo(remote_url: &str, local_path: &str) -> Result<()> {
+pub(crate) fn clone_repo(remote_url: &str, local_path: &str) -> Result<()> {
     check_output(Command::new("git").args(["clone", "--", remote_url, local_path]))?;
     Ok(())
 }

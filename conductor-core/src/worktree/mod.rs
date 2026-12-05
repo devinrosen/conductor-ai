@@ -7,7 +7,7 @@ mod tests;
 
 pub use git_helpers::{list_remote_branches, MainHealthStatus};
 pub(crate) use git_helpers::{
-    lookup_merged, merged_prs_by_remote, skip_for_live_run, skip_for_local_work, tracked_changes,
+    clone_repo, lookup_merged, merged_prs_by_remote, skip_for_live_run, skip_for_local_work, tracked_changes,
 };
 pub use manager::{
     get_ticket_id_by_branch, label_to_branch_prefix, ActiveRunBaseNotice, KeptWorktree,
