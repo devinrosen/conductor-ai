@@ -94,37 +94,38 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Lowercase a key and drop `_`/`-`, so `fromBranch`, `from_branch` and `from-branch` agree.
+fn norm_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Number of suggestion tiers `suggest_arg` tries, in order.
+const SUGGEST_TIERS: usize = 4;
+
 /// Pick the valid key closest to an unknown one. Tiers, in order: prefix either way,
 /// containment (both need an unknown key of 3+ chars), equal after lowercasing and
 /// dropping `_`/`-`, then a small edit distance. Ties go to the shortest edit distance,
 /// then alphabetical order.
 pub(crate) fn suggest_arg<'a>(unknown: &str, valid: &'a [String]) -> Option<&'a str> {
     let long_enough = unknown.chars().count() >= 3;
-    let norm = |s: &str| -> String {
-        s.chars()
-            .filter(|c| *c != '_' && *c != '-')
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    type Tier<'t> = Box<dyn Fn(&str) -> bool + 't>;
-    let tiers: [Tier; 4] = [
-        Box::new(|v| long_enough && (v.starts_with(unknown) || unknown.starts_with(v))),
-        Box::new(|v| long_enough && (v.contains(unknown) || unknown.contains(v))),
-        Box::new(|v| norm(v) == norm(unknown)),
-        Box::new(|v| {
-            let d = levenshtein(v, unknown);
-            let longest = v.chars().count().max(unknown.chars().count());
-            d <= 2 && d * 3 <= longest
-        }),
-    ];
-    for matches in tiers {
+    let unknown_norm = norm_key(unknown);
+    for tier in 0..SUGGEST_TIERS {
         let mut best: Option<(usize, &str)> = None;
         for v in valid {
-            if !matches(v) {
-                continue;
-            }
             let d = levenshtein(v, unknown);
-            if best.is_none_or(|(bd, bv)| (d, v.as_str()) < (bd, bv)) {
+            let matched = match tier {
+                0 => long_enough && (v.starts_with(unknown) || unknown.starts_with(v.as_str())),
+                1 => long_enough && (v.contains(unknown) || unknown.contains(v.as_str())),
+                2 => norm_key(v) == unknown_norm,
+                _ => {
+                    let longest = v.chars().count().max(unknown.chars().count());
+                    d <= 2 && d * 3 <= longest
+                }
+            };
+            if matched && best.is_none_or(|(bd, bv)| (d, v.as_str()) < (bd, bv)) {
                 best = Some((d, v.as_str()));
             }
         }
