@@ -47,6 +47,11 @@ case "$1" in
         exit 0
         ;;
     esac
+    # pass_nextest: the file's content is the nextest output; exit zero (#3535)
+    if [ -f "$CARGO_STUB_DIR/pass_nextest" ]; then
+      cat "$CARGO_STUB_DIR/pass_nextest"
+      exit 0
+    fi
     # fail_nextest: the file's content is the nextest output; exit non-zero
     if [ -f "$CARGO_STUB_DIR/fail_nextest" ]; then
       cat "$CARGO_STUB_DIR/fail_nextest"
@@ -84,7 +89,7 @@ export PATH="$STUB_DIR/bin:$PATH"
 # switches to a feature branch and cd's into the repo.
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
@@ -282,6 +287,62 @@ run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
 assert_marker has_failures
 assert_jq '.failure_count == 2'
 assert_jq '.failures == ["cargo nextest -p conductor-core: conductor-core mod::test_a", "cargo nextest -p conductor-core: conductor-core mod::test_b"]'
+
+case_begin "leaky: a passing run names the leaky test"
+new_repo "$PASSING"
+commit_file "$repo" conductor-cli/src/lib.rs "pub fn f() {}" change
+printf '        PASS [   0.1s] (1/3) conductor-cli tests::a\n        LEAK [   0.105s] (2/3) conductor-cli tests::leaks_child\n     Summary [   1s] 3 tests run: 3 passed (1 leaky), 0 skipped\n' > "$STUB_DIR/pass_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-cli
+assert_no_markers
+assert_jq '.checks | any(.name == "cargo nextest -p conductor-cli" and .status == "pass" and (.summary | contains("(1 leaky: conductor-cli tests::leaks_child)")))'
+assert_jq '.leaky == ["cargo nextest -p conductor-cli: conductor-cli tests::leaks_child"]'
+assert_jq '.failures == []'
+
+case_begin "leaky: a test listed twice is named once, names sorted"
+new_repo "$PASSING"
+commit_file "$repo" conductor-cli/src/lib.rs "pub fn f() {}" change
+printf '        LEAK [   0.1s] (1/3) conductor-cli tests::b\n        LEAK [   0.1s] (2/3) conductor-cli tests::a\n     Summary [   1s] 3 tests run: 3 passed (2 leaky), 0 skipped\n        LEAK [   0.1s] conductor-cli tests::b\n' > "$STUB_DIR/pass_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-cli
+assert_no_markers
+assert_jq '.checks | any(.summary | contains("(2 leaky: conductor-cli tests::a, conductor-cli tests::b)"))'
+assert_jq '(.leaky | length) == 2'
+
+case_begin "leaky: more than 5 leaks show 5 names and +K more"
+new_repo "$PASSING"
+commit_file "$repo" conductor-cli/src/lib.rs "pub fn f() {}" change
+printf '        LEAK [   0.1s] cli t1\n        LEAK [   0.1s] cli t2\n        LEAK [   0.1s] cli t3\n        LEAK [   0.1s] cli t4\n        LEAK [   0.1s] cli t5\n        LEAK [   0.1s] cli t6\n        LEAK [   0.1s] cli t7\n     Summary [   1s] 7 tests run: 7 passed (7 leaky), 0 skipped\n' > "$STUB_DIR/pass_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-cli
+assert_no_markers
+assert_jq '.checks | any(.summary | contains("cli t5, +2 more") and (contains("cli t6") | not))'
+assert_jq '(.leaky | length) == 7'
+
+case_begin "leaky: no leak line leaves the summary and leaky list empty"
+new_repo "$PASSING"
+commit_file "$repo" conductor-cli/src/lib.rs "pub fn f() {}" change
+printf '        PASS [   0.1s] (1/3) conductor-cli tests::a\n     Summary [   1s] 3 tests run: 3 passed, 0 skipped\n' > "$STUB_DIR/pass_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-cli
+assert_no_markers
+assert_jq '.checks | any(.name == "cargo nextest -p conductor-cli" and .summary == "3 tests run: 3 passed, 0 skipped")'
+assert_jq '.leaky == []'
+
+case_begin "leaky: a failing run names its leaks, the signature lists only failures"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn f() {}" change
+printf '        FAIL [   0.1s] conductor-core mod::test_a\n        LEAK [   0.1s] conductor-core mod::leaks\n     Summary [   1s] 3 tests run: 2 passed (1 leaky), 1 failed\n' > "$STUB_DIR/fail_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_marker has_failures
+assert_jq '.checks | any(.status == "fail" and (.summary | contains("1 leaky: conductor-core mod::leaks")))'
+assert_jq '.failures == ["cargo nextest -p conductor-core: conductor-core mod::test_a"]'
+assert_jq '.leaky == ["cargo nextest -p conductor-core: conductor-core mod::leaks"]'
+
+case_begin "leaky: a LEAK-FAIL-only run names the test as failing"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/lib.rs "pub fn f() {}" change
+printf '   LEAK-FAIL [   0.1s] (1/2) conductor-core mod::leaks\n     Summary [   1s] 2 tests run: 1 passed, 1 failed\n' > "$STUB_DIR/fail_nextest"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
+assert_marker has_failures
+assert_jq '.context | contains("conductor-core mod::leaks") and (contains("without a test result") | not)'
+assert_jq '.failures | any(contains("conductor-core mod::leaks"))'
 
 case_begin "signature: a pass is empty"
 new_repo "$PASSING"
