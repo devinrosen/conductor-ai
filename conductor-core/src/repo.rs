@@ -449,7 +449,7 @@ mod tests {
         crate::test_helpers::create_test_conn_fk_off()
     }
 
-    use crate::test_helpers::{bare_remote_with_commit, git_fixture};
+    use crate::test_helpers::{bare_remote_with_commit, checkout_with_origin, git_fixture};
 
     fn config_in(root: &Path) -> Config {
         let mut config = Config::default();
@@ -460,16 +460,7 @@ mod tests {
     #[test]
     fn detect_checkout_with_origin_from_subdir() {
         let dir = tempfile::tempdir().unwrap();
-        git_fixture(dir.path(), &["init", "-q"]);
-        git_fixture(
-            dir.path(),
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://example.com/acme/qtest.git",
-            ],
-        );
+        checkout_with_origin(dir.path(), "https://example.com/acme/qtest.git");
         let sub = dir.path().join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         let c = detect_local_checkout(sub.to_str().unwrap())
@@ -606,16 +597,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wt = dir.path().join("co");
         std::fs::create_dir_all(&wt).unwrap();
-        git_fixture(&wt, &["init", "-q"]);
-        git_fixture(
-            &wt,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://example.com/acme/qtest.git",
-            ],
-        );
+        checkout_with_origin(&wt, "https://example.com/acme/qtest.git");
         let conn = setup_db();
         let config = config_in(dir.path());
         let mgr = RepoManager::new(&conn, &config);

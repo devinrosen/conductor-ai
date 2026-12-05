@@ -49,15 +49,9 @@ fn repo_list_is_empty(home: &std::path::Path) {
 fn repo_register_checkout_path_uses_it_as_local_path() {
     let home = tempfile::tempdir().unwrap();
     let co = tempfile::tempdir().unwrap();
-    conductor_core::test_helpers::git_fixture(co.path(), &["init", "-q"]);
-    conductor_core::test_helpers::git_fixture(
+    conductor_core::test_helpers::checkout_with_origin(
         co.path(),
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/qtest.git",
-        ],
+        "https://github.com/example/qtest.git",
     );
     let canon = std::fs::canonicalize(co.path()).unwrap();
     conductor_cmd(home.path())

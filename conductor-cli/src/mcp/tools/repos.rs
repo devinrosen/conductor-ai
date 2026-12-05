@@ -253,15 +253,9 @@ mod tests {
     fn test_dispatch_register_repo_checkout_path() {
         let (_f, conductor) = make_test_conductor();
         let co = tempfile::tempdir().unwrap();
-        conductor_core::test_helpers::git_fixture(co.path(), &["init", "-q"]);
-        conductor_core::test_helpers::git_fixture(
+        conductor_core::test_helpers::checkout_with_origin(
             co.path(),
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/acme/qtest.git",
-            ],
+            "https://github.com/acme/qtest.git",
         );
         let args = args_with("remote_url", co.path().to_str().unwrap());
         let result = tool_register_repo(&conductor, &args);

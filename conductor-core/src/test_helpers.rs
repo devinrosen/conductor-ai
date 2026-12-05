@@ -739,6 +739,12 @@ pub fn git_fixture(dir: &Path, args: &[&str]) {
     assert!(st.success(), "git {args:?} failed");
 }
 
+/// `git init` in `dir` and add an `origin` remote pointing at `url`.
+pub fn checkout_with_origin(dir: &Path, url: &str) {
+    git_fixture(dir, &["init", "-q"]);
+    git_fixture(dir, &["remote", "add", "origin", url]);
+}
+
 /// Build `<root>/<name>.git`, a bare repo cloned from a one-commit seed work tree
 /// at `<root>/seed`. Returns the bare repo's path.
 pub fn bare_remote_with_commit(root: &Path, name: &str) -> String {
