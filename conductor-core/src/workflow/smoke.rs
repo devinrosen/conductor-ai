@@ -776,6 +776,38 @@ mod tests {
         assert_eq!(driver_of(&conn, &id).0, "completed");
     }
 
+    /// A child run of `parent_id` with the given status, driven by its own agent run.
+    fn child_run(conn: &rusqlite::Connection, parent_id: &str, status: WorkflowRunStatus) -> String {
+        let child = new_run(conn);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
+            [parent_id, &child],
+        )
+        .unwrap();
+        crate::workflow::update_workflow_status(conn, &child, status, None, None).unwrap();
+        child
+    }
+
+    #[test]
+    fn cancel_smoke_descendants_leaves_cancelled_children_alone() {
+        let conn = crate::test_helpers::setup_db();
+        let root = new_run(&conn);
+        let child = child_run(&conn, &root, WorkflowRunStatus::Cancelled);
+        cancel_smoke_descendants(&conn, &root, "smoke", 0).unwrap();
+        assert_eq!(status_of(&conn, &child).as_deref(), Some("cancelled"));
+        assert_eq!(driver_of(&conn, &child).0, "cancelled");
+    }
+
+    #[test]
+    fn cancel_smoke_descendants_flips_a_failed_child() {
+        let conn = crate::test_helpers::setup_db();
+        let root = new_run(&conn);
+        let child = child_run(&conn, &root, WorkflowRunStatus::Failed);
+        cancel_smoke_descendants(&conn, &root, "smoke", 0).unwrap();
+        assert_eq!(status_of(&conn, &child).as_deref(), Some("cancelled"));
+        assert_eq!(driver_of(&conn, &child).0, "cancelled");
+    }
+
     #[test]
     fn cancellation_names_the_step() {
         let err = smoke_cancellation(&point("plan", SmokeStopKind::Agent));
