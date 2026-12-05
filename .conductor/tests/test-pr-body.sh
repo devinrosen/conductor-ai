@@ -28,6 +28,13 @@ assert_stdout_contains "## Verification"
 assert_stdout_contains "- cargo nextest -p conductor-core: 2433 tests run: 2433 passed, 0 skipped"
 assert_stdout_contains "- cargo clippy: no warnings"
 
+case_begin "a leaky test named in a verify check reaches the Verification section (#3535)"
+VERIFY_LEAKY='{"markers":[],"context":"PASS","passed":true,"checks":[{"name":"cargo nextest -p conductor-cli","status":"pass","summary":"3 tests run: 3 passed (1 leaky: conductor-cli tests::leaks_child), 0 skipped"}],"leaky":["cargo nextest -p conductor-cli: conductor-cli tests::leaks_child"]}'
+body "$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Changed the builder.')" "$(entry verify PASS "$VERIFY_LEAKY")")"
+assert_exit 0
+assert_stdout_contains "## Verification"
+assert_stdout_contains "1 leaky: conductor-cli tests::leaks_child"
+
 case_begin "the three real not-built/not-tested sentences are dropped, neighbours kept"
 IMPL=$(printf '%s\n\n%s\n%s\n' \
   "Added the retry loop. Nothing was built or tested here, so the new tests are uncompiled. It also logs each attempt." \

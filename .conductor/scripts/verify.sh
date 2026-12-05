@@ -38,6 +38,11 @@
 # failing test, validate FAIL line, failed smoke or failing script test case; the
 # check name alone for fmt, the schema tripwire and any failure whose log yields
 # no item), capped at 200 entries, and `failure_count`, the full entry count.
+# Leaky tests (#3535): the names of tests nextest reports as LEAK (they left a child
+# process or handle behind) are added to that nextest check's summary, e.g.
+# `3 passed (1 leaky: conductor-cli tests::foo)` (at most 5, then `+K more`), and all
+# of them are listed in a top-level `leaky` array of `<check>: <test>`. A leak stays a
+# pass; it is a warning, not a failure.
 # Skipped checks add nothing, and a pass emits [] and 0. verify-progress.sh reads
 # the last two verifies' signatures to decide whether ticket-to-pr gets one more
 # fix attempt.
@@ -89,13 +94,14 @@ failed=0
 sig_entries=""
 fail_details=""
 pass_names=""
+leaky_entries=""
 
 emit() {
   # $1 = markers JSON, $2 = context, $3 = passed (true/false)
   echo "<<<FLOW_OUTPUT>>>"
-  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" \
+  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" \
     '($sig | split("\n") | map(select(. != "")) | unique) as $f
-     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length)}'
+     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique)}'
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 
@@ -111,6 +117,31 @@ error_sig() {
     hdr != "" && /^[[:space:]]*-->/ { sub(/^[[:space:]]*--> */, ""); print hdr " @ " $0; hdr = "" }
     END { if (hdr != "") print hdr }
   ' "$1" | sort -u
+}
+
+# leaky_tests LOG — the sorted, unique names of tests nextest reports as LEAK or
+# LEAK-FAIL (#3535).
+leaky_tests() {
+  grep -E '^\s*LEAK(-FAIL)? \[' "$1" | sed -E 's/^[[:space:]]*[A-Z-]+ \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//' | sort -u || true
+}
+
+# name_leaky SUMMARY NAMES — SUMMARY with the leaky test names (newline-separated)
+# added: `(N leaky)` becomes `(N leaky: a, b, +K more)`, at most 5 names. Without
+# `(N leaky)` in SUMMARY the names are appended. No names, SUMMARY unchanged.
+name_leaky() {
+  local summary="$1" names="$2" list total
+  if [ -z "${names}" ]; then
+    printf '%s' "${summary}"
+    return
+  fi
+  total=$(printf '%s\n' "${names}" | grep -c .)
+  list=$(printf '%s\n' "${names}" | head -n 5 | paste -sd '|' - | sed 's/|/, /g')
+  [ "${total}" -gt 5 ] && list="${list}, +$((total - 5)) more"
+  if printf '%s' "${summary}" | grep -qE '\([0-9]+ leaky\)'; then
+    printf '%s' "${summary}" | sed -E "s/\(([0-9]+) leaky\)/(\1 leaky: $(printf '%s' "${list}" | sed -e 's/[\/&]/\\&/g'))/"
+  else
+    printf '%s (leaky: %s)' "${summary:-nextest}" "${list}"
+  fi
 }
 
 # record NAME STATUS SUMMARY [DETAIL [ITEMS]]
@@ -269,11 +300,17 @@ if [ "${failed}" -eq 0 ]; then
     nextest_status=0
     cargo nextest run -p "${crate}" --no-fail-fast --no-tests=pass "${features[@]+"${features[@]}"}" > "${log}" 2>&1 || nextest_status=$?
     summary=$(grep -E '^\s*Summary \[' "${log}" | tail -n 1 | sed -E 's/^[[:space:]]*Summary \[[^]]*\][[:space:]]*//')
+    leaks=$(leaky_tests "${log}")
+    if [ -n "${leaks}" ]; then
+      summary=$(name_leaky "${summary}" "${leaks}")
+      leaky_entries="${leaky_entries}
+$(printf '%s\n' "${leaks}" | sed "s/^/cargo nextest -p ${crate}: /")"
+    fi
     if [ "${nextest_status}" -eq 0 ]; then
       record "cargo nextest -p ${crate}" pass "${summary:-passed}"
       nextest_passed="${nextest_passed} ${crate}"
     else
-      all_failing=$(grep -E '^\s*(FAIL|TIMEOUT|SIGSEGV|SIGABRT) \[' "${log}" | sed -E 's/^[[:space:]]*[A-Z]+ \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//' | sort -u)
+      all_failing=$(grep -E '^\s*(FAIL|LEAK-FAIL|TIMEOUT|SIGSEGV|SIGABRT) \[' "${log}" | sed -E 's/^[[:space:]]*[A-Z-]+ \[[^]]*\][[:space:]]*(\([0-9]+\/[0-9]+\)[[:space:]]*)?//' | sort -u)
       failing=$(printf '%s\n' "${all_failing}" | head -n 20 | grep . || true)
       if [ -n "${failing}" ]; then
         panics=$(grep -E "panicked at|assertion .* failed|left: |right: " "${log}" | head -n 20)
