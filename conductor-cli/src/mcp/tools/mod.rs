@@ -850,13 +850,14 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
             "conductor_register_repo",
             "Register a repo with conductor. The slug is derived from the remote URL \
              (e.g. 'https://github.com/acme/my-repo' → slug 'my-repo'). \
-             The local_path defaults to ~/.conductor/workspaces/<slug>/main if not provided. \
+             If local_path is not provided, the repo is cloned to ~/.conductor/workspaces/<slug>/main \
+             (a failed clone registers nothing). \
              After registering, the repo is available to all other conductor tools.",
             schema(&[
-                ("remote_url", "Remote URL of the repo (e.g. https://github.com/acme/my-repo)", true),
+                ("remote_url", "Remote URL of the repo (e.g. https://github.com/acme/my-repo), or the path to an existing local checkout (its origin remote is used)", true),
                 (
                     "local_path",
-                    "Local path to the repo checkout (optional; defaults to ~/.conductor/workspaces/<slug>/main)",
+                    "Existing local checkout of the repo (optional; must exist. Without it conductor clones to ~/.conductor/workspaces/<slug>/main)",
                     false,
                 ),
             ]),

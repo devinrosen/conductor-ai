@@ -664,12 +664,13 @@ pub enum WorkflowCommands {
 pub enum RepoCommands {
     /// Register a repository
     Register {
-        /// Git remote URL
+        /// Git remote URL, or the path to an existing local checkout (its `origin` remote is used)
         remote_url: String,
         /// Short slug for the repo
         #[arg(long)]
         slug: Option<String>,
-        /// Local path to existing checkout (skips clone)
+        /// Local path to an existing checkout. Without it, conductor clones the repo to
+        /// <workspace_root>/<slug>/main
         #[arg(long)]
         local_path: Option<String>,
         /// Workspace directory for worktrees

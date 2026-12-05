@@ -62,17 +62,18 @@ pub(super) fn tool_register_repo(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::repo::{derive_local_path, derive_slug_from_url, RepoManager};
+    use conductor_core::repo::RepoManager;
 
     let remote_url = require_arg!(args, "remote_url");
     let conn = &conductor.conn;
     let config = &conductor.config;
-    let slug = derive_slug_from_url(remote_url);
-    let local = match get_arg(args, "local_path") {
-        Some(p) => p.to_string(),
-        None => derive_local_path(config, &slug),
-    };
-    match RepoManager::new(conn, config).register(&slug, &local, remote_url, None) {
+    match RepoManager::new(conn, config).register_checked(
+        None,
+        remote_url,
+        get_arg(args, "local_path"),
+        None,
+        |_, _| {},
+    ) {
         Ok(repo) => tool_ok(format!(
             "Registered repo: {slug}\nlocal_path: {local_path}\nremote_url: {remote_url}\ndefault_branch: {default_branch}\n",
             slug = repo.slug,
@@ -236,10 +237,47 @@ mod tests {
         assert!(text.contains("Missing required argument"), "got: {text}");
     }
 
+    /// A conductor whose workspace_root is inside `root`, plus a local bare remote
+    /// named `<name>.git` with one commit.
+    fn conductor_with_bare_remote(
+        root: &std::path::Path,
+        name: &str,
+    ) -> (tempfile::NamedTempFile, Conductor, String) {
+        let (f, mut conductor) = make_test_conductor();
+        conductor.config.general.workspace_root = root.join("ws");
+        let bare = conductor_core::test_helpers::bare_remote_with_commit(root, name);
+        (f, conductor, bare)
+    }
+
+    #[test]
+    fn test_dispatch_register_repo_checkout_path() {
+        let (_f, conductor) = make_test_conductor();
+        let co = tempfile::tempdir().unwrap();
+        conductor_core::test_helpers::checkout_with_origin(
+            co.path(),
+            "https://github.com/acme/qtest.git",
+        );
+        let args = args_with("remote_url", co.path().to_str().unwrap());
+        let result = tool_register_repo(&conductor, &args);
+        assert_ne!(result.is_error, Some(true), "got: {:?}", result.content);
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(text.contains("Registered repo: qtest"), "got: {text}");
+        assert!(
+            text.contains("remote_url: https://github.com/acme/qtest.git"),
+            "got: {text}"
+        );
+        let canon = std::fs::canonicalize(co.path()).unwrap();
+        assert!(text.contains(&*canon.to_string_lossy()), "got: {text}");
+    }
+
     #[test]
     fn test_dispatch_register_repo_ok() {
-        let (_f, conductor) = make_test_conductor();
-        let args = args_with("remote_url", "https://github.com/acme/my-repo");
+        let root = tempfile::tempdir().unwrap();
+        let (_f, conductor, remote) = conductor_with_bare_remote(root.path(), "my-repo");
+        let args = args_with("remote_url", &remote);
         let result = tool_register_repo(&conductor, &args);
         assert_ne!(
             result.is_error,
@@ -255,24 +293,24 @@ mod tests {
             text.contains("my-repo"),
             "slug missing from output, got: {text}"
         );
+        assert!(text.contains(&remote), "remote_url missing, got: {text}");
         assert!(
-            text.contains("https://github.com/acme/my-repo"),
-            "remote_url missing, got: {text}"
+            root.path().join("ws/my-repo/main/.git").exists(),
+            "derived path should have been cloned"
         );
     }
 
     #[test]
     fn test_dispatch_register_repo_with_local_path() {
         let (_f, conductor) = make_test_conductor();
+        let custom = tempfile::tempdir().unwrap();
+        let custom_path = custom.path().to_str().unwrap().to_string();
         let mut args = serde_json::Map::new();
         args.insert(
             "remote_url".into(),
             Value::String("https://github.com/acme/other-repo".into()),
         );
-        args.insert(
-            "local_path".into(),
-            Value::String("/custom/path/other-repo".into()),
-        );
+        args.insert("local_path".into(), Value::String(custom_path.clone()));
         let result = tool_register_repo(&conductor, &args);
         assert_ne!(
             result.is_error,
@@ -285,15 +323,16 @@ mod tests {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(
-            text.contains("/custom/path/other-repo"),
+            text.contains(&custom_path),
             "explicit local_path missing from output, got: {text}"
         );
     }
 
     #[test]
     fn test_dispatch_register_repo_duplicate() {
-        let (_f, conductor) = make_test_conductor();
-        let args = args_with("remote_url", "https://github.com/acme/dup-repo");
+        let root = tempfile::tempdir().unwrap();
+        let (_f, conductor, remote) = conductor_with_bare_remote(root.path(), "dup-repo");
+        let args = args_with("remote_url", &remote);
         let first = tool_register_repo(&conductor, &args);
         assert_ne!(first.is_error, Some(true), "first register should succeed");
         let second = tool_register_repo(&conductor, &args);
@@ -326,9 +365,10 @@ mod tests {
 
     #[test]
     fn test_dispatch_unregister_repo_ok() {
-        let (_f, conductor) = make_test_conductor();
+        let root = tempfile::tempdir().unwrap();
+        let (_f, conductor, remote) = conductor_with_bare_remote(root.path(), "to-remove");
         // Register first
-        let reg_args = args_with("remote_url", "https://github.com/acme/to-remove");
+        let reg_args = args_with("remote_url", &remote);
         let reg = tool_register_repo(&conductor, &reg_args);
         assert_ne!(reg.is_error, Some(true), "register should succeed");
         // Now unregister
