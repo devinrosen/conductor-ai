@@ -27,6 +27,13 @@ case "$1 $2" in
     if [ "${4:-}" = "--jq" ]; then jq -r "$5" "$d/reviews.json"; else cat "$d/reviews.json"; fi
     exit 0 ;;
   "api --method") exit 0 ;;
+  "label create") echo "$3" >> "$d/labels_created"; exit 0 ;;
+  "issue list") echo '[]'; exit 0 ;;
+  "issue create")
+    while [ $# -gt 0 ]; do [ "$1" = "--label" ] && echo "$2" >> "$d/labels_applied"; shift; done
+    echo "https://github.com/o/r/issues/900"; exit 0 ;;
+  "issue view") exit 0 ;;
+  "issue edit") exit 0 ;;
   "pr review")
     flag="$4"
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && body_file="$2"; shift; done
@@ -167,5 +174,33 @@ assert_exit 0
 assert_stderr_contains "skipping off-diff filter"
 assert_stdout_not_contains "Warning:"
 require_flow_output
+
+case_begin "off-diff labels are allowlisted: an injected label is never created or applied (#3539)"
+new_case
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Security","summary":"s","blocking_findings":[],
+  "off_diff_findings":[{"file":"src/old.txt","line":3,"severity":"warning","title":"t","reviewer":"Security","message":"m",
+    "labels":["bug","pwned","security"]}]}'
+run_script submit-review.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+  PR_NUMBER=7 BASE_BRANCH=main FILE_OFF_DIFF=true PRIOR_OUTPUT="$PRIOR"
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_stderr_contains "ignoring off-diff label pwned"
+created=$(cat "$stub/labels_created" 2>/dev/null)
+applied=$(cat "$stub/labels_applied" 2>/dev/null)
+case "$created" in *pwned*) fail "pwned label was created: $created" ;; esac
+case "$applied" in *pwned*) fail "pwned label was applied: $applied" ;; esac
+for l in conductor-off-diff bug security; do
+  printf '%s\n' "$applied" | grep -qx "$l" || fail "label $l not applied: $applied"
+done
+
+case_begin "every label aggregate-reviews can produce is in the submit-review allowlist (#3539)"
+allow=$(sed -n 's/^OFF_DIFF_LABEL_ALLOWLIST="\(.*\)"$/\1/p' "$SCRIPTS/submit-review.sh")
+[ -n "$allow" ] || fail "OFF_DIFF_LABEL_ALLOWLIST not found in submit-review.sh"
+produced=$( { grep -o 'labels: \[[^]]*\]' "$SCRIPTS/aggregate-reviews.sh" | grep -o '"[a-z-]*"' | tr -d '"'; echo bug; } | sort -u)
+[ -n "$produced" ] || fail "no labels found in aggregate-reviews.sh"
+for l in $produced; do
+  case " $allow " in *" $l "*) ;; *) fail "label $l from aggregate-reviews.sh is not in the allowlist [$allow]" ;; esac
+done
 
 finish

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # fetch-pr-replies.sh — collect PR replies posted since the last conductor review
 # Called as a script step before review-reply-check and review-aggregator.
-# Env vars: PR_NUMBER. Sets the has_replies marker when there are replies.
+# Env vars: PR_NUMBER, TRUSTED_REVIEW_BOTS (comma-separated bot logins whose
+# reviews count as conductor reviews, besides OWNER/MEMBER/COLLABORATOR authors).
+# Sets the has_replies marker when there are replies.
 #
 # Emits a FLOW_OUTPUT block whose `replies` field (read by review-reply-check
 # as structured_output) lists issue comments, review bodies and inline review
@@ -9,10 +11,16 @@
 # reviewer identity's own posts. It never reads findings from earlier reviews:
 # GitHub returns dismissed reviews too, and triaging stale findings is the trap
 # triage-reviews guards against. Only the latest review's timestamp and author
-# are used.
+# are used. A review carrying the marker counts only when its author is trusted
+# (lib-trusted-review.sh): anyone can post the marker, and an untrusted one
+# would otherwise set the window and hide or inject replies. It is treated as an
+# ordinary reply instead.
 #
 # Failures are non-fatal: with no replies, every finding stays blocking.
 set -euo pipefail
+
+# shellcheck source=lib-trusted-review.sh
+source "$(dirname "$0")/lib-trusted-review.sh"
 
 MAX_REPLIES=40
 MAX_BODY_CHARS=2000
@@ -46,8 +54,9 @@ fi
 
 # Most recent conductor review: its timestamp bounds the window and its author
 # is the reviewer identity whose posts are excluded.
-LAST_REVIEW=$(echo "${REVIEWS}" | jq -c '
-  [.[] | select((.body // "") | contains("<!-- conductor-review -->"))]
+LAST_REVIEW=$(echo "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
+  [.[] | select((.body // "") | contains("<!-- conductor-review -->"))
+       | select(trusted_author($bots))]
   | sort_by(.submitted_at) | last // empty')
 if [ -z "${LAST_REVIEW}" ]; then
   emit "No earlier conductor review on PR #${PR_NUMBER}; no replies to consider." "[]"
@@ -70,13 +79,14 @@ REPLIES=$(jq -cn \
   --arg since "${SINCE}" \
   --arg reviewer "${REVIEWER_LOGIN}" \
   --argjson max "${MAX_REPLIES}" \
-  --argjson maxchars "${MAX_BODY_CHARS}" '
+  --arg bots "${TRUSTED_REVIEW_BOTS:-}" \
+  --argjson maxchars "${MAX_BODY_CHARS}" "$(trusted_author_jq)"'
   def trim_body: if length > $maxchars then .[0:$maxchars] + " [truncated]" else . end;
   [
     ($issue[] | {kind: "comment", id: .id, url: .html_url, author: .user.login, author_type: .user.type, author_association: (.author_association // "NONE"),
                  at: .created_at, body: (.body // "")}),
     ($reviews[] | select((.body // "") != "")
-                | select((.body | contains("<!-- conductor-review -->")) | not)
+                | select(((.body | contains("<!-- conductor-review -->")) and trusted_author($bots)) | not)
                 | {kind: "review", id: .id, url: .html_url, author: .user.login, author_type: .user.type, author_association: (.author_association // "NONE"),
                    at: .submitted_at, body: .body}),
     ($inline[] | {kind: "inline", id: .id, url: .html_url, author: .user.login, author_type: .user.type, author_association: (.author_association // "NONE"),

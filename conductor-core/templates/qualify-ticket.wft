@@ -34,8 +34,8 @@ workflow qualify-ticket {
     script apply-qualification-label {
       run = ".conductor/scripts/apply-qualification-label.sh"
       env = {
-        TICKET_URL   = "{{ticket_url}}"
-        PRIOR_OUTPUT = "{{prior_context}}"
+        TICKET_URL     = "{{ticket_url}}"
+        PRIOR_CONTEXTS = "{{prior_contexts}}"
       }
     }
 

@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
+# apply-qualification-label.sh — label the ticket from assess-ticket-readiness's verdict.
+# Env vars: TICKET_URL, PRIOR_CONTEXTS (the {{prior_contexts}} JSON array).
+#
+# The verdict is read from the markers of the latest assess-ticket-readiness
+# entry, never from its text: that agent reads untrusted issue text, and
+# echoed text such as "READY" must not earn the qualified label (#3539).
+# Precedence when several markers are set: should_close > has_open_questions >
+# ticket_ready, so a conflict resolves to the more conservative verdict.
 set -euo pipefail
 
-PRIOR_OUTPUT="${PRIOR_OUTPUT:-}"
+PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
 TICKET_URL="${TICKET_URL:-}"
 
 # Parse owner, repo, and issue number from TICKET_URL
@@ -26,27 +34,56 @@ emit_output() {
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$output"
 }
 
-# Detect verdict — check SHOULD CLOSE before NOT READY before READY to avoid substring collisions
-if echo "$PRIOR_OUTPUT" | grep -q "SHOULD CLOSE"; then
+# PRIOR_CONTEXTS must be a JSON array. Empty or invalid input is an error, not
+# "no verdict" (#3537); jq's own message stays visible.
+if [ -z "$PRIOR_CONTEXTS" ] || ! echo "$PRIOR_CONTEXTS" | jq -e 'type == "array"' > /dev/null; then
+  echo "ERROR: PRIOR_CONTEXTS is empty or not a JSON array: ${PRIOR_CONTEXTS:0:200}" >&2
+  exit 1
+fi
+
+# Markers of the latest assess-ticket-readiness entry (the step runs in a
+# do-while, so the last iteration wins). A jq failure stops the script.
+if ! ASSESS_MARKERS=$(echo "$PRIOR_CONTEXTS" | jq -c '
+  [.[] | select(.step == "assess-ticket-readiness")] | last | (.markers // [])'); then
+  echo "ERROR: could not read markers from PRIOR_CONTEXTS" >&2
+  exit 1
+fi
+
+has_marker() {
+  echo "$ASSESS_MARKERS" | jq -e --arg m "$1" 'index($m) != null' > /dev/null
+}
+
+check_marker() {
+  local rc=0
+  has_marker "$1" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) echo "ERROR: could not read markers (jq exit ${rc})" >&2; exit 1 ;;
+  esac
+}
+
+if check_marker "should_close"; then
   TARGET_LABEL="pending-close"
   LABEL_COLOR="d93f0b"
   LABEL_DESC="Ticket is invalid, resolved, or no longer actionable"
   MARKERS='["should_close"]'
-  CONTEXT_MSG="Applied 'pending-close' label to ticket #${ISSUE_NUMBER} (SHOULD CLOSE verdict)"
-elif echo "$PRIOR_OUTPUT" | grep -q "NOT READY"; then
+  CONTEXT_MSG="Applied 'pending-close' label to ticket #${ISSUE_NUMBER} (should_close marker)"
+elif check_marker "has_open_questions"; then
   TARGET_LABEL="needs-work"
   LABEL_COLOR="e4e669"
   LABEL_DESC="Ticket requires clarification before implementation"
   MARKERS='["has_open_questions"]'
-  CONTEXT_MSG="Applied 'needs-work' label to ticket #${ISSUE_NUMBER} (NOT READY verdict)"
-elif echo "$PRIOR_OUTPUT" | grep -q "READY"; then
+  CONTEXT_MSG="Applied 'needs-work' label to ticket #${ISSUE_NUMBER} (has_open_questions marker)"
+elif check_marker "ticket_ready"; then
   TARGET_LABEL="qualified"
   LABEL_COLOR="0075ca"
   LABEL_DESC="Ticket is ready for autonomous implementation"
   MARKERS='["ticket_ready"]'
-  CONTEXT_MSG="Applied 'qualified' label to ticket #${ISSUE_NUMBER} (READY verdict)"
+  CONTEXT_MSG="Applied 'qualified' label to ticket #${ISSUE_NUMBER} (ticket_ready marker)"
 else
-  emit_output '[]' "Could not determine verdict from prior output — no SHOULD CLOSE, NOT READY, or READY found"
+  echo "Warning: no verdict marker from assess-ticket-readiness; no label applied" >&2
+  emit_output '[]' "Could not determine verdict: assess-ticket-readiness set no should_close, has_open_questions or ticket_ready marker"
   exit 0
 fi
 
