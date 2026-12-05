@@ -119,7 +119,8 @@ workflow review-pr {
   script fetch-pr-replies {
     run = ".conductor/scripts/fetch-pr-replies.sh"
     env = {
-      PR_NUMBER = "{{pr_number}}"
+      PR_NUMBER           = "{{pr_number}}"
+      TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
     }
   }
 

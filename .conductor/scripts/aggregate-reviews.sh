@@ -61,7 +61,8 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
 fi
 
 if ! result=$(jq -c '
-  # step name -> display name and off-diff labels
+  # step name -> display name and off-diff labels. A new label must also go into
+  # OFF_DIFF_LABEL_ALLOWLIST in submit-review.sh, or it is dropped when filing.
   def reviewers: {
     "review-architecture":       {name: "Architecture",       labels: ["refactor"]},
     "review-dry-abstraction":    {name: "DRY Abstraction",    labels: ["refactor"]},
