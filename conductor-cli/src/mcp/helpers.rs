@@ -106,7 +106,8 @@ pub(crate) fn suggest_arg<'a>(unknown: &str, valid: &'a [String]) -> Option<&'a 
             .flat_map(char::to_lowercase)
             .collect()
     };
-    let tiers: [Box<dyn Fn(&str) -> bool>; 4] = [
+    type Tier<'t> = Box<dyn Fn(&str) -> bool + 't>;
+    let tiers: [Tier; 4] = [
         Box::new(|v| long_enough && (v.starts_with(unknown) || unknown.starts_with(v))),
         Box::new(|v| long_enough && (v.contains(unknown) || unknown.contains(v))),
         Box::new(|v| norm(v) == norm(unknown)),
