@@ -167,6 +167,11 @@ FINDING_COUNT=$(echo "${OFF_DIFF_FINDINGS}" | jq 'length')
 FILED_ISSUES=""
 UNFILED_OFF_DIFF=""
 
+# Labels an off-diff finding may carry. Keep in step with the reviewer label map
+# in aggregate-reviews.sh (plus its critical -> bug rule); test-submit-review.sh
+# fails when a label there is missing here.
+OFF_DIFF_LABEL_ALLOWLIST="refactor security enhancement bug documentation"
+
 # Create a label if it doesn't exist. Failures other than "already exists" are
 # logged, not hidden (#3081) — labelling is best-effort and never fails the step.
 ensure_label() {
@@ -224,6 +229,16 @@ if [ "${FINDING_COUNT}" -gt 0 ] && [ "${FILE_OFF_DIFF_ENABLED}" = "true" ]; then
     LABEL_ARGS=(--label "conductor-off-diff")
     while IFS= read -r label; do
       [ -z "${label}" ] && continue
+      # Labels come from reviewer agents that read PR content: only allowlisted
+      # names are created or applied (#3539). Exact match, no globbing.
+      allowed=false
+      for ok in ${OFF_DIFF_LABEL_ALLOWLIST}; do
+        if [ "${label}" = "${ok}" ]; then allowed=true; break; fi
+      done
+      if [ "${allowed}" != "true" ]; then
+        echo "Warning: ignoring off-diff label ${label} (not in the allowlist)" >&2
+        continue
+      fi
       ensure_label "${label}" "ededed"
       REQUESTED_LABELS+=("${label}")
       LABEL_ARGS+=(--label "${label}")
