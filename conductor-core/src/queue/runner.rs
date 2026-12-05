@@ -13,6 +13,11 @@
 //! `running` while the #3492 waiter (or its hand-off to the resume) is pending. When nothing is
 //! left to run, `queue.empty` fires once.
 //!
+//! A start that fails before its run exists (admission, worktree, launch) parks the item: at
+//! once when the failure is permanent (a missing workflow or checkout), after
+//! [`MAX_START_FAILURES`] consecutive transient failures otherwise. Either way the runner
+//! moves on to the next ready item (#3533).
+//!
 //! The merge lane takes an `approved` item to `merging` by launching `verify-and-merge` on
 //! its PR, one item at a time machine-wide so each merge sees the previous one's base, and
 //! outside `max_concurrent`. A completed merge run makes the item `merged`, which the same
@@ -421,6 +426,19 @@ pub struct RunnerState {
     /// Whether the previous tick left something to run; `None` before the first tick, so a
     /// runner started on an idle queue says nothing.
     was_busy: Option<bool>,
+    /// Consecutive transient start failures per item id, in memory (a restart resets them).
+    start_failures: HashMap<String, u32>,
+}
+
+/// Consecutive transient start failures after which an item is parked: about 50 s at the
+/// default 10 s poll.
+pub(super) const MAX_START_FAILURES: u32 = 5;
+
+impl RunnerState {
+    #[cfg(test)]
+    pub(super) fn start_failures_is_empty(&self) -> bool {
+        self.start_failures.is_empty()
+    }
 }
 
 /// What one [`tick`] did.
@@ -883,6 +901,35 @@ fn park_run(
     )
 }
 
+/// Park an item whose start failed before its run existed. The item is read afresh. A
+/// resume keeps its run id; a fresh start has none to report.
+fn park_start(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    reason: &str,
+) -> Result<()> {
+    let item = super::get_item(conn, &item.id)?;
+    let run_id = item
+        .resume_from_step
+        .as_ref()
+        .and(item.workflow_run_id.as_deref());
+    park(
+        conn,
+        config,
+        host,
+        &item,
+        &ParkSpec {
+            reason,
+            from: ParkedFrom::Run,
+            sign_off_needed: false,
+            run_id,
+            failed_step: None,
+        },
+    )
+}
+
 /// Park an item from the merge lane.
 fn park_merge(
     conn: &Connection,
@@ -1016,7 +1063,7 @@ fn start_merge(
         Ok(true) => report.merges_started.push(item.id.clone()),
         Ok(false) => report.moved.push(item.id.clone()),
         Err(StartError::Held) => {}
-        Err(StartError::Failed(message)) => note_error(report, message),
+        Err(StartError::Failed { message, .. }) => note_error(report, message),
     }
     Ok(())
 }
@@ -1066,7 +1113,7 @@ fn merge_item(
         Err(e) => {
             // The run never started; the next tick tries again.
             set_state(conn, &item.id, QueueState::Approved, None)?;
-            Err(StartError::Failed(format!(
+            Err(StartError::transient(format!(
                 "starting the merge for {label}: {e}"
             )))
         }
@@ -1119,6 +1166,11 @@ fn start_ready(
         items = list_items(conn)?;
     }
 
+    state.start_failures.retain(|id, _| {
+        items
+            .iter()
+            .any(|i| i.id == *id && i.state == QueueState::Ready)
+    });
     let mut running_now = running(&items);
     for item in items.iter().filter(|i| i.state == QueueState::Ready) {
         if running_now >= max {
@@ -1129,15 +1181,38 @@ fn start_ready(
         }
         match start_item(conn, config, host, item) {
             Ok(true) => {
+                state.start_failures.remove(&item.id);
                 running_now += 1;
                 report.started.push(item.id.clone());
             }
             // Parked instead of started.
-            Ok(false) => report.moved.push(item.id.clone()),
+            Ok(false) => {
+                state.start_failures.remove(&item.id);
+                report.moved.push(item.id.clone());
+            }
             Err(StartError::Held) => break,
-            Err(StartError::Failed(message)) => {
-                note_error(report, message);
-                break;
+            Err(StartError::Failed { message, transient }) => {
+                // A failure that can't be fixed by waiting, or one that keeps happening, parks
+                // the item so the ones behind it still start.
+                let reason = if !transient {
+                    Some(format!("couldn't start: {message}"))
+                } else {
+                    let n = state.start_failures.entry(item.id.clone()).or_insert(0);
+                    *n += 1;
+                    (*n >= MAX_START_FAILURES).then(|| {
+                        format!("couldn't start after {MAX_START_FAILURES} attempts: {message}")
+                    })
+                };
+                match reason {
+                    Some(reason) => {
+                        state.start_failures.remove(&item.id);
+                        match park_start(conn, config, host, item, &reason) {
+                            Ok(()) => report.moved.push(item.id.clone()),
+                            Err(e) => note_error(report, format!("parking {}: {e}", item.label())),
+                        }
+                    }
+                    None => note_error(report, message),
+                }
             }
         }
     }
@@ -1147,12 +1222,45 @@ fn start_ready(
 enum StartError {
     /// Admission refused: starts are held, the item stays `ready`.
     Held,
-    Failed(String),
+    /// The start failed before a run existed. `transient` failures are retried a bounded
+    /// number of times; the others park the item at once.
+    Failed { message: String, transient: bool },
+}
+
+impl StartError {
+    fn transient(message: String) -> Self {
+        StartError::Failed {
+            message,
+            transient: true,
+        }
+    }
+
+    fn classified(message: String, e: &ConductorError) -> Self {
+        StartError::Failed {
+            message,
+            transient: start_failure_is_transient(e),
+        }
+    }
 }
 
 impl From<ConductorError> for StartError {
     fn from(e: ConductorError) -> Self {
-        StartError::Failed(e.to_string())
+        StartError::classified(e.to_string(), &e)
+    }
+}
+
+/// Whether waiting could fix a start failure: a busy database, a `git` or `gh` hiccup, an I/O
+/// error. A missing workflow, checkout or repo, or invalid input, can't be fixed by trying
+/// again.
+pub(super) fn start_failure_is_transient(e: &ConductorError) -> bool {
+    use std::io::ErrorKind;
+    match e {
+        ConductorError::Database(_) | ConductorError::GhCli(_) | ConductorError::Git(_) => true,
+        ConductorError::Io(io) => !matches!(
+            io.kind(),
+            ErrorKind::NotFound | ErrorKind::PermissionDenied
+        ),
+        _ => false,
     }
 }
 
@@ -1191,10 +1299,10 @@ fn hold_on_refusal<T>(
             return Err(StartError::Held);
         }
         Err(e) => {
-            return Err(StartError::Failed(format!(
-                "admission check for {}: {e}",
-                item.label()
-            )))
+            return Err(StartError::classified(
+                format!("admission check for {}: {e}", item.label()),
+                &e,
+            ))
         }
     };
     set_hold(conn, None, None)?;
@@ -1225,7 +1333,9 @@ fn start_item(
 
     let worktree = host
         .create_worktree(conn, config, item)
-        .map_err(|e| StartError::Failed(format!("creating the worktree for {label}: {e}")))?;
+        .map_err(|e| {
+            StartError::classified(format!("creating the worktree for {label}: {e}"), &e)
+        })?;
     set_worktree(conn, &item.id, &worktree.id)?;
     // A retry starts over: the old run must not be re-watched if the runner dies before the
     // new one is recorded.
@@ -1245,7 +1355,7 @@ fn start_item(
         Err(e) => {
             // The run never started; the next tick tries again.
             set_state(conn, &item.id, QueueState::Ready, None)?;
-            Err(StartError::Failed(format!(
+            Err(StartError::transient(format!(
                 "starting the run for {label}: {e}"
             )))
         }

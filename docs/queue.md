@@ -60,7 +60,12 @@ poll_secs = 10       # seconds between polls
    workflow through `workflow launch-detached`. A refusal leaves the item `ready` and holds
    starts until the window resets (15 minutes when the refusal names no reset time); the hold
    shows in `queue status`. An item readied by `queue retry --from-step` resumes its run
-   instead (see below), through the same checks.
+   instead (see below), through the same checks. A start that fails before its run exists
+   parks the item when the failure is permanent (a missing workflow or checkout, an invalid
+   input, a deleted repo). A transient one (database busy, a `git`, `gh` or I/O error, a
+   launch error) leaves it `ready` and parks it after 5 consecutive failures. Either way the
+   runner moves on to the next ready item. The count is kept in memory and restarts with the
+   runner.
 6. When the queue goes from something to run to nothing, fires `queue.empty`.
 
 The item is marked `running` with its worktree before the run is launched. After a crash the
@@ -129,7 +134,7 @@ An item that needs a person is *parked* with a reason, and the lane that parked 
 
 | Lane | Parked when |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review |
+| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review, or couldn't start (`couldn't start: <error>`) |
 | `merge` | `verify-and-merge` refused, a sign-off is needed, or the item has no worktree |
 | `dependency` | an item it waits on is parked (`waiting on parked <repo>#<n>`) |
 
