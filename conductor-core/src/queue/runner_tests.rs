@@ -7,7 +7,8 @@ use rusqlite::{named_params, Connection};
 
 use super::runner::{
     claim, release, request_stop, run_loop, runner_status_with, tick, Claim, LaunchRequest,
-    LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MERGE_WORKFLOW,
+    LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MAX_START_FAILURES,
+    MERGE_WORKFLOW,
 };
 use super::*;
 use crate::test_helpers::{
@@ -65,6 +66,10 @@ struct FakeHost {
     /// `Some(resets_at)`: admission refuses, naming that reset time.
     refuse: RefCell<Option<Option<DateTime<Utc>>>>,
     launch_fails: Cell<bool>,
+    /// Workflows `admit` reports as not found.
+    missing_workflows: RefCell<HashSet<String>>,
+    /// The next this-many `create_worktree` calls fail transiently.
+    worktree_failures: Cell<u32>,
     /// The runner's heartbeat as `create_worktree` saw it, one entry per call.
     heartbeats_seen: RefCell<Vec<Option<String>>>,
     /// Seconds the (slow) `create_worktree` takes, as the fake clock sees it.
@@ -91,6 +96,8 @@ impl FakeHost {
             admit_calls: Cell::new(0),
             refuse: RefCell::new(None),
             launch_fails: Cell::new(false),
+            missing_workflows: RefCell::default(),
+            worktree_failures: Cell::new(0),
             heartbeats_seen: RefCell::default(),
             worktree_secs: Cell::new(0),
             steal_claim: Cell::new(false),
@@ -161,6 +168,11 @@ impl QueueHost for FakeHost {
     ) -> Result<AdmissionDecision> {
         self.admit_calls.set(self.admit_calls.get() + 1);
         self.admitted_workflows.borrow_mut().push(workflow.into());
+        if self.missing_workflows.borrow().contains(workflow) {
+            return Err(ConductorError::Workflow(format!(
+                "Workflow '{workflow}' not found in any of the configured workflow directories"
+            )));
+        }
         match *self.refuse.borrow() {
             Some(resets_at) => Err(ConductorError::UsageAdmissionRefused(Box::new(refusal(
                 resets_at,
@@ -189,6 +201,10 @@ impl QueueHost for FakeHost {
             .unwrap();
         self.heartbeats_seen.borrow_mut().push(seen);
         self.advance(self.worktree_secs.get());
+        if self.worktree_failures.get() > 0 {
+            self.worktree_failures.set(self.worktree_failures.get() - 1);
+            return Err(ConductorError::Io(std::io::Error::other("transient")));
+        }
         if self.steal_claim.replace(false) {
             conn.execute("UPDATE queue_runner SET pid = 2000 WHERE id = 1", [])
                 .unwrap();
@@ -723,6 +739,155 @@ fn a_launch_failure_puts_the_item_back_and_is_reported() {
     f.host.launch_fails.set(false);
     assert_eq!(f.tick().started.len(), 1);
     assert_eq!(f.runner().last_error, None);
+}
+
+#[test]
+fn repeated_launch_failures_park_the_item() {
+    let f = Fixture::new(1);
+    f.host.launch_fails.set(true);
+    for _ in 0..MAX_START_FAILURES - 1 {
+        f.tick();
+        assert_eq!(f.item(1).state, QueueState::Ready);
+    }
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(item.parked_from, Some(ParkedFrom::Run));
+    assert!(item
+        .parked_reason
+        .unwrap()
+        .contains("couldn't start after 5 attempts"));
+}
+
+impl Fixture {
+    /// Make item `n`'s workflow one the host can't find.
+    fn lose_workflow(&self, n: usize) {
+        self.conn
+            .execute(
+                "UPDATE queue_items SET workflow = 'nope' WHERE id = ?1",
+                [self.item(n).id],
+            )
+            .unwrap();
+        self.host
+            .missing_workflows
+            .borrow_mut()
+            .insert("nope".into());
+    }
+}
+
+#[test]
+fn an_item_whose_workflow_is_missing_is_parked_and_the_next_item_starts() {
+    let f = Fixture::new(2);
+    f.lose_workflow(1);
+    let report = f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Run));
+    let reason = one.parked_reason.unwrap();
+    assert!(reason.starts_with("couldn't start: "), "{reason}");
+    assert!(reason.contains("Workflow 'nope' not found"), "{reason}");
+    assert_eq!(f.host.parked.borrow().len(), 1);
+    assert_eq!(f.host.park_details.borrow()[0].0, None);
+    assert_eq!(f.item(2).state, QueueState::Running);
+    assert_eq!(report.started, vec![f.item(2).id]);
+}
+
+#[test]
+fn a_parked_start_failure_parks_its_dependents() {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.lose_workflow(1);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Parked);
+    assert_eq!(two.parked_from, Some(ParkedFrom::Dependency));
+    assert_eq!(
+        f.host.park_details.borrow()[0].2,
+        vec!["alpha#2".to_string()]
+    );
+}
+
+#[test]
+fn a_transient_start_failure_is_retried_then_parked_after_n_failures() {
+    let mut f = Fixture::new(2);
+    f.config.queue.max_concurrent = 1;
+    f.host.worktree_failures.set(u32::MAX);
+    let report = f.tick();
+    assert!(report.error.is_some());
+    assert_eq!(f.item(1).state, QueueState::Ready);
+    assert!(f.runner().last_error.is_some());
+    // The loop didn't break: item 2 was tried too.
+    assert_eq!(f.host.heartbeats_seen.borrow().len(), 2);
+
+    for _ in 1..MAX_START_FAILURES {
+        f.tick();
+    }
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert!(one
+        .parked_reason
+        .unwrap()
+        .contains("couldn't start after 5 attempts"));
+    assert_eq!(f.host.parked.borrow().len(), 2, "both items parked");
+}
+
+#[test]
+fn a_transient_failure_does_not_stop_the_next_item_starting() {
+    let mut f = Fixture::new(2);
+    f.config.queue.max_concurrent = 1;
+    f.host.worktree_failures.set(1);
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Ready);
+    assert_eq!(report.started, vec![f.item(2).id]);
+}
+
+#[test]
+fn a_start_that_succeeds_resets_the_failure_count() {
+    let f = Fixture::new(1);
+    f.host.worktree_failures.set(MAX_START_FAILURES - 1);
+    for _ in 0..MAX_START_FAILURES - 1 {
+        f.tick();
+    }
+    assert_eq!(f.item(1).state, QueueState::Ready);
+    assert_eq!(f.tick().started.len(), 1);
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert!(f.host.parked.borrow().is_empty());
+    assert!(f.state.borrow().start_failures_is_empty());
+}
+
+#[test]
+fn retry_requeues_an_item_parked_before_its_run_started() {
+    let f = Fixture::new(1);
+    f.lose_workflow(1);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+
+    f.host.missing_workflows.borrow_mut().clear();
+    retry_item(&f.conn, "alpha#1", None).unwrap();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert_eq!(one.parked_reason, None);
+
+    f.host.advance(61);
+    assert_eq!(f.tick().started, vec![one.id]);
+    assert_eq!(f.launches(), 1);
+}
+
+#[test]
+fn start_failures_are_classified() {
+    use super::runner::start_failure_is_transient as t;
+    use std::io::{Error, ErrorKind};
+    assert!(t(&ConductorError::Database(
+        rusqlite::Error::QueryReturnedNoRows
+    )));
+    assert!(t(&ConductorError::Io(Error::new(ErrorKind::TimedOut, "x"))));
+    assert!(!t(&ConductorError::Io(Error::new(
+        ErrorKind::NotFound,
+        "x"
+    ))));
+    assert!(!t(&ConductorError::Workflow("missing".into())));
+    assert!(!t(&ConductorError::RepoNotFound { slug: "x".into() }));
 }
 
 #[test]

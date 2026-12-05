@@ -164,7 +164,7 @@ crate::impl_sql_enum!(SignOff);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ParkedFrom {
-    /// The ticket run failed, was cancelled or never got an approved review.
+    /// The ticket run failed, was cancelled, never got an approved review or couldn't start.
     Run,
     /// `verify-and-merge` refused, a sign-off is needed or the worktree is gone.
     Merge,
