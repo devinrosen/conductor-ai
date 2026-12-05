@@ -408,7 +408,14 @@ mod tests {
 
     #[test]
     fn suggest_arg_tiers() {
-        let valid = keys(&["force", "from_branch", "name", "repo", "ticket_id", "dry_run"]);
+        let valid = keys(&[
+            "force",
+            "from_branch",
+            "name",
+            "repo",
+            "ticket_id",
+            "dry_run",
+        ]);
         assert_eq!(suggest_arg("from", &valid), Some("from_branch"));
         assert_eq!(suggest_arg("branch", &valid), Some("from_branch"));
         assert_eq!(suggest_arg("fromBranch", &valid), Some("from_branch"));

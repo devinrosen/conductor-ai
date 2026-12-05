@@ -97,7 +97,8 @@ pub(super) fn conductor_tools() -> Vec<Tool> {
     let mut tools = all_tools();
     for tool in &mut tools {
         let mut map = (*tool.input_schema).clone();
-        map.entry("additionalProperties").or_insert(Value::Bool(false));
+        map.entry("additionalProperties")
+            .or_insert(Value::Bool(false));
         tool.input_schema = Arc::new(map);
     }
     tools
@@ -1106,7 +1107,10 @@ mod tests {
     }
 
     fn text_of(r: &CallToolResult) -> String {
-        r.content[0].as_text().map(|t| t.text.clone()).unwrap_or_default()
+        r.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -1126,7 +1130,11 @@ mod tests {
             assert!(text.contains(&*tool.name), "{text}");
             let props = tool.input_schema["properties"].as_object().unwrap();
             for key in props.keys() {
-                assert!(text.contains(key.as_str()), "{}: {key} missing: {text}", tool.name);
+                assert!(
+                    text.contains(key.as_str()),
+                    "{}: {key} missing: {text}",
+                    tool.name
+                );
             }
         }
     }
@@ -1182,7 +1190,10 @@ mod tests {
         args.insert("alpha".into(), json!(1));
         let result = dispatch_tool(&conductor, "conductor_list_worktrees", &args, None);
         let text = text_of(&result);
-        assert!(text.contains("unknown arguments \"alpha\", \"zeta\""), "{text}");
+        assert!(
+            text.contains("unknown arguments \"alpha\", \"zeta\""),
+            "{text}"
+        );
     }
 
     #[test]
