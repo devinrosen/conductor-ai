@@ -57,14 +57,19 @@ fn rereview_runs(check: &str, sync: &str) -> bool {
 
     let wf_dir = ws.path().join(".conductor/workflows");
     std::fs::create_dir_all(&wf_dir).unwrap();
-    std::fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../.conductor/workflows/rebase-worktree.wf"
-        ),
-        wf_dir.join("rebase-worktree.wf"),
-    )
+    // Copy the real workflow, minus the `as = "<bot>"` line: the test config has
+    // no bots to resolve it against, and it doesn't affect marker flow.
+    let child_src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../.conductor/workflows/rebase-worktree.wf"
+    ))
     .unwrap();
+    let child_src: String = child_src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("as "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(wf_dir.join("rebase-worktree.wf"), child_src).unwrap();
     let scripts = ws.path().join(".conductor/scripts");
     write_script(&scripts.join("check-mergeability.sh"), &emit(check));
     write_script(&scripts.join("sync-with-base.sh"), &emit(sync));
@@ -97,6 +102,7 @@ fn rereview_runs(check: &str, sync: &str) -> bool {
         worktree_id: Some("w1".to_string()),
         repo_id: Some("r1".to_string()),
         db_path: Some(db_path),
+        inputs: HashMap::from([("feature_base_branch".to_string(), "main".to_string())]),
         ..WorkflowExecStandalone::new(
             Config::default(),
             parent_def,
