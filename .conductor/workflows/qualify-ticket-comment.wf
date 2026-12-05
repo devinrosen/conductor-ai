@@ -20,6 +20,7 @@ workflow qualify-ticket-comment {
       PRIOR_CONTENT    = "{{prior_context}}"
       TICKET_URL       = "{{ticket_url}}"
       TICKET_SOURCE_ID = "{{ticket_source_id}}"
+      TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
     }
   }
 }
