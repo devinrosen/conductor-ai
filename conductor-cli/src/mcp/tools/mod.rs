@@ -1,10 +1,11 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use conductor_core::Conductor;
 use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use serde_json::{json, Value};
 
-use crate::mcp::helpers::{schema, schema_typed, tool_err};
+use crate::mcp::helpers::{check_unknown_args, schema, schema_typed, tool_err};
 
 mod agents;
 mod gates;
@@ -90,7 +91,40 @@ pub(super) fn is_read_only(name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&name)
 }
 
+/// Every tool's schema rejects undeclared top-level arguments, so validating clients refuse
+/// the call before sending it. Nested maps (such as `inputs`) keep their own settings.
 pub(super) fn conductor_tools() -> Vec<Tool> {
+    let mut tools = all_tools();
+    for tool in &mut tools {
+        let mut map = (*tool.input_schema).clone();
+        map.entry("additionalProperties")
+            .or_insert(Value::Bool(false));
+        tool.input_schema = Arc::new(map);
+    }
+    tools
+}
+
+/// Tool name -> sorted names of its schema properties.
+fn tool_arg_names() -> &'static HashMap<String, Vec<String>> {
+    static NAMES: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        conductor_tools()
+            .into_iter()
+            .map(|t| {
+                let mut names: Vec<String> = t
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map(|p| p.keys().cloned().collect())
+                    .unwrap_or_default();
+                names.sort();
+                (t.name.to_string(), names)
+            })
+            .collect()
+    })
+}
+
+fn all_tools() -> Vec<Tool> {
     vec![
         Tool::new(
             "conductor_list_tickets",
@@ -978,6 +1012,12 @@ pub(super) fn dispatch_tool(
     args: &serde_json::Map<String, Value>,
     progress: Option<&dyn Fn(String)>,
 ) -> CallToolResult {
+    // An unknown key would otherwise be dropped and its option silently defaulted.
+    if let Some(valid) = tool_arg_names().get(name) {
+        if let Some(err) = check_unknown_args(name, valid, args) {
+            return err;
+        }
+    }
     match name {
         "conductor_list_tickets" => tickets::tool_list_tickets(conductor, args),
         "conductor_list_worktrees" => worktrees::tool_list_worktrees(conductor, args),
@@ -1064,6 +1104,116 @@ mod tests {
         assert_eq!(any_of[0]["type"], "string");
         assert_eq!(any_of[1]["type"], "array");
         assert_eq!(any_of[1]["items"]["type"], "string");
+    }
+
+    fn text_of(r: &CallToolResult) -> String {
+        r.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn every_tool_rejects_unknown_argument() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("definitely_not_an_arg".into(), json!("x"));
+        for tool in conductor_tools() {
+            let result = dispatch_tool(&conductor, &tool.name, &args, None);
+            assert_eq!(result.is_error, Some(true), "{}", tool.name);
+            let text = text_of(&result);
+            assert!(
+                text.contains("unknown argument \"definitely_not_an_arg\""),
+                "{}: {text}",
+                tool.name
+            );
+            assert!(text.contains(&*tool.name), "{text}");
+            let props = tool.input_schema["properties"].as_object().unwrap();
+            for key in props.keys() {
+                assert!(
+                    text.contains(key.as_str()),
+                    "{}: {key} missing: {text}",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn create_worktree_from_is_rejected_with_suggestion() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), json!("test-repo"));
+        args.insert("name".into(), json!("feat-x"));
+        args.insert("from".into(), json!("release/0.2.0"));
+        let result = dispatch_tool(&conductor, "conductor_create_worktree", &args, None);
+        assert_eq!(result.is_error, Some(true));
+        let text = text_of(&result);
+        assert!(text.contains("unknown argument \"from\""), "{text}");
+        assert!(
+            text.contains("valid: force, from_branch, name, repo, ticket_id"),
+            "{text}"
+        );
+        assert!(text.contains("did you mean \"from_branch\"?"), "{text}");
+        let count: i64 = conductor
+            .conn
+            .query_row("SELECT COUNT(*) FROM worktrees", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn known_arguments_pass_the_check() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), json!("nope"));
+        let result = dispatch_tool(&conductor, "conductor_list_worktrees", &args, None);
+        assert!(!text_of(&result).contains("unknown argument"));
+    }
+
+    #[test]
+    fn no_property_tool_reports_none_valid() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("x".into(), json!(1));
+        let result = dispatch_tool(&conductor, "conductor_list_repos", &args, None);
+        assert_eq!(result.is_error, Some(true));
+        assert!(text_of(&result).contains("valid: (none)"));
+    }
+
+    #[test]
+    fn multiple_unknown_keys_are_all_named() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), json!("r"));
+        args.insert("zeta".into(), json!(1));
+        args.insert("alpha".into(), json!(1));
+        let result = dispatch_tool(&conductor, "conductor_list_worktrees", &args, None);
+        let text = text_of(&result);
+        assert!(
+            text.contains("unknown arguments \"alpha\", \"zeta\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_schema_forbids_additional_properties() {
+        for tool in conductor_tools() {
+            assert_eq!(
+                tool.input_schema["additionalProperties"],
+                json!(false),
+                "{}",
+                tool.name
+            );
+        }
+        let run = conductor_tools()
+            .into_iter()
+            .find(|t| t.name == "conductor_run_workflow")
+            .unwrap();
+        assert_eq!(
+            run.input_schema["properties"]["inputs"]["additionalProperties"],
+            json!({ "type": "string" })
+        );
     }
 
     fn empty_args() -> serde_json::Map<String, Value> {
