@@ -99,13 +99,14 @@ validate` lists an unfilled hook as info.
 
 | Hook | Where it runs | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and both push points of `quick-fix-pr`, after `lint-fix` and `fmt-fix`, just before the push | none (host variables such as `{{feature_base_branch}}` are available) |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | none (host variables such as `{{feature_base_branch}}` are available) |
+| `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | none |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | none |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
 
 To fill one, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
 is passed and the host variables, so `hook-reviewers` declares all five inputs with
-`default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram) and
+`default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
 those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if a base copy of
 `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` or `review-pr` uses an excluded file outside an
@@ -134,7 +135,7 @@ A repo that carries a fork of the base's workflows moves to the base like this:
 2. Run `conductor pipeline drift` to see which of the repo's `.conductor/` files differ from
    the pinned base, and which exist only in the repo.
 3. For each differing workflow, work out why it differs. A step added at a hook point
-   (before the push, after the PR, a reviewer) moves into `hook-before-push`,
+   (before the push, after the PR, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
    `hook-after-pr` or `hook-reviewers`. Delete the repo copy of the workflow.
 4. Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
    script, agent, schema or workflow the repo really changes (a different `verify`, its own

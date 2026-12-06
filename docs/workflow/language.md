@@ -103,7 +103,7 @@ call workflow test-coverage { inputs { pr_url = "{{pr_url}}" } }
 - A child failure fails the parent step; `retries` re-runs the whole child, then `on_fail` applies.
 - A gate inside a child blocks the parent, shown as a gate on the parent.
 - Depth limit is 5; a circular reference fails validation. Behind it: `executors/call_workflow.rs`.
-- The step's name is the child workflow's name. Two `call workflow review-pr` in one iteration collide (runkon/runkon#108, conductor #3118).
+- The step is recorded as `workflow:<name>` (`call_workflow.rs`), not under the bare child name; a parent's `if` reads the child's own step names, as above. Two `call workflow review-pr` in one iteration collide (runkon/runkon#108, conductor #3118).
 - `optional = true` makes the call a hook point: see [Optional calls](#optional-calls-and-hooks).
 
 ## Optional calls and hooks
@@ -114,7 +114,7 @@ call workflow test-coverage { inputs { pr_url = "{{pr_url}}" } }
 - **Only "not found" skips.** A hook file that exists but doesn't parse, escapes its root or fails validation fails the step. A present target is fully validated, so a broken hook can't hide behind `optional`.
 - `optional` is a parse error on any other construct (`script`, `gate`, `parallel` members that aren't calls, and so on).
 - Static validation (`conductor workflow validate`) lists a target no layer has as **info**, never an error: `optional workflow 'hook-after-pr' not found; the call will be skipped`. A misspelled hook name shows up there. Conductor answers the existence questions through the host hooks `ChildWorkflowRunner::child_workflow_exists` and `ActionExecutor::definition_exists`; a host that implements neither can't run an optional call (runkon's defaults error, which fails the step).
-- The skipped step's name is the target's name, as for any call, so `if hook-reviewers.<marker>` on a skipped hook never fires.
+- A skipped `call workflow` hook is recorded as `workflow:<target>` (a skipped `call <agent>` under the agent's name). It emits no markers, and a skipped hook has no child steps, so `if <child-step>.<marker>` on a hook's step never fires when the hook is unfilled.
 
 ### The pipeline base's hooks
 
@@ -122,7 +122,8 @@ The base's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` call the
 
 | Hook | Where | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and both push points of `quick-fix-pr`, after `lint-fix` and `fmt-fix`, just before the push | none; the child gets the host variables such as `{{feature_base_branch}}` |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push (before `push-and-pr`), after `lint-fix` and `fmt-fix`, just before the push | none; the child gets the host variables such as `{{feature_base_branch}}` |
+| `hook-before-push-review` | `quick-fix-pr`'s second push, in the review-fix block. A separate hook because two same-named calls in one workflow collide; a repo's file can just `call workflow hook-before-push` | none |
 | `hook-after-pr` | end of `ticket-to-pr`'s success path, after `iterate-pr` (and the merge, with `auto_merge`) | none |
 | `hook-reviewers` | `review-pr`, after the base reviewers' `parallel` and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
 

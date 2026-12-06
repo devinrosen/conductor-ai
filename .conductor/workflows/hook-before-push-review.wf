@@ -1,0 +1,13 @@
+workflow hook-before-push-review {
+  meta {
+    title       = "Hook: before push, review fix (conductor-ai)"
+    description = "conductor-ai's before-push hook for quick-fix-pr's review-fix push: runs hook-before-push. Base hook point; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  // quick-fix-pr has a second push point, and two same-named calls in one workflow collide,
+  // so it calls this hook there. Same filling as hook-before-push.
+  call workflow hook-before-push
+}

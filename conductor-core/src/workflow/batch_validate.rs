@@ -442,16 +442,7 @@ fn validation_agent_exists(
     plugin_dirs: &[String],
     name: &str,
 ) -> std::result::Result<bool, String> {
-    runkon_flow_executors::find_agent(
-        wt_path,
-        repo_path,
-        name,
-        None,
-        &super::runkon_bridge::conductor_config_dir(),
-        fallback,
-        plugin_dirs,
-    )
-    .map(|found| found.is_some())
+    super::runkon_bridge::find_agent_exists(wt_path, repo_path, name, None, fallback, plugin_dirs)
 }
 
 /// The engine a run validates against, with its build error as a string. With `layers`

@@ -71,8 +71,8 @@ workflow quick-fix-pr {
         run = ".conductor/scripts/fmt-fix.sh"
       }
 
-      // Extension point, as before push-and-pr.
-      call workflow hook-before-push { optional = true }
+      // Extension point, as hook-before-push but under its own name (two same-named calls collide).
+      call workflow hook-before-push-review { optional = true }
 
       script push {
         run = ".conductor/scripts/push.sh"

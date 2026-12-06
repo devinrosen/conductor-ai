@@ -177,8 +177,9 @@ workflow quick-fix-pr {
           run = ".conductor/scripts/fmt-fix.sh"
         }
 
-        // Extension point: a repo's hook-before-push workflow runs here, just before the push.
-        call workflow hook-before-push { optional = true }
+        // Extension point: a repo's hook-before-push-review workflow runs here, just before the
+        // push. A separate name from the hook before push-and-pr, so the two steps don't collide.
+        call workflow hook-before-push-review { optional = true }
 
         script push {
           run = ".conductor/scripts/push.sh"
