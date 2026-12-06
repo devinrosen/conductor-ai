@@ -5,6 +5,7 @@ use crate::agent_config::{self, AgentSpec};
 use crate::prompt_config;
 use crate::schema_config;
 use crate::workflow::placeholder_scan::placeholder_names;
+use crate::workflow::reviewer_convention::reviewer_naming_issues;
 use runkon_flow::dsl::{
     default_skills_dir, detect_workflow_cycles, make_layered_script_resolver,
     validate_script_steps, validate_workflow_semantics, AgentRef, ScriptNode, ValidationContext,
@@ -717,6 +718,11 @@ where
         // --- Engine registry checks (gate types, executors, item providers) ---
         wf_errors.extend(registry_errors(&validation_engine, workflow));
 
+        // --- Reviewer naming convention (review-pr, hook-reviewers) ---
+        let (naming_errors, naming_warnings) = reviewer_naming_issues(workflow);
+        wf_errors.extend(naming_errors);
+        warnings.extend(naming_warnings);
+
         // --- Unknown {{variables}} (warnings) ---
         let mut texts: Vec<(String, String, TextKind)> = Vec::new();
         if let Ok(src) = std::fs::read_to_string(&workflow.source_path) {
@@ -839,6 +845,9 @@ pub fn validate_template_sources(
                 .map(|message| BatchValidationWarning { message })
                 .collect();
             errors.extend(registry_errors(&engine, def));
+            let (naming_errors, naming_warnings) = reviewer_naming_issues(def);
+            errors.extend(naming_errors);
+            warnings.extend(naming_warnings);
             warnings.extend(unknown_variable_warnings(
                 def,
                 &[(format!("template {name}"), body.clone(), TextKind::Source)],
@@ -1257,6 +1266,54 @@ mod tests {
         let file = dir.join(rel);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, body).unwrap();
+    }
+
+    #[test]
+    fn batch_misnamed_hook_reviewer_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(
+            dir.path(),
+            ".conductor/agents/foo-check.md",
+            "---\nrole: reviewer\n---\nReview.\n",
+        );
+        let wf = parse_wf(
+            r#"workflow hook-reviewers {
+                meta { trigger = "manual" targets = ["worktree"] }
+                call foo-check { output = "review-findings" }
+            }"#,
+        );
+        let entry = run_batch(dir.path(), wf);
+        assert!(
+            entry
+                .errors
+                .iter()
+                .any(|e| e.message.contains("foo-check") && e.message.contains("aggregator")),
+            "got: {:?}",
+            entry.errors
+        );
+    }
+
+    #[test]
+    fn conductor_ai_reviewer_workflows_follow_the_convention() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut defs = Vec::new();
+        for name in ["review-pr", "hook-reviewers"] {
+            let path = root.join(".conductor/workflows").join(format!("{name}.wf"));
+            let src = std::fs::read_to_string(&path).unwrap();
+            defs.push(parse_workflow_str(&src, path.to_str().unwrap()).unwrap());
+        }
+        let wft =
+            std::fs::read_to_string(root.join("conductor-core/templates/review-pr.wft")).unwrap();
+        let template = crate::workflow_template::parse_wft(&wft, "review-pr.wft").unwrap();
+        defs.push(parse_workflow_str(&template.body, "review-pr.wft").unwrap());
+        for def in &defs {
+            let (errors, warnings) = reviewer_naming_issues(def);
+            assert!(
+                errors.is_empty() && warnings.is_empty(),
+                "{}: {errors:?} {warnings:?}",
+                def.name
+            );
+        }
     }
 
     #[test]

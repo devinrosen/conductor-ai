@@ -32,6 +32,7 @@ pub mod gate_types;
 pub use gate_types::GateType;
 pub(crate) mod persistence_sqlite;
 pub(crate) mod prompt_builder;
+mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
 mod smoke;
