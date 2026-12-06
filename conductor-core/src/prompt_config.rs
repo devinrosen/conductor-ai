@@ -84,7 +84,11 @@ pub fn load_prompt_snippet_layered(
         PromptSnippetRef::Name(name) => {
             load_snippet_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
-        PromptSnippetRef::Path(rel_path) => load_snippet_by_path(repo_path, rel_path, fallback),
+        PromptSnippetRef::Path(rel_path) => load_snippet_by_path(
+            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
+            rel_path,
+            fallback,
+        ),
     }
 }
 
@@ -129,7 +133,8 @@ fn find_snippet_path(
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+    let repo = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
+    PipelineLayers::new(Path::new(worktree_path), Path::new(repo), fallback)
         .find_first(&[subdir.to_path_buf()], filename, "Prompt snippet")
         .map(|hit| hit.map(|h| h.canonical))
         .map_err(ConductorError::Workflow)
@@ -288,7 +293,11 @@ pub fn snippet_exists_layered(
         }
         PromptSnippetRef::Path(rel_path) => {
             matches!(
-                resolve_snippet_by_path(repo_path, rel_path, fallback),
+                resolve_snippet_by_path(
+                    crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
+                    rel_path,
+                    fallback
+                ),
                 Ok(Some(_))
             )
         }

@@ -63,6 +63,32 @@ pub struct RunPipeline {
     pub overrides: Vec<String>,
 }
 
+/// The root a pipeline lookup searches as its "repo" layer. In a separate worktree that has
+/// its own `.conductor/`, that is the worktree itself: it is the repo at the run's branch, and
+/// the main checkout's copy is stale for a branch that changes or deletes a file (#3568).
+/// Otherwise the registered checkout.
+pub fn lookup_repo_root<'a>(working_dir: &'a Path, repo_path: &'a Path) -> &'a Path {
+    if !working_dir.as_os_str().is_empty()
+        && working_dir != repo_path
+        && working_dir.join(".conductor").is_dir()
+    {
+        working_dir
+    } else {
+        repo_path
+    }
+}
+
+/// [`lookup_repo_root`] for callers holding `&str` paths.
+pub fn lookup_repo_root_str<'a>(working_dir: &'a str, repo_path: &'a str) -> &'a str {
+    if lookup_repo_root(Path::new(working_dir), Path::new(repo_path)) == Path::new(working_dir)
+        && working_dir != repo_path
+    {
+        working_dir
+    } else {
+        repo_path
+    }
+}
+
 impl RunPipeline {
     /// No pin: nothing resolves from a base, the run behaves as before.
     pub fn none() -> Self {
@@ -78,7 +104,10 @@ impl RunPipeline {
                 return Ok(Some(v));
             }
         }
-        if repo_path != working_dir && !repo_path.as_os_str().is_empty() {
+        if repo_path != working_dir
+            && !repo_path.as_os_str().is_empty()
+            && lookup_repo_root(working_dir, repo_path) == repo_path
+        {
             return read_pin(repo_path);
         }
         Ok(None)
@@ -203,7 +232,11 @@ impl RunPipeline {
 
     /// The layers a run searches, for the given worktree and repo.
     pub fn layers<'a>(&'a self, working_dir: &'a Path, repo_path: &'a Path) -> PipelineLayers<'a> {
-        PipelineLayers::new(working_dir, repo_path, &self.fallback)
+        PipelineLayers::new(
+            working_dir,
+            lookup_repo_root(working_dir, repo_path),
+            &self.fallback,
+        )
     }
 
     /// The base version, for recording.
@@ -267,7 +300,7 @@ fn locate(
 fn overrides_of(base_path: &Path, working_dir: &Path, repo_path: &Path) -> Result<Vec<String>> {
     let base_files = keys_of(base_path)?;
     let mut mine = keys_of(working_dir)?;
-    if repo_path != working_dir {
+    if lookup_repo_root(working_dir, repo_path) != working_dir {
         mine.extend(keys_of(repo_path)?);
     }
     Ok(mine.intersection(&base_files).cloned().collect())
@@ -339,6 +372,23 @@ mod tests {
             std::fs::write(p, content).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn lookup_repo_root_prefers_a_worktree_with_its_own_pipeline() {
+        let wt = repo(None, &[("workflows/a.wf", "x")]);
+        let wt_bare = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        assert_eq!(lookup_repo_root(wt.path(), checkout.path()), wt.path());
+        assert_eq!(
+            lookup_repo_root(wt_bare.path(), checkout.path()),
+            checkout.path()
+        );
+        assert_eq!(lookup_repo_root(Path::new(""), checkout.path()), checkout.path());
+        assert_eq!(lookup_repo_root(wt.path(), wt.path()), wt.path());
+        let (w, c) = (wt.path().to_str().unwrap(), checkout.path().to_str().unwrap());
+        assert_eq!(lookup_repo_root_str(w, c), w);
+        assert_eq!(lookup_repo_root_str("", c), c);
     }
 
     #[test]

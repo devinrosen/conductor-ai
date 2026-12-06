@@ -1550,7 +1550,8 @@ enum OnCycle      { Fail, Warn }
 ## Pipeline base layers
 
 A repo that pins a pipeline base in `.conductor/pipeline.toml` resolves every pipeline file in
-the same order: the worktree, the repo, then the base's cache
+the same order: the worktree, the repo, then the base's cache (when the worktree has its own
+`.conductor/`, it is the repo layer and the main checkout is not searched, #3568)
 (`~/.conductor/pipeline-base/<version>/`). That covers workflows (including `call workflow`
 children), scripts, agents, prompt snippets and schemas. A repo file shadows a base file with
 the same relative path. The run resolves the base once at start, fetching it on first use,

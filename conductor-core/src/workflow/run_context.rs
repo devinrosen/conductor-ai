@@ -15,7 +15,9 @@ use crate::workflow::engine_keys as keys;
 /// allocating a full HashMap per call.
 pub(crate) struct WorktreeRunContext {
     working_dir: PathBuf,
-    repo_path: PathBuf,
+    /// The repo layer pipeline lookups search (`RunContext::repo_path`); the worktree itself
+    /// when it has its own `.conductor/`. The `REPO_PATH` variable stays the registered repo.
+    lookup_repo: PathBuf,
     fallback: FallbackRoots,
     injected: HashMap<&'static str, String>,
     run_id: String,
@@ -38,6 +40,9 @@ impl WorktreeRunContext {
         shutdown: Option<Arc<AtomicBool>>,
     ) -> Self {
         let repo_path: String = repo_path.into();
+        let working_dir: PathBuf = working_dir.into();
+        let lookup_repo =
+            crate::pipeline::lookup_repo_root(&working_dir, Path::new(&repo_path)).to_path_buf();
         let mut injected = HashMap::new();
         injected.insert(keys::REPO_PATH, repo_path.clone());
         if let Some(id) = worktree_id {
@@ -50,8 +55,8 @@ impl WorktreeRunContext {
             injected.insert(keys::REPO_ID, id);
         }
         Self {
-            working_dir: working_dir.into(),
-            repo_path: PathBuf::from(repo_path),
+            working_dir,
+            lookup_repo,
             fallback: FallbackRoots::default(),
             injected,
             run_id: run_id.into(),
@@ -99,7 +104,7 @@ impl RunContext for WorktreeRunContext {
     }
 
     fn repo_path(&self) -> &Path {
-        &self.repo_path
+        &self.lookup_repo
     }
 
     fn fallback_roots(&self) -> &FallbackRoots {

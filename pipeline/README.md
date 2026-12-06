@@ -88,6 +88,12 @@ script, agent, prompt snippet and schema up in this order, first match wins:
 2. the repo checkout,
 3. the pinned base's cache (`~/.conductor/pipeline-base/<version>/`, laid out as `.conductor/...`).
 
+In a worktree that has its own `.conductor/`, the worktree is the repo layer: the repo checkout
+is not searched, so a PR that deletes an override falls back to the base instead of running the
+checkout's stale copy (#3568). A run without a worktree, or in a worktree with no `.conductor/`
+(a pipeline kept only in the checkout), still searches the checkout. A branch that tracks part
+of `.conductor/` loses files kept only in the checkout.
+
 A repo file shadows a base file with the same path, so a repo with only `pipeline.toml` runs
 the base as is, and one extra file overrides one base file. `conductor pipeline drift` lists
 the overrides, and no longer counts base files the repo doesn't copy as drift ("from base").

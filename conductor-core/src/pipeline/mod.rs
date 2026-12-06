@@ -13,7 +13,10 @@ pub use base::{
     http_download, FetchedBase, RELEASE_URL_ENV,
 };
 pub use pin::{pin_path, read_pin, validate_version};
-pub use resolve::{cached_fallback_roots, FetchPolicy, ResolvedBase, RunPipeline};
+pub use resolve::{
+    cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, FetchPolicy, ResolvedBase,
+    RunPipeline,
+};
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

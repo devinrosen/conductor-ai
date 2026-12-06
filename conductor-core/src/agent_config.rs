@@ -211,7 +211,10 @@ pub fn load_agent_layered(
             extra_plugin_dirs,
             fallback,
         ),
-        AgentSpec::Path(rel_path) => load_agent_by_path(repo_path, rel_path),
+        AgentSpec::Path(rel_path) => load_agent_by_path(
+            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
+            rel_path,
+        ),
     }
 }
 
@@ -224,7 +227,8 @@ fn find_in_tier(
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+    let repo = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
+    PipelineLayers::new(Path::new(worktree_path), Path::new(repo), fallback)
         .find_first(&[subdir.to_path_buf()], filename, "Agent")
         .map(|hit| hit.map(|h| h.canonical))
         .map_err(ConductorError::AgentConfig)
@@ -414,14 +418,16 @@ fn collect_md_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
 /// 3. `.claude/agents/` in the worktree
 /// 4. `.claude/agents/` in the repo root
 pub fn load_all_agents(worktree_path: &str, repo_path: &str) -> Result<Vec<AgentDef>> {
+    let lookup_repo = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
     let mut search_dirs: Vec<PathBuf> = vec![
         PathBuf::from(worktree_path)
             .join(".conductor")
             .join("agents"),
-        PathBuf::from(repo_path).join(".conductor").join("agents"),
+        PathBuf::from(lookup_repo).join(".conductor").join("agents"),
         PathBuf::from(worktree_path).join(".claude").join("agents"),
-        PathBuf::from(repo_path).join(".claude").join("agents"),
+        PathBuf::from(lookup_repo).join(".claude").join("agents"),
     ];
+    search_dirs.dedup();
     // The pinned pipeline base's agents come last: any repo copy of the same name wins.
     let fallback =
         crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path));

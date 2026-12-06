@@ -89,7 +89,11 @@ pub fn load_schema_layered(
             load_schema_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
         super::types::SchemaRef::Path(rel_path) => {
-            load_schema_by_path_layered(repo_path, rel_path, fallback)
+            load_schema_by_path_layered(
+                crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
+                rel_path,
+                fallback,
+            )
         }
     }
 }
@@ -214,7 +218,8 @@ pub(super) fn find_schema_path(
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+    let repo = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
+    PipelineLayers::new(Path::new(worktree_path), Path::new(repo), fallback)
         .find_first(&[subdir.to_path_buf()], filename, "Schema")
         .map(|hit| hit.map(|h| h.canonical))
         .map_err(ConductorError::Schema)

@@ -17,7 +17,7 @@ pub(crate) fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a s
     match (wt.is_empty(), repo.is_empty()) {
         (true, _) => (repo, repo),
         (_, true) => (wt, wt),
-        _ => (wt, repo),
+        _ => (wt, crate::pipeline::lookup_repo_root_str(wt, repo)),
     }
 }
 

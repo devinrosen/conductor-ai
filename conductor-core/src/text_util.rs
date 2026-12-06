@@ -85,6 +85,7 @@ pub fn resolve_conductor_subdir(
             return Some(worktree_dir);
         }
     }
+    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
     let repo_dir = PathBuf::from(repo_path).join(".conductor").join(subdir);
     if repo_dir.is_dir() {
         return Some(repo_dir);
@@ -116,6 +117,7 @@ pub fn resolve_conductor_subdir_for_file(
             return Some(dir);
         }
     }
+    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
     let dir = PathBuf::from(repo_path).join(".conductor").join(subdir);
     if dir.join(filename).exists() {
         return Some(dir);
