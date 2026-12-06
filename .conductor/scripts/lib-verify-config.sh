@@ -1,0 +1,337 @@
+#!/usr/bin/env bash
+# lib-verify-config.sh — per-repo configuration for verify.sh, validate-workflows.sh,
+# smoke-workflows.sh, analyze-lint.sh and detect-workflow-changes.sh (#3569).
+# Source it; it defines functions and VC_* variables and runs nothing.
+#
+# The config file is `.conductor/verify.toml` (relative to the current directory, the
+# repo or worktree root; VERIFY_CONFIG overrides the path, for tests). Without a file
+# every default applies. Top-level `.conductor/*` files are per-repo configuration, so
+# the file is never part of the pipeline base.
+#
+#   conductor = "cargo run -q --bin conductor --"   # command that runs conductor,
+#                                                   # word-split, no shell. Default: conductor
+#   crates = ["core", "cli"]       # crates verify and analyze-lint check. Default: every
+#                                  # workspace member from `cargo metadata --no-deps`
+#   templates = "path/to/templates" # directory of workflow templates (.wft): validated with
+#                                  # --templates, and a change under it triggers validate
+#                                  # and smokes. Default: none
+#
+#   [prebuild]                     # analyze-lint runs `command` (bash -c, from the repo
+#   command = "..."                # root) when `creates` is missing; `crates` are skipped by
+#   creates = "path"               # its clippy while it is still missing afterwards.
+#   requires_tool = "bun"          # optional: skip the pre-build when the tool isn't on PATH
+#   crates = ["web"]
+#
+#   [features]                     # extra cargo features per crate for nextest
+#   core = ["test-helpers"]
+#
+#   [smoke_inputs]                 # extra --input k=v per workflow for the dry-run smokes
+#   analyze-ux = ["repo=my-repo"]
+#
+# The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
+# python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
+# escapes, or 'literal' strings), `key = ["a", "b"]` (a single-line array of strings), and
+# the three tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
+# (an unknown key or table, a multi-line array, an unquoted value, a duplicate key) is an
+# error naming the file and line: vc_load returns 1 with VC_ERROR set, and each script
+# reports it as a failure instead of silently using a default.
+#
+# After vc_load:
+#   VC_CONFIG_FILE        the file read, empty when there is none
+#   VC_CONDUCTOR          array, the conductor command
+#   VC_TEMPLATES          the templates directory without a trailing slash, may be empty
+#   VC_PREBUILD_COMMAND, VC_PREBUILD_CREATES, VC_PREBUILD_TOOL, VC_PREBUILD_CRATES (newline list)
+#   VC_FEATURES           lines `crate<TAB>feature`; vc_features CRATE prints `--features a,b`
+#   VC_SMOKE_INPUTS       lines `workflow<TAB>k=v`; vc_smoke_inputs WORKFLOW prints the k=v lines
+# vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo) then sets
+#   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a
+#                         root package), in `crates` order or cargo's order
+# vc_crate_of PATH prints the crate a changed file belongs to (longest dir prefix).
+
+_VC_US=$'\037'
+_VC_TAB=$'\t'
+
+# _vc_parse FILE — print one record per value, fields separated by US:
+#   V US table US key US element     (an empty array prints `E US table US key`)
+#   ERR US line US message           (and stop)
+# table is `top`, `prebuild`, `features` or `smoke_inputs`.
+_vc_parse() {
+  awk '
+    function err(msg) { printf "ERR\037%d\037%s\n", NR, msg; bad = 1 }
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+    # pstr(s): parse a quoted string at the start of s into PS_VAL, the rest into PS_REST.
+    function pstr(s,   q, i, c, out, n) {
+      q = substr(s, 1, 1)
+      if (q != "\"" && q != "\047") return 0
+      out = ""; n = length(s)
+      for (i = 2; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (c == q) { PS_VAL = out; PS_REST = substr(s, i + 1); return 1 }
+        if (q == "\"" && c == "\\") {
+          i++; c = substr(s, i, 1)
+          if (c == "\"" || c == "\\") { out = out c; continue }
+          return 0
+        }
+        out = out c
+      }
+      return 0
+    }
+    function blank_or_comment(s) { s = trim(s); return (s == "" || substr(s, 1, 1) == "#") }
+    function kind(tbl, key) {
+      if (tbl == "top") {
+        if (key == "conductor" || key == "templates") return "string"
+        if (key == "crates") return "array"
+        return ""
+      }
+      if (tbl == "prebuild") {
+        if (key == "command" || key == "creates" || key == "requires_tool") return "string"
+        if (key == "crates") return "array"
+        return ""
+      }
+      return "array"   # features and smoke_inputs: any key, array of strings
+    }
+    BEGIN { table = "top" }
+    {
+      if (bad) next
+      line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      if (substr(line, 1, 1) == "[") {
+        if (line !~ /^\[[A-Za-z_]+\][ \t]*(#.*)?$/) { err("malformed table header (arrays of tables and dotted tables are not supported)"); next }
+        t = line; sub(/^\[/, "", t); sub(/\].*$/, "", t)
+        if (t != "prebuild" && t != "features" && t != "smoke_inputs") { err("unknown table [" t "]"); next }
+        if (t in seen_table) { err("duplicate table [" t "]"); next }
+        seen_table[t] = 1; table = t
+        next
+      }
+      if (pstr(line)) { key = PS_VAL; rest = PS_REST }
+      else if (match(line, /^[A-Za-z0-9_-]+/)) { key = substr(line, 1, RLENGTH); rest = substr(line, RLENGTH + 1) }
+      else { err("expected a key (dotted keys are not supported; quote keys with other characters)"); next }
+      if (rest ~ /^\./) { err("dotted keys are not supported (use a [table] instead)"); next }
+      if (rest !~ /^[ \t]*=/) { err("expected `=` after the key `" key "`"); next }
+      sub(/^[ \t]*=[ \t]*/, "", rest)
+      k = kind(table, key)
+      if (k == "") { err("unknown key `" key "`" (table == "top" ? "" : " in [" table "]")); next }
+      if ((table SUBSEP key) in seen) { err("duplicate key `" key "`"); next }
+      seen[table SUBSEP key] = 1
+      nelem = 0
+      first = substr(rest, 1, 1)
+      if (first == "\"" || first == "\047") {
+        if (k != "string") { err("`" key "` must be an array of strings, like [\"a\", \"b\"]"); next }
+        if (!pstr(rest)) { err("unterminated or unsupported string (only \\\" and \\\\ escapes)"); next }
+        if (!blank_or_comment(PS_REST)) { err("unexpected text after the string"); next }
+        elem[++nelem] = PS_VAL
+      } else if (first == "[") {
+        if (k != "array") { err("`" key "` must be a string"); next }
+        rest = substr(rest, 2)
+        closed = 0
+        while (1) {
+          rest = trim(rest)
+          if (substr(rest, 1, 1) == "]") { rest = substr(rest, 2); closed = 1; break }
+          if (!pstr(rest)) { err(rest == "" || substr(rest, 1, 1) == "#" ? "multi-line arrays are not supported; keep the array on one line" : "array elements must be quoted strings"); break }
+          elem[++nelem] = PS_VAL
+          rest = trim(PS_REST)
+          if (substr(rest, 1, 1) == ",") { rest = substr(rest, 2); continue }
+          if (substr(rest, 1, 1) == "]") { rest = substr(rest, 2); closed = 1; break }
+          err(rest == "" ? "multi-line arrays are not supported; keep the array on one line" : "expected , or ] in the array")
+          break
+        }
+        if (!closed) next
+        if (!blank_or_comment(rest)) { err("unexpected text after the array"); next }
+      } else {
+        err("the value of `" key "` must be a quoted string or an array of quoted strings")
+        next
+      }
+      for (i = 1; i <= nelem; i++) {
+        v = elem[i]
+        if (index(v, "\t") || index(v, "\037")) { err("a value contains a tab or control character"); next }
+        if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err("smoke_inputs entries must be k=v, got `" v "`"); next }
+        if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err("feature names may use letters, digits and _ / : . - only, got `" v "`"); next }
+      }
+      if (nelem == 0) printf "E\037%s\037%s\n", table, key
+      for (i = 1; i <= nelem; i++) printf "V\037%s\037%s\037%s\n", table, key, elem[i]
+    }
+  ' "$1"
+}
+
+# vc_load — read the config into the VC_* variables. Returns 1 with VC_ERROR set on a
+# parse or validation error (the variables are then unusable). Runs no cargo.
+vc_load() {
+  VC_ERROR=""
+  VC_CONFIG_FILE=""
+  VC_CONDUCTOR=(conductor)
+  VC_TEMPLATES=""
+  VC_PREBUILD_COMMAND=""
+  VC_PREBUILD_CREATES=""
+  VC_PREBUILD_TOOL=""
+  VC_PREBUILD_CRATES=""
+  VC_FEATURES=""
+  VC_SMOKE_INPUTS=""
+  VC_CRATES=""
+  _VC_CFG_CRATES=""
+  _VC_CFG_CRATES_SET=0
+
+  local file="${VERIFY_CONFIG:-.conductor/verify.toml}"
+  [ -f "${file}" ] || return 0
+  VC_CONFIG_FILE="${file}"
+
+  local parsed rec kind a b c d nl=$'\n' have_prebuild=0 conductor_str=""
+  if ! parsed=$(_vc_parse "${file}" 2>&1); then
+    VC_ERROR="${file}: could not read the file: ${parsed}"
+    return 1
+  fi
+  while IFS="${_VC_US}" read -r kind a b c d; do
+    [ -n "${kind}" ] || continue
+    case "${kind}" in
+      ERR)
+        VC_ERROR="${file}:${a}: ${b}"
+        return 1
+        ;;
+      E)
+        # an empty array: the key is set, with no elements
+        [ "${a}:${b}" = "top:crates" ] && _VC_CFG_CRATES_SET=1
+        [ "${a}" = "prebuild" ] && have_prebuild=1
+        ;;
+      V)
+        # a = table, b = key, c = element
+        case "${a}:${b}" in
+          top:conductor) conductor_str="${c}" ;;
+          top:templates) VC_TEMPLATES="${c}" ;;
+          top:crates) _VC_CFG_CRATES_SET=1; _VC_CFG_CRATES="${_VC_CFG_CRATES:+${_VC_CFG_CRATES}${nl}}${c}" ;;
+          prebuild:command) have_prebuild=1; VC_PREBUILD_COMMAND="${c}" ;;
+          prebuild:creates) have_prebuild=1; VC_PREBUILD_CREATES="${c}" ;;
+          prebuild:requires_tool) have_prebuild=1; VC_PREBUILD_TOOL="${c}" ;;
+          prebuild:crates) have_prebuild=1; VC_PREBUILD_CRATES="${VC_PREBUILD_CRATES:+${VC_PREBUILD_CRATES}${nl}}${c}" ;;
+          features:*) VC_FEATURES="${VC_FEATURES:+${VC_FEATURES}${nl}}${b}${_VC_TAB}${c}" ;;
+          smoke_inputs:*) VC_SMOKE_INPUTS="${VC_SMOKE_INPUTS:+${VC_SMOKE_INPUTS}${nl}}${b}${_VC_TAB}${c}" ;;
+        esac
+        ;;
+    esac
+  done <<< "${parsed}"
+
+  if [ -n "${conductor_str}" ]; then
+    read -ra VC_CONDUCTOR <<< "${conductor_str}"
+  elif grep -qE '^[[:space:]]*conductor[[:space:]]*=' "${file}"; then
+    VC_ERROR="${file}: conductor must not be empty"
+    return 1
+  fi
+  VC_TEMPLATES="${VC_TEMPLATES%/}"
+  if [ "${have_prebuild}" -eq 1 ] && { [ -z "${VC_PREBUILD_COMMAND}" ] || [ -z "${VC_PREBUILD_CREATES}" ]; }; then
+    VC_ERROR="${file}: [prebuild] needs both command and creates"
+    return 1
+  fi
+  return 0
+}
+
+# vc_resolve_crates — set VC_CRATES (`name<TAB>dir` lines) from `cargo metadata --no-deps`
+# (the workspace members and their directories), filtered and ordered by `crates` when
+# configured. Returns 1 with VC_ERROR set when a configured crate is not a member, or
+# when cargo metadata fails and no `crates` list is configured (verify must fail closed,
+# not skip every crate). With a `crates` list and a failing cargo metadata, each crate's
+# dir is its name, with a warning. Call after a successful vc_load.
+vc_resolve_crates() {
+  VC_CRATES=""
+  local meta members="" metadata_ok=1 nl=$'\n' name dir line found
+  if ! meta=$(cargo metadata --no-deps --format-version 1 2>&1); then
+    metadata_ok=0
+  elif ! members=$(printf '%s' "${meta}" | jq -r '
+      .workspace_root as $r
+      | .packages[]
+      | (.manifest_path | sub("/Cargo\\.toml$"; "")) as $d
+      | [.name, (if $d == $r then "." else ($d | ltrimstr($r + "/")) end)]
+      | join("\t")' 2>&1); then
+    metadata_ok=0
+    meta="${members}"
+  fi
+
+  if [ "${_VC_CFG_CRATES_SET}" -eq 1 ]; then
+    while IFS= read -r name; do
+      [ -n "${name}" ] || continue
+      if [ "${metadata_ok}" -eq 1 ]; then
+        found=""
+        while IFS= read -r line; do
+          [ "${line%%${_VC_TAB}*}" = "${name}" ] && found="${line}"
+        done <<< "${members}"
+        if [ -z "${found}" ]; then
+          VC_ERROR="${VC_CONFIG_FILE}: crate \`${name}\` is not a workspace member (cargo metadata lists: $(printf '%s' "${members}" | cut -f1 | paste -sd' ' -))"
+          VC_CRATES=""
+          return 1
+        fi
+        VC_CRATES="${VC_CRATES:+${VC_CRATES}${nl}}${found}"
+      else
+        VC_CRATES="${VC_CRATES:+${VC_CRATES}${nl}}${name}${_VC_TAB}${name}"
+      fi
+    done <<< "${_VC_CFG_CRATES}"
+    if [ "${metadata_ok}" -eq 0 ]; then
+      echo "WARNING: cargo metadata failed; assuming each configured crate's directory is its name" >&2
+    fi
+    return 0
+  fi
+
+  if [ "${metadata_ok}" -eq 0 ]; then
+    VC_ERROR="cargo metadata failed, so the workspace crates are unknown (set \`crates\` in .conductor/verify.toml to skip it): $(printf '%s' "${meta}" | tail -n 5)"
+    return 1
+  fi
+  VC_CRATES="${members}"
+  return 0
+}
+
+# vc_crate_names — the crate names of VC_CRATES, one per line.
+vc_crate_names() {
+  printf '%s\n' "${VC_CRATES}" | cut -f1 | sed '/^$/d'
+}
+
+# vc_crate_of PATH — print the crate PATH (relative to the repo root) belongs to: the
+# one whose dir is the longest prefix of PATH (`.` matches everything). Prints nothing
+# when no crate contains it.
+vc_crate_of() {
+  local path="$1" best="" bestlen=-1 name dir len
+  while IFS="${_VC_TAB}" read -r name dir; do
+    [ -n "${name}" ] || continue
+    if [ "${dir}" = "." ]; then
+      len=0
+    else
+      case "${path}" in
+        "${dir}"/*) len=${#dir} ;;
+        *) continue ;;
+      esac
+    fi
+    if [ "${len}" -gt "${bestlen}" ]; then
+      best="${name}"
+      bestlen="${len}"
+    fi
+  done <<< "${VC_CRATES}"
+  printf '%s' "${best}"
+}
+
+# vc_features CRATE — print `--features a,b` for the crate, or nothing.
+vc_features() {
+  local list
+  list=$(printf '%s\n' "${VC_FEATURES}" | awk -F'\t' -v c="$1" '$1 == c { printf "%s%s", (n++ ? "," : ""), $2 }')
+  [ -z "${list}" ] || printf '%s' "--features ${list}"
+}
+
+# vc_smoke_inputs WORKFLOW — print the configured `k=v` inputs for the workflow, one per line.
+vc_smoke_inputs() {
+  printf '%s\n' "${VC_SMOKE_INPUTS}" | awk -F'\t' -v w="$1" '$1 == w { print $2 }'
+}
+
+# vc_prebuild_missing CRATE — succeeds when CRATE depends on the pre-build and its
+# `creates` path is still missing.
+vc_prebuild_missing() {
+  [ -n "${VC_PREBUILD_CREATES}" ] || return 1
+  printf '%s\n' "${VC_PREBUILD_CRATES}" | grep -qxF -- "$1" || return 1
+  [ ! -e "${VC_PREBUILD_CREATES}" ]
+}
+
+# vc_run_prebuild — run the pre-build when one is configured, its `creates` path is
+# missing and its `requires_tool` (if any) is on PATH. Never fails the caller: a failed
+# pre-build shows up as the crates that need it being skipped.
+vc_run_prebuild() {
+  [ -n "${VC_PREBUILD_COMMAND}" ] || return 0
+  [ ! -e "${VC_PREBUILD_CREATES}" ] || return 0
+  if [ -n "${VC_PREBUILD_TOOL}" ] && ! command -v "${VC_PREBUILD_TOOL}" > /dev/null 2>&1; then
+    return 0
+  fi
+  bash -c "${VC_PREBUILD_COMMAND}" 2>&1 || true
+  return 0
+}

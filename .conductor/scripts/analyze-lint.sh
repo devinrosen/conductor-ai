@@ -1,5 +1,23 @@
 #!/usr/bin/env bash
+# Lint checks for a changed workspace: clippy (per changed crate, or the whole workspace
+# when no crate changed), fmt, and `workflow validate` of each changed .wf file. The
+# crates, the conductor command and the pre-build (conductor-ai's frontend build) come
+# from .conductor/verify.toml (lib-verify-config.sh, #3569); a config error emits
+# has_lint_errors.
 set -uo pipefail
+# shellcheck source=lib-verify-config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
+
+emit_config_error() {
+  local out
+  out=$(jq -cn --arg ctx "Lint can't run, the verify config is invalid: $1" '{markers: ["has_lint_errors"], context: $ctx}') \
+    || out="{\"markers\": [\"has_lint_errors\"], \"context\": \"verify config invalid\"}"
+  printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$out"
+  exit 0
+}
+if ! vc_load || ! vc_resolve_crates; then
+  emit_config_error "$VC_ERROR"
+fi
 
 FAILED_CHECKS=()
 FAILURE_DETAILS=""
@@ -33,14 +51,11 @@ run_check() {
   fi
 }
 
-# Build frontend if needed (required for conductor-web to compile)
-if [ ! -d conductor-web/frontend/dist ]; then
-  if command -v bun &>/dev/null; then
-    (cd conductor-web/frontend && bun install && bun run build) 2>&1 || true
-  fi
-fi
+# Run the configured pre-build if its output is missing (conductor-web needs the
+# frontend built to compile).
+vc_run_prebuild
 
-# Detect which conductor-* crates have changed files.
+# Detect which workspace crates have changed files.
 # If FEATURE_BASE_BRANCH is set (passed by the workflow), diff against the
 # merge-base with that branch so committed changes within the worktree are
 # included. Falling back to HEAD only sees uncommitted edits, which means
@@ -54,21 +69,30 @@ else
   DIFF_TARGET=HEAD
 fi
 
-CHANGED_CRATES=$(git diff --name-only "$DIFF_TARGET" | grep '^conductor-' | cut -d/ -f1 | sort -u)
+CHANGED_CRATES=""
+while IFS= read -r changed_file; do
+  [ -n "$changed_file" ] || continue
+  crate_of=$(vc_crate_of "$changed_file")
+  [ -n "$crate_of" ] && CHANGED_CRATES="${CHANGED_CRATES}${crate_of}"$'\n'
+done < <(git diff --name-only "$DIFF_TARGET")
+CHANGED_CRATES=$(printf '%s' "$CHANGED_CRATES" | sort -u)
 
 if [ -z "$CHANGED_CRATES" ]; then
   # No crate-level changes detected — fall back to full workspace (matches CI)
-  if [ -d conductor-web/frontend/dist ]; then
-    run_check "clippy:workspace" cargo clippy --workspace --all-targets -- -D warnings
-  else
-    echo "Warning: frontend not built, excluding conductor-web from clippy"
-    run_check "clippy:workspace" cargo clippy --workspace --all-targets --exclude conductor-web -- -D warnings
-  fi
+  excludes=()
+  while IFS= read -r crate; do
+    [ -n "$crate" ] || continue
+    if vc_prebuild_missing "$crate"; then
+      echo "Warning: ${VC_PREBUILD_CREATES} not built, excluding $crate from clippy"
+      excludes+=(--exclude "$crate")
+    fi
+  done <<< "$VC_PREBUILD_CRATES"
+  run_check "clippy:workspace" cargo clippy --workspace --all-targets ${excludes[@]+"${excludes[@]}"} -- -D warnings
 else
   # Scope clippy to changed crates only
   for crate in $CHANGED_CRATES; do
-    if [ "$crate" = "conductor-web" ] && [ ! -d conductor-web/frontend/dist ]; then
-      echo "Warning: frontend not built, skipping conductor-web clippy"
+    if vc_prebuild_missing "$crate"; then
+      echo "Warning: ${VC_PREBUILD_CREATES} not built, skipping $crate clippy"
       continue
     fi
     run_check "clippy:$crate" cargo clippy -p "$crate" --all-targets -- -D warnings
@@ -79,12 +103,16 @@ run_check "fmt" cargo fmt --all --check
 # Validate changed or new .wf files.
 #
 # Static validate opens the database read-only and never migrates it (#3470), so
-# the installed binary and the branch build's `cargo run` fallback can both run
-# against the real home. A real database whose schema is newer than the binary makes
+# the installed binary and the repo's configured conductor command (conductor-ai's
+# `cargo run` build) can both run against the real home. A real database whose schema is newer than the binary makes
 # validate fail with a schema error (not a validation error), shown in the check output.
 validate_wf() {
-  conductor workflow validate "$1" --path . \
-    || cargo run --bin conductor -- workflow validate "$1" --path .
+  if conductor workflow validate "$1" --path .; then
+    return 0
+  fi
+  # Fall back to the configured command when it differs from the installed one.
+  [ "${VC_CONDUCTOR[*]}" != "conductor" ] || return 1
+  "${VC_CONDUCTOR[@]}" workflow validate "$1" --path .
 }
 for f in $(git diff --name-only "$DIFF_TARGET" -- '*.wf') $(git ls-files --others --exclude-standard -- '*.wf'); do
   [ -f "$f" ] || continue

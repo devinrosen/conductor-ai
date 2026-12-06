@@ -3,20 +3,25 @@
 #
 # Replaces the verify agent. Maps the changed files to crates, then runs:
 #   cargo build
-#   cargo nextest run -p <crate> --no-fail-fast --no-tests=pass (conductor-core with --features test-helpers)
+#   cargo nextest run -p <crate> --no-fail-fast --no-tests=pass [--features <configured>]
 #   cargo clippy -p <crate> --all-targets -- -D warnings
 #   cargo fmt --all --check
 # A root Cargo.toml or Cargo.lock change checks every crate. Only .rs files,
 # Cargo.toml, Cargo.lock and build.rs count as Rust changes. A change under
-# .conductor/ or conductor-core/templates/ also runs
-#   conductor workflow validate --all --templates
-# with the conductor just built from this worktree (#3290), so a pipeline bug
-# such as an unknown gate type (#3281) goes back to implement. A change under
+# .conductor/ (or the configured templates directory) also runs
+#   <conductor> workflow validate --all [--templates]
+# with the conductor the repo configures (conductor-ai builds it from this worktree,
+# #3290), so a pipeline bug such as an unknown gate type (#3281) goes back to implement.
+# Which crates exist, which features their tests need, the conductor command and the
+# templates directory come from .conductor/verify.toml (lib-verify-config.sh, #3569);
+# without it the crates are the cargo workspace members, the command is `conductor`
+# and there are no templates. A config error fails a `verify config` check and runs
+# nothing else. A change under
 # .conductor/scripts/ or .conductor/tests/ also runs
 #   bash .conductor/tests/run.sh
 # (the pipeline script fixture tests, #3347). It needs no cargo build, so it
 # runs even when the build fails. A change to a .conductor/workflows/*.wf file or a
-# conductor-core/templates/*.wft template also runs the dry-run smokes CLAUDE.md
+# <templates>/*.wft template also runs the dry-run smokes CLAUDE.md
 # requires, through smoke-workflows.sh (#3453): `conductor workflow validate --dry-run`
 # of each changed workflow and of each workflow that calls one, directly or through others. Anything else (.md,
 # frontend files) skips the checks.
@@ -57,7 +62,7 @@
 # diff (it is off under VERIFY_CRATES).
 #
 # Env: FEATURE_BASE_BRANCH (default main). VERIFY_CRATES overrides the crate
-# list (space-separated), for testing. VERIFY_RERUNS (default 5),
+# list (space-separated), for testing. VERIFY_CONFIG overrides the config path. VERIFY_RERUNS (default 5),
 # VERIFY_RERUN_MAX_TESTS (default 50) and VERIFY_RERUN_BUDGET (default 120, seconds)
 # bound the flaky-test rerun.
 #
@@ -70,6 +75,8 @@
 set -uo pipefail
 # shellcheck source=lib-branch-home.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-branch-home.sh"
+# shellcheck source=lib-verify-config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
 
 base="${FEATURE_BASE_BRANCH:-main}"
 
@@ -85,7 +92,6 @@ while IFS= read -r var; do
   unset "${var}"
 done < <(compgen -e | grep -E '^(CONDUCTOR|FLOW)_' | grep -vxE 'CONDUCTOR_(HOME|DB_PATH)')
 
-all_crates=(conductor-core conductor-cli conductor-tui conductor-web)
 max_context=6000
 
 checks_json='[]'
@@ -167,6 +173,23 @@ $4}"
   esac
 }
 
+# --- Config ----------------------------------------------------------------
+# A config error fails verify loudly: guessing the crates or the conductor command
+# could skip checks.
+all_crates=()
+if ! vc_load || ! vc_resolve_crates; then
+  record "verify config" fail "${VC_ERROR}" "${VC_ERROR}"
+  emit '["has_failures"]' "FAIL:${fail_details}" false
+  exit 0
+fi
+while IFS= read -r name; do
+  [ -n "${name}" ] && all_crates+=("${name}")
+done < <(vc_crate_names)
+conductor_cmd=("${VC_CONDUCTOR[@]}")
+# The templates directory as a regex prefix, for the trigger patterns below.
+tpl_re=""
+[ -n "${VC_TEMPLATES}" ] && tpl_re=$(printf '%s' "${VC_TEMPLATES}" | sed 's/[][\.^$*+?(){}|]/\&/g')
+
 # --- Which crates changed --------------------------------------------------
 # Only a successful diff can skip the checks: if the merge base or the diff
 # fails, check every crate, since skipping would hide breakage.
@@ -180,23 +203,23 @@ if [ -n "${VERIFY_CRATES:-}" ]; then
   read -ra crates <<< "${VERIFY_CRATES}"
 elif ! merge_base=$(git merge-base HEAD "origin/${base}" 2>/dev/null || git merge-base HEAD "${base}" 2>/dev/null); then
   echo "WARNING: could not find the merge base with ${base}; checking every crate" >&2
-  crates=("${all_crates[@]}")
+  crates=(${all_crates[@]+"${all_crates[@]}"})
   validate_pipeline=1
   script_tests=1
   smoke_unknown=1
 elif ! changed=$(git diff --name-only "${merge_base}") || ! untracked=$(git ls-files --others --exclude-standard); then
   echo "WARNING: git could not list the changed files; checking every crate" >&2
-  crates=("${all_crates[@]}")
+  crates=(${all_crates[@]+"${all_crates[@]}"})
   validate_pipeline=1
   script_tests=1
   smoke_unknown=1
 else
   all_changed=$(printf '%s\n%s\n' "${changed}" "${untracked}")
   rust_files=$(printf '%s\n' "${all_changed}" | grep -E '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$' || true)
-  if printf '%s\n' "${all_changed}" | grep -qE '^(\.conductor/|conductor-core/templates/)'; then
+  if printf '%s\n' "${all_changed}" | grep -qE "^(\.conductor/${tpl_re:+|${tpl_re}/})"; then
     validate_pipeline=1
   fi
-  if printf '%s\n' "${all_changed}" | grep -qE '^(\.conductor/workflows/[^/]+\.wf|conductor-core/templates/[^/]+\.wft)$'; then
+  if printf '%s\n' "${all_changed}" | grep -qE "^(\.conductor/workflows/[^/]+\.wf${tpl_re:+|${tpl_re}/[^/]+\.wft})\$"; then
     smoke_workflows=1
   fi
   if printf '%s\n' "${all_changed}" | grep -qE '^\.conductor/(scripts|tests)/'; then
@@ -209,10 +232,16 @@ else
   if [ -z "${rust_files}" ]; then
     : # pipeline files only: build conductor and validate, no per-crate checks
   elif printf '%s\n' "${rust_files}" | grep -qE '^Cargo\.(toml|lock)$'; then
-    crates=("${all_crates[@]}")
+    crates=(${all_crates[@]+"${all_crates[@]}"})
   else
-    for crate in "${all_crates[@]}"; do
-      if printf '%s\n' "${rust_files}" | grep -q "^${crate}/"; then
+    changed_crates=""
+    while IFS= read -r f; do
+      [ -n "${f}" ] || continue
+      changed_crates="${changed_crates}
+$(vc_crate_of "${f}")"
+    done <<< "${rust_files}"
+    for crate in ${all_crates[@]+"${all_crates[@]}"}; do
+      if printf '%s\n' "${changed_crates}" | grep -qxF -- "${crate}"; then
         crates+=("${crate}")
       fi
     done
@@ -295,7 +324,7 @@ if [ "${failed}" -eq 0 ]; then
   nextest_passed=""
   for crate in ${crates[@]+"${crates[@]}"}; do
     features=()
-    [ "${crate}" = "conductor-core" ] && features=(--features test-helpers)
+    read -ra features <<< "$(vc_features "${crate}")"
     log="${logs}/nextest-${crate}.log"
     nextest_status=0
     cargo nextest run -p "${crate}" --no-fail-fast --no-tests=pass "${features[@]+"${features[@]}"}" > "${log}" 2>&1 || nextest_status=$?
@@ -370,7 +399,7 @@ ${panics}}" "${all_failing}"
       for idx in "${!rerun_crates[@]}"; do
         crate="${rerun_crates[${idx}]}"
         features=()
-        [ "${crate}" = "conductor-core" ] && features=(--features test-helpers)
+        read -ra features <<< "$(vc_features "${crate}")"
         log="${logs}/rerun-${crate}-${i}.log"
         rerun_status=0
         cargo nextest run -p "${crate}" --no-fail-fast --retries 0 "${features[@]+"${features[@]}"}" -E "${rerun_exprs[${idx}]}" > "${log}" 2>&1 || rerun_status=$?
@@ -434,7 +463,7 @@ fi
 if [ "${validate_pipeline}" -eq 1 ]; then
   if [ "${build_ok}" -eq 0 ]; then
     record "conductor workflow validate" skipped "not run: cargo build failed"
-  elif cargo run -q --bin conductor -- workflow validate --all --templates --path . > "${logs}/validate.log" 2>&1; then
+  elif "${conductor_cmd[@]}" workflow validate --all ${VC_TEMPLATES:+--templates} --path . > "${logs}/validate.log" 2>&1; then
     record "conductor workflow validate" pass "$(tail -n 1 "${logs}/validate.log")"
   else
     record "conductor workflow validate" fail "workflow or template validation failed" "$(grep -E '^(FAIL|\s*✗)' "${logs}/validate.log" | head -n 40 | grep . || tail -n 5 "${logs}/validate.log")" "$(grep -E '^(FAIL|\s*✗)' "${logs}/validate.log" | sed -E 's/^[[:space:]]+//' | sort -u)"

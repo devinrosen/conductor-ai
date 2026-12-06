@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# lib-verify-config.sh: the .conductor/verify.toml parser, the defaults and the crate
+# resolution (#3569). Scratch repos and a stub cargo only; never the real verify.toml.
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+
+STUB_DIR=$(scratch_dir)
+export CARGO_STUB_DIR="$STUB_DIR"
+mkdir -p "$STUB_DIR/bin"
+# A stub `cargo metadata` over the lines "name dir" in $CARGO_STUB_DIR/crates.
+cat > "$STUB_DIR/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = metadata ] || exit 0
+if [ -f "$CARGO_STUB_DIR/metadata_fail" ]; then
+  echo "error: failed to parse manifest" >&2
+  exit 101
+fi
+jq -R -s --arg root "$PWD" '{workspace_root: $root, packages: (split("\n") | map(select(. != "") | split(" ") | {name: .[0], manifest_path: (if .[1] == "." then $root + "/Cargo.toml" else $root + "/" + .[1] + "/Cargo.toml" end)}))}' < "$CARGO_STUB_DIR/crates"
+STUB
+chmod +x "$STUB_DIR/bin/cargo"
+export PATH="$STUB_DIR/bin:$PATH"
+
+# lc CONFIG_BODY SNIPPET — in a scratch dir holding .conductor/verify.toml (no file when
+# CONFIG_BODY is NONE), source the library, run SNIPPET, set STDOUT and EXIT.
+lc() {
+  local d
+  d=$(scratch_dir)
+  mkdir -p "$d/.conductor"
+  [ "$1" = NONE ] || printf '%s\n' "$1" > "$d/.conductor/verify.toml"
+  rm -f "$STUB_DIR/metadata_fail"
+  printf 'alpha crates/alpha\nbeta crates/beta\nroot .\n' > "$STUB_DIR/crates"
+  STDOUT=$(cd "$d" && SCRIPTS="$SCRIPTS" bash -c 'source "$SCRIPTS/lib-verify-config.sh"; '"$2" 2>/dev/null)
+  EXIT=$?
+}
+
+FULL='# comment
+conductor = "cargo run -q --bin conductor --"   # trailing comment
+crates = ["alpha", "beta"]
+templates = "tpl/"
+
+[prebuild]
+command = "cd web && bun run build"
+creates = "web/dist"
+requires_tool = "bun"
+crates = ["beta"]
+
+[features]
+alpha = ["f1", "f2"]
+"beta" = ["g"]
+
+[smoke_inputs]
+analyze-ux = ["repo=x", '"'"'note=a b'"'"']'
+
+case_begin "the full example parses into every variable"
+lc "$FULL" 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; vc_resolve_crates || { echo "ERR $VC_ERROR"; exit 1; }
+echo "cmd=${VC_CONDUCTOR[*]} n=${#VC_CONDUCTOR[@]}"; echo "tpl=$VC_TEMPLATES"
+echo "pre=$VC_PREBUILD_COMMAND|$VC_PREBUILD_CREATES|$VC_PREBUILD_TOOL|$VC_PREBUILD_CRATES"
+echo "crates=$(printf "%s" "$VC_CRATES" | tr "\t\n" ":,")"
+echo "alpha=$(vc_features alpha)"; echo "beta=$(vc_features beta)"; echo "root=$(vc_features root)"
+echo "ux=$(vc_smoke_inputs analyze-ux | paste -sd, -)"; echo "none=$(vc_smoke_inputs other)"'
+assert_exit 0
+assert_eq "cmd=cargo run -q --bin conductor -- n=6
+tpl=tpl
+pre=cd web && bun run build|web/dist|bun|beta
+crates=alpha:crates/alpha,beta:crates/beta
+alpha=--features f1,f2
+beta=--features g
+root=
+ux=repo=x,note=a b
+none=" "$STDOUT" "parsed values"
+
+case_begin "no file: the installed conductor, no templates, crates from cargo metadata"
+lc NONE 'vc_load && vc_resolve_crates; echo "cmd=${VC_CONDUCTOR[*]} tpl=[$VC_TEMPLATES] file=[$VC_CONFIG_FILE] pre=[$VC_PREBUILD_COMMAND]"; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
+assert_eq "cmd=conductor tpl=[] file=[] pre=[]
+alpha:crates/alpha
+beta:crates/beta
+root:." "$STDOUT" "defaults"
+
+case_begin "an empty file is the defaults too"
+lc "" 'vc_load && echo "cmd=${VC_CONDUCTOR[*]}"'
+assert_eq "cmd=conductor" "$STDOUT" "defaults"
+
+case_begin "crates in config order, dirs from metadata even when they differ from names"
+lc 'crates = ["beta", "alpha"]' 'vc_load && vc_resolve_crates; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
+assert_eq "beta:crates/beta
+alpha:crates/alpha" "$STDOUT" "order and dirs"
+
+case_begin "vc_crate_of: the longest directory prefix wins and a root package takes the rest"
+lc NONE 'vc_load && vc_resolve_crates
+for p in crates/alpha/src/x.rs crates/alphabet/x.rs crates/beta/Cargo.toml src/main.rs Cargo.toml; do echo "$p=$(vc_crate_of "$p")"; done'
+assert_eq "crates/alpha/src/x.rs=alpha
+crates/alphabet/x.rs=root
+crates/beta/Cargo.toml=beta
+src/main.rs=root
+Cargo.toml=root" "$STDOUT" "crate_of"
+
+case_begin "vc_crate_of: nothing matches without a root package"
+lc 'crates = ["alpha"]' 'vc_load && vc_resolve_crates; echo "[$(vc_crate_of docs/x.md)] [$(vc_crate_of crates/alpha/x.rs)]"'
+assert_eq "[] [alpha]" "$STDOUT" "crate_of"
+
+# --- rejections: each must name the file and line, never be misread ---------------------
+
+reject() { # NAME CONFIG EXPECTED_SUBSTRING
+  case_begin "rejects $1"
+  lc "$2" 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+  case "$STDOUT" in
+    "rc=1
+"*"$3"*) ;;
+    *) fail "expected rc=1 and [$3]; got: $STDOUT" ;;
+  esac
+}
+reject "an unknown key" 'crates = ["a"]
+verbose = "yes"' ".conductor/verify.toml:2: unknown key"
+reject "an unknown table" '[verify]
+x = "y"' ".conductor/verify.toml:1: unknown table [verify]"
+reject "an unknown key in a table" '[prebuild]
+cmd = "x"' ".conductor/verify.toml:2: unknown key"
+reject "a multi-line array" 'crates = [
+  "a",
+  "b",
+]' ".conductor/verify.toml:1: multi-line arrays are not supported"
+reject "a multi-line array after the first element" 'crates = ["a",
+  "b"]' "multi-line arrays are not supported"
+reject "an unquoted value" 'templates = tpl' ".conductor/verify.toml:1: the value of \`templates\` must be a quoted string"
+reject "an inline table" 'crates = { a = 1 }' "must be a quoted string or an array"
+reject "an array where a string belongs" 'templates = ["a"]' "\`templates\` must be a string"
+reject "a string where an array belongs" 'crates = "a"' "\`crates\` must be an array"
+reject "an unquoted array element" 'crates = [a, b]' "array elements must be quoted strings"
+reject "text after a value" 'templates = "a" extra' "unexpected text after the string"
+reject "text after an array" 'crates = ["a"] extra' "unexpected text after the array"
+reject "an unterminated string" 'templates = "abc' "unterminated or unsupported string"
+reject "an unsupported escape" 'templates = "a\nb"' "unterminated or unsupported string"
+reject "a duplicate key" 'templates = "a"
+templates = "b"' ".conductor/verify.toml:2: duplicate key"
+reject "a duplicate table" '[features]
+[features]' "duplicate table"
+reject "a dotted key" 'prebuild.command = "x"' "dotted keys are not supported"
+reject "an array of tables" '[[prebuild]]' "malformed table header"
+reject "a missing =" 'crates ["a"]' "expected \`=\`"
+reject "a smoke input without =" '[smoke_inputs]
+x = ["novalue"]' "smoke_inputs entries must be k=v"
+reject "a feature with a space" '[features]
+a = ["x y"]' "feature names may use"
+reject "an empty conductor command" 'conductor = ""' "conductor must not be empty"
+reject "a prebuild without creates" '[prebuild]
+command = "make"' "[prebuild] needs both command and creates"
+
+case_begin "a quoted key and CRLF line endings parse"
+lc "$(printf '[features]\r\n"a-b" = ["x"]\r\n')" 'vc_load && vc_features a-b'
+assert_eq "--features x" "$STDOUT" "features"
+
+case_begin "an empty crates array checks no crates"
+lc 'crates = []' 'vc_load && vc_resolve_crates; echo "rc=$? crates=[$VC_CRATES]"'
+assert_eq "rc=0 crates=[]" "$STDOUT" "empty crates"
+
+# --- crate resolution -----------------------------------------------------------------
+
+case_begin "a configured crate that is not a member is an error naming the members"
+lc 'crates = ["alpha", "nope"]' 'vc_load; vc_resolve_crates; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in
+  "rc=1
+"*"crate \`nope\` is not a workspace member"*"alpha beta root"*) ;;
+  *) fail "got: $STDOUT" ;;
+esac
+
+case_begin "cargo metadata failing without a crates list is an error"
+lc NONE 'touch "$CARGO_STUB_DIR/metadata_fail"; vc_load; vc_resolve_crates; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in
+  "rc=1
+cargo metadata failed"*"failed to parse manifest"*) ;;
+  *) fail "got: $STDOUT" ;;
+esac
+
+case_begin "cargo metadata failing with a crates list uses dir = name"
+lc 'crates = ["alpha"]' 'touch "$CARGO_STUB_DIR/metadata_fail"; vc_load; vc_resolve_crates; echo "rc=$?"; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
+assert_eq "rc=0
+alpha:alpha" "$STDOUT" "fallback"
+
+case_begin "vc_load alone never runs cargo"
+lc NONE 'touch "$CARGO_STUB_DIR/metadata_fail"; vc_load; echo "rc=$?"'
+assert_eq "rc=0" "$STDOUT" "vc_load"
+
+# --- the pre-build ---------------------------------------------------------------------
+
+PRE='[prebuild]
+command = "touch built-marker; echo ran"
+creates = "out/dist"
+crates = ["beta"]'
+
+case_begin "vc_prebuild_missing: only the listed crate, only while the output is missing"
+lc "$PRE" 'vc_load
+vc_prebuild_missing beta && echo "beta missing"; vc_prebuild_missing alpha || echo "alpha not gated"
+mkdir -p out/dist; vc_prebuild_missing beta || echo "beta present"'
+assert_eq "beta missing
+alpha not gated
+beta present" "$STDOUT" "gating"
+
+case_begin "vc_run_prebuild runs when the output is missing and not when it exists"
+lc "$PRE" 'vc_load; vc_run_prebuild; [ -f built-marker ] && echo "ran once"; rm built-marker; mkdir -p out/dist; vc_run_prebuild; [ -f built-marker ] || echo "skipped when present"'
+assert_eq "ran
+ran once
+skipped when present" "$STDOUT" "prebuild"
+
+case_begin "vc_run_prebuild skips when the required tool is missing, and never fails the caller"
+lc "[prebuild]
+command = \"touch built-marker\"
+creates = \"out/dist\"
+requires_tool = \"no-such-tool-xyz\"" 'vc_load; vc_run_prebuild; echo "rc=$?"; [ -f built-marker ] || echo "skipped"'
+assert_eq "rc=0
+skipped" "$STDOUT" "tool"
+lc '[prebuild]
+command = "exit 3"
+creates = "out/dist"' 'vc_load; vc_run_prebuild >/dev/null; echo "rc=$?"'
+assert_eq "rc=0" "$STDOUT" "failing prebuild"
+
+finish
