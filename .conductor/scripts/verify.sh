@@ -10,6 +10,7 @@
 # Cargo.toml, Cargo.lock and build.rs count as Rust changes. A change under
 # .conductor/ (or the configured templates directory) also runs
 #   <conductor> workflow validate --all [--templates]
+# (--templates validates the templates embedded in the conductor binary; it takes no path)
 # with the conductor the repo configures (conductor-ai builds it from this worktree,
 # #3290), so a pipeline bug such as an unknown gate type (#3281) goes back to implement.
 # Which crates exist, which features their tests need, the conductor command and the
@@ -188,7 +189,7 @@ done < <(vc_crate_names)
 conductor_cmd=("${VC_CONDUCTOR[@]}")
 # The templates directory as a regex prefix, for the trigger patterns below.
 tpl_re=""
-[ -n "${VC_TEMPLATES}" ] && tpl_re=$(printf '%s' "${VC_TEMPLATES}" | sed 's/[][\.^$*+?(){}|]/\&/g')
+[ -n "${VC_TEMPLATES}" ] && tpl_re=$(vc_templates_regex)
 
 # --- Which crates changed --------------------------------------------------
 # Only a successful diff can skip the checks: if the merge base or the diff

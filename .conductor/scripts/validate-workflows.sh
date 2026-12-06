@@ -44,7 +44,7 @@ if [ -n "${BASE_BRANCH:-}" ] && [[ "${BASE_BRANCH}" != *"{{"* ]]; then
   pr_files=$(git diff --name-only "origin/${BASE_BRANCH}...HEAD" 2>/dev/null || true)
 fi
 tpl_re=""
-[ "${config_ok}" -eq 1 ] && [ -n "${VC_TEMPLATES}" ] && tpl_re=$(printf '%s' "${VC_TEMPLATES}" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+[ "${config_ok}" -eq 1 ] && [ -n "${VC_TEMPLATES}" ] && tpl_re=$(vc_templates_regex)
 fallback_file=$(printf '%s\n' "${pr_files}" | grep -E "^(\.conductor/${tpl_re:+|${tpl_re}/})" | head -n 1)
 
 if [ "${config_ok}" -eq 0 ]; then

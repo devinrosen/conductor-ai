@@ -166,7 +166,9 @@ members with the installed `conductor` and no templates.
 ```toml
 conductor = "cargo run -q --bin conductor --"   # default: conductor (word-split, no shell)
 crates = ["core", "cli"]        # default: every member from `cargo metadata --no-deps`
-templates = "path/to/templates" # default: none (no --templates, no template triggers)
+templates = "path/to/templates" # default: none. Adds --templates (validates the templates embedded in the
+                                # conductor binary; the flag takes no path) and makes changes under the
+                                # directory trigger validate and smokes
 
 [prebuild]                      # analyze-lint only: run `command` (bash -c) when `creates` is missing
 command = "cd web && npm run build"

@@ -700,6 +700,18 @@ assert_eq "pass" "$(smoke_status)" "smokes status"
 has_call "conductor workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 unset REPO_CONFIG
 
+case_begin "config: a templates directory with a regex metacharacter still triggers validate and smokes"
+REPO_CONFIG='templates = "tpl.d+x"'
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
+base_on_main
+commit_file "$repo" tpl.d+x/x.wft "template" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "pass" "$(smoke_status)" "smokes status"
+unset REPO_CONFIG
+
 case_begin "no templates configured: a change under that directory triggers nothing"
 REPO_CONFIG='conductor = "conductor"'
 new_repo "$PASSING"

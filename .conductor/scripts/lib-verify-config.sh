@@ -12,9 +12,10 @@
 #                                                   # word-split, no shell. Default: conductor
 #   crates = ["core", "cli"]       # crates verify and analyze-lint check. Default: every
 #                                  # workspace member from `cargo metadata --no-deps`
-#   templates = "path/to/templates" # directory of workflow templates (.wft): validated with
-#                                  # --templates, and a change under it triggers validate
-#                                  # and smokes. Default: none
+#   templates = "path/to/templates" # setting it adds --templates to validation, which checks
+#                                  # the templates embedded in the conductor binary (the flag
+#                                  # takes no path), and a change under this directory counts
+#                                  # as a pipeline change (validate and smokes). Default: none
 #
 #   [prebuild]                     # analyze-lint runs `command` (bash -c, from the repo
 #   command = "..."                # root) when `creates` is missing; `crates` are skipped by
@@ -230,9 +231,13 @@ vc_load() {
 # dir is its name, with a warning. Call after a successful vc_load.
 vc_resolve_crates() {
   VC_CRATES=""
-  local meta members="" metadata_ok=1 nl=$'\n' name dir line found
-  if ! meta=$(cargo metadata --no-deps --format-version 1 2>&1); then
+  local meta members="" metadata_ok=1 nl=$'\n' name dir line found errf err=""
+  errf=$(mktemp "${TMPDIR:-/tmp}/vc-meta-err.XXXXXX") || errf=/dev/null
+  # stdout only goes to jq: cargo warnings on stderr must not corrupt the JSON.
+  if ! meta=$(cargo metadata --no-deps --format-version 1 2>"${errf}"); then
     metadata_ok=0
+    err="$(cat "${errf}" 2>/dev/null)"
+    meta="${err:-${meta}}"
   elif ! members=$(printf '%s' "${meta}" | jq -r '
       .workspace_root as $r
       | .packages[]
@@ -242,6 +247,7 @@ vc_resolve_crates() {
     metadata_ok=0
     meta="${members}"
   fi
+  [ "${errf}" = /dev/null ] || rm -f "${errf}"
 
   if [ "${_VC_CFG_CRATES_SET}" -eq 1 ]; then
     while IFS= read -r name; do
@@ -262,7 +268,7 @@ vc_resolve_crates() {
       fi
     done <<< "${_VC_CFG_CRATES}"
     if [ "${metadata_ok}" -eq 0 ]; then
-      echo "WARNING: cargo metadata failed; assuming each configured crate's directory is its name" >&2
+      echo "WARNING: cargo metadata failed; assuming each configured crate's directory is its name (a crate whose directory differs from its name will not match its changed files): $(printf '%s' "${meta}" | tail -n 3)" >&2
     fi
     return 0
   fi
@@ -273,6 +279,12 @@ vc_resolve_crates() {
   fi
   VC_CRATES="${members}"
   return 0
+}
+
+# vc_templates_regex — VC_TEMPLATES escaped for use as a regex prefix (empty when unset).
+vc_templates_regex() {
+  [ -n "${VC_TEMPLATES}" ] || return 0
+  printf '%s' "${VC_TEMPLATES}" | sed 's/[][\\.^$*+?(){}|]/\\&/g'
 }
 
 # vc_crate_names — the crate names of VC_CRATES, one per line.
