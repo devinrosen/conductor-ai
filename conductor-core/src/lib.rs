@@ -50,6 +50,7 @@ pub mod jira_acli;
 pub mod keep_awake;
 pub mod models;
 pub mod notify;
+pub mod pipeline;
 pub mod process_registry;
 pub mod process_utils;
 pub mod prompt_config;

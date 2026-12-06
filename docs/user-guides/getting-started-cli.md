@@ -111,6 +111,23 @@ Add `--json` (with `--dry-run`, not with `--templates`) for scripts: stdout then
 
 `--path` inside a registered worktree behaves like `<repo> <worktree>`; inside a registered repo's checkout it gives a repo-level target; any other directory is used as-is without the database. A repo-level `--dry-run` (from the main checkout) only smokes workflows whose `targets` include `repo`: a named workflow that doesn't fails and says which worktree argument is missing, and `--all` skips it.
 
+## Comparing a repo's pipeline with conductor's
+
+```bash
+conductor pipeline drift [--repo <slug>] [--base <ref>] [--json]
+```
+
+Compares the repo's `.conductor/` files in `workflows`, `scripts`, `agents`, `prompts`, `schemas` and `tests` (recursively; top-level files such as `config.toml` are per-repo configuration and are not compared) with conductor-ai's at a git ref, and lists:
+
+- **unchanged copies:** identical to the reference
+- **overrides:** different from the reference, with lines added and removed (`binary` for non-UTF-8 files)
+- **missing:** in the reference, not in the repo
+- **repo-only:** not in the reference
+
+`--base` defaults to the installed conductor's tag (`vX.Y.Z`). The reference is read from git objects, never a working tree: from a registered conductor-ai checkout when it has the ref, otherwise from a bare clone cached at `~/.conductor/cache/pipeline-base/conductor-ai.git`. The first use without a checkout clones `https://github.com/devinrosen/conductor-ai` over the network, and a ref the cache lacks is fetched. Without `--repo` the command compares the git repo of the current directory and needs no database, so CI can run it; `--repo` opens the database read-only to find the slug.
+
+Exit status: 0 with no drift, 2 when there are overrides or missing files (unchanged and repo-only files aren't drift), 1 on an error. `--json` prints the same four lists plus `base_ref`, `base_commit`, `base_source` and `drift`; the MCP tool `conductor_pipeline_drift` returns that JSON, with drift in the payload rather than as an error.
+
 ## Monitoring runs
 
 ```bash

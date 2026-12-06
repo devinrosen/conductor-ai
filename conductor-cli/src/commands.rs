@@ -37,6 +37,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: AgentCommands,
     },
+    /// Shared pipeline tooling: compare a repo's .conductor/ with conductor's own
+    Pipeline {
+        #[command(subcommand)]
+        command: PipelineCommands,
+    },
     /// Multi-step workflow engine
     Workflow {
         #[command(subcommand)]
@@ -1051,4 +1056,26 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["conductor", "queue", "retry"]).is_err());
     }
+}
+
+#[derive(Subcommand)]
+pub enum PipelineCommands {
+    /// Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests)
+    /// with conductor-ai's at a git ref, listing unchanged copies, overrides, missing
+    /// and repo-only files.
+    ///
+    /// Exit status: 0 with no drift, 2 when there are overrides or missing files,
+    /// 1 on an error. Without --repo it compares the git repo of the current directory
+    /// and needs no database.
+    Drift {
+        /// Registered repo slug (default: the git repo of the current directory)
+        #[arg(long)]
+        repo: Option<String>,
+        /// conductor-ai git ref to compare with (default: the installed version's tag, vX.Y.Z)
+        #[arg(long)]
+        base: Option<String>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }

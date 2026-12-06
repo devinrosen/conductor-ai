@@ -29,6 +29,7 @@ tracing = "0.1"
 libc = "0.2"
 regex-lite = "0.1"
 tempfile = "3"
+similar = "2"
 rust-embed = { version = "8", features = ["include-exclude"] }
 utoipa = { version = "5", optional = true }
 ctor = { version = "0.8", optional = true }
