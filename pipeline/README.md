@@ -15,8 +15,8 @@ and are never in it.
 
 The base stays in conductor-ai and no file moved: conductor-ai's own pipeline runs from
 `.conductor/` unchanged. A separate repo would add a second release cycle and split the
-scripts from their tests. Repos that don't depend on conductor can still use the base,
-because each release attaches it as a plain tarball.
+scripts from their tests. The base is the development pipeline for code repos that use
+conductor; domain pipelines (communication, business processes) are separate.
 
 The packaged base must pass its own fixture tests. `.conductor/tests/test-pipeline-base.sh`
 packages `HEAD`, extracts it and runs the extracted `tests/run.sh`.
