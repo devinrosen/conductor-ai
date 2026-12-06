@@ -80,7 +80,8 @@ if ! result=$(jq -c '
     "review-doc-accuracy":       {name: "Doc Accuracy",       labels: ["documentation"]},
     "validate-workflows":        {name: "Workflow Validation", labels: ["bug"]}
   };
-  # review-* steps that are not reviewers.
+  # review-* steps that are not reviewers. This list is mirrored in
+  # conductor-core/src/workflow/reviewer_convention.rs; change both together.
   def is_reviewer_step:
     (. == "validate-workflows")
     or (startswith("review-") and (. | IN("review-reply-check", "review-aggregator") | not));
