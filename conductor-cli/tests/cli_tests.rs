@@ -2667,7 +2667,10 @@ fn real_base_files() -> Vec<(String, String)> {
                 .map(str::to_string)
         })
         .collect();
-    assert!(!excluded.is_empty(), "no exclude entries in pipeline/base.toml");
+    assert!(
+        !excluded.is_empty(),
+        "no exclude entries in pipeline/base.toml"
+    );
     fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
