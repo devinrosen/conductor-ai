@@ -3,7 +3,7 @@
 Fixture tests for the decision logic in `.conductor/scripts/`: `aggregate-reviews.sh`,
 `show-plan-decisions.sh`, the `detect-*.sh` scripts (including `detect-engine-doc-changes.sh`) with `lib-diff-range.sh`, `fmt-fix.sh`,
 `submit-review.sh`, `reuse-review.sh`, `review-scope.sh` and `fetch-previous-round.sh` (who counts as a trusted reviewer, with `lib-trusted-review.sh`), `check-pr-ready.sh`, `wait-for-pr-checks.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh` and `squash-merge.sh` (verify-and-merge), `pr-body.sh` (the PR description builder) `verify.sh` (which checks run, its failure signature, and the reruns of changed tests, #3485) and `verify-progress.sh` (whether the implement retry shrank the failures, #3486), `schema-diagram.sh` (regenerate the schema diagram when a migration changed, #3516), `merge-and-close.sh`, `check-mergeability.sh`, `sync-with-base.sh` and `comment-ticket-assessment.sh` (failed gh/git calls must fail the step, #3537), plus
-`scripts/release/bump.sh` (the release commit), and `lib-branch-home.sh` (when a branch build may open the real conductor database, #3469).
+`scripts/release/bump.sh` (the release commit), `scripts/release/package-base.sh` (the pipeline base tarball, #3542; `test-pipeline-base.sh` also packages the real repo and runs the extracted base's own `run.sh`, so the base must pass its tests standalone: a kept test must not exercise a script listed in `pipeline/base.toml`'s `exclude`), and `lib-branch-home.sh` (when a branch build may open the real conductor database, #3469).
 Plain bash (3.2 compatible), plus `jq`, `git`, `cargo`, `rustfmt` and `sqlite3`. CI runs them as the **Pipeline Scripts**
 job when `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**` changes.
 
