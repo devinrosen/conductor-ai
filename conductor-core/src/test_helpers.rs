@@ -725,18 +725,25 @@ pub fn write_merge_def(dir: &std::path::Path, with_sign_off: bool) {
     .unwrap();
 }
 
-/// Run `git -C <dir> <args>` with a fixed identity and `main` as the default branch;
-/// panics on failure. For building test repos.
+/// Run `git -C <dir> <args>` with no global or system config, a fixed identity, signing off
+/// and `main` as the default branch; panics on failure. For building test repos.
 pub fn git_fixture(dir: &Path, args: &[&str]) {
-    let st = std::process::Command::new("git")
+    let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(["-c", "init.defaultBranch=main"])
         .args(args)
-        .status()
+        .output()
         .unwrap();
-    assert!(st.success(), "git {args:?} failed");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// `git init` in `dir` and add an `origin` remote pointing at `url`.
@@ -756,4 +763,11 @@ pub fn bare_remote_with_commit(root: &Path, name: &str) -> String {
     let bare_str = bare.to_string_lossy().to_string();
     git_fixture(root, &["clone", "-q", "--bare", "seed", &bare_str]);
     bare_str
+}
+
+/// Write `content` to `root/rel`, creating parent directories.
+pub fn write_fixture(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
 }

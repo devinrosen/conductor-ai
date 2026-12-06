@@ -48,6 +48,22 @@ fn main() -> Result<()> {
         return handlers::workflow::handle_static_validate(command);
     }
 
+    // `pipeline drift` needs no database unless `--repo` names a slug: dispatch before
+    // `Conductor::open()` so it runs in CI and never migrates the real database.
+    if matches!(cli.command, Commands::Pipeline { .. }) {
+        init_tracing();
+        let Commands::Pipeline { command } = cli.command else {
+            unreachable!()
+        };
+        let code = handlers::pipeline::handle_pipeline(command)?;
+        if code != 0 {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     init_tracing();
 
     // When this process is the child started by `workflow run --background`, a
@@ -127,6 +143,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Workflow { command } => {
             handlers::workflow::handle_workflow(command, &conductor.conn, &conductor.config)?
         }
+        Commands::Pipeline { .. } => unreachable!("dispatched in main() before the database opens"),
         Commands::Setup { command } => handlers::setup::handle_setup(command)?,
         Commands::Mcp { command } => handlers::mcp::handle_mcp(command)?,
         Commands::Usage {
