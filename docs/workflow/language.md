@@ -103,7 +103,7 @@ call workflow test-coverage { inputs { pr_url = "{{pr_url}}" } }
 - A child failure fails the parent step; `retries` re-runs the whole child, then `on_fail` applies.
 - A gate inside a child blocks the parent, shown as a gate on the parent.
 - Depth limit is 5; a circular reference fails validation. Behind it: `executors/call_workflow.rs`.
-- The step is recorded as `workflow:<name>` (`call_workflow.rs`), not under the bare child name; a parent's `if` reads the child's own step names, as above. Two `call workflow review-pr` in one iteration collide (runkon/runkon#108, conductor #3118).
+- The persisted step row is named `workflow:<name>` (`call_workflow.rs`), and resume matches saved rows on that name. The parent's `step_results` use the bare child name, so `if <name>.<marker>` reads the child's final markers under the bare name, as above. Two `call workflow review-pr` in one iteration collide (runkon/runkon#108, conductor #3118).
 - `optional = true` makes the call a hook point: see [Optional calls](#optional-calls-and-hooks).
 
 ## Optional calls and hooks
