@@ -34,6 +34,7 @@ pub(crate) mod persistence_sqlite;
 pub(crate) mod prompt_builder;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
+mod reviewer_convention;
 mod smoke;
 mod step_log;
 pub(crate) mod types;
