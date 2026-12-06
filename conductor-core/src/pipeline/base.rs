@@ -432,7 +432,8 @@ pub(crate) mod tests {
     #[test]
     fn unsafe_entries_are_refused() {
         let manifest: &[u8] = b"version = \"0.24.0\"\ncommit = \"c\"\n";
-        let cases: Vec<(&str, Vec<(&str, &[u8], u8)>)> = vec![
+        type Entry<'a> = (&'a str, &'a [u8], u8);
+        let cases: Vec<(&str, Vec<Entry>)> = vec![
             ("..", vec![(".conductor/scripts/../../evil", b"x", b'0')]),
             ("absolute", vec![("/etc/evil", b"x", b'0')]),
             ("outside", vec![("other/file", b"x", b'0')]),
