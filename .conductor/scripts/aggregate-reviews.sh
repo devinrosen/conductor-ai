@@ -7,7 +7,11 @@
 # Env: PRIOR_CONTEXTS — the engine's prior_contexts JSON array. Each entry has
 #   step, iteration, context, markers, structured_output (a JSON string or null).
 #
-# - Reviewer entries are the steps named in REVIEWERS below. A reviewer blocks
+# - Reviewer entries are found by convention (#3544): every step named review-* except
+#   review-reply-check and review-aggregator, plus validate-workflows. So a reviewer a repo
+#   adds in its hook-reviewers workflow counts without editing this script. The `reviewers`
+#   table below only gives known reviewers a display name and labels; an unknown one gets a
+#   name derived from its step name and the `enhancement` label. A reviewer blocks
 #   when it has the has_review_issues marker or any critical/warning finding.
 #   A reviewer whose output can't be parsed or has no boolean `approved` (the
 #   review-findings schema), or that doesn't approve but lists
@@ -61,8 +65,9 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
 fi
 
 if ! result=$(jq -c '
-  # step name -> display name and off-diff labels. A new label must also go into
-  # OFF_DIFF_LABEL_ALLOWLIST in submit-review.sh, or it is dropped when filing.
+  # Known step name -> display name and off-diff labels. Reviewers not listed here are still
+  # aggregated, with a derived name and the enhancement label (see reviewer_info). A new label
+  # must also go into OFF_DIFF_LABEL_ALLOWLIST in submit-review.sh, or it is dropped when filing.
   def reviewers: {
     "review-architecture":       {name: "Architecture",       labels: ["refactor"]},
     "review-dry-abstraction":    {name: "DRY Abstraction",    labels: ["refactor"]},
@@ -75,6 +80,17 @@ if ! result=$(jq -c '
     "review-doc-accuracy":       {name: "Doc Accuracy",       labels: ["documentation"]},
     "validate-workflows":        {name: "Workflow Validation", labels: ["bug"]}
   };
+  # review-* steps that are not reviewers.
+  def is_reviewer_step:
+    (. == "validate-workflows")
+    or (startswith("review-") and (. | IN("review-reply-check", "review-aggregator") | not));
+  # "review-db-migrations" -> "DB Migrations": words of 2 or fewer letters are upper-cased.
+  def derived_name:
+    ltrimstr("review-") | split("-") | map(select(. != ""))
+    | map(if length <= 2 then ascii_upcase else (.[0:1] | ascii_upcase) + .[1:] end)
+    | join(" ");
+  def reviewer_info:
+    reviewers[.] // {name: derived_name, labels: ["enhancement"]};
   def sev_rank: if . == "critical" then 2 elif . == "warning" then 1 else 0 end;
   # Code identifiers in a suggestion: tokens with _, :: or a camelCase boundary, plus the last
   # segment of a :: path. English words are dropped.
@@ -122,10 +138,10 @@ if ! result=$(jq -c '
   # Number of decisions fetch-plan-decisions listed (the last entry wins; 0 when absent).
   | ([ $all[] | select(.step == "fetch-plan-decisions") ] | last // null
      | if . == null then 0 else ((parsed // {}) | .decision_count // 0 | tonumber? // 0) end) as $decision_count
-  | [ $all[] | select(reviewers[.step] != null) ]
+  | [ $all[] | select((.step | type) == "string" and (.step | is_reviewer_step)) ]
     # A retried or repeated reviewer: keep its last entry.
     | group_by(.step) | map(last) as $entries
-  | [ $entries[] | . as $e | reviewers[$e.step] as $r | ($e | review_out) as $out
+  | [ $entries[] | . as $e | ($e.step | reviewer_info) as $r | ($e | review_out) as $out
       | {
           step: $e.step, name: $r.name, labels: $r.labels, out: $out,
           marker_blocks: (($e.markers // []) | index("has_review_issues") != null)
@@ -174,7 +190,7 @@ if ! result=$(jq -c '
          | {author: ((.author // "") | tostring), path: ((.path // "") | tostring), body: ((.body // "") | tostring)} ]) as $trusted_replies
   # review-reply-check names the reviewer by step name; accept the display name too.
   | [ $blocking_all[] | . as $b
-      | ([ reviewers | to_entries[] | select(.value.name == $b.reviewer) | .key ] | first // "") as $b_step
+      | ([ $revs[] | select(.name == $b.reviewer) | .step ] | first // "") as $b_step
       | ([ $answers[]? | objects
            | select(((.reviewer // "") | IN($b.reviewer, $b_step)) and ((.file // "") | tostring) == $b.file
                     and (((.line // 0) | tonumber? // 0)) == $b.line) ] | first) as $a

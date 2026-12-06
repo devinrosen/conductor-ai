@@ -54,6 +54,9 @@ workflow iterate-pr {
       script fmt-fix {
         run = ".conductor/scripts/fmt-fix.sh"
       }
+      // Extension point: a repo's hook-before-push workflow runs here. Skipped when absent.
+      call workflow hook-before-push { optional = true }
+
       script push {
         run = ".conductor/scripts/push.sh"
         as  = "developer"

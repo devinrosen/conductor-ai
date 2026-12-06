@@ -56,6 +56,50 @@ pub(super) fn conductor_config_dir() -> runkon_flow_executors::ConfigDir {
         .expect("`.conductor` is a valid plain relative directory name")
 }
 
+/// Whether an agent definition named `name` exists in the run's search roots (worktree,
+/// repo, pinned pipeline base, plugin dirs). Backs `optional = true` on `call <agent>`:
+/// `Ok(false)` only for a clean "not found"; an invalid name or a hit that escapes its root
+/// is an error, so a broken agent fails the step instead of being skipped.
+pub(super) fn agent_definition_exists(
+    ctx: &dyn runkon_flow::traits::run_context::RunContext,
+    name: &str,
+    plugin_dirs: &[String],
+) -> Result<bool, EngineError> {
+    find_agent_exists(
+        &ctx.working_dir_str(),
+        &ctx.get(crate::workflow::engine_keys::REPO_PATH)
+            .unwrap_or_default(),
+        name,
+        Some(ctx.workflow_name()),
+        ctx.fallback_roots(),
+        plugin_dirs,
+    )
+    .map_err(|e| EngineError::Workflow(format!("cannot check whether agent '{name}' exists: {e}")))
+}
+
+/// The agent lookup behind an optional `call <agent>`, shared by the run
+/// ([`agent_definition_exists`], with the workflow's name) and static validation (no workflow
+/// name), so both resolve through the same layers and config dir.
+pub(crate) fn find_agent_exists(
+    wt_path: &str,
+    repo_path: &str,
+    name: &str,
+    workflow_name: Option<&str>,
+    fallback: &runkon_flow::lookup::FallbackRoots,
+    plugin_dirs: &[String],
+) -> Result<bool, String> {
+    runkon_flow_executors::find_agent(
+        wt_path,
+        repo_path,
+        name,
+        workflow_name,
+        &conductor_config_dir(),
+        fallback,
+        plugin_dirs,
+    )
+    .map(|found| found.is_some())
+}
+
 /// Wrap a `ConductorError` from a child-workflow execute/resume call into
 /// an `EngineError`, preserving cancellation passthrough so a child cancel
 /// propagates as a cancellation rather than a generic workflow failure.

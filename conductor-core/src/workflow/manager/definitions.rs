@@ -21,6 +21,16 @@ pub(crate) fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a s
     }
 }
 
+/// Load `name` through `layers`: the one layered workflow lookup, shared by listings, validation,
+/// runs and the optional-call existence check, so they can't disagree on where workflows live.
+pub(crate) fn load_layered(
+    layers: &PipelineLayers,
+    name: &str,
+) -> std::result::Result<runkon_flow::dsl::WorkflowDef, WorkflowLoadError> {
+    workflow_dsl::load_workflow_layered(layers, Path::new(WORKFLOWS_SUBDIR), name)
+        .map(|(def, _origin)| def)
+}
+
 /// Build a workflow-by-name loader closure for batch validation.
 ///
 /// Searches the worktree, then the repo, then the pinned pipeline base `fallback`. Captures
@@ -37,8 +47,7 @@ fn make_workflow_loader(
     let (wt, repo) = (PathBuf::from(wt), PathBuf::from(repo));
     move |name: &str| {
         let layers = PipelineLayers::new(&wt, &repo, &fallback);
-        workflow_dsl::load_workflow_layered(&layers, Path::new(WORKFLOWS_SUBDIR), name)
-            .map(|(def, _origin)| def)
+        load_layered(&layers, name)
     }
 }
 
@@ -115,6 +124,20 @@ pub fn load_def_by_name(
     load_def_layered(wt, repo, name, &fallback)
 }
 
+/// [`load_def_by_name`] for validation loaders: the error says whether the workflow exists in
+/// no layer ([`WorkflowLoadError::NotFound`], fine for an `optional = true` hook call) or is
+/// broken (`Invalid`), which a `ConductorError` would flatten into one message.
+pub fn load_def_for_validation(
+    worktree_path: &str,
+    repo_path: &str,
+    name: &str,
+) -> std::result::Result<runkon_flow::dsl::WorkflowDef, WorkflowLoadError> {
+    let (wt, repo) = effective_paths(worktree_path, repo_path);
+    let fallback = crate::pipeline::cached_fallback_roots(Path::new(wt), Path::new(repo));
+    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), &fallback);
+    load_layered(&layers, name)
+}
+
 /// Load the definition a run will execute, fetching the repo's pinned pipeline base first when
 /// it isn't cached (so a workflow that exists only in the base loads). For launchers that
 /// start a run: CLI and MCP. Listings use [`load_def_by_name`], which never downloads.
@@ -150,9 +173,7 @@ fn load_def_layered(
     fallback: &FallbackRoots,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
     let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
-    workflow_dsl::load_workflow_layered(&layers, Path::new(WORKFLOWS_SUBDIR), name)
-        .map(|(def, _origin)| def)
-        .map_err(|e| crate::error::ConductorError::Workflow(e.to_string()))
+    load_layered(&layers, name).map_err(|e| crate::error::ConductorError::Workflow(e.to_string()))
 }
 
 /// Validate a single workflow definition using the full batch validation
@@ -190,6 +211,7 @@ pub fn validate_single(
                 hint: None,
             }],
             warnings: vec![],
+            info: vec![],
         }
     })
 }

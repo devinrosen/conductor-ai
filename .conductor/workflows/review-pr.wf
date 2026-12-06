@@ -51,14 +51,6 @@ workflow review-pr {
   // The detect steps decide which conditional reviewers run. An incremental
   // review (scope + since) decides from the commits since the last review,
   // not the whole PR (#3252).
-  script detect-db-migrations {
-    run = ".conductor/scripts/detect-db-migrations.sh"
-    env = {
-      BASE_BRANCH = "{{base_branch}}"
-      SCOPE       = "{{scope}}"
-      SINCE       = "{{since}}"
-    }
-  }
   script detect-file-types {
     run = ".conductor/scripts/detect-file-types.sh"
     env = {
@@ -69,17 +61,6 @@ workflow review-pr {
   }
   script detect-workflow-changes {
     run = ".conductor/scripts/detect-workflow-changes.sh"
-    env = {
-      BASE_BRANCH = "{{base_branch}}"
-      SCOPE       = "{{scope}}"
-      SINCE       = "{{since}}"
-    }
-  }
-
-  // Doc Accuracy (#3336): fires on docs/workflow/** or the Workflow Semantics
-  // brief, and exports runkon_version and runkon_src for the reviewer.
-  script detect-engine-doc-changes {
-    run = ".conductor/scripts/detect-engine-doc-changes.sh"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
@@ -109,9 +90,23 @@ workflow review-pr {
     call review-performance        { retries = 1  if = "detect-file-types.has_code_changes" }
     call review-error-handling     { retries = 1  if = "detect-file-types.has_code_changes" }
     call review-test-coverage      { retries = 1  if = "detect-file-types.has_code_changes" }
-    call review-db-migrations      { retries = 1  if = "detect-db-migrations.has_db_migrations" }
     call review-workflow-semantics { retries = 1  if = "detect-workflow-changes.has_workflow_changes" }
-    call review-doc-accuracy       { retries = 1  if = "detect-engine-doc-changes.has_engine_doc_changes" }
+  }
+
+  // Extension point: a repo's hook-reviewers workflow adds reviewers to the swarm
+  // (conductor-ai adds DB Migrations and Doc Accuracy). Skipped when no layer has one.
+  // The aggregator finds a hook's reviewers by their review-* step names. A hook
+  // declares these inputs (default "") since a child doesn't see this workflow's
+  // variables; previous_round and user_decisions feed the shared review-diff-scope prompt.
+  call workflow hook-reviewers {
+    optional = true
+    inputs {
+      base_branch    = "{{base_branch}}"
+      scope          = "{{scope}}"
+      since          = "{{since}}"
+      previous_round = "{{previous_round}}"
+      user_decisions = "{{user_decisions}}"
+    }
   }
 
   // Replies posted on the PR since the last conductor review, so findings

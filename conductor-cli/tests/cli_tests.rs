@@ -267,6 +267,32 @@ fn workflow_validate_unknown_gate_type_fails() {
         .stdout(predicate::str::contains("bogus_gate"));
 }
 
+/// An optional hook that no layer fills passes validation and is listed as info (#3544).
+#[test]
+fn workflow_validate_lists_an_unfilled_hook_as_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf_dir = dir.path().join(".conductor").join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("hooked.wf"),
+        "workflow hooked {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  call workflow hook-after-pr { optional = true }\n}\n",
+    )
+    .unwrap();
+    conductor_cmd(dir.path())
+        .args([
+            "workflow",
+            "validate",
+            "hooked",
+            "--path",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS  hooked"))
+        .stdout(predicate::str::contains("info:"))
+        .stdout(predicate::str::contains("hook-after-pr"));
+}
+
 #[test]
 fn workflow_validate_templates_pass() {
     let dir = tempfile::tempdir().unwrap();

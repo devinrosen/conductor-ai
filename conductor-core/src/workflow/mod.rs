@@ -68,7 +68,7 @@ pub use coordinator::{
 pub use estimation::{Confidence, Estimate, LiveEstimate, StepEstimates};
 pub use manager::definitions::{
     list_defs, list_defs_with_pipeline, list_defs_with_validation, load_def_by_name,
-    load_def_by_name_with_pipeline, load_def_for_run, validate_single,
+    load_def_by_name_with_pipeline, load_def_for_run, load_def_for_validation, validate_single,
 };
 pub use manager::failure_chain::{
     chain_or_empty, child_failure_chain, failed_call_step_chain, format_failure_cause,

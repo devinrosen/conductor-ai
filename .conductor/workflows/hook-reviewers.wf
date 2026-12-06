@@ -1,0 +1,52 @@
+workflow hook-reviewers {
+  meta {
+    title       = "Hook: extra reviewers (conductor-ai)"
+    description = "conductor-ai's reviewers for review-pr: DB Migrations and Doc Accuracy. Base hook point; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["pr", "worktree"]
+    group       = "Hooks"
+  }
+
+  // The inputs review-pr passes to hook-reviewers. A child doesn't see the parent's
+  // variables, so a hook declares all five; previous_round and user_decisions feed the
+  // shared review-diff-scope prompt.
+  inputs {
+    base_branch default = ""
+    scope default = "full"
+    since default = ""
+    previous_round default = ""
+    user_decisions default = ""
+  }
+
+  // DB Migrations: fires on conductor-core/src/db/migrations/**. An incremental
+  // review (scope + since) decides from the commits since the last review (#3252).
+  script detect-db-migrations {
+    run = ".conductor/scripts/detect-db-migrations.sh"
+    env = {
+      BASE_BRANCH = "{{base_branch}}"
+      SCOPE       = "{{scope}}"
+      SINCE       = "{{since}}"
+    }
+  }
+
+  // Doc Accuracy (#3336): fires on docs/workflow/** or the Workflow Semantics
+  // brief, and exports runkon_version and runkon_src for the reviewer.
+  script detect-engine-doc-changes {
+    run = ".conductor/scripts/detect-engine-doc-changes.sh"
+    env = {
+      BASE_BRANCH = "{{base_branch}}"
+      SCOPE       = "{{scope}}"
+      SINCE       = "{{since}}"
+    }
+  }
+
+  // The step names must start with review-: aggregate-reviews.sh finds reviewers by that
+  // convention, and each reviewer emits the review-findings schema.
+  parallel {
+    output    = "review-findings"
+    with      = ["review-diff-scope", "off-diff-findings"]
+    fail_fast = false
+    call review-db-migrations { retries = 1  if = "detect-db-migrations.has_db_migrations" }
+    call review-doc-accuracy  { retries = 1  if = "detect-engine-doc-changes.has_engine_doc_changes" }
+  }
+}

@@ -160,6 +160,16 @@ impl ActionExecutor for SmokeStopActionExecutor {
             .record_at(ctx, &params.name, SmokeStopKind::Agent);
         Err(smoke_cancellation(&point))
     }
+
+    /// An optional `call` of a missing agent is skipped in a smoke run too, as in a real run.
+    fn definition_exists(
+        &self,
+        ctx: &dyn RunContext,
+        name: &str,
+        plugin_dirs: &[String],
+    ) -> Result<bool, EngineError> {
+        super::runkon_bridge::agent_definition_exists(ctx, name, plugin_dirs)
+    }
 }
 
 /// Wraps a real gate resolver for a smoke run. It reports the same gate type,

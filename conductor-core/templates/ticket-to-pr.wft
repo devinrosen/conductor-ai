@@ -71,6 +71,9 @@ workflow ticket-to-pr {
     run = ".conductor/scripts/fmt-fix.sh"
   }
 
+  // Extension point: a repo's hook-before-push workflow runs here. Skipped when absent.
+  call workflow hook-before-push { optional = true }
+
   script push-and-pr {
     run = ".conductor/scripts/push-and-pr.sh"
     as  = "developer"
@@ -118,5 +121,9 @@ workflow ticket-to-pr {
         env = { TICKET_NUMBER = "{{ticket_source_id}}" }
       }
     }
+
+    // Extension point: a repo's hook-after-pr workflow runs once the PR is open and iterated.
+    // Skipped when absent.
+    call workflow hook-after-pr { optional = true }
   }
 }

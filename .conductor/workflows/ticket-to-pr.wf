@@ -154,12 +154,9 @@ workflow ticket-to-pr {
   }
 
 
-  // Regenerate the schema diagram when a migration changed, so CI's Schema
-  // Diagram checks pass on the first run (#3516).
-  script schema-diagram {
-    run = ".conductor/scripts/schema-diagram.sh"
-    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-  }
+  // Extension point: a repo's hook-before-push workflow runs here, just before the push
+  // (conductor-ai regenerates its schema diagram). Skipped when no layer has one.
+  call workflow hook-before-push { optional = true }
   script push-and-pr {
     run = ".conductor/scripts/push-and-pr.sh"
     as  = "developer"
@@ -215,5 +212,9 @@ workflow ticket-to-pr {
         env = { TICKET_NUMBER = "{{ticket_source_id}}" }
       }
     }
+
+    // Extension point: a repo's hook-after-pr workflow runs once the PR is open and
+    // iterated (and merged, when auto_merge is set). Skipped when no layer has one.
+    call workflow hook-after-pr { optional = true }
   }
 }
