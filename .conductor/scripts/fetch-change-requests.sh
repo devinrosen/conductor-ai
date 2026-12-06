@@ -16,6 +16,9 @@
 #
 # Env: PR_NUMBER, PRIOR_CONTEXTS. Failures are non-fatal: emits an empty list.
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 
 emit() {
   # $1 = context string, $2 = change requests JSON array
@@ -29,7 +32,7 @@ if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
 fi
 
-OUT=$("$(dirname "$0")/fetch-pr-replies.sh" 2>/dev/null) || OUT=""
+OUT=$("$(lib_path fetch-pr-replies.sh)" 2>/dev/null) || OUT=""
 REPLIES=$(printf '%s\n' "${OUT}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' \
   | sed '1d;$d' | jq -c '.replies // []' 2>/dev/null) || REPLIES=""
 if [ -z "${REPLIES}" ]; then

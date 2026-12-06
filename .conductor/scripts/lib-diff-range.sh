@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared diff range for review-pr's detect-* steps.
-# Source this file: source "$(dirname "$0")/lib-diff-range.sh"
+# Source this file: source "$(lib_path lib-diff-range.sh)"
 
 # resolve_diff_range
 # Reads BASE_BRANCH (required), SCOPE and SINCE (review-pr's scope and since

@@ -10,8 +10,11 @@
 # Env: PR_NUMBER, PRIOR_CONTEXTS. Never fails the run: a gh error warns on stderr and
 # exits 0 (the smokes are in verify's step output either way).
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
-source "$(dirname "$0")/lib-gh-retry.sh"
+source "$(lib_path lib-gh-retry.sh)" || exit 1
 
 emit() {
   jq -cn --arg context "$1" '{markers: [], context: $context}' \
@@ -19,7 +22,7 @@ emit() {
 }
 
 render_err=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-err.XXXXXX")
-if section=$(PR_BODY_SECTION=smokes "$(dirname "$0")/pr-body.sh" 2>"${render_err}"); then
+if section=$(PR_BODY_SECTION=smokes "$(lib_path pr-body.sh)" 2>"${render_err}"); then
   render_rc=0
 else
   render_rc=$?

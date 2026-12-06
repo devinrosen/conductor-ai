@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
-source "$(dirname "$0")/lib-gh-retry.sh"
+source "$(lib_path lib-gh-retry.sh)"
 
 max_attempts=3
 delay="${CHECK_MERGEABILITY_DELAY:-5}"

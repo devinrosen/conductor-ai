@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(dirname "$0")/lib-git-retry.sh"
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+source "$(lib_path lib-git-retry.sh)"
 
 base="${FEATURE_BASE_BRANCH:-main}"
 
@@ -52,7 +55,7 @@ pr_title=$(git log --reverse --no-merges --format=%s "origin/$base..HEAD" | sed 
 # pr-body.sh builds it from PRIOR_CONTEXTS; without usable contexts, fall back to
 # --fill (the commits' bodies), as before.
 build_pr_body() {
-  bash "$(dirname "$0")/pr-body.sh"
+  bash "$(lib_path pr-body.sh)"
 }
 
 # Warn (never fail) when the contexts can't be read, separately from the
@@ -72,7 +75,7 @@ rm -f "$pr_body_err"
 # The plan gate's decisions, exported as plan_decisions so review-pr shows them to every
 # reviewer (#3484). Same text as the PR body's ## Decisions section. Never fails the step.
 plan_decisions=""
-if ! plan_decisions=$(PR_BODY_SECTION=decisions bash "$(dirname "$0")/pr-body.sh" 2>/dev/null); then
+if ! plan_decisions=$(PR_BODY_SECTION=decisions bash "$(lib_path pr-body.sh)" 2>/dev/null); then
   echo "WARNING: could not build the plan decisions for review-pr; reviewers will not see them" >&2
   plan_decisions=""
 fi

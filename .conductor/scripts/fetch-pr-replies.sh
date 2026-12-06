@@ -19,8 +19,11 @@
 # Failures are non-fatal: with no replies, every finding stays blocking.
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-trusted-review.sh
-source "$(dirname "$0")/lib-trusted-review.sh"
+source "$(lib_path lib-trusted-review.sh)"
 
 MAX_REPLIES=40
 MAX_BODY_CHARS=2000

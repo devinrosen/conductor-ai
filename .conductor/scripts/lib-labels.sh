@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared label management helpers for qualification scripts.
-# Source this file: source "$(dirname "$0")/lib-labels.sh"
+# Source this file: source "$(lib_path lib-labels.sh)"
 
 # apply_exclusive_label OWNER REPO ISSUE_NUMBER LABEL LABEL_COLOR LABEL_DESC
 # Removes all three qualification labels, then creates and applies LABEL.

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-source "$(dirname "$0")/lib-gh-retry.sh"
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+source "$(lib_path lib-gh-retry.sh)" || exit 1
 
 err_pr=$(mktemp)
 err_auto=$(mktemp)

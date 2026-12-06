@@ -5,8 +5,11 @@
 # from .conductor/verify.toml (lib-verify-config.sh, #3569); a config error emits
 # has_lint_errors.
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-verify-config.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
+source "$(lib_path lib-verify-config.sh)" || exit 1
 
 emit_config_error() {
   local out

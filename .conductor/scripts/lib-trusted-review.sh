@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The one rule for whether a review or comment author is trusted (#3421).
-# Source this file: source "$(dirname "$0")/lib-trusted-review.sh"
+# Source this file: source "$(lib_path lib-trusted-review.sh)"
 #
 # trusted_author_jq
 #   Prints a jq definition, `def trusted_author($bots): ...;`. Prepend it to a jq

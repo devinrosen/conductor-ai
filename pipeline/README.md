@@ -120,8 +120,8 @@ behaves as before.
   roots from the row and never re-reads `pipeline.toml`, so editing the pin mid-run changes
   nothing for the run. A resume fetches the same version again if the cache was deleted and
   refuses a cached base whose checksum differs from the recorded one.
-- **Scripts from the base** run with the worktree as their working directory: a script must
-  find its siblings with `$(dirname "$0")`.
+- **Scripts from the base** run with the worktree as their working directory. A script finds
+  its sibling libraries and scripts with `lib_path` (next section), not `$(dirname "$0")`.
 - **Not frozen.** The worktree and repo layers are still read live at each step, so an edit
   to `.conductor/` that a step makes (an `implement` step editing a script) affects later
   steps. Only the base layer is fixed for the run. Freezing the rest is what #3145 keeps.
@@ -162,6 +162,37 @@ name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
 Hooks need a base that contains them (0.24.0 or later) and a conductor that implements
 runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
 an unfilled one.
+
+### Scripts and libraries in overrides
+
+Every script step gets two variables: `CONDUCTOR_PIPELINE_REPO`, the repo's `.conductor`
+folder (the worktree's when it has its own), and `CONDUCTOR_PIPELINE_BASE`, the pinned base
+cache's `.conductor` folder (set only when the repo pins a base). They come from the run, so
+a resume or child run gets the base version recorded on the run.
+
+`lib-path.sh` defines `lib_path NAME`, which prints the first existing file among the
+calling file's own folder, `$CONDUCTOR_PIPELINE_REPO/scripts` and
+`$CONDUCTOR_PIPELINE_BASE/scripts`, and fails with a message when none has it. Every base
+script loads its libraries and sibling scripts this way, after a one-line bootstrap that
+loads `lib-path.sh` from its own folder or the base:
+
+```bash
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-gh-retry.sh
+source "$(lib_path lib-gh-retry.sh)"
+```
+
+A repo override of a script then needs no copies of the libraries it loads: use the same
+bootstrap and `lib_path`. A library the repo does keep overrides the base's only for scripts
+in the repo layer; a base script keeps loading its own folder's copy. Notes:
+
+- It needs conductor 0.25.0 or later; an older binary doesn't export the variables.
+- A workflow input named `pipeline_base` or `pipeline_repo` would shadow the variable
+  (inputs become `CONDUCTOR_<NAME>` after the provider's env): don't declare one.
+- `test-pipeline-base.sh` checks that every `lib_path NAME` a base script uses ships in the
+  base.
 
 ### Repo configuration: `.conductor/verify.toml`
 
@@ -239,7 +270,9 @@ A repo that carries a fork of the base's workflows moves to the base like this:
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
    script, agent, schema or workflow the repo really changes (a different `verify`, its own
    aggregator or `submit-review.sh`). A kept override shadows the base file of the same name.
-5. Repo-only scripts, agents and detect steps the hooks use stay in the repo.
+5. Repo-only scripts, agents and detect steps the hooks use stay in the repo. Delete library
+   copies (`lib-diff-range.sh`, `lib-branch-home.sh`, ...) kept only because an override
+   sources them, and have the override load them with `lib_path` ([above](#scripts-and-libraries-in-overrides)).
 6. Validate and smoke: `conductor workflow validate --all` and `conductor workflow validate
    --dry-run <name>` for each of `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr`.
 7. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What

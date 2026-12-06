@@ -218,6 +218,15 @@ check_base_refs() {
       done
     done < "$f"
   done
+  # Every library or sibling script a base script loads through lib_path ships in the base
+  # (#3571). lib-path.sh's own header documents the call with sample names.
+  for f in "$root"/scripts/*.sh; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" = lib-path.sh ] && continue
+    for name in $(grep -oE 'lib_path [a-z][a-z0-9.-]*\.sh' "$f" | sed 's/^lib_path //' | sort -u); do
+      [ -f "$root/scripts/$name" ] || echo "$(basename "$f"): lib_path $name -> scripts/$name"
+    done
+  done
 }
 
 # A repo that pins the base and has nothing else runs every base workflow, so none may use a
@@ -308,5 +317,12 @@ got=$(check_base_refs "$refs")
 case "$got" in *"workflows/missing.wf"*) ;; *) fail "dangling call before an optional one not reported: $got" ;; esac
 case "$got" in *"workflows/missing-block.wf"*) ;; *) fail "dangling block call not reported: $got" ;; esac
 case "$got" in *"hook-y"*|*"hook-z"*) fail "optional calls reported: $got" ;; esac
+
+case_begin "check_base_refs reports a lib_path of a file the base lacks"
+new_refs_fixture
+printf 'source "$(lib_path ok.sh)"\nsource "$(lib_path lib-missing.sh)"\n' > "$refs/.conductor/scripts/user.sh"
+got=$(check_base_refs "$refs")
+case "$got" in *"lib_path lib-missing.sh -> scripts/lib-missing.sh"*) ;; *) fail "dangling lib_path not reported: $got" ;; esac
+case "$got" in *"ok.sh"*) fail "resolving lib_path reported: $got" ;; esac
 
 finish

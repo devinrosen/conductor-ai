@@ -89,10 +89,13 @@ fi
 # One assessment comment per ticket, found by a hidden marker: a resume or a
 # re-run edits it instead of posting a duplicate (#3538). Only a trusted
 # author's comment counts, since a match is edited.
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
-source "$(dirname "$0")/lib-gh-retry.sh"
+source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
-source "$(dirname "$0")/lib-trusted-review.sh"
+source "$(lib_path lib-trusted-review.sh)"
 
 err=$(mktemp)
 trap 'rm -f "$tmp" "$err"' EXIT
@@ -127,7 +130,7 @@ else
 fi
 
 # shellcheck source=lib-labels.sh
-source "$(dirname "$0")/lib-labels.sh"
+source "$(lib_path lib-labels.sh)"
 apply_exclusive_label "$OWNER" "$REPO" "$ISSUE_NUMBER" "$LABEL" "$LABEL_COLOR" "$LABEL_DESC"
 
 if [ "$VERDICT" = "READY" ]; then
