@@ -11,15 +11,18 @@
 # Targets:
 #   - each changed top-level .conductor/workflows/*.wf that still exists, under the
 #     name on its `workflow <name>` line (the file stem when it has none);
-#   - each changed conductor-core/templates/<name>.wft maps to the repo workflow of
-#     the same name; with none it is skipped by name (validate --templates covers it);
+#   - each changed <templates>/<name>.wft (the templates directory from
+#     .conductor/verify.toml, #3569; none configured means .wft files aren't targets)
+#     maps to the repo workflow of the same name; with none it is skipped by name
+#     (validate --templates covers it);
 #   - every workflow whose file has a `call workflow <name>` line for a changed one
 #     (whole-word match), directly or through other workflows: callers of callers
 #     up to the top, each listed once. `reason` gives the shortest chain, for example
 #     "calls iterate-pr, which calls review-pr".
 # Each target runs `$SMOKE_CONDUCTOR workflow validate <name> --dry-run --json --path .`
-# (default: cargo run -q --bin conductor --), from the current directory (the
-# worktree), plus the --input args from the table below. The result comes from the
+# (default: the conductor command from .conductor/verify.toml, else `conductor`), from
+# the current directory (the worktree), plus the `--input k=v` args that file's
+# [smoke_inputs] table lists for the workflow. The result comes from the
 # JSON object the CLI prints ({workflow, status, run_id, stopped_at, warnings, error,
 # missing_inputs}) and nothing else: no `SMOKE` text is read. Output with no such
 # object (a build failure, a crash) is a failure.
@@ -36,20 +39,22 @@
 # is newer than the branch, or its version can't be read, every smoke is skipped with
 # the reason instead of letting the branch build open it.
 #
+# A config error exits 1 with the message on stderr.
+#
 # Env: SMOKE_CONDUCTOR, SMOKE_DETECT_ONLY=1 (print the targets and stop, for tests).
 set -uo pipefail
 # shellcheck source=lib-branch-home.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib-branch-home.sh"
+# shellcheck source=lib-verify-config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
 
-# Extra `--input k=v` arguments per workflow. ticket_id needs no row: the CLI fills it
-# from the worktree's linked ticket, and a worktree with none is skipped and named.
-# Add a row when a workflow gains a required input that has no default.
-extra_inputs() {
-  case "$1" in
-    analyze-repo-for-agents | analyze-ux | generate-diagrams) echo "repo=conductor-ai" ;;
-    *) echo "" ;;
-  esac
-}
+# ticket_id needs no [smoke_inputs] row: the CLI fills it from the worktree's linked
+# ticket, and a worktree with none is skipped and named. A repo adds a row when a
+# workflow gains a required input that has no default.
+if ! vc_load; then
+  echo "smoke-workflows.sh: ${VC_ERROR}" >&2
+  exit 1
+fi
 
 wf_dir=".conductor/workflows"
 
@@ -81,8 +86,10 @@ while IFS= read -r path; do
       [ -f "$path" ] || continue
       add_changed "$(workflow_name "$path")"
       ;;
-    conductor-core/templates/*.wft)
-      rest="${path#conductor-core/templates/}"
+    *.wft)
+      [ -n "${VC_TEMPLATES}" ] || continue
+      case "$path" in "${VC_TEMPLATES}"/*) ;; *) continue ;; esac
+      rest="${path#"${VC_TEMPLATES}"/}"
       case "$rest" in */*) continue ;; esac
       stem="${rest%.wft}"
       if [ -f "${wf_dir}/${stem}.wf" ]; then
@@ -169,12 +176,13 @@ if [ -n "$targets" ]; then
   fi
 fi
 
-smoke_cmd="${SMOKE_CONDUCTOR:-cargo run -q --bin conductor --}"
+smoke_cmd="${SMOKE_CONDUCTOR:-${VC_CONDUCTOR[*]}}"
 while IFS="	" read -r name reason; do
   [ -n "$name" ] || continue
   args=()
-  extra=$(extra_inputs "$name")
-  for kv in $extra; do args+=(--input "$kv"); done
+  while IFS= read -r kv; do
+    [ -n "$kv" ] && args+=(--input "$kv")
+  done < <(vc_smoke_inputs "$name")
   errf=$(mktemp)
   out=$(${smoke_cmd} workflow validate "$name" --dry-run --json --path . ${args[@]+"${args[@]}"} 2>"$errf" < /dev/null)
   rc=$?

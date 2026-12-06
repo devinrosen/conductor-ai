@@ -15,13 +15,23 @@ trap 'rm -f "$diff_tmp"' EXIT
 changed_files_to "$diff_tmp"
 
 # Filter for pipeline files: workflows, scripts, schemas, agent and prompt
-# briefs, and the workflow templates shipped by conductor-core.
+# briefs, and the workflow templates directory .conductor/verify.toml names (#3569).
+# A config error counts as a pipeline change, so validate-workflows runs and reports it.
+# shellcheck source=lib-verify-config.sh
+source "$(dirname "$0")/lib-verify-config.sh"
+config_error=""
+vc_load || config_error="$VC_ERROR"
 workflow_files=()
 while IFS= read -r -d '' file; do
   [[ -z "$file" ]] && continue
   case "$file" in
-    .conductor/workflows/*|.conductor/scripts/*|.conductor/schemas/*|.conductor/agents/*|.conductor/prompts/*|conductor-core/templates/*)
+    .conductor/workflows/*|.conductor/scripts/*|.conductor/schemas/*|.conductor/agents/*|.conductor/prompts/*)
       workflow_files+=("$file")
+      ;;
+    *)
+      if [ -n "${VC_TEMPLATES:-}" ]; then
+        case "$file" in "${VC_TEMPLATES}"/*) workflow_files+=("$file") ;; esac
+      fi
       ;;
   esac
 done < "$diff_tmp"
@@ -37,7 +47,9 @@ emit() {
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 
-if [ "$count" -gt 0 ]; then
+if [ -n "$config_error" ]; then
+  emit '["has_workflow_changes"]' "The verify config is invalid, so the pipeline files can't be classified: ${config_error}"
+elif [ "$count" -gt 0 ]; then
   file_list=$(IFS=", "; echo "${workflow_files[*]}")
   emit '["has_workflow_changes"]' "Found ${count} workflow/pipeline file(s) in ${DIFF_DESC}: ${file_list}"
 else
