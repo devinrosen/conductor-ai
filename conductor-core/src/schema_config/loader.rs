@@ -88,13 +88,11 @@ pub fn load_schema_layered(
         super::types::SchemaRef::Name(name) => {
             load_schema_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
-        super::types::SchemaRef::Path(rel_path) => {
-            load_schema_by_path_layered(
-                crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
-                rel_path,
-                fallback,
-            )
-        }
+        super::types::SchemaRef::Path(rel_path) => load_schema_by_path_layered(
+            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
+            rel_path,
+            fallback,
+        ),
     }
 }
 

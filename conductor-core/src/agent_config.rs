@@ -1411,7 +1411,11 @@ mod worktree_layer_tests {
         let agents = dir.path().join(".conductor/agents");
         std::fs::create_dir_all(&agents).unwrap();
         if let Some(b) = agent_body {
-            std::fs::write(agents.join("a.md"), format!("---\nrole: actor\n---\n\n{b}\n")).unwrap();
+            std::fs::write(
+                agents.join("a.md"),
+                format!("---\nrole: actor\n---\n\n{b}\n"),
+            )
+            .unwrap();
         }
         dir
     }

@@ -689,7 +689,9 @@ mod worktree_layer_tests {
     fn the_base_copy_wins_over_a_stale_checkout_copy() {
         let (checkout, wt, base) = (tree(Some("stale")), tree(None), tree(Some("base")));
         assert_eq!(
-            load(wt.path(), checkout.path(), base.path()).unwrap().trim(),
+            load(wt.path(), checkout.path(), base.path())
+                .unwrap()
+                .trim(),
             "base"
         );
     }
@@ -700,7 +702,9 @@ mod worktree_layer_tests {
         let wt = tempfile::tempdir().unwrap();
         let base = tree(Some("base"));
         assert_eq!(
-            load(wt.path(), checkout.path(), base.path()).unwrap().trim(),
+            load(wt.path(), checkout.path(), base.path())
+                .unwrap()
+                .trim(),
             "stale"
         );
     }

@@ -554,8 +554,14 @@ mod tests {
         fs::create_dir_all(checkout.path().join(".conductor/workflows")).unwrap();
         fs::write(checkout.path().join(".conductor/workflows/foo.md"), "x").unwrap();
         fs::create_dir_all(wt.path().join(".conductor/scripts")).unwrap();
-        let (w, c) = (wt.path().to_str().unwrap(), checkout.path().to_str().unwrap());
-        assert_eq!(resolve_conductor_subdir_for_file(w, c, "workflows", "foo.md"), None);
+        let (w, c) = (
+            wt.path().to_str().unwrap(),
+            checkout.path().to_str().unwrap(),
+        );
+        assert_eq!(
+            resolve_conductor_subdir_for_file(w, c, "workflows", "foo.md"),
+            None
+        );
         assert_eq!(resolve_conductor_subdir(w, c, "workflows"), None);
         // Without a `.conductor/` in the worktree the checkout still answers.
         let bare = TempDir::new().unwrap();

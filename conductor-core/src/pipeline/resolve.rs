@@ -384,9 +384,15 @@ mod tests {
             lookup_repo_root(wt_bare.path(), checkout.path()),
             checkout.path()
         );
-        assert_eq!(lookup_repo_root(Path::new(""), checkout.path()), checkout.path());
+        assert_eq!(
+            lookup_repo_root(Path::new(""), checkout.path()),
+            checkout.path()
+        );
         assert_eq!(lookup_repo_root(wt.path(), wt.path()), wt.path());
-        let (w, c) = (wt.path().to_str().unwrap(), checkout.path().to_str().unwrap());
+        let (w, c) = (
+            wt.path().to_str().unwrap(),
+            checkout.path().to_str().unwrap(),
+        );
         assert_eq!(lookup_repo_root_str(w, c), w);
         assert_eq!(lookup_repo_root_str("", c), c);
     }
@@ -610,7 +616,10 @@ mod worktree_layer_tests {
             &[("scripts/a.sh", "a"), ("scripts/b.sh", "b")],
         );
         let base = cache.path().join("9.9.9");
-        let checkout = tree(None, &[("scripts/a.sh", "stale"), ("scripts/b.sh", "stale")]);
+        let checkout = tree(
+            None,
+            &[("scripts/a.sh", "stale"), ("scripts/b.sh", "stale")],
+        );
         let wt = tree(None, &[("scripts/b.sh", "mine")]);
         assert_eq!(
             overrides_of(&base, wt.path(), checkout.path()).unwrap(),

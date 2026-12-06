@@ -321,6 +321,8 @@ mod worktree_layer_tests {
         let layers = PipelineLayers::new(ctx.working_dir(), ctx.repo_path(), ctx.fallback_roots());
         let roots: Vec<_> = layers.roots().into_iter().map(|(p, _)| p).collect();
         assert!(!roots.iter().any(|p| p == checkout.path()));
-        assert!(roots.iter().any(|p| p == &base.path().canonicalize().unwrap() || p == base.path()));
+        assert!(roots
+            .iter()
+            .any(|p| p == &base.path().canonicalize().unwrap() || p == base.path()));
     }
 }

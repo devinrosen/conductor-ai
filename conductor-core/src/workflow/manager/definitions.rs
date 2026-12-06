@@ -306,7 +306,8 @@ pub fn list_defs_with_validation(
 mod worktree_layer_tests {
     use super::*;
 
-    const WF: &str = "workflow foo {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n call bar\n}\n";
+    const WF: &str =
+        "workflow foo {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n call bar\n}\n";
 
     fn tree_with(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -324,7 +325,10 @@ mod worktree_layer_tests {
         let wt = tree_with(&[]);
         let base = tree_with(&[("foo.wf", WF)]);
         let fallback = FallbackRoots::new([base.path()]).unwrap();
-        let (w, r) = effective_paths(wt.path().to_str().unwrap(), checkout.path().to_str().unwrap());
+        let (w, r) = effective_paths(
+            wt.path().to_str().unwrap(),
+            checkout.path().to_str().unwrap(),
+        );
         assert_eq!(r, w, "the worktree is the repo layer");
         let layers = PipelineLayers::new(Path::new(w), Path::new(r), &fallback);
         let def = load_layered(&layers, "foo").expect("resolves from the base, not the checkout");
