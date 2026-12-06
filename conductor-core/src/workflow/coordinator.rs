@@ -1542,7 +1542,9 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
 
     // Pre-execution phase: validate, reset, and prepare. Lock shared_conn for the
     // duration so all mutations complete before the FlowEngine takes over.
-    let (wf_run, worktree_path, repo_path, snapshot_string, repo_owner, fresh_children, pipeline) = {
+    // Phase 1 (short lock): load and validate the run, find its paths and read the pipeline
+    // it recorded. Nothing is changed yet.
+    let (wf_run, all_steps, worktree_path, repo_path, snapshot_string, repo_owner, recorded) = {
         let guard = lock_shared(&shared_conn)?;
         let conn: &Connection = &guard;
         let wt_mgr = WorktreeManager::new(conn, config);
@@ -1649,18 +1651,35 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             (path.clone(), String::new(), path, owner)
         };
 
-        // Rebuild the pipeline from what the run recorded at start, never from the current
-        // `pipeline.toml`: a resume reads the same base as the first attempt, and refuses a
-        // cached base whose checksum differs. Before any state is reset, so a refusal leaves
-        // the run as it was. (Only a deleted cache downloads here.)
         let recorded = crate::workflow::get_workflow_run_pipeline(conn, &wf_run.id)?;
-        let pipeline = crate::pipeline::RunPipeline::from_recorded(
-            recorded.as_ref().map(|r| r.base_version.as_str()),
-            recorded.as_ref().map(|r| r.base_sha256.as_str()),
-            std::path::Path::new(&worktree_path),
-            std::path::Path::new(&repo_path),
-            crate::pipeline::FetchPolicy::FetchIfMissing,
-        )?;
+
+        (
+            wf_run,
+            all_steps,
+            worktree_path,
+            repo_path,
+            snapshot_string,
+            repo_owner,
+            recorded,
+        )
+    };
+
+    // Rebuild the pipeline from what the run recorded at start, never from the current
+    // `pipeline.toml`: a resume reads the same base as the first attempt, and refuses a
+    // cached base whose checksum differs. Before any state is reset, so a refusal leaves the
+    // run as it was. Done without the database lock, like a run's start: a deleted cache
+    // downloads here.
+    let pipeline = crate::pipeline::RunPipeline::from_recorded_row(
+        recorded.as_ref(),
+        std::path::Path::new(&worktree_path),
+        std::path::Path::new(&repo_path),
+        crate::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
+
+    // Phase 2 (lock again): admission, then reset the run's steps and status.
+    let fresh_children = {
+        let guard = lock_shared(&shared_conn)?;
+        let conn: &Connection = &guard;
 
         // Usage admission (#3491) for a person-initiated resume of a top-level run,
         // before any status change so a refusal leaves the run as it was. The size
@@ -1766,15 +1785,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             skip_count,
         );
 
-        (
-            wf_run,
-            worktree_path,
-            repo_path,
-            snapshot_string,
-            repo_owner,
-            fresh_children,
-            pipeline,
-        )
+        fresh_children
     };
 
     // -----------------------------------------------------------------------

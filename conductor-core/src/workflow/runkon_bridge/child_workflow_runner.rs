@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
+use crate::workflow::manager::definitions::effective_paths;
 
 /// Child workflows that must start a new run on resume instead of resuming
 /// their earlier run (set when the parent is resumed from a step or restarted).
@@ -319,12 +320,8 @@ impl ConductorChildWorkflowRunner {
     ) -> Result<crate::pipeline::RunPipeline, EngineError> {
         use crate::pipeline::{FetchPolicy, RunPipeline};
         let wrap = |e: crate::error::ConductorError| EngineError::Workflow(e.to_string());
-        let wd = std::path::Path::new(&target.working_dir);
-        let repo = std::path::Path::new(if target.repo_path.is_empty() {
-            &target.working_dir
-        } else {
-            &target.repo_path
-        });
+        let (wd, repo) = effective_paths(&target.working_dir, &target.repo_path);
+        let (wd, repo) = (std::path::Path::new(wd), std::path::Path::new(repo));
         if target.retargeted && target.repo_path != parent_repo_path {
             return RunPipeline::resolve(wd, repo, FetchPolicy::FetchIfMissing).map_err(wrap);
         }
@@ -333,14 +330,8 @@ impl ConductorChildWorkflowRunner {
             crate::workflow::get_workflow_run_pipeline(&conn, &parent_ctx.workflow_run_id)
                 .map_err(wrap)?
         };
-        RunPipeline::from_recorded(
-            recorded.as_ref().map(|r| r.base_version.as_str()),
-            recorded.as_ref().map(|r| r.base_sha256.as_str()),
-            wd,
-            repo,
-            FetchPolicy::FetchIfMissing,
-        )
-        .map_err(wrap)
+        RunPipeline::from_recorded_row(recorded.as_ref(), wd, repo, FetchPolicy::FetchIfMissing)
+            .map_err(wrap)
     }
 
     /// Project a parent's `ChildWorkflowContext` into the `WorkflowResumeInput`
@@ -390,13 +381,9 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             .unwrap_or_default();
         // The child resolves through the parent's layers: worktree, repo, then the pinned
         // base the parent run resolved at start.
-        let layer_repo = if parent_repo_path.is_empty() {
-            &parent_working_dir
-        } else {
-            &parent_repo_path
-        };
+        let (layer_wd, layer_repo) = effective_paths(&parent_working_dir, &parent_repo_path);
         let layers = runkon_flow::lookup::PipelineLayers::new(
-            std::path::Path::new(&parent_working_dir),
+            std::path::Path::new(layer_wd),
             std::path::Path::new(layer_repo),
             parent_ctx.run_ctx.fallback_roots(),
         );

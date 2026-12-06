@@ -4,6 +4,10 @@
 -- and a resume refuses a cached base whose checksum differs. `pipeline_overrides` is a JSON
 -- array of the repo's `.conductor/` paths that shadow a base file. All NULL for a run in a
 -- repo without a pin and for runs from before this migration.
+-- One transaction: a crash between the ALTERs must not leave the first column behind, or the
+-- guard in migrations.rs would see it and skip the rest.
+BEGIN;
 ALTER TABLE workflow_runs ADD COLUMN pipeline_base_version TEXT;
 ALTER TABLE workflow_runs ADD COLUMN pipeline_base_sha256 TEXT;
 ALTER TABLE workflow_runs ADD COLUMN pipeline_overrides TEXT;
+COMMIT;

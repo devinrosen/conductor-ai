@@ -139,6 +139,26 @@ impl RunPipeline {
         )
     }
 
+    /// [`from_recorded`](Self::from_recorded) for a run's recorded row (see
+    /// `get_workflow_run_pipeline`), `None` for a run that recorded no base. The one place
+    /// that maps a row to the version and checksum the rebuild checks, shared by resumes and
+    /// child runs. Read the row under a short database lock and call this after releasing it:
+    /// a deleted cache downloads the base.
+    pub fn from_recorded_row(
+        recorded: Option<&crate::workflow::RecordedPipeline>,
+        working_dir: &Path,
+        repo_path: &Path,
+        policy: FetchPolicy,
+    ) -> Result<Self> {
+        Self::from_recorded(
+            recorded.map(|r| r.base_version.as_str()),
+            recorded.map(|r| r.base_sha256.as_str()),
+            working_dir,
+            repo_path,
+            policy,
+        )
+    }
+
     /// [`from_recorded`](Self::from_recorded) with an explicit cache root, release URL and
     /// downloader.
     #[allow(clippy::too_many_arguments)]

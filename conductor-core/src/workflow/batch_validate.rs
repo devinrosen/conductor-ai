@@ -441,17 +441,7 @@ fn validation_script_resolver(
     repo_path: &str,
     fallback: &FallbackRoots,
 ) -> impl Fn(&str) -> std::result::Result<std::path::PathBuf, String> {
-    // An empty path means "none": it must not stand for the current directory.
-    let wt = if wt_path.is_empty() {
-        repo_path
-    } else {
-        wt_path
-    };
-    let repo = if repo_path.is_empty() {
-        wt_path
-    } else {
-        repo_path
-    };
+    let (wt, repo) = super::manager::definitions::effective_paths(wt_path, repo_path);
     make_layered_script_resolver(
         std::path::Path::new(wt),
         std::path::Path::new(repo),

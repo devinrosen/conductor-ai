@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use runkon_flow::lookup::FallbackRoots;
 
 use super::loader::{
-    contained_in_root, find_schema_path, parse_schema_file, validate_name_segment,
+    find_schema_path, parse_schema_file, resolve_schema_path, validate_name_segment,
 };
 use super::types::SchemaRef;
 
@@ -27,20 +27,25 @@ fn locate_schema_name_path(
     fallback: &FallbackRoots,
 ) -> std::result::Result<Option<PathBuf>, String> {
     let filename = format!("{name}.yaml");
-    let bases = [worktree_path, repo_path];
     if let Some(wf_name) = workflow_name {
         let subdir = Path::new(".conductor")
             .join("workflows")
             .join(wf_name)
             .join("schemas");
-        if let Some(path) =
-            find_schema_path(&bases, fallback, &subdir, &filename).map_err(|e| e.to_string())?
+        if let Some(path) = find_schema_path(worktree_path, repo_path, fallback, &subdir, &filename)
+            .map_err(|e| e.to_string())?
         {
             return Ok(Some(path));
         }
     }
-    find_schema_path(&bases, fallback, Path::new(".conductor/schemas"), &filename)
-        .map_err(|e| e.to_string())
+    find_schema_path(
+        worktree_path,
+        repo_path,
+        fallback,
+        Path::new(".conductor/schemas"),
+        &filename,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Check all referenced output schemas and return any issues found.
@@ -116,62 +121,16 @@ pub fn check_schemas_layered(
                             ),
                         });
                     }
-                    let repo_root = PathBuf::from(repo_path);
-                    let joined = repo_root.join(rel);
-                    if !joined.is_file() {
-                        // Not in the repo: the pinned base is searched next.
-                        let hit = fallback
-                            .iter()
-                            .map(|root| (root, root.join(rel)))
-                            .find(|(_, p)| p.is_file());
-                        match hit {
-                            None => return Some(SchemaIssue::Missing(name.clone())),
-                            Some((root, candidate)) => {
-                                return match contained_in_root(&candidate, root, rel)
-                                    .and_then(|p| parse_schema_file(&p))
-                                {
-                                    Ok(_) => None,
-                                    Err(e) => Some(SchemaIssue::Invalid {
-                                        name: name.clone(),
-                                        error: e.to_string(),
-                                    }),
-                                };
-                            }
-                        }
-                    }
-                    // Enforce the same path-traversal guard as load_schema_by_path
-                    let canonical = match joined.canonicalize() {
-                        Ok(c) => c,
+                    match resolve_schema_path(repo_path, rel, fallback) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return Some(SchemaIssue::Missing(name.clone())),
                         Err(e) => {
                             return Some(SchemaIssue::Invalid {
                                 name: name.clone(),
-                                error: format!(
-                                    "Failed to canonicalize schema path '{rel}': {e}"
-                                ),
-                            });
+                                error: e.to_string(),
+                            })
                         }
-                    };
-                    let canonical_repo = match repo_root.canonicalize() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return Some(SchemaIssue::Invalid {
-                                name: name.clone(),
-                                error: format!(
-                                    "Failed to canonicalize repo root '{}': {e}",
-                                    repo_root.display()
-                                ),
-                            });
-                        }
-                    };
-                    if !canonical.starts_with(&canonical_repo) {
-                        return Some(SchemaIssue::Invalid {
-                            name: name.clone(),
-                            error: format!(
-                                "Schema path '{rel}' escapes the repository root — path traversal is not allowed"
-                            ),
-                        });
                     }
-                    canonical
                 }
             };
             match parse_schema_file(&path) {

@@ -1530,7 +1530,10 @@ pub fn run(conn: &Connection) -> Result<()> {
     if version < 98 {
         if table_exists(conn, "workflow_runs")?
             && conn
-                .prepare("SELECT pipeline_base_version FROM workflow_runs LIMIT 0")
+                .prepare(
+                    "SELECT pipeline_base_version, pipeline_base_sha256, pipeline_overrides \
+                     FROM workflow_runs LIMIT 0",
+                )
                 .is_err()
         {
             conn.execute_batch(include_str!(

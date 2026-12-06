@@ -1539,6 +1539,7 @@ the same order: the worktree, the repo, then the base's cache
 (`~/.conductor/pipeline-base/<version>/`). That covers workflows (including `call workflow`
 children), scripts, agents, prompt snippets and schemas. A repo file shadows a base file with
 the same relative path. The run resolves the base once at start, fetching it on first use,
-and records its version, SHA-256 and the repo files shadowing it on the run; child runs and
-resumes use the recorded version, never the current `pipeline.toml`. `workflow validate` and
+and records its version, SHA-256 and the repo files shadowing it on the run; resumes and child
+runs in the parent's repo use the recorded version, never the current `pipeline.toml`. A
+child run that retargets another repo resolves that repo's own pin at its start. `workflow validate` and
 `--dry-run` smokes use the same order. See [pipeline/README.md](../../pipeline/README.md).

@@ -178,9 +178,17 @@ pub fn get_workflow_run_pipeline(
         Some((Some(base_version), Some(base_sha256), overrides)) => Some(RecordedPipeline {
             base_version,
             base_sha256,
-            overrides: overrides
-                .and_then(|j| serde_json::from_str(&j).ok())
-                .unwrap_or_default(),
+            overrides: match overrides {
+                None => Vec::new(),
+                Some(j) => serde_json::from_str(&j).unwrap_or_else(|e| {
+                    tracing::warn!(
+                        run_id,
+                        error = %e,
+                        "workflow run has an unparsable pipeline_overrides value; treating it as empty"
+                    );
+                    Vec::new()
+                }),
+            },
         }),
         _ => None,
     })

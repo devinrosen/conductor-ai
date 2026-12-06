@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runkon_flow::lookup::FallbackRoots;
+use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 use serde::Deserialize;
 
 use crate::error::{ConductorError, Result};
@@ -118,7 +118,6 @@ fn load_schema_by_name(
     }
 
     let filename = format!("{name}.yaml");
-    let bases = [worktree_path, repo_path];
 
     // 1. Workflow-local override (worktree, then repo)
     if let Some(wf_name) = workflow_name {
@@ -126,15 +125,21 @@ fn load_schema_by_name(
             .join("workflows")
             .join(wf_name)
             .join("schemas");
-        if let Some(path) = find_schema_path(&bases, fallback, &subdir, &filename)? {
+        if let Some(path) =
+            find_schema_path(worktree_path, repo_path, fallback, &subdir, &filename)?
+        {
             return parse_schema_file(&path);
         }
     }
 
     // 2. Shared conductor schemas (worktree, then repo)
-    if let Some(path) =
-        find_schema_path(&bases, fallback, Path::new(".conductor/schemas"), &filename)?
-    {
+    if let Some(path) = find_schema_path(
+        worktree_path,
+        repo_path,
+        fallback,
+        Path::new(".conductor/schemas"),
+        &filename,
+    )? {
         return parse_schema_file(&path);
     }
 
@@ -167,73 +172,41 @@ pub(crate) fn load_schema_by_path_layered(
         )));
     }
 
-    let repo_root = PathBuf::from(repo_path);
-    let joined = repo_root.join(rel_path);
-
-    if !joined.exists() {
-        for root in fallback.iter() {
-            let candidate = root.join(rel_path);
-            if candidate.is_file() {
-                return parse_schema_file(&contained_in_root(&candidate, root, rel_path)?);
-            }
-        }
-    }
-
-    let canonical = joined.canonicalize().map_err(|_| {
-        ConductorError::Schema(format!(
+    match resolve_schema_path(repo_path, rel_path, fallback)? {
+        Some(path) => parse_schema_file(&path),
+        None => Err(ConductorError::Schema(format!(
             "Schema file not found: '{rel_path}' (resolved relative to repo root '{repo_path}')"
-        ))
-    })?;
-
-    let canonical_repo = repo_root.canonicalize().map_err(|e| {
-        ConductorError::Schema(format!(
-            "Failed to canonicalize repo root '{repo_path}': {e}"
-        ))
-    })?;
-
-    if !canonical.starts_with(&canonical_repo) {
-        return Err(ConductorError::Schema(format!(
-            "Schema path '{rel_path}' escapes the repository root — path traversal is not allowed"
-        )));
+        ))),
     }
-
-    parse_schema_file(&canonical)
 }
 
-/// Canonicalize a fallback-root hit and check it stays inside its root, symlinks included.
-pub(super) fn contained_in_root(path: &Path, root: &Path, label: &str) -> Result<PathBuf> {
-    let canonical = path.canonicalize().map_err(|e| {
-        ConductorError::Schema(format!("Schema file '{label}' could not be resolved: {e}"))
-    })?;
-    if !canonical.starts_with(root) {
-        return Err(ConductorError::Schema(format!(
-            "Schema path '{label}' escapes the pipeline base — path traversal is not allowed"
-        )));
-    }
-    Ok(canonical)
+/// Resolve an explicit schema path: the repo first, then the fallback roots. `None` when no
+/// layer has the file; `Err` for a path that escapes its root.
+pub(super) fn resolve_schema_path(
+    repo_path: &str,
+    rel_path: &str,
+    fallback: &FallbackRoots,
+) -> Result<Option<PathBuf>> {
+    let repo = Path::new(repo_path);
+    PipelineLayers::new(repo, repo, fallback)
+        .resolve_relative(rel_path, "Schema")
+        .map(|hit| hit.map(|h| h.canonical))
+        .map_err(ConductorError::Schema)
 }
 
 /// Return the first path that is a file, checking the worktree, the repo, then each fallback
-/// root (a fallback hit must stay inside its root).
+/// root. Each hit must stay inside its root, symlinks included.
 pub(super) fn find_schema_path(
-    bases: &[&str],
+    worktree_path: &str,
+    repo_path: &str,
     fallback: &FallbackRoots,
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(path) = bases.iter().find_map(|base| {
-        let path = PathBuf::from(base).join(subdir).join(filename);
-        path.is_file().then_some(path)
-    }) {
-        return Ok(Some(path));
-    }
-    for root in fallback.iter() {
-        let path = root.join(subdir).join(filename);
-        if path.is_file() {
-            return contained_in_root(&path, root, filename).map(Some);
-        }
-    }
-    Ok(None)
+    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+        .find_first(&[subdir.to_path_buf()], filename, "Schema")
+        .map(|hit| hit.map(|h| h.canonical))
+        .map_err(ConductorError::Schema)
 }
 
 /// Parse a schema YAML file into an `OutputSchema`.

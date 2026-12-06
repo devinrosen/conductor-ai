@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runkon_flow::lookup::FallbackRoots;
+use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
 use crate::error::{ConductorError, Result};
 
@@ -121,43 +121,18 @@ fn validate_name_segment(name: &str, label: &str) -> Result<()> {
 }
 
 /// Return the first path that is a file, checking the worktree, the repo, then each fallback
-/// root. A fallback hit must stay inside its root, symlinks included.
+/// root. Each hit must stay inside its root, symlinks included.
 fn find_snippet_path(
-    bases: &[&str],
+    worktree_path: &str,
+    repo_path: &str,
     fallback: &FallbackRoots,
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(path) = bases.iter().find_map(|base| {
-        let path = PathBuf::from(base).join(subdir).join(filename);
-        path.is_file().then_some(path)
-    }) {
-        return Ok(Some(path));
-    }
-    for root in fallback.iter() {
-        let path = root.join(subdir).join(filename);
-        if path.is_file() {
-            return contained_in(&path, root).map(Some);
-        }
-    }
-    Ok(None)
-}
-
-/// Canonicalize `path` and check it stays inside `root`.
-fn contained_in(path: &Path, root: &Path) -> Result<PathBuf> {
-    let canonical = path.canonicalize().map_err(|e| {
-        ConductorError::Workflow(format!(
-            "Prompt snippet file '{}' could not be resolved: {e}",
-            path.display()
-        ))
-    })?;
-    if !canonical.starts_with(root) {
-        return Err(ConductorError::Workflow(format!(
-            "Prompt snippet path '{}' escapes the pipeline base — path traversal is not allowed",
-            path.display()
-        )));
-    }
-    Ok(canonical)
+    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+        .find_first(&[subdir.to_path_buf()], filename, "Prompt snippet")
+        .map(|hit| hit.map(|h| h.canonical))
+        .map_err(ConductorError::Workflow)
 }
 
 /// Resolve a snippet by short name to its file path, using the search order.
@@ -177,7 +152,6 @@ fn resolve_snippet_by_name(
     }
 
     let filename = format!("{name}.md");
-    let bases = [worktree_path, repo_path];
 
     // 1. Workflow-local override (worktree, then repo)
     if let Some(wf_name) = workflow_name {
@@ -185,15 +159,21 @@ fn resolve_snippet_by_name(
             .join("workflows")
             .join(wf_name)
             .join("prompts");
-        if let Some(path) = find_snippet_path(&bases, fallback, &subdir, &filename)? {
+        if let Some(path) =
+            find_snippet_path(worktree_path, repo_path, fallback, &subdir, &filename)?
+        {
             return Ok(Some(path));
         }
     }
 
     // 2. Shared conductor prompts (worktree, then repo)
-    if let Some(path) =
-        find_snippet_path(&bases, fallback, Path::new(".conductor/prompts"), &filename)?
-    {
+    if let Some(path) = find_snippet_path(
+        worktree_path,
+        repo_path,
+        fallback,
+        Path::new(".conductor/prompts"),
+        &filename,
+    )? {
         return Ok(Some(path));
     }
 
@@ -241,37 +221,12 @@ fn resolve_snippet_by_path(
         )));
     }
 
-    let repo_root = PathBuf::from(repo_path);
-    let joined = repo_root.join(rel_path);
-
-    let Ok(canonical) = joined.canonicalize() else {
-        // Not in the repo: the pinned base is searched next.
-        for root in fallback.iter() {
-            let candidate = root.join(rel_path);
-            if candidate.is_file() {
-                return contained_in(&candidate, root).map(Some);
-            }
-        }
-        return Ok(None);
-    };
-
-    let canonical_repo = repo_root.canonicalize().map_err(|e| {
-        ConductorError::Workflow(format!(
-            "Failed to canonicalize repo root '{repo_path}': {e}"
-        ))
-    })?;
-
-    if !canonical.starts_with(&canonical_repo) {
-        return Err(ConductorError::Workflow(format!(
-            "Prompt snippet path '{rel_path}' escapes the repository root — path traversal is not allowed"
-        )));
-    }
-
-    if canonical.is_file() {
-        Ok(Some(canonical))
-    } else {
-        Ok(None)
-    }
+    // Repo first, then the pinned base; `..` components are rejected.
+    let repo = Path::new(repo_path);
+    PipelineLayers::new(repo, repo, fallback)
+        .resolve_relative(rel_path, "Prompt snippet")
+        .map(|hit| hit.map(|h| h.canonical))
+        .map_err(ConductorError::Workflow)
 }
 
 /// Resolve a snippet from an explicit path relative to the repo root.
@@ -544,9 +499,9 @@ mod tests {
             &FallbackRoots::default(),
         );
         assert!(result.is_err());
-        // Either "not found" (canonicalize fails) or "escapes the repository root"
+        // A `..` component is rejected before any lookup.
         let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("not found") || msg.contains("escapes the repository root"));
+        assert!(msg.contains("escapes the base directory"), "got: {msg}");
     }
 
     #[test]

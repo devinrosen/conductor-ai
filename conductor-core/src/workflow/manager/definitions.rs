@@ -13,7 +13,7 @@ const WORKFLOWS_SUBDIR: &str = ".conductor/workflows";
 /// The worktree and repo paths to search, with an empty one standing for the other (the TUI
 /// lists a repo's workflows with no worktree), so an empty path never means "the current
 /// directory".
-fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a str) {
+pub(crate) fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a str) {
     match (wt.is_empty(), repo.is_empty()) {
         (true, _) => (repo, repo),
         (_, true) => (wt, wt),

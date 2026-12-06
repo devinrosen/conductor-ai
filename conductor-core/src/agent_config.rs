@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runkon_flow::lookup::FallbackRoots;
+use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 use serde::Deserialize;
 
 use crate::config::RuntimeConfig;
@@ -215,17 +215,8 @@ pub fn load_agent_layered(
     }
 }
 
-/// Return the first path (formed by joining `base/subdir/filename`) that is a file,
-/// checking each base in order.
-fn find_agent_path(bases: &[&str], subdir: &Path, filename: &str) -> Option<PathBuf> {
-    bases.iter().find_map(|base| {
-        let path = PathBuf::from(base).join(subdir).join(filename);
-        path.is_file().then_some(path)
-    })
-}
-
-/// First hit of one search tier: the worktree, then the repo (a hit must stay inside either),
-/// then each fallback root (a hit must stay inside its own root).
+/// First hit of one search tier: the worktree, then the repo, then each fallback root. Each
+/// hit must stay inside its root, symlinks included.
 fn find_in_tier(
     worktree_path: &str,
     repo_path: &str,
@@ -233,18 +224,10 @@ fn find_in_tier(
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(path) = find_agent_path(&[worktree_path, repo_path], subdir, filename) {
-        validate_path_within_either_base(&path, worktree_path, repo_path)?;
-        return Ok(Some(path));
-    }
-    for root in fallback.iter() {
-        let path = root.join(subdir).join(filename);
-        if path.is_file() {
-            validate_path_within_base(&path, &root.to_string_lossy())?;
-            return Ok(Some(path));
-        }
-    }
-    Ok(None)
+    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+        .find_first(&[subdir.to_path_buf()], filename, "Agent")
+        .map(|hit| hit.map(|h| h.canonical))
+        .map_err(ConductorError::AgentConfig)
 }
 
 /// Verify that `path` (canonicalized) is contained within `base` (canonicalized).
@@ -263,14 +246,6 @@ fn validate_path_within_base(path: &Path, base: &str) -> Result<PathBuf> {
         )));
     }
     Ok(canonical)
-}
-
-/// Verify that `path` is within at least one of `base1` or `base2`.
-/// Used for the worktree/repo dual-base check in `load_agent_by_name`.
-fn validate_path_within_either_base(path: &Path, base1: &str, base2: &str) -> Result<()> {
-    validate_path_within_base(path, base1)
-        .or_else(|_| validate_path_within_base(path, base2))
-        .map(|_| ())
 }
 
 /// Resolve an agent by short name using the search order.
