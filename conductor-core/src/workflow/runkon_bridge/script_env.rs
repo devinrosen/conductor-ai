@@ -20,6 +20,10 @@ use crate::github_app::{resolve_named_app_token, TokenResolution};
 ///    script run as that GitHub App identity rather than the conductor
 ///    user. Falls back to the user's `gh` credentials when no bot is
 ///    requested or token resolution fails.
+/// 3. The pipeline layer roots: `CONDUCTOR_PIPELINE_REPO` (the run's lookup
+///    repo root plus its config dir, e.g. `<repo>/.conductor`) and, when the
+///    run resolved a pinned base, `CONDUCTOR_PIPELINE_BASE` (the base cache's
+///    config dir). Scripts find sibling libraries through them (`lib-path.sh`).
 pub(crate) struct ConductorScriptEnvProvider {
     conductor_bin_dir: Option<std::path::PathBuf>,
     extra_plugin_dirs: Vec<String>,
@@ -44,7 +48,7 @@ impl ConductorScriptEnvProvider {
 }
 
 impl ScriptEnvProvider for ConductorScriptEnvProvider {
-    fn env(&self, _ctx: &dyn RunContext, as_identity: Option<&str>) -> HashMap<String, String> {
+    fn env(&self, ctx: &dyn RunContext, as_identity: Option<&str>) -> HashMap<String, String> {
         let mut env = HashMap::new();
         if let Some(ref bin_dir) = self.conductor_bin_dir {
             let existing = std::env::var("PATH").unwrap_or_default();
@@ -54,6 +58,22 @@ impl ScriptEnvProvider for ConductorScriptEnvProvider {
                 parts.push(existing);
             }
             env.insert("PATH".to_string(), parts.join(":"));
+        }
+
+        // Layer roots, so a script of one layer can find libraries of another.
+        let config_dir = ctx.config_dir();
+        let repo_path = ctx.repo_path();
+        if !repo_path.as_os_str().is_empty() {
+            env.insert(
+                "CONDUCTOR_PIPELINE_REPO".to_string(),
+                repo_path.join(config_dir).display().to_string(),
+            );
+        }
+        if let Some(base) = ctx.fallback_roots().iter().next() {
+            env.insert(
+                "CONDUCTOR_PIPELINE_BASE".to_string(),
+                base.join(config_dir).display().to_string(),
+            );
         }
 
         // Resolve a GitHub App installation token for the requested bot
@@ -129,11 +149,43 @@ mod tests {
     fn test_env_empty_when_no_bin_dir_and_no_bot() {
         let provider =
             ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
-        let env = provider.env(&noop_ctx(), None);
+        let ctx = noop_ctx().with_repo_path("");
+        let env = provider.env(&ctx, None);
         assert!(
             env.is_empty(),
-            "expected empty env when no bin_dir and no bot, got: {env:?}"
+            "expected empty env when no bin_dir, no bot and no repo path, got: {env:?}"
         );
+    }
+
+    #[test]
+    fn test_env_exports_repo_and_base_layer_roots() {
+        let base = tempfile::tempdir().unwrap();
+        let roots = runkon_flow::lookup::FallbackRoots::new([base.path().to_path_buf()]).unwrap();
+        let ctx = noop_ctx()
+            .with_repo_path("/work/repo")
+            .with_fallback_roots(roots);
+        let provider =
+            ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
+        let env = provider.env(&ctx, None);
+        assert_eq!(
+            env.get("CONDUCTOR_PIPELINE_REPO").map(String::as_str),
+            Some("/work/repo/.conductor")
+        );
+        let expected_base = base.path().canonicalize().unwrap().join(".conductor");
+        assert_eq!(
+            env.get("CONDUCTOR_PIPELINE_BASE").map(String::as_str),
+            Some(expected_base.to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_env_exports_only_repo_root_without_a_base() {
+        let ctx = noop_ctx().with_repo_path("/work/repo");
+        let provider =
+            ConductorScriptEnvProvider::new(None, vec![], Arc::new(Config::default()), None);
+        let env = provider.env(&ctx, None);
+        assert!(env.contains_key("CONDUCTOR_PIPELINE_REPO"));
+        assert!(!env.contains_key("CONDUCTOR_PIPELINE_BASE"));
     }
 
     #[test]

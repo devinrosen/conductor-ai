@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "$(dirname "$0")/lib-git-retry.sh"
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+source "$(lib_path lib-git-retry.sh)"
 
 # Retries a transient SSH or transport failure (#3306). On a failed push,
 # show git's output before exiting rather than losing it in the substitution.

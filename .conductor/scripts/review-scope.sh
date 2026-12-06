@@ -28,8 +28,11 @@
 #   PR always covers the whole PR, whatever the commit layout.
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-trusted-review.sh
-source "$(dirname "$0")/lib-trusted-review.sh"
+source "$(lib_path lib-trusted-review.sh)"
 
 emit() {
   # $1 = scope, $2 = since, $3 = context, $4 = reused review id (optional)

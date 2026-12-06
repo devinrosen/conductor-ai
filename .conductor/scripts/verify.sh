@@ -74,10 +74,13 @@
 # sub-workflow would hide verify's markers behind the call's name, which the
 # callers' `if verify.has_failures` and fail-verify's resume guidance rely on.
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-branch-home.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-branch-home.sh"
+source "$(lib_path lib-branch-home.sh)" || exit 1
 # shellcheck source=lib-verify-config.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
+source "$(lib_path lib-verify-config.sh)" || exit 1
 
 base="${FEATURE_BASE_BRANCH:-main}"
 
@@ -485,7 +488,7 @@ if [ "${smoke_workflows}" -eq 1 ] || { [ "${smoke_unknown}" -eq 1 ] && [ "${vali
     record "workflow smokes" skipped "not run: conductor workflow validate failed"
   else
     smoke_status=0
-    smoke_out=$(printf '%s\n' "${all_changed}" | bash "$(dirname "${BASH_SOURCE[0]}")/smoke-workflows.sh" 2> "${logs}/smokes.err") || smoke_status=$?
+    smoke_out=$(printf '%s\n' "${all_changed}" | bash "$(lib_path smoke-workflows.sh)" 2> "${logs}/smokes.err") || smoke_status=$?
     if smoke_json=$(jq -c '.smokes | arrays' <<< "${smoke_out}" 2>/dev/null) && [ -n "${smoke_json}" ]; then
       smokes_json="${smoke_json}"
       counts=$(jq -r '[(map(select(.status == "pass")) | length), (map(select(.status == "skip")) | length), (map(select(.status == "fail")) | length)] | "\(.[0]) passed, \(.[1]) skipped, \(.[2]) failed"' <<< "${smokes_json}")

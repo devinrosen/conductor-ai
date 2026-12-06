@@ -43,10 +43,13 @@
 #
 # Env: SMOKE_CONDUCTOR, SMOKE_DETECT_ONLY=1 (print the targets and stop, for tests).
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-branch-home.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-branch-home.sh"
+source "$(lib_path lib-branch-home.sh)" || exit 1
 # shellcheck source=lib-verify-config.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
+source "$(lib_path lib-verify-config.sh)" || exit 1
 
 # ticket_id needs no [smoke_inputs] row: the CLI fills it from the worktree's linked
 # ticket, and a worktree with none is skipped and named. A repo adds a row when a

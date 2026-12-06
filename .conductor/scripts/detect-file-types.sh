@@ -4,8 +4,11 @@ set -euo pipefail
 # BASE_BRANCH, SCOPE and SINCE are injected by the workflow. BASE_BRANCH comes
 # from the resolve-pr-base step; there is no silent fallback to a guessed base
 # (#2736). An incremental review decides from the commits since the last review.
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-diff-range.sh
-source "$(dirname "$0")/lib-diff-range.sh"
+source "$(lib_path lib-diff-range.sh)"
 resolve_diff_range
 
 # -z gives NUL-separated, unquoted names.

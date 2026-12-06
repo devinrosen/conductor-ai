@@ -4,8 +4,11 @@
 # real database doesn't have, conductor-web runs on a copy of it (lib-branch-home.sh,
 # #3469), so the branch build never migrates the real database.
 set -euo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-branch-home.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-branch-home.sh"
+source "$(lib_path lib-branch-home.sh)"
 
 PORT=3000
 SCREENSHOT_DIR="conductor-web/frontend/e2e/screenshots/$(date +%Y-%m-%d)"

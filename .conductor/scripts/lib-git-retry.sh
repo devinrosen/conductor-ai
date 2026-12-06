@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Retry `git push` when it fails with a transport error that looks transient.
-# Source this file: source "$(dirname "$0")/lib-git-retry.sh"
+# Source this file: source "$(lib_path lib-git-retry.sh)"
 #
 # git_push_retry <git push args...>
 #   Runs `git push <args>` and writes its combined output to stdout. On failure,
