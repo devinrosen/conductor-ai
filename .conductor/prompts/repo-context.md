@@ -1,0 +1,44 @@
+## Repository context
+
+### All reviewers
+
+conductor-ai is a Rust workspace: `conductor-core` (all domain logic, a library), `conductor-cli`, `conductor-tui`, `conductor-web` and `conductor-desktop` (thin consumers of core). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
+
+### Architecture
+
+- Design pattern misuse or missed opportunities, especially the manager pattern used throughout conductor-core
+- API surface consistency across manager structs (RepoManager, WorktreeManager, AgentManager, etc.)
+- Crate boundary violations: conductor-core should be a clean library; CLI/TUI/web are thin consumers; binary crates must not reach into internal DB logic
+- MCP tool classification: when a tool is added to `conductor-cli/src/mcp/tools/mod.rs`, or moved between `READ_ONLY_TOOLS` and `OTHER_TOOLS`, check its handler (one hop) for subprocess (`std::process::Command`, `gh`, `git`) or network calls. A tool that makes them must not be in `READ_ONLY_TOOLS`, because those tools run under the database-only timeout
+
+### Security
+
+- Command injection in `std::process::Command` calls with user-controlled input
+- Authentication and authorization: GitHub App tokens, JWT handling
+- Unsafe deserialization of JSON from the GitHub API and config files
+- SQL injection in SQLite queries: verify parameterized queries are used consistently
+- Release scripts in `scripts/release/` push branches, close milestones and rewrite `Cargo.lock`. Root scripts (`install-cli.sh`, `build.sh` and so on) and `.githooks/*` run on the developer's machine, the hooks on every commit or push
+
+### Test coverage
+
+- New public functions or methods in conductor-core without unit tests; new SQLite queries or DB interactions without tests; new CLI/TUI/web behavior without a test
+- Do NOT ask for tests for shell scripts outside `.conductor/scripts/` (release scripts, root scripts, git hooks): they have no test harness
+- Rust test markers are `#[test]`, `#[cfg(test)]` and `#[tokio::test]`; search existing tests with `git grep -n '<function_name>' -- '*tests*.rs' '*/tests/*'`, and check the file's inline `mod tests`
+
+### Duplication and abstraction
+
+- Duplication across manager structs or migration blocks is in scope
+- Steps, blocks or hints that appear both in a `.conductor/workflows/*.wf` file and in its matching `conductor-core/templates/*.wft` are not duplication: each template is a standalone copy on purpose, because `conductor_instantiate_template` writes it into other repos, which can't include or generate from conductor-ai's own workflows. Don't suggest generating one from the other.
+- A **difference** between a `.wf` and its matching `.wft` is not covered by that exemption: a gate prompt that says something different, a step present in one but not the other, or a marker or output name that differs. That's a consistency defect, and the Workflow Semantics reviewer owns it (see its "Templates" section). It always runs when the diff touches `.conductor/` or `conductor-core/templates/`, so leave it to that reviewer and don't report it yourself.
+
+### Performance
+
+- N+1 query patterns in SQLite manager code; unnecessary `String`/`Vec` allocations and clones where borrowing suffices; missing caching of repeated DB lookups
+
+### Error handling
+
+- `unwrap()` or `expect()` in non-test code that could panic in production; `.ok()` or `let _ =` silently discarding errors
+- New `ConductorError` variants that don't carry enough detail to identify the root cause
+- `eprintln!` used for errors that should go through the error propagation path
+- Rust test files end in `_test.rs` or sit under `/tests/`; test code shows `#[cfg(test)]`, `#[test]`, `mod tests` or `#[tokio::test]`
+- Shell: `.githooks/*` and some root scripts are POSIX `#!/bin/sh`: expect `set -e` there and don't flag a missing `pipefail`
