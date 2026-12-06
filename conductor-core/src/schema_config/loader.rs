@@ -104,6 +104,35 @@ pub(super) fn validate_name_segment(name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Locate a schema file by its `<name>.yaml` filename without parsing it. Owns the search
+/// order: the workflow-local `schemas/` directory, then the shared `.conductor/schemas/`,
+/// each looked up worktree, repo, then fallback roots.
+pub(super) fn locate_schema_by_name(
+    worktree_path: &str,
+    repo_path: &str,
+    filename: &str,
+    workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
+) -> Result<Option<PathBuf>> {
+    if let Some(wf_name) = workflow_name {
+        let subdir = Path::new(".conductor")
+            .join("workflows")
+            .join(wf_name)
+            .join("schemas");
+        if let Some(path) = find_schema_path(worktree_path, repo_path, fallback, &subdir, filename)?
+        {
+            return Ok(Some(path));
+        }
+    }
+    find_schema_path(
+        worktree_path,
+        repo_path,
+        fallback,
+        Path::new(".conductor/schemas"),
+        filename,
+    )
+}
+
 /// Resolve a schema by short name using the search order.
 fn load_schema_by_name(
     worktree_path: &str,
@@ -119,27 +148,9 @@ fn load_schema_by_name(
 
     let filename = format!("{name}.yaml");
 
-    // 1. Workflow-local override (worktree, then repo)
-    if let Some(wf_name) = workflow_name {
-        let subdir = Path::new(".conductor")
-            .join("workflows")
-            .join(wf_name)
-            .join("schemas");
-        if let Some(path) =
-            find_schema_path(worktree_path, repo_path, fallback, &subdir, &filename)?
-        {
-            return parse_schema_file(&path);
-        }
-    }
-
-    // 2. Shared conductor schemas (worktree, then repo)
-    if let Some(path) = find_schema_path(
-        worktree_path,
-        repo_path,
-        fallback,
-        Path::new(".conductor/schemas"),
-        &filename,
-    )? {
+    if let Some(path) =
+        locate_schema_by_name(worktree_path, repo_path, &filename, workflow_name, fallback)?
+    {
         return parse_schema_file(&path);
     }
 

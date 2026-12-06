@@ -56,6 +56,16 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     .map_err(Into::into)
 }
 
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(Into::into)
+}
+
 /// Migration 45 helper: copy `default_branch` and `model` column values from
 /// the repos table into per-repo `.conductor/config.toml` files before the
 /// columns are dropped. Errors are logged but do not abort the migration — the
@@ -1528,17 +1538,22 @@ pub fn run(conn: &Connection) -> Result<()> {
     // 098: workflow_runs.pipeline_base_version, pipeline_base_sha256, pipeline_overrides —
     // the pipeline base a run resolved (#3543).
     if version < 98 {
-        if table_exists(conn, "workflow_runs")?
-            && conn
-                .prepare(
-                    "SELECT pipeline_base_version, pipeline_base_sha256, pipeline_overrides \
-                     FROM workflow_runs LIMIT 0",
-                )
-                .is_err()
-        {
-            conn.execute_batch(include_str!(
-                "migrations/098_workflow_run_pipeline_base.sql"
-            ))?;
+        if table_exists(conn, "workflow_runs")? {
+            // Add only the columns still missing, so a database an earlier build left with
+            // some of them recovers; the transaction rolls back on error.
+            let tx = conn.unchecked_transaction()?;
+            for column in [
+                "pipeline_base_version",
+                "pipeline_base_sha256",
+                "pipeline_overrides",
+            ] {
+                if !column_exists(&tx, "workflow_runs", column)? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE workflow_runs ADD COLUMN {column} TEXT"
+                    ))?;
+                }
+            }
+            tx.commit()?;
         }
         bump_version(conn, 98)?;
     }
@@ -2235,6 +2250,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(wf_child_id.as_deref(), Some("wfr2"));
+    }
+
+    #[test]
+    fn test_migration_098_recovers_partially_applied_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        // An earlier build left only the first column behind, at version 97.
+        conn.execute_batch(
+            "ALTER TABLE workflow_runs DROP COLUMN pipeline_base_sha256;
+             ALTER TABLE workflow_runs DROP COLUMN pipeline_overrides;",
+        )
+        .unwrap();
+        bump_version(&conn, 97).unwrap();
+
+        run(&conn).unwrap();
+
+        for column in [
+            "pipeline_base_version",
+            "pipeline_base_sha256",
+            "pipeline_overrides",
+        ] {
+            assert!(
+                column_exists(&conn, "workflow_runs", column).unwrap(),
+                "{column}"
+            );
+        }
     }
 
     #[test]

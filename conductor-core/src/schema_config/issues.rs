@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use runkon_flow::lookup::FallbackRoots;
 
 use super::loader::{
-    find_schema_path, parse_schema_file, resolve_schema_path, validate_name_segment,
+    locate_schema_by_name, parse_schema_file, resolve_schema_path, validate_name_segment,
 };
 use super::types::SchemaRef;
 
@@ -26,24 +26,12 @@ fn locate_schema_name_path(
     workflow_name: Option<&str>,
     fallback: &FallbackRoots,
 ) -> std::result::Result<Option<PathBuf>, String> {
-    let filename = format!("{name}.yaml");
-    if let Some(wf_name) = workflow_name {
-        let subdir = Path::new(".conductor")
-            .join("workflows")
-            .join(wf_name)
-            .join("schemas");
-        if let Some(path) = find_schema_path(worktree_path, repo_path, fallback, &subdir, &filename)
-            .map_err(|e| e.to_string())?
-        {
-            return Ok(Some(path));
-        }
-    }
-    find_schema_path(
+    locate_schema_by_name(
         worktree_path,
         repo_path,
+        &format!("{name}.yaml"),
+        workflow_name,
         fallback,
-        Path::new(".conductor/schemas"),
-        &filename,
     )
     .map_err(|e| e.to_string())
 }
