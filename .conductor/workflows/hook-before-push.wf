@@ -1,0 +1,16 @@
+workflow hook-before-push {
+  meta {
+    title       = "Hook: before push (conductor-ai)"
+    description = "conductor-ai's before-push hook: regenerate the schema diagram. Base hook point; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  // Regenerate the schema diagram when a migration changed, so CI's Schema
+  // Diagram checks pass on the first run (#3516).
+  script schema-diagram {
+    run = ".conductor/scripts/schema-diagram.sh"
+    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+  }
+}

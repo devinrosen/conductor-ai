@@ -16,6 +16,17 @@ exclude = [
   "tests/test-schema-diagram.sh",
   # Reviews conductor-ai's DB migrations.
   "agents/review-db-migrations.md",
+  # conductor-ai's fillings of the base's hook points (hook-before-push, hook-before-push-review, hook-reviewers).
+  "workflows/hook-before-push.wf",
+  "workflows/hook-before-push-review.wf",
+  "workflows/hook-reviewers.wf",
+  # Hardcode conductor-ai's migrations directory; run only from hook-reviewers.
+  "scripts/detect-db-migrations.sh",
+  # Detect conductor-ai's workflow docs (docs/workflow/**) for its Doc Accuracy reviewer.
+  "scripts/detect-engine-doc-changes.sh",
+  "agents/review-doc-accuracy.md",
+  # Test those two detect scripts.
+  "tests/test-detect-conductor-scripts.sh",
   # Hardcode cargo or conductor-web.
   "scripts/build-web.sh",
   "scripts/capture-screenshots.sh",

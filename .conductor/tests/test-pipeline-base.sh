@@ -121,4 +121,36 @@ if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep -q 'schem
   fail "an excluded file is in the base"
 fi
 
+# A repo that pins the base and has nothing else runs ticket-to-pr, iterate-pr, quick-fix-pr
+# and review-pr (#3544). So none of them may use a file the base leaves out, except through
+# an optional hook call (`call workflow hook-x { optional = true }`, skipped when unfilled).
+case_begin "the base's main pipeline workflows use no excluded file outside an optional hook call"
+excluded=$(sed -n '/^exclude = \[/,/^\]/p' "$REPO_ROOT/pipeline/base.toml" | sed -n 's/^ *"\(.*\)",.*$/\1/p')
+if [ -z "$excluded" ]; then fail "found no exclude entries in pipeline/base.toml"; fi
+for wf in ticket-to-pr iterate-pr quick-fix-pr review-pr; do
+  file="$ex/.conductor/workflows/$wf.wf"
+  if [ ! -f "$file" ]; then fail "$wf.wf is not in the base"; continue; fi
+  for path in $excluded; do
+    case "$path" in
+      workflows/*) key=$(basename "$path" .wf); pat="call workflow $key" ;;
+      agents/*) key=$(basename "$path" .md); pat="call $key" ;;
+      *) key=$(basename "$path"); pat="$key" ;;
+    esac
+    case "$path" in tests/*) continue ;; esac
+    while IFS= read -r hit; do
+      [ -n "$hit" ] || continue
+      lineno=${hit%%:*}
+      # Only a workflow call can be optional; look at the call's own lines.
+      window=$(sed -n "${lineno},$((lineno + 2))p" "$file")
+      case "$path" in
+        workflows/*)
+          case "$window" in *"optional = true"*) continue ;; esac ;;
+      esac
+      fail "$wf.wf references excluded $path outside an optional hook call (line $lineno)"
+    done <<EOF2
+$(grep -n -- "$pat" "$file" | grep -v '^[0-9]*: *//')
+EOF2
+  done
+done
+
 finish

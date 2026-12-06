@@ -88,10 +88,66 @@ behaves as before.
   to `.conductor/` that a step makes (an `implement` step editing a script) affects later
   steps. Only the base layer is fixed for the run. Freezing the rest is what #3145 keeps.
 
+## Hooks
+
+The base workflows have named extension points, so a repo changes what happens at one place
+without owning a copy of the whole workflow. A hook is an ordinary workflow called with
+`call workflow <hook> { optional = true }`: when neither the repo nor the pinned base has the
+file, the step is recorded `skipped`; when one does, it runs with inputs, gates, resume,
+validation and smokes like any child workflow. The base ships no hook. `conductor workflow
+validate` lists an unfilled hook as info.
+
+| Hook | Where it runs | Inputs |
+|---|---|---|
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | none (host variables such as `{{feature_base_branch}}` are available) |
+| `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | none |
+| `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | none |
+| `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
+
+To fill one, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
+is passed and the host variables, so `hook-reviewers` declares all five inputs with
+`default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
+`hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
+those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if a base copy of
+`ticket-to-pr`, `iterate-pr`, `quick-fix-pr` or `review-pr` uses an excluded file outside an
+optional hook call, so a repo with only `pipeline.toml` can run all four.
+
+**Reviewers.** `aggregate-reviews.sh` finds reviewers by name: every step named `review-*`
+except `review-reply-check` and `review-aggregator`, plus `validate-workflows`. A reviewer a
+hook adds is named `review-<something>`, emits the `review-findings` schema and runs inside
+`hook-reviewers`' own `parallel`; its output reaches the aggregator through the parent's
+`prior_contexts`. Unreadable reviewer output still blocks, so a malformed hook reviewer fails
+the review closed instead of being dropped. A reviewer the aggregator's table doesn't list gets
+a name derived from its step name (`review-db-migrations` is "DB Migrations", words of two
+letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
+name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
+
+Hooks need a base that contains them (0.24.0 or later) and a conductor that implements
+runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
+an unfilled one.
+
+### Migrating a repo
+
+A repo that carries a fork of the base's workflows moves to the base like this:
+
+1. Pin a base that has the hooks: `base = "0.24.0"` (or later) in `.conductor/pipeline.toml`,
+   then `conductor pipeline fetch`.
+2. Run `conductor pipeline drift` to see which of the repo's `.conductor/` files differ from
+   the pinned base, and which exist only in the repo.
+3. For each differing workflow, work out why it differs. A step added at a hook point
+   (before the push, after the PR, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
+   `hook-after-pr` or `hook-reviewers`. Delete the repo copy of the workflow.
+4. Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
+   script, agent, schema or workflow the repo really changes (a different `verify`, its own
+   aggregator or `submit-review.sh`). A kept override shadows the base file of the same name.
+5. Repo-only scripts, agents and detect steps the hooks use stay in the repo.
+6. Validate and smoke: `conductor workflow validate --all` and `conductor workflow validate
+   --dry-run <name>` for each of `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr`.
+7. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What
+   it still shows that no hook covers is a gap in the hook points: list it in an issue.
+
 ## Known gaps
 
-The base copies of `ticket-to-pr`, `iterate-pr` and `quick-fix-pr` call `schema-diagram.sh`
-and `review-pr` calls the `review-db-migrations` agent, both excluded from the base. A repo
-with only `pipeline.toml` therefore fails the static checks of exactly those workflows until
-the workflow extension points (4/4, #3544) replace the steps with hooks. Until then such a
-repo adds the two conductor-specific files itself.
+The hook points are the three above. Others a repo might want, such as after the review
+(`hook-after-review`) or before verify, are not defined until a real fork needs one. The
+switchboard, runkon and aperture-live-ios migrations to the base follow the 0.24.0 release.

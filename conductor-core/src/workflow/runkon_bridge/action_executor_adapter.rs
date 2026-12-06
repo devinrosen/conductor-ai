@@ -125,6 +125,15 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
         record_step_usage(&self.conn, &info.step_id, &params.name, &child_run_id);
         result
     }
+
+    fn definition_exists(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        name: &str,
+        plugin_dirs: &[String],
+    ) -> Result<bool, EngineError> {
+        super::agent_definition_exists(ctx, name, plugin_dirs)
+    }
 }
 
 impl RkActionExecutorAdapter {

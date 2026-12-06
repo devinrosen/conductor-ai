@@ -40,6 +40,9 @@ workflow quick-fix-pr {
     run = ".conductor/scripts/fmt-fix.sh"
   }
 
+  // Extension point: a repo's hook-before-push workflow runs here. Skipped when absent.
+  call workflow hook-before-push { optional = true }
+
   script push-and-pr {
     run = ".conductor/scripts/push-and-pr.sh"
     as  = "developer"
@@ -67,6 +70,9 @@ workflow quick-fix-pr {
       script fmt-fix-review {
         run = ".conductor/scripts/fmt-fix.sh"
       }
+
+      // Extension point, as hook-before-push but under its own name (two same-named calls collide).
+      call workflow hook-before-push-review { optional = true }
 
       script push {
         run = ".conductor/scripts/push.sh"

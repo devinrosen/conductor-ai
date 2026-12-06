@@ -4,7 +4,27 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
-use crate::workflow::manager::definitions::effective_paths;
+use crate::workflow::manager::definitions::{effective_paths, load_layered};
+
+/// Load `workflow_name` through the parent run's layers (worktree, repo, pinned base): the
+/// lookup both `child_workflow_exists` and `execute_child` use.
+fn load_parent_layered(
+    parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
+    workflow_name: &str,
+) -> Result<runkon_flow::dsl::WorkflowDef, runkon_flow::dsl::WorkflowLoadError> {
+    let parent_working_dir = parent_ctx.run_ctx.working_dir_str();
+    let parent_repo_path = parent_ctx
+        .run_ctx
+        .get(crate::workflow::engine_keys::REPO_PATH)
+        .unwrap_or_default();
+    let (layer_wd, layer_repo) = effective_paths(&parent_working_dir, &parent_repo_path);
+    let layers = runkon_flow::lookup::PipelineLayers::new(
+        std::path::Path::new(layer_wd),
+        std::path::Path::new(layer_repo),
+        parent_ctx.run_ctx.fallback_roots(),
+    );
+    load_layered(&layers, workflow_name)
+}
 
 /// Child workflows that must start a new run on resume instead of resuming
 /// their earlier run (set when the parent is resumed from a step or restarted).
@@ -366,33 +386,36 @@ impl ConductorChildWorkflowRunner {
 }
 
 impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
+    /// Whether `workflow_name` resolves through the parent's layers (worktree, repo, pinned
+    /// base), the same lookup `execute_child` uses. Only a clean "not found" is `false`: a
+    /// hook file that fails to parse, or escapes its root, is an error that fails the step.
+    fn child_workflow_exists(
+        &self,
+        workflow_name: &str,
+        parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
+    ) -> runkon_flow::engine_error::Result<bool> {
+        match load_parent_layered(parent_ctx, workflow_name) {
+            Ok(_) => Ok(true),
+            Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_)) => Ok(false),
+            Err(e) => Err(EngineError::Workflow(format!(
+                "cannot check whether workflow '{workflow_name}' exists: {e}"
+            ))),
+        }
+    }
+
     fn execute_child(
         &self,
         workflow_name: &str,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
         params: runkon_flow::engine::ChildWorkflowInput,
     ) -> runkon_flow::engine_error::Result<runkon_flow::types::WorkflowResult> {
-        // Load the real workflow definition from disk. The runner resolves the
-        // actual definition by name from the worktree/repo .conductor/workflows/ directory.
-        let parent_working_dir = parent_ctx.run_ctx.working_dir_str();
+        // The child resolves through the parent's layers: worktree, repo, then the pinned
+        // base the parent run resolved at start.
         let parent_repo_path = parent_ctx
             .run_ctx
             .get(crate::workflow::engine_keys::REPO_PATH)
             .unwrap_or_default();
-        // The child resolves through the parent's layers: worktree, repo, then the pinned
-        // base the parent run resolved at start.
-        let (layer_wd, layer_repo) = effective_paths(&parent_working_dir, &parent_repo_path);
-        let layers = runkon_flow::lookup::PipelineLayers::new(
-            std::path::Path::new(layer_wd),
-            std::path::Path::new(layer_repo),
-            parent_ctx.run_ctx.fallback_roots(),
-        );
-        let (core_def, _origin) = runkon_flow::dsl::load_workflow_layered(
-            &layers,
-            std::path::Path::new(".conductor/workflows"),
-            workflow_name,
-        )
-        .map_err(|e| {
+        let core_def = load_parent_layered(parent_ctx, workflow_name).map_err(|e| {
             EngineError::Workflow(format!(
                 "failed to load sub-workflow '{}': {e}",
                 workflow_name

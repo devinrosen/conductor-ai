@@ -287,7 +287,7 @@ parallel {
   with = ["review-diff-scope"]
   call review-security
   call review-migrations { with = ["migration-rules"] }
-  call review-db-migrations { if = "detect-db-migrations.has_db_migrations" }
+  call review-test-coverage { if = "detect-file-types.has_code_changes" }
 }
 ```
 
@@ -1260,6 +1260,21 @@ sequenceDiagram
     P->>DB: record_step_failure()
     P->>P: all_succeeded = false
 ```
+
+**Optional calls (#3544).** Before any of that, a `call workflow` with `optional = true`
+asks the host `ChildWorkflowRunner::child_workflow_exists(name, parent_ctx)`, and an
+optional `call <agent>` with no executor registered under its name asks
+`ActionExecutor::definition_exists(ctx, name, plugin_dirs)`. `Ok(false)` records the step
+`skipped`; `Ok(true)` runs it; `Err` fails the step. Conductor implements both over the
+lookup a run executes with (`PipelineLayers` for workflows, `find_agent` for agents:
+worktree, repo, then the pinned base), so the answer can't disagree with what would run.
+A workflow that exists but fails to parse is `Err`, not "missing". The smoke executor
+answers the same way, so a dry-run smoke skips an unfilled hook too.
+
+**Child contexts reach the parent.** `record_child_success` appends each child step's
+context to the parent's `prior_contexts` under the child step's own name. A script in the
+parent, such as `aggregate-reviews.sh`, therefore sees the steps of a hook workflow
+(`review-db-migrations` inside `hook-reviewers`) as if they ran in the parent.
 
 ### Resume skip-set construction
 

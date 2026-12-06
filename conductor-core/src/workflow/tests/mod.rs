@@ -2,6 +2,8 @@
 
 pub(super) mod common;
 mod gates;
+#[cfg(unix)]
+mod hooks;
 mod manager;
 mod output;
 #[cfg(unix)]

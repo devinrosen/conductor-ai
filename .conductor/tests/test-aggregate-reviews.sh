@@ -352,4 +352,38 @@ case_begin "decision: a non-integer or string tag is ignored"
 agg "$( { decisions_entry 2; rev review-architecture false "[$(dfinding src/a.rs 10 warning 1.5), $(dfinding src/b.rs 20 warning '"1"')]"; } | arr)"
 assert_jq '(.blocking_findings | length) == 2 and (.decided_findings | length) == 0'
 
+# --- reviewers found by convention (#3544) ----------------------------------
+case_begin "an unknown review-* reviewer blocks, under a derived name"
+agg "$( { rev review-foo-bar false "[$(finding src/a.rs 10 warning)]"; rev review-security true '[]'; } | arr)"
+assert_exit 0
+assert_marker has_review_issues
+assert_jq '.blocking_findings | map(.reviewer) == ["Foo Bar"]'
+assert_jq '.reviewed_by == "Foo Bar, Security"'
+
+case_begin "derived names upper-case words of two letters or fewer"
+agg "$( { rev review-db-schema true '[]'; rev review-ui-a11y-check true '[]'; } | arr)"
+assert_jq '.reviewed_by == "DB Schema, UI A11y Check"'
+
+off_x=$(jq -cn '[{file: "src/a.rs", line: 3, severity: "warning", title: "t", body: "b"}]')
+case_begin "an unknown reviewer's off-diff finding is labelled enhancement"
+agg "$( { rev review-foo-bar true '[]' "$off_x"; } | arr)"
+assert_marker approved
+assert_jq '.off_diff_findings | length == 1 and .[0].labels == ["enhancement"] and .[0].reviewer == "Foo Bar"'
+
+case_begin "an unknown review-* step with unparseable output blocks"
+agg "$( { jq -cn '{step: "review-foo-bar", iteration: 0, context: "not json", markers: [], structured_output: null}'; rev review-security true '[]'; } | arr)"
+assert_exit 0
+assert_marker has_review_issues
+assert_jq '(.blocking_findings | length) == 1 and .blocking_findings[0].reviewer == "Foo Bar" and (.blocking_findings[0].message | contains("no parseable output"))'
+
+case_begin "review-reply-check and review-aggregator are never reviewers"
+agg "$( { rev review-security true '[]'; answered_entry "review-security" src/a.rs 1 someone; jq -cn '{step: "review-aggregator", iteration: 0, context: "", markers: [], structured_output: null}'; } | arr)"
+assert_exit 0
+assert_marker approved
+assert_jq '.reviewed_by == "Security"'
+
+case_begin "review-db-migrations keeps its display name and bug label"
+agg "$( { rev review-db-migrations true '[]' "$off_x"; } | arr)"
+assert_jq '.reviewed_by == "DB Migrations" and .off_diff_findings[0].labels == ["bug"]'
+
 finish
