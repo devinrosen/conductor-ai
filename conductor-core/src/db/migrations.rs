@@ -1528,9 +1528,10 @@ pub fn run(conn: &Connection) -> Result<()> {
     // 098: workflow_runs.pipeline_base_version, pipeline_base_sha256, pipeline_overrides —
     // the pipeline base a run resolved (#3543).
     if version < 98 {
-        if conn
-            .prepare("SELECT pipeline_base_version FROM workflow_runs LIMIT 0")
-            .is_err()
+        if table_exists(conn, "workflow_runs")?
+            && conn
+                .prepare("SELECT pipeline_base_version FROM workflow_runs LIMIT 0")
+                .is_err()
         {
             conn.execute_batch(include_str!(
                 "migrations/098_workflow_run_pipeline_base.sql"

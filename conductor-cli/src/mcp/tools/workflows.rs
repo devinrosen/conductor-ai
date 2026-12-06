@@ -923,7 +923,8 @@ workflow deploy {
         )
         .expect("load");
         assert!(
-            def.source_path.starts_with(wt.path().to_str().unwrap()),
+            def.source_path
+                .starts_with(wt.path().canonicalize().unwrap().to_str().unwrap()),
             "expected the worktree's copy, got {}",
             def.source_path
         );
@@ -939,7 +940,9 @@ workflow deploy {
             "deploy",
         )
         .expect("a workflow that exists only in the worktree must load");
-        assert!(def.source_path.starts_with(wt.path().to_str().unwrap()));
+        assert!(def
+            .source_path
+            .starts_with(wt.path().canonicalize().unwrap().to_str().unwrap()));
     }
 
     #[test]
@@ -952,7 +955,9 @@ workflow deploy {
             "deploy",
         )
         .expect("load");
-        assert!(def.source_path.starts_with(repo.path().to_str().unwrap()));
+        assert!(def
+            .source_path
+            .starts_with(repo.path().canonicalize().unwrap().to_str().unwrap()));
     }
 
     #[test]
