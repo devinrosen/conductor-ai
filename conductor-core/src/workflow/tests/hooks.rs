@@ -7,8 +7,8 @@
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
-use crate::pipeline::resolve::install_fixture_base;
 use crate::pipeline::base_cache_root;
+use crate::pipeline::resolve::install_fixture_base;
 use crate::workflow::{smoke_run_workflow, SmokeResult};
 
 struct Env {
@@ -137,14 +137,22 @@ fn a_hook_in_the_repo_runs() {
     let version = "7.1.2";
     install_fixture_base(&base_cache_root(), version, &[]);
     let e = env(version);
-    write_repo_file(&e, "workflows/hook-before-push.wf", &hook("hook-before-push", "mine"));
+    write_repo_file(
+        &e,
+        "workflows/hook-before-push.wf",
+        &hook("hook-before-push", "mine"),
+    );
     write_repo_file(&e, "scripts/mine.sh", &script_saying("repo"));
 
     let result = crate::workflow::execute_workflow_standalone(&params(&e, parent(PARENT_BODY)))
         .expect("the run completes");
     assert!(result.all_succeeded);
     let steps = steps_of(&e, "hook-before-push");
-    assert_eq!(status_of(&steps, "mine"), Some(WorkflowStepStatus::Completed), "{steps:?}");
+    assert_eq!(
+        status_of(&steps, "mine"),
+        Some(WorkflowStepStatus::Completed),
+        "{steps:?}"
+    );
 }
 
 #[test]
@@ -154,7 +162,10 @@ fn a_hook_only_in_the_pinned_base_runs() {
         &base_cache_root(),
         version,
         &[
-            ("workflows/hook-before-push.wf", &hook("hook-before-push", "from-base")),
+            (
+                "workflows/hook-before-push.wf",
+                &hook("hook-before-push", "from-base"),
+            ),
             ("scripts/from-base.sh", &script_saying("base")),
         ],
     );
@@ -164,7 +175,11 @@ fn a_hook_only_in_the_pinned_base_runs() {
         .expect("the run completes");
     assert!(result.all_succeeded);
     let steps = steps_of(&e, "hook-before-push");
-    assert_eq!(status_of(&steps, "from-base"), Some(WorkflowStepStatus::Completed), "{steps:?}");
+    assert_eq!(
+        status_of(&steps, "from-base"),
+        Some(WorkflowStepStatus::Completed),
+        "{steps:?}"
+    );
 }
 
 #[test]
@@ -174,19 +189,30 @@ fn a_repo_hook_shadows_the_base_hook() {
         &base_cache_root(),
         version,
         &[
-            ("workflows/hook-before-push.wf", &hook("hook-before-push", "from-base")),
+            (
+                "workflows/hook-before-push.wf",
+                &hook("hook-before-push", "from-base"),
+            ),
             ("scripts/from-base.sh", &script_saying("base")),
         ],
     );
     let e = env(version);
-    write_repo_file(&e, "workflows/hook-before-push.wf", &hook("hook-before-push", "from-repo"));
+    write_repo_file(
+        &e,
+        "workflows/hook-before-push.wf",
+        &hook("hook-before-push", "from-repo"),
+    );
     write_repo_file(&e, "scripts/from-repo.sh", &script_saying("repo"));
 
     let result = crate::workflow::execute_workflow_standalone(&params(&e, parent(PARENT_BODY)))
         .expect("the run completes");
     assert!(result.all_succeeded);
     let steps = steps_of(&e, "hook-before-push");
-    assert_eq!(status_of(&steps, "from-repo"), Some(WorkflowStepStatus::Completed), "{steps:?}");
+    assert_eq!(
+        status_of(&steps, "from-repo"),
+        Some(WorkflowStepStatus::Completed),
+        "{steps:?}"
+    );
     assert_eq!(status_of(&steps, "from-base"), None, "{steps:?}");
 }
 
@@ -195,7 +221,11 @@ fn an_invalid_hook_file_fails_the_step_instead_of_skipping_it() {
     let version = "7.1.5";
     install_fixture_base(&base_cache_root(), version, &[]);
     let e = env(version);
-    write_repo_file(&e, "workflows/hook-before-push.wf", "workflow hook-before-push { this is not valid");
+    write_repo_file(
+        &e,
+        "workflows/hook-before-push.wf",
+        "workflow hook-before-push { this is not valid",
+    );
 
     let outcome = crate::workflow::execute_workflow_standalone(&params(&e, parent(PARENT_BODY)));
     // Either the engine reports a failed result or the call errors; what matters is that the
@@ -257,7 +287,11 @@ fn a_dry_run_smoke_runs_a_filled_hook() {
     let version = "7.1.8";
     install_fixture_base(&base_cache_root(), version, &[]);
     let e = env(version);
-    write_repo_file(&e, "workflows/hook-before-push.wf", &hook("hook-before-push", "mine"));
+    write_repo_file(
+        &e,
+        "workflows/hook-before-push.wf",
+        &hook("hook-before-push", "mine"),
+    );
     write_repo_file(&e, "scripts/mine.sh", &script_saying("repo"));
 
     let outcome = smoke_run_workflow(params(&e, parent(PARENT_BODY)));
@@ -267,5 +301,7 @@ fn a_dry_run_smoke_runs_a_filled_hook() {
         outcome.result
     );
     // The hook ran as a child run (script steps are skipped in a smoke, but it is recorded).
-    assert!(steps_of(&e, "hook-before-push").iter().any(|(n, _)| n == "mine"));
+    assert!(steps_of(&e, "hook-before-push")
+        .iter()
+        .any(|(n, _)| n == "mine"));
 }

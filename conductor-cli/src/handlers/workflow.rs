@@ -506,9 +506,8 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
     // before validate_workflows_batch can accept the runkon-flow resolver directly).
     // The error keeps "not found" apart from "broken", so an unfilled optional hook is
     // reported as info instead of an error (#3544).
-    let loader = |name: &str| {
-        conductor_core::workflow::load_def_for_validation(&wt_ref, &repo_ref, name)
-    };
+    let loader =
+        |name: &str| conductor_core::workflow::load_def_for_validation(&wt_ref, &repo_ref, name);
     let result = conductor_core::workflow::validate_workflows_batch(
         &workflows,
         &parse_errors,

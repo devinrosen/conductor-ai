@@ -617,9 +617,8 @@ where
     // Build a validation-only registry and context once for the whole batch.
     // The engine is the one a run validates against, built once for the batch.
     let validation_registry = super::runkon_bridge::build_rk_validation_registry();
-    let agent_exists = |name: &str| {
-        validation_agent_exists(wt_path, repo_path, &fallback, &all_plugin_dirs, name)
-    };
+    let agent_exists =
+        |name: &str| validation_agent_exists(wt_path, repo_path, &fallback, &all_plugin_dirs, name);
     let validation_ctx = validation_context(&validation_registry, Some(&agent_exists));
     let validation_engine = validation_engine(Some((wt_path, &fallback)));
 
@@ -898,7 +897,9 @@ mod tests {
         let known_bots = HashSet::new();
 
         let not_found = |name: &str| -> std::result::Result<WorkflowDef, WorkflowLoadError> {
-            Err(WorkflowLoadError::NotFound(format!("workflow '{name}' not found")))
+            Err(WorkflowLoadError::NotFound(format!(
+                "workflow '{name}' not found"
+            )))
         };
         let result =
             validate_workflows_batch(&[wf.clone()], &[], path, path, &known_bots, &not_found);

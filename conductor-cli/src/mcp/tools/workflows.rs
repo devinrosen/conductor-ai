@@ -1345,8 +1345,9 @@ workflow wt-only-wf {
     #[test]
     fn test_format_validation_result_pass_lists_info() {
         let mut entry = make_entry(vec![], vec![]);
-        entry.info = vec!["optional workflow 'hook-after-pr' not found; the call will be skipped"
-            .to_string()];
+        entry.info = vec![
+            "optional workflow 'hook-after-pr' not found; the call will be skipped".to_string(),
+        ];
         let result = format_validation_result("test-wf", &entry);
         assert_eq!(result.is_error, Some(false));
         let text = result.content[0]
