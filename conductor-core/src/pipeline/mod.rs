@@ -92,6 +92,36 @@ pub struct DriftReport {
 
 impl DriftReport {
     /// Overrides and missing files count as drift; unchanged copies and repo-only files don't.
+    /// Build a report from a `compare` result and compute its `drift` flag.
+    fn from_comparison(
+        repo_root: &Path,
+        base_ref: String,
+        base_commit: String,
+        base_source: BaseSource,
+        base_checksum: Option<String>,
+        (unchanged, overrides, missing, repo_only): (
+            Vec<String>,
+            Vec<Override>,
+            Vec<String>,
+            Vec<String>,
+        ),
+    ) -> Self {
+        let mut report = DriftReport {
+            repo_path: repo_root.display().to_string(),
+            base_ref,
+            base_commit,
+            base_source,
+            base_checksum,
+            unchanged,
+            overrides,
+            missing,
+            repo_only,
+            drift: false,
+        };
+        report.drift = report.has_drift();
+        report
+    }
+
     pub fn has_drift(&self) -> bool {
         !self.overrides.is_empty() || !self.missing.is_empty()
     }
@@ -479,20 +509,14 @@ pub fn drift_against_base(repo_root: &Path, fetched: &FetchedBase) -> Result<Dri
     let repo_tree = read_repo_tree(repo_root)?;
     let base_tree = read_repo_tree(&fetched.path)?;
     let (unchanged, overrides, missing, repo_only) = compare(&base_tree, &repo_tree);
-    let mut report = DriftReport {
-        repo_path: repo_root.display().to_string(),
-        base_ref: fetched.version.clone(),
-        base_commit: fetched.commit.clone(),
-        base_source: BaseSource::Pinned,
-        base_checksum: Some(fetched.sha256.clone()),
-        unchanged,
-        overrides,
-        missing,
-        repo_only,
-        drift: false,
-    };
-    report.drift = report.has_drift();
-    Ok(report)
+    Ok(DriftReport::from_comparison(
+        repo_root,
+        fetched.version.clone(),
+        fetched.commit.clone(),
+        BaseSource::Pinned,
+        Some(fetched.sha256.clone()),
+        (unchanged, overrides, missing, repo_only),
+    ))
 }
 
 /// Compare `repo_root`'s pipeline files with conductor-ai's at `base_ref`.
@@ -507,20 +531,14 @@ pub fn drift(
     let (git_dir, source) = resolve_base_source(source_checkout, base_ref, cache_dir, clone_url)?;
     let (commit, ref_tree) = read_ref_tree(&git_dir, base_ref)?;
     let (unchanged, overrides, missing, repo_only) = compare(&ref_tree, &repo_tree);
-    let mut report = DriftReport {
-        repo_path: repo_root.display().to_string(),
-        base_ref: base_ref.to_string(),
-        base_commit: commit,
-        base_source: source,
-        base_checksum: None,
-        unchanged,
-        overrides,
-        missing,
-        repo_only,
-        drift: false,
-    };
-    report.drift = report.has_drift();
-    Ok(report)
+    Ok(DriftReport::from_comparison(
+        repo_root,
+        base_ref.to_string(),
+        commit,
+        source,
+        None,
+        (unchanged, overrides, missing, repo_only),
+    ))
 }
 
 #[cfg(test)]
@@ -743,13 +761,7 @@ mod tests {
         use base::tests::{good_tarball, serve};
         let home = tempfile::tempdir().unwrap();
         let tar = good_tarball("0.24.0");
-        let sum = {
-            use sha2::{Digest, Sha256};
-            Sha256::digest(&tar)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        };
+        let sum = base::sha256_hex(&tar);
         let calls = std::cell::Cell::new(0);
         let dl = serve(&tar, sum.clone(), &calls);
         let repo = tempfile::tempdir().unwrap();

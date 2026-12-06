@@ -37,6 +37,12 @@ pub fn validate_version(version: &str) -> Result<()> {
     }
 }
 
+/// An io failure that names the action and the path, which a bare `ConductorError::Io`
+/// (just the OS message) does not: `failed to <action> <path>: <error>`.
+pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorError {
+    ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
+}
+
 /// Read the pinned base version from `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when
 /// the file doesn't exist; an error naming the file when it is malformed.
 pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
@@ -44,12 +50,7 @@ pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(ConductorError::InvalidInput(format!(
-                "failed to read {}: {e}",
-                path.display()
-            )))
-        }
+        Err(e) => return Err(io_err("read", &path, e)),
     };
     let config: PipelineConfig = toml::from_str(&text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {}: {e}", path.display())))?;

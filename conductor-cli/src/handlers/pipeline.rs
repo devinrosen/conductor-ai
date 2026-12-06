@@ -11,17 +11,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
     match command {
         PipelineCommands::Drift { repo, base, json } => {
             let config = conductor_core::config::load_config()?;
-            let db_path = conductor_core::config::db_path();
-            let conn = match conductor_core::db::open_database_read_only(&db_path) {
-                Ok(conn) => conn,
-                Err(e) => {
-                    eprintln!(
-                        "warning: not using the conductor database at {}: {e}",
-                        db_path.display()
-                    );
-                    None
-                }
-            };
+            let conn = open_db_or_warn();
             handle_drift(conn.as_ref(), &config, repo, base, json)
         }
         PipelineCommands::Fetch {
@@ -33,9 +23,7 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             let repo_root = match &repo {
                 Some(_) => {
                     let config = conductor_core::config::load_config()?;
-                    let conn = conductor_core::db::open_database_read_only(
-                        &conductor_core::config::db_path(),
-                    )?;
+                    let conn = open_db_or_warn();
                     resolve_repo_root(conn.as_ref(), &config, &repo)?
                 }
                 // A version argument makes the repo irrelevant: don't require a git repo.
@@ -43,6 +31,22 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
                 None => resolve_repo_root(None, &Default::default(), &None)?,
             };
             handle_fetch(&repo_root, version, force, json)
+        }
+    }
+}
+
+/// Open the conductor database read-only; a failure warns and yields `None`, so a repo path
+/// or the current directory still works without it.
+fn open_db_or_warn() -> Option<Connection> {
+    let db_path = conductor_core::config::db_path();
+    match conductor_core::db::open_database_read_only(&db_path) {
+        Ok(conn) => conn,
+        Err(e) => {
+            eprintln!(
+                "warning: not using the conductor database at {}: {e}",
+                db_path.display()
+            );
+            None
         }
     }
 }

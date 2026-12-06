@@ -12,8 +12,11 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::pin::{read_pin, validate_version};
+use super::pin::{io_err, read_pin, validate_version};
 use super::PIPELINE_DIRS;
+
+const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 use crate::error::{ConductorError, Result};
 
 /// Env var that overrides where release assets are downloaded from.
@@ -94,7 +97,7 @@ pub fn cached_base(root: &Path, version: &str) -> Option<FetchedBase> {
     cached_info(&root.join(version), version)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -114,12 +117,6 @@ fn parse_checksum_file(bytes: &[u8]) -> Result<String> {
 
 /// Where an archive entry is allowed to land, as a path relative to the base root, or an
 /// error for anything unsafe or unexpected.
-/// An io failure that names the action and the path, which a bare
-/// `ConductorError::Io` (just the OS message) does not.
-fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorError {
-    ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
-}
-
 fn checked_entry_path(raw: &Path) -> Result<PathBuf> {
     let bad = |why: &str| {
         ConductorError::InvalidInput(format!(
@@ -252,12 +249,8 @@ pub fn fetch_base(
     if let Err(e) = std::fs::rename(&staged, &dest) {
         let _ = std::fs::remove_dir_all(&staged);
         // Another process may have completed the same fetch first.
-        return cached_base(root, version).ok_or_else(|| {
-            ConductorError::InvalidInput(format!(
-                "failed to move the pipeline base into {}: {e}",
-                dest.display()
-            ))
-        });
+        return cached_base(root, version)
+            .ok_or_else(|| io_err("move the pipeline base into", &dest, e));
     }
     Ok(FetchedBase {
         path: dest,
@@ -284,7 +277,11 @@ pub fn ensure_base(
 
 /// Download over HTTP(S). A 404 means the release has no base asset.
 pub fn http_download(url: &str) -> Result<Vec<u8>> {
-    let resp = match ureq::get(url).call() {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout_read(DOWNLOAD_READ_TIMEOUT)
+        .build();
+    let resp = match agent.get(url).call() {
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => {
             return Err(ConductorError::InvalidInput(format!(
