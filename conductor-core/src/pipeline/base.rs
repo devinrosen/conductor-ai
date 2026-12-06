@@ -114,6 +114,12 @@ fn parse_checksum_file(bytes: &[u8]) -> Result<String> {
 
 /// Where an archive entry is allowed to land, as a path relative to the base root, or an
 /// error for anything unsafe or unexpected.
+/// An io failure that names the action and the path, which a bare
+/// `ConductorError::Io` (just the OS message) does not.
+fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorError {
+    ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
+}
+
 fn checked_entry_path(raw: &Path) -> Result<PathBuf> {
     let bad = |why: &str| {
         ConductorError::InvalidInput(format!(
@@ -173,14 +179,15 @@ fn extract_safely(tarball: &[u8], dest: &Path) -> Result<Vec<u8>> {
         entry.read_to_end(&mut data).map_err(bad_archive)?;
         let target = dest.join(&rel);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
         }
-        std::fs::write(&target, &data)?;
+        std::fs::write(&target, &data).map_err(|e| io_err("write", &target, e))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let perm = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm))?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(perm))
+                .map_err(|e| io_err("set permissions on", &target, e))?;
         }
         #[cfg(not(unix))]
         let _ = mode;
@@ -222,11 +229,11 @@ pub fn fetch_base(
         )));
     }
 
-    std::fs::create_dir_all(root)?;
+    std::fs::create_dir_all(root).map_err(|e| io_err("create", root, e))?;
     let staging = tempfile::Builder::new()
         .prefix(".fetch-")
         .tempdir_in(root)
-        .map_err(ConductorError::from)?;
+        .map_err(|e| io_err("create a staging directory in", root, e))?;
     let manifest = parse_manifest(&extract_safely(&tarball, staging.path())?)?;
     if manifest.version != version {
         return Err(ConductorError::InvalidInput(format!(
@@ -234,11 +241,12 @@ pub fn fetch_base(
             manifest.version
         )));
     }
-    std::fs::write(staging.path().join(CHECKSUM_MARKER), format!("{actual}\n"))?;
+    let marker = staging.path().join(CHECKSUM_MARKER);
+    std::fs::write(&marker, format!("{actual}\n")).map_err(|e| io_err("write", &marker, e))?;
 
     let dest = root.join(version);
     if force && dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
+        std::fs::remove_dir_all(&dest).map_err(|e| io_err("remove the old base at", &dest, e))?;
     }
     let staged = staging.keep();
     if let Err(e) = std::fs::rename(&staged, &dest) {
