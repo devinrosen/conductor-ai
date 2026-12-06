@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
-use rusqlite::{named_params, Connection};
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde_json;
 
 use super::usage_resume::CLEAR_USAGE_LIMIT_SET;
@@ -130,6 +130,60 @@ pub fn set_workflow_run_default_bot_name(
         named_params![":bot_name": bot_name, ":id": run_id],
     )?;
     Ok(())
+}
+
+/// The pipeline base a run resolved at start (#3543), as recorded on its row.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecordedPipeline {
+    pub base_version: String,
+    pub base_sha256: String,
+    /// Repo files (relative to `.conductor/`) that shadow a base file.
+    pub overrides: Vec<String>,
+}
+
+/// Record the pipeline a run resolved. A run without a base records nothing (NULL columns).
+pub fn set_workflow_run_pipeline(
+    conn: &Connection,
+    run_id: &str,
+    pipeline: &crate::pipeline::RunPipeline,
+) -> Result<()> {
+    let (Some(version), Some(sha)) = (pipeline.base_version(), pipeline.base_sha256()) else {
+        return Ok(());
+    };
+    let overrides = serde_json::to_string(&pipeline.overrides).map_err(|e| {
+        ConductorError::Workflow(format!("Failed to serialize pipeline overrides: {e}"))
+    })?;
+    conn.execute(
+        "UPDATE workflow_runs SET pipeline_base_version = :version, \
+         pipeline_base_sha256 = :sha, pipeline_overrides = :overrides WHERE id = :id",
+        named_params![":version": version, ":sha": sha, ":overrides": overrides, ":id": run_id],
+    )?;
+    Ok(())
+}
+
+/// The pipeline base recorded on a run; `None` for a run without one.
+pub fn get_workflow_run_pipeline(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<RecordedPipeline>> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT pipeline_base_version, pipeline_base_sha256, pipeline_overrides \
+             FROM workflow_runs WHERE id = :id",
+            named_params![":id": run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((Some(base_version), Some(base_sha256), overrides)) => Some(RecordedPipeline {
+            base_version,
+            base_sha256,
+            overrides: overrides
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default(),
+        }),
+        _ => None,
+    })
 }
 
 pub fn set_workflow_run_inputs(

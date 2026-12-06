@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 97;
+pub const LATEST_SCHEMA_VERSION: u32 = 98;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1523,6 +1523,18 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch(include_str!("migrations/097_queue_park_retry.sql"))?;
         }
         bump_version(conn, 97)?;
+    }
+
+    // 098: workflow_runs.pipeline_base_version, pipeline_base_sha256, pipeline_overrides —
+    // the pipeline base a run resolved (#3543).
+    if version < 98 {
+        if conn
+            .prepare("SELECT pipeline_base_version FROM workflow_runs LIMIT 0")
+            .is_err()
+        {
+            conn.execute_batch(include_str!("migrations/098_workflow_run_pipeline_base.sql"))?;
+        }
+        bump_version(conn, 98)?;
     }
 
     Ok(())

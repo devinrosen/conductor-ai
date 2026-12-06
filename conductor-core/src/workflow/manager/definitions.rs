@@ -1,38 +1,44 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
+use crate::pipeline::RunPipeline;
 use runkon_flow::dsl as workflow_dsl;
+use runkon_flow::dsl::WorkflowLoadError;
+use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
-/// Build the ordered list of workflow directories for a worktree + repo pair.
-///
-/// Repo directory is listed first (lower priority); worktree directory is last
-/// (higher priority, overrides repo on name collision). Deduplicates when
-/// `wt == repo`.
-pub(crate) fn workflow_dirs(wt: &str, repo: &str) -> Vec<PathBuf> {
-    let mut dirs = vec![];
-    if !repo.is_empty() {
-        dirs.push(PathBuf::from(repo).join(".conductor/workflows"));
+/// Subdirectory of each layer root that holds the `.wf` files.
+const WORKFLOWS_SUBDIR: &str = ".conductor/workflows";
+
+/// The worktree and repo paths to search, with an empty one standing for the other (the TUI
+/// lists a repo's workflows with no worktree), so an empty path never means "the current
+/// directory".
+fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a str) {
+    match (wt.is_empty(), repo.is_empty()) {
+        (true, _) => (repo, repo),
+        (_, true) => (wt, wt),
+        _ => (wt, repo),
     }
-    if !wt.is_empty() && wt != repo {
-        dirs.push(PathBuf::from(wt).join(".conductor/workflows"));
-    }
-    dirs
 }
 
 /// Build a workflow-by-name loader closure for batch validation.
 ///
-/// Captures owned copies of `wt_path` / `repo_path` so the returned closure can
-/// outlive the borrows. Used by both `validate_single` and
-/// `list_defs_with_validation` to drive `validate_workflows_batch`.
+/// Searches the worktree, then the repo, then the pinned pipeline base `fallback`. Captures
+/// owned copies of the paths so the returned closure can outlive the borrows. A workflow
+/// that exists in no layer is [`WorkflowLoadError::NotFound`], anything else `Invalid`, so
+/// validation can tell a missing workflow from a broken one. Used by both `validate_single`
+/// and `list_defs_with_validation` to drive `validate_workflows_batch`.
 fn make_workflow_loader(
     wt_path: &str,
     repo_path: &str,
-) -> impl Fn(&str) -> std::result::Result<runkon_flow::dsl::WorkflowDef, String> {
-    let dirs = workflow_dirs(wt_path, repo_path);
+    fallback: FallbackRoots,
+) -> impl Fn(&str) -> std::result::Result<runkon_flow::dsl::WorkflowDef, WorkflowLoadError> {
+    let (wt, repo) = effective_paths(wt_path, repo_path);
+    let (wt, repo) = (PathBuf::from(wt), PathBuf::from(repo));
     move |name: &str| {
-        let dir_refs: Vec<&std::path::Path> = dirs.iter().map(|p| p.as_path()).collect();
-        workflow_dsl::load_workflow_by_name(&dir_refs, name).map_err(|e| e.to_string())
+        let layers = PipelineLayers::new(&wt, &repo, &fallback);
+        workflow_dsl::load_workflow_layered(&layers, Path::new(WORKFLOWS_SUBDIR), name)
+            .map(|(def, _origin)| def)
     }
 }
 
@@ -53,6 +59,10 @@ pub struct InvalidWorkflowEntry {
 /// Returns `(defs, warnings)` — warnings contain one entry per `.wf` file
 /// that failed to parse. Successfully-parsed definitions are always returned
 /// even when some files are broken.
+///
+/// Definitions come from the worktree, the repo and the repo's pinned pipeline base (read
+/// from the cache only: a listing never downloads). A workflow in an earlier layer shadows
+/// one of the same name in a later layer.
 pub fn list_defs(
     worktree_path: &str,
     repo_path: &str,
@@ -60,21 +70,89 @@ pub fn list_defs(
     Vec<runkon_flow::dsl::WorkflowDef>,
     Vec<runkon_flow::dsl::WorkflowWarning>,
 )> {
-    let dirs = workflow_dirs(worktree_path, repo_path);
-    let dir_refs: Vec<&std::path::Path> = dirs.iter().map(|p| p.as_path()).collect();
-    workflow_dsl::load_workflow_defs(&dir_refs).map_err(crate::error::ConductorError::Workflow)
+    let (wt, repo) = effective_paths(worktree_path, repo_path);
+    let fallback = crate::pipeline::cached_fallback_roots(Path::new(wt), Path::new(repo));
+    list_defs_layered(wt, repo, &fallback)
 }
 
-/// Load a single workflow definition by name.
+/// [`list_defs`] with the roots of an already resolved pipeline.
+pub fn list_defs_with_pipeline(
+    worktree_path: &str,
+    repo_path: &str,
+    pipeline: &RunPipeline,
+) -> Result<(
+    Vec<runkon_flow::dsl::WorkflowDef>,
+    Vec<runkon_flow::dsl::WorkflowWarning>,
+)> {
+    let (wt, repo) = effective_paths(worktree_path, repo_path);
+    list_defs_layered(wt, repo, &pipeline.fallback)
+}
+
+fn list_defs_layered(
+    wt: &str,
+    repo: &str,
+    fallback: &FallbackRoots,
+) -> Result<(
+    Vec<runkon_flow::dsl::WorkflowDef>,
+    Vec<runkon_flow::dsl::WorkflowWarning>,
+)> {
+    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
+    let (defs, warnings) =
+        workflow_dsl::load_workflow_defs_layered(&layers, Path::new(WORKFLOWS_SUBDIR))
+            .map_err(crate::error::ConductorError::Workflow)?;
+    Ok((defs.into_iter().map(|(def, _)| def).collect(), warnings))
+}
+
+/// Load a single workflow definition by name (worktree, repo, then the pinned pipeline
+/// base from the cache).
 pub fn load_def_by_name(
     worktree_path: &str,
     repo_path: &str,
     name: &str,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
-    let dirs = workflow_dirs(worktree_path, repo_path);
-    let dir_refs: Vec<&std::path::Path> = dirs.iter().map(|p| p.as_path()).collect();
-    workflow_dsl::load_workflow_by_name(&dir_refs, name)
-        .map_err(crate::error::ConductorError::Workflow)
+    let (wt, repo) = effective_paths(worktree_path, repo_path);
+    let fallback = crate::pipeline::cached_fallback_roots(Path::new(wt), Path::new(repo));
+    load_def_layered(wt, repo, name, &fallback)
+}
+
+/// Load the definition a run will execute, fetching the repo's pinned pipeline base first when
+/// it isn't cached (so a workflow that exists only in the base loads). For launchers that
+/// start a run: CLI and MCP. Listings use [`load_def_by_name`], which never downloads.
+pub fn load_def_for_run(
+    worktree_path: &str,
+    repo_path: &str,
+    name: &str,
+) -> Result<runkon_flow::dsl::WorkflowDef> {
+    let (wt, repo) = effective_paths(worktree_path, repo_path);
+    let pipeline = RunPipeline::resolve(
+        Path::new(wt),
+        Path::new(repo),
+        crate::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
+    load_def_layered(wt, repo, name, &pipeline.fallback)
+}
+
+/// [`load_def_by_name`] with the roots of an already resolved pipeline.
+pub fn load_def_by_name_with_pipeline(
+    worktree_path: &str,
+    repo_path: &str,
+    name: &str,
+    pipeline: &RunPipeline,
+) -> Result<runkon_flow::dsl::WorkflowDef> {
+    let (wt, repo) = effective_paths(worktree_path, repo_path);
+    load_def_layered(wt, repo, name, &pipeline.fallback)
+}
+
+fn load_def_layered(
+    wt: &str,
+    repo: &str,
+    name: &str,
+    fallback: &FallbackRoots,
+) -> Result<runkon_flow::dsl::WorkflowDef> {
+    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
+    workflow_dsl::load_workflow_layered(&layers, Path::new(WORKFLOWS_SUBDIR), name)
+        .map(|(def, _origin)| def)
+        .map_err(|e| crate::error::ConductorError::Workflow(e.to_string()))
 }
 
 /// Validate a single workflow definition using the full batch validation
@@ -88,7 +166,11 @@ pub fn validate_single(
     workflow: &runkon_flow::dsl::WorkflowDef,
     known_bots: &HashSet<String>,
 ) -> crate::workflow::batch_validate::WorkflowValidationEntry {
-    let loader = make_workflow_loader(wt_path, repo_path);
+    let loader = make_workflow_loader(
+        wt_path,
+        repo_path,
+        crate::pipeline::cached_fallback_roots(Path::new(wt_path), Path::new(repo_path)),
+    );
     let result = crate::workflow::batch_validate::validate_workflows_batch(
         std::slice::from_ref(workflow),
         &[],
@@ -150,7 +232,11 @@ pub fn list_defs_with_validation(
         .collect();
 
     // Run post-parse validation on successfully-parsed defs.
-    let loader = make_workflow_loader(wt_path, repo_path);
+    let loader = make_workflow_loader(
+        wt_path,
+        repo_path,
+        crate::pipeline::cached_fallback_roots(Path::new(wt_path), Path::new(repo_path)),
+    );
 
     let validation = crate::workflow::batch_validate::validate_workflows_batch(
         &defs,

@@ -681,7 +681,8 @@ it by checking these locations in order. First match wins.
 | 3 | `.claude/agents/<name>.md` | Claude Code agents (fallback) |
 
 Each priority is checked in the **worktree path** first, then the **repo path**
-(registered repository root). This allows worktree-local overrides without
+(registered repository root), then the repo's **pinned pipeline base** (see
+[Pipeline base layers](#pipeline-base-layers)). This allows worktree-local overrides without
 modifying shared files.
 
 Instead of a short name, `call` also accepts a **quoted explicit path** relative
@@ -1000,7 +1001,8 @@ match wins.
 | 1 | `.conductor/workflows/<workflow>/prompts/<name>.md` | Workflow-local override |
 | 2 | `.conductor/prompts/<name>.md` | Shared conductor prompts |
 
-Each priority is checked in the **worktree path** first, then the **repo path**.
+Each priority is checked in the **worktree path** first, then the **repo path**, then the
+repo's pinned pipeline base.
 
 ### Explicit paths
 
@@ -1529,3 +1531,14 @@ enum OnCycle      { Fail, Warn }
 
 `AgentRef` is either a short name (bare identifier) or an explicit path
 (quoted string containing `/`). See [agent-path-resolution.md](./agent-path-resolution.md).
+
+## Pipeline base layers
+
+A repo that pins a pipeline base in `.conductor/pipeline.toml` resolves every pipeline file in
+the same order: the worktree, the repo, then the base's cache
+(`~/.conductor/pipeline-base/<version>/`). That covers workflows (including `call workflow`
+children), scripts, agents, prompt snippets and schemas. A repo file shadows a base file with
+the same relative path. The run resolves the base once at start, fetching it on first use,
+and records its version, SHA-256 and the repo files shadowing it on the run; child runs and
+resumes use the recorded version, never the current `pipeline.toml`. `workflow validate` and
+`--dry-run` smokes use the same order. See [pipeline/README.md](../../pipeline/README.md).

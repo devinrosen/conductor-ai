@@ -1,6 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use super::loader::{find_schema_path, parse_schema_file, validate_name_segment};
+use runkon_flow::lookup::FallbackRoots;
+
+use super::loader::{
+    contained_in_root, find_schema_path, parse_schema_file, validate_name_segment,
+};
 use super::types::SchemaRef;
 
 /// An issue detected when checking a schema reference during validation.
@@ -20,7 +24,8 @@ fn locate_schema_name_path(
     repo_path: &str,
     name: &str,
     workflow_name: Option<&str>,
-) -> Option<PathBuf> {
+    fallback: &FallbackRoots,
+) -> std::result::Result<Option<PathBuf>, String> {
     let filename = format!("{name}.yaml");
     let bases = [worktree_path, repo_path];
     if let Some(wf_name) = workflow_name {
@@ -28,11 +33,19 @@ fn locate_schema_name_path(
             .join("workflows")
             .join(wf_name)
             .join("schemas");
-        if let Some(path) = find_schema_path(&bases, &subdir, &filename) {
-            return Some(path);
+        if let Some(path) =
+            find_schema_path(&bases, fallback, &subdir, &filename).map_err(|e| e.to_string())?
+        {
+            return Ok(Some(path));
         }
     }
-    find_schema_path(&bases, Path::new(".conductor/schemas"), &filename)
+    find_schema_path(
+        &bases,
+        fallback,
+        Path::new(".conductor/schemas"),
+        &filename,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Check all referenced output schemas and return any issues found.
@@ -44,6 +57,23 @@ pub fn check_schemas(
     repo_path: &str,
     schema_names: &[String],
     workflow_name: Option<&str>,
+) -> Vec<SchemaIssue> {
+    check_schemas_layered(
+        worktree_path,
+        repo_path,
+        schema_names,
+        workflow_name,
+        &crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path)),
+    )
+}
+
+/// [`check_schemas`] with explicit fallback roots (the pinned pipeline base).
+pub fn check_schemas_layered(
+    worktree_path: &str,
+    repo_path: &str,
+    schema_names: &[String],
+    workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
 ) -> Vec<SchemaIssue> {
     schema_names
         .iter()
@@ -65,9 +95,21 @@ pub fn check_schemas(
                             });
                         }
                     }
-                    match locate_schema_name_path(worktree_path, repo_path, n, workflow_name) {
-                        None => return Some(SchemaIssue::Missing(name.clone())),
-                        Some(p) => p,
+                    match locate_schema_name_path(
+                        worktree_path,
+                        repo_path,
+                        n,
+                        workflow_name,
+                        fallback,
+                    ) {
+                        Ok(None) => return Some(SchemaIssue::Missing(name.clone())),
+                        Ok(Some(p)) => p,
+                        Err(error) => {
+                            return Some(SchemaIssue::Invalid {
+                                name: name.clone(),
+                                error,
+                            })
+                        }
                     }
                 }
                 SchemaRef::Path(rel) => {
@@ -82,7 +124,25 @@ pub fn check_schemas(
                     let repo_root = PathBuf::from(repo_path);
                     let joined = repo_root.join(rel);
                     if !joined.is_file() {
-                        return Some(SchemaIssue::Missing(name.clone()));
+                        // Not in the repo: the pinned base is searched next.
+                        let hit = fallback
+                            .iter()
+                            .map(|root| (root, root.join(rel)))
+                            .find(|(_, p)| p.is_file());
+                        match hit {
+                            None => return Some(SchemaIssue::Missing(name.clone())),
+                            Some((root, candidate)) => {
+                                return match contained_in_root(&candidate, root, rel)
+                                    .and_then(|p| parse_schema_file(&p))
+                                {
+                                    Ok(_) => None,
+                                    Err(e) => Some(SchemaIssue::Invalid {
+                                        name: name.clone(),
+                                        error: e.to_string(),
+                                    }),
+                                };
+                            }
+                        }
                     }
                     // Enforce the same path-traversal guard as load_schema_by_path
                     let canonical = match joined.canonicalize() {

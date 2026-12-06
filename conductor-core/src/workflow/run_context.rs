@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
+use runkon_flow::lookup::FallbackRoots;
 use runkon_flow::traits::run_context::RunContext;
 
 use crate::workflow::engine_keys as keys;
@@ -14,6 +15,8 @@ use crate::workflow::engine_keys as keys;
 /// allocating a full HashMap per call.
 pub(crate) struct WorktreeRunContext {
     working_dir: PathBuf,
+    repo_path: PathBuf,
+    fallback: FallbackRoots,
     injected: HashMap<&'static str, String>,
     run_id: String,
     workflow_name: String,
@@ -34,8 +37,9 @@ impl WorktreeRunContext {
         parent_run_id: Option<String>,
         shutdown: Option<Arc<AtomicBool>>,
     ) -> Self {
+        let repo_path: String = repo_path.into();
         let mut injected = HashMap::new();
-        injected.insert(keys::REPO_PATH, repo_path.into());
+        injected.insert(keys::REPO_PATH, repo_path.clone());
         if let Some(id) = worktree_id {
             injected.insert(keys::WORKTREE_ID, id);
         }
@@ -47,12 +51,21 @@ impl WorktreeRunContext {
         }
         Self {
             working_dir: working_dir.into(),
+            repo_path: PathBuf::from(repo_path),
+            fallback: FallbackRoots::default(),
             injected,
             run_id: run_id.into(),
             workflow_name: workflow_name.into(),
             parent_run_id,
             shutdown,
         }
+    }
+
+    /// The pinned pipeline base's roots for this run (empty without a pin): searched after
+    /// the worktree and repo for agents, snippets, scripts and `call workflow` children.
+    pub(crate) fn with_fallback_roots(mut self, fallback: FallbackRoots) -> Self {
+        self.fallback = fallback;
+        self
     }
 }
 
@@ -83,6 +96,14 @@ impl RunContext for WorktreeRunContext {
 
     fn shutdown(&self) -> Option<&Arc<AtomicBool>> {
         self.shutdown.as_ref()
+    }
+
+    fn repo_path(&self) -> &Path {
+        &self.repo_path
+    }
+
+    fn fallback_roots(&self) -> &FallbackRoots {
+        &self.fallback
     }
 }
 

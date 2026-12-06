@@ -6,10 +6,11 @@ use crate::prompt_config;
 use crate::schema_config;
 use crate::workflow::placeholder_scan::placeholder_names;
 use runkon_flow::dsl::{
-    default_skills_dir, detect_workflow_cycles, make_script_resolver, validate_script_steps,
-    validate_workflow_semantics, AgentRef, ScriptNode, ValidationContext, ValidationError,
-    WorkflowDef, WorkflowNode,
+    default_skills_dir, detect_workflow_cycles, make_layered_script_resolver,
+    validate_script_steps, validate_workflow_semantics, AgentRef, ScriptNode, ValidationContext,
+    ValidationError, WorkflowDef, WorkflowLoadError, WorkflowNode,
 };
+use runkon_flow::lookup::FallbackRoots;
 
 /// Suffix shared by the legacy `<<<CONDUCTOR_OUTPUT>>>` and
 /// `<<<END_CONDUCTOR_OUTPUT>>>` markers, renamed to `FLOW_OUTPUT` in #2726.
@@ -419,29 +420,37 @@ fn validation_context(
     ValidationContext {
         registry,
         valid_targets: CONDUCTOR_TARGETS,
+        // Optional pipeline hooks (#3544) fill this in with `find_agent`.
+        agent_exists: None,
     }
 }
 
-/// The engine a run validates against, with its build error as a string.
-fn validation_engine() -> std::result::Result<runkon_flow::FlowEngine, String> {
-    super::coordinator::build_validation_engine().map_err(|e| e.to_string())
+/// The engine a run validates against, with its build error as a string. With `layers`
+/// (the worktree and the fallback roots) it also resolves `call workflow` children through
+/// the same layers as the run.
+fn validation_engine(
+    layers: Option<(&str, &FallbackRoots)>,
+) -> std::result::Result<runkon_flow::FlowEngine, String> {
+    super::coordinator::build_validation_engine_with(layers).map_err(|e| e.to_string())
 }
 
-/// Script resolver over each dir and its `.conductor/scripts`, plus the default
-/// skills dir.
+/// Script resolver over the worktree, the repo, the fallback roots (each with its
+/// `.conductor/scripts`) and the default skills dir, like the run's script lookup.
 fn validation_script_resolver(
-    dirs: &[&str],
+    wt_path: &str,
+    repo_path: &str,
+    fallback: &FallbackRoots,
 ) -> impl Fn(&str) -> std::result::Result<std::path::PathBuf, String> {
-    let mut roots = Vec::new();
-    for dir in dirs {
-        let dir = std::path::PathBuf::from(dir);
-        roots.push(dir.clone());
-        roots.push(dir.join(".conductor/scripts"));
-    }
-    if let Some(skills) = default_skills_dir() {
-        roots.push(skills);
-    }
-    make_script_resolver(roots)
+    // An empty path means "none": it must not stand for the current directory.
+    let wt = if wt_path.is_empty() { repo_path } else { wt_path };
+    let repo = if repo_path.is_empty() { wt_path } else { repo_path };
+    make_layered_script_resolver(
+        std::path::Path::new(wt),
+        std::path::Path::new(repo),
+        fallback,
+        std::path::Path::new(".conductor"),
+        default_skills_dir().as_deref(),
+    )
 }
 
 /// Validate a batch of workflows against agents, snippets, schemas, cycles,
@@ -455,7 +464,7 @@ fn validation_script_resolver(
 /// detection and semantic sub-workflow validation). The `known_bots` set
 /// contains bot names from `[github.apps]` config — any bot referenced in a
 /// workflow but absent from this set produces a warning.
-pub fn validate_workflows_batch<F>(
+pub fn validate_workflows_batch<F, E>(
     workflows: &[WorkflowDef],
     parse_errors: &[String],
     wt_path: &str,
@@ -464,9 +473,15 @@ pub fn validate_workflows_batch<F>(
     loader: &F,
 ) -> BatchValidationResult
 where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, E>,
+    E: Into<WorkflowLoadError>,
 {
-    let script_resolver = validation_script_resolver(&[wt_path, repo_path]);
+    // The pinned pipeline base (if any), from the cache: callers that fetch do so first.
+    let fallback = crate::pipeline::cached_fallback_roots(
+        std::path::Path::new(wt_path),
+        std::path::Path::new(repo_path),
+    );
+    let script_resolver = validation_script_resolver(wt_path, repo_path, &fallback);
 
     let make_error = |message: String, hint: Option<String>| -> ValidationError {
         ValidationError { message, hint }
@@ -516,21 +531,28 @@ where
         .collect();
 
     let global_agent_specs: Vec<AgentSpec> = all_agent_refs.iter().map(AgentSpec::from).collect();
-    let globally_missing_agents: HashSet<String> = agent_config::find_missing_agents(
+    let globally_missing_agents: HashSet<String> = agent_config::find_missing_agents_layered(
         wt_path,
         repo_path,
         &global_agent_specs,
         None,
         &all_plugin_dirs,
+        &fallback,
     )
     .into_iter()
     .collect();
     let globally_missing_snippets: HashSet<String> =
-        prompt_config::find_missing_snippets(wt_path, repo_path, &all_snippet_names, None)
-            .into_iter()
-            .collect();
+        prompt_config::find_missing_snippets_layered(
+            wt_path,
+            repo_path,
+            &all_snippet_names,
+            None,
+            &fallback,
+        )
+        .into_iter()
+        .collect();
     let global_schema_issues: Vec<schema_config::SchemaIssue> =
-        schema_config::check_schemas(wt_path, repo_path, &all_schema_names, None);
+        schema_config::check_schemas_layered(wt_path, repo_path, &all_schema_names, None, &fallback);
     let global_schema_issue_map: HashMap<String, &schema_config::SchemaIssue> =
         global_schema_issues
             .iter()
@@ -547,13 +569,13 @@ where
     // across the entire batch (cycle detection + semantic validation both call
     // the loader for the same sub-workflow names).
     let loader_cache: RefCell<
-        HashMap<String, std::sync::Arc<std::result::Result<WorkflowDef, String>>>,
+        HashMap<String, std::sync::Arc<std::result::Result<WorkflowDef, WorkflowLoadError>>>,
     > = RefCell::new(HashMap::new());
-    let cached_loader = |name: &str| -> std::result::Result<WorkflowDef, String> {
+    let cached_loader = |name: &str| -> std::result::Result<WorkflowDef, WorkflowLoadError> {
         if let Some(cached) = loader_cache.borrow().get(name) {
             return (**cached).clone();
         }
-        let result = loader(name);
+        let result = loader(name).map_err(Into::into);
         loader_cache
             .borrow_mut()
             .insert(name.to_string(), std::sync::Arc::new(result.clone()));
@@ -564,7 +586,7 @@ where
     // The engine is the one a run validates against, built once for the batch.
     let validation_registry = super::runkon_bridge::build_rk_validation_registry();
     let validation_ctx = validation_context(&validation_registry);
-    let validation_engine = validation_engine();
+    let validation_engine = validation_engine(Some((wt_path, &fallback)));
 
     let mut entries = Vec::new();
     for (workflow, wf_refs) in workflows.iter().zip(per_wf_refs.iter()) {
@@ -576,12 +598,13 @@ where
             // A global miss may still resolve in the workflow's own
             // `.conductor/workflows/<name>/agents/`, as it does at run time.
             if globally_missing_agents.contains(r.label())
-                && !agent_config::find_missing_agents(
+                && !agent_config::find_missing_agents_layered(
                     wt_path,
                     repo_path,
                     &[AgentSpec::from(r)],
                     Some(wf_name),
                     &all_plugin_dirs,
+                    &fallback,
                 )
                 .is_empty()
             {
@@ -609,11 +632,12 @@ where
             let local_issues;
             let issues: &[schema_config::SchemaIssue] = match issue {
                 schema_config::SchemaIssue::Missing(_) => {
-                    local_issues = schema_config::check_schemas(
+                    local_issues = schema_config::check_schemas_layered(
                         wt_path,
                         repo_path,
                         std::slice::from_ref(schema),
                         Some(wf_name),
+                        &fallback,
                     );
                     &local_issues
                 }
@@ -673,12 +697,13 @@ where
             texts.push((workflow.source_path.clone(), src, TextKind::Source));
         }
         for r in &wf_refs.agents {
-            if let Ok(agent) = agent_config::load_agent(
+            if let Ok(agent) = agent_config::load_agent_layered(
                 wt_path,
                 repo_path,
                 &AgentSpec::from(r),
                 Some(wf_name),
                 &all_plugin_dirs,
+                &fallback,
             ) {
                 texts.push((
                     format!("agent {}", r.label()),
@@ -688,11 +713,12 @@ where
             }
         }
         for snippet in &wf_refs.snippets {
-            if let Ok(text) = prompt_config::load_prompt_snippet(
+            if let Ok(text) = prompt_config::load_prompt_snippet_layered(
                 wt_path,
                 repo_path,
                 &prompt_config::PromptSnippetRef::from_str_value(snippet),
                 Some(wf_name),
+                &fallback,
             ) {
                 texts.push((format!("snippet {snippet}"), text, TextKind::Prompt));
             }
@@ -749,16 +775,17 @@ pub fn validate_template_sources(
         }
     }
 
-    let loader = |name: &str| -> std::result::Result<WorkflowDef, String> {
+    let loader = |name: &str| -> std::result::Result<WorkflowDef, WorkflowLoadError> {
         defs.iter()
             .find(|(_, _, d)| d.name == name)
             .map(|(_, _, d)| d.clone())
-            .ok_or_else(|| format!("workflow '{name}' not found"))
+            .ok_or_else(|| WorkflowLoadError::NotFound(format!("workflow '{name}' not found")))
     };
     let registry = super::runkon_bridge::build_rk_validation_registry();
     let ctx = validation_context(&registry);
-    let engine = validation_engine();
-    let script_resolver = validation_script_resolver(&[wt_path, repo_path]);
+    let engine = validation_engine(None);
+    let script_resolver =
+        validation_script_resolver(wt_path, repo_path, &FallbackRoots::default());
 
     let entries = defs
         .iter()

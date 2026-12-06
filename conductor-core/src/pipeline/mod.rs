@@ -6,12 +6,16 @@
 
 pub mod base;
 pub mod pin;
+pub mod resolve;
 
 pub use base::{
     asset_name, base_cache_root, cached_base, default_release_url, ensure_base, fetch_base,
     http_download, FetchedBase, RELEASE_URL_ENV,
 };
 pub use pin::{pin_path, read_pin, validate_version};
+pub use resolve::{
+    cached_fallback_roots, FetchPolicy, ResolvedBase, RunPipeline,
+};
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -92,7 +96,8 @@ pub struct DriftReport {
 }
 
 impl DriftReport {
-    /// Overrides and missing files count as drift; unchanged copies and repo-only files don't.
+    /// Overrides and missing files count as drift (see [`has_drift`](Self::has_drift) for the
+    /// pinned-base case); unchanged copies and repo-only files don't.
     /// Build a report from a `compare` result and compute its `drift` flag.
     fn from_comparison(
         repo_root: &Path,
@@ -123,8 +128,12 @@ impl DriftReport {
         report
     }
 
+    /// Overrides count as drift. Missing files do too, except against a pinned base: a run
+    /// resolves a base file the repo doesn't copy from the base, so `missing` then lists
+    /// files that resolve from the base ("from base"), not drift.
     pub fn has_drift(&self) -> bool {
-        !self.overrides.is_empty() || !self.missing.is_empty()
+        !self.overrides.is_empty()
+            || (self.base_source != BaseSource::Pinned && !self.missing.is_empty())
     }
 }
 

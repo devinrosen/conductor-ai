@@ -39,7 +39,7 @@ fn load_run_workflow_def(
     repo_path: &str,
     workflow_name: &str,
 ) -> Result<conductor_core::workflow::WorkflowDef, CallToolResult> {
-    conductor_core::workflow::load_def_by_name(working_dir, repo_path, workflow_name)
+    conductor_core::workflow::load_def_for_run(working_dir, repo_path, workflow_name)
         .map_err(|e| tool_err(format!("Failed to load workflow '{workflow_name}': {e}")))
 }
 
@@ -105,7 +105,7 @@ pub(super) fn tool_validate_workflow(
     let repo_path = repo.local_path.clone();
 
     let workflow =
-        match conductor_core::workflow::load_def_by_name(&wt_path, &repo_path, workflow_name) {
+        match conductor_core::workflow::load_def_for_run(&wt_path, &repo_path, workflow_name) {
             Ok(w) => w,
             Err(e) => return tool_err(e),
         };

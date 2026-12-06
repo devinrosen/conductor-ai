@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use runkon_flow::lookup::FallbackRoots;
 use serde::Deserialize;
 
 use crate::config::RuntimeConfig;
@@ -181,6 +182,26 @@ pub fn load_agent(
     workflow_name: Option<&str>,
     extra_plugin_dirs: &[String],
 ) -> Result<AgentDef> {
+    load_agent_layered(
+        worktree_path,
+        repo_path,
+        agent_spec,
+        workflow_name,
+        extra_plugin_dirs,
+        &crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path)),
+    )
+}
+
+/// [`load_agent`] with explicit fallback roots (the pinned pipeline base): each search tier
+/// is tried in the worktree, then the repo, then each fallback root, before the next tier.
+pub fn load_agent_layered(
+    worktree_path: &str,
+    repo_path: &str,
+    agent_spec: &AgentSpec,
+    workflow_name: Option<&str>,
+    extra_plugin_dirs: &[String],
+    fallback: &FallbackRoots,
+) -> Result<AgentDef> {
     match agent_spec {
         AgentSpec::Name(name) => load_agent_by_name(
             worktree_path,
@@ -188,6 +209,7 @@ pub fn load_agent(
             name,
             workflow_name,
             extra_plugin_dirs,
+            fallback,
         ),
         AgentSpec::Path(rel_path) => load_agent_by_path(repo_path, rel_path),
     }
@@ -200,6 +222,29 @@ fn find_agent_path(bases: &[&str], subdir: &Path, filename: &str) -> Option<Path
         let path = PathBuf::from(base).join(subdir).join(filename);
         path.is_file().then_some(path)
     })
+}
+
+/// First hit of one search tier: the worktree, then the repo (a hit must stay inside either),
+/// then each fallback root (a hit must stay inside its own root).
+fn find_in_tier(
+    worktree_path: &str,
+    repo_path: &str,
+    fallback: &FallbackRoots,
+    subdir: &Path,
+    filename: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = find_agent_path(&[worktree_path, repo_path], subdir, filename) {
+        validate_path_within_either_base(&path, worktree_path, repo_path)?;
+        return Ok(Some(path));
+    }
+    for root in fallback.iter() {
+        let path = root.join(subdir).join(filename);
+        if path.is_file() {
+            validate_path_within_base(&path, &root.to_string_lossy())?;
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 /// Verify that `path` (canonicalized) is contained within `base` (canonicalized).
@@ -235,31 +280,40 @@ fn load_agent_by_name(
     name: &str,
     workflow_name: Option<&str>,
     extra_plugin_dirs: &[String],
+    fallback: &FallbackRoots,
 ) -> Result<AgentDef> {
     let filename = format!("{name}.md");
-    let bases = [worktree_path, repo_path];
 
-    // 1. Workflow-local override (worktree, then repo)
+    // 1. Workflow-local override (worktree, repo, then the pinned base)
     if let Some(wf_name) = workflow_name {
         let subdir = Path::new(".conductor")
             .join("workflows")
             .join(wf_name)
             .join("agents");
-        if let Some(path) = find_agent_path(&bases, &subdir, &filename) {
-            validate_path_within_either_base(&path, worktree_path, repo_path)?;
+        if let Some(path) = find_in_tier(worktree_path, repo_path, fallback, &subdir, &filename)? {
             return parse_agent_file(&path, None);
         }
     }
 
-    // 2. Shared conductor agents (worktree, then repo)
-    if let Some(path) = find_agent_path(&bases, Path::new(".conductor/agents"), &filename) {
-        validate_path_within_either_base(&path, worktree_path, repo_path)?;
+    // 2. Shared conductor agents (worktree, repo, then the pinned base)
+    if let Some(path) = find_in_tier(
+        worktree_path,
+        repo_path,
+        fallback,
+        Path::new(".conductor/agents"),
+        &filename,
+    )? {
         return parse_agent_file(&path, None);
     }
 
-    // 3. Claude Code agents fallback (worktree, then repo)
-    if let Some(path) = find_agent_path(&bases, Path::new(".claude/agents"), &filename) {
-        validate_path_within_either_base(&path, worktree_path, repo_path)?;
+    // 3. Claude Code agents fallback (worktree, repo, then the pinned base)
+    if let Some(path) = find_in_tier(
+        worktree_path,
+        repo_path,
+        fallback,
+        Path::new(".claude/agents"),
+        &filename,
+    )? {
         return parse_agent_file(&path, None);
     }
 
@@ -326,15 +380,35 @@ pub fn find_missing_agents(
     workflow_name: Option<&str>,
     extra_plugin_dirs: &[String],
 ) -> Vec<String> {
+    find_missing_agents_layered(
+        worktree_path,
+        repo_path,
+        specs,
+        workflow_name,
+        extra_plugin_dirs,
+        &crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path)),
+    )
+}
+
+/// [`find_missing_agents`] with explicit fallback roots.
+pub fn find_missing_agents_layered(
+    worktree_path: &str,
+    repo_path: &str,
+    specs: &[AgentSpec],
+    workflow_name: Option<&str>,
+    extra_plugin_dirs: &[String],
+    fallback: &FallbackRoots,
+) -> Vec<String> {
     specs
         .iter()
         .filter(|spec| {
-            load_agent(
+            load_agent_layered(
                 worktree_path,
                 repo_path,
                 spec,
                 workflow_name,
                 extra_plugin_dirs,
+                fallback,
             )
             .is_err()
         })
@@ -365,7 +439,7 @@ fn collect_md_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
 /// 3. `.claude/agents/` in the worktree
 /// 4. `.claude/agents/` in the repo root
 pub fn load_all_agents(worktree_path: &str, repo_path: &str) -> Result<Vec<AgentDef>> {
-    let search_dirs: &[PathBuf] = &[
+    let mut search_dirs: Vec<PathBuf> = vec![
         PathBuf::from(worktree_path)
             .join(".conductor")
             .join("agents"),
@@ -373,11 +447,15 @@ pub fn load_all_agents(worktree_path: &str, repo_path: &str) -> Result<Vec<Agent
         PathBuf::from(worktree_path).join(".claude").join("agents"),
         PathBuf::from(repo_path).join(".claude").join("agents"),
     ];
+    // The pinned pipeline base's agents come last: any repo copy of the same name wins.
+    let fallback =
+        crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path));
+    search_dirs.extend(fallback.iter().map(|r| r.join(".conductor").join("agents")));
 
     let mut seen_names = std::collections::HashSet::new();
     let mut defs = Vec::new();
 
-    for dir in search_dirs {
+    for dir in &search_dirs {
         for entry in collect_md_entries(dir)? {
             let def = parse_agent_file(&entry.path(), None)?;
             if seen_names.insert(def.name.clone()) {

@@ -2510,3 +2510,191 @@ fn pipeline_fetch_errors_are_clear() {
         .failure()
         .stderr(predicate::str::contains("bogus"));
 }
+
+/// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
+/// leaves it (the manifest and the checksum marker), so no test needs the network.
+fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = home.join("pipeline-base").join(version);
+    write_fixture(
+        &dir,
+        ".conductor/pipeline-base.toml",
+        format!("version = \"{version}\"\ncommit = \"fixture\"\n"),
+    );
+    write_fixture(&dir, ".sha256", format!("{}\n", "ab".repeat(32)));
+    for (rel, content) in files {
+        write_fixture(&dir, &format!(".conductor/{rel}"), content);
+        if rel.starts_with("scripts/") {
+            let path = dir.join(".conductor").join(rel);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
+
+const BASE_ONLY_WORKFLOW: &str = "workflow base-only {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  call workflow base-child\n}\n";
+const BASE_ONLY_CHILD: &str = "workflow base-child {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  script prep {\n    run = \".conductor/scripts/base-prep.sh\"\n  }\n  call base-agent {\n    with = [\"base-snippet\"]\n    output = \"base-schema\"\n  }\n}\n";
+
+fn pipeline_base_fixture_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("workflows/base-only.wf", BASE_ONLY_WORKFLOW),
+        ("workflows/base-child.wf", BASE_ONLY_CHILD),
+        ("scripts/base-prep.sh", "#!/bin/sh\nexit 0\n"),
+        ("agents/base-agent.md", "---\nrole: actor\n---\n\nDo it.\n"),
+        ("prompts/base-snippet.md", "A snippet.\n"),
+        ("schemas/base-schema.yaml", "fields:\n  summary: string\n"),
+    ]
+}
+
+/// A repo whose `.conductor/` holds nothing but the pin (the repo directory is also the
+/// conductor home, as in the other smoke tests).
+fn pin_only_repo(version: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        ".conductor/pipeline.toml",
+        format!("base = \"{version}\"\n"),
+    );
+    install_pipeline_base_fixture(dir.path(), version, &pipeline_base_fixture_files());
+    dir
+}
+
+#[test]
+fn workflow_validate_dry_run_in_a_pin_only_repo_runs_a_base_only_pipeline() {
+    let dir = pin_only_repo("8.0.1");
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["base-only", "--dry-run"]))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS  base-only"))
+        .stdout(predicate::str::contains("SMOKE PASS  base-only"));
+}
+
+#[test]
+fn workflow_validate_all_in_a_pin_only_repo_lists_the_base_workflows() {
+    let dir = pin_only_repo("8.0.2");
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["--all"]))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS  base-only"))
+        .stdout(predicate::str::contains("PASS  base-child"));
+}
+
+#[test]
+fn workflow_validate_in_a_pinning_repo_prefers_the_repo_file() {
+    let dir = pin_only_repo("8.0.3");
+    // The repo's own base-only is broken (it calls a workflow nobody has); the base's is not.
+    write_fixture(
+        dir.path(),
+        ".conductor/workflows/base-only.wf",
+        BASE_ONLY_WORKFLOW.replace("base-child", "missing-child"),
+    );
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["base-only"]))
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("FAIL  base-only"));
+}
+
+#[test]
+fn pipeline_drift_against_a_pinned_base_reports_overrides_and_not_base_files() {
+    let dir = pin_only_repo("8.0.4");
+    git_fixture(dir.path(), &["init", "-q", "-b", "main"]);
+    // Nothing copied: everything resolves from the base, so there is no drift.
+    conductor_cmd(dir.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "drift"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("From base"));
+    // A repo file shadowing a base file is an override, and drift.
+    write_fixture(
+        dir.path(),
+        ".conductor/prompts/base-snippet.md",
+        "My own snippet.\n",
+    );
+    conductor_cmd(dir.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "drift"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains("prompts/base-snippet.md"));
+}
+
+/// conductor-ai's own pipeline files under `.conductor/`, except `tests/` and the paths the
+/// base excludes (`pipeline/base.toml`): what a released base contains.
+fn real_base_files() -> Vec<(String, String)> {
+    const EXCLUDED: &[&str] = &[
+        "scripts/schema-diagram.sh",
+        "agents/review-db-migrations.md",
+        "scripts/build-web.sh",
+        "scripts/capture-screenshots.sh",
+        "scripts/cargo-audit.sh",
+    ];
+    fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel_path = format!("{rel}/{name}");
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, &rel_path, out);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                out.push((rel_path, text));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor");
+    let mut files = Vec::new();
+    for sub in ["workflows", "scripts", "agents", "prompts", "schemas"] {
+        walk(&root.join(sub), sub, &mut files);
+    }
+    files.retain(|(rel, _)| !EXCLUDED.contains(&rel.as_str()));
+    files
+}
+
+/// A repo that adds only the two conductor-specific files the base leaves out
+/// (`schema-diagram.sh`, `review-db-migrations`) on top of the pinned base: until the workflow
+/// extension points (#3544) replace those steps, this is what runs the real
+/// ticket-to-pr, iterate-pr and review-pr from the base.
+#[test]
+fn a_repo_adding_the_two_conductor_specific_files_runs_the_real_base_pipelines() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor");
+    let files = real_base_files();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(r, c)| (r.as_str(), c.as_str()))
+        .collect();
+    install_pipeline_base_fixture(dir.path(), "8.0.5", &refs);
+    write_fixture(dir.path(), ".conductor/pipeline.toml", "base = \"8.0.5\"\n");
+    let diagram = std::fs::read_to_string(real.join("scripts/schema-diagram.sh")).unwrap();
+    write_fixture(dir.path(), ".conductor/scripts/schema-diagram.sh", diagram);
+    std::fs::set_permissions(
+        dir.path().join(".conductor/scripts/schema-diagram.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let migrations = std::fs::read_to_string(real.join("agents/review-db-migrations.md")).unwrap();
+    write_fixture(
+        dir.path(),
+        ".conductor/agents/review-db-migrations.md",
+        migrations,
+    );
+
+    for name in ["ticket-to-pr", "iterate-pr", "review-pr"] {
+        conductor_cmd(dir.path())
+            .args(smoke_args(&dir, &[name]))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("PASS  {name}")));
+    }
+    for name in ["iterate-pr", "review-pr"] {
+        conductor_cmd(dir.path())
+            .args(smoke_args(&dir, &[name, "--dry-run"]))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("SMOKE PASS  {name}")));
+    }
+}

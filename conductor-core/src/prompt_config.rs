@@ -12,6 +12,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use runkon_flow::lookup::FallbackRoots;
+
 use crate::error::{ConductorError, Result};
 
 /// How to locate a prompt snippet — either a short name or an explicit path.
@@ -54,11 +56,35 @@ pub fn load_prompt_snippet(
     snippet_ref: &PromptSnippetRef,
     workflow_name: Option<&str>,
 ) -> Result<String> {
+    load_prompt_snippet_layered(
+        worktree_path,
+        repo_path,
+        snippet_ref,
+        workflow_name,
+        &cached_roots(worktree_path, repo_path),
+    )
+}
+
+/// The pinned pipeline base's roots from the cache, for the callers that don't resolve a
+/// pipeline themselves.
+fn cached_roots(worktree_path: &str, repo_path: &str) -> FallbackRoots {
+    crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path))
+}
+
+/// [`load_prompt_snippet`] with explicit fallback roots (the pinned pipeline base), searched
+/// after the worktree and the repo.
+pub fn load_prompt_snippet_layered(
+    worktree_path: &str,
+    repo_path: &str,
+    snippet_ref: &PromptSnippetRef,
+    workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
+) -> Result<String> {
     match snippet_ref {
         PromptSnippetRef::Name(name) => {
-            load_snippet_by_name(worktree_path, repo_path, name, workflow_name)
+            load_snippet_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
-        PromptSnippetRef::Path(rel_path) => load_snippet_by_path(repo_path, rel_path),
+        PromptSnippetRef::Path(rel_path) => load_snippet_by_path(repo_path, rel_path, fallback),
     }
 }
 
@@ -94,12 +120,44 @@ fn validate_name_segment(name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return the first path that is a file, checking each base.
-fn find_snippet_path(bases: &[&str], subdir: &Path, filename: &str) -> Option<PathBuf> {
-    bases.iter().find_map(|base| {
+/// Return the first path that is a file, checking the worktree, the repo, then each fallback
+/// root. A fallback hit must stay inside its root, symlinks included.
+fn find_snippet_path(
+    bases: &[&str],
+    fallback: &FallbackRoots,
+    subdir: &Path,
+    filename: &str,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = bases.iter().find_map(|base| {
         let path = PathBuf::from(base).join(subdir).join(filename);
         path.is_file().then_some(path)
-    })
+    }) {
+        return Ok(Some(path));
+    }
+    for root in fallback.iter() {
+        let path = root.join(subdir).join(filename);
+        if path.is_file() {
+            return contained_in(&path, root).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Canonicalize `path` and check it stays inside `root`.
+fn contained_in(path: &Path, root: &Path) -> Result<PathBuf> {
+    let canonical = path.canonicalize().map_err(|e| {
+        ConductorError::Workflow(format!(
+            "Prompt snippet file '{}' could not be resolved: {e}",
+            path.display()
+        ))
+    })?;
+    if !canonical.starts_with(root) {
+        return Err(ConductorError::Workflow(format!(
+            "Prompt snippet path '{}' escapes the pipeline base — path traversal is not allowed",
+            path.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 /// Resolve a snippet by short name to its file path, using the search order.
@@ -111,6 +169,7 @@ fn resolve_snippet_by_name(
     repo_path: &str,
     name: &str,
     workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
 ) -> Result<Option<PathBuf>> {
     validate_name_segment(name, "Prompt snippet name")?;
     if let Some(wf) = workflow_name {
@@ -126,13 +185,18 @@ fn resolve_snippet_by_name(
             .join("workflows")
             .join(wf_name)
             .join("prompts");
-        if let Some(path) = find_snippet_path(&bases, &subdir, &filename) {
+        if let Some(path) = find_snippet_path(&bases, fallback, &subdir, &filename)? {
             return Ok(Some(path));
         }
     }
 
     // 2. Shared conductor prompts (worktree, then repo)
-    if let Some(path) = find_snippet_path(&bases, Path::new(".conductor/prompts"), &filename) {
+    if let Some(path) = find_snippet_path(
+        &bases,
+        fallback,
+        Path::new(".conductor/prompts"),
+        &filename,
+    )? {
         return Ok(Some(path));
     }
 
@@ -145,8 +209,11 @@ fn load_snippet_by_name(
     repo_path: &str,
     name: &str,
     workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
 ) -> Result<String> {
-    if let Some(path) = resolve_snippet_by_name(worktree_path, repo_path, name, workflow_name)? {
+    if let Some(path) =
+        resolve_snippet_by_name(worktree_path, repo_path, name, workflow_name, fallback)?
+    {
         return read_snippet_file(&path);
     }
 
@@ -166,7 +233,11 @@ fn load_snippet_by_name(
 ///
 /// Returns `None` if the file does not exist. Returns `Err` for absolute paths
 /// or paths that escape the repository root.
-fn resolve_snippet_by_path(repo_path: &str, rel_path: &str) -> Result<Option<PathBuf>> {
+fn resolve_snippet_by_path(
+    repo_path: &str,
+    rel_path: &str,
+    fallback: &FallbackRoots,
+) -> Result<Option<PathBuf>> {
     if Path::new(rel_path).is_absolute() {
         return Err(ConductorError::Workflow(format!(
             "Explicit prompt snippet path '{rel_path}' must be relative, not absolute"
@@ -177,6 +248,13 @@ fn resolve_snippet_by_path(repo_path: &str, rel_path: &str) -> Result<Option<Pat
     let joined = repo_root.join(rel_path);
 
     let Ok(canonical) = joined.canonicalize() else {
+        // Not in the repo: the pinned base is searched next.
+        for root in fallback.iter() {
+            let candidate = root.join(rel_path);
+            if candidate.is_file() {
+                return contained_in(&candidate, root).map(Some);
+            }
+        }
         return Ok(None);
     };
 
@@ -200,8 +278,12 @@ fn resolve_snippet_by_path(repo_path: &str, rel_path: &str) -> Result<Option<Pat
 }
 
 /// Resolve a snippet from an explicit path relative to the repo root.
-fn load_snippet_by_path(repo_path: &str, rel_path: &str) -> Result<String> {
-    if let Some(path) = resolve_snippet_by_path(repo_path, rel_path)? {
+fn load_snippet_by_path(
+    repo_path: &str,
+    rel_path: &str,
+    fallback: &FallbackRoots,
+) -> Result<String> {
+    if let Some(path) = resolve_snippet_by_path(repo_path, rel_path, fallback)? {
         return read_snippet_file(&path);
     }
 
@@ -228,15 +310,35 @@ pub fn snippet_exists(
     snippet_ref: &PromptSnippetRef,
     workflow_name: Option<&str>,
 ) -> bool {
+    snippet_exists_layered(
+        worktree_path,
+        repo_path,
+        snippet_ref,
+        workflow_name,
+        &cached_roots(worktree_path, repo_path),
+    )
+}
+
+/// [`snippet_exists`] with explicit fallback roots.
+pub fn snippet_exists_layered(
+    worktree_path: &str,
+    repo_path: &str,
+    snippet_ref: &PromptSnippetRef,
+    workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
+) -> bool {
     match snippet_ref {
         PromptSnippetRef::Name(name) => {
             matches!(
-                resolve_snippet_by_name(worktree_path, repo_path, name, workflow_name),
+                resolve_snippet_by_name(worktree_path, repo_path, name, workflow_name, fallback),
                 Ok(Some(_))
             )
         }
         PromptSnippetRef::Path(rel_path) => {
-            matches!(resolve_snippet_by_path(repo_path, rel_path), Ok(Some(_)))
+            matches!(
+                resolve_snippet_by_path(repo_path, rel_path, fallback),
+                Ok(Some(_))
+            )
         }
     }
 }
@@ -250,11 +352,34 @@ pub fn find_missing_snippets(
     snippet_names: &[String],
     workflow_name: Option<&str>,
 ) -> Vec<String> {
+    find_missing_snippets_layered(
+        worktree_path,
+        repo_path,
+        snippet_names,
+        workflow_name,
+        &cached_roots(worktree_path, repo_path),
+    )
+}
+
+/// [`find_missing_snippets`] with explicit fallback roots.
+pub fn find_missing_snippets_layered(
+    worktree_path: &str,
+    repo_path: &str,
+    snippet_names: &[String],
+    workflow_name: Option<&str>,
+    fallback: &FallbackRoots,
+) -> Vec<String> {
     snippet_names
         .iter()
         .filter(|name| {
             let snippet_ref = PromptSnippetRef::from_str_value(name);
-            !snippet_exists(worktree_path, repo_path, &snippet_ref, workflow_name)
+            !snippet_exists_layered(
+                worktree_path,
+                repo_path,
+                &snippet_ref,
+                workflow_name,
+                fallback,
+            )
         })
         .cloned()
         .collect()
@@ -295,8 +420,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "/nonexistent",
             "review-diff-scope",
-            None,
-        );
+            None, &FallbackRoots::default());
         assert_eq!(result.unwrap(), "Get the PR diff.");
     }
 
@@ -318,8 +442,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "/nonexistent",
             "scope",
-            Some("my-wf"),
-        );
+            Some("my-wf"), &FallbackRoots::default());
         assert_eq!(result.unwrap(), "workflow-local scope");
     }
 
@@ -330,8 +453,7 @@ mod tests {
             dir.path().to_str().unwrap(),
             "/nonexistent",
             "missing",
-            None,
-        );
+            None, &FallbackRoots::default());
         assert!(result.is_err());
     }
 
@@ -388,7 +510,7 @@ mod tests {
         fs::create_dir_all(&snippets_dir).unwrap();
         fs::write(snippets_dir.join("rules.md"), "explicit path content").unwrap();
 
-        let result = load_snippet_by_path(dir.path().to_str().unwrap(), "docs/rules.md");
+        let result = load_snippet_by_path(dir.path().to_str().unwrap(), "docs/rules.md", &FallbackRoots::default());
         assert_eq!(result.unwrap(), "explicit path content");
     }
 
@@ -396,7 +518,7 @@ mod tests {
     fn test_load_snippet_by_path_rejects_absolute() {
         let dir = tempfile::tempdir().unwrap();
         let abs = dir.path().join("rules.md").to_str().unwrap().to_string();
-        let result = load_snippet_by_path(dir.path().to_str().unwrap(), &abs);
+        let result = load_snippet_by_path(dir.path().to_str().unwrap(), &abs, &FallbackRoots::default());
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("must be relative"));
@@ -405,7 +527,7 @@ mod tests {
     #[test]
     fn test_load_snippet_by_path_rejects_traversal() {
         let dir = tempfile::tempdir().unwrap();
-        let result = load_snippet_by_path(dir.path().to_str().unwrap(), "../../etc/passwd");
+        let result = load_snippet_by_path(dir.path().to_str().unwrap(), "../../etc/passwd", &FallbackRoots::default());
         assert!(result.is_err());
         // Either "not found" (canonicalize fails) or "escapes the repository root"
         let msg = result.unwrap_err().to_string();
@@ -415,7 +537,7 @@ mod tests {
     #[test]
     fn test_load_snippet_by_path_not_found() {
         let dir = tempfile::tempdir().unwrap();
-        let result = load_snippet_by_path(dir.path().to_str().unwrap(), "nonexistent/file.md");
+        let result = load_snippet_by_path(dir.path().to_str().unwrap(), "nonexistent/file.md", &FallbackRoots::default());
         assert!(result.is_err());
     }
 
@@ -449,8 +571,7 @@ mod tests {
             worktree_dir.path().to_str().unwrap(),
             repo_dir.path().to_str().unwrap(),
             "shared",
-            None,
-        );
+            None, &FallbackRoots::default());
         assert_eq!(result.unwrap(), "repo-level content");
     }
 
