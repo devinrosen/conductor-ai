@@ -2748,6 +2748,29 @@ fn real_base_files() -> Vec<(String, String)> {
         walk(&root.join(sub), sub, &mut files);
     }
     files.retain(|(rel, _)| !excluded.contains(rel));
+    // The overlay package-base.sh applies: pipeline/base-overrides/<dir>/... replaces or adds
+    // .conductor/<dir>/... in the packaged base.
+    let mut overrides = Vec::new();
+    let ov_root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pipeline/base-overrides");
+    if ov_root.is_dir() {
+        for sub in [
+            "workflows",
+            "scripts",
+            "agents",
+            "prompts",
+            "schemas",
+            "tests",
+        ] {
+            if ov_root.join(sub).is_dir() {
+                walk(&ov_root.join(sub), sub, &mut overrides);
+            }
+        }
+    }
+    for (rel, text) in overrides {
+        files.retain(|(r, _)| *r != rel);
+        files.push((rel, text));
+    }
     files
 }
 
