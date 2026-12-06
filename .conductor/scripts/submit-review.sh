@@ -12,8 +12,11 @@
 # same commit (#3307). It is left out when the body would near GitHub's size cap.
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
-source "$(dirname "$0")/lib-gh-retry.sh"
+source "$(lib_path lib-gh-retry.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)

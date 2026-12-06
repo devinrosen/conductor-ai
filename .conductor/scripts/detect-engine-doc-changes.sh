@@ -11,8 +11,11 @@ set -euo pipefail
 #
 # BASE_BRANCH, SCOPE and SINCE are injected by the workflow (see
 # detect-workflow-changes.sh).
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-diff-range.sh
-source "$(dirname "$0")/lib-diff-range.sh"
+source "$(lib_path lib-diff-range.sh)"
 resolve_diff_range
 
 diff_tmp=$(mktemp)

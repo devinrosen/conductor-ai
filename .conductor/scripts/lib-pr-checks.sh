@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read a PR's required checks. Source this file after lib-gh-retry.sh:
-#   source "$(dirname "$0")/lib-pr-checks.sh"
+#   source "$(lib_path lib-pr-checks.sh)"
 #
 # read_required_checks PR_NUMBER
 #   Sets CHECKS to a JSON array of {name, bucket} and returns 0. gh pr checks exits 1

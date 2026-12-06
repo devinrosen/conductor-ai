@@ -20,8 +20,11 @@
 #
 # Env: BASE_BRANCH (from resolve-pr-base).
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-verify-config.sh
-source "$(dirname "${BASH_SOURCE[0]}")/lib-verify-config.sh"
+source "$(lib_path lib-verify-config.sh)" || exit 1
 
 emit() {
   # $1 = approved (true/false), $2 = summary, $3 = findings JSON

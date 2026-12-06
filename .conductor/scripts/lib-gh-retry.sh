@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Retry a gh command when it fails with an error that looks transient.
-# Source this file: source "$(dirname "$0")/lib-gh-retry.sh"
+# Source this file: source "$(lib_path lib-gh-retry.sh)"
 #
 # gh_retry gh <args...>
 #   Runs the command and passes its stdout through. On failure, retries after

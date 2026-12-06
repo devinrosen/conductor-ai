@@ -87,8 +87,11 @@ else
   exit 0
 fi
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-labels.sh
-source "$(dirname "$0")/lib-labels.sh"
+source "$(lib_path lib-labels.sh)"
 apply_exclusive_label "$OWNER" "$REPO" "$ISSUE_NUMBER" "$TARGET_LABEL" "$LABEL_COLOR" "$LABEL_DESC"
 
 emit_output "$MARKERS" "$CONTEXT_MSG"
