@@ -15,6 +15,9 @@ if [ -f "$CARGO_STUB_DIR/metadata_fail" ]; then
   echo "error: failed to parse manifest" >&2
   exit 101
 fi
+if [ -f "$CARGO_STUB_DIR/metadata_warn" ]; then
+  echo "warning: unused manifest key: package.foo" >&2
+fi
 jq -R -s --arg root "$PWD" '{workspace_root: $root, packages: (split("\n") | map(select(. != "") | split(" ") | {name: .[0], manifest_path: (if .[1] == "." then $root + "/Cargo.toml" else $root + "/" + .[1] + "/Cargo.toml" end)}))}' < "$CARGO_STUB_DIR/crates"
 STUB
 chmod +x "$STUB_DIR/bin/cargo"
@@ -27,7 +30,7 @@ lc() {
   d=$(scratch_dir)
   mkdir -p "$d/.conductor"
   [ "$1" = NONE ] || printf '%s\n' "$1" > "$d/.conductor/verify.toml"
-  rm -f "$STUB_DIR/metadata_fail"
+  rm -f "$STUB_DIR/metadata_fail" "$STUB_DIR/metadata_warn"
   printf 'alpha crates/alpha\nbeta crates/beta\nroot .\n' > "$STUB_DIR/crates"
   STDOUT=$(cd "$d" && SCRIPTS="$SCRIPTS" bash -c 'source "$SCRIPTS/lib-verify-config.sh"; '"$2" 2>/dev/null)
   EXIT=$?
@@ -84,6 +87,17 @@ case_begin "crates in config order, dirs from metadata even when they differ fro
 lc 'crates = ["beta", "alpha"]' 'vc_load && vc_resolve_crates; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
 assert_eq "beta:crates/beta
 alpha:crates/alpha" "$STDOUT" "order and dirs"
+
+case_begin "a cargo warning on stderr with valid JSON on stdout still resolves, no error"
+lc 'crates = ["beta", "alpha"]' 'touch "$CARGO_STUB_DIR/metadata_warn"; vc_load; vc_resolve_crates; echo "rc=$? err=[$VC_ERROR]"; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
+assert_eq "rc=0 err=[]
+beta:crates/beta
+alpha:crates/alpha" "$STDOUT" "warn with crates list"
+lc NONE 'touch "$CARGO_STUB_DIR/metadata_warn"; vc_load; vc_resolve_crates; echo "rc=$? err=[$VC_ERROR]"; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
+assert_eq "rc=0 err=[]
+alpha:crates/alpha
+beta:crates/beta
+root:." "$STDOUT" "warn without crates list"
 
 case_begin "vc_crate_of: the longest directory prefix wins and a root package takes the rest"
 lc NONE 'vc_load && vc_resolve_crates
