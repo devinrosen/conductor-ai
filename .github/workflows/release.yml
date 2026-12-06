@@ -1,6 +1,8 @@
 name: Release
 
-# Tags release commits and creates a GitHub release.
+# Tags release commits and creates a GitHub release. The release carries the pipeline
+# base (pipeline/README.md): conductor-pipeline-base-X.Y.Z.tar.gz and its .sha256,
+# packaged before the tag is pushed so a packaging failure leaves no tag behind.
 #
 # Triggers:
 #   - push to main where the commit subject starts with `release: X.Y.Z` —
@@ -98,6 +100,22 @@ jobs:
             exit 1
           fi
 
+      # Commits from before the pipeline base existed (a workflow_dispatch back-fill) have
+      # no pipeline/base.toml and release without the assets.
+      - name: Package the pipeline base
+        id: base
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f pipeline/base.toml ]; then
+            echo "::notice::No pipeline/base.toml at this commit; releasing without a pipeline base"
+            echo "packaged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          scripts/release/package-base.sh "$VERSION" dist
+          echo "packaged=true" >> "$GITHUB_OUTPUT"
+
       - name: Create + push annotated tag
         env:
           TAG: ${{ steps.version.outputs.tag }}
@@ -148,15 +166,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           NOTES_SOURCE: ${{ steps.notes.outputs.source }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PACKAGED: ${{ steps.base.outputs.packaged }}
         run: |
           set -euo pipefail
+          assets=()
+          if [ "$PACKAGED" = "true" ]; then
+            assets=("dist/conductor-pipeline-base-$VERSION.tar.gz" "dist/conductor-pipeline-base-$VERSION.tar.gz.sha256")
+          fi
           if [ "$NOTES_SOURCE" = "pr" ]; then
-            gh release create "$TAG" \
+            gh release create "$TAG" "${assets[@]}" \
               --title "$TAG" \
               --notes-file notes.md \
               --verify-tag
           else
-            gh release create "$TAG" \
+            gh release create "$TAG" "${assets[@]}" \
               --title "$TAG" \
               --generate-notes \
               --verify-tag

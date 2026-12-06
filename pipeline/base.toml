@@ -1,0 +1,27 @@
+# The pipeline base: the generic part of conductor-ai's .conductor/, released with every
+# conductor version as conductor-pipeline-base-<version>.tar.gz. See pipeline/README.md.
+#
+# The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
+# schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
+# equal to the workspace version in Cargo.toml.
+version = "0.23.1"
+
+# Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
+# scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
+# can't linger. The packaged base must pass its own fixture tests (test-pipeline-base.sh
+# runs them), so a kept test must not exercise an excluded script.
+exclude = [
+  # conductor-ai's schema diagram, built from its SQLite migrations.
+  "scripts/schema-diagram.sh",
+  "tests/test-schema-diagram.sh",
+  # Reviews conductor-ai's DB migrations.
+  "agents/review-db-migrations.md",
+  # Hardcode cargo or conductor-web.
+  "scripts/build-web.sh",
+  "scripts/capture-screenshots.sh",
+  "scripts/cargo-audit.sh",
+  # Test conductor-ai's own release scripts (scripts/release/*) and the packaging of the base.
+  "tests/test-release-bump.sh",
+  "tests/test-release-finish.sh",
+  "tests/test-pipeline-base.sh",
+]
