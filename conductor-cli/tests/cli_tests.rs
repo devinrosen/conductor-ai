@@ -1519,7 +1519,10 @@ fn workflow_validate_json_flags_a_misnamed_reviewer() {
         .stdout
         .clone();
     let text = String::from_utf8_lossy(&out);
-    assert!(text.contains("\"fail\"") && text.contains("foo-check"), "{text}");
+    assert!(
+        text.contains("\"fail\"") && text.contains("foo-check"),
+        "{text}"
+    );
 }
 
 /// Add a second workflow file to a `setup_smoke_fixture` repo.

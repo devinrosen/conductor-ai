@@ -1302,8 +1302,8 @@ mod tests {
             let src = std::fs::read_to_string(&path).unwrap();
             defs.push(parse_workflow_str(&src, path.to_str().unwrap()).unwrap());
         }
-        let wft = std::fs::read_to_string(root.join("conductor-core/templates/review-pr.wft"))
-            .unwrap();
+        let wft =
+            std::fs::read_to_string(root.join("conductor-core/templates/review-pr.wft")).unwrap();
         let template = crate::workflow_template::parse_wft(&wft, "review-pr.wft").unwrap();
         defs.push(parse_workflow_str(&template.body, "review-pr.wft").unwrap());
         for def in &defs {
