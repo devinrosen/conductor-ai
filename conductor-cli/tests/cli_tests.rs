@@ -1460,6 +1460,71 @@ fn workflow_validate_input_requires_dry_run() {
         .stderr(predicate::str::contains("--dry-run"));
 }
 
+/// A repo whose `hook-reviewers` workflow calls a reviewer agent not named `review-*` (#3565).
+fn setup_misnamed_reviewer_fixture() -> tempfile::TempDir {
+    let dir = setup_smoke_fixture("  call some-agent\n");
+    let root = dir.path().join(".conductor");
+    std::fs::create_dir_all(root.join("schemas")).unwrap();
+    std::fs::write(
+        root.join("schemas").join("review-findings.yaml"),
+        "fields:\n  approved: boolean\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("agents").join("foo-check.md"),
+        "---\nrole: reviewer\n---\n\nReview.\n",
+    )
+    .unwrap();
+    add_smoke_workflow(
+        dir.path(),
+        "hook-reviewers",
+        "  call foo-check { output = \"review-findings\" }\n",
+    );
+    dir
+}
+
+#[test]
+fn workflow_validate_flags_a_misnamed_reviewer() {
+    let dir = setup_misnamed_reviewer_fixture();
+    conductor_cmd(dir.path())
+        .args([
+            "workflow",
+            "validate",
+            "hook-reviewers",
+            "--path",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("FAIL  hook-reviewers"))
+        .stdout(predicate::str::contains("foo-check"));
+}
+
+#[test]
+fn workflow_validate_json_flags_a_misnamed_reviewer() {
+    let dir = setup_misnamed_reviewer_fixture();
+    let out = conductor_cmd(dir.path())
+        .args([
+            "workflow",
+            "validate",
+            "hook-reviewers",
+            "--dry-run",
+            "--json",
+            "--path",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("\"fail\"") && text.contains("foo-check"),
+        "{text}"
+    );
+}
+
 /// Add a second workflow file to a `setup_smoke_fixture` repo.
 fn add_smoke_workflow(dir: &std::path::Path, name: &str, body: &str) {
     std::fs::write(
