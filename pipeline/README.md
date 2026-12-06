@@ -230,6 +230,12 @@ to directory = name with a warning, and with no list verify fails closed. conduc
 `conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
 and the `conductor-web` frontend build.
 
+A change to `verify.toml` or `pipeline.toml` counts as a pipeline change (#3578), because either
+can change how validate and the smokes run: `detect-workflow-changes.sh` reports
+`has_workflow_changes` (Workflow Validation and the Workflow Semantics reviewer run), and verify
+runs `conductor workflow validate`. Neither change runs smokes; those follow changed `.wf` and
+`.wft` files.
+
 The file is a strict TOML subset parsed in awk, because the scripts run on macOS's bash 3.2
 with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line,
 and the three tables above, with bare or quoted keys. A multi-line array, an inline table, a

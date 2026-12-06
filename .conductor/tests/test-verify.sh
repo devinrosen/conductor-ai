@@ -648,6 +648,27 @@ commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 
+case_begin "config: a verify.toml-only change runs validate and no smokes (#3578)"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/verify.toml "# changed
+${CONDUCTOR_AI_CONFIG:-}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "none" "$(smoke_status)" "smokes status"
+assert_eq "none" "$(check_status)" "pipeline script tests status"
+has_call "workflow validate --all" || fail "validate call: $(cat "$STUB_DIR/calls")"
+
+case_begin "config: a pipeline.toml-only change runs validate and no smokes (#3578)"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/pipeline.toml 'base = "0.24.1"' change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "none" "$(smoke_status)" "smokes status"
+assert_eq "none" "$(check_status)" "pipeline script tests status"
+has_call "workflow validate --all" || fail "validate call: $(cat "$STUB_DIR/calls")"
+
 case_begin "config: only the configured crates are checked, mapped by directory"
 REPO_CONFIG='crates = ["beta"]'
 new_repo "$PASSING"
