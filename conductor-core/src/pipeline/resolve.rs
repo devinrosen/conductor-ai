@@ -558,3 +558,69 @@ mod tests {
         assert_eq!(report.missing, ["workflows/a.wf"]);
     }
 }
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+
+    fn tree(pin: Option<&str>, files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
+        if let Some(v) = pin {
+            std::fs::write(
+                dir.path().join(".conductor/pipeline.toml"),
+                format!("base = \"{v}\"\n"),
+            )
+            .unwrap();
+        }
+        for (rel, content) in files {
+            let p = dir.path().join(".conductor").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_worktree_with_its_own_conductor_dir_ignores_the_checkouts_pin() {
+        let checkout = tree(Some("1.2.3"), &[]);
+        let wt = tree(None, &[("workflows/a.wf", "x")]);
+        assert_eq!(
+            RunPipeline::pinned_version(wt.path(), checkout.path()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_worktree_without_a_conductor_dir_still_reads_the_checkouts_pin() {
+        let checkout = tree(Some("1.2.3"), &[]);
+        let wt = tempfile::tempdir().unwrap();
+        assert_eq!(
+            RunPipeline::pinned_version(wt.path(), checkout.path()).unwrap(),
+            Some("1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn overrides_leave_out_files_only_the_checkout_has() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(
+            cache.path(),
+            "9.9.9",
+            &[("scripts/a.sh", "a"), ("scripts/b.sh", "b")],
+        );
+        let base = cache.path().join("9.9.9");
+        let checkout = tree(None, &[("scripts/a.sh", "stale"), ("scripts/b.sh", "stale")]);
+        let wt = tree(None, &[("scripts/b.sh", "mine")]);
+        assert_eq!(
+            overrides_of(&base, wt.path(), checkout.path()).unwrap(),
+            vec!["scripts/b.sh".to_string()]
+        );
+        // Without a `.conductor/` of its own, the checkout's files count.
+        let bare = tempfile::tempdir().unwrap();
+        assert_eq!(
+            overrides_of(&base, bare.path(), checkout.path()).unwrap(),
+            vec!["scripts/a.sh".to_string(), "scripts/b.sh".to_string()]
+        );
+    }
+}

@@ -1401,3 +1401,46 @@ Implement the plan written in PLAN.md.
         assert!(validate_agent_runtime(&def, &runtimes, None).is_ok());
     }
 }
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+
+    fn tree(agent_body: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let agents = dir.path().join(".conductor/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        if let Some(b) = agent_body {
+            std::fs::write(agents.join("a.md"), format!("---\nrole: actor\n---\n\n{b}\n")).unwrap();
+        }
+        dir
+    }
+
+    fn load(wt: &Path, checkout: &Path, base: &Path) -> Result<AgentDef> {
+        let fallback = FallbackRoots::new([base]).unwrap();
+        load_agent_layered(
+            wt.to_str().unwrap(),
+            checkout.to_str().unwrap(),
+            &AgentSpec::Name("a".into()),
+            None,
+            &[],
+            &fallback,
+        )
+    }
+
+    #[test]
+    fn the_base_copy_wins_over_a_stale_checkout_copy() {
+        let (checkout, wt, base) = (tree(Some("stale")), tree(None), tree(Some("base")));
+        let def = load(wt.path(), checkout.path(), base.path()).unwrap();
+        assert!(def.prompt.contains("base"), "got {:?}", def.prompt);
+    }
+
+    #[test]
+    fn a_worktree_without_a_conductor_dir_still_finds_the_checkouts_copy() {
+        let checkout = tree(Some("stale"));
+        let wt = tempfile::tempdir().unwrap();
+        let base = tree(Some("base"));
+        let def = load(wt.path(), checkout.path(), base.path()).unwrap();
+        assert!(def.prompt.contains("stale"), "got {:?}", def.prompt);
+    }
+}

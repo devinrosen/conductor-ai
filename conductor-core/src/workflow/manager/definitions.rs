@@ -301,3 +301,39 @@ pub fn list_defs_with_validation(
 
     Ok((valid_defs, invalid_entries))
 }
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+
+    const WF: &str = "workflow foo {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n call bar\n}\n";
+
+    fn tree_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor/workflows")).unwrap();
+        for (f, content) in files {
+            std::fs::write(dir.path().join(".conductor/workflows").join(f), content).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_worktree_that_deleted_a_workflow_gets_the_base_copy() {
+        // The checkout's copy is unparseable, so using it would fail the load.
+        let checkout = tree_with(&[("foo.wf", "not a workflow")]);
+        let wt = tree_with(&[]);
+        let base = tree_with(&[("foo.wf", WF)]);
+        let fallback = FallbackRoots::new([base.path()]).unwrap();
+        let (w, r) = effective_paths(wt.path().to_str().unwrap(), checkout.path().to_str().unwrap());
+        assert_eq!(r, w, "the worktree is the repo layer");
+        let layers = PipelineLayers::new(Path::new(w), Path::new(r), &fallback);
+        let def = load_layered(&layers, "foo").expect("resolves from the base, not the checkout");
+        assert_eq!(def.name, "foo");
+    }
+
+    #[test]
+    fn an_empty_worktree_path_still_means_the_repo() {
+        assert_eq!(effective_paths("", "/r"), ("/r", "/r"));
+        assert_eq!(effective_paths("/w", ""), ("/w", "/w"));
+    }
+}

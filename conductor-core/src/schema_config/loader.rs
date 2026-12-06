@@ -364,3 +364,46 @@ fn parse_type_str(s: &str) -> Result<FieldType> {
         )))
     }
 }
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+    use crate::schema_config::types::SchemaRef;
+
+    fn tree(field: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let schemas = dir.path().join(".conductor/schemas");
+        fs::create_dir_all(&schemas).unwrap();
+        if let Some(f) = field {
+            fs::write(schemas.join("s.yaml"), format!("fields:\n  {f}: string\n")).unwrap();
+        }
+        dir
+    }
+
+    fn load(wt: &Path, checkout: &Path, base: &Path) -> Result<OutputSchema> {
+        let fallback = FallbackRoots::new([base]).unwrap();
+        load_schema_layered(
+            wt.to_str().unwrap(),
+            checkout.to_str().unwrap(),
+            &SchemaRef::Name("s".into()),
+            None,
+            &fallback,
+        )
+    }
+
+    #[test]
+    fn the_base_copy_wins_over_a_stale_checkout_copy() {
+        let (checkout, wt, base) = (tree(Some("stale")), tree(None), tree(Some("fresh")));
+        let schema = load(wt.path(), checkout.path(), base.path()).unwrap();
+        assert_eq!(schema.fields[0].name, "fresh");
+    }
+
+    #[test]
+    fn a_worktree_without_a_conductor_dir_still_finds_the_checkouts_copy() {
+        let checkout = tree(Some("stale"));
+        let wt = tempfile::tempdir().unwrap();
+        let base = tree(Some("fresh"));
+        let schema = load(wt.path(), checkout.path(), base.path()).unwrap();
+        assert_eq!(schema.fields[0].name, "stale");
+    }
+}

@@ -280,3 +280,47 @@ mod tests {
         assert!(ctx.shutdown().is_some());
     }
 }
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+    use runkon_flow::lookup::PipelineLayers;
+
+    fn tree(script: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor/scripts")).unwrap();
+        if let Some(s) = script {
+            std::fs::write(dir.path().join(".conductor/scripts").join(s), "#!/bin/sh\n").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_script_deleted_in_the_worktree_resolves_to_the_base_copy() {
+        let checkout = tree(Some("x.sh"));
+        let wt = tree(None);
+        let base = tree(Some("x.sh"));
+        let ctx = WorktreeRunContext::new(
+            wt.path(),
+            checkout.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            "r",
+            "wf",
+            None,
+            None,
+        )
+        .with_fallback_roots(FallbackRoots::new([base.path()]).unwrap());
+        // REPO_PATH stays the registered checkout.
+        assert_eq!(
+            ctx.get(keys::REPO_PATH).as_deref(),
+            checkout.path().to_str()
+        );
+        assert_eq!(ctx.repo_path(), wt.path());
+        let layers = PipelineLayers::new(ctx.working_dir(), ctx.repo_path(), ctx.fallback_roots());
+        let roots: Vec<_> = layers.roots().into_iter().map(|(p, _)| p).collect();
+        assert!(!roots.iter().any(|p| p == checkout.path()));
+        assert!(roots.iter().any(|p| p == &base.path().canonicalize().unwrap() || p == base.path()));
+    }
+}

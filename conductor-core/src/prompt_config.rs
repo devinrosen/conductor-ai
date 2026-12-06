@@ -659,3 +659,49 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+
+    fn tree(body: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let prompts = dir.path().join(".conductor/prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        if let Some(b) = body {
+            std::fs::write(prompts.join("s.md"), b).unwrap();
+        }
+        dir
+    }
+
+    fn load(wt: &Path, checkout: &Path, base: &Path) -> Result<String> {
+        let fallback = FallbackRoots::new([base]).unwrap();
+        load_prompt_snippet_layered(
+            wt.to_str().unwrap(),
+            checkout.to_str().unwrap(),
+            &PromptSnippetRef::Name("s".into()),
+            None,
+            &fallback,
+        )
+    }
+
+    #[test]
+    fn the_base_copy_wins_over_a_stale_checkout_copy() {
+        let (checkout, wt, base) = (tree(Some("stale")), tree(None), tree(Some("base")));
+        assert_eq!(
+            load(wt.path(), checkout.path(), base.path()).unwrap().trim(),
+            "base"
+        );
+    }
+
+    #[test]
+    fn a_worktree_without_a_conductor_dir_still_finds_the_checkouts_copy() {
+        let checkout = tree(Some("stale"));
+        let wt = tempfile::tempdir().unwrap();
+        let base = tree(Some("base"));
+        assert_eq!(
+            load(wt.path(), checkout.path(), base.path()).unwrap().trim(),
+            "stale"
+        );
+    }
+}

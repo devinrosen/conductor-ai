@@ -217,6 +217,10 @@ fn parse_sections(body: &str) -> HashMap<String, String> {
 pub fn load_workflow_defs(worktree_path: &str, repo_path: &str) -> Result<Vec<WorkflowDef>> {
     let mut map: HashMap<String, WorkflowDef> = HashMap::new();
 
+    // A worktree with its own `.conductor/` is the repo layer: the checkout's copies are stale
+    // for its branch (#3568).
+    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
+
     // Load repo defs first (lower priority).
     if !repo_path.is_empty() {
         let repo_dir = Path::new(repo_path).join(".conductor").join("workflows");

@@ -546,4 +546,20 @@ mod tests {
     fn test_parse_frontmatter_no_closing() {
         assert!(parse_frontmatter("---\nyaml without closing").is_none());
     }
+
+    #[test]
+    fn worktree_with_its_own_conductor_dir_hides_the_checkouts_files() {
+        let checkout = TempDir::new().unwrap();
+        let wt = TempDir::new().unwrap();
+        fs::create_dir_all(checkout.path().join(".conductor/workflows")).unwrap();
+        fs::write(checkout.path().join(".conductor/workflows/foo.md"), "x").unwrap();
+        fs::create_dir_all(wt.path().join(".conductor/scripts")).unwrap();
+        let (w, c) = (wt.path().to_str().unwrap(), checkout.path().to_str().unwrap());
+        assert_eq!(resolve_conductor_subdir_for_file(w, c, "workflows", "foo.md"), None);
+        assert_eq!(resolve_conductor_subdir(w, c, "workflows"), None);
+        // Without a `.conductor/` in the worktree the checkout still answers.
+        let bare = TempDir::new().unwrap();
+        let b = bare.path().to_str().unwrap();
+        assert!(resolve_conductor_subdir_for_file(b, c, "workflows", "foo.md").is_some());
+    }
 }
