@@ -366,6 +366,38 @@ impl ConductorChildWorkflowRunner {
 }
 
 impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
+    /// Whether `workflow_name` resolves through the parent's layers (worktree, repo, pinned
+    /// base), the same lookup `execute_child` uses. Only a clean "not found" is `false`: a
+    /// hook file that fails to parse, or escapes its root, is an error that fails the step.
+    fn child_workflow_exists(
+        &self,
+        workflow_name: &str,
+        parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
+    ) -> runkon_flow::engine_error::Result<bool> {
+        let parent_working_dir = parent_ctx.run_ctx.working_dir_str();
+        let parent_repo_path = parent_ctx
+            .run_ctx
+            .get(crate::workflow::engine_keys::REPO_PATH)
+            .unwrap_or_default();
+        let (layer_wd, layer_repo) = effective_paths(&parent_working_dir, &parent_repo_path);
+        let layers = runkon_flow::lookup::PipelineLayers::new(
+            std::path::Path::new(layer_wd),
+            std::path::Path::new(layer_repo),
+            parent_ctx.run_ctx.fallback_roots(),
+        );
+        match runkon_flow::dsl::load_workflow_layered(
+            &layers,
+            std::path::Path::new(".conductor/workflows"),
+            workflow_name,
+        ) {
+            Ok(_) => Ok(true),
+            Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_)) => Ok(false),
+            Err(e) => Err(EngineError::Workflow(format!(
+                "cannot check whether workflow '{workflow_name}' exists: {e}"
+            ))),
+        }
+    }
+
     fn execute_child(
         &self,
         workflow_name: &str,

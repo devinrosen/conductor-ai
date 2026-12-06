@@ -137,7 +137,7 @@ fn format_validation_result(
         warnings.push(w.message.to_string());
     }
 
-    let warning_section = if warnings.is_empty() {
+    let mut warning_section = if warnings.is_empty() {
         String::new()
     } else {
         let warning_list = warnings
@@ -147,6 +147,16 @@ fn format_validation_result(
             .join("\n");
         format!("\n\nWarnings:\n{warning_list}")
     };
+    // Non-blocking notes, such as an optional hook no layer fills (#3544).
+    if !entry.info.is_empty() {
+        let info_list = entry
+            .info
+            .iter()
+            .map(|n| format!("- {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        warning_section.push_str(&format!("\n\nInfo:\n{info_list}"));
+    }
 
     if errors.is_empty() {
         tool_ok(format!(
@@ -1314,6 +1324,7 @@ workflow wt-only-wf {
             name: "test-wf".to_string(),
             errors,
             warnings,
+            info: vec![],
         }
     }
 
@@ -1329,6 +1340,22 @@ workflow wt-only-wf {
         assert!(text.contains("status: PASS"), "got: {text}");
         assert!(text.contains("is valid"), "got: {text}");
         assert!(!text.contains("Warnings"), "got: {text}");
+    }
+
+    #[test]
+    fn test_format_validation_result_pass_lists_info() {
+        let mut entry = make_entry(vec![], vec![]);
+        entry.info = vec!["optional workflow 'hook-after-pr' not found; the call will be skipped"
+            .to_string()];
+        let result = format_validation_result("test-wf", &entry);
+        assert_eq!(result.is_error, Some(false));
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(text.contains("status: PASS"), "got: {text}");
+        assert!(text.contains("Info:"), "got: {text}");
+        assert!(text.contains("hook-after-pr"), "got: {text}");
     }
 
     #[test]

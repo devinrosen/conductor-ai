@@ -389,6 +389,9 @@ pub struct WorkflowValidationEntry {
     pub errors: Vec<ValidationError>,
     /// Non-blocking warnings (e.g. unknown bot names).
     pub warnings: Vec<BatchValidationWarning>,
+    /// Non-blocking notes, such as an optional hook that no layer fills (#3544). Never
+    /// fails validation.
+    pub info: Vec<String>,
 }
 
 /// Result of validating a batch of workflows.
@@ -414,15 +417,41 @@ impl BatchValidationResult {
 }
 
 /// Validation context over a validation-only registry.
-fn validation_context(
-    registry: &runkon_flow::traits::item_provider::ItemProviderRegistry,
-) -> ValidationContext<'_> {
+///
+/// `agent_exists` answers whether an optional `call <agent>` target exists (see
+/// [`validation_agent_exists`]); `None` skips the check and reports nothing.
+#[allow(clippy::type_complexity)]
+fn validation_context<'a>(
+    registry: &'a runkon_flow::traits::item_provider::ItemProviderRegistry,
+    agent_exists: Option<&'a dyn Fn(&str) -> std::result::Result<bool, String>>,
+) -> ValidationContext<'a> {
     ValidationContext {
         registry,
         valid_targets: CONDUCTOR_TARGETS,
-        // Optional pipeline hooks (#3544) fill this in with `find_agent`.
-        agent_exists: None,
+        agent_exists,
     }
+}
+
+/// Whether an agent named `name` exists in the worktree, the repo, the fallback roots or the
+/// plugin dirs, the lookup a run's optional `call` does. A clean miss is `Ok(false)`; an
+/// invalid name or a hit escaping its root is `Err`.
+fn validation_agent_exists(
+    wt_path: &str,
+    repo_path: &str,
+    fallback: &FallbackRoots,
+    plugin_dirs: &[String],
+    name: &str,
+) -> std::result::Result<bool, String> {
+    runkon_flow_executors::find_agent(
+        wt_path,
+        repo_path,
+        name,
+        None,
+        &super::runkon_bridge::conductor_config_dir(),
+        fallback,
+        plugin_dirs,
+    )
+    .map(|found| found.is_some())
 }
 
 /// The engine a run validates against, with its build error as a string. With `layers`
@@ -588,7 +617,10 @@ where
     // Build a validation-only registry and context once for the whole batch.
     // The engine is the one a run validates against, built once for the batch.
     let validation_registry = super::runkon_bridge::build_rk_validation_registry();
-    let validation_ctx = validation_context(&validation_registry);
+    let agent_exists = |name: &str| {
+        validation_agent_exists(wt_path, repo_path, &fallback, &all_plugin_dirs, name)
+    };
+    let validation_ctx = validation_context(&validation_registry, Some(&agent_exists));
     let validation_engine = validation_engine(Some((wt_path, &fallback)));
 
     let mut entries = Vec::new();
@@ -678,6 +710,7 @@ where
         for err in report.errors {
             wf_errors.push(err);
         }
+        let info = report.info;
         let mut warnings: Vec<BatchValidationWarning> = report
             .warnings
             .into_iter()
@@ -740,6 +773,7 @@ where
             name: wf_name.clone(),
             errors: wf_errors,
             warnings,
+            info,
         });
     }
 
@@ -785,7 +819,7 @@ pub fn validate_template_sources(
             .ok_or_else(|| WorkflowLoadError::NotFound(format!("workflow '{name}' not found")))
     };
     let registry = super::runkon_bridge::build_rk_validation_registry();
-    let ctx = validation_context(&registry);
+    let ctx = validation_context(&registry, None);
     let engine = validation_engine(None);
     let script_resolver = validation_script_resolver(wt_path, repo_path, &FallbackRoots::default());
 
@@ -808,6 +842,7 @@ pub fn validate_template_sources(
                     .into_iter()
                     .filter(|e| !e.message.starts_with("Sub-workflow '")),
             );
+            let info = report.info;
             let mut warnings: Vec<BatchValidationWarning> = report
                 .warnings
                 .into_iter()
@@ -823,6 +858,7 @@ pub fn validate_template_sources(
                 name: format!("template:{name}"),
                 errors,
                 warnings,
+                info,
             }
         })
         .collect();
@@ -846,6 +882,43 @@ mod tests {
     /// A loader that always fails — useful when we don't care about sub-workflows.
     fn failing_loader(name: &str) -> std::result::Result<WorkflowDef, String> {
         Err(format!("workflow '{name}' not found"))
+    }
+
+    /// An unfilled optional hook is a note, not an error; a broken hook file still is one.
+    #[test]
+    fn batch_unfilled_optional_workflow_is_info_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let wf = parse_wf(
+            r#"workflow hooked {
+                meta { trigger = "manual" targets = ["worktree"] }
+                call workflow hook-before-push { optional = true }
+            }"#,
+        );
+        let known_bots = HashSet::new();
+
+        let not_found = |name: &str| -> std::result::Result<WorkflowDef, WorkflowLoadError> {
+            Err(WorkflowLoadError::NotFound(format!("workflow '{name}' not found")))
+        };
+        let result =
+            validate_workflows_batch(&[wf.clone()], &[], path, path, &known_bots, &not_found);
+        let entry = &result.entries[0];
+        assert!(entry.errors.is_empty(), "{:?}", entry.errors);
+        assert!(
+            entry.info.iter().any(|n| n.contains("hook-before-push")),
+            "{:?}",
+            entry.info
+        );
+        assert_eq!(result.failed_count(), 0);
+
+        let invalid = |_: &str| -> std::result::Result<WorkflowDef, WorkflowLoadError> {
+            Err(WorkflowLoadError::Invalid("parse error".to_string()))
+        };
+        let result = validate_workflows_batch(&[wf], &[], path, path, &known_bots, &invalid);
+        assert!(
+            !result.entries[0].errors.is_empty(),
+            "a broken hook must be an error"
+        );
     }
 
     #[test]
@@ -1011,6 +1084,7 @@ mod tests {
                 name: "good".to_string(),
                 errors: vec![],
                 warnings: vec![],
+                info: vec![],
             }],
             parse_errors: vec![
                 "broken.wf: unexpected token".to_string(),

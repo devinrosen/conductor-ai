@@ -83,6 +83,7 @@ call implement { retries = 2  on_fail = diagnose  output = "task-plan"  with = [
 | `as = "<bot>"` | Run under a named GitHub App identity (`[github.apps.<name>]`); `GH_TOKEN` is injected |
 | `timeout = "5m"` | Cancel the step after this duration. A timeout returns `Cancelled(Timeout)`, which skips `retries` and `on_fail` and ends the whole run Cancelled |
 | `max_turns = N` | Host-enforced turn cap |
+| `optional = true` | Record the step `skipped`, instead of failing, when no agent file of that name exists in any layer (see [Optional calls](#optional-calls-and-hooks)) |
 | `require_output = bool` | Fail the step when the agent ends without a parseable FLOW_OUTPUT. Only matters for an agent **without** a schema (default `false`). A schema'd agent whose block is missing, invalid or fails validation fails the step whatever this says, after in-session correction attempts |
 
 - A schema-less agent that omits FLOW_OUTPUT records no markers and an empty context. That is not an error unless `require_output` is set. A schema'd agent that omits it, or prints an invalid or non-validating block, fails the step after correction attempts. Behind it: `executors/call.rs` and the executors crate's `output.rs` (`interpret_agent_output`) and `correction.rs`.
@@ -103,6 +104,31 @@ call workflow test-coverage { inputs { pr_url = "{{pr_url}}" } }
 - A gate inside a child blocks the parent, shown as a gate on the parent.
 - Depth limit is 5; a circular reference fails validation. Behind it: `executors/call_workflow.rs`.
 - The step's name is the child workflow's name. Two `call workflow review-pr` in one iteration collide (runkon/runkon#108, conductor #3118).
+- `optional = true` makes the call a hook point: see [Optional calls](#optional-calls-and-hooks).
+
+## Optional calls and hooks
+
+`call <agent> { optional = true }` and `call workflow <name> { optional = true }` (runkon 0.12) are the language's extension points. When the target exists in no layer (the worktree, the repo, then the pinned pipeline base), the step is recorded `skipped` and the run continues; when it exists, it runs like any other call, with its `retries`, `output` and the rest.
+
+- **Existence is checked when the step is reached**, and again on resume. A repo can add the hook file between a run and its resume.
+- **Only "not found" skips.** A hook file that exists but doesn't parse, escapes its root or fails validation fails the step. A present target is fully validated, so a broken hook can't hide behind `optional`.
+- `optional` is a parse error on any other construct (`script`, `gate`, `parallel` members that aren't calls, and so on).
+- Static validation (`conductor workflow validate`) lists a target no layer has as **info**, never an error: `optional workflow 'hook-after-pr' not found; the call will be skipped`. A misspelled hook name shows up there. Conductor answers the existence questions through the host hooks `ChildWorkflowRunner::child_workflow_exists` and `ActionExecutor::definition_exists`; a host that implements neither can't run an optional call (runkon's defaults error, which fails the step).
+- The skipped step's name is the target's name, as for any call, so `if hook-reviewers.<marker>` on a skipped hook never fires.
+
+### The pipeline base's hooks
+
+The base's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` call these optional workflows. The base ships none of them; a repo fills one by adding `.conductor/workflows/<hook>.wf`, which shadows nothing and needs no copy of the base workflow.
+
+| Hook | Where | Inputs |
+|---|---|---|
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and both push points of `quick-fix-pr`, after `lint-fix` and `fmt-fix`, just before the push | none; the child gets the host variables such as `{{feature_base_branch}}` |
+| `hook-after-pr` | end of `ticket-to-pr`'s success path, after `iterate-pr` (and the merge, with `auto_merge`) | none |
+| `hook-reviewers` | `review-pr`, after the base reviewers' `parallel` and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
+
+- A child doesn't see the parent's variables or step exports, only what `inputs` passes. A `hook-reviewers` workflow therefore declares all five inputs (`default = ""`), so the shared `review-diff-scope` prompt and its detect scripts can use them.
+- **Reviewer convention.** `aggregate-reviews.sh` treats every step named `review-*` as a reviewer, except `review-reply-check` and `review-aggregator`, plus `validate-workflows`. A reviewer a hook adds must be named `review-<something>` and emit the `review-findings` schema; its output is read from the parent's `prior_contexts`, where a child's step contexts appear under their own names. A step that isn't a reviewer must not be named `review-*` in `review-pr` or its hooks: its output would be read as a review, and an unreadable one blocks the PR. The aggregator names an unlisted reviewer from its step name (`review-db-migrations` is "DB Migrations") and labels its off-diff findings `enhancement`.
+- Put `retries` on the reviewer calls inside the hook, not on the hook call.
 
 ## script
 
@@ -221,7 +247,7 @@ do { output = "review-findings"  with = ["review-diff-scope"]  call review-secur
 Runs `call`s concurrently in the same worktree, so they must be read-only or touch disjoint files.
 
 ```
-parallel { output = "review-findings"  fail_fast = false  call review-security  call review-db-migrations { if = "detect-db-migrations.has_db_migrations" } }
+parallel { output = "review-findings"  fail_fast = false  call review-security  call review-test-coverage { if = "detect-file-types.has_code_changes" } }
 ```
 
 | Option | Meaning |

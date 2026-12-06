@@ -504,9 +504,10 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
     // conductor-core re-exports runkon_flow::dsl::WorkflowDef (currently the two types are
     // structurally identical but distinct Rust types — a From impl or re-export is required
     // before validate_workflows_batch can accept the runkon-flow resolver directly).
+    // The error keeps "not found" apart from "broken", so an unfilled optional hook is
+    // reported as info instead of an error (#3544).
     let loader = |name: &str| {
-        conductor_core::workflow::load_def_by_name(&wt_ref, &repo_ref, name)
-            .map_err(|e| e.to_string())
+        conductor_core::workflow::load_def_for_validation(&wt_ref, &repo_ref, name)
     };
     let result = conductor_core::workflow::validate_workflows_batch(
         &workflows,
@@ -552,6 +553,10 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
             for w in &entry.warnings {
                 println!("      ~ warning: {}", w.message);
             }
+            // Non-blocking notes, such as an optional hook no layer fills (#3544).
+            for note in &entry.info {
+                println!("      i info: {note}");
+            }
         }
         total += result.total();
         failed += result.failed_count();
@@ -589,7 +594,7 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
         }
         for wf in &workflows {
             let static_failure = static_failure_entry(&results[0], wf);
-            let report = if let Some(entry) = static_failure {
+            let mut report = if let Some(entry) = static_failure {
                 // Failed the static checks: no smoke.
                 if !json {
                     continue;
@@ -634,6 +639,7 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
                     /* skip_unfillable */ all,
                 )
             };
+            report.info = static_info(&results[0], wf);
             if report.status == SmokeStatus::Fail && static_failure.is_none() {
                 smoke_failed += 1;
             }
@@ -1854,6 +1860,8 @@ struct SmokeReport {
     run_id: Option<String>,
     stopped_at: Option<SmokeStopJson>,
     warnings: Vec<String>,
+    /// Non-blocking notes from static validation, such as optional hooks no layer fills.
+    info: Vec<String>,
     error: Option<String>,
     missing_inputs: Vec<String>,
     /// The human result line and the `SMOKE WARN` lines, exactly as printed
@@ -1885,6 +1893,7 @@ impl SmokeReport {
             run_id: None,
             stopped_at: None,
             warnings: Vec::new(),
+            info: Vec::new(),
             error: None,
             missing_inputs: Vec::new(),
             human_lines: Vec::new(),
@@ -1918,6 +1927,19 @@ fn static_failure_entry<'a>(
         .entries
         .iter()
         .find(|e| e.name == wf.name && !e.errors.is_empty())
+}
+
+/// The non-blocking static-validation notes of `wf` (empty when it has no entry).
+fn static_info(
+    result: &conductor_core::workflow::BatchValidationResult,
+    wf: &conductor_core::workflow::WorkflowDef,
+) -> Vec<String> {
+    result
+        .entries
+        .iter()
+        .find(|e| e.name == wf.name)
+        .map(|e| e.info.clone())
+        .unwrap_or_default()
 }
 
 /// Smoke-start one workflow and build its report.
