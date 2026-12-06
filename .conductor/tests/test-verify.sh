@@ -657,7 +657,7 @@ assert_exit 0
 assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
 assert_eq "none" "$(smoke_status)" "smokes status"
 assert_eq "none" "$(check_status)" "pipeline script tests status"
-has_call "workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
+has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 
 case_begin "config: a pipeline.toml-only change runs validate and no smokes (#3578)"
 new_repo "$PASSING"
@@ -667,7 +667,7 @@ assert_exit 0
 assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
 assert_eq "none" "$(smoke_status)" "smokes status"
 assert_eq "none" "$(check_status)" "pipeline script tests status"
-has_call "workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
+has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 
 case_begin "config: only the configured crates are checked, mapped by directory"
 REPO_CONFIG='crates = ["beta"]'
