@@ -15,7 +15,9 @@ use crate::workflow::engine_keys as keys;
 /// allocating a full HashMap per call.
 pub(crate) struct WorktreeRunContext {
     working_dir: PathBuf,
-    repo_path: PathBuf,
+    /// The repo layer pipeline lookups search (`RunContext::repo_path`); the worktree itself
+    /// when it has its own `.conductor/`. The `REPO_PATH` variable stays the registered repo.
+    lookup_repo: PathBuf,
     fallback: FallbackRoots,
     injected: HashMap<&'static str, String>,
     run_id: String,
@@ -38,6 +40,9 @@ impl WorktreeRunContext {
         shutdown: Option<Arc<AtomicBool>>,
     ) -> Self {
         let repo_path: String = repo_path.into();
+        let working_dir: PathBuf = working_dir.into();
+        let lookup_repo =
+            crate::pipeline::lookup_repo_root(&working_dir, Path::new(&repo_path)).to_path_buf();
         let mut injected = HashMap::new();
         injected.insert(keys::REPO_PATH, repo_path.clone());
         if let Some(id) = worktree_id {
@@ -50,8 +55,8 @@ impl WorktreeRunContext {
             injected.insert(keys::REPO_ID, id);
         }
         Self {
-            working_dir: working_dir.into(),
-            repo_path: PathBuf::from(repo_path),
+            working_dir,
+            lookup_repo,
             fallback: FallbackRoots::default(),
             injected,
             run_id: run_id.into(),
@@ -99,7 +104,7 @@ impl RunContext for WorktreeRunContext {
     }
 
     fn repo_path(&self) -> &Path {
-        &self.repo_path
+        &self.lookup_repo
     }
 
     fn fallback_roots(&self) -> &FallbackRoots {
@@ -273,5 +278,51 @@ mod tests {
             Some(Arc::clone(&flag)),
         );
         assert!(ctx.shutdown().is_some());
+    }
+}
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+    use runkon_flow::lookup::PipelineLayers;
+
+    fn tree(script: Option<&str>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor/scripts")).unwrap();
+        if let Some(s) = script {
+            std::fs::write(dir.path().join(".conductor/scripts").join(s), "#!/bin/sh\n").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_script_deleted_in_the_worktree_resolves_to_the_base_copy() {
+        let checkout = tree(Some("x.sh"));
+        let wt = tree(None);
+        let base = tree(Some("x.sh"));
+        let ctx = WorktreeRunContext::new(
+            wt.path(),
+            checkout.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            "r",
+            "wf",
+            None,
+            None,
+        )
+        .with_fallback_roots(FallbackRoots::new([base.path()]).unwrap());
+        // REPO_PATH stays the registered checkout.
+        assert_eq!(
+            ctx.get(keys::REPO_PATH).as_deref(),
+            checkout.path().to_str()
+        );
+        assert_eq!(ctx.repo_path(), wt.path());
+        let layers = PipelineLayers::new(ctx.working_dir(), ctx.repo_path(), ctx.fallback_roots());
+        let roots: Vec<_> = layers.roots().into_iter().map(|(p, _)| p).collect();
+        assert!(!roots.iter().any(|p| p == checkout.path()));
+        assert!(roots
+            .iter()
+            .any(|p| p == &base.path().canonicalize().unwrap() || p == base.path()));
     }
 }

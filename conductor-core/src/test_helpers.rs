@@ -771,3 +771,38 @@ pub fn write_fixture(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, content).unwrap();
 }
+
+/// The worktree repo-layer scenarios (#3568), shared by every artifact loader. `write` puts
+/// one artifact whose content is the given marker under `<root>/.conductor/<subdir>`, and
+/// `load(worktree, checkout, base)` returns the marker of the copy a lookup finds.
+///
+/// A worktree with its own `.conductor/` but no copy falls through to the base, past a stale
+/// checkout copy; one without `.conductor/` still finds the checkout's copy.
+pub fn assert_worktree_layer_order(
+    subdir: &str,
+    write: impl Fn(&Path, &str),
+    load: impl Fn(&Path, &Path, &Path) -> String,
+) {
+    let tree = |marker: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor").join(subdir)).unwrap();
+        if let Some(m) = marker {
+            write(dir.path(), m);
+        }
+        dir
+    };
+
+    let (checkout, wt, base) = (tree(Some("stale")), tree(None), tree(Some("base")));
+    assert_eq!(
+        load(wt.path(), checkout.path(), base.path()),
+        "base",
+        "the base copy must win over a stale checkout copy"
+    );
+
+    let bare_wt = tempfile::tempdir().unwrap();
+    assert_eq!(
+        load(bare_wt.path(), checkout.path(), base.path()),
+        "stale",
+        "a worktree without .conductor/ still finds the checkout's copy"
+    );
+}

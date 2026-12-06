@@ -88,9 +88,11 @@ pub fn load_schema_layered(
         super::types::SchemaRef::Name(name) => {
             load_schema_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
-        super::types::SchemaRef::Path(rel_path) => {
-            load_schema_by_path_layered(repo_path, rel_path, fallback)
-        }
+        super::types::SchemaRef::Path(rel_path) => load_schema_by_path_layered(
+            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
+            rel_path,
+            fallback,
+        ),
     }
 }
 
@@ -214,7 +216,7 @@ pub(super) fn find_schema_path(
     subdir: &Path,
     filename: &str,
 ) -> Result<Option<PathBuf>> {
-    PipelineLayers::new(Path::new(worktree_path), Path::new(repo_path), fallback)
+    crate::pipeline::worktree_layers(Path::new(worktree_path), Path::new(repo_path), fallback)
         .find_first(&[subdir.to_path_buf()], filename, "Schema")
         .map(|hit| hit.map(|h| h.canonical))
         .map_err(ConductorError::Schema)
@@ -357,5 +359,37 @@ fn parse_type_str(s: &str) -> Result<FieldType> {
         Err(ConductorError::Schema(format!(
             "Unknown field type: '{s}'. Expected one of: string, number, boolean, enum(...), array, object"
         )))
+    }
+}
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+    use crate::schema_config::types::SchemaRef;
+
+    #[test]
+    fn worktree_repo_layer_order() {
+        crate::test_helpers::assert_worktree_layer_order(
+            "schemas",
+            |root, marker| {
+                fs::write(
+                    root.join(".conductor/schemas/s.yaml"),
+                    format!("fields:\n  {marker}: string\n"),
+                )
+                .unwrap();
+            },
+            |wt, checkout, base| {
+                let fallback = FallbackRoots::new([base]).unwrap();
+                let schema = load_schema_layered(
+                    wt.to_str().unwrap(),
+                    checkout.to_str().unwrap(),
+                    &SchemaRef::Name("s".into()),
+                    None,
+                    &fallback,
+                )
+                .unwrap();
+                schema.fields[0].name.clone()
+            },
+        );
     }
 }
