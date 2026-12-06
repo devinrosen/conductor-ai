@@ -262,6 +262,7 @@ mod config_dir_tests {
                 "x",
                 Some("wf"),
                 &conductor_config_dir(),
+                &runkon_flow::lookup::FallbackRoots::default(),
                 &[],
                 None,
             )
@@ -293,6 +294,7 @@ mod config_dir_tests {
             &["s".to_string()],
             Some("wf"),
             &conductor_config_dir(),
+            &runkon_flow::lookup::FallbackRoots::default(),
         )
         .unwrap();
         assert!(out.contains("repo-snippet"));
@@ -303,6 +305,7 @@ mod config_dir_tests {
             &["s".to_string()],
             Some("wf"),
             &conductor_config_dir(),
+            &runkon_flow::lookup::FallbackRoots::default(),
         )
         .unwrap();
         assert!(out.contains("wt-snippet"));

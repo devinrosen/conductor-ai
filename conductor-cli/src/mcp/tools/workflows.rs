@@ -39,7 +39,7 @@ fn load_run_workflow_def(
     repo_path: &str,
     workflow_name: &str,
 ) -> Result<conductor_core::workflow::WorkflowDef, CallToolResult> {
-    conductor_core::workflow::load_def_by_name(working_dir, repo_path, workflow_name)
+    conductor_core::workflow::load_def_for_run(working_dir, repo_path, workflow_name)
         .map_err(|e| tool_err(format!("Failed to load workflow '{workflow_name}': {e}")))
 }
 
@@ -105,7 +105,7 @@ pub(super) fn tool_validate_workflow(
     let repo_path = repo.local_path.clone();
 
     let workflow =
-        match conductor_core::workflow::load_def_by_name(&wt_path, &repo_path, workflow_name) {
+        match conductor_core::workflow::load_def_for_run(&wt_path, &repo_path, workflow_name) {
             Ok(w) => w,
             Err(e) => return tool_err(e),
         };
@@ -923,7 +923,8 @@ workflow deploy {
         )
         .expect("load");
         assert!(
-            def.source_path.starts_with(wt.path().to_str().unwrap()),
+            def.source_path
+                .starts_with(wt.path().canonicalize().unwrap().to_str().unwrap()),
             "expected the worktree's copy, got {}",
             def.source_path
         );
@@ -939,7 +940,9 @@ workflow deploy {
             "deploy",
         )
         .expect("a workflow that exists only in the worktree must load");
-        assert!(def.source_path.starts_with(wt.path().to_str().unwrap()));
+        assert!(def
+            .source_path
+            .starts_with(wt.path().canonicalize().unwrap().to_str().unwrap()));
     }
 
     #[test]
@@ -952,7 +955,9 @@ workflow deploy {
             "deploy",
         )
         .expect("load");
-        assert!(def.source_path.starts_with(repo.path().to_str().unwrap()));
+        assert!(def
+            .source_path
+            .starts_with(repo.path().canonicalize().unwrap().to_str().unwrap()));
     }
 
     #[test]

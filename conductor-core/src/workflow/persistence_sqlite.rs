@@ -75,6 +75,7 @@ mod tests {
                 position: 0,
                 iteration: 0,
                 retry_count: None,
+                generation: 0,
             })
             .unwrap();
         p.approve_gate(&step_id, "human", Some("looks good"), None)
@@ -97,6 +98,7 @@ mod tests {
                 position: 0,
                 iteration: 0,
                 retry_count: None,
+                generation: 0,
             })
             .unwrap();
         p.reject_gate(&step_id, "human", Some("needs work"))
@@ -208,6 +210,7 @@ mod tests {
                 position: 0,
                 iteration: 0,
                 retry_count: None,
+                generation: 0,
             })
             .unwrap();
 
@@ -259,6 +262,7 @@ mod tests {
                 position: 0,
                 iteration: 0,
                 retry_count: None,
+                generation: 0,
             })
             .unwrap();
 
@@ -288,6 +292,7 @@ mod tests {
                 position: 0,
                 iteration: 0,
                 retry_count: None,
+                generation: 0,
             })
             .unwrap();
 

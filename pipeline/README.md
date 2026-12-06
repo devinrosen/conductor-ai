@@ -55,9 +55,43 @@ The checksum comes from the same release as the tarball, so it guards against co
 mismatched downloads, not against a compromised release. The trust root is GitHub's TLS and
 the `v*` tag ruleset.
 
+## Layered resolution
+
+A run in a repo that pins a base looks each workflow (including `call workflow` children),
+script, agent, prompt snippet and schema up in this order, first match wins:
+
+1. the run's worktree,
+2. the repo checkout,
+3. the pinned base's cache (`~/.conductor/pipeline-base/<version>/`, laid out as `.conductor/...`).
+
+A repo file shadows a base file with the same path, so a repo with only `pipeline.toml` runs
+the base as is, and one extra file overrides one base file. `conductor pipeline drift` lists
+the overrides, and no longer counts base files the repo doesn't copy as drift ("from base").
+A hit in the base must stay inside the base (symlinks included). A repo without a pin
+behaves as before.
+
+- **Fetch on first use.** A run start, `conductor workflow run` and `conductor workflow
+  validate` (including `--dry-run`) fetch the pinned version if it isn't cached. Listings
+  (TUI, web, `workflow list`) read the cache only, never download, and skip the base's
+  workflows with a warning when the pin isn't cached.
+- **One resolution per run.** The run resolves its base once at start and records the base
+  version, the base tarball's SHA-256 and the repo files shadowing base files on its
+  `workflow_runs` row (`conductor workflow run-show` prints them).
+- **Children and resumes use the recorded version.** A child run inherits its parent's base
+  (a child retargeted to another repo resolves that repo's own pin); a resume rebuilds the
+  roots from the row and never re-reads `pipeline.toml`, so editing the pin mid-run changes
+  nothing for the run. A resume fetches the same version again if the cache was deleted and
+  refuses a cached base whose checksum differs from the recorded one.
+- **Scripts from the base** run with the worktree as their working directory: a script must
+  find its siblings with `$(dirname "$0")`.
+- **Not frozen.** The worktree and repo layers are still read live at each step, so an edit
+  to `.conductor/` that a step makes (an `implement` step editing a script) affects later
+  steps. Only the base layer is fixed for the run. Freezing the rest is what #3145 keeps.
+
 ## Known gaps
 
-Nothing resolves from the base yet: layered resolution is 3/4. The base copies of
-`ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` still call excluded files
-(`schema-diagram.sh`, `review-db-migrations`); workflow extension points (4/4) make them
-self-contained.
+The base copies of `ticket-to-pr`, `iterate-pr` and `quick-fix-pr` call `schema-diagram.sh`
+and `review-pr` calls the `review-db-migrations` agent, both excluded from the base. A repo
+with only `pipeline.toml` therefore fails the static checks of exactly those workflows until
+the workflow extension points (4/4, #3544) replace the steps with hooks. Until then such a
+repo adds the two conductor-specific files itself.

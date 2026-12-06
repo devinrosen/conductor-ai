@@ -1,0 +1,331 @@
+//! Layered pipeline resolution (#3543): a run looks workflows, scripts, agents, snippets and
+//! schemas up in the worktree, the repo, then the pinned base's cache; records the base on its
+//! row; and keeps it for children and resumes whatever `pipeline.toml` says later.
+//!
+//! Every test pins its own base version (the cache lives under the test binary's
+//! `CONDUCTOR_HOME`, shared by the tests of the binary) and installs a fixture base into it, so
+//! nothing touches the network.
+
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+use crate::pipeline::resolve::install_fixture_base;
+use crate::pipeline::{base_cache_root, FetchPolicy, RunPipeline};
+use crate::workflow::{smoke_run_workflow, SmokeResult};
+
+struct Env {
+    _tmp: tempfile::NamedTempFile,
+    db_path: std::path::PathBuf,
+    ws: tempfile::TempDir,
+}
+
+/// A repo whose `.conductor/` holds nothing but the pin.
+fn env(version: &str) -> Env {
+    let (tmp, db_path) = make_standalone_db();
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join(".conductor")).unwrap();
+    set_pin(&ws, version);
+    Env {
+        _tmp: tmp,
+        db_path,
+        ws,
+    }
+}
+
+fn set_pin(ws: &tempfile::TempDir, version: &str) {
+    std::fs::write(
+        ws.path().join(".conductor/pipeline.toml"),
+        format!("base = \"{version}\"\n"),
+    )
+    .unwrap();
+}
+
+fn write_repo_file(ws: &tempfile::TempDir, rel: &str, content: &str) {
+    let path = ws.path().join(".conductor").join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, content).unwrap();
+    if rel.starts_with("scripts/") {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+const OK_SCRIPT: &str = "#!/bin/sh\necho '<<<FLOW_OUTPUT>>>'\n\
+    echo '{\"markers\": [], \"context\": \"ok\"}'\necho '<<<END_FLOW_OUTPUT>>>'\n";
+
+fn wf(name: &str, body: &str) -> String {
+    format!(
+        "workflow {name} {{\n meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n{body}\n}}\n"
+    )
+}
+
+/// A base whose workflow, child workflow, script, agent, snippet and schema exist only there.
+fn install_full_base(version: &str) -> String {
+    install_fixture_base(
+        &base_cache_root(),
+        version,
+        &[
+            (
+                "workflows/base-parent.wf",
+                &wf("base-parent", " call workflow base-child"),
+            ),
+            (
+                "workflows/base-child.wf",
+                &wf(
+                    "base-child",
+                    " script prep { run = \".conductor/scripts/base-script.sh\" }\n \
+                     call base-agent { output = \"base-schema\" with = [\"base-snippet\"] }",
+                ),
+            ),
+            ("scripts/base-script.sh", OK_SCRIPT),
+            (
+                "agents/base-agent.md",
+                "---\nrole: actor\n---\n\nbase version\n",
+            ),
+            ("prompts/base-snippet.md", "A base snippet.\n"),
+            ("schemas/base-schema.yaml", "fields:\n  summary: string\n"),
+        ],
+    )
+}
+
+fn params(e: &Env, def: runkon_flow::dsl::WorkflowDef) -> WorkflowExecStandalone {
+    let ws = e.ws.path().to_str().unwrap().to_string();
+    WorkflowExecStandalone {
+        db_path: Some(e.db_path.clone()),
+        ..WorkflowExecStandalone::new(
+            Config::default(),
+            def,
+            ws.clone(),
+            ws,
+            WorkflowExecConfig::default(),
+        )
+    }
+}
+
+fn load(e: &Env, name: &str) -> runkon_flow::dsl::WorkflowDef {
+    let ws = e.ws.path().to_str().unwrap();
+    crate::workflow::load_def_by_name(ws, ws, name).expect("workflow loads from the layers")
+}
+
+/// The recorded pipeline of the (single) run of a workflow.
+fn recorded(e: &Env, workflow: &str) -> Option<crate::workflow::RecordedPipeline> {
+    let conn = crate::db::open_database(&e.db_path).unwrap();
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM workflow_runs WHERE workflow_name = ?1",
+            [workflow],
+            |r| r.get(0),
+        )
+        .unwrap();
+    crate::workflow::get_workflow_run_pipeline(&conn, &id).unwrap()
+}
+
+#[test]
+fn a_repo_with_only_the_pin_runs_a_base_only_pipeline_and_records_the_base() {
+    let version = "7.0.1";
+    let sha = install_full_base(version);
+    let e = env(version);
+
+    // The top-level workflow itself comes from the base.
+    let def = load(&e, "base-parent");
+    let outcome = smoke_run_workflow(params(&e, def));
+    let SmokeResult::Passed {
+        stopped_at: Some(point),
+    } = &outcome.result
+    else {
+        panic!(
+            "expected a pass at the child's agent, got {:?}",
+            outcome.result
+        );
+    };
+    // The child workflow, its script, agent, snippet and schema all resolved from the base.
+    assert_eq!(point.workflow, "base-child");
+    assert_eq!(point.step, "base-agent");
+
+    for name in ["base-parent", "base-child"] {
+        let rec = recorded(&e, name).unwrap_or_else(|| panic!("{name} recorded no base"));
+        assert_eq!(rec.base_version, version, "{name}");
+        assert_eq!(rec.base_sha256, sha, "{name}");
+        assert!(rec.overrides.is_empty(), "{name}: {:?}", rec.overrides);
+    }
+}
+
+#[test]
+fn a_repo_file_shadows_the_base_file_and_is_recorded_as_an_override() {
+    let version = "7.0.2";
+    install_full_base(version);
+    let e = env(version);
+    write_repo_file(
+        &e.ws,
+        "agents/base-agent.md",
+        "---\nrole: actor\n---\n\nrepo version\n",
+    );
+
+    let ws = e.ws.path().to_str().unwrap();
+    let agent = crate::agent_config::load_agent(
+        ws,
+        ws,
+        &crate::agent_config::AgentSpec::Name("base-agent".into()),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(agent.prompt.contains("repo version"), "{}", agent.prompt);
+
+    let outcome = smoke_run_workflow(params(&e, load(&e, "base-parent")));
+    assert!(
+        matches!(outcome.result, SmokeResult::Passed { .. }),
+        "{:?}",
+        outcome.result
+    );
+    let rec = recorded(&e, "base-parent").unwrap();
+    assert_eq!(rec.overrides, vec!["agents/base-agent.md".to_string()]);
+
+    // Without the repo copy the base's agent is the one found.
+    std::fs::remove_file(e.ws.path().join(".conductor/agents/base-agent.md")).unwrap();
+    let agent = crate::agent_config::load_agent(
+        ws,
+        ws,
+        &crate::agent_config::AgentSpec::Name("base-agent".into()),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(agent.prompt.contains("base version"), "{}", agent.prompt);
+}
+
+#[test]
+fn a_recorded_pipeline_rebuilds_the_same_version_after_the_pin_moves() {
+    let (v1, v2) = ("7.0.3", "7.0.4");
+    let sha1 = install_full_base(v1);
+    install_full_base(v2);
+    let e = env(v1);
+
+    let outcome = smoke_run_workflow(params(&e, load(&e, "base-parent")));
+    assert!(matches!(outcome.result, SmokeResult::Passed { .. }));
+    let rec = recorded(&e, "base-parent").unwrap();
+    assert_eq!(rec.base_version, v1);
+
+    // The pin moves to a second cached version.
+    set_pin(&e.ws, v2);
+    let now = RunPipeline::resolve(e.ws.path(), e.ws.path(), FetchPolicy::CacheOnly).unwrap();
+    assert_eq!(now.base_version(), Some(v2));
+
+    // What a child run or a resume rebuilds from the row is still the first version.
+    let rebuilt = RunPipeline::from_recorded(
+        Some(&rec.base_version),
+        Some(&rec.base_sha256),
+        e.ws.path(),
+        e.ws.path(),
+        FetchPolicy::CacheOnly,
+    )
+    .unwrap();
+    assert_eq!(rebuilt.base_version(), Some(v1));
+    assert_eq!(rebuilt.base_sha256(), Some(sha1.as_str()));
+}
+
+/// The #3145 slice this ticket covers: a step that rewrites `pipeline.toml` partway through a
+/// run changes neither the base the child workflow resolves from nor the version it records.
+#[test]
+fn a_step_editing_the_pin_mid_run_changes_nothing_for_the_rest_of_the_run() {
+    let (v1, v2) = ("7.0.5", "7.0.6");
+    // The first base has the leaf workflow and script; the second has neither.
+    install_fixture_base(
+        &base_cache_root(),
+        v1,
+        &[
+            (
+                "workflows/leaf.wf",
+                &wf(
+                    "leaf",
+                    " script leaf { run = \".conductor/scripts/leaf.sh\" }",
+                ),
+            ),
+            ("scripts/leaf.sh", OK_SCRIPT),
+        ],
+    );
+    install_fixture_base(&base_cache_root(), v2, &[("scripts/other.sh", OK_SCRIPT)]);
+    let e = env(v1);
+
+    let rewrite = e.ws.path().join("rewrite-pin.sh");
+    std::fs::write(
+        &rewrite,
+        format!(
+            "#!/bin/sh\nprintf 'base = \"{v2}\"\\n' > '{}/.conductor/pipeline.toml'\n{}",
+            e.ws.path().display(),
+            OK_SCRIPT.trim_start_matches("#!/bin/sh\n"),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&rewrite, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "mid-run",
+            &format!(
+                " script rewrite {{ run = \"{}\" }}\n call workflow leaf",
+                rewrite.display()
+            ),
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
+        .expect("the run completes from the base it started with");
+    assert!(result.all_succeeded);
+
+    let pin = std::fs::read_to_string(e.ws.path().join(".conductor/pipeline.toml")).unwrap();
+    assert!(pin.contains(v2), "the step really did move the pin: {pin}");
+    for name in ["mid-run", "leaf"] {
+        let rec = recorded(&e, name).unwrap_or_else(|| panic!("{name} recorded no base"));
+        assert_eq!(rec.base_version, v1, "{name}");
+    }
+}
+
+#[test]
+fn validation_resolves_a_base_only_workflow_and_reports_a_missing_child() {
+    let version = "7.0.7";
+    install_full_base(version);
+    let e = env(version);
+    let ws = e.ws.path().to_str().unwrap();
+    let bots = std::collections::HashSet::new();
+
+    let entry = crate::workflow::validate_single(ws, ws, &load(&e, "base-parent"), &bots);
+    assert!(entry.errors.is_empty(), "{:?}", entry.errors);
+
+    let orphan = runkon_flow::dsl::parse_workflow_str(
+        &wf("orphan", " call workflow no-such-child"),
+        "<test>",
+    )
+    .unwrap();
+    let entry = crate::workflow::validate_single(ws, ws, &orphan, &bots);
+    assert!(
+        entry
+            .errors
+            .iter()
+            .any(|e| e.message.contains("no-such-child")),
+        "{:?}",
+        entry.errors
+    );
+}
+
+#[test]
+fn listing_reads_the_base_from_the_cache_and_never_downloads() {
+    let version = "7.0.8";
+    install_full_base(version);
+    let e = env(version);
+    let ws = e.ws.path().to_str().unwrap();
+    let (defs, _) = crate::workflow::list_defs(ws, ws).unwrap();
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"base-parent"), "{names:?}");
+
+    // An uncached pin lists only the repo's own workflows, with no error and no network.
+    set_pin(&e.ws, "7.0.99");
+    write_repo_file(
+        &e.ws,
+        "workflows/mine.wf",
+        &wf("mine", " script s { run = \"x\" }"),
+    );
+    let (defs, _) = crate::workflow::list_defs(ws, ws).unwrap();
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["mine"]);
+}

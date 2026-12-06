@@ -209,6 +209,7 @@ impl RkActionExecutorAdapter {
             &params.name,
             Some(ctx.workflow_name()),
             &config_dir,
+            ctx.fallback_roots(),
             &params.plugin_dirs,
             self.config.general.default_runtime.as_deref(),
         )
@@ -244,6 +245,7 @@ impl RkActionExecutorAdapter {
             default_runtime: self.config.general.default_runtime.clone(),
             runtime_override,
             config_dir: config_dir.clone(),
+            fallback_roots: ctx.fallback_roots().clone(),
         };
         let schema_arc = params
             .extensions

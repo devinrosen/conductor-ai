@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (98 migrations)
+%% Entity-relationship diagram for conductor.db (99 migrations)
 erDiagram
 
     _conductor_meta {
@@ -296,6 +296,9 @@ erDiagram
         text resume_after
         int resume_waiter_pid
         int usage_limit_resumes
+        text pipeline_base_version
+        text pipeline_base_sha256
+        text pipeline_overrides
     }
 
     worktrees {

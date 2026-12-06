@@ -431,8 +431,8 @@ fn test_check_schemas_invalid_schema_name_returns_invalid_not_missing() {
         &["../etc/passwd".to_string()],
         None,
     );
-    // "../etc/passwd" contains '/' so it is treated as a SchemaRef::Path — missing file
-    // but a pure ".." name (no slash) is SchemaRef::Name and should be Invalid
+    // "../etc/passwd" contains '/' so it is treated as a SchemaRef::Path, whose `..`
+    // component is rejected; a pure ".." name (no slash) is SchemaRef::Name and is Invalid too
     let issues2 = check_schemas(
         worktree.path().to_str().unwrap(),
         repo.path().to_str().unwrap(),
@@ -442,9 +442,9 @@ fn test_check_schemas_invalid_schema_name_returns_invalid_not_missing() {
     assert_eq!(issues2.len(), 1);
     assert!(matches!(&issues2[0], SchemaIssue::Invalid { name, error }
         if name == ".." && error.contains("invalid characters")));
-    // The path variant should be Missing (file not found), not Invalid
     assert_eq!(issues.len(), 1);
-    assert!(matches!(&issues[0], SchemaIssue::Missing(_)));
+    assert!(matches!(&issues[0], SchemaIssue::Invalid { error, .. }
+        if error.contains("escapes the base directory")));
 }
 
 #[test]
