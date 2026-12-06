@@ -124,7 +124,7 @@ fn an_unfilled_hook_is_skipped_and_the_run_succeeds() {
 
     let steps = steps_of(&e, "parent");
     assert_eq!(
-        status_of(&steps, "hook-before-push"),
+        status_of(&steps, "workflow:hook-before-push"),
         Some(WorkflowStepStatus::Skipped),
         "{steps:?}"
     );
@@ -238,7 +238,7 @@ fn an_invalid_hook_file_fails_the_step_instead_of_skipping_it() {
     }
     let steps = steps_of(&e, "parent");
     assert_ne!(
-        status_of(&steps, "hook-before-push"),
+        status_of(&steps, "workflow:hook-before-push"),
         Some(WorkflowStepStatus::Skipped),
         "{steps:?}"
     );

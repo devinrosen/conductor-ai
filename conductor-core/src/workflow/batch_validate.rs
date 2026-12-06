@@ -901,8 +901,14 @@ mod tests {
                 "workflow '{name}' not found"
             )))
         };
-        let result =
-            validate_workflows_batch(&[wf.clone()], &[], path, path, &known_bots, &not_found);
+        let result = validate_workflows_batch(
+            std::slice::from_ref(&wf),
+            &[],
+            path,
+            path,
+            &known_bots,
+            &not_found,
+        );
         let entry = &result.entries[0];
         assert!(entry.errors.is_empty(), "{:?}", entry.errors);
         assert!(
