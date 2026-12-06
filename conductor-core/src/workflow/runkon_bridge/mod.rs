@@ -90,7 +90,7 @@ pub(crate) fn find_agent_exists(
 ) -> Result<bool, String> {
     runkon_flow_executors::find_agent(
         wt_path,
-        repo_path,
+        crate::pipeline::lookup_repo_root_str(wt_path, repo_path),
         name,
         workflow_name,
         &conductor_config_dir(),

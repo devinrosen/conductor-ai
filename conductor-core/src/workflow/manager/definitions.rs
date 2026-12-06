@@ -17,7 +17,7 @@ pub(crate) fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a s
     match (wt.is_empty(), repo.is_empty()) {
         (true, _) => (repo, repo),
         (_, true) => (wt, wt),
-        _ => (wt, repo),
+        _ => (wt, crate::pipeline::lookup_repo_root_str(wt, repo)),
     }
 }
 
@@ -105,7 +105,7 @@ fn list_defs_layered(
     Vec<runkon_flow::dsl::WorkflowDef>,
     Vec<runkon_flow::dsl::WorkflowWarning>,
 )> {
-    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
+    let layers = crate::pipeline::worktree_layers(Path::new(wt), Path::new(repo), fallback);
     let (defs, warnings) =
         workflow_dsl::load_workflow_defs_layered(&layers, Path::new(WORKFLOWS_SUBDIR))
             .map_err(crate::error::ConductorError::Workflow)?;
@@ -172,7 +172,7 @@ fn load_def_layered(
     name: &str,
     fallback: &FallbackRoots,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
-    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
+    let layers = crate::pipeline::worktree_layers(Path::new(wt), Path::new(repo), fallback);
     load_layered(&layers, name).map_err(|e| crate::error::ConductorError::Workflow(e.to_string()))
 }
 
@@ -300,4 +300,44 @@ pub fn list_defs_with_validation(
         .collect();
 
     Ok((valid_defs, invalid_entries))
+}
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+
+    const WF: &str =
+        "workflow foo {\n meta { trigger = \"manual\" targets = [\"worktree\"] }\n call bar\n}\n";
+
+    fn tree_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor/workflows")).unwrap();
+        for (f, content) in files {
+            std::fs::write(dir.path().join(".conductor/workflows").join(f), content).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_worktree_that_deleted_a_workflow_gets_the_base_copy() {
+        // The checkout's copy is unparseable, so using it would fail the load.
+        let checkout = tree_with(&[("foo.wf", "not a workflow")]);
+        let wt = tree_with(&[]);
+        let base = tree_with(&[("foo.wf", WF)]);
+        let fallback = FallbackRoots::new([base.path()]).unwrap();
+        let (w, r) = effective_paths(
+            wt.path().to_str().unwrap(),
+            checkout.path().to_str().unwrap(),
+        );
+        assert_eq!(r, w, "the worktree is the repo layer");
+        let layers = PipelineLayers::new(Path::new(w), Path::new(r), &fallback);
+        let def = load_layered(&layers, "foo").expect("resolves from the base, not the checkout");
+        assert_eq!(def.name, "foo");
+    }
+
+    #[test]
+    fn an_empty_worktree_path_still_means_the_repo() {
+        assert_eq!(effective_paths("", "/r"), ("/r", "/r"));
+        assert_eq!(effective_paths("/w", ""), ("/w", "/w"));
+    }
 }

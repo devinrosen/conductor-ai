@@ -85,6 +85,7 @@ pub fn resolve_conductor_subdir(
             return Some(worktree_dir);
         }
     }
+    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
     let repo_dir = PathBuf::from(repo_path).join(".conductor").join(subdir);
     if repo_dir.is_dir() {
         return Some(repo_dir);
@@ -116,6 +117,7 @@ pub fn resolve_conductor_subdir_for_file(
             return Some(dir);
         }
     }
+    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
     let dir = PathBuf::from(repo_path).join(".conductor").join(subdir);
     if dir.join(filename).exists() {
         return Some(dir);
@@ -269,7 +271,8 @@ mod tests {
 
     #[test]
     fn test_resolve_for_file_dir_in_worktree_file_only_in_repo() {
-        // Bug case: worktree has the directory but not the specific file.
+        // The worktree has its own .conductor/, so it is the repo layer and the
+        // checkout's copy of the file is not searched (#3568).
         let wt = TempDir::new().unwrap();
         let repo = TempDir::new().unwrap();
         // Create directory in worktree but NOT the file.
@@ -285,7 +288,7 @@ mod tests {
             "workflows",
             "deploy.wf",
         );
-        assert_eq!(result, Some(repo_dir));
+        assert_eq!(result, None);
     }
 
     #[test]
@@ -543,5 +546,27 @@ mod tests {
     #[test]
     fn test_parse_frontmatter_no_closing() {
         assert!(parse_frontmatter("---\nyaml without closing").is_none());
+    }
+
+    #[test]
+    fn worktree_with_its_own_conductor_dir_hides_the_checkouts_files() {
+        let checkout = TempDir::new().unwrap();
+        let wt = TempDir::new().unwrap();
+        fs::create_dir_all(checkout.path().join(".conductor/workflows")).unwrap();
+        fs::write(checkout.path().join(".conductor/workflows/foo.md"), "x").unwrap();
+        fs::create_dir_all(wt.path().join(".conductor/scripts")).unwrap();
+        let (w, c) = (
+            wt.path().to_str().unwrap(),
+            checkout.path().to_str().unwrap(),
+        );
+        assert_eq!(
+            resolve_conductor_subdir_for_file(w, c, "workflows", "foo.md"),
+            None
+        );
+        assert_eq!(resolve_conductor_subdir(w, c, "workflows"), None);
+        // Without a `.conductor/` in the worktree the checkout still answers.
+        let bare = TempDir::new().unwrap();
+        let b = bare.path().to_str().unwrap();
+        assert!(resolve_conductor_subdir_for_file(b, c, "workflows", "foo.md").is_some());
     }
 }

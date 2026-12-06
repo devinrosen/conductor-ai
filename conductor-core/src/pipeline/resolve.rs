@@ -63,6 +63,50 @@ pub struct RunPipeline {
     pub overrides: Vec<String>,
 }
 
+/// The root a pipeline lookup searches as its "repo" layer. In a separate worktree that has
+/// its own `.conductor/`, that is the worktree itself: it is the repo at the run's branch, and
+/// the main checkout's copy is stale for a branch that changes or deletes a file (#3568).
+/// Otherwise the registered checkout.
+pub fn lookup_repo_root<'a>(working_dir: &'a Path, repo_path: &'a Path) -> &'a Path {
+    if repo_layer_is_worktree(working_dir, repo_path) {
+        working_dir
+    } else {
+        repo_path
+    }
+}
+
+/// Whether [`lookup_repo_root`] picks the worktree: a separate, non-empty `working_dir` with
+/// its own `.conductor/`. The one place that decides it.
+pub fn repo_layer_is_worktree(working_dir: &Path, repo_path: &Path) -> bool {
+    !working_dir.as_os_str().is_empty()
+        && working_dir != repo_path
+        && working_dir.join(".conductor").is_dir()
+}
+
+/// [`lookup_repo_root`] for callers holding `&str` paths.
+pub fn lookup_repo_root_str<'a>(working_dir: &'a str, repo_path: &'a str) -> &'a str {
+    if repo_layer_is_worktree(Path::new(working_dir), Path::new(repo_path)) {
+        working_dir
+    } else {
+        repo_path
+    }
+}
+
+/// The layers a lookup in `working_dir` searches: the worktree, its repo layer chosen by
+/// [`lookup_repo_root`], then `fallback`. Every lookup builds its layers here, so none can
+/// forget the rule.
+pub fn worktree_layers<'a>(
+    working_dir: &'a Path,
+    repo_path: &'a Path,
+    fallback: &'a FallbackRoots,
+) -> PipelineLayers<'a> {
+    PipelineLayers::new(
+        working_dir,
+        lookup_repo_root(working_dir, repo_path),
+        fallback,
+    )
+}
+
 impl RunPipeline {
     /// No pin: nothing resolves from a base, the run behaves as before.
     pub fn none() -> Self {
@@ -78,7 +122,10 @@ impl RunPipeline {
                 return Ok(Some(v));
             }
         }
-        if repo_path != working_dir && !repo_path.as_os_str().is_empty() {
+        if repo_path != working_dir
+            && !repo_path.as_os_str().is_empty()
+            && !repo_layer_is_worktree(working_dir, repo_path)
+        {
             return read_pin(repo_path);
         }
         Ok(None)
@@ -203,7 +250,7 @@ impl RunPipeline {
 
     /// The layers a run searches, for the given worktree and repo.
     pub fn layers<'a>(&'a self, working_dir: &'a Path, repo_path: &'a Path) -> PipelineLayers<'a> {
-        PipelineLayers::new(working_dir, repo_path, &self.fallback)
+        worktree_layers(working_dir, repo_path, &self.fallback)
     }
 
     /// The base version, for recording.
@@ -267,7 +314,7 @@ fn locate(
 fn overrides_of(base_path: &Path, working_dir: &Path, repo_path: &Path) -> Result<Vec<String>> {
     let base_files = keys_of(base_path)?;
     let mut mine = keys_of(working_dir)?;
-    if repo_path != working_dir {
+    if !repo_layer_is_worktree(working_dir, repo_path) {
         mine.extend(keys_of(repo_path)?);
     }
     Ok(mine.intersection(&base_files).cloned().collect())
@@ -339,6 +386,29 @@ mod tests {
             std::fs::write(p, content).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn lookup_repo_root_prefers_a_worktree_with_its_own_pipeline() {
+        let wt = repo(None, &[("workflows/a.wf", "x")]);
+        let wt_bare = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        assert_eq!(lookup_repo_root(wt.path(), checkout.path()), wt.path());
+        assert_eq!(
+            lookup_repo_root(wt_bare.path(), checkout.path()),
+            checkout.path()
+        );
+        assert_eq!(
+            lookup_repo_root(Path::new(""), checkout.path()),
+            checkout.path()
+        );
+        assert_eq!(lookup_repo_root(wt.path(), wt.path()), wt.path());
+        let (w, c) = (
+            wt.path().to_str().unwrap(),
+            checkout.path().to_str().unwrap(),
+        );
+        assert_eq!(lookup_repo_root_str(w, c), w);
+        assert_eq!(lookup_repo_root_str("", c), c);
     }
 
     #[test]
@@ -506,5 +576,74 @@ mod tests {
         assert_eq!(report.overrides.len(), 1);
         assert_eq!(report.overrides[0].path, "scripts/b.sh");
         assert_eq!(report.missing, ["workflows/a.wf"]);
+    }
+}
+
+#[cfg(test)]
+mod worktree_layer_tests {
+    use super::*;
+
+    fn tree(pin: Option<&str>, files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
+        if let Some(v) = pin {
+            std::fs::write(
+                dir.path().join(".conductor/pipeline.toml"),
+                format!("base = \"{v}\"\n"),
+            )
+            .unwrap();
+        }
+        for (rel, content) in files {
+            let p = dir.path().join(".conductor").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_worktree_with_its_own_conductor_dir_ignores_the_checkouts_pin() {
+        let checkout = tree(Some("1.2.3"), &[]);
+        let wt = tree(None, &[("workflows/a.wf", "x")]);
+        assert_eq!(
+            RunPipeline::pinned_version(wt.path(), checkout.path()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_worktree_without_a_conductor_dir_still_reads_the_checkouts_pin() {
+        let checkout = tree(Some("1.2.3"), &[]);
+        let wt = tempfile::tempdir().unwrap();
+        assert_eq!(
+            RunPipeline::pinned_version(wt.path(), checkout.path()).unwrap(),
+            Some("1.2.3".to_string())
+        );
+    }
+
+    #[test]
+    fn overrides_leave_out_files_only_the_checkout_has() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(
+            cache.path(),
+            "9.9.9",
+            &[("scripts/a.sh", "a"), ("scripts/b.sh", "b")],
+        );
+        let base = cache.path().join("9.9.9");
+        let checkout = tree(
+            None,
+            &[("scripts/a.sh", "stale"), ("scripts/b.sh", "stale")],
+        );
+        let wt = tree(None, &[("scripts/b.sh", "mine")]);
+        assert_eq!(
+            overrides_of(&base, wt.path(), checkout.path()).unwrap(),
+            vec!["scripts/b.sh".to_string()]
+        );
+        // Without a `.conductor/` of its own, the checkout's files count.
+        let bare = tempfile::tempdir().unwrap();
+        assert_eq!(
+            overrides_of(&base, bare.path(), checkout.path()).unwrap(),
+            vec!["scripts/a.sh".to_string(), "scripts/b.sh".to_string()]
+        );
     }
 }
