@@ -77,7 +77,10 @@ fn install_full_base(version: &str) -> String {
                 ),
             ),
             ("scripts/base-script.sh", OK_SCRIPT),
-            ("agents/base-agent.md", "---\nrole: actor\n---\n\nbase version\n"),
+            (
+                "agents/base-agent.md",
+                "---\nrole: actor\n---\n\nbase version\n",
+            ),
             ("prompts/base-snippet.md", "A base snippet.\n"),
             ("schemas/base-schema.yaml", "fields:\n  summary: string\n"),
         ],
@@ -129,7 +132,10 @@ fn a_repo_with_only_the_pin_runs_a_base_only_pipeline_and_records_the_base() {
         stopped_at: Some(point),
     } = &outcome.result
     else {
-        panic!("expected a pass at the child's agent, got {:?}", outcome.result);
+        panic!(
+            "expected a pass at the child's agent, got {:?}",
+            outcome.result
+        );
     };
     // The child workflow, its script, agent, snippet and schema all resolved from the base.
     assert_eq!(point.workflow, "base-child");
@@ -229,7 +235,10 @@ fn a_step_editing_the_pin_mid_run_changes_nothing_for_the_rest_of_the_run() {
         &[
             (
                 "workflows/leaf.wf",
-                &wf("leaf", " script leaf { run = \".conductor/scripts/leaf.sh\" }"),
+                &wf(
+                    "leaf",
+                    " script leaf { run = \".conductor/scripts/leaf.sh\" }",
+                ),
             ),
             ("scripts/leaf.sh", OK_SCRIPT),
         ],
@@ -290,7 +299,10 @@ fn validation_resolves_a_base_only_workflow_and_reports_a_missing_child() {
     .unwrap();
     let entry = crate::workflow::validate_single(ws, ws, &orphan, &bots);
     assert!(
-        entry.errors.iter().any(|e| e.message.contains("no-such-child")),
+        entry
+            .errors
+            .iter()
+            .any(|e| e.message.contains("no-such-child")),
         "{:?}",
         entry.errors
     );
@@ -308,7 +320,11 @@ fn listing_reads_the_base_from_the_cache_and_never_downloads() {
 
     // An uncached pin lists only the repo's own workflows, with no error and no network.
     set_pin(&e.ws, "7.0.99");
-    write_repo_file(&e.ws, "workflows/mine.wf", &wf("mine", " script s { run = \"x\" }"));
+    write_repo_file(
+        &e.ws,
+        "workflows/mine.wf",
+        &wf("mine", " script s { run = \"x\" }"),
+    );
     let (defs, _) = crate::workflow::list_defs(ws, ws).unwrap();
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ["mine"]);

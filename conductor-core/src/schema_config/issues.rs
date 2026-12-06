@@ -39,13 +39,8 @@ fn locate_schema_name_path(
             return Ok(Some(path));
         }
     }
-    find_schema_path(
-        &bases,
-        fallback,
-        Path::new(".conductor/schemas"),
-        &filename,
-    )
-    .map_err(|e| e.to_string())
+    find_schema_path(&bases, fallback, Path::new(".conductor/schemas"), &filename)
+        .map_err(|e| e.to_string())
 }
 
 /// Check all referenced output schemas and return any issues found.

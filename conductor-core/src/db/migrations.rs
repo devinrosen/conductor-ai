@@ -1532,7 +1532,9 @@ pub fn run(conn: &Connection) -> Result<()> {
             .prepare("SELECT pipeline_base_version FROM workflow_runs LIMIT 0")
             .is_err()
         {
-            conn.execute_batch(include_str!("migrations/098_workflow_run_pipeline_base.sql"))?;
+            conn.execute_batch(include_str!(
+                "migrations/098_workflow_run_pipeline_base.sql"
+            ))?;
         }
         bump_version(conn, 98)?;
     }

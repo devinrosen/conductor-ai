@@ -1209,7 +1209,8 @@ pub fn handle_workflow(
                             println!("    {line}");
                         }
                     }
-                    if let Some(p) = conductor_core::workflow::get_workflow_run_pipeline(conn, &run.id)?
+                    if let Some(p) =
+                        conductor_core::workflow::get_workflow_run_pipeline(conn, &run.id)?
                     {
                         println!(
                             "  Pipeline base: {} ({} repo override{})",

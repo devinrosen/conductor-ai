@@ -347,7 +347,10 @@ mod tests {
             "9.9.9",
             &[("workflows/a.wf", "a"), ("scripts/b.sh", "b")],
         );
-        let wt = repo(Some("9.9.9"), &[("scripts/b.sh", "mine"), ("agents/c.md", "c")]);
+        let wt = repo(
+            Some("9.9.9"),
+            &[("scripts/b.sh", "mine"), ("agents/c.md", "c")],
+        );
         let rp = RunPipeline::resolve_in(
             wt.path(),
             wt.path(),

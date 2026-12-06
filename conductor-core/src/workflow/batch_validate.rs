@@ -442,8 +442,16 @@ fn validation_script_resolver(
     fallback: &FallbackRoots,
 ) -> impl Fn(&str) -> std::result::Result<std::path::PathBuf, String> {
     // An empty path means "none": it must not stand for the current directory.
-    let wt = if wt_path.is_empty() { repo_path } else { wt_path };
-    let repo = if repo_path.is_empty() { wt_path } else { repo_path };
+    let wt = if wt_path.is_empty() {
+        repo_path
+    } else {
+        wt_path
+    };
+    let repo = if repo_path.is_empty() {
+        wt_path
+    } else {
+        repo_path
+    };
     make_layered_script_resolver(
         std::path::Path::new(wt),
         std::path::Path::new(repo),
@@ -541,18 +549,23 @@ where
     )
     .into_iter()
     .collect();
-    let globally_missing_snippets: HashSet<String> =
-        prompt_config::find_missing_snippets_layered(
+    let globally_missing_snippets: HashSet<String> = prompt_config::find_missing_snippets_layered(
+        wt_path,
+        repo_path,
+        &all_snippet_names,
+        None,
+        &fallback,
+    )
+    .into_iter()
+    .collect();
+    let global_schema_issues: Vec<schema_config::SchemaIssue> =
+        schema_config::check_schemas_layered(
             wt_path,
             repo_path,
-            &all_snippet_names,
+            &all_schema_names,
             None,
             &fallback,
-        )
-        .into_iter()
-        .collect();
-    let global_schema_issues: Vec<schema_config::SchemaIssue> =
-        schema_config::check_schemas_layered(wt_path, repo_path, &all_schema_names, None, &fallback);
+        );
     let global_schema_issue_map: HashMap<String, &schema_config::SchemaIssue> =
         global_schema_issues
             .iter()
@@ -784,8 +797,7 @@ pub fn validate_template_sources(
     let registry = super::runkon_bridge::build_rk_validation_registry();
     let ctx = validation_context(&registry);
     let engine = validation_engine(None);
-    let script_resolver =
-        validation_script_resolver(wt_path, repo_path, &FallbackRoots::default());
+    let script_resolver = validation_script_resolver(wt_path, repo_path, &FallbackRoots::default());
 
     let entries = defs
         .iter()

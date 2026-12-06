@@ -1215,19 +1215,20 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         script_env_provider,
         workflow_run_id: wf_run_id.clone(),
         workflow_name: workflow.name.clone(),
-        run_ctx: std::sync::Arc::new(super::run_context::WorktreeRunContext::new(
-            params.working_dir.clone(),
-            params.repo_path.clone(),
-            params.worktree_id.clone(),
-            params.ticket_id.clone(),
-            effective_repo_id_owned,
-            wf_run_id.clone(),
-            workflow.name.clone(),
-            parent_run_id_opt(&parent_run_id),
-            params.exec_config.shutdown.clone(),
-        )
-        .with_fallback_roots(pipeline.fallback.clone()))
-            as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+        run_ctx: std::sync::Arc::new(
+            super::run_context::WorktreeRunContext::new(
+                params.working_dir.clone(),
+                params.repo_path.clone(),
+                params.worktree_id.clone(),
+                params.ticket_id.clone(),
+                effective_repo_id_owned,
+                wf_run_id.clone(),
+                workflow.name.clone(),
+                parent_run_id_opt(&parent_run_id),
+                params.exec_config.shutdown.clone(),
+            )
+            .with_fallback_roots(pipeline.fallback.clone()),
+        ) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
         extra_plugin_dirs: params.extra_plugin_dirs.clone(),
         model: params.model.clone(),
         exec_config: rk_exec_config,
@@ -1860,19 +1861,20 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         script_env_provider,
         workflow_run_id: wf_run.id.clone(),
         workflow_name: wf_run.workflow_name.clone(),
-        run_ctx: std::sync::Arc::new(super::run_context::WorktreeRunContext::new(
-            worktree_path.clone(),
-            repo_path,
-            wf_run.worktree_id.clone(),
-            wf_run.ticket_id.clone(),
-            wf_run.repo_id.clone(),
-            wf_run.id.clone(),
-            wf_run.workflow_name.clone(),
-            parent_run_id_opt(&wf_run.parent_run_id),
-            input.shutdown.clone(),
-        )
-        .with_fallback_roots(pipeline.fallback.clone()))
-            as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+        run_ctx: std::sync::Arc::new(
+            super::run_context::WorktreeRunContext::new(
+                worktree_path.clone(),
+                repo_path,
+                wf_run.worktree_id.clone(),
+                wf_run.ticket_id.clone(),
+                wf_run.repo_id.clone(),
+                wf_run.id.clone(),
+                wf_run.workflow_name.clone(),
+                parent_run_id_opt(&wf_run.parent_run_id),
+                input.shutdown.clone(),
+            )
+            .with_fallback_roots(pipeline.fallback.clone()),
+        ) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
         extra_plugin_dirs: vec![],
         model: input.model.map(String::from),
         exec_config: runkon_flow::types::WorkflowExecConfig {

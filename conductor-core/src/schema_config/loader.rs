@@ -132,12 +132,9 @@ fn load_schema_by_name(
     }
 
     // 2. Shared conductor schemas (worktree, then repo)
-    if let Some(path) = find_schema_path(
-        &bases,
-        fallback,
-        Path::new(".conductor/schemas"),
-        &filename,
-    )? {
+    if let Some(path) =
+        find_schema_path(&bases, fallback, Path::new(".conductor/schemas"), &filename)?
+    {
         return parse_schema_file(&path);
     }
 
