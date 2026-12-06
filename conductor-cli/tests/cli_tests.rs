@@ -2650,13 +2650,24 @@ fn pipeline_drift_against_a_pinned_base_reports_overrides_and_not_base_files() {
 /// conductor-ai's own pipeline files under `.conductor/`, except `tests/` and the paths the
 /// base excludes (`pipeline/base.toml`): what a released base contains.
 fn real_base_files() -> Vec<(String, String)> {
-    const EXCLUDED: &[&str] = &[
-        "scripts/schema-diagram.sh",
-        "agents/review-db-migrations.md",
-        "scripts/build-web.sh",
-        "scripts/capture-screenshots.sh",
-        "scripts/cargo-audit.sh",
-    ];
+    // The same `exclude` list package-base.sh reads, so this mirrors the packaged base.
+    let base_toml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pipeline/base.toml"),
+    )
+    .unwrap();
+    let excluded: Vec<String> = base_toml
+        .lines()
+        .skip_while(|l| !l.starts_with("exclude = ["))
+        .skip(1)
+        .take_while(|l| !l.starts_with(']'))
+        .filter_map(|l| {
+            let l = l.trim();
+            l.strip_prefix('"')
+                .and_then(|r| r.split('"').next())
+                .map(str::to_string)
+        })
+        .collect();
+    assert!(!excluded.is_empty(), "no exclude entries in pipeline/base.toml");
     fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
@@ -2675,19 +2686,15 @@ fn real_base_files() -> Vec<(String, String)> {
     for sub in ["workflows", "scripts", "agents", "prompts", "schemas"] {
         walk(&root.join(sub), sub, &mut files);
     }
-    files.retain(|(rel, _)| !EXCLUDED.contains(&rel.as_str()));
+    files.retain(|(rel, _)| !excluded.contains(rel));
     files
 }
 
-/// A repo that adds only the two conductor-specific files the base leaves out
-/// (`schema-diagram.sh`, `review-db-migrations`) on top of the pinned base: until the workflow
-/// extension points (#3544) replace those steps, this is what runs the real
-/// ticket-to-pr, iterate-pr and review-pr from the base.
+/// A repo holding only `.conductor/pipeline.toml` pinning the real base: every workflow in the
+/// base validates (#3567), and the main pipelines still smoke with their hooks unfilled.
 #[test]
-fn a_repo_adding_the_two_conductor_specific_files_runs_the_real_base_pipelines() {
-    use std::os::unix::fs::PermissionsExt;
+fn workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base() {
     let dir = tempfile::tempdir().unwrap();
-    let real = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.conductor");
     let files = real_base_files();
     let refs: Vec<(&str, &str)> = files
         .iter()
@@ -2695,20 +2702,13 @@ fn a_repo_adding_the_two_conductor_specific_files_runs_the_real_base_pipelines()
         .collect();
     install_pipeline_base_fixture(dir.path(), "8.0.5", &refs);
     write_fixture(dir.path(), ".conductor/pipeline.toml", "base = \"8.0.5\"\n");
-    let diagram = std::fs::read_to_string(real.join("scripts/schema-diagram.sh")).unwrap();
-    write_fixture(dir.path(), ".conductor/scripts/schema-diagram.sh", diagram);
-    std::fs::set_permissions(
-        dir.path().join(".conductor/scripts/schema-diagram.sh"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let migrations = std::fs::read_to_string(real.join("agents/review-db-migrations.md")).unwrap();
-    write_fixture(
-        dir.path(),
-        ".conductor/agents/review-db-migrations.md",
-        migrations,
-    );
 
+    conductor_cmd(dir.path())
+        .args(smoke_args(&dir, &["--all"]))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PASS  ticket-to-pr"))
+        .stdout(predicate::str::contains("FAIL").not());
     for name in ["ticket-to-pr", "iterate-pr", "review-pr"] {
         conductor_cmd(dir.path())
             .args(smoke_args(&dir, &[name]))

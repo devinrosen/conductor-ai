@@ -121,36 +121,117 @@ if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep -q 'schem
   fail "an excluded file is in the base"
 fi
 
-# A repo that pins the base and has nothing else runs ticket-to-pr, iterate-pr, quick-fix-pr
-# and review-pr (#3544). So none of them may use a file the base leaves out, except through
-# an optional hook call (`call workflow hook-x { optional = true }`, skipped when unfilled).
-case_begin "the base's main pipeline workflows use no excluded file outside an optional hook call"
-excluded=$(sed -n '/^exclude = \[/,/^\]/p' "$REPO_ROOT/pipeline/base.toml" | sed -n 's/^ *"\(.*\)",.*$/\1/p')
-if [ -z "$excluded" ]; then fail "found no exclude entries in pipeline/base.toml"; fi
-for wf in ticket-to-pr iterate-pr quick-fix-pr review-pr; do
-  file="$ex/.conductor/workflows/$wf.wf"
-  if [ ! -f "$file" ]; then fail "$wf.wf is not in the base"; continue; fi
-  for path in $excluded; do
-    case "$path" in
-      workflows/*) key=$(basename "$path" .wf); pat="call workflow $key" ;;
-      agents/*) key=$(basename "$path" .md); pat="call $key" ;;
-      *) key=$(basename "$path"); pat="$key" ;;
-    esac
-    case "$path" in tests/*) continue ;; esac
-    while IFS= read -r hit; do
-      [ -n "$hit" ] || continue
-      lineno=${hit%%:*}
-      # Only a workflow call can be optional; look at the call's own lines.
-      window=$(sed -n "${lineno},$((lineno + 2))p" "$file")
-      case "$path" in
-        workflows/*)
-          case "$window" in *"optional = true"*) continue ;; esac ;;
+# check_base_refs DIR — static check that every workflow in DIR/.conductor refers only to
+# files DIR/.conductor contains. Prints one line per dangling reference. Optional calls
+# (`call workflow hook-x { optional = true }`) are skipped: they are hook points a repo fills.
+check_base_refs() {
+  local root="$1/.conductor" f wf line rest name p window item
+  for f in "$root"/workflows/*.wf; do
+    [ -f "$f" ] || continue
+    wf=$(basename "$f" .wf)
+    local n=0
+    while IFS= read -r line; do
+      n=$((n + 1))
+      case "$line" in *[![:space:]]*) ;; *) continue ;; esac
+      line=${line#"${line%%[![:space:]]*}"}
+      case "$line" in //*) continue ;; esac
+      case "$line" in
+        "call workflow "*)
+          name=${line#call workflow }; name=${name%%[[:space:]{]*}
+          window=$(sed -n "${n},$((n + 2))p" "$f")
+          case "$window" in *"optional = true"*) continue ;; esac
+          [ -f "$root/workflows/$name.wf" ] || echo "$wf: call workflow $name -> workflows/$name.wf" ;;
+        "call "*)
+          name=${line#call }; name=${name%%[[:space:]{]*}
+          if [ ! -f "$root/agents/$name.md" ] && [ ! -f "$root/workflows/$wf/agents/$name.md" ]; then
+            echo "$wf: call $name -> agents/$name.md"
+          fi ;;
       esac
-      fail "$wf.wf references excluded $path outside an optional hook call (line $lineno)"
-    done <<EOF2
-$(grep -n -- "$pat" "$file" | grep -v '^[0-9]*: *//')
-EOF2
+      for p in $(printf '%s\n' "$line" | grep -oE 'run[[:space:]]*=[[:space:]]*"\.conductor/[^"]*"' | sed -E 's/^[^"]*"\.conductor\///; s/"$//'); do
+        [ -e "$root/$p" ] || echo "$wf: run $p -> $p"
+      done
+      for name in $(printf '%s\n' "$line" | grep -oE '(^|[[:space:]{])workflow[[:space:]]*=[[:space:]]*"[^"]*"' | sed -E 's/^[^"]*"//; s/"$//'); do
+        [ -f "$root/workflows/$name.wf" ] || echo "$wf: workflow $name -> workflows/$name.wf"
+      done
+      for name in $(printf '%s\n' "$line" | grep -oE '(^|[[:space:]{])output[[:space:]]*=[[:space:]]*"[^"]*"' | sed -E 's/^[^"]*"//; s/"$//'); do
+        [ -f "$root/schemas/$name.yaml" ] || echo "$wf: output $name -> schemas/$name.yaml"
+      done
+      rest=$(printf '%s\n' "$line" | grep -oE '(^|[[:space:]{])with[[:space:]]*=[[:space:]]*\[[^]]*\]' | sed -E 's/^[^[]*\[//; s/\]$//')
+      for item in $(printf '%s' "$rest" | tr ',"' '  '); do
+        [ -f "$root/prompts/$item.md" ] || echo "$wf: with $item -> prompts/$item.md"
+      done
+    done < "$f"
   done
+}
+
+# A repo that pins the base and has nothing else runs every base workflow, so none may use a
+# file the base leaves out, except through an optional hook call (#3567).
+case_begin "every workflow in the real base refers only to files the base contains"
+for wf in ticket-to-pr iterate-pr quick-fix-pr review-pr; do
+  if [ ! -f "$ex/.conductor/workflows/$wf.wf" ]; then fail "$wf.wf is not in the base"; fi
 done
+dangling=$(check_base_refs "$ex")
+if [ -n "$dangling" ]; then fail "dangling references in the base: $dangling"; fi
+
+new_refs_fixture() {
+  refs=$(scratch_dir)
+  mkdir -p "$refs/.conductor/workflows" "$refs/.conductor/scripts" "$refs/.conductor/agents" \
+    "$refs/.conductor/prompts" "$refs/.conductor/schemas"
+  : > "$refs/.conductor/scripts/ok.sh"
+  : > "$refs/.conductor/agents/ok.md"
+  : > "$refs/.conductor/prompts/ok.md"
+  : > "$refs/.conductor/schemas/ok.yaml"
+  printf 'workflow child {}\n' > "$refs/.conductor/workflows/child.wf"
+}
+
+case_begin "check_base_refs accepts a base whose references all resolve"
+new_refs_fixture
+cat > "$refs/.conductor/workflows/w.wf" <<'EOF2'
+workflow w {
+  // call workflow commented-out
+  script s {
+    run = ".conductor/scripts/ok.sh"
+  }
+  call ok { with = ["ok"] output = "ok" }
+  call workflow child
+  call workflow hook-x { optional = true }
+}
+EOF2
+assert_eq "" "$(check_base_refs "$refs")" "reported references"
+
+case_begin "check_base_refs reports each kind of dangling reference"
+new_refs_fixture
+cat > "$refs/.conductor/workflows/w.wf" <<'EOF2'
+workflow w {
+  script s {
+    run = ".conductor/scripts/missing.sh"
+  }
+  call workflow missing-child
+  call missing-agent
+  call ok {
+    with = ["ok", "missing-snippet"]
+    output = "missing-schema"
+  }
+}
+EOF2
+got=$(check_base_refs "$refs")
+for want in "scripts/missing.sh" "workflows/missing-child.wf" "agents/missing-agent.md" \
+  "prompts/missing-snippet.md" "schemas/missing-schema.yaml"; do
+  case "$got" in *"$want"*) ;; *) fail "missing report for $want in: $got" ;; esac
+done
+
+case_begin "check_base_refs reports a dangling foreach workflow and a non-optional hook"
+new_refs_fixture
+cat > "$refs/.conductor/workflows/w.wf" <<'EOF2'
+workflow w {
+  foreach items {
+    workflow = "nope"
+  }
+  call workflow hook-x
+}
+EOF2
+got=$(check_base_refs "$refs")
+case "$got" in *"workflows/nope.wf"*) ;; *) fail "foreach workflow not reported: $got" ;; esac
+case "$got" in *"workflows/hook-x.wf"*) ;; *) fail "non-optional hook not reported: $got" ;; esac
 
 finish
