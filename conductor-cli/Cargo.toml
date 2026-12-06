@@ -36,3 +36,4 @@ conductor-core = { path = "../conductor-core", features = ["test-helpers"] }
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
+toml = "0.8"

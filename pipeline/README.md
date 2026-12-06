@@ -7,11 +7,30 @@ pin it instead of keeping hand-ported copies. Part 2 of #3088.
 ## What is in it
 
 `base.toml` defines the base: a `version` kept equal to the workspace version, and an
-`exclude` list of conductor-ai-specific paths (schema diagram, DB-migration reviewer,
-scripts that hardcode cargo or conductor-web, release-script tests). Everything else tracked
-under `.conductor/{workflows,scripts,agents,prompts,schemas,tests}` is in the base. Top-level
+`exclude` list of conductor-ai-specific paths. Everything else tracked under
+`.conductor/{workflows,scripts,agents,prompts,schemas,tests}` is in the base. Top-level
 `.conductor/*` files (`verify-recipe.md`, `quality-config.toml`) are per-repo configuration
 and are never in it.
+
+Excluded, and why:
+
+- the schema diagram script and its test (built from conductor-ai's SQLite migrations);
+- the DB Migrations and Doc Accuracy reviewers, their detect scripts and the test of those
+  scripts (they hardcode conductor-ai's migrations and `docs/workflow/**`);
+- conductor-ai's fillings of the hook points (`hook-before-push`, `hook-before-push-review`,
+  `hook-reviewers`);
+- the scripts that hardcode cargo or conductor-web (`build-web.sh`, `capture-screenshots.sh`,
+  `cargo-audit.sh`) and the workflows that run them, with the agents only those use (#3567):
+  `security-audit` (cargo audit, files RUSTSEC advisories; Rust only) with
+  `file-vulnerability-issues`, and `mobile-ux-audit` with `analyze-mobile-ux` and
+  `file-ux-issues` (it builds and screenshots conductor-web);
+- `evaluate-desktop-ux` and its four `eval-ux-*` agents, which evaluate conductor's own Tauri
+  app and theme;
+- the tests of conductor-ai's release scripts and of the packaging of the base.
+
+Kept on purpose, because nothing in them is conductor-specific: `analyze-repo-for-agents`
+(generic file-size script, multi-language examples), `generate-diagrams`, `update-diagrams`
+and `analyze-ux` (they follow a generic `docs/diagrams/` + `personas.md` convention).
 
 The base stays in conductor-ai and no file moved: conductor-ai's own pipeline runs from
 `.conductor/` unchanged. A separate repo would add a second release cycle and split the
@@ -19,7 +38,12 @@ scripts from their tests. The base is the development pipeline for code repos th
 conductor; domain pipelines (communication, business processes) are separate.
 
 The packaged base must pass its own fixture tests. `.conductor/tests/test-pipeline-base.sh`
-packages `HEAD`, extracts it and runs the extracted `tests/run.sh`.
+packages `HEAD`, extracts it and runs the extracted `tests/run.sh`. It also checks that every
+workflow in the extracted base refers only to scripts, agents, child workflows, prompt snippets
+and schemas the base contains, except through an optional call, with fixture cases showing
+the check reports a dangling reference. The CLI test
+`workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base` runs the
+branch-built `conductor workflow validate --all` in a repo holding only `pipeline.toml`.
 
 ## Release
 
@@ -108,9 +132,8 @@ To fill one, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only
 is passed and the host variables, so `hook-reviewers` declares all five inputs with
 `default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
-those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if a base copy of
-`ticket-to-pr`, `iterate-pr`, `quick-fix-pr` or `review-pr` uses an excluded file outside an
-optional hook call, so a repo with only `pipeline.toml` can run all four.
+those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
+an optional hook call, so a repo with only `pipeline.toml` can run them all.
 
 **Reviewers.** `aggregate-reviews.sh` finds reviewers by name: every step named `review-*`
 except `review-reply-check` and `review-aggregator`, plus `validate-workflows`. A reviewer a
