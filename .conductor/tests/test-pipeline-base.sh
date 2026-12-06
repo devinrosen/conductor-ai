@@ -77,6 +77,56 @@ assert_eq "#!/bin/bash
 echo a" "$(cat "$ex/.conductor/scripts/a.sh")" "committed content"
 if [ -e "$ex/.conductor/scripts/new.sh" ]; then fail "untracked file packaged"; fi
 
+case_begin "a base override replaces a tree file and adds a new one"
+new_fixture
+mkdir -p .conductor/prompts pipeline/base-overrides/prompts
+printf 'conductor own\n' > .conductor/prompts/ctx.md
+printf 'neutral\n' > pipeline/base-overrides/prompts/ctx.md
+printf 'added\n' > pipeline/base-overrides/prompts/extra.md
+git add -A && git commit -q -m overrides
+out=$(scratch_dir)
+run_package 1.2.3 "$out"
+assert_exit 0
+ex=$(scratch_dir)
+tar -xzf "$out/conductor-pipeline-base-1.2.3.tar.gz" -C "$ex"
+assert_eq "neutral" "$(cat "$ex/.conductor/prompts/ctx.md")" "replaced file"
+assert_eq "added" "$(cat "$ex/.conductor/prompts/extra.md")" "added file"
+if [ -e "$ex/pipeline" ] || [ -e "$ex/.conductor/pipeline" ]; then fail "override directory packaged as is"; fi
+
+case_begin "a base override wins over an exclude of the same path"
+new_fixture
+mkdir -p pipeline/base-overrides/scripts
+printf 'echo neutral\n' > pipeline/base-overrides/scripts/only-here.sh
+git add -A && git commit -q -m overrides
+out=$(scratch_dir)
+run_package 1.2.3 "$out"
+assert_exit 0
+ex=$(scratch_dir)
+tar -xzf "$out/conductor-pipeline-base-1.2.3.tar.gz" -C "$ex"
+assert_eq "echo neutral" "$(cat "$ex/.conductor/scripts/only-here.sh")" "excluded path overridden"
+
+case_begin "refuses a base override outside the pipeline directories"
+new_fixture
+mkdir -p pipeline/base-overrides/docs
+printf 'x\n' > pipeline/base-overrides/docs/x.md
+git add -A && git commit -q -m overrides
+out=$(scratch_dir)
+run_package 1.2.3 "$out"
+assert_exit 1
+assert_stderr_contains "base-overrides/docs/x.md"
+
+case_begin "ignores an uncommitted base override"
+new_fixture
+mkdir -p pipeline/base-overrides/scripts
+printf 'echo dirty\n' > pipeline/base-overrides/scripts/a.sh
+out=$(scratch_dir)
+run_package 1.2.3 "$out"
+assert_exit 0
+ex=$(scratch_dir)
+tar -xzf "$out/conductor-pipeline-base-1.2.3.tar.gz" -C "$ex"
+assert_eq "#!/bin/bash
+echo a" "$(cat "$ex/.conductor/scripts/a.sh")" "uncommitted override ignored"
+
 case_begin "refuses a version that differs from pipeline/base.toml"
 new_fixture
 out=$(scratch_dir)

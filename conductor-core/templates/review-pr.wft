@@ -1,13 +1,14 @@
 ---
 name: review-pr
 description: Run a parallel review swarm across multiple dimensions and aggregate findings into a PR comment
-version: "1.2.0"
+version: "1.3.0"
 target_types:
   - pr
   - worktree
 hints:
   - Check if the repo uses database migrations (e.g. diesel, sqlx, alembic, flyway) — the detect-db-migrations script should grep for migration files
   - Inspect the repo's language/stack to set appropriate reviewer agent names and specializations (e.g. a React frontend needs a different security reviewer than a Rust backend)
+  - "Copy the base's generic .conductor/prompts/repo-context.md and fill in one section per reviewer (All reviewers, Architecture, Security, Test coverage, Duplication and abstraction, Performance, Error handling) with the repo's architecture, security boundaries and test conventions; reviewers apply their section. It is the one file to override instead of the reviewer briefs"
   - Look at the repo's existing test patterns to calibrate what "good test coverage" means here
   - "The submit-review script embeds the final verdict, findings and scope in a hidden base64 <!-- conductor-review-data:v1 ... --> payload at the end of the review body, so iterate-pr can reuse the review when HEAD hasn't moved. It is read back only from non-dismissed reviews by OWNER/MEMBER/COLLABORATOR authors"
   - Check if there's a .github/PULL_REQUEST_TEMPLATE.md — the submit-review script should post a comment that complements the PR template
@@ -62,7 +63,7 @@ workflow review-pr {
 
   parallel {
     output    = "review-findings"
-    with      = ["review-diff-scope", "off-diff-findings"]
+    with      = ["review-diff-scope", "off-diff-findings", "repo-context"]
     fail_fast = false
     call review-architecture    { retries = 1 }
     call review-dry-abstraction { retries = 1 }

@@ -7,10 +7,15 @@
 #
 # Lists the files tracked at <git-ref> (default HEAD, so committed content and not the
 # working tree) under .conductor/{workflows,scripts,agents,prompts,schemas,tests}, drops the
-# paths in pipeline/base.toml's `exclude`, stamps .conductor/pipeline-base.toml with the
+# paths in pipeline/base.toml's `exclude`, applies the overlay below, stamps .conductor/pipeline-base.toml with the
 # version and the commit, and writes into <out-dir>:
 #   conductor-pipeline-base-<version>.tar.gz
 #   conductor-pipeline-base-<version>.tar.gz.sha256   (`sha256sum` format)
+#
+# Overlay: each file tracked at <git-ref> under pipeline/base-overrides/<dir>/<rest> (<dir>
+# one of the six above) replaces or adds .conductor/<dir>/<rest> in the package, after the
+# excludes, so a path may be both excluded and overridden. This lets the base ship a neutral
+# version of a file (prompts/repo-context.md) while conductor-ai's own tree keeps its own.
 #
 # Fails when pipeline/base.toml's version differs from <version>, when an exclude entry
 # matches no file, or when nothing is left to package. Works with GNU and BSD tar, and
@@ -82,6 +87,29 @@ mkdir "$tmp/stage"
 # shellcheck disable=SC2046
 git archive --format=tar "$ref" -- $(cat "$tmp/kept") | tar -xf - -C "$tmp/stage"
 
+# Overlay: pipeline/base-overrides/<dir>/<rest> -> .conductor/<dir>/<rest>, read from <ref> too.
+git ls-tree -r --name-only "$ref" -- pipeline/base-overrides | LC_ALL=C sort > "$tmp/overrides"
+if [[ -s $tmp/overrides ]]; then
+  while IFS= read -r ov; do
+    rest=${ov#pipeline/base-overrides/}
+    top=${rest%%/*}
+    ok=
+    for d in $dirs; do [[ $top == "$d" && $rest == */* ]] && ok=1; done
+    if [[ -z $ok ]]; then
+      echo "error: base override '$ov' is outside workflows|scripts|agents|prompts|schemas|tests" >&2
+      exit 1
+    fi
+  done < "$tmp/overrides"
+  mkdir "$tmp/ov"
+  # shellcheck disable=SC2046
+  git archive --format=tar "$ref" -- $(cat "$tmp/overrides") | tar -xf - -C "$tmp/ov"
+  while IFS= read -r ov; do
+    rest=${ov#pipeline/base-overrides/}
+    mkdir -p "$(dirname "$tmp/stage/.conductor/$rest")"
+    cp -p "$tmp/ov/$ov" "$tmp/stage/.conductor/$rest"
+  done < "$tmp/overrides"
+fi
+
 printf 'version = "%s"\ncommit = "%s"\n' "$version" "$commit" > "$tmp/stage/.conductor/pipeline-base.toml"
 
 mkdir -p "$outdir"
@@ -97,6 +125,6 @@ else
 fi
 printf '%s  %s\n' "$sum" "$name" > "$outdir/$name.sha256"
 
-echo "packaged $(wc -l < "$tmp/kept" | tr -d ' ') files from $commit"
+echo "packaged $(find "$tmp/stage/.conductor" -type f | wc -l | tr -d ' ') files from $commit"
 echo "  $outdir/$name"
 echo "  $outdir/$name.sha256"

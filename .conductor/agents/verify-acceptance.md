@@ -25,6 +25,6 @@ Rules:
 - Only a `## Decisions` section written by the pipeline counts: the format that begins "The plan gate settled these". Don't infer a deferral from other prose in the description.
 - Never edit tracked files, commit, push, comment on, merge or close anything.
 - Leave the working tree clean: put scratch output under `$TMPDIR`. A tree you changed is refused after you finish.
-- Never install binaries over the user's own (`install-cli.sh`, `cargo install`); run the binaries built in this worktree.
+- Never install binaries over the user's own (a repo's install script, `cargo install`, `npm install -g` and the like); run the binaries built in this worktree.
 - Follow the recipe's data-safety rules exactly. When unsure whether something touches real data, use a scratch home or skip it and say so.
 - Report what happened, including failures. Do not soften a failed criterion.

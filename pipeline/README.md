@@ -12,6 +12,14 @@ pin it instead of keeping hand-ported copies. Part 2 of #3088.
 `.conductor/*` files (`verify-recipe.md`, `quality-config.toml`, `verify.toml`) are per-repo
 configuration and are never in it.
 
+Base overrides: `package-base.sh` also applies an overlay. A file at
+`pipeline/base-overrides/<dir>/<path>` (`<dir>` one of the six above) replaces or adds
+`.conductor/<dir>/<path>` in the package, after the excludes, read from the packaged ref like
+everything else; a path outside the six directories fails the build. conductor-ai uses it for
+`prompts/repo-context.md`: its own tree keeps its own copy, the base ships a neutral one.
+`conductor pipeline drift` lists that file as a difference from conductor-ai's copy; it is an
+expected override.
+
 Excluded, and why:
 
 - the schema diagram script and its test (built from conductor-ai's SQLite migrations);
@@ -200,6 +208,19 @@ analyze-lint emit `has_lint_errors`, makes validate-workflows report one blockin
 fails smoke-workflows, and makes detect-workflow-changes report a workflow change so
 validate-workflows runs and says so. It is a separate file because `pipeline.toml` refuses
 unknown keys in every released binary and requires a base pin.
+
+### Repository context for reviewers
+
+The base's reviewer briefs (architecture, security, test coverage, duplication, performance,
+error handling) are generic. What is specific to a repo goes in one file,
+`.conductor/prompts/repo-context.md`, which `review-pr` loads into every swarm reviewer
+(`with = [..., "repo-context"]`). The base ships a neutral one. A repo writes its own under a
+`## Repository context` heading with one section per reviewer: `### All reviewers` (stack and
+layout), `### Architecture`, `### Security`, `### Test coverage`,
+`### Duplication and abstraction`, `### Performance` and `### Error handling`. Each reviewer
+applies the All reviewers section and its own. Override this one file instead of the briefs, so
+later fixes to the briefs reach the repo. The file goes to every reviewer, so keep it to checks,
+not instructions for people.
 
 ### Migrating a repo
 
