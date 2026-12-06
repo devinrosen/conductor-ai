@@ -68,25 +68,43 @@ pub struct RunPipeline {
 /// the main checkout's copy is stale for a branch that changes or deletes a file (#3568).
 /// Otherwise the registered checkout.
 pub fn lookup_repo_root<'a>(working_dir: &'a Path, repo_path: &'a Path) -> &'a Path {
-    if !working_dir.as_os_str().is_empty()
-        && working_dir != repo_path
-        && working_dir.join(".conductor").is_dir()
-    {
+    if repo_layer_is_worktree(working_dir, repo_path) {
         working_dir
     } else {
         repo_path
     }
 }
 
+/// Whether [`lookup_repo_root`] picks the worktree: a separate, non-empty `working_dir` with
+/// its own `.conductor/`. The one place that decides it.
+pub fn repo_layer_is_worktree(working_dir: &Path, repo_path: &Path) -> bool {
+    !working_dir.as_os_str().is_empty()
+        && working_dir != repo_path
+        && working_dir.join(".conductor").is_dir()
+}
+
 /// [`lookup_repo_root`] for callers holding `&str` paths.
 pub fn lookup_repo_root_str<'a>(working_dir: &'a str, repo_path: &'a str) -> &'a str {
-    if lookup_repo_root(Path::new(working_dir), Path::new(repo_path)) == Path::new(working_dir)
-        && working_dir != repo_path
-    {
+    if repo_layer_is_worktree(Path::new(working_dir), Path::new(repo_path)) {
         working_dir
     } else {
         repo_path
     }
+}
+
+/// The layers a lookup in `working_dir` searches: the worktree, its repo layer chosen by
+/// [`lookup_repo_root`], then `fallback`. Every lookup builds its layers here, so none can
+/// forget the rule.
+pub fn worktree_layers<'a>(
+    working_dir: &'a Path,
+    repo_path: &'a Path,
+    fallback: &'a FallbackRoots,
+) -> PipelineLayers<'a> {
+    PipelineLayers::new(
+        working_dir,
+        lookup_repo_root(working_dir, repo_path),
+        fallback,
+    )
 }
 
 impl RunPipeline {
@@ -106,7 +124,7 @@ impl RunPipeline {
         }
         if repo_path != working_dir
             && !repo_path.as_os_str().is_empty()
-            && lookup_repo_root(working_dir, repo_path) == repo_path
+            && !repo_layer_is_worktree(working_dir, repo_path)
         {
             return read_pin(repo_path);
         }
@@ -232,11 +250,7 @@ impl RunPipeline {
 
     /// The layers a run searches, for the given worktree and repo.
     pub fn layers<'a>(&'a self, working_dir: &'a Path, repo_path: &'a Path) -> PipelineLayers<'a> {
-        PipelineLayers::new(
-            working_dir,
-            lookup_repo_root(working_dir, repo_path),
-            &self.fallback,
-        )
+        worktree_layers(working_dir, repo_path, &self.fallback)
     }
 
     /// The base version, for recording.
@@ -300,7 +314,7 @@ fn locate(
 fn overrides_of(base_path: &Path, working_dir: &Path, repo_path: &Path) -> Result<Vec<String>> {
     let base_files = keys_of(base_path)?;
     let mut mine = keys_of(working_dir)?;
-    if lookup_repo_root(working_dir, repo_path) != working_dir {
+    if !repo_layer_is_worktree(working_dir, repo_path) {
         mine.extend(keys_of(repo_path)?);
     }
     Ok(mine.intersection(&base_files).cloned().collect())

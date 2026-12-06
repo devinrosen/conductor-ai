@@ -105,7 +105,7 @@ fn list_defs_layered(
     Vec<runkon_flow::dsl::WorkflowDef>,
     Vec<runkon_flow::dsl::WorkflowWarning>,
 )> {
-    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
+    let layers = crate::pipeline::worktree_layers(Path::new(wt), Path::new(repo), fallback);
     let (defs, warnings) =
         workflow_dsl::load_workflow_defs_layered(&layers, Path::new(WORKFLOWS_SUBDIR))
             .map_err(crate::error::ConductorError::Workflow)?;
@@ -172,7 +172,7 @@ fn load_def_layered(
     name: &str,
     fallback: &FallbackRoots,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
-    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), fallback);
+    let layers = crate::pipeline::worktree_layers(Path::new(wt), Path::new(repo), fallback);
     load_layered(&layers, name).map_err(|e| crate::error::ConductorError::Workflow(e.to_string()))
 }
 
