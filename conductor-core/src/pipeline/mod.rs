@@ -753,8 +753,16 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let dl = serve(&tar, sum.clone(), &calls);
         let repo = tempfile::tempdir().unwrap();
-        write_fixture(repo.path(), ".conductor/pipeline.toml", "base = \"0.24.0\"\n");
-        write_fixture(repo.path(), ".conductor/scripts/verify.sh", "#!/bin/bash\necho hi\n");
+        write_fixture(
+            repo.path(),
+            ".conductor/pipeline.toml",
+            "base = \"0.24.0\"\n",
+        );
+        write_fixture(
+            repo.path(),
+            ".conductor/scripts/verify.sh",
+            "#!/bin/bash\necho hi\n",
+        );
         write_fixture(repo.path(), ".conductor/workflows/x.wf", "local edit\n");
         write_fixture(repo.path(), ".conductor/scripts/mine.sh", "mine\n");
 
@@ -781,14 +789,21 @@ mod tests {
     fn explicit_base_ignores_the_pin_and_invalid_pin_is_an_error() {
         let base = fixture_base();
         let repo = fixture_repo();
-        write_fixture(repo.path(), ".conductor/pipeline.toml", "base = \"0.24.0\"\nbogus = 1\n");
+        write_fixture(
+            repo.path(),
+            ".conductor/pipeline.toml",
+            "base = \"0.24.0\"\nbogus = 1\n",
+        );
         let never = |_: &str| -> Result<Vec<u8>> { panic!("network used") };
         let config = Config::default();
         // With no --base the invalid pin is reported.
         let err = drift_for_repo_with(None, &config, repo.path(), None, &never)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("bogus") && err.contains("pipeline.toml"), "{err}");
+        assert!(
+            err.contains("bogus") && err.contains("pipeline.toml"),
+            "{err}"
+        );
         // With --base the pin is not consulted: the git path runs (and fails on this ref).
         let url = base.path().to_string_lossy().into_owned();
         std::env::set_var(BASE_URL_ENV, &url);

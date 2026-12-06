@@ -51,15 +51,13 @@ pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
             )))
         }
     };
-    let config: PipelineConfig = toml::from_str(&text).map_err(|e| {
-        ConductorError::InvalidInput(format!("invalid {}: {e}", path.display()))
-    })?;
+    let config: PipelineConfig = toml::from_str(&text)
+        .map_err(|e| ConductorError::InvalidInput(format!("invalid {}: {e}", path.display())))?;
     let base = config.base.ok_or_else(|| {
         ConductorError::InvalidInput(format!("{} has no `base` version", path.display()))
     })?;
-    validate_version(&base).map_err(|e| {
-        ConductorError::InvalidInput(format!("{}: {e}", path.display()))
-    })?;
+    validate_version(&base)
+        .map_err(|e| ConductorError::InvalidInput(format!("{}: {e}", path.display())))?;
     Ok(Some(base))
 }
 

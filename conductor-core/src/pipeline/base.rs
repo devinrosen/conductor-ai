@@ -18,7 +18,8 @@ use crate::error::{ConductorError, Result};
 
 /// Env var that overrides where release assets are downloaded from.
 pub const RELEASE_URL_ENV: &str = "CONDUCTOR_PIPELINE_RELEASE_URL";
-pub const DEFAULT_RELEASE_URL: &str = "https://github.com/devinrosen/conductor-ai/releases/download";
+pub const DEFAULT_RELEASE_URL: &str =
+    "https://github.com/devinrosen/conductor-ai/releases/download";
 /// The stamped manifest's path inside the archive and the cached base, relative to the root.
 pub const MANIFEST_PATH: &str = ".conductor/pipeline-base.toml";
 const CHECKSUM_MARKER: &str = ".sha256";
@@ -63,7 +64,9 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| ConductorError::InvalidInput("pipeline base manifest is not UTF-8".into()))?;
     toml::from_str(text).map_err(|e| {
-        ConductorError::InvalidInput(format!("invalid pipeline base manifest {MANIFEST_PATH}: {e}"))
+        ConductorError::InvalidInput(format!(
+            "invalid pipeline base manifest {MANIFEST_PATH}: {e}"
+        ))
     })
 }
 
@@ -335,7 +338,11 @@ pub(crate) mod tests {
         let manifest = format!("version = \"{version}\"\ncommit = \"abc123\"\n");
         tarball(&[
             (".conductor/pipeline-base.toml", manifest.as_bytes(), b'0'),
-            (".conductor/scripts/verify.sh", b"#!/bin/bash\necho hi\n", b'0'),
+            (
+                ".conductor/scripts/verify.sh",
+                b"#!/bin/bash\necho hi\n",
+                b'0',
+            ),
             (".conductor/workflows/x.wf", b"workflow x {}\n", b'0'),
         ])
     }
@@ -452,12 +459,15 @@ pub(crate) mod tests {
         let calls = Cell::new(0);
         let dl = serve(&tar, sha256_hex(&tar), &calls);
         fetch_base(root.path(), "0.24.0", "http://x", false, &dl).unwrap();
-        std::fs::write(root.path().join("0.24.0/.conductor/scripts/verify.sh"), "local").unwrap();
+        std::fs::write(
+            root.path().join("0.24.0/.conductor/scripts/verify.sh"),
+            "local",
+        )
+        .unwrap();
         let again = fetch_base(root.path(), "0.24.0", "http://x", true, &dl).unwrap();
         assert!(again.fetched);
-        let text =
-            std::fs::read_to_string(root.path().join("0.24.0/.conductor/scripts/verify.sh"))
-                .unwrap();
+        let text = std::fs::read_to_string(root.path().join("0.24.0/.conductor/scripts/verify.sh"))
+            .unwrap();
         assert!(text.contains("echo hi"));
     }
 
