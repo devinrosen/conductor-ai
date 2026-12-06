@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# analyze-lint.sh: which crates get clippy, the configured pre-build, and the workflow
+# validation fallback, with a stub cargo and conductor in scratch repos (#3569).
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+
+STUB_DIR=$(scratch_dir)
+export STUB_DIR
+mkdir -p "$STUB_DIR/bin"
+cat > "$STUB_DIR/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "cargo $*" >> "$STUB_DIR/calls"
+case "$1" in
+  metadata)
+    jq -R -s --arg root "$PWD" '{workspace_root: $root, packages: (split("\n") | map(select(. != "") | split(" ") | {name: .[0], manifest_path: (if .[1] == "." then $root + "/Cargo.toml" else $root + "/" + .[1] + "/Cargo.toml" end)}))}' < "$STUB_DIR/crates"
+    ;;
+  run)
+    # the configured conductor command: fails while run_fail exists
+    [ -f "$STUB_DIR/run_fail" ] && { echo "run failed"; exit 1; }
+    ;;
+  clippy)
+    [ -f "$STUB_DIR/clippy_fail" ] && { echo "error: clippy stub failure"; exit 1; }
+    ;;
+esac
+exit 0
+STUB
+cat > "$STUB_DIR/bin/conductor" <<'STUB'
+#!/usr/bin/env bash
+echo "conductor $*" >> "$STUB_DIR/calls"
+[ -f "$STUB_DIR/conductor_fail" ] && { echo "installed conductor failed"; exit 1; }
+exit 0
+STUB
+chmod +x "$STUB_DIR/bin/cargo" "$STUB_DIR/bin/conductor"
+export PATH="$STUB_DIR/bin:$PATH"
+
+# new_repo CONFIG — scratch repo on main (a committed config unless CONFIG is NONE),
+# then a feature branch; cd's into it.
+new_repo() {
+  repo=$(scratch_repo)
+  rm -f "$STUB_DIR/calls" "$STUB_DIR/run_fail" "$STUB_DIR/clippy_fail" "$STUB_DIR/conductor_fail"
+  printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+  commit_file "$repo" README.md base init
+  [ "$1" = NONE ] || commit_file "$repo" .conductor/verify.toml "$1" config
+  git -C "$repo" checkout -q -b feature
+  cd "$repo" || die "cd failed"
+}
+lint() { run_script analyze-lint.sh FEATURE_BASE_BRANCH=main; }
+has_call() { grep -qxF -- "$1" "$STUB_DIR/calls" 2>/dev/null; }
+
+case_begin "clippy runs only for the crates the diff touches, mapped by directory"
+new_repo NONE
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+lint
+assert_exit 0
+assert_no_markers
+has_call "cargo clippy -p beta --all-targets -- -D warnings" || fail "no beta clippy: $(cat "$STUB_DIR/calls")"
+if has_call "cargo clippy -p alpha --all-targets -- -D warnings"; then fail "alpha was linted"; fi
+has_call "cargo fmt --all --check" || fail "no fmt"
+
+case_begin "no crate changed: workspace clippy"
+new_repo NONE
+commit_file "$repo" docs/x.md "docs" change
+lint
+has_call "cargo clippy --workspace --all-targets -- -D warnings" || fail "no workspace clippy: $(cat "$STUB_DIR/calls")"
+
+case_begin "a clippy failure is has_lint_errors naming the crate"
+new_repo NONE
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+touch "$STUB_DIR/clippy_fail"
+lint
+assert_marker has_lint_errors
+assert_context_contains "clippy:beta"
+
+PRE_MISSING='[prebuild]
+command = "touch built-marker"
+creates = "out/dist"
+crates = ["beta"]'
+PRE_OK='[prebuild]
+command = "mkdir -p out/dist"
+creates = "out/dist"
+crates = ["beta"]'
+
+case_begin "prebuild runs, and a crate whose output is still missing is skipped"
+new_repo "$PRE_MISSING"
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
+lint
+assert_exit 0
+assert_no_markers
+[ -f built-marker ] || fail "the pre-build did not run"
+if has_call "cargo clippy -p beta --all-targets -- -D warnings"; then fail "beta was linted without its pre-build output"; fi
+has_call "cargo clippy -p alpha --all-targets -- -D warnings" || fail "alpha not linted"
+
+case_begin "prebuild missing output excludes the crate from workspace clippy"
+new_repo "$PRE_MISSING"
+commit_file "$repo" docs/x.md "docs" change
+lint
+has_call "cargo clippy --workspace --all-targets --exclude beta -- -D warnings" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "prebuild that produces its output leaves the crate linted"
+new_repo "$PRE_OK"
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+lint
+has_call "cargo clippy -p beta --all-targets -- -D warnings" || fail "beta not linted: $(cat "$STUB_DIR/calls")"
+
+case_begin "prebuild is skipped when its output already exists"
+new_repo "$PRE_MISSING"
+mkdir -p out/dist
+commit_file "$repo" docs/x.md "docs" change
+lint
+[ ! -f built-marker ] || fail "the pre-build ran although its output exists"
+has_call "cargo clippy --workspace --all-targets -- -D warnings" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "a changed .wf is validated with the installed conductor"
+new_repo NONE
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+lint
+assert_exit 0
+assert_no_markers
+has_call "conductor workflow validate x --path ." || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "a failing installed conductor falls back to the configured command"
+new_repo 'conductor = "cargo run -q --bin conductor --"'
+touch "$STUB_DIR/conductor_fail"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+lint
+assert_no_markers
+has_call "cargo run -q --bin conductor -- workflow validate x --path ." || fail "no fallback: $(cat "$STUB_DIR/calls")"
+
+case_begin "no configured command: a failing installed conductor is the failure"
+new_repo NONE
+touch "$STUB_DIR/conductor_fail"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+lint
+assert_marker has_lint_errors
+assert_context_contains "wf:x"
+
+case_begin "a config error is has_lint_errors and runs no checks"
+new_repo 'crates = [multi'
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+lint
+assert_exit 0
+assert_marker has_lint_errors
+assert_context_contains ".conductor/verify.toml:1"
+[ ! -e "$STUB_DIR/calls" ] || fail "something ran: $(cat "$STUB_DIR/calls")"
+
+finish

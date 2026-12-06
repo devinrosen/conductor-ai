@@ -11,6 +11,22 @@ cat > "$STUB_DIR/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$CARGO_STUB_DIR/calls"
 case "$1" in
+  metadata)
+    # The workspace members: lines "name dir" in $CARGO_STUB_DIR/crates (dir relative to
+    # the repo root, "." for a root package), else conductor-ai's. metadata_fail makes it fail.
+    if [ -f "$CARGO_STUB_DIR/metadata_fail" ]; then
+      echo "error: failed to parse manifest" >&2
+      exit 101
+    fi
+    list="conductor-core conductor-core
+conductor-cli conductor-cli
+conductor-tui conductor-tui
+conductor-web conductor-web
+conductor-desktop conductor-desktop"
+    [ -f "$CARGO_STUB_DIR/crates" ] && list=$(cat "$CARGO_STUB_DIR/crates")
+    printf '%s\n' "$list" | jq -R -s --arg root "$PWD" '{workspace_root: $root, packages: (split("\n") | map(select(. != "") | split(" ") | {name: .[0], manifest_path: (if .[1] == "." then $root + "/Cargo.toml" else $root + "/" + .[1] + "/Cargo.toml" end)}))}'
+    exit 0
+    ;;
   build)
     # bump_schema: the build "migrates" the real database, like a caller that
     # ran the branch build without isolation (#3469).
@@ -83,16 +99,39 @@ esac
 exit 0
 STUB
 chmod +x "$STUB_DIR/bin/cargo"
+# The installed `conductor`, used when a repo's config doesn't name another command.
+cat > "$STUB_DIR/bin/conductor" <<'STUB'
+#!/usr/bin/env bash
+echo "conductor $*" >> "$CARGO_STUB_DIR/calls"
+case "$*" in
+  *--dry-run*)
+    name=$(printf '%s\n' "$*" | sed -n -E 's/.* validate ([^ ]+) --dry-run.*/\1/p')
+    echo "{\"workflow\":\"${name}\",\"status\":\"pass\",\"run_id\":\"01TESTPASS\",\"stopped_at\":null,\"warnings\":[],\"error\":null,\"missing_inputs\":[]}"
+    ;;
+  *) echo "1/1 workflow(s) passed" ;;
+esac
+STUB
+chmod +x "$STUB_DIR/bin/conductor"
 export PATH="$STUB_DIR/bin:$PATH"
 
 # new_repo FAKE_RUN_BODY — scratch repo on main with a committed fake run.sh;
 # switches to a feature branch and cd's into the repo.
+# The verify config every scratch repo gets unless a case sets REPO_CONFIG: a copy of
+# conductor-ai's .conductor/verify.toml (written here, so the packaged base, which
+# leaves the real file out, still passes this test). REPO_CONFIG="" means no file.
+CONDUCTOR_AI_CONFIG='conductor = "cargo run -q --bin conductor --"
+crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
+templates = "conductor-core/templates"
+
+[features]
+conductor-core = ["test-helpers"]'
 new_repo() {
   repo=$(scratch_repo)
-  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter"
+  rm -f "$STUB_DIR/fail_build" "$STUB_DIR/fail_smoke" "$STUB_DIR/calls" "$STUB_DIR/bump_schema" "$STUB_DIR/validate_env" "$STUB_DIR/validate_fail" "$STUB_DIR/build_errors" "$STUB_DIR/fail_nextest" "$STUB_DIR/pass_nextest" "$STUB_DIR/rerun_count" "$STUB_DIR/flaky_on" "$STUB_DIR/flaky_name" "$STUB_DIR/empty_filter" "$STUB_DIR/crates" "$STUB_DIR/metadata_fail"
   commit_file "$repo" .conductor/tests/run.sh "#!/usr/bin/env bash
 touch \"\$PWD/ran-sentinel\"
 $1" init
+  [ -z "${REPO_CONFIG-${CONDUCTOR_AI_CONFIG}}" ] || commit_file "$repo" .conductor/verify.toml "${REPO_CONFIG-${CONDUCTOR_AI_CONFIG}}" config
   git -C "$repo" checkout -q -b feature
   cd "$repo" || die "cd failed"
 }
@@ -583,5 +622,144 @@ run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CRATES=conductor-core
 assert_eq "skipped" "$(flaky_status)" "flaky status"
 assert_jq '[.checks[] | select(.name == "flaky tests") | .summary][0] | contains("no merge base")'
 assert_eq "0" "$(rerun_calls)" "no reruns without a merge base"
+
+# --- per-repo config (#3569) ------------------------------------------------------
+
+has_call() { grep -qxF -- "$1" "$STUB_DIR/calls" 2>/dev/null; }
+
+case_begin "config: conductor-ai's features reach nextest and the reruns"
+new_repo "$PASSING"
+commit_file "$repo" conductor-core/src/x.rs "fn helper() {}" base
+base_on_main
+commit_file "$repo" conductor-core/src/x.rs "fn helper() {}
+
+#[test]
+fn new_test() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p conductor-core --no-fail-fast --no-tests=pass --features test-helpers" || fail "no features on the main run: $(cat "$STUB_DIR/calls")"
+[ "$(rerun_call_list | grep -c -- '--features test-helpers')" = "5" ] || fail "reruns must carry the features"
+has_call "clippy -p conductor-core --all-targets -- -D warnings" || fail "clippy must not get features"
+if has_call "nextest run -p conductor-cli --no-fail-fast --no-tests=pass --features test-helpers"; then fail "features leaked to another crate"; fi
+
+case_begin "config: conductor-ai's command and --templates run validate through cargo run"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
+
+case_begin "config: only the configured crates are checked, mapped by directory"
+REPO_CONFIG='crates = ["beta"]'
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 0'
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_jq '[.checks[] | .name] | index("cargo nextest -p beta") != null and index("cargo clippy -p beta") != null'
+unset REPO_CONFIG
+
+case_begin "no config: the crates come from cargo metadata and a root package takes the rest"
+REPO_CONFIG=""
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nroot .\n' > "$STUB_DIR/crates"
+commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | .name] | index("cargo nextest -p alpha") != null and index("cargo nextest -p root") == null'
+commit_file "$repo" src/lib.rs "pub fn r() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_jq '[.checks[] | .name] | index("cargo nextest -p root") != null'
+unset REPO_CONFIG
+
+case_begin "no config: validate runs the installed conductor without --templates, and no features are added"
+REPO_CONFIG=""
+new_repo "$PASSING"
+printf 'alpha crates/alpha\n' > "$STUB_DIR/crates"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "conductor workflow validate --all --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
+commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+has_call "nextest run -p alpha --no-fail-fast --no-tests=pass" || fail "nextest call: $(cat "$STUB_DIR/calls")"
+unset REPO_CONFIG
+
+case_begin "config: a change under the templates directory triggers validate and smokes"
+REPO_CONFIG='templates = "tpl"'
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
+base_on_main
+commit_file "$repo" tpl/x.wft "template" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "pass" "$(smoke_status)" "smokes status"
+has_call "conductor workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
+unset REPO_CONFIG
+
+case_begin "config: a templates directory with a regex metacharacter still triggers validate and smokes"
+REPO_CONFIG='templates = "tpl.d+x"'
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
+base_on_main
+commit_file "$repo" tpl.d+x/x.wft "template" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "pass" "$(smoke_status)" "smokes status"
+unset REPO_CONFIG
+
+case_begin "no templates configured: a change under that directory triggers nothing"
+REPO_CONFIG='conductor = "conductor"'
+new_repo "$PASSING"
+commit_file "$repo" tpl/x.wft "template" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '.checks == []'
+unset REPO_CONFIG
+
+case_begin "a bad config fails one verify config check and runs nothing else"
+REPO_CONFIG='templates = unquoted'
+new_repo "$PASSING"
+commit_file "$repo" src/lib.rs "pub fn r() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '(.checks | length) == 1 and .checks[0].name == "verify config" and .checks[0].status == "fail"'
+assert_context_contains ".conductor/verify.toml:1"
+[ ! -e "$STUB_DIR/calls" ] || fail "something ran: $(cat "$STUB_DIR/calls")"
+unset REPO_CONFIG
+
+case_begin "a configured crate that is not a workspace member fails the config"
+REPO_CONFIG='crates = ["nope"]'
+new_repo "$PASSING"
+commit_file "$repo" src/lib.rs "pub fn r() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_context_contains "nope"
+unset REPO_CONFIG
+
+case_begin "cargo metadata failing without a crates list fails closed"
+REPO_CONFIG=""
+new_repo "$PASSING"
+touch "$STUB_DIR/metadata_fail"
+commit_file "$repo" src/lib.rs "pub fn r() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '.checks[0].name == "verify config" and (.checks | length) == 1'
+assert_context_contains "cargo metadata failed"
+unset REPO_CONFIG
+
+case_begin "cargo metadata failing with a crates list falls back to dir = name"
+REPO_CONFIG='crates = ["alpha"]'
+new_repo "$PASSING"
+touch "$STUB_DIR/metadata_fail"
+commit_file "$repo" alpha/src/lib.rs "pub fn a() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | .name] | index("cargo nextest -p alpha") != null'
+unset REPO_CONFIG
 
 finish

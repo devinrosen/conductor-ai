@@ -41,6 +41,11 @@ new_repo() {
 }" other
   commit_file "$repo" conductor-core/templates/child.wft "t" tmpl
   commit_file "$repo" conductor-core/templates/orphan.wft "t" tmpl2
+  # The repo's verify config (#3569): the templates directory and a smoke input.
+  commit_file "$repo" .conductor/verify.toml 'templates = "conductor-core/templates"
+
+[smoke_inputs]
+analyze-ux = ["repo=conductor-ai"]' config
   cd "$repo" || die "cd failed"
 }
 
@@ -70,6 +75,31 @@ detect conductor-core/templates/child.wft
 assert_eq "child changed
 parent calls child
 grand calls parent, which calls child" "$STDOUT" "targets"
+
+case_begin "a configured templates directory in another place maps templates there"
+new_repo
+commit_file "$repo" .conductor/verify.toml 'templates = "tpl/"' config
+commit_file "$repo" tpl/child.wft "t" tmpl
+detect tpl/child.wft
+assert_eq "child changed
+parent calls child
+grand calls parent, which calls child" "$STDOUT" "targets"
+detect conductor-core/templates/child.wft
+assert_eq "" "$STDOUT" "targets for the old directory"
+
+case_begin "no templates directory configured: .wft changes are not targets"
+new_repo
+git rm -q .conductor/verify.toml
+git commit -q -m "no config"
+detect conductor-core/templates/child.wft conductor-core/templates/orphan.wft
+assert_eq "" "$STDOUT" "targets"
+
+case_begin "a config error fails smoke-workflows with the message"
+new_repo
+commit_file "$repo" .conductor/verify.toml 'templates = unquoted' bad
+detect .conductor/workflows/child.wf
+assert_exit 1
+assert_stdout_contains ".conductor/verify.toml:1"
 
 case_begin "a template with no workflow is skipped by name"
 new_repo
@@ -273,6 +303,23 @@ commit_file "$repo" .conductor/workflows/analyze-ux.wf "workflow analyze-ux {
 smoke .conductor/workflows/analyze-ux.wf
 assert_exit 0
 assert_eq "workflow validate analyze-ux --dry-run --json --path . --input repo=conductor-ai" "$(cat "$STUB_DIR/calls")" "conductor calls"
+
+case_begin "smoke_inputs: several inputs, none for other workflows"
+new_repo
+stub_reset
+commit_file "$repo" .conductor/verify.toml 'conductor = "stubconductor"
+
+[smoke_inputs]
+child = ["repo=x", "note=two words"]' config
+smoke .conductor/workflows/child-x.wf
+assert_exit 0
+assert_eq "workflow validate child-x --dry-run --json --path .
+workflow validate other --dry-run --json --path ." "$(cat "$STUB_DIR/calls")" "conductor calls without inputs"
+stub_reset
+smoke .conductor/workflows/child.wf
+assert_eq "workflow validate child --dry-run --json --path . --input repo=x --input note=two words
+workflow validate parent --dry-run --json --path .
+workflow validate grand --dry-run --json --path ." "$(cat "$STUB_DIR/calls")" "conductor calls with inputs"
 
 case_begin "an orphan template is a named skip and makes no call"
 new_repo

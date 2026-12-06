@@ -57,6 +57,41 @@ case_begin "incremental with an empty SINCE falls back to the full diff"
 run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental SINCE=
 assert_exit 0; assert_marker has_code_changes
 
+# detect-workflow-changes.sh and the templates directory from .conductor/verify.toml (#3569)
+cfg_repo() { # CONFIG — a repo with origin/main, that config (none for NONE) and a changed tpl/x.wft
+  local r
+  r=$(scratch_repo)
+  commit_file "$r" README.md base base
+  [ "$1" = NONE ] || commit_file "$r" .conductor/verify.toml "$1" config
+  git -C "$r" update-ref refs/remotes/origin/main HEAD
+  git -C "$r" checkout -q -b feature
+  commit_file "$r" tpl/x.wft "template" change
+  cd "$r" || die "cd failed"
+}
+
+case_begin "a change under the configured templates directory is a workflow change"
+cfg_repo 'templates = "tpl/"'
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_workflow_changes
+assert_context_contains "tpl/x.wft"
+
+case_begin "no templates configured: the same change is not a workflow change"
+cfg_repo NONE
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "a templates directory elsewhere does not match"
+cfg_repo 'templates = "other"'
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "a config error reports has_workflow_changes so validate-workflows runs"
+cfg_repo 'templates = nope'
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_workflow_changes
+assert_context_contains ".conductor/verify.toml:1"
+cd "$repo" || die "cd failed"
+
 case_begin "unset BASE_BRANCH fails"
 for s in $ALL; do
   run_script "$s"

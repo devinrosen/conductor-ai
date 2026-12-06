@@ -1,0 +1,26 @@
+# conductor-ai's verify config, read by .conductor/scripts/lib-verify-config.sh (#3569).
+# Format and defaults: that file's header and pipeline/README.md.
+
+# Build conductor from this worktree (other repos use the installed `conductor`).
+conductor = "cargo run -q --bin conductor --"
+
+# conductor-desktop is left out, as before.
+crates = ["conductor-core", "conductor-cli", "conductor-tui", "conductor-web"]
+
+# Workflow templates: validated with --templates; a change under it triggers validate and smokes.
+templates = "conductor-core/templates"
+
+# conductor-web needs the frontend built before it compiles.
+[prebuild]
+command = "cd conductor-web/frontend && bun install && bun run build"
+creates = "conductor-web/frontend/dist"
+requires_tool = "bun"
+crates = ["conductor-web"]
+
+[features]
+conductor-core = ["test-helpers"]
+
+[smoke_inputs]
+analyze-repo-for-agents = ["repo=conductor-ai"]
+analyze-ux = ["repo=conductor-ai"]
+generate-diagrams = ["repo=conductor-ai"]

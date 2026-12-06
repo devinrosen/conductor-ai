@@ -9,8 +9,8 @@ pin it instead of keeping hand-ported copies. Part 2 of #3088.
 `base.toml` defines the base: a `version` kept equal to the workspace version, and an
 `exclude` list of conductor-ai-specific paths. Everything else tracked under
 `.conductor/{workflows,scripts,agents,prompts,schemas,tests}` is in the base. Top-level
-`.conductor/*` files (`verify-recipe.md`, `quality-config.toml`) are per-repo configuration
-and are never in it.
+`.conductor/*` files (`verify-recipe.md`, `quality-config.toml`, `verify.toml`) are per-repo
+configuration and are never in it.
 
 Excluded, and why:
 
@@ -155,6 +155,52 @@ Hooks need a base that contains them (0.24.0 or later) and a conductor that impl
 runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
 an unfilled one.
 
+### Repo configuration: `.conductor/verify.toml`
+
+`verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh` and
+`detect-workflow-changes.sh` read the repo's crates, conductor command and templates from
+`.conductor/verify.toml` (#3569), through `lib-verify-config.sh`, so a repo doesn't override
+the scripts. Every key is optional; without the file the scripts check the cargo workspace
+members with the installed `conductor` and no templates.
+
+```toml
+conductor = "cargo run -q --bin conductor --"   # default: conductor (word-split, no shell)
+crates = ["core", "cli"]        # default: every member from `cargo metadata --no-deps`
+templates = "path/to/templates" # default: none. Adds --templates (validates the templates embedded in the
+                                # conductor binary; the flag takes no path) and makes changes under the
+                                # directory trigger validate and smokes
+
+[prebuild]                      # analyze-lint only: run `command` (bash -c) when `creates` is missing
+command = "cd web && npm run build"
+creates = "web/dist"            # the crates below are skipped (or --excluded) while it is missing
+requires_tool = "npm"           # optional: skip the pre-build when the tool is not on PATH
+crates = ["web"]
+
+[features]                      # extra cargo features per crate for nextest and its reruns
+core = ["test-helpers"]
+
+[smoke_inputs]                  # extra --input k=v per workflow for the dry-run smokes
+analyze-ux = ["repo=my-repo"]
+```
+
+The crate directories always come from `cargo metadata`, so a crate whose directory isn't its
+name still maps its changed files; `crates` only picks which members are checked (a name that
+isn't a member is an error). If `cargo metadata` fails, a configured `crates` list falls back
+to directory = name with a warning, and with no list verify fails closed. conductor-ai's
+`verify.toml` reproduces its own behaviour: four crates without `conductor-desktop`,
+`conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
+and the `conductor-web` frontend build.
+
+The file is a strict TOML subset parsed in awk, because the scripts run on macOS's bash 3.2
+with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line,
+and the three tables above, with bare or quoted keys. A multi-line array, an inline table, a
+dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
+and line; it is never ignored. A config error fails verify (a `verify config` check), makes
+analyze-lint emit `has_lint_errors`, makes validate-workflows report one blocking finding,
+fails smoke-workflows, and makes detect-workflow-changes report a workflow change so
+validate-workflows runs and says so. It is a separate file because `pipeline.toml` refuses
+unknown keys in every released binary and requires a base pin.
+
 ### Migrating a repo
 
 A repo that carries a fork of the base's workflows moves to the base like this:
@@ -166,7 +212,10 @@ A repo that carries a fork of the base's workflows moves to the base like this:
 3. For each differing workflow, work out why it differs. A step added at a hook point
    (before the push, after the PR, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
    `hook-after-pr` or `hook-reviewers`. Delete the repo copy of the workflow.
-4. Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
+4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh` and
+   `analyze-lint.sh` that only changed the crates, features, conductor command, templates or
+   frontend build with a `.conductor/verify.toml` (above), then delete them.
+   Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
    script, agent, schema or workflow the repo really changes (a different `verify`, its own
    aggregator or `submit-review.sh`). A kept override shadows the base file of the same name.
 5. Repo-only scripts, agents and detect steps the hooks use stay in the repo.
@@ -176,6 +225,11 @@ A repo that carries a fork of the base's workflows moves to the base like this:
    it still shows that no hook covers is a gap in the hook points: list it in an issue.
 
 ## Known gaps
+
+Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
+`conductor-core/src/db/migrations.rs` (a no-op elsewhere), `fmt-fix.sh` lists
+`conductor-web/frontend/bun.lock` (harmless when absent), and `verify.sh` and `analyze-lint.sh`
+need a `Cargo.toml` (a repo without one still overrides them).
 
 The hook points are the three above. Others a repo might want, such as after the review
 (`hook-after-review`) or before verify, are not defined until a real fork needs one. The
