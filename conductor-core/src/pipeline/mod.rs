@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::git::{check_output, git_in};
+use pin::io_err;
 
 /// The directories under `.conductor/` that hold pipeline copies. Top-level
 /// `.conductor/*` files are per-repo configuration and are not compared.
@@ -152,10 +153,6 @@ pub fn read_repo_tree(repo_root: &Path) -> Result<FileTree> {
         }
     }
     Ok(tree)
-}
-
-fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorError {
-    ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
 }
 
 fn walk(dir: &Path, rel: &str, tree: &mut FileTree) -> Result<()> {
