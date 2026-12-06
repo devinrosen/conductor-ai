@@ -90,6 +90,34 @@ cfg_repo 'templates = nope'
 run_script detect-workflow-changes.sh BASE_BRANCH=main
 assert_exit 0; assert_marker has_workflow_changes
 assert_context_contains ".conductor/verify.toml:1"
+
+only_repo() { # FILE CONTENT — a repo with a valid verify.toml on main and only FILE changed
+  local r
+  r=$(scratch_repo)
+  commit_file "$r" README.md base base
+  commit_file "$r" .conductor/verify.toml 'templates = "tpl"' config
+  git -C "$r" update-ref refs/remotes/origin/main HEAD
+  git -C "$r" checkout -q -b feature
+  commit_file "$r" "$1" "$2" change
+  cd "$r" || die "cd failed"
+}
+
+case_begin "a valid change to .conductor/verify.toml alone is a workflow change"
+only_repo .conductor/verify.toml 'conductor = "conductr"'
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_workflow_changes
+assert_context_contains ".conductor/verify.toml"
+
+case_begin "a change to .conductor/pipeline.toml alone is a workflow change"
+only_repo .conductor/pipeline.toml 'base = "0.24.1"'
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_workflow_changes
+assert_context_contains ".conductor/pipeline.toml"
+
+case_begin "another .conductor/ file is still not a workflow change"
+only_repo .conductor/quality-config.toml 'x = 1'
+run_script detect-workflow-changes.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
 cd "$repo" || die "cd failed"
 
 case_begin "unset BASE_BRANCH fails"

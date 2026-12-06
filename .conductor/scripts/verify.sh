@@ -8,7 +8,8 @@
 #   cargo fmt --all --check
 # A root Cargo.toml or Cargo.lock change checks every crate. Only .rs files,
 # Cargo.toml, Cargo.lock and build.rs count as Rust changes. A change under
-# .conductor/ (or the configured templates directory) also runs
+# .conductor/ (any file, including verify.toml and pipeline.toml, #3578) or the
+# configured templates directory also runs
 #   <conductor> workflow validate --all [--templates]
 # (--templates validates the templates embedded in the conductor binary; it takes no path)
 # with the conductor the repo configures (conductor-ai builds it from this worktree,

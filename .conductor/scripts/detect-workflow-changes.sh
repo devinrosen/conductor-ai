@@ -20,6 +20,9 @@ changed_files_to "$diff_tmp"
 # Filter for pipeline files: workflows, scripts, schemas, agent and prompt
 # briefs, and the workflow templates directory .conductor/verify.toml names (#3569).
 # A config error counts as a pipeline change, so validate-workflows runs and reports it.
+# So do .conductor/verify.toml and .conductor/pipeline.toml themselves (#3578): a valid
+# but wrong verify.toml (a misspelled conductor command, a missing templates path)
+# changes how validate and the smokes run, and a pin change swaps every base file.
 # shellcheck source=lib-verify-config.sh
 source "$(lib_path lib-verify-config.sh)"
 config_error=""
@@ -28,7 +31,7 @@ workflow_files=()
 while IFS= read -r -d '' file; do
   [[ -z "$file" ]] && continue
   case "$file" in
-    .conductor/workflows/*|.conductor/scripts/*|.conductor/schemas/*|.conductor/agents/*|.conductor/prompts/*)
+    .conductor/workflows/*|.conductor/scripts/*|.conductor/schemas/*|.conductor/agents/*|.conductor/prompts/*|.conductor/verify.toml|.conductor/pipeline.toml)
       workflow_files+=("$file")
       ;;
     *)
