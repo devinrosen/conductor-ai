@@ -4,6 +4,15 @@
 //! conductor-ai checkout when it has the ref, otherwise from a cached bare clone under the
 //! conductor home. See `conductor pipeline drift`.
 
+pub mod base;
+pub mod pin;
+
+pub use base::{
+    asset_name, base_cache_root, cached_base, default_release_url, ensure_base, fetch_base,
+    http_download, FetchedBase, RELEASE_URL_ENV,
+};
+pub use pin::{pin_path, read_pin, validate_version};
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +48,8 @@ pub enum BaseSource {
     Checkout,
     /// The cached bare clone under the conductor home.
     Cache,
+    /// The base pinned in `.conductor/pipeline.toml`, read from the pipeline-base cache.
+    Pinned,
 }
 
 impl BaseSource {
@@ -46,6 +57,7 @@ impl BaseSource {
         match self {
             BaseSource::Checkout => "checkout",
             BaseSource::Cache => "cache",
+            BaseSource::Pinned => "pinned",
         }
     }
 }
@@ -68,6 +80,9 @@ pub struct DriftReport {
     pub base_ref: String,
     pub base_commit: String,
     pub base_source: BaseSource,
+    /// SHA-256 of the pinned base's tarball. Only set when `base_source` is `pinned`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_checksum: Option<String>,
     pub unchanged: Vec<String>,
     pub overrides: Vec<Override>,
     pub missing: Vec<String>,
@@ -410,16 +425,40 @@ pub fn default_cache_dir() -> PathBuf {
 /// advanced use).
 pub const BASE_URL_ENV: &str = "CONDUCTOR_PIPELINE_BASE_URL";
 
-/// Compare `repo_root`'s pipeline files with conductor-ai's at `base`, defaulting to the
-/// installed conductor's tag. Owns the source-checkout lookup, the cache dir and the
-/// clone-URL override, so every consumer (CLI, MCP) resolves them the same way. `conn` is
-/// optional: without it no registered checkout is used and the cached clone is read.
+/// Compare `repo_root`'s pipeline files with a reference. The reference is, in order: the
+/// git ref `base` when given; the base pinned in `.conductor/pipeline.toml` (fetched into
+/// the pipeline-base cache on first use); the installed conductor's tag. Owns the
+/// source-checkout lookup, the cache dirs and the URL overrides, so every consumer (CLI,
+/// MCP) resolves them the same way. `conn` is optional: without it no registered checkout
+/// is used and the cached clone is read.
 pub fn drift_for_repo(
     conn: Option<&Connection>,
     config: &Config,
     repo_root: &Path,
     base: Option<&str>,
 ) -> Result<DriftReport> {
+    drift_for_repo_with(conn, config, repo_root, base, &http_download)
+}
+
+/// [`drift_for_repo`] with an injectable downloader for the pinned base's release assets.
+pub fn drift_for_repo_with(
+    conn: Option<&Connection>,
+    config: &Config,
+    repo_root: &Path,
+    base: Option<&str>,
+    download: base::Downloader<'_>,
+) -> Result<DriftReport> {
+    if base.is_none() {
+        // An invalid pipeline.toml is an error, never a silent fallback.
+        if let Some(fetched) = ensure_base(
+            repo_root,
+            &base_cache_root(),
+            &default_release_url(),
+            download,
+        )? {
+            return drift_against_base(repo_root, &fetched);
+        }
+    }
     let source_checkout = match conn {
         Some(conn) => find_source_checkout(conn, config)?,
         None => None,
@@ -433,6 +472,27 @@ pub fn drift_for_repo(
         &default_cache_dir(),
         &clone_url,
     )
+}
+
+/// Compare `repo_root`'s pipeline files with a fetched pipeline base.
+pub fn drift_against_base(repo_root: &Path, fetched: &FetchedBase) -> Result<DriftReport> {
+    let repo_tree = read_repo_tree(repo_root)?;
+    let base_tree = read_repo_tree(&fetched.path)?;
+    let (unchanged, overrides, missing, repo_only) = compare(&base_tree, &repo_tree);
+    let mut report = DriftReport {
+        repo_path: repo_root.display().to_string(),
+        base_ref: fetched.version.clone(),
+        base_commit: fetched.commit.clone(),
+        base_source: BaseSource::Pinned,
+        base_checksum: Some(fetched.sha256.clone()),
+        unchanged,
+        overrides,
+        missing,
+        repo_only,
+        drift: false,
+    };
+    report.drift = report.has_drift();
+    Ok(report)
 }
 
 /// Compare `repo_root`'s pipeline files with conductor-ai's at `base_ref`.
@@ -452,6 +512,7 @@ pub fn drift(
         base_ref: base_ref.to_string(),
         base_commit: commit,
         base_source: source,
+        base_checksum: None,
         unchanged,
         overrides,
         missing,
@@ -675,5 +736,66 @@ mod tests {
             err.contains("abc123") && err.contains("scripts/a.sh"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn pinned_repo_compares_with_the_fetched_base() {
+        use base::tests::{good_tarball, serve};
+        let home = tempfile::tempdir().unwrap();
+        let tar = good_tarball("0.24.0");
+        let sum = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&tar)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let calls = std::cell::Cell::new(0);
+        let dl = serve(&tar, sum.clone(), &calls);
+        let repo = tempfile::tempdir().unwrap();
+        write_fixture(repo.path(), ".conductor/pipeline.toml", "base = \"0.24.0\"\n");
+        write_fixture(repo.path(), ".conductor/scripts/verify.sh", "#!/bin/bash\necho hi\n");
+        write_fixture(repo.path(), ".conductor/workflows/x.wf", "local edit\n");
+        write_fixture(repo.path(), ".conductor/scripts/mine.sh", "mine\n");
+
+        let fetched = fetch_base(
+            &home.path().join("pipeline-base"),
+            "0.24.0",
+            "http://x",
+            false,
+            &dl,
+        )
+        .unwrap();
+        let report = drift_against_base(repo.path(), &fetched).unwrap();
+        assert_eq!(report.base_source, BaseSource::Pinned);
+        assert_eq!(report.base_ref, "0.24.0");
+        assert_eq!(report.base_commit, "abc123");
+        assert_eq!(report.base_checksum.as_deref(), Some(sum.as_str()));
+        assert_eq!(report.unchanged, ["scripts/verify.sh"]);
+        assert_eq!(report.repo_only, ["scripts/mine.sh"]);
+        assert_eq!(report.overrides.len(), 1);
+        assert!(report.drift);
+    }
+
+    #[test]
+    fn explicit_base_ignores_the_pin_and_invalid_pin_is_an_error() {
+        let base = fixture_base();
+        let repo = fixture_repo();
+        write_fixture(repo.path(), ".conductor/pipeline.toml", "base = \"0.24.0\"\nbogus = 1\n");
+        let never = |_: &str| -> Result<Vec<u8>> { panic!("network used") };
+        let config = Config::default();
+        // With no --base the invalid pin is reported.
+        let err = drift_for_repo_with(None, &config, repo.path(), None, &never)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bogus") && err.contains("pipeline.toml"), "{err}");
+        // With --base the pin is not consulted: the git path runs (and fails on this ref).
+        let url = base.path().to_string_lossy().into_owned();
+        std::env::set_var(BASE_URL_ENV, &url);
+        let err = drift_for_repo_with(None, &config, repo.path(), Some("v0.0.0-nope"), &never)
+            .unwrap_err()
+            .to_string();
+        std::env::remove_var(BASE_URL_ENV);
+        assert!(err.contains("v0.0.0-nope"), "{err}");
     }
 }

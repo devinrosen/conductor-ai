@@ -15,12 +15,16 @@
 #
 #   1. Verify the release: find the `release: X.Y.Z` commit on origin/main, wait for the
 #      Release workflow run on it, then check that tag vX.Y.Z on origin points at that
-#      commit and that the GitHub release vX.Y.Z exists.
+#      commit and that the GitHub release vX.Y.Z exists with the pipeline base assets
+#      (conductor-pipeline-base-X.Y.Z.tar.gz and its .sha256; missing ones are reported at
+#      the end, not fatal).
 #   2. Close the X.Y.Z milestone (left open, and reported, if it still has open issues).
 #   3. For every later `release/*` branch with no `v` tag, fast-forward it to main when it
 #      has no commits of its own (a plain, non-force push). Otherwise print that main needs
 #      merging in; this script never merges or force-pushes.
-#   4. `./install-cli.sh`, then (when `claude` is on PATH) `claude plugin marketplace update conductor-ai` and
+#   4. `./install-cli.sh`, then `conductor pipeline fetch X.Y.Z` (downloads the base into the
+#      cache and checks its SHA-256, end to end; skipped when step 1 found the assets
+#      missing), then (when `claude` is on PATH) `claude plugin marketplace update conductor-ai` and
 #      `claude plugin update conductor@conductor-ai`, and check the plugin is at X.Y.Z.
 #   5. Print what is left by hand: restart Claude Code or run `/mcp`, plus anything
 #      steps 1-4 could not do (a missing `claude` or a failed plugin update included).
@@ -149,6 +153,24 @@ fi
 url=$(gh release view "$tag" --repo "$repo" --json url -q .url) || die "no GitHub release $tag"
 echo "tag $tag -> ${sha:0:8}; release: $url"
 
+# The pipeline base assets the Release workflow attaches (pipeline/README.md).
+base_asset="conductor-pipeline-base-$v.tar.gz"
+base_ok=1
+if assets=$(gh release view "$tag" --repo "$repo" --json assets -q '.assets[].name'); then
+  for a in "$base_asset" "$base_asset.sha256"; do
+    if ! grep -qxF "$a" <<<"$assets"; then
+      echo "warning: release $tag has no asset $a"
+      leftover "release $tag is missing the pipeline base asset $a; see the Release workflow run"
+      base_ok=0
+    fi
+  done
+else
+  echo "warning: could not list the assets of release $tag"
+  leftover "could not list the assets of release $tag (gh release view $tag --json assets)"
+  base_ok=0
+fi
+[[ $base_ok == 0 ]] || echo "pipeline base assets present: $base_asset and its .sha256"
+
 # --- 2. Close the milestone ------------------------------------------------
 say "Step 2: close milestone $v"
 ms=$(gh api "repos/$repo/milestones?state=all&per_page=100" --paginate \
@@ -216,6 +238,11 @@ say "Step 4: install, update the plugin"
 plugin_cmds="claude plugin marketplace update $marketplace && claude plugin update $plugin"
 if [[ $dry == 1 ]]; then
   echo "[dry-run] would run: ./install-cli.sh"
+  if [[ $base_ok == 1 ]]; then
+    echo "[dry-run] would run: conductor pipeline fetch $v"
+  else
+    echo "[dry-run] would skip conductor pipeline fetch $v (release assets missing)"
+  fi
   echo "[dry-run] would run: claude plugin marketplace update $marketplace"
   echo "[dry-run] would run: claude plugin update $plugin"
   if command -v claude >/dev/null; then
@@ -230,6 +257,12 @@ if [[ $dry == 1 ]]; then
   fi
 else
   ./install-cli.sh
+  if [[ $base_ok == 0 ]]; then
+    echo "skipping conductor pipeline fetch $v: the release assets are missing"
+  elif ! conductor pipeline fetch "$v"; then
+    echo "warning: conductor pipeline fetch $v failed"
+    leftover "fetch the pipeline base: conductor pipeline fetch $v"
+  fi
   if ! command -v claude >/dev/null; then
     echo "warning: claude not found on PATH; plugin not updated"
     leftover "update the plugin: $plugin_cmds"

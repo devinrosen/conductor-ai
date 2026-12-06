@@ -117,16 +117,32 @@ Add `--json` (with `--dry-run`, not with `--templates`) for scripts: stdout then
 conductor pipeline drift [--repo <slug>] [--base <ref>] [--json]
 ```
 
-Compares the repo's `.conductor/` files in `workflows`, `scripts`, `agents`, `prompts`, `schemas` and `tests` (recursively; top-level files such as `config.toml` are per-repo configuration and are not compared) with conductor-ai's at a git ref, and lists:
+Compares the repo's `.conductor/` files in `workflows`, `scripts`, `agents`, `prompts`, `schemas` and `tests` (recursively; top-level files such as `config.toml` are per-repo configuration and are not compared) with conductor-ai's pipeline base (or a git ref), and lists:
 
 - **unchanged copies:** identical to the reference
 - **overrides:** different from the reference, with lines added and removed (`binary` for non-UTF-8 files)
 - **missing:** in the reference, not in the repo
 - **repo-only:** not in the reference
 
-`--base` defaults to the installed conductor's tag (`vX.Y.Z`). The reference is read from git objects, never a working tree: from a registered conductor-ai checkout when it has the ref, otherwise from a bare clone cached at `~/.conductor/cache/pipeline-base/conductor-ai.git`. The first use without a checkout clones `https://github.com/devinrosen/conductor-ai` over the network, and a ref the cache lacks is fetched. Without `--repo` the command compares the git repo of the current directory and needs no database, so CI can run it; `--repo` opens the database read-only to find the slug.
+The reference is, in order: `--base <ref>`, the base pinned in the repo's `.conductor/pipeline.toml` (see below; fetched on first use), the installed conductor's tag (`vX.Y.Z`). An invalid `pipeline.toml` is an error, never a silent fallback. A git ref is read from git objects, never a working tree: from a registered conductor-ai checkout when it has the ref, otherwise from a bare clone cached at `~/.conductor/cache/pipeline-base/conductor-ai.git`. The first use without a checkout clones `https://github.com/devinrosen/conductor-ai` over the network, and a ref the cache lacks is fetched. Without `--repo` the command compares the git repo of the current directory and needs no database, so CI can run it; `--repo` opens the database read-only to find the slug.
 
-Exit status: 0 with no drift, 2 when there are overrides or missing files (unchanged and repo-only files aren't drift), 1 on an error. `--json` prints the same four lists plus `base_ref`, `base_commit`, `base_source` and `drift`; the MCP tool `conductor_pipeline_drift` returns that JSON, with drift in the payload rather than as an error.
+Exit status: 0 with no drift, 2 when there are overrides or missing files (unchanged and repo-only files aren't drift), 1 on an error. `--json` prints the same four lists plus `base_ref`, `base_commit`, `base_source` (`checkout`, `cache` or `pinned`), `base_checksum` (pinned base only) and `drift`; the MCP tool `conductor_pipeline_drift` returns that JSON, with drift in the payload rather than as an error.
+
+## Pinning the pipeline base
+
+Each conductor release carries a **pipeline base**: the generic part of conductor-ai's `.conductor/` (workflows, scripts, agents, prompts, schemas and their fixture tests), attached to the GitHub release as `conductor-pipeline-base-X.Y.Z.tar.gz` with a `.sha256` file. A repo pins the version it uses in `.conductor/pipeline.toml`:
+
+```toml
+base = "0.24.0"
+```
+
+Unknown keys are refused, and a file without `base` is an error. Then:
+
+```bash
+conductor pipeline fetch [<version>] [--repo <slug>] [--force] [--json]
+```
+
+downloads the release asset into `~/.conductor/pipeline-base/<version>/` (the version defaults to the pin of `--repo` or of the current git repo), checks its SHA-256 before extracting, refuses archive entries outside `.conductor/<dirs>`, and moves the result into place only once complete. A version already cached is used with no network, so offline use works after the first fetch. `--force` downloads again. `CONDUCTOR_PIPELINE_RELEASE_URL` overrides the download location. Pinning a version whose release doesn't exist yet (or predates 0.24.0) fails with a message saying so. The checksum comes from the same release, so it catches corrupt downloads, not a compromised release. Nothing resolves from the base yet: today `drift` is its only consumer. See `pipeline/README.md`.
 
 ## Monitoring runs
 

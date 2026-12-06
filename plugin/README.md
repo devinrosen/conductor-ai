@@ -37,7 +37,7 @@ The wrapper always exits 0 with no output. Set `CONDUCTOR_SESSION_HOOK_DEBUG=1` 
 
 ## Pipeline tools
 
-`conductor_pipeline_drift` (`repo` required, `base` optional) compares a repo's `.conductor/` workflows, scripts, agents, prompts, schemas and tests with conductor-ai's at a git ref and returns the same JSON as `conductor pipeline drift --json`: unchanged copies, overrides (lines added and removed), missing and repo-only files, and `drift`. The first use without a registered conductor-ai checkout clones it over the network.
+`conductor_pipeline_drift` (`repo` required, `base` optional) compares a repo's `.conductor/` workflows, scripts, agents, prompts, schemas and tests with conductor-ai's and returns the same JSON as `conductor pipeline drift --json`: unchanged copies, overrides (lines added and removed), missing and repo-only files, and `drift`. The reference is the git ref `base` when given, else the base pinned in the repo's `.conductor/pipeline.toml` (downloaded into `~/.conductor/pipeline-base/` on first use; `conductor pipeline fetch` fills it ahead of time), else the installed version's tag. The first use without a registered conductor-ai checkout clones it over the network.
 
 ## Skills
 

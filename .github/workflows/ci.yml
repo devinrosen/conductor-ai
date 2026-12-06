@@ -79,6 +79,7 @@ jobs:
             pipeline_scripts:
               - '.conductor/scripts/**'
               - '.conductor/tests/**'
+              - 'pipeline/**'
               - 'scripts/release/**'
               - '.github/workflows/ci.yml'
 

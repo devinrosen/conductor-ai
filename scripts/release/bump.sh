@@ -6,15 +6,17 @@
 #     e.g. scripts/release/bump.sh 0.18.1
 #
 # Edits `[workspace.package] version` in the root Cargo.toml and `"version"` in
-# plugin/.claude-plugin/plugin.json (plugin_tests fails when the two differ), then
+# plugin/.claude-plugin/plugin.json (plugin_tests fails when the two differ) and `version`
+# in pipeline/base.toml (the pipeline base's version, packaged by the Release workflow), then
 # runs `cargo update -w --offline` to refresh Cargo.lock. Then it checks:
 #   1. Cargo.lock equals the old lockfile with only the `version` line of each workspace
 #      package (a [[package]] with no `source`) changed. Any other change, such as a
 #      third-party dependency moving, fails the script.
-#   2. Neither Cargo.toml's [workspace.package] nor plugin.json still has the old version.
+#   2. Neither Cargo.toml's [workspace.package], plugin.json nor pipeline/base.toml still has
+#      the old version.
 #
-# When the checks pass it commits exactly those three files (Cargo.toml, Cargo.lock,
-# plugin.json) as `release: X.Y.Z`, verifies the commit's subject and file list (finish.sh
+# When the checks pass it commits exactly those four files (Cargo.toml, Cargo.lock,
+# plugin.json, pipeline/base.toml) as `release: X.Y.Z`, verifies the commit's subject and file list (finish.sh
 # and the Release workflow key on the subject), and prints
 # `git push origin HEAD:release/X.Y.Z` without running it. --no-commit stops before the
 # commit, leaving the edits in the working tree, and prints the commit command.
@@ -48,6 +50,7 @@ if [[ ! $new =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
 fi
 
 plugin=plugin/.claude-plugin/plugin.json
+base=pipeline/base.toml
 
 old=$(awk '
   /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
@@ -65,7 +68,13 @@ if [[ $plugin_old != "$old" ]]; then
   exit 1
 fi
 
-files=(Cargo.toml Cargo.lock "$plugin")
+base_old=$(sed -n 's/^version = "\(.*\)"[[:space:]]*$/\1/p' "$base" | head -1)
+if [[ $base_old != "$old" ]]; then
+  echo "error: $base is at '$base_old' but Cargo.toml is at $old; fix that first" >&2
+  exit 1
+fi
+
+files=(Cargo.toml Cargo.lock "$plugin" "$base")
 if ! git diff --quiet HEAD -- "${files[@]}"; then
   echo "error: uncommitted changes in files this script edits; commit or revert them first:" >&2
   git diff --name-only HEAD -- "${files[@]}" | sed 's/^/  /' >&2
@@ -108,6 +117,18 @@ if [[ $(jq -r .version "$plugin") != "$new" ]]; then
   exit 1
 fi
 
+# pipeline/base.toml: only the top-level `version` line.
+awk -v old="$old" -v new="$new" '
+  !done && $0 == "version = \"" old "\"" { $0 = "version = \"" new "\""; done = 1 }
+  { print }
+' "$base" > "$tmp/out"
+cat "$tmp/out" > "$base"
+if ! grep -qxF "version = \"$new\"" "$base"; then
+  echo "error: failed to rewrite version in $base" >&2
+  echo "undo: $undo" >&2
+  exit 1
+fi
+
 if ! cargo update -w --offline > "$tmp/cargo.log" 2>&1; then
   cat "$tmp/cargo.log" >&2
   echo "error: cargo update -w --offline failed (--offline needs the crates.io index cached; any earlier build fills it)" >&2
@@ -143,8 +164,9 @@ fi
 
 # Check 2: no stale old version where the bump owns it.
 if awk -v old="$old" '/^\[/ { p = ($0 == "[workspace.package]") } p && $0 == "version = \"" old "\""' Cargo.toml | grep -q . \
-  || [[ $(jq -r .version "$plugin") == "$old" ]]; then
-  echo "error: Cargo.toml [workspace.package] or $plugin still has $old" >&2
+  || [[ $(jq -r .version "$plugin") == "$old" ]] \
+  || grep -qxF "version = \"$old\"" "$base"; then
+  echo "error: Cargo.toml [workspace.package], $plugin or $base still has $old" >&2
   echo "undo: $undo" >&2
   exit 1
 fi

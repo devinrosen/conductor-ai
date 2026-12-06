@@ -2468,3 +2468,45 @@ fn pipeline_drift_exit_status_and_json() {
         .success()
         .stdout(predicate::str::contains("1 repo-only"));
 }
+
+#[test]
+fn pipeline_fetch_errors_are_clear() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    git_fixture(repo.path(), &["init", "-q", "-b", "main"]);
+
+    // No pin and no version.
+    conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "fetch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no pipeline.toml"));
+
+    // A malformed version never reaches the network.
+    conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "fetch", "0.24"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("X.Y.Z"));
+
+    // An invalid pin names the file and the key.
+    write_fixture(
+        repo.path(),
+        ".conductor/pipeline.toml",
+        "base = \"0.24.0\"\nbogus = 1\n",
+    );
+    conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "fetch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("pipeline.toml").and(predicate::str::contains("bogus")));
+    conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "drift"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("bogus"));
+}

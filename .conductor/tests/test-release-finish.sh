@@ -107,4 +107,99 @@ assert_stdout_not_contains "NEW finish.sh"
 assert_stdout_contains "changed again after a re-exec"
 assert_stderr_contains "no 'release: 0.9.9' commit"
 
+# --- Release assets and the base fetch --------------------------------------------------
+# A fuller stub set: gh knows the release, its assets (GH_ASSETS) and a closed milestone;
+# claude reports the plugin at 0.9.9; conductor logs its arguments to $CALLS (and exits
+# CONDUCTOR_RC).
+RSTUB=$(scratch_dir)
+cat > "$RSTUB/gh" <<'STUBEOF'
+#!/bin/sh
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "repo view") echo owner/scratch; exit 0 ;;
+  "release view")
+    case "$*" in
+      *"--json assets"*) for a in $GH_ASSETS; do echo "$a"; done; exit 0 ;;
+      *"--json url"*) echo https://example.test/release; exit 0 ;;
+      *) exit 0 ;;
+    esac ;;
+  api*) echo '[{"title":"0.9.9","state":"closed","number":1,"open_issues":0}]'; exit 0 ;;
+esac
+exit 1
+STUBEOF
+cat > "$RSTUB/claude" <<'STUBEOF'
+#!/bin/sh
+case "$*" in
+  "plugin list --json") echo '[{"id":"conductor@conductor-ai","version":"0.9.9"}]' ;;
+esac
+exit 0
+STUBEOF
+cat > "$RSTUB/conductor" <<'STUBEOF'
+#!/bin/sh
+echo "conductor $*" >> "$CALLS"
+exit "${CONDUCTOR_RC:-0}"
+STUBEOF
+chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor"
+ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
+
+# new_release_clone — new_clone plus an install-cli.sh stub and a pushed `release: 0.9.9`
+# commit tagged v0.9.9, so step 1 sees an already released version.
+new_release_clone() {
+  new_clone
+  printf '#!/bin/sh\necho install-cli >> "$CALLS"\n' > install-cli.sh
+  chmod +x install-cli.sh
+  git add -A
+  git commit -q -m "install stub"
+  commit_file "$clone" release.txt x "release: 0.9.9"
+  git tag -a v0.9.9 -m v0.9.9
+  git push -q origin main v0.9.9 >/dev/null 2>&1 || die "git push failed"
+}
+
+run_release_finish() {
+  local errf
+  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  STDOUT=$(PATH="$RSTUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
+  EXIT=$?
+  STDERR=$(cat "$errf")
+  rm -f "$errf"
+}
+
+case_begin "assets present: runs conductor pipeline fetch after install-cli.sh, exit 0"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "pipeline base assets present"
+assert_eq "install-cli
+conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
+
+case_begin "a failed fetch is listed as left over, exit 1"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" CONDUCTOR_RC=1 run_release_finish 0.9.9
+assert_exit 1
+assert_stdout_contains "Left over from this run"
+assert_stdout_contains "fetch the pipeline base: conductor pipeline fetch 0.9.9"
+
+case_begin "a missing asset is listed as left over, and the fetch is skipped"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="conductor-pipeline-base-0.9.9.tar.gz" run_release_finish 0.9.9
+assert_exit 1
+assert_stdout_contains "has no asset conductor-pipeline-base-0.9.9.tar.gz.sha256"
+assert_stdout_contains "missing the pipeline base asset conductor-pipeline-base-0.9.9.tar.gz.sha256"
+assert_eq "install-cli" "$(cat "$CALLS")" "calls"
+
+case_begin "--dry-run prints the fetch and takes no action"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
+assert_exit 0
+assert_stdout_contains "would run: conductor pipeline fetch 0.9.9"
+if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
+
 finish

@@ -24,6 +24,26 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             };
             handle_drift(conn.as_ref(), &config, repo, base, json)
         }
+        PipelineCommands::Fetch {
+            version,
+            repo,
+            force,
+            json,
+        } => {
+            let repo_root = match &repo {
+                Some(_) => {
+                    let config = conductor_core::config::load_config()?;
+                    let conn = conductor_core::db::open_database_read_only(
+                        &conductor_core::config::db_path(),
+                    )?;
+                    resolve_repo_root(conn.as_ref(), &config, &repo)?
+                }
+                // A version argument makes the repo irrelevant: don't require a git repo.
+                None if version.is_some() => PathBuf::new(),
+                None => resolve_repo_root(None, &Default::default(), &None)?,
+            };
+            handle_fetch(&repo_root, version, force, json)
+        }
     }
 }
 
@@ -34,7 +54,22 @@ pub fn handle_drift(
     base: Option<String>,
     json: bool,
 ) -> Result<i32> {
-    let repo_root: PathBuf = match &repo {
+    let repo_root = resolve_repo_root(conn, config, &repo)?;
+    let report = pipeline::drift_for_repo(conn, config, &repo_root, base.as_deref())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", render_drift_text(&report));
+    }
+    Ok(exit_code(&report))
+}
+
+fn resolve_repo_root(
+    conn: Option<&Connection>,
+    config: &conductor_core::config::Config,
+    repo: &Option<String>,
+) -> Result<PathBuf> {
+    Ok(match repo {
         Some(slug) => {
             let Some(conn) = conn else {
                 bail!("--repo needs the conductor database, which is not available");
@@ -43,14 +78,65 @@ pub fn handle_drift(
             PathBuf::from(r.local_path)
         }
         None => git_toplevel(&std::env::current_dir()?)?,
+    })
+}
+
+/// Fetch a pipeline base into the cache. The version is the argument, else the pin of
+/// `repo_root`. Exit 0, or an error.
+pub fn handle_fetch(
+    repo_root: &Path,
+    version: Option<String>,
+    force: bool,
+    json: bool,
+) -> Result<i32> {
+    let version = match version {
+        Some(v) => v,
+        None => match pipeline::read_pin(repo_root)? {
+            Some(v) => v,
+            None => bail!(
+                "no pipeline.toml in {}; pass a version, for example `conductor pipeline fetch 0.24.0`",
+                repo_root.display()
+            ),
+        },
     };
-    let report = pipeline::drift_for_repo(conn, config, &repo_root, base.as_deref())?;
+    let fetched = pipeline::fetch_base(
+        &pipeline::base_cache_root(),
+        &version,
+        &pipeline::default_release_url(),
+        force,
+        &pipeline::http_download,
+    )?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", render_fetch_json(&fetched));
     } else {
-        print!("{}", render_drift_text(&report));
+        println!("{}", render_fetch_text(&fetched));
     }
-    Ok(exit_code(&report))
+    Ok(0)
+}
+
+pub fn render_fetch_text(f: &pipeline::FetchedBase) -> String {
+    let what = if f.fetched {
+        "fetched"
+    } else {
+        "already cached"
+    };
+    format!(
+        "pipeline base {} {what} at {} (sha256 {})",
+        f.version,
+        f.path.display(),
+        f.sha256
+    )
+}
+
+pub fn render_fetch_json(f: &pipeline::FetchedBase) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": f.version,
+        "path": f.path.display().to_string(),
+        "sha256": f.sha256,
+        "commit": f.commit,
+        "cached": !f.fetched,
+    }))
+    .expect("json value serializes")
 }
 
 /// 0 with no drift, 2 with overrides or missing files.
@@ -81,12 +167,18 @@ fn git_toplevel(dir: &Path) -> Result<PathBuf> {
 
 pub fn render_drift_text(r: &DriftReport) -> String {
     let short = &r.base_commit[..r.base_commit.len().min(7)];
-    let mut out = format!(
-        "Comparing {}/.conductor with conductor-ai {} ({short}, from {})\n",
-        r.repo_path,
-        r.base_ref,
-        r.base_source.as_str()
-    );
+    let mut out = match r.base_source {
+        pipeline::BaseSource::Pinned => format!(
+            "Comparing {}/.conductor with pinned base {} ({short})\n",
+            r.repo_path, r.base_ref
+        ),
+        _ => format!(
+            "Comparing {}/.conductor with conductor-ai {} ({short}, from {})\n",
+            r.repo_path,
+            r.base_ref,
+            r.base_source.as_str()
+        ),
+    };
     if !r.overrides.is_empty() {
         out.push_str(&format!("\nOverrides ({}):\n", r.overrides.len()));
         for o in &r.overrides {
@@ -136,6 +228,7 @@ mod tests {
             base_ref: "v1.0.0".into(),
             base_commit: "abcdef0123456789".into(),
             base_source: BaseSource::Cache,
+            base_checksum: None,
             unchanged: vec!["scripts/a.sh".into()],
             overrides,
             missing,
@@ -180,5 +273,31 @@ mod tests {
             text.contains("1 unchanged, 1 overrides, 1 missing, 1 repo-only"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn pinned_text_names_the_pinned_base() {
+        let mut r = report(vec![], vec![]);
+        r.base_source = BaseSource::Pinned;
+        r.base_ref = "0.24.0".into();
+        let text = render_drift_text(&r);
+        assert!(text.contains("with pinned base 0.24.0 (abcdef0)"), "{text}");
+    }
+
+    #[test]
+    fn fetch_output_says_whether_it_downloaded() {
+        let mut f = pipeline::FetchedBase {
+            path: "/c/0.24.0".into(),
+            version: "0.24.0".into(),
+            sha256: "ab".repeat(32),
+            commit: "abc".into(),
+            fetched: true,
+        };
+        assert!(render_fetch_text(&f).contains("0.24.0 fetched at /c/0.24.0 (sha256 abab"));
+        f.fetched = false;
+        assert!(render_fetch_text(&f).contains("already cached"));
+        let v: serde_json::Value = serde_json::from_str(&render_fetch_json(&f)).unwrap();
+        assert_eq!(v["cached"], true);
+        assert_eq!(v["version"], "0.24.0");
     }
 }

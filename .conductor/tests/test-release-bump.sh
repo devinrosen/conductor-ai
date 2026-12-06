@@ -6,6 +6,7 @@ source "$(dirname "$0")/lib.sh"
 command -v cargo >/dev/null 2>&1 || die "cargo is required"
 
 PLUGIN=plugin/.claude-plugin/plugin.json
+BASE=pipeline/base.toml
 BUMP="$REPO_ROOT/scripts/release/bump.sh"
 
 # new_workspace — scratch repo at 0.1.0 with one commit; cd into it.
@@ -13,7 +14,8 @@ new_workspace() {
   repo=$(scratch_repo)
   cd "$repo" || die "cd failed"
   printf '[workspace]\nmembers = ["a"]\nresolver = "2"\n\n[workspace.package]\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
-  mkdir -p a/src "$(dirname "$PLUGIN")"
+  mkdir -p a/src "$(dirname "$PLUGIN")" pipeline
+  printf '# the base\nversion = "0.1.0"\nexclude = []\n' > "$BASE"
   printf '[package]\nname = "a"\nversion.workspace = true\nedition.workspace = true\n' > a/Cargo.toml
   : > a/src/lib.rs
   printf '{\n  "name": "scratch",\n  "version": "0.1.0"\n}\n' > "$PLUGIN"
@@ -33,9 +35,9 @@ run_bump() {
   rm -f "$errf"
 }
 
-EXPECTED_FILES=$(printf '%s\n' Cargo.lock Cargo.toml "$PLUGIN" | LC_ALL=C sort)
+EXPECTED_FILES=$(printf '%s\n' Cargo.lock Cargo.toml "$PLUGIN" "$BASE" | LC_ALL=C sort)
 
-case_begin "commits only the three files as 'release: X.Y.Z' and prints the push command"
+case_begin "commits only the four files as 'release: X.Y.Z' and prints the push command"
 new_workspace
 run_bump 0.2.0
 assert_exit 0
@@ -43,6 +45,8 @@ assert_eq "release: 0.2.0" "$(git log -1 --format=%s)" "subject"
 assert_eq "$EXPECTED_FILES" "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
 assert_eq "" "$(git status --porcelain)" "tree status"
 assert_stdout_contains "git push origin HEAD:release/0.2.0"
+assert_eq 'version = "0.2.0"' "$(grep '^version' "$BASE")" "pipeline base version"
+assert_eq "# the base" "$(head -1 "$BASE")" "base.toml comment kept"
 
 case_begin "--no-commit leaves HEAD alone and prints the commit command"
 new_workspace
@@ -79,6 +83,17 @@ run_bump 0.2.0
 assert_exit 0
 assert_eq "$EXPECTED_FILES" "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
 assert_eq " M other.txt" "$(git status --porcelain)" "tree status"
+
+case_begin "pipeline/base.toml at another version: exit 1, nothing edited"
+new_workspace
+printf 'version = "0.0.9"\n' > "$BASE"
+git commit -q -am "base drift"
+head=$(git rev-parse HEAD)
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "$BASE"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "" "$(git status --porcelain)" "tree status"
 
 case_begin "bad flag: exit 2"
 new_workspace

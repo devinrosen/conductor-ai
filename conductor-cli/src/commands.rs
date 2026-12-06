@@ -1061,8 +1061,11 @@ mod tests {
 #[derive(Subcommand)]
 pub enum PipelineCommands {
     /// Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests)
-    /// with conductor-ai's at a git ref, listing unchanged copies, overrides, missing
+    /// with conductor-ai's pipeline base, listing unchanged copies, overrides, missing
     /// and repo-only files.
+    ///
+    /// The reference is the git ref given with --base, else the base pinned in the repo's
+    /// .conductor/pipeline.toml (fetched on first use), else the installed version's tag.
     ///
     /// Exit status: 0 with no drift, 2 when there are overrides or missing files,
     /// 1 on an error. Without --repo it compares the git repo of the current directory
@@ -1071,9 +1074,28 @@ pub enum PipelineCommands {
         /// Registered repo slug (default: the git repo of the current directory)
         #[arg(long)]
         repo: Option<String>,
-        /// conductor-ai git ref to compare with (default: the installed version's tag, vX.Y.Z)
+        /// conductor-ai git ref to compare with (default: the repo's pinned base, else the
+        /// installed version's tag, vX.Y.Z)
         #[arg(long)]
         base: Option<String>,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a released pipeline base into ~/.conductor/pipeline-base/<version>/,
+    /// verifying its SHA-256. A version already cached is used without the network.
+    ///
+    /// The version defaults to the base pinned in .conductor/pipeline.toml of --repo or of
+    /// the git repo of the current directory. Needs no database unless --repo is given.
+    Fetch {
+        /// Base version, X.Y.Z (default: the repo's pin)
+        version: Option<String>,
+        /// Registered repo slug whose pin to use (default: the git repo of the current directory)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Download again even when the version is cached
+        #[arg(long)]
+        force: bool,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
