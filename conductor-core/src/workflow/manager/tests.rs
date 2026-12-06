@@ -1572,6 +1572,7 @@ fn test_validate_single_surfaces_warnings_for_unknown_bot() {
         timeout: None,
         max_turns: None,
         require_output: None,
+        optional: false,
     }));
     // known_bots is empty, so "unknown-bot" should produce a warning
     let known_bots = std::collections::HashSet::new();
@@ -1611,6 +1612,7 @@ fn test_validate_single_reports_errors_for_missing_agent() {
         timeout: None,
         max_turns: None,
         require_output: None,
+        optional: false,
     }));
     let known_bots = std::collections::HashSet::new();
     let path = tmp.path().to_str().unwrap();

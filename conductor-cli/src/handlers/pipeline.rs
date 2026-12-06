@@ -193,13 +193,26 @@ pub fn render_drift_text(r: &DriftReport) -> String {
             }
         }
     }
+    let pinned = r.base_source == pipeline::BaseSource::Pinned;
     let sections: [(&str, &Vec<String>, &str); 3] = [
-        ("Missing", &r.missing, ""),
+        if pinned {
+            (
+                "From base",
+                &r.missing,
+                " (not copied; a run resolves them from the pinned base)",
+            )
+        } else {
+            ("Missing", &r.missing, "")
+        },
         ("Repo-only", &r.repo_only, ""),
         (
             "Unchanged copies",
             &r.unchanged,
-            " (can be deleted once layered resolution lands)",
+            if pinned {
+                " (identical to the base's; can be deleted, a run resolves them from the base)"
+            } else {
+                " (identical to the reference's)"
+            },
         ),
     ];
     for (title, files, hint) in sections {
@@ -212,10 +225,11 @@ pub fn render_drift_text(r: &DriftReport) -> String {
         }
     }
     out.push_str(&format!(
-        "\n{} unchanged, {} overrides, {} missing, {} repo-only\n",
+        "\n{} unchanged, {} overrides, {} {}, {} repo-only\n",
         r.unchanged.len(),
         r.overrides.len(),
         r.missing.len(),
+        if pinned { "from base" } else { "missing" },
         r.repo_only.len()
     ));
     out

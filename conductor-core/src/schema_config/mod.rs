@@ -21,13 +21,14 @@ mod types;
 mod tests;
 
 // Re-export all public items to preserve the existing `crate::schema_config::X` API.
-pub use issues::{check_schemas, find_missing_schemas, SchemaIssue};
-pub use loader::{load_schema, parse_schema_content};
+pub use issues::{check_schemas, check_schemas_layered, find_missing_schemas, SchemaIssue};
+pub use loader::{load_schema, load_schema_layered, parse_schema_content};
 pub use prompt::generate_prompt_instructions;
 pub use tool_definition::schema_to_tool_json;
 pub use types::{ArrayItems, FieldDef, FieldType, OutputSchema, SchemaRef};
 
 // Items used by tests that are not otherwise public — re-export under cfg(test).
+#[cfg(test)]
 #[cfg(test)]
 pub(crate) use loader::load_schema_by_path;
 #[cfg(test)]

@@ -281,6 +281,9 @@ pub struct WorkflowExecStandalone {
     pub smoke: Option<crate::workflow::SmokeStop>,
     /// Usage admission check for a top-level start (#3491).
     pub usage_admission: UsageAdmission,
+    /// The pipeline (pinned base) this run resolves its files from. `None`: resolve it at
+    /// start, fetching a pinned base that isn't cached. A child run gets its parent's.
+    pub pipeline: Option<crate::pipeline::RunPipeline>,
 }
 
 impl WorkflowExecStandalone {
@@ -322,6 +325,7 @@ impl WorkflowExecStandalone {
             iteration: 0,
             smoke: None,
             usage_admission: UsageAdmission::Skip,
+            pipeline: None,
         }
     }
 }

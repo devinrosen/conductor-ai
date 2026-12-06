@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
+use crate::workflow::manager::definitions::effective_paths;
 
 /// Child workflows that must start a new run on resume instead of resuming
 /// their earlier run (set when the parent is resumed from a step or restarted).
@@ -302,7 +303,35 @@ impl ConductorChildWorkflowRunner {
             default_bot_name: params.as_identity,
             iteration: params.iteration,
             smoke: self.smoke.clone(),
+            // Set by `execute_child` from the parent run's recorded pipeline.
+            pipeline: None,
         }
+    }
+
+    /// The pipeline a child run resolves its files from: the version recorded on the parent
+    /// run's row, so every child of a run uses the parent's base whatever `pipeline.toml`
+    /// says now. A child retargeted to another repo resolves that repo's own pin instead,
+    /// because the parent's base is the wrong one for it.
+    fn child_pipeline(
+        &self,
+        parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
+        parent_repo_path: &str,
+        target: &ChildTarget,
+    ) -> Result<crate::pipeline::RunPipeline, EngineError> {
+        use crate::pipeline::{FetchPolicy, RunPipeline};
+        let wrap = |e: crate::error::ConductorError| EngineError::Workflow(e.to_string());
+        let (wd, repo) = effective_paths(&target.working_dir, &target.repo_path);
+        let (wd, repo) = (std::path::Path::new(wd), std::path::Path::new(repo));
+        if target.retargeted && target.repo_path != parent_repo_path {
+            return RunPipeline::resolve(wd, repo, FetchPolicy::FetchIfMissing).map_err(wrap);
+        }
+        let recorded = {
+            let conn = self.conn.lock().map_err(bridge_lock_err)?;
+            crate::workflow::get_workflow_run_pipeline(&conn, &parent_ctx.workflow_run_id)
+                .map_err(wrap)?
+        };
+        RunPipeline::from_recorded_row(recorded.as_ref(), wd, repo, FetchPolicy::FetchIfMissing)
+            .map_err(wrap)
     }
 
     /// Project a parent's `ChildWorkflowContext` into the `WorkflowResumeInput`
@@ -350,18 +379,25 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             .run_ctx
             .get(crate::workflow::engine_keys::REPO_PATH)
             .unwrap_or_default();
-        let wf_dirs = crate::workflow::manager::definitions::workflow_dirs(
-            &parent_working_dir,
-            &parent_repo_path,
+        // The child resolves through the parent's layers: worktree, repo, then the pinned
+        // base the parent run resolved at start.
+        let (layer_wd, layer_repo) = effective_paths(&parent_working_dir, &parent_repo_path);
+        let layers = runkon_flow::lookup::PipelineLayers::new(
+            std::path::Path::new(layer_wd),
+            std::path::Path::new(layer_repo),
+            parent_ctx.run_ctx.fallback_roots(),
         );
-        let wf_dir_refs: Vec<&std::path::Path> = wf_dirs.iter().map(|p| p.as_path()).collect();
-        let core_def = runkon_flow::dsl::load_workflow_by_name(&wf_dir_refs, workflow_name)
-            .map_err(|e| {
-                EngineError::Workflow(format!(
-                    "failed to load sub-workflow '{}': {e}",
-                    workflow_name
-                ))
-            })?;
+        let (core_def, _origin) = runkon_flow::dsl::load_workflow_layered(
+            &layers,
+            std::path::Path::new(".conductor/workflows"),
+            workflow_name,
+        )
+        .map_err(|e| {
+            EngineError::Workflow(format!(
+                "failed to load sub-workflow '{}': {e}",
+                workflow_name
+            ))
+        })?;
 
         validate_child_ticket_input(workflow_name, &params.inputs)
             .map_err(EngineError::Workflow)?;
@@ -392,8 +428,10 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
         // Route child workflows through execute_workflow_standalone so they use
         // FlowEngine::run() — keeping event emission and step tracking consistent
         // between parent and child runs.
-        let standalone_params =
+        let child_pipeline = self.child_pipeline(parent_ctx, &parent_repo_path, &target)?;
+        let mut standalone_params =
             self.build_child_standalone_params(core_def, parent_ctx, params, target);
+        standalone_params.pipeline = Some(child_pipeline);
 
         let core_result =
             super::super::coordinator::execute_workflow_standalone(&standalone_params).map_err(

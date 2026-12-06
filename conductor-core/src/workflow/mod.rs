@@ -67,7 +67,8 @@ pub use coordinator::{
 };
 pub use estimation::{Confidence, Estimate, LiveEstimate, StepEstimates};
 pub use manager::definitions::{
-    list_defs, list_defs_with_validation, load_def_by_name, validate_single,
+    list_defs, list_defs_with_pipeline, list_defs_with_validation, load_def_by_name,
+    load_def_by_name_with_pipeline, load_def_for_run, validate_single,
 };
 pub use manager::failure_chain::{
     chain_or_empty, child_failure_chain, failed_call_step_chain, format_failure_cause,
@@ -86,9 +87,10 @@ pub use manager::gate_plan::{
 };
 pub use manager::lifecycle::{
     cancel_run, create_workflow_run, create_workflow_run_with_targets, fail_workflow_run,
-    mark_run_resuming, persist_workflow_metrics, set_dismissed, set_waiting_blocked_on,
-    set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
-    update_workflow_status,
+    get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics, set_dismissed,
+    set_waiting_blocked_on, set_workflow_run_default_bot_name, set_workflow_run_inputs,
+    set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
+    RecordedPipeline,
 };
 pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,

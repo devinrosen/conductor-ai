@@ -136,6 +136,7 @@ fn validate_workflow_resources(
     working_dir: &str,
     repo_path: &str,
     extra_plugin_dirs: &[String],
+    fallback: &runkon_flow::lookup::FallbackRoots,
 ) -> Result<()> {
     let mut all_agents = runkon_flow::dsl::collect_agent_names(&workflow.body);
     all_agents.extend(runkon_flow::dsl::collect_agent_names(&workflow.always));
@@ -150,12 +151,13 @@ fn validate_workflow_resources(
             all_plugin_dirs.push(dir);
         }
     }
-    let missing_agents = crate::agent_config::find_missing_agents(
+    let missing_agents = crate::agent_config::find_missing_agents_layered(
         working_dir,
         repo_path,
         &specs,
         Some(&workflow.name),
         &all_plugin_dirs,
+        fallback,
     );
     if !missing_agents.is_empty() {
         return Err(ConductorError::Workflow(format!(
@@ -166,11 +168,12 @@ fn validate_workflow_resources(
 
     let all_snippets = workflow.collect_all_snippet_refs();
     if !all_snippets.is_empty() {
-        let missing_snippets = crate::prompt_config::find_missing_snippets(
+        let missing_snippets = crate::prompt_config::find_missing_snippets_layered(
             working_dir,
             repo_path,
             &all_snippets,
             Some(&workflow.name),
+            fallback,
         );
         if !missing_snippets.is_empty() {
             return Err(ConductorError::Workflow(format!(
@@ -182,11 +185,12 @@ fn validate_workflow_resources(
 
     let all_schemas = workflow.collect_all_schema_refs();
     if !all_schemas.is_empty() {
-        let schema_issues = crate::schema_config::check_schemas(
+        let schema_issues = crate::schema_config::check_schemas_layered(
             working_dir,
             repo_path,
             &all_schemas,
             Some(&workflow.name),
+            fallback,
         );
         if !schema_issues.is_empty() {
             let details: Vec<String> = schema_issues
@@ -708,7 +712,17 @@ fn build_flow_engine(
 /// catch-all action executor and the four item providers, so
 /// `FlowEngine::validate` rejects what a run would reject. No resolver in it
 /// is ever polled, and the in-memory database is never written.
+#[cfg(test)]
 pub(crate) fn build_validation_engine() -> Result<runkon_flow::FlowEngine> {
+    build_validation_engine_with(None)
+}
+
+/// [`build_validation_engine`] that, given the worktree and the pinned base's roots, also
+/// resolves `call workflow` children through the same layers as a run (worktree, then the
+/// fallback roots), so `FlowEngine::validate` rejects a missing child.
+pub(crate) fn build_validation_engine_with(
+    layers: Option<(&str, &runkon_flow::lookup::FallbackRoots)>,
+) -> Result<runkon_flow::FlowEngine> {
     use std::sync::Mutex;
     let wrap = |e: runkon_flow::engine_error::EngineError| {
         ConductorError::Workflow(format!("failed to build validation engine: {e}"))
@@ -738,9 +752,17 @@ pub(crate) fn build_validation_engine() -> Result<runkon_flow::FlowEngine> {
         ),
     ))
     .map_err(wrap)?;
-    super::runkon_bridge::with_rk_item_providers(builder, conn, &config, None)
-        .build()
-        .map_err(wrap)
+    let builder = super::runkon_bridge::with_rk_item_providers(builder, conn, &config, None);
+    let builder = match layers {
+        Some((working_dir, fallback)) if !working_dir.is_empty() => builder
+            .workflow_dir_with_fallbacks(
+                std::path::Path::new(working_dir).join(".conductor/workflows"),
+                fallback,
+                ".conductor/workflows",
+            ),
+        _ => builder,
+    };
+    builder.build().map_err(wrap)
 }
 
 /// Variable names conductor injects into a run's inputs: the keys set by
@@ -840,6 +862,7 @@ fn make_schema_resolver(
     workflow_name: String,
     working_dir: String,
     repo_path: String,
+    fallback: runkon_flow::lookup::FallbackRoots,
 ) -> Arc<
     dyn Fn(&str) -> runkon_flow::engine_error::Result<runkon_flow::output_schema::OutputSchema>
         + Send
@@ -847,11 +870,12 @@ fn make_schema_resolver(
 > {
     Arc::new(move |name| {
         let schema_ref = crate::schema_config::SchemaRef::from_str_value(name);
-        crate::schema_config::load_schema(
+        crate::schema_config::load_schema_layered(
             &working_dir,
             &repo_path,
             &schema_ref,
             Some(&workflow_name),
+            &fallback,
         )
         .map_err(|e| runkon_flow::engine_error::EngineError::Workflow(e.to_string()))
     })
@@ -905,6 +929,18 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     let config = &params.config;
     let workflow = &params.workflow;
 
+    // Resolve the pipeline once for the whole run: the pinned base its files come from,
+    // fetched on first use. A child run gets its parent's. Done before the database lock is
+    // taken, so a download never holds the shared connection.
+    let pipeline = match &params.pipeline {
+        Some(p) => p.clone(),
+        None => crate::pipeline::RunPipeline::resolve(
+            std::path::Path::new(&params.working_dir),
+            std::path::Path::new(&params.repo_path),
+            crate::pipeline::FetchPolicy::FetchIfMissing,
+        )?,
+    };
+
     // -----------------------------------------------------------------------
     // Setup phase — acquire lock once, do all pre-run work, release.
     // -----------------------------------------------------------------------
@@ -927,6 +963,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             &params.working_dir,
             &params.repo_path,
             &params.extra_plugin_dirs,
+            &pipeline.fallback,
         )?;
 
         // Fill declared defaults and check required inputs before any DB row
@@ -1017,6 +1054,9 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             params.parent_workflow_run_id.as_deref(),
             params.target_label.as_deref(),
         )?;
+
+        // Record the pipeline base the run resolved; children and resumes rebuild from it.
+        crate::workflow::set_workflow_run_pipeline(conn, &wf_run.id, &pipeline)?;
 
         // Write child run ID back to parent step immediately so TUI can drill in while running.
         if let Some(ref step_id) = params.parent_step_id {
@@ -1153,6 +1193,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         workflow.name.clone(),
         params.working_dir.clone(),
         params.repo_path.clone(),
+        pipeline.fallback.clone(),
     );
 
     let mut rk_exec_config = params.exec_config.clone();
@@ -1174,17 +1215,20 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         script_env_provider,
         workflow_run_id: wf_run_id.clone(),
         workflow_name: workflow.name.clone(),
-        run_ctx: std::sync::Arc::new(super::run_context::WorktreeRunContext::new(
-            params.working_dir.clone(),
-            params.repo_path.clone(),
-            params.worktree_id.clone(),
-            params.ticket_id.clone(),
-            effective_repo_id_owned,
-            wf_run_id.clone(),
-            workflow.name.clone(),
-            parent_run_id_opt(&parent_run_id),
-            params.exec_config.shutdown.clone(),
-        )) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+        run_ctx: std::sync::Arc::new(
+            super::run_context::WorktreeRunContext::new(
+                params.working_dir.clone(),
+                params.repo_path.clone(),
+                params.worktree_id.clone(),
+                params.ticket_id.clone(),
+                effective_repo_id_owned,
+                wf_run_id.clone(),
+                workflow.name.clone(),
+                parent_run_id_opt(&parent_run_id),
+                params.exec_config.shutdown.clone(),
+            )
+            .with_fallback_roots(pipeline.fallback.clone()),
+        ) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
         extra_plugin_dirs: params.extra_plugin_dirs.clone(),
         model: params.model.clone(),
         exec_config: rk_exec_config,
@@ -1498,7 +1542,9 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
 
     // Pre-execution phase: validate, reset, and prepare. Lock shared_conn for the
     // duration so all mutations complete before the FlowEngine takes over.
-    let (wf_run, worktree_path, repo_path, snapshot_string, repo_owner, fresh_children) = {
+    // Phase 1 (short lock): load and validate the run, find its paths and read the pipeline
+    // it recorded. Nothing is changed yet.
+    let (wf_run, all_steps, worktree_path, repo_path, snapshot_string, repo_owner, recorded) = {
         let guard = lock_shared(&shared_conn)?;
         let conn: &Connection = &guard;
         let wt_mgr = WorktreeManager::new(conn, config);
@@ -1605,6 +1651,36 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             (path.clone(), String::new(), path, owner)
         };
 
+        let recorded = crate::workflow::get_workflow_run_pipeline(conn, &wf_run.id)?;
+
+        (
+            wf_run,
+            all_steps,
+            worktree_path,
+            repo_path,
+            snapshot_string,
+            repo_owner,
+            recorded,
+        )
+    };
+
+    // Rebuild the pipeline from what the run recorded at start, never from the current
+    // `pipeline.toml`: a resume reads the same base as the first attempt, and refuses a
+    // cached base whose checksum differs. Before any state is reset, so a refusal leaves the
+    // run as it was. Done without the database lock, like a run's start: a deleted cache
+    // downloads here.
+    let pipeline = crate::pipeline::RunPipeline::from_recorded_row(
+        recorded.as_ref(),
+        std::path::Path::new(&worktree_path),
+        std::path::Path::new(&repo_path),
+        crate::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
+
+    // Phase 2 (lock again): admission, then reset the run's steps and status.
+    let fresh_children = {
+        let guard = lock_shared(&shared_conn)?;
+        let conn: &Connection = &guard;
+
         // Usage admission (#3491) for a person-initiated resume of a top-level run,
         // before any status change so a refusal leaves the run as it was. The size
         // is the whole run's (conservative: part of it may already be done).
@@ -1709,14 +1785,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             skip_count,
         );
 
-        (
-            wf_run,
-            worktree_path,
-            repo_path,
-            snapshot_string,
-            repo_owner,
-            fresh_children,
-        )
+        fresh_children
     };
 
     // -----------------------------------------------------------------------
@@ -1792,6 +1861,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         wf_run.workflow_name.clone(),
         worktree_path.clone(),
         repo_path.clone(),
+        pipeline.fallback.clone(),
     );
 
     let event_sinks: Arc<[Arc<dyn runkon_flow::EventSink>]> = Arc::from(input.event_sinks.clone());
@@ -1802,17 +1872,20 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         script_env_provider,
         workflow_run_id: wf_run.id.clone(),
         workflow_name: wf_run.workflow_name.clone(),
-        run_ctx: std::sync::Arc::new(super::run_context::WorktreeRunContext::new(
-            worktree_path.clone(),
-            repo_path,
-            wf_run.worktree_id.clone(),
-            wf_run.ticket_id.clone(),
-            wf_run.repo_id.clone(),
-            wf_run.id.clone(),
-            wf_run.workflow_name.clone(),
-            parent_run_id_opt(&wf_run.parent_run_id),
-            input.shutdown.clone(),
-        )) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+        run_ctx: std::sync::Arc::new(
+            super::run_context::WorktreeRunContext::new(
+                worktree_path.clone(),
+                repo_path,
+                wf_run.worktree_id.clone(),
+                wf_run.ticket_id.clone(),
+                wf_run.repo_id.clone(),
+                wf_run.id.clone(),
+                wf_run.workflow_name.clone(),
+                parent_run_id_opt(&wf_run.parent_run_id),
+                input.shutdown.clone(),
+            )
+            .with_fallback_roots(pipeline.fallback.clone()),
+        ) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
         extra_plugin_dirs: vec![],
         model: input.model.map(String::from),
         exec_config: runkon_flow::types::WorkflowExecConfig {
@@ -2113,6 +2186,7 @@ mod tests {
             "w".to_string(),
             ws_path.clone(),
             ws_path,
+            runkon_flow::lookup::FallbackRoots::default(),
         ));
         let result = engine.run(&def, &mut state).unwrap();
         let steps = persistence.get_steps(&result.workflow_run_id).unwrap();

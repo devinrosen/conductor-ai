@@ -5,6 +5,8 @@ mod gates;
 mod manager;
 mod output;
 #[cfg(unix)]
+mod pipeline_base;
+#[cfg(unix)]
 mod pipeline_markers;
 mod resumption;
 mod smoke;

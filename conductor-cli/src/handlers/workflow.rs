@@ -280,7 +280,7 @@ fn launch_detached(config: &Config, notify_fd: i32) -> Result<()> {
             db_path,
             usage_admission,
         } => {
-            let workflow = conductor_core::workflow::load_def_by_name(
+            let workflow = conductor_core::workflow::load_def_for_run(
                 &working_dir,
                 &repo_path,
                 &workflow_name,
@@ -451,6 +451,14 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
         smoke_target = Some(target);
         (wt_path, repo_path)
     };
+
+    // Fetch the repo's pinned pipeline base if it isn't cached, so the validation below and
+    // the smoke runs resolve workflows, scripts, agents and schemas from it like a run does.
+    conductor_core::pipeline::RunPipeline::resolve(
+        std::path::Path::new(&wt_path),
+        std::path::Path::new(&repo_path),
+        conductor_core::pipeline::FetchPolicy::FetchIfMissing,
+    )?;
 
     // Collect workflows to validate.
     let workflows: Vec<conductor_core::workflow::WorkflowDef>;
@@ -885,7 +893,7 @@ pub fn handle_workflow(
                 let repo_mgr = RepoManager::new(conn, config);
                 let r = repo_mgr.get_by_slug(&repo_slug)?;
 
-                let workflow = conductor_core::workflow::load_def_by_name(
+                let workflow = conductor_core::workflow::load_def_for_run(
                     &r.local_path,
                     &r.local_path,
                     &name,
@@ -928,7 +936,7 @@ pub fn handle_workflow(
                     .entry("workflow_run_id".to_string())
                     .or_insert_with(|| run_id.clone());
 
-                let workflow = conductor_core::workflow::load_def_by_name(
+                let workflow = conductor_core::workflow::load_def_for_run(
                     &ctx.working_dir,
                     &ctx.repo_path,
                     &name,
@@ -968,7 +976,7 @@ pub fn handle_workflow(
                 let repo_mgr = RepoManager::new(conn, config);
                 let repo = repo_mgr.get_by_id(&ticket.repo_id)?;
 
-                let workflow = conductor_core::workflow::load_def_by_name(
+                let workflow = conductor_core::workflow::load_def_for_run(
                     &repo.local_path,
                     &repo.local_path,
                     &name,
@@ -1017,7 +1025,7 @@ pub fn handle_workflow(
                 let wt = wt_mgr.get_by_slug_or_branch(&r.id, &worktree_slug)?;
 
                 let workflow =
-                    conductor_core::workflow::load_def_by_name(&wt.path, &r.local_path, &name)?;
+                    conductor_core::workflow::load_def_for_run(&wt.path, &r.local_path, &name)?;
 
                 // Validate required inputs and apply defaults
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
@@ -1200,6 +1208,16 @@ pub fn handle_workflow(
                         for line in snapshot.lines() {
                             println!("    {line}");
                         }
+                    }
+                    if let Some(p) =
+                        conductor_core::workflow::get_workflow_run_pipeline(conn, &run.id)?
+                    {
+                        println!(
+                            "  Pipeline base: {} ({} repo override{})",
+                            p.base_version,
+                            p.overrides.len(),
+                            if p.overrides.len() == 1 { "" } else { "s" }
+                        );
                     }
                     if let Some(d) =
                         conductor_core::usage::admission::get_run_admission(conn, &run.id)?

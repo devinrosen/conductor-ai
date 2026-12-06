@@ -2299,6 +2299,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            optional: false,
         })
     }
 
@@ -2309,6 +2310,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            optional: false,
         })
     }
 
