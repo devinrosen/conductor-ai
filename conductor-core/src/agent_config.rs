@@ -1074,12 +1074,14 @@ Implement the plan written in PLAN.md.
         )
         .unwrap();
 
-        assert_eq!(defs.len(), 4);
+        // The worktree has its own .conductor/ and .claude/, so it is the repo
+        // layer and the checkout's copies (implement, review) are not searched.
+        assert_eq!(defs.len(), 2);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"plan"));
-        assert!(names.contains(&"implement"));
         assert!(names.contains(&"lint"));
-        assert!(names.contains(&"review"));
+        assert!(!names.contains(&"implement"));
+        assert!(!names.contains(&"review"));
     }
 
     #[test]

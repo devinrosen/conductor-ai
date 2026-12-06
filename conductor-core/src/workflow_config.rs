@@ -695,10 +695,10 @@ Worktree analyze prompt.
             repo.path().to_str().unwrap(),
         )
         .unwrap();
-        assert_eq!(defs.len(), 2);
-        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        assert!(names.contains(&"test-coverage"));
-        assert!(names.contains(&"lint-fix"));
+        // The worktree has its own .conductor/, so it is the repo layer and the
+        // checkout's workflows are not merged in (#3568).
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "lint-fix");
     }
 
     #[test]

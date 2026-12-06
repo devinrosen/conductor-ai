@@ -271,7 +271,8 @@ mod tests {
 
     #[test]
     fn test_resolve_for_file_dir_in_worktree_file_only_in_repo() {
-        // Bug case: worktree has the directory but not the specific file.
+        // The worktree has its own .conductor/, so it is the repo layer and the
+        // checkout's copy of the file is not searched (#3568).
         let wt = TempDir::new().unwrap();
         let repo = TempDir::new().unwrap();
         // Create directory in worktree but NOT the file.
@@ -287,7 +288,7 @@ mod tests {
             "workflows",
             "deploy.wf",
         );
-        assert_eq!(result, Some(repo_dir));
+        assert_eq!(result, None);
     }
 
     #[test]
