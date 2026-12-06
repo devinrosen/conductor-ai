@@ -106,7 +106,10 @@ fn steps_of(e: &Env, workflow: &str) -> Vec<(String, WorkflowStepStatus)> {
 }
 
 fn status_of(steps: &[(String, WorkflowStepStatus)], name: &str) -> Option<WorkflowStepStatus> {
-    steps.iter().find(|(n, _)| n == name).map(|(_, s)| s.clone())
+    steps
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, s)| s.clone())
 }
 
 #[test]
