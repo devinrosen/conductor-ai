@@ -138,7 +138,13 @@ check_base_refs() {
       case "$line" in
         "call workflow "*)
           name=${line#call workflow }; name=${name%%[[:space:]{]*}
-          window=$(sed -n "${n},$((n + 2))p" "$f")
+          # Only this call's own statement counts: its line, plus the lines up to the closing
+          # `}` when it opens a block on that line.
+          window=$line
+          case "$line" in
+            *"{"*"}"*) ;;
+            *"{"*) window=$(sed -n "$((n + 1)),\$p" "$f" | sed -n '1,/^[[:space:]]*}/p') ; window="$line"$'\n'"$window" ;;
+          esac
           case "$window" in *"optional = true"*) continue ;; esac
           [ -f "$root/workflows/$name.wf" ] || echo "$wf: call workflow $name -> workflows/$name.wf" ;;
         "call "*)
@@ -233,5 +239,24 @@ EOF2
 got=$(check_base_refs "$refs")
 case "$got" in *"workflows/nope.wf"*) ;; *) fail "foreach workflow not reported: $got" ;; esac
 case "$got" in *"workflows/hook-x.wf"*) ;; *) fail "non-optional hook not reported: $got" ;; esac
+
+case_begin "check_base_refs reports a dangling call directly followed by an optional one"
+new_refs_fixture
+cat > "$refs/.conductor/workflows/w.wf" <<'EOF2'
+workflow w {
+  call workflow missing
+  call workflow hook-y { optional = true }
+  call workflow missing-block {
+    inputs { a = "b" }
+  }
+  call workflow hook-z {
+    optional = true
+  }
+}
+EOF2
+got=$(check_base_refs "$refs")
+case "$got" in *"workflows/missing.wf"*) ;; *) fail "dangling call before an optional one not reported: $got" ;; esac
+case "$got" in *"workflows/missing-block.wf"*) ;; *) fail "dangling block call not reported: $got" ;; esac
+case "$got" in *"hook-y"*|*"hook-z"*) fail "optional calls reported: $got" ;; esac
 
 finish

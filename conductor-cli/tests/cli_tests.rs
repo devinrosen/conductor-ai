@@ -2655,18 +2655,11 @@ fn real_base_files() -> Vec<(String, String)> {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../pipeline/base.toml"),
     )
     .unwrap();
-    let excluded: Vec<String> = base_toml
-        .lines()
-        .skip_while(|l| !l.starts_with("exclude = ["))
-        .skip(1)
-        .take_while(|l| !l.starts_with(']'))
-        .filter_map(|l| {
-            let l = l.trim();
-            l.strip_prefix('"')
-                .and_then(|r| r.split('"').next())
-                .map(str::to_string)
-        })
-        .collect();
+    #[derive(serde::Deserialize)]
+    struct BaseToml {
+        exclude: Vec<String>,
+    }
+    let excluded = toml::from_str::<BaseToml>(&base_toml).unwrap().exclude;
     assert!(
         !excluded.is_empty(),
         "no exclude entries in pipeline/base.toml"
