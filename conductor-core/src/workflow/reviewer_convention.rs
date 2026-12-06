@@ -84,6 +84,9 @@ pub(crate) fn reviewer_naming_issues(
     for (agent, schema) in calls {
         let step = agent.step_key();
         let emits_findings = schema == Some(REVIEW_FINDINGS_SCHEMA);
+        if NON_REVIEWER_REVIEW_STEPS.contains(&step.as_str()) {
+            continue;
+        }
         if is_reviewer_name(&step) {
             if !emits_findings {
                 warnings.push(BatchValidationWarning {
