@@ -18,7 +18,7 @@ use super::base::{fetch_base, Downloader, FetchedBase};
 use super::pin::{
     compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
 };
-use super::{drift_against_base, read_repo_tree, Override, BASE_OWNER, BASE_REPO};
+use super::{drift_against_base, read_repo_tree, FileTree, Override, BASE_OWNER, BASE_REPO};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::git::{check_output, git_in};
@@ -240,6 +240,14 @@ pub struct BumpOptions {
 // ---------------------------------------------------------------------------------------
 // Plan
 
+/// Whether `content` of `path` is an unchanged copy of the old base's file. The one rule
+/// both `plan_bump` and `earlier_deletions` use to call a copy stale.
+fn is_stale_copy(old_tree: Option<&FileTree>, path: &str, content: &[u8]) -> bool {
+    old_tree
+        .and_then(|t| t.get(path))
+        .is_some_and(|old| old.as_slice() == content)
+}
+
 /// Decide what a bump to `new` deletes and keeps in the repo at `repo_root`. `old` is the
 /// base the repo is moving from, used to find stale copies: they are deleted unless
 /// `keep_stale`, and kept (marked) with it.
@@ -262,13 +270,10 @@ pub fn plan_bump(
     let mut deleted_stale = Vec::new();
     let mut kept = Vec::new();
     for file in report.overrides {
-        let stale = match (&old_tree, &repo_tree) {
-            (Some(old), Some(mine)) => match (old.get(&file.path), mine.get(&file.path)) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            },
-            _ => false,
-        };
+        let stale = repo_tree
+            .as_ref()
+            .and_then(|mine| mine.get(&file.path))
+            .is_some_and(|mine| is_stale_copy(old_tree.as_ref(), &file.path, mine));
         if stale && !keep_stale {
             deleted_stale.push(file.path);
         } else {
@@ -847,11 +852,7 @@ fn earlier_deletions(
         let Some(rel) = path.strip_prefix(".conductor/") else {
             continue;
         };
-        if !rel
-            .split('/')
-            .next()
-            .is_some_and(|d| super::PIPELINE_DIRS.contains(&d))
-        {
+        if !rel.split('/').next().is_some_and(super::is_pipeline_dir) {
             continue;
         }
         let Ok(blob) = check_output(git_in(wt).args(["show", &format!("{mb}:{path}")])) else {
@@ -859,10 +860,7 @@ fn earlier_deletions(
         };
         if new_tree.get(rel) == Some(&blob.stdout) {
             deleted.push(rel.to_string());
-        } else if old_tree
-            .as_ref()
-            .is_some_and(|t| t.get(rel) == Some(&blob.stdout))
-        {
+        } else if is_stale_copy(old_tree.as_ref(), rel, &blob.stdout) {
             stale.push(rel.to_string());
         }
     }
