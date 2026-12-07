@@ -10,8 +10,8 @@
 //! agent through a full run.
 
 use super::*;
-use crate::pipeline::resolve::install_fixture_base;
 use crate::pipeline::base_cache_root;
+use crate::pipeline::resolve::install_fixture_base;
 use crate::workflow::{smoke_run_workflow, SmokeResult};
 use std::os::unix::fs::PermissionsExt;
 
