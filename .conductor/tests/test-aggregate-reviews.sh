@@ -427,6 +427,18 @@ carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry fixed "Test Coverage"
 assert_exit 0
 assert_jq '.overall_approved == false and (.blocking_findings | length) == 1'
 
+case_begin "carry: the agent claiming fixed when the file change is unknown (null) still blocks"
+unknown=$(pfinding "Test Coverage" src/t.rs 40 warning null)
+carry "$(prev_entry $PH true "[$unknown]")" "$(check_entry fixed "Test Coverage" src/t.rs 40)"
+assert_exit 0
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1 and .blocking_findings[0].carried_from == "01234567"'
+
+case_begin "carry: the agent claiming fixed when file_changed is missing still blocks"
+nokey=$(pfinding "Test Coverage" src/t.rs 40 warning null | jq -c 'del(.file_changed)')
+carry "$(prev_entry $PH true "[$nokey]")" "$(check_entry fixed "Test Coverage" src/t.rs 40)"
+assert_exit 0
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1 and .blocking_findings[0].carried_from == "01234567"'
+
 case_begin "carry: fixed by a later commit, the file changed, the agent says fixed"
 changed=$(pfinding "Test Coverage" src/t.rs 40 warning true)
 carry "$(prev_entry $PH true "[$changed]")" "$(check_entry fixed "review-test-coverage" src/t.rs 40)"
