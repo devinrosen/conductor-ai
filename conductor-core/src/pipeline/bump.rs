@@ -451,6 +451,72 @@ const CLOSING_WORDS: &[&str] = &[
     "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
 ];
 
+const RELEASE_PR_ONLY_START: &str = "<!-- release-pr-only -->";
+const RELEASE_PR_ONLY_END: &str = "<!-- /release-pr-only -->";
+
+/// Drop text written only for conductor-ai's release PR from a release body, so a bump PR in
+/// another repo quotes just the notes: a section between `<!-- release-pr-only -->` and
+/// `<!-- /release-pr-only -->` (an unclosed start drops the rest of the body), a blockquote
+/// that starts `> **Merge with` (with its `>` continuation lines), a `🤖 Generated with` line
+/// and a line that is only a `https://claude.ai/code/session_` URL. Code fences are left
+/// alone, and the blank lines left behind are collapsed.
+pub fn strip_release_pr_only(body: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut in_section = false;
+    let mut in_merge_quote = false;
+    for line in body.lines() {
+        let t = line.trim();
+        if in_section {
+            if t == RELEASE_PR_ONLY_END {
+                in_section = false;
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            in_merge_quote = false;
+            kept.push(line);
+            continue;
+        }
+        if in_fence {
+            kept.push(line);
+            continue;
+        }
+        if t == RELEASE_PR_ONLY_START {
+            in_section = true;
+            continue;
+        }
+        if in_merge_quote {
+            if t.starts_with('>') {
+                continue;
+            }
+            in_merge_quote = false;
+        }
+        if t.starts_with("> **Merge with") {
+            in_merge_quote = true;
+            continue;
+        }
+        if t.starts_with("🤖 Generated with")
+            || (t.starts_with("https://claude.ai/code/session_")
+                && !t.contains(char::is_whitespace))
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(kept.len());
+    for line in kept {
+        if line.trim().is_empty() && out.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    let mut text = out.join("\n");
+    text.truncate(text.trim_end().len());
+    text
+}
+
 /// Make release notes safe to paste into another repo's PR: `#N` points at conductor-ai
 /// (bare, it would link the target repo's issue N), a closing keyword in front of a
 /// reference becomes `ref` (it would close the issue on merge), and `@name` mentions are
@@ -728,8 +794,11 @@ fn render_notes(report: &BumpReport, links_only: bool) -> String {
         );
         out.push_str(&format!("<details>\n<summary>{}</summary>\n\n", n.version));
         match (&n.body, links_only) {
+            (Some(b), false) if strip_release_pr_only(b).is_empty() => {
+                out.push_str(&format!("Release notes: {url}\n"))
+            }
             (Some(b), false) => {
-                let linked = linkify_notes(b.trim());
+                let linked = linkify_notes(&strip_release_pr_only(b));
                 if linked.chars().count() > MAX_NOTES_CHARS {
                     let cut: String = linked.chars().take(MAX_NOTES_CHARS).collect();
                     out.push_str(&format!("{cut}\n\n… truncated; full notes: {url}\n"));
@@ -1569,6 +1638,59 @@ mod tests {
         let body = render_pr_body(&r, None);
         assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
         assert!(body.contains("releases/tag/v0.26.19"));
+    }
+
+    #[test]
+    fn strip_drops_release_pr_only_text_and_keeps_the_notes() {
+        let body = "Intro paragraph.\n\n> **Merge with \"Rebase and merge\", not squash.** The branch\n> carries 9 commits.\n\n## Included\n- a (#1)\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_abc\n\n**Full Changelog**: https://x/compare/a...b\n";
+        let out = strip_release_pr_only(body);
+        assert_eq!(
+            out,
+            "Intro paragraph.\n\n## Included\n- a (#1)\n\n**Full Changelog**: https://x/compare/a...b"
+        );
+    }
+
+    #[test]
+    fn strip_drops_a_marked_section_and_an_unclosed_one_drops_the_rest() {
+        let marked = "before\n<!-- release-pr-only -->\nsecret\n<!-- /release-pr-only -->\nafter\n";
+        assert_eq!(strip_release_pr_only(marked), "before\nafter");
+        let open = "before\n<!-- release-pr-only -->\nsecret\nmore\n";
+        assert_eq!(strip_release_pr_only(open), "before");
+    }
+
+    #[test]
+    fn strip_keeps_fenced_text_and_ordinary_blockquotes() {
+        let body = "```\n> **Merge with x**\n```\n\n> Note: keep me\n";
+        assert_eq!(strip_release_pr_only(body), body.trim_end());
+    }
+
+    #[test]
+    fn a_bump_pr_body_has_no_release_pr_only_text() {
+        let mut r = report();
+        r.release_notes = vec![ReleaseNote {
+            version: "0.26.0".into(),
+            body: Some("Notes here.\n\n> **Merge with \"Rebase and merge\", not squash.** 9 commits.\n\n🤖 Generated with Claude\nhttps://claude.ai/code/session_x\n\n**Full Changelog**: https://x\n".into()),
+        }];
+        let body = render_pr_body(&r, None);
+        assert!(!body.contains("Merge with"));
+        assert!(!body.contains("Generated with"));
+        assert!(!body.contains("claude.ai/code/session"));
+        assert!(body.contains("Notes here."));
+        assert!(body.contains("**Full Changelog**"));
+    }
+
+    #[test]
+    fn a_release_body_of_only_release_pr_text_links_the_release() {
+        let mut r = report();
+        r.release_notes = vec![ReleaseNote {
+            version: "0.26.0".into(),
+            body: Some("> **Merge with \"Rebase and merge\", not squash.** 9 commits.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n".into()),
+        }];
+        let body = render_pr_body(&r, None);
+        assert!(!body.contains("Merge with"));
+        assert!(!body.contains("Generated with"));
+        assert!(body.contains("<summary>0.26.0</summary>\n\nRelease notes: https://github.com/"));
+        assert!(body.contains("releases/tag/v0.26.0"));
     }
 
     #[test]
