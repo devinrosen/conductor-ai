@@ -149,6 +149,51 @@ pub fn fire_workflow_notification(
         .fire_with_dedup(&event, params.run_id, event_type);
 }
 
+/// How a terminal workflow run ended, as notifications present it.
+///
+/// The one place that decides Completed, Stopped or Failed: a failed run with a stop reason
+/// stopped on purpose; a succeeded run ignores any stop reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOutcome {
+    Completed,
+    Stopped,
+    Failed,
+}
+
+impl RunOutcome {
+    fn new(succeeded: bool, stop_reason: Option<&str>) -> Self {
+        match (succeeded, stop_reason) {
+            (true, _) => Self::Completed,
+            (false, Some(_)) => Self::Stopped,
+            (false, None) => Self::Failed,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Stopped => "Stopped",
+            Self::Failed => "Failed",
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Completed => WORKFLOW_RUN_COMPLETED,
+            Self::Stopped => WORKFLOW_RUN_STOPPED,
+            Self::Failed => WORKFLOW_RUN_FAILED,
+        }
+    }
+
+    fn severity(self) -> Severity {
+        match self {
+            Self::Completed => Severity::Info,
+            Self::Stopped => Severity::Warning,
+            Self::Failed => Severity::Error,
+        }
+    }
+}
+
 /// Title and body of a web push for a terminal workflow run.
 ///
 /// `stop_reason` is the run's `stop_reason` (set only on a failed run that stopped on
@@ -157,21 +202,16 @@ pub fn workflow_push_text(
     succeeded: bool,
     workflow_name: &str,
     stop_reason: Option<&str>,
-) -> (&'static str, String) {
-    match (succeeded, stop_reason) {
-        (true, _) => (
-            "Workflow Completed",
-            format!("Workflow '{workflow_name}' completed successfully"),
-        ),
-        (false, Some(reason)) => (
-            "Workflow Stopped",
-            format!("Workflow '{workflow_name}' stopped: {reason}"),
-        ),
-        (false, None) => (
-            "Workflow Failed",
-            format!("Workflow '{workflow_name}' failed"),
-        ),
-    }
+) -> (String, String) {
+    let outcome = RunOutcome::new(succeeded, stop_reason);
+    let body = match (outcome, stop_reason) {
+        (RunOutcome::Completed, _) => format!("Workflow '{workflow_name}' completed successfully"),
+        (RunOutcome::Stopped, Some(reason)) => {
+            format!("Workflow '{workflow_name}' stopped: {reason}")
+        }
+        _ => format!("Workflow '{workflow_name}' failed"),
+    };
+    (format!("Workflow {}", outcome.label()), body)
 }
 
 /// Build the event for a terminal workflow run, adding the nested failure cause when failed,
@@ -222,49 +262,57 @@ pub(crate) fn workflow_event(
     } else {
         crate::workflow::run_stop_reason(ctx.conn, params.run_id)
     };
-    if let Some(reason) = stop_reason {
-        fields.insert("reason".into(), reason);
-        return Event {
-            kind: WORKFLOW_RUN_STOPPED.into(),
-            title: "Conductor \u{2014} Workflow Stopped".into(),
-            body,
-            severity: Severity::Warning,
-            fields,
-        };
+    let outcome = RunOutcome::new(params.succeeded, stop_reason.as_deref());
+    match (outcome, stop_reason) {
+        (RunOutcome::Stopped, Some(reason)) => {
+            fields.insert("reason".into(), reason);
+        }
+        (RunOutcome::Failed, _) => {
+            let cause = crate::workflow::run_failure_cause(ctx.conn, params.run_id);
+            if let Some(cause) = &cause {
+                fields.insert("cause".into(), cause.clone());
+            }
+            if let Some(err) = merge_error_and_cause(params.error, cause.as_deref()) {
+                fields.insert("error".into(), err);
+            }
+        }
+        _ => {}
     }
-
-    let cause = if params.succeeded {
-        None
-    } else {
-        crate::workflow::run_failure_cause(ctx.conn, params.run_id)
-    };
-    if let Some(cause) = &cause {
-        fields.insert("cause".into(), cause.clone());
-    }
-    if let Some(err) = merge_error_and_cause(params.error, cause.as_deref()) {
-        fields.insert("error".into(), err);
-    }
-
-    let (kind, title, severity) = if params.succeeded {
-        (
-            WORKFLOW_RUN_COMPLETED,
-            "Conductor \u{2014} Workflow Completed",
-            Severity::Info,
-        )
-    } else {
-        (
-            WORKFLOW_RUN_FAILED,
-            "Conductor \u{2014} Workflow Failed",
-            Severity::Error,
-        )
-    };
 
     Event {
-        kind: kind.into(),
-        title: title.into(),
+        kind: outcome.kind().into(),
+        title: format!("Conductor \u{2014} Workflow {}", outcome.label()),
         body,
-        severity,
+        severity: outcome.severity(),
         fields,
+    }
+}
+
+#[cfg(test)]
+mod push_text_tests {
+    use super::*;
+
+    #[test]
+    fn completed_ignores_a_stop_reason() {
+        for reason in [None, Some("r")] {
+            let (title, body) = workflow_push_text(true, "wf", reason);
+            assert_eq!(title, "Workflow Completed");
+            assert_eq!(body, "Workflow 'wf' completed successfully");
+        }
+    }
+
+    #[test]
+    fn stopped_carries_the_reason() {
+        let (title, body) = workflow_push_text(false, "wf", Some("r"));
+        assert_eq!(title, "Workflow Stopped");
+        assert_eq!(body, "Workflow 'wf' stopped: r");
+    }
+
+    #[test]
+    fn failed_without_a_stop_reason() {
+        let (title, body) = workflow_push_text(false, "wf", None);
+        assert_eq!(title, "Workflow Failed");
+        assert_eq!(body, "Workflow 'wf' failed");
     }
 }
 

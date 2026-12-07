@@ -394,7 +394,7 @@ async fn main() -> Result<()> {
                         stop_reason,
                     );
                     wf_push_payloads.push(PushPayload {
-                        title: title.to_string(),
+                        title,
                         body,
                         tag: Some(format!("workflow-run-{}", t.run_id)),
                         url: Some(format!("/workflows/runs/{}", t.run_id)),
