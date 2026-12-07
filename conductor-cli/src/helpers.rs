@@ -1,4 +1,6 @@
-use std::process::Command;
+use std::io::{self, Write};
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 
 use conductor_core::agent::PlanStep;
 use conductor_core::error::ConductorError;
@@ -55,6 +57,34 @@ pub(crate) fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
+/// Write `prompt` to `child`'s piped stdin and close it, so `claude -p` reads the
+/// prompt without it being bounded by ARG_MAX.
+///
+/// The write runs on its own thread, so a child that produces output before it has
+/// read all of its input can't deadlock against us. A child that exits without
+/// reading everything is not an error here; its exit status and output say what
+/// happened.
+pub(crate) fn write_prompt_to_stdin(
+    child: &mut Child,
+    prompt: String,
+) -> JoinHandle<io::Result<()>> {
+    let stdin = child.stdin.take();
+    std::thread::spawn(move || {
+        let mut stdin = stdin.ok_or_else(|| io::Error::other("child stdin is not piped"))?;
+        match stdin.write_all(prompt.as_bytes()) {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+            other => other,
+        }
+    })
+}
+
+/// Wait for a [`write_prompt_to_stdin`] thread and return its result.
+pub(crate) fn join_prompt_writer(writer: JoinHandle<io::Result<()>>) -> io::Result<()> {
+    writer
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("prompt writer thread panicked")))
+}
+
 /// Generate an implementation plan by asking Claude to produce a JSON step list.
 ///
 /// Returns `None` (non-fatal) if plan generation fails or produces no steps.
@@ -76,14 +106,22 @@ pub(crate) fn generate_plan(
 
     let mut cmd = Command::new("claude");
     cmd.arg("-p")
-        .arg(&plan_prompt)
         .arg("--output-format")
         .arg("json")
         .arg(config.general.agent_permission_mode.cli_flag());
     if let Some(val) = config.general.agent_permission_mode.cli_flag_value() {
         cmd.arg(val);
     }
-    let output = cmd.current_dir(worktree_path).output().ok()?;
+    let mut child = cmd
+        .current_dir(worktree_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let writer = write_prompt_to_stdin(&mut child, plan_prompt);
+    let output = child.wait_with_output().ok()?;
+    join_prompt_writer(writer).ok()?;
 
     if !output.status.success() {
         return None;
@@ -195,7 +233,44 @@ pub(crate) fn sync_repo(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_and_maybe_cleanup_prompt_file, truncate_str};
+    use super::{
+        join_prompt_writer, read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
+    };
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_over_one_mib_reaches_child_stdin_intact() {
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let received = dir.path().join("stdin.txt");
+        let prompt = "0123456789abcdef".repeat(100_000);
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\"", "sh"])
+            .arg(&received)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = write_prompt_to_stdin(&mut child, prompt.clone());
+        assert!(child.wait().unwrap().success());
+        join_prompt_writer(writer).unwrap();
+        assert_eq!(std::fs::read_to_string(&received).unwrap(), prompt);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_that_never_reads_stdin_is_not_a_write_error() {
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let writer = write_prompt_to_stdin(&mut child, "x".repeat(2 * 1024 * 1024));
+        child.wait().unwrap();
+        join_prompt_writer(writer).unwrap();
+    }
 
     #[test]
     fn internal_temp_file_is_deleted_after_read() {
