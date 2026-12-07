@@ -10,7 +10,7 @@ Full context history (personas + diagrams): {{prior_contexts}}
 
 **Steps:**
 
-1. Parse `{{prior_contexts}}` as a JSON array of `{"step": "<name>", "iteration": <n>, "context": "<text>"}` objects. Find the entry whose `step` matches the personas step (e.g. `read-personas`) to get the personas list, and the entry whose `step` matches the diagrams step (e.g. `read-diagrams`) to get the Mermaid diagram contents.
+1. Parse the full context history above as a JSON array of `{"step": "<name>", "iteration": <n>, "context": "<text>"}` objects. Find the entry whose `step` matches the personas step (e.g. `read-personas`) to get the personas list, and the entry whose `step` matches the diagrams step (e.g. `read-diagrams`) to get the Mermaid diagram contents.
 
 2. For each persona defined in the personas context:
    a. Trace their likely paths through the UX and flow diagrams

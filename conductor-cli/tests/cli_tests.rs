@@ -2877,3 +2877,114 @@ fn pipeline_bump_help_lists_its_options() {
                 .and(predicate::str::contains("--json")),
         );
 }
+
+#[cfg(unix)]
+mod agent_run_prompt {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// Seed an agent run that `agent run` will accept. The row needs a live PID, or the
+    /// orphan reaper fails it before the command starts; the caller kills the returned
+    /// placeholder process.
+    fn seed_run(home: &Path) -> (String, std::process::Child) {
+        let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+        let mgr = conductor_core::agent::AgentManager::new(&conn);
+        let run = mgr.create_run(None, "p", None).unwrap();
+        let placeholder = Command::new("sleep").arg("60").spawn().unwrap();
+        mgr.update_run_subprocess_pid(&run.id, placeholder.id())
+            .unwrap();
+        (run.id, placeholder)
+    }
+
+    fn agent_run(home: &Path, bin: &Path, prompt: &str) -> (String, std::process::Output) {
+        let work = tempfile::tempdir().unwrap();
+        let prompt_file = work.path().join("prompt.txt");
+        std::fs::write(&prompt_file, prompt).unwrap();
+        let (run_id, mut placeholder) = seed_run(home);
+        let mut cmd = Command::cargo_bin("conductor").unwrap();
+        common::apply_fixed_env(&mut cmd, home, &[bin]);
+        let out = cmd
+            .args(["agent", "run", "--run-id", &run_id, "--worktree-path"])
+            .arg(work.path())
+            .arg("--prompt-file")
+            .arg(&prompt_file)
+            .output()
+            .unwrap();
+        placeholder.kill().unwrap();
+        placeholder.wait().unwrap();
+        (run_id, out)
+    }
+
+    fn run_row(home: &Path, run_id: &str) -> (String, String) {
+        let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+        conn.query_row(
+            "SELECT status, result_text FROM agent_runs WHERE id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prompt_over_one_mib_reaches_claude_on_stdin() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let received = bin.path().join("stdin.txt");
+        let argv = bin.path().join("argv.txt");
+        // The plan call asks for `--output-format json`; the main call streams.
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\n\
+             case \"$*\" in\n\
+             *'--output-format json'*) cat > /dev/null; echo '{{\"result\":\"[]\"}}'; exit 0;;\n\
+             esac\n\
+             echo \"$*\" > '{argv}'\ncat > '{received}'\n\
+             echo '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
+            argv = argv.display(),
+            received = received.display(),
+        );
+        let claude = bin.path().join("claude");
+        std::fs::write(&claude, script).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prompt = format!("{}END-OF-PROMPT", "0123456789abcdef".repeat(100_000));
+        let (run_id, out) = agent_run(home.path(), bin.path(), &prompt);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Startup context is prepended, so the prompt is the tail of what arrives.
+        let got = std::fs::read_to_string(&received).unwrap();
+        assert!(got.ends_with(&prompt), "received {} bytes", got.len());
+        assert!(std::fs::metadata(&argv).unwrap().len() < 4096);
+        assert_eq!(
+            run_row(home.path(), &run_id),
+            ("completed".to_string(), "ok".to_string())
+        );
+    }
+
+    #[test]
+    fn spawn_failure_reports_the_os_error_as_a_result_event() {
+        let home = tempfile::tempdir().unwrap();
+        // No `claude` here or on the pinned PATH.
+        let bin = tempfile::tempdir().unwrap();
+        let (run_id, out) = agent_run(home.path(), bin.path(), "hello");
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let event = stdout
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|e| e["type"] == "result")
+            .unwrap_or_else(|| panic!("no result event in stdout: {stdout}"));
+        assert_eq!(event["is_error"], true);
+        let message = event["result"].as_str().unwrap();
+        assert!(message.starts_with("Failed to spawn claude: "), "{message}");
+        assert!(message.contains("No such file or directory"), "{message}");
+        assert_eq!(
+            run_row(home.path(), &run_id),
+            ("failed".to_string(), message.to_string())
+        );
+    }
+}

@@ -14,7 +14,9 @@ use conductor_core::repo::RepoManager;
 use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::{AgentCommands, CONDUCTOR_RUN_ID_ENV};
-use crate::helpers::{generate_plan, read_and_maybe_cleanup_prompt_file};
+use crate::helpers::{
+    generate_plan, join_prompt_writer, read_and_maybe_cleanup_prompt_file, write_prompt_to_stdin,
+};
 
 pub fn handle_agent(command: AgentCommands, conn: &Connection, config: &Config) -> Result<()> {
     // Reap orphaned runs before handling any agent command.
@@ -339,8 +341,10 @@ pub(crate) fn run_agent(
                 .as_deref()
                 .expect("session_id always captured before a feedback resume");
             cmd.arg("-p").arg(feedback).arg("--resume").arg(sid);
+            cmd.stdin(Stdio::null());
         } else {
-            cmd.arg("-p").arg(&effective_prompt);
+            // The prompt goes on stdin: as an argument it is bounded by ARG_MAX (#3622).
+            cmd.arg("-p").stdin(Stdio::piped());
             if let Some(ref sid) = resume_session_id {
                 cmd.arg("--resume").arg(sid);
             }
@@ -441,9 +445,13 @@ pub(crate) fn run_agent(
                 let error_msg = format!("Failed to spawn claude: {e}");
                 mgr.update_run_failed(run_id, &error_msg)?;
                 eprintln!("[conductor] {}", error_msg);
+                emit_failure_result(log_file.as_mut(), &error_msg);
                 return Ok(());
             }
         };
+        let prompt_writer = feedback_response_for_resume
+            .is_none()
+            .then(|| write_prompt_to_stdin(&mut child, effective_prompt.clone()));
 
         // ── drain stdout ──────────────────────────────────────────────────────
         if let Some(stdout) = child.stdout.take() {
@@ -613,6 +621,21 @@ pub(crate) fn run_agent(
             let _ = mgr.update_event_ended_at(prev_id, &end_time);
         }
 
+        // A prompt that never arrived only matters when claude reported no result.
+        if let Some(Err(e)) = prompt_writer.map(join_prompt_writer) {
+            let error_msg = format!("Failed to write prompt to claude: {e}");
+            eprintln!("[conductor] {error_msg}");
+            if result_text.is_none() && !is_error {
+                mgr.update_run_failed_with_session(
+                    run_id,
+                    &error_msg,
+                    session_id_parsed.as_deref(),
+                )?;
+                emit_failure_result(log_file.as_mut(), &error_msg);
+                break;
+            }
+        }
+
         // ── accumulate stats ──────────────────────────────────────────────────
         acc_cost_usd += cost_usd.unwrap_or(0.0);
         acc_input_tokens += input_tokens.unwrap_or(0);
@@ -780,6 +803,28 @@ pub(crate) fn run_agent(
     Ok(())
 }
 
+/// A failed stream-json `result` event carrying `error_msg`.
+fn failure_result_line(error_msg: &str) -> String {
+    serde_json::json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": error_msg,
+    })
+    .to_string()
+}
+
+/// Report a failure claude couldn't report itself, on stdout and in the agent log.
+/// Without a terminal `result` event the parent workflow step fails with only
+/// "agent exited without result".
+fn emit_failure_result(log_file: Option<&mut std::fs::File>, error_msg: &str) {
+    let line = failure_result_line(error_msg);
+    if let Some(f) = log_file {
+        let _ = writeln!(f, "{line}");
+    }
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
+}
+
 /// Poll the database for a feedback response. Returns the response text if responded,
 /// or None if dismissed. Polls every 2 seconds for up to 1 hour.
 fn wait_for_feedback_response(mgr: &AgentManager, feedback_id: &str) -> Option<String> {
@@ -894,5 +939,22 @@ mod takeover_tests {
                 .as_deref(),
             Some("sess-2")
         );
+    }
+}
+
+#[cfg(test)]
+mod failure_result_tests {
+    use super::failure_result_line;
+
+    #[test]
+    fn failure_line_is_a_failed_result_event_with_the_os_error() {
+        let msg = "Failed to spawn claude: Argument list too long (os error 7)";
+        let event: serde_json::Value = serde_json::from_str(&failure_result_line(msg)).unwrap();
+        assert_eq!(event["type"], "result");
+        assert_eq!(event["is_error"], true);
+        assert_eq!(event["result"], msg);
+        let parsed = conductor_core::agent::parse_result_event(&event);
+        assert!(parsed.is_error);
+        assert_eq!(parsed.result_text.as_deref(), Some(msg));
     }
 }

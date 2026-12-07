@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+mod brief_prior_contexts;
 pub(super) mod common;
 mod gates;
 #[cfg(unix)]
