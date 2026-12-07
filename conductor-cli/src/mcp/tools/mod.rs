@@ -88,6 +88,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_stop",
     // Shells out to git, and may clone or fetch conductor-ai over the network.
     "conductor_pipeline_drift",
+    // Creates a worktree, runs validate and the smokes as subprocesses, pushes and opens a PR.
+    "conductor_pipeline_bump",
 ];
 
 pub(super) fn is_read_only(name: &str) -> bool {
@@ -904,6 +906,42 @@ fn all_tools() -> Vec<Tool> {
             ]),
         ),
         Tool::new(
+            "conductor_pipeline_bump",
+            "Move a registered repo to a newer pipeline base and open the PR. In a conductor \
+             worktree (chore-pipeline-base-X-Y-Z) it rewrites the pin in .conductor/pipeline.toml, \
+             fetches the base, deletes every repo file identical to it and lists the overrides that \
+             remain (never deleted; one that still matches the old base is marked stale), then runs \
+             `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr, review-pr, \
+             quick-fix-pr and verify-and-merge. A failed check is a tool error naming it and the \
+             worktree path, with nothing committed or pushed. Otherwise it commits .conductor/, pushes \
+             and opens a PR listing the deleted files, the overrides kept, the checks and `## Smokes`, \
+             and the release notes of every version skipped. Returns the same JSON as \
+             `conductor pipeline bump --json`. It takes a minute or more (downloads, validate, five \
+             smokes, push). Smokes of ticket-to-pr and quick-fix-pr are skipped without `ticket`.",
+            schema_typed(&[
+                ("repo", "string", "Repo slug (e.g. my-repo)", true),
+                ("version", "string", "Base version to move to, X.Y.Z (newer than the repo's pin)", true),
+                (
+                    "ticket",
+                    "string",
+                    "Conductor ticket ID: links the worktree (the smokes find their ticket) and adds the issue number to the PR title and a Closes line",
+                    false,
+                ),
+                (
+                    "from",
+                    "string",
+                    "Branch the worktree starts from and the PR targets (default: the repo's default branch)",
+                    false,
+                ),
+                (
+                    "dry_run",
+                    "boolean",
+                    "Only report what would be deleted and kept: no worktree, checks or PR (default false)",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_register_repo",
             "Register a repo with conductor. The slug is derived from the remote URL \
              (e.g. 'https://github.com/acme/my-repo' → slug 'my-repo'). \
@@ -1079,6 +1117,7 @@ pub(super) fn dispatch_tool(
         "conductor_list_prs" => prs::tool_list_prs(conductor, args),
         "conductor_validate_workflow" => workflows::tool_validate_workflow(conductor, args),
         "conductor_pipeline_drift" => pipeline::tool_pipeline_drift(conductor, args),
+        "conductor_pipeline_bump" => pipeline::tool_pipeline_bump(conductor, args),
         "conductor_register_repo" => repos::tool_register_repo(conductor, args),
         "conductor_unregister_repo" => repos::tool_unregister_repo(conductor, args),
         "conductor_delete_ticket" => tickets::tool_delete_ticket(conductor, args),

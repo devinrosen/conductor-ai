@@ -144,6 +144,14 @@ conductor pipeline fetch [<version>] [--repo <slug>] [--force] [--json]
 
 downloads the release asset into `~/.conductor/pipeline-base/<version>/` (the version defaults to the pin of `--repo` or of the current git repo), checks its SHA-256 before extracting, refuses archive entries outside `.conductor/<dirs>`, and moves the result into place only once complete. A version already cached is used with no network, so offline use works after the first fetch. `--force` downloads again. `CONDUCTOR_PIPELINE_RELEASE_URL` overrides the download location. Pinning a version whose release doesn't exist yet (or predates 0.24.0) fails with a message saying so. The checksum comes from the same release, so it catches corrupt downloads, not a compromised release. Nothing resolves from the base yet: today `drift` is its only consumer. See `pipeline/README.md`.
 
+## Moving to a new pipeline base
+
+```bash
+conductor pipeline bump <version> [--repo <slug>] [--ticket <id>] [--from <branch>] [--dry-run] [--json]
+```
+
+moves a registered repo from its pinned base to a newer one and opens the PR (MCP: `conductor_pipeline_bump`). In a worktree `chore-pipeline-base-X-Y-Z` it rewrites the pin, deletes every `.conductor/` file identical to the new base's copy, and lists the overrides that remain with their line counts (never deleted; one that still equals the old base's copy is marked stale). It then runs `conductor workflow validate --all` and the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and `verify-and-merge`. Any failure stops before the commit, push and PR and leaves the changes in the worktree; otherwise it commits `.conductor/`, pushes and opens a PR with the deleted files, the overrides kept, the checks, `## Smokes` and the release notes of every version skipped. `--ticket` links the worktree so the `ticket-to-pr` and `quick-fix-pr` smokes find their ticket (without it they are skipped, not failed). `--dry-run` only prints what would be deleted and kept. Exit status: 0 when the PR was opened, 1 on an error or a failed check. See `pipeline/README.md`.
+
 ## Monitoring runs
 
 ```bash

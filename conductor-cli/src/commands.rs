@@ -1100,4 +1100,41 @@ pub enum PipelineCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Move a registered repo to a newer pipeline base and open the PR.
+    ///
+    /// In a conductor worktree (chore-pipeline-base-X-Y-Z, from --from or the repo's default
+    /// branch) it rewrites the pin in .conductor/pipeline.toml, fetches the base and deletes
+    /// every repo file identical to it. Overrides that remain are listed with their line
+    /// counts, never deleted; one that still matches the old base is marked stale. It then
+    /// runs `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr,
+    /// review-pr, quick-fix-pr and verify-and-merge. Any failure stops before the commit,
+    /// push and PR, leaving the changes in the worktree. Otherwise it commits .conductor/,
+    /// pushes and opens a PR listing the deleted files, the overrides kept, the checks
+    /// and `## Smokes`, and the release notes of every version skipped.
+    ///
+    /// A smoke whose required input has no value (ticket-to-pr and quick-fix-pr need
+    /// --ticket) is skipped, not failed. --dry-run only prints what would be deleted and
+    /// kept, without a worktree or any check.
+    ///
+    /// Exit status: 0 when the PR was opened (or --dry-run), 1 on an error or a failed check.
+    Bump {
+        /// Base version to move to, X.Y.Z (must be newer than the repo's pin)
+        version: String,
+        /// Registered repo slug (default: the registered repo of the current directory)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Conductor ticket ID: links the worktree, so the smokes find their ticket, and
+        /// adds its number to the PR title and a Closes line (GitHub issues of the repo)
+        #[arg(long)]
+        ticket: Option<String>,
+        /// Branch the worktree starts from and the PR targets (default: the repo's default)
+        #[arg(long)]
+        from: Option<String>,
+        /// Print what would be deleted and kept; no worktree, checks or PR
+        #[arg(long)]
+        dry_run: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
 }
