@@ -1689,9 +1689,7 @@ mod tests {
         let body = render_pr_body(&r, None);
         assert!(!body.contains("Merge with"));
         assert!(!body.contains("Generated with"));
-        assert!(body.contains(
-            "<summary>0.26.0</summary>\n\nRelease notes: https://github.com/"
-        ));
+        assert!(body.contains("<summary>0.26.0</summary>\n\nRelease notes: https://github.com/"));
         assert!(body.contains("releases/tag/v0.26.0"));
     }
 
