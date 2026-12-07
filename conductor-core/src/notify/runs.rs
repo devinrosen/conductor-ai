@@ -267,8 +267,12 @@ pub(crate) fn workflow_event(
         (RunOutcome::Stopped, Some(reason)) => {
             fields.insert("reason".into(), reason);
         }
-        (RunOutcome::Failed, _) => {
-            let cause = crate::workflow::run_failure_cause(ctx.conn, params.run_id);
+        _ => {
+            let cause = if outcome == RunOutcome::Failed {
+                crate::workflow::run_failure_cause(ctx.conn, params.run_id)
+            } else {
+                None
+            };
             if let Some(cause) = &cause {
                 fields.insert("cause".into(), cause.clone());
             }
@@ -276,7 +280,6 @@ pub(crate) fn workflow_event(
                 fields.insert("error".into(), err);
             }
         }
-        _ => {}
     }
 
     Event {
@@ -285,34 +288,6 @@ pub(crate) fn workflow_event(
         body,
         severity: outcome.severity(),
         fields,
-    }
-}
-
-#[cfg(test)]
-mod push_text_tests {
-    use super::*;
-
-    #[test]
-    fn completed_ignores_a_stop_reason() {
-        for reason in [None, Some("r")] {
-            let (title, body) = workflow_push_text(true, "wf", reason);
-            assert_eq!(title, "Workflow Completed");
-            assert_eq!(body, "Workflow 'wf' completed successfully");
-        }
-    }
-
-    #[test]
-    fn stopped_carries_the_reason() {
-        let (title, body) = workflow_push_text(false, "wf", Some("r"));
-        assert_eq!(title, "Workflow Stopped");
-        assert_eq!(body, "Workflow 'wf' stopped: r");
-    }
-
-    #[test]
-    fn failed_without_a_stop_reason() {
-        let (title, body) = workflow_push_text(false, "wf", None);
-        assert_eq!(title, "Workflow Failed");
-        assert_eq!(body, "Workflow 'wf' failed");
     }
 }
 
@@ -449,5 +424,33 @@ pub(crate) fn agent_run_event(params: &AgentRunNotificationArgs<'_>) -> Event {
         body: label,
         severity,
         fields,
+    }
+}
+
+#[cfg(test)]
+mod push_text_tests {
+    use super::*;
+
+    #[test]
+    fn completed_ignores_a_stop_reason() {
+        for reason in [None, Some("r")] {
+            let (title, body) = workflow_push_text(true, "wf", reason);
+            assert_eq!(title, "Workflow Completed");
+            assert_eq!(body, "Workflow 'wf' completed successfully");
+        }
+    }
+
+    #[test]
+    fn stopped_carries_the_reason() {
+        let (title, body) = workflow_push_text(false, "wf", Some("r"));
+        assert_eq!(title, "Workflow Stopped");
+        assert_eq!(body, "Workflow 'wf' stopped: r");
+    }
+
+    #[test]
+    fn failed_without_a_stop_reason() {
+        let (title, body) = workflow_push_text(false, "wf", None);
+        assert_eq!(title, "Workflow Failed");
+        assert_eq!(body, "Workflow 'wf' failed");
     }
 }
