@@ -4,7 +4,7 @@
 # Replaces the verify agent. Maps the changed files to crates, then runs:
 #   cargo build
 #   cargo nextest run -p <crate> --no-fail-fast --no-tests=pass [--features <configured>]
-#   cargo clippy -p <crate> --all-targets -- -D warnings
+#   cargo clippy -p <crate> --all-targets [<clippy_args>] -- -D warnings
 #   cargo fmt --all --check
 # A root Cargo.toml or Cargo.lock change checks every crate. Only .rs files,
 # Cargo.toml, Cargo.lock and build.rs count as Rust changes. A change under
@@ -448,7 +448,7 @@ ${rerun_fail_detail}" "${rerun_fail_names}"
   # --- cargo clippy, per crate -----------------------------------------------
   for crate in ${crates[@]+"${crates[@]}"}; do
     log="${logs}/clippy-${crate}.log"
-    if cargo clippy -p "${crate}" --all-targets -- -D warnings > "${log}" 2>&1; then
+    if cargo clippy -p "${crate}" --all-targets ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings > "${log}" 2>&1; then
       record "cargo clippy -p ${crate}" pass "no warnings"
     else
       record "cargo clippy -p ${crate}" fail "clippy reported errors" "$(first_errors "${log}")" "$(error_sig "${log}")"

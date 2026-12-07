@@ -90,7 +90,7 @@ if [ -z "$CHANGED_CRATES" ]; then
       excludes+=(--exclude "$crate")
     fi
   done <<< "$VC_PREBUILD_CRATES"
-  run_check "clippy:workspace" cargo clippy --workspace --all-targets ${excludes[@]+"${excludes[@]}"} -- -D warnings
+  run_check "clippy:workspace" cargo clippy --workspace --all-targets ${excludes[@]+"${excludes[@]}"} ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
 else
   # Scope clippy to changed crates only
   for crate in $CHANGED_CRATES; do
@@ -98,7 +98,7 @@ else
       echo "Warning: ${VC_PREBUILD_CREATES} not built, skipping $crate clippy"
       continue
     fi
-    run_check "clippy:$crate" cargo clippy -p "$crate" --all-targets -- -D warnings
+    run_check "clippy:$crate" cargo clippy -p "$crate" --all-targets ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
   done
 fi
 run_check "fmt" cargo fmt --all --check

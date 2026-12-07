@@ -80,6 +80,27 @@ command = "mkdir -p out/dist"
 creates = "out/dist"
 crates = ["beta"]'
 
+CLIPPY_ARGS='clippy_args = ["--all-features"]'
+
+case_begin "clippy_args reach per-crate clippy before the --"
+new_repo "$CLIPPY_ARGS"
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+lint
+has_call "cargo clippy -p beta --all-targets --all-features -- -D warnings" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "clippy_args reach workspace clippy"
+new_repo "$CLIPPY_ARGS"
+commit_file "$repo" docs/x.md "docs" change
+lint
+has_call "cargo clippy --workspace --all-targets --all-features -- -D warnings" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "clippy_args follow the workspace excludes"
+new_repo "$CLIPPY_ARGS
+$PRE_MISSING"
+commit_file "$repo" docs/x.md "docs" change
+lint
+has_call "cargo clippy --workspace --all-targets --exclude beta --all-features -- -D warnings" || fail "calls: $(cat "$STUB_DIR/calls")"
+
 case_begin "prebuild runs, and a crate whose output is still missing is skipped"
 new_repo "$PRE_MISSING"
 commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change

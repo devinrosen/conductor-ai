@@ -12,6 +12,10 @@
 #                                                   # word-split, no shell. Default: conductor
 #   crates = ["core", "cli"]       # crates verify and analyze-lint check. Default: every
 #                                  # workspace member from `cargo metadata --no-deps`
+#   clippy_args = ["--all-features"] # extra cargo args for every clippy run in verify and
+#                                  # analyze-lint, inserted before the `--` that starts the
+#                                  # lint flags (an element `--` is an error). Clippy only:
+#                                  # [features] is what reaches nextest. Default: none
 #   templates = "path/to/templates" # setting it adds --templates to validation, which checks
 #                                  # the templates embedded in the conductor binary (the flag
 #                                  # takes no path), and a change under this directory counts
@@ -40,6 +44,8 @@
 # After vc_load:
 #   VC_CONFIG_FILE        the file read, empty when there is none
 #   VC_CONDUCTOR          array, the conductor command
+#   VC_CLIPPY_ARGS        array, the clippy_args; expand it as
+#                         ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} (bash 3.2 with set -u)
 #   VC_TEMPLATES          the templates directory without a trailing slash, may be empty
 #   VC_PREBUILD_COMMAND, VC_PREBUILD_CREATES, VC_PREBUILD_TOOL, VC_PREBUILD_CRATES (newline list)
 #   VC_FEATURES           lines `crate<TAB>feature`; vc_features CRATE prints `--features a,b`
@@ -81,7 +87,7 @@ _vc_parse() {
     function kind(tbl, key) {
       if (tbl == "top") {
         if (key == "conductor" || key == "templates") return "string"
-        if (key == "crates") return "array"
+        if (key == "crates" || key == "clippy_args") return "array"
         return ""
       }
       if (tbl == "prebuild") {
@@ -145,6 +151,7 @@ _vc_parse() {
       for (i = 1; i <= nelem; i++) {
         v = elem[i]
         if (index(v, "\t") || index(v, "\037")) { err("a value contains a tab or control character"); next }
+        if (table == "top" && key == "clippy_args" && v == "--") { err("clippy_args takes cargo flags; lint flags after `--` are not supported"); next }
         if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err("smoke_inputs entries must be k=v, got `" v "`"); next }
         if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err("feature names may use letters, digits and _ / : . - only, got `" v "`"); next }
       }
@@ -161,6 +168,7 @@ vc_load() {
   VC_CONFIG_FILE=""
   VC_CONDUCTOR=(conductor)
   VC_TEMPLATES=""
+  VC_CLIPPY_ARGS=()
   VC_PREBUILD_COMMAND=""
   VC_PREBUILD_CREATES=""
   VC_PREBUILD_TOOL=""
@@ -197,6 +205,7 @@ vc_load() {
         case "${a}:${b}" in
           top:conductor) conductor_str="${c}" ;;
           top:templates) VC_TEMPLATES="${c}" ;;
+          top:clippy_args) VC_CLIPPY_ARGS+=("${c}") ;;
           top:crates) _VC_CFG_CRATES_SET=1; _VC_CFG_CRATES="${_VC_CFG_CRATES:+${_VC_CFG_CRATES}${nl}}${c}" ;;
           prebuild:command) have_prebuild=1; VC_PREBUILD_COMMAND="${c}" ;;
           prebuild:creates) have_prebuild=1; VC_PREBUILD_CREATES="${c}" ;;

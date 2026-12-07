@@ -682,6 +682,19 @@ run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_jq '[.checks[] | .name] | index("cargo nextest -p beta") != null and index("cargo clippy -p beta") != null'
 unset REPO_CONFIG
 
+case_begin "config: clippy_args reach clippy before the -- and not nextest"
+REPO_CONFIG='crates = ["beta"]
+clippy_args = ["--all-features"]'
+new_repo "$PASSING"
+printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "clippy -p beta --all-targets --all-features -- -D warnings" || fail "clippy_args missing: $(cat "$STUB_DIR/calls")"
+if has_call "clippy -p beta --all-targets -- -D warnings"; then fail "plain clippy also ran"; fi
+if grep -F -- nextest "$STUB_DIR/calls" | grep -qF -- --all-features; then fail "clippy_args leaked to nextest"; fi
+unset REPO_CONFIG
+
 case_begin "no config: the crates come from cargo metadata and a root package takes the rest"
 REPO_CONFIG=""
 new_repo "$PASSING"

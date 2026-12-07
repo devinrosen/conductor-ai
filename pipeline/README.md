@@ -205,6 +205,8 @@ members with the installed `conductor` and no templates.
 ```toml
 conductor = "cargo run -q --bin conductor --"   # default: conductor (word-split, no shell)
 crates = ["core", "cli"]        # default: every member from `cargo metadata --no-deps`
+clippy_args = ["--all-features"] # default: none. Extra cargo args for every clippy run in verify and
+                                # analyze-lint, inserted before the `--` (an element `--` is an error)
 templates = "path/to/templates" # default: none. Adds --templates (validates the templates embedded in the
                                 # conductor binary; the flag takes no path) and makes changes under the
                                 # directory trigger validate and smokes
@@ -221,6 +223,10 @@ core = ["test-helpers"]
 [smoke_inputs]                  # extra --input k=v per workflow for the dry-run smokes
 analyze-ux = ["repo=my-repo"]
 ```
+
+`clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
+flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy
+command is unchanged.
 
 The crate directories always come from `cargo metadata`, so a crate whose directory isn't its
 name still maps its changed files; `crates` only picks which members are checked (a name that
@@ -271,7 +277,7 @@ A repo that carries a fork of the base's workflows moves to the base like this:
    (before the push, after the PR, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
    `hook-after-pr` or `hook-reviewers`. Delete the repo copy of the workflow.
 4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh` and
-   `analyze-lint.sh` that only changed the crates, features, conductor command, templates or
+   `analyze-lint.sh` that only changed the crates, features, clippy flags, conductor command, templates or
    frontend build with a `.conductor/verify.toml` (above), then delete them.
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
    script, agent, schema or workflow the repo really changes (a different `verify`, its own
