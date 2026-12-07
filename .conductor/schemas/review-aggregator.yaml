@@ -11,6 +11,9 @@ fields:
       line: number
       severity: enum(critical, warning)
       message: string
+      carried_from?:
+        type: string
+        desc: "Commit of the previous review this finding is carried over from; it was neither fixed nor answered"
       also_raised_by?:
         type: array
         desc: "Other reviewers that raised the same problem; the finding counts once"
@@ -40,6 +43,7 @@ fields:
       message: string
       answered_by: string
       reply: string
+      carried_from?: string
   decided_findings?:
     type: array
     desc: "Findings that only dispute a decision the user made at the plan gate; shown but not blocking"

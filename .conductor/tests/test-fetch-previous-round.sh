@@ -44,7 +44,7 @@ payload() { # BLOCKING_JSON [ANSWERED_JSON]
 review() {
   jq -nc --argjson id "$1" --arg login "$2" --arg type "$3" --arg assoc "$4" --arg state "$5" --arg at "$6" --arg body "$7" \
     '{id: $id, user: {login: $login, type: $type}, author_association: $assoc, state: $state,
-      commit_id: "0123456789abcdef", body: $body, submitted_at: $at}'
+      commit_id: ($ENV.REVIEW_COMMIT // "0123456789abcdef"), body: $body, submitted_at: $at}'
 }
 
 new_case() { # REVIEW_JSON...
@@ -54,8 +54,15 @@ new_case() { # REVIEW_JSON...
 }
 
 BOT='conductor-ai-reviewer[bot]'
+# The script reads git in the current directory (HEAD is the head under review): run it in a
+# scratch repo so the structured fields have real commits to compare.
+REPO=$(scratch_repo)
+commit_file "$REPO" src/a.rs "fn a() {}" "first"
+C1=$(git -C "$REPO" rev-parse HEAD)
 run_prev() {
+  pushd "$REPO" >/dev/null || die "cd failed"
   run_script fetch-previous-round.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS="$BOT" "$@"
+  popd >/dev/null || die "cd failed"
 }
 
 case_begin "a trusted bot's review lists its blocking findings"
@@ -148,5 +155,64 @@ new_case
 run_prev PR_NUMBER=
 assert_exit 0
 assert_jq '.previous_round | startswith("None:")'
+
+# --- structured previous_blocking (#3587) ---
+# review_at COMMIT — a trusted review of that commit with the standard findings.
+review_at() {
+  REVIEW_COMMIT="$1" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$FINDINGS")")"
+}
+
+case_begin "same head: nothing changed, no check needed"
+new_case "$(review_at "$C1")"
+run_prev
+assert_exit 0
+assert_jq ".previous_head == \"$C1\" and .previous_available == \"true\" and .previous_needs_check == \"false\""
+assert_jq '.previous_blocking | length == 2 and all(.file_changed == false) and all(has("diff") | not)'
+assert_jq '.previous_blocking[0] | .reviewer == "Test Coverage" and .file == "src/a.rs" and .line == 10 and .severity == "warning"'
+
+commit_file "$REPO" src/a.rs "fn a() { 1 }" "change a"
+git -C "$REPO" commit -q --allow-empty -m "later"
+
+case_begin "head moved and the file changed: a diff, a check needed"
+new_case "$(review_at "$C1")"
+run_prev
+assert_exit 0
+assert_jq '.previous_needs_check == "true"'
+assert_jq '.previous_blocking[0] | .file_changed == true and (.diff | contains("fn a() { 1 }"))'
+assert_jq '.previous_blocking[1] | .file == "src/b.rs" and .file_changed == false'
+
+case_begin "head moved but only an unrelated file changed"
+new_case "$(review_at "$(git -C "$REPO" rev-parse HEAD)")"
+git -C "$REPO" commit -q --allow-empty -m "empty"
+run_prev
+assert_exit 0
+assert_jq '.previous_needs_check == "false" and (.previous_blocking | all(.file_changed == false))'
+
+case_begin "the reviewed commit isn't available locally: unknown, a check needed"
+new_case "$(review_at "ffffffffffffffffffffffffffffffffffffffff")"
+run_prev
+assert_exit 0
+assert_jq '.previous_needs_check == "true" and (.previous_blocking | length == 2 and all(.file_changed == null))'
+
+case_begin "no previous review: every field is emitted, empty"
+new_case
+run_prev
+assert_exit 0
+assert_jq '.previous_head == "" and .previous_needs_check == "false" and .previous_available == "false" and .previous_blocking == []'
+
+case_begin "unreadable data: every field is emitted, empty"
+new_case "$(review 1 "$BOT" Bot NONE COMMENTED 2026-01-01T00:00:00Z $'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 !!!notbase64 -->')"
+run_prev
+assert_exit 0
+assert_jq '.previous_available == "false" and .previous_blocking == [] and .previous_head == ""'
+
+case_begin "a file-less finding is not carried over"
+nofile='[{"file":"","line":0,"severity":"warning","reviewer":"Aggregator","message":"could not be aggregated"},
+         {"file":"src/a.rs","line":3,"severity":"warning","reviewer":"DRY Abstraction","message":"dup"}]'
+new_case "$(REVIEW_COMMIT="$C1" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$nofile")")")"
+run_prev
+assert_exit 0
+assert_jq '.previous_blocking | length == 1 and .[0].reviewer == "DRY Abstraction"'
+assert_jq '.previous_round | contains("2 blocking finding(s)")'
 
 finish

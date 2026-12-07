@@ -67,8 +67,9 @@ Rules for findings that touch the previous round (these apply to every scope):
   only "if it can be done", "optionally" or "if practical", and it wasn't done, don't
   re-raise it as a blocking finding.
 - **Don't repeat an addressed finding.** If the new commits address a finding above,
-  don't raise it again in other words. A finding that wasn't addressed may be raised
-  again, with the same wording.
+  don't raise it again in other words. A finding that wasn't addressed is carried over
+  by the aggregator whether or not you repeat it, so raise it again only to add
+  something new.
 
 ## Decided by the user
 

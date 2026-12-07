@@ -8,4 +8,15 @@ fields:
       line: number
       answered_by: string
       reply: string
+  previous:
+    type: array
+    desc: "One entry per blocking finding of the previous review (fetch-previous-round's previous_blocking). Empty when there are none."
+    items:
+      reviewer: string
+      file: string
+      line: number
+      status: enum(fixed, answered, open)
+      answered_by?: string
+      reply?: string
+      reason: string
   summary: string
