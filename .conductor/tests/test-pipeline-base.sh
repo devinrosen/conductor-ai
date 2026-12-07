@@ -171,6 +171,30 @@ if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep -q 'schem
   fail "an excluded file is in the base"
 fi
 
+# The developer briefs carry no repo specifics: a repo's toolchain, commit-subject convention and
+# review description live in prompts/developer-context.md (#3601).
+case_begin "the base's developer briefs name no cargo, conductor-ai paths or (#n) commit subjects"
+if [ ! -f "$ex/.conductor/prompts/developer-context.md" ]; then
+  fail "the base lacks prompts/developer-context.md"
+elif grep -qi 'cargo' "$ex/.conductor/prompts/developer-context.md"; then
+  fail "the packaged developer-context.md is not the neutral one: it names cargo"
+fi
+for brief in plan implement implement-ticket address-reviews fix-verify fix-precheck complete-plan lint-fix-impl; do
+  b="$ex/.conductor/agents/$brief.md"
+  if [ ! -f "$b" ]; then fail "$brief.md is not in the base"; continue; fi
+  if grep -qiE 'cargo|conductor-(core|cli|tui|web)/' "$b"; then
+    fail "$brief.md names cargo or a conductor-ai path: $(grep -niE 'cargo|conductor-(core|cli|tui|web)/' "$b" | head -2)"
+  fi
+  # a commit-subject example is a code span ending in "(#...)", not a prose issue reference
+  if grep -qE '\(#[^)]*\)`' "$b"; then
+    fail "$brief.md has a (#n) commit-subject example: $(grep -nE '\(#[^)]*\)`' "$b" | head -2)"
+  fi
+  if ! grep -q 'Developer context' "$b"; then fail "$brief.md does not point at the Developer context"; fi
+done
+if ! grep -q 'cargo' "$REPO_ROOT/.conductor/prompts/developer-context.md" 2>/dev/null; then
+  fail "conductor-ai's own developer-context.md lost its cargo rules"
+fi
+
 # check_base_refs DIR — static check that every workflow in DIR/.conductor refers only to
 # files DIR/.conductor contains. Prints one line per dangling reference. Optional calls
 # (`call workflow hook-x { optional = true }`) are skipped: they are hook points a repo fills.

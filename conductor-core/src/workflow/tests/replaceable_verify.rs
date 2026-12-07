@@ -60,14 +60,17 @@ fn wf(name: &str, body: &str) -> String {
     )
 }
 
-/// A base holding the real verify.wf, the scripts it names as stubs and a stub fix-verify.
+/// A base holding the real verify.wf, the scripts it names as stubs, a stub fix-verify and
+/// the base's developer-context snippet, which verify.wf's fix steps load (#3601).
 fn install_verify_base(version: &str) {
     let verify_wf = real(".conductor/workflows/verify.wf");
+    let developer_context = real("pipeline/base-overrides/prompts/developer-context.md");
     install_fixture_base(
         &base_cache_root(),
         version,
         &[
             ("workflows/verify.wf", verify_wf.as_str()),
+            ("prompts/developer-context.md", developer_context.as_str()),
             ("scripts/verify.sh", OK_SCRIPT),
             ("scripts/fmt-fix.sh", OK_SCRIPT),
             ("scripts/verify-progress.sh", OK_SCRIPT),

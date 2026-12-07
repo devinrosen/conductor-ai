@@ -5,6 +5,7 @@ version: "1.0.0"
 target_types:
   - worktree
 hints:
+  - "Copy the base's generic .conductor/prompts/developer-context.md and fill in its sections (conventions to read first, commit subjects, commands not to run, formatting and lint, reviews, examples) with the repo's own toolchain, commit-subject convention and review description; the developer agents load it with `with`. It is the one file to override instead of the developer briefs"
   - Inspect the repo's toolchain to determine the correct lint command (cargo clippy, eslint, ruff, golangci-lint, etc.) and write the analyze-lint script accordingly
   - Check package.json scripts, Makefile, or justfile for existing lint/fix targets the script can delegate to
   - Look at CI config to find the exact lint flags used (e.g. -D warnings for Rust) so the script matches CI behavior exactly
@@ -32,7 +33,9 @@ workflow lint-fix {
       max_iterations = 3
       on_max_iter    = fail
 
-      call lint-fix-impl
+      call lint-fix-impl {
+        with = ["developer-context"]
+      }
 
       script reanalyze-lint {
         run = ".conductor/scripts/analyze-lint.sh"

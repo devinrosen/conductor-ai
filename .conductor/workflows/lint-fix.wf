@@ -27,7 +27,9 @@ workflow lint-fix {
       max_iterations = 3
       on_max_iter    = fail
 
-      call lint-fix-impl
+      call lint-fix-impl {
+        with = ["developer-context"]
+      }
 
       script reanalyze-lint {
         run = ".conductor/scripts/analyze-lint.sh"

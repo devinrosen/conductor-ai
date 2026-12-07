@@ -27,6 +27,7 @@ workflow verify {
 
   if verify.has_failures {
     call fix-verify {
+      with = ["developer-context"]
       retries = 1
       as      = "developer"
     }
@@ -54,6 +55,7 @@ workflow verify {
 
       if verify-progress.failures_shrank {
         call fix-verify {
+          with = ["developer-context"]
           retries = 1
           as      = "developer"
         }

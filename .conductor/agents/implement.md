@@ -19,18 +19,18 @@ These answers override the defaults in `PLAN.md`. Record them under the plan's "
 {{/if}}
 
 Steps:
-1. Read `PLAN.md` thoroughly before writing any code.
+1. Read the Developer context at the end of this prompt, and the files it names under *Conventions to read first*. Then read `PLAN.md` thoroughly before writing any code.
 2. Implement all changes described in the plan, following the existing code style and conventions.
 3. Write a brief FLOW_OUTPUT. Its context starts with one to three sentences on what you changed and why, including any behaviour change a user would notice and anything you deliberately left out; the push step puts this in the PR description. Leave build and test status out of the context and the commit messages (no "not built/tested", no "left to verify"): the verify step runs after you, and the push step reports what it ran in the PR description. Then list which crates and files you modified, so the verify step can scope its test commands:
    ```
    <<<FLOW_OUTPUT>>>
-   {"markers": [], "context": "Resumed runs now skip completed steps by occurrence, not by name, so a repeated step name no longer skips the wrong step. Modified: conductor-core/src/workflow/coordinator.rs, conductor-core/src/agent/manager/mod.rs (crates: conductor-core)"}
+   {"markers": [], "context": "Resumed runs now skip completed steps by occurrence, not by name, so a repeated step name no longer skips the wrong step. Modified: src/parser.rs, src/parser/tests.rs (crates: parser)"}
    <<<END_FLOW_OUTPUT>>>
    ```
-4. Commit all changes. The subject must be a conventional commit line: `<type>(<scope>): <imperative summary> (#<ticket number>)`, for example `fix(flow): match resumed steps by occurrence within an iteration (#108)`. Types: feat, fix, refactor, docs, test, chore, perf. The push step uses the first commit's subject as the PR title, and the squash merge uses it as the commit message on the base branch, so it must read as a changelog line. Commits made on a verify-loopback retry should also name what they fixed.
+4. Commit all changes. The subject must be a conventional commit line: `<type>(<scope>): <imperative summary>`, with the ticket reference the Developer context's *Commit subjects* gives, for example `fix(parser): handle empty input`. Types: feat, fix, refactor, docs, test, chore, perf. The push step uses the first commit's subject as the PR title, and the squash merge uses it as the commit message on the base branch, so it must read as a changelog line. Commits made on a verify-loopback retry should also name what they fixed.
 
 Do not create files or make changes beyond what the plan specifies. If you discover the plan is incomplete or incorrect, document the deviation in `PLAN.md` before proceeding.
 
 ## Do NOT verify your own work
 
-**Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy`, or `cargo fmt`.** A separate `verify` step (runs automatically after you commit) runs the build, tests, clippy and fmt as a script, keeping cargo's output out of your context window. The verify step will loop back to you with a structured failure summary if anything fails — that is where you fix issues, not preemptively here. If `PLAN.md` lists cargo commands as "definition of done", ignore them; verify owns that work now.
+**Do NOT run the build, tests, linters or formatters.** The Developer context at the end of this prompt lists this repo's commands under *Commands not to run*. A separate `verify` step (runs automatically after you commit) runs them as a script, keeping their output out of your context window. The verify step will loop back to you with a structured failure summary if anything fails — that is where you fix issues, not preemptively here. If `PLAN.md` lists such commands as a "definition of done", ignore them; verify owns that work now.

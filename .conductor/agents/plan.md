@@ -17,7 +17,7 @@ Steps:
      ```
    - Otherwise, use the ticket body and prior context already provided (`{{prior_context}}`).
    Incorporate any comments that add requirements, constraints, or resolution decisions into your understanding of the ticket.
-2. Review the relevant areas of the codebase that will be affected.
+2. Read the files the Developer context (at the end of this prompt) names under *Conventions to read first*, then review the relevant areas of the codebase that will be affected.
 3. Produce a structured plan that includes:
    - A summary of what needs to be built or changed
    - A list of files to create or modify, with a brief description of each change
@@ -37,6 +37,6 @@ Resolve the absolute path with `git rev-parse --absolute-git-dir` (the file is `
 
 ## Do NOT include verification commands in the plan
 
-Do **not** include `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy`, or `cargo fmt` instructions in `PLAN.md` (no "definition of done", no "verification" section, no "finally run X" trailing notes). Verification runs automatically as a separate `verify` step after `implement` commits. Including cargo commands in the plan causes the implement agent to dutifully execute them, which fills its context with build output and defeats the implement → verify split.
+Do **not** include build, test, lint or format commands (the Developer context's *Commands not to run* lists this repo's) in `PLAN.md` (no "definition of done", no "verification" section, no "finally run X" trailing notes). Verification runs automatically as a separate `verify` step after `implement` commits. Including such commands in the plan causes the implement agent to dutifully execute them, which fills its context with build output and defeats the implement → verify split.
 
 If verification approach matters for the plan (e.g. "this change requires running the full E2E suite, not just unit tests"), describe it as a note for verify to consider, not as a command for implement to run.

@@ -5,6 +5,7 @@ version: "1.0.0"
 target_types:
   - worktree
 hints:
+  - "Copy the base's generic .conductor/prompts/developer-context.md and fill in its sections (conventions to read first, commit subjects, commands not to run, formatting and lint, reviews, examples) with the repo's own toolchain, commit-subject convention and review description; the developer agents load it with `with`. It is the one file to override instead of the developer briefs"
   - Check the repo's CI config (.github/workflows/ or similar) to understand what lint/fmt commands are used and customize the lint-fix script accordingly
   - Look at existing PRs to understand the team's PR title and description conventions
   - Check if the repo uses a monorepo structure — if so, the fmt-fix and push-and-pr scripts may need workspace-aware commands
@@ -38,7 +39,10 @@ workflow ticket-to-pr {
     }
   }
 
-  call plan { output = "task-plan" }
+  call plan {
+    output = "task-plan"
+    with = ["developer-context"]
+  }
 
   if plan.needs_decision {
     script show-plan-decisions {
@@ -53,6 +57,7 @@ workflow ticket-to-pr {
   }
 
   call implement {
+    with = ["developer-context"]
     retries = 2
     as      = "developer"
   }
@@ -60,6 +65,7 @@ workflow ticket-to-pr {
   call check-plan { output = "plan-check" }
   if check-plan.plan_incomplete {
     call complete-plan {
+      with = ["developer-context"]
       retries = 1
       as      = "developer"
     }

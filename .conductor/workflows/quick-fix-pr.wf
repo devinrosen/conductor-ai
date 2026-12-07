@@ -18,6 +18,7 @@ workflow quick-fix-pr {
   }
 
   call implement-ticket {
+    with = ["developer-context"]
     retries = 2
     as      = "developer"
   }
@@ -41,6 +42,7 @@ workflow quick-fix-pr {
   // make resume's occurrence matching and prior_contexts lookups ambiguous.
   if precheck-tests.has_precheck_failures {
     call fix-precheck {
+      with = ["developer-context"]
       retries = 1
       as      = "developer"
     }
@@ -123,6 +125,7 @@ workflow quick-fix-pr {
 
       if triage-reviews.has_to_address {
         call address-reviews {
+          with = ["developer-context"]
           as = "developer"
         }
 
