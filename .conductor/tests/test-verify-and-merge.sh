@@ -644,6 +644,17 @@ run_ready AUTO_REREVIEW=true SIGNED_OFF=true
 assert_exit 1
 assert_stderr_contains "a person must approve"
 
+case_begin "sign-off rule: a pipeline file that only a base merge brought in does not count (#3610)"
+new_case
+git checkout -q main && commit_file "$repo" .conductor/agents/review-foo.md base "base pipeline change" && git push -q origin main:release/0.22.2 && git checkout -q feature
+git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+commit_file "$repo" fix.txt fix "a follow-up fix" && git push -q origin feature
+fix=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$fix\""
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 0
+assert_marker needs_rereview
+
 case_begin "sign-off rule: a new non-pipeline commit keeps the sign-off, and the recheck passes on a withheld review"
 new_commit_case
 echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"

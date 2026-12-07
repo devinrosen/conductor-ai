@@ -212,7 +212,10 @@ fi
 # doesn't cover new commits that change the review pipeline (#3610). Refuse before
 # spending a re-review the recheck would refuse anyway.
 if [ -n "${STALE_REREVIEW}" ]; then
-  RANGE_FILES=$(git diff --no-renames --name-only "${REVIEW_COMMIT}" "${PR_HEAD}" 2>&1) \
+  # Only the PR's own commits: a two-dot diff would also list files a merge of the base
+  # brought in, which submit-review's three-dot diff leaves out.
+  RANGE_FILES=$(git rev-list --no-merges "${REVIEW_COMMIT}..${PR_HEAD}" "^origin/${BASE_BRANCH}" 2>&1 \
+    | git diff-tree --stdin --no-commit-id --name-only -r --no-renames 2>&1) \
     || refuse "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
   PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files | head -5 | paste -sd, - | sed 's/,/, /g')
   if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
