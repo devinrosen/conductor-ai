@@ -209,6 +209,98 @@ case_begin "vc_load alone never runs cargo"
 lc NONE 'touch "$CARGO_STUB_DIR/metadata_fail"; vc_load; echo "rc=$?"'
 assert_eq "rc=0" "$STDOUT" "vc_load"
 
+# --- [path_crates] (#3607) ----------------------------------------------------------------
+
+PC='[path_crates]
+".conductor/" = ["alpha", "beta"]
+"docs"        = ["beta"]
+"Makefile"    = ["alpha"]'
+
+case_begin "path_crates: parses into path<TAB>crate lines, trailing slash stripped"
+lc "$PC" 'vc_load; echo "rc=$?"; printf "%s\n" "$VC_PATH_CRATES" | tr "\t" ":"'
+assert_eq "rc=0
+.conductor:alpha
+.conductor:beta
+docs:beta
+Makefile:alpha" "$STDOUT" "VC_PATH_CRATES"
+
+case_begin "path_crates: vc_path_crates_of matches the path or anything under it"
+lc "$PC" 'vc_load && vc_resolve_crates
+for p in .conductor/workflows/verify.wf .conductor docs/a/b.md docsx/a.md .conductorx/a Makefile Makefile.in src/main.rs; do echo "$p=$(vc_path_crates_of "$p" | paste -sd, -)"; done'
+assert_eq ".conductor/workflows/verify.wf=alpha,beta
+.conductor=alpha,beta
+docs/a/b.md=beta
+docsx/a.md=
+.conductorx/a=
+Makefile=alpha
+Makefile.in=
+src/main.rs=" "$STDOUT" "path_crates_of"
+
+case_begin "path_crates: two keys matching one file give both crate lists"
+lc '[path_crates]
+"a/" = ["alpha"]
+"a/b/" = ["beta"]' 'vc_load && vc_resolve_crates; vc_path_crates_of a/b/c.txt | paste -sd, -'
+assert_eq "alpha,beta" "$STDOUT" "both"
+
+case_begin "path_crates: without the table nothing is mapped and the crates are unchanged"
+lc NONE 'vc_load && vc_resolve_crates; echo "[$VC_PATH_CRATES] [$(vc_path_crates_of .conductor/x)]"; vc_crate_names | paste -sd, -'
+assert_eq "[] []
+alpha,beta,root" "$STDOUT" "no table"
+lc 'crates = ["alpha"]' 'vc_load && vc_resolve_crates; echo "rc=$? [$VC_PATH_CRATES]"; vc_crate_names | paste -sd, -'
+assert_eq "rc=0 []
+alpha" "$STDOUT" "crates list only"
+
+case_begin "path_crates: an empty array maps nothing"
+lc '[path_crates]
+"docs/" = []' 'vc_load; echo "rc=$? [$VC_PATH_CRATES] [$(vc_path_crates_of docs/x)]"'
+assert_eq "rc=0 [] []" "$STDOUT" "empty"
+
+case_begin "path_crates: a crate that is not a workspace member is an error naming the file and crate"
+lc '[path_crates]
+"docs/" = ["nope"]' 'vc_load; vc_resolve_crates; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in
+  "rc=1
+.conductor/verify.toml: [path_crates] \"docs\" lists \`nope\`, which is not a checked crate"*"alpha beta root"*) ;;
+  *) fail "got: $STDOUT" ;;
+esac
+
+case_begin "path_crates: a member that crates leaves out is an error"
+lc 'crates = ["alpha"]
+
+[path_crates]
+"docs/" = ["beta"]' 'vc_load; vc_resolve_crates; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in
+  "rc=1
+.conductor/verify.toml: [path_crates] \"docs\" lists \`beta\`, which is not a checked crate (checked: alpha)"*) ;;
+  *) fail "got: $STDOUT" ;;
+esac
+
+case_begin "path_crates: membership is checked when cargo metadata fails with a crates list too"
+lc 'crates = ["alpha"]
+
+[path_crates]
+"docs/" = ["beta"]' 'touch "$CARGO_STUB_DIR/metadata_fail"; vc_load; vc_resolve_crates; echo "rc=$?"'
+assert_eq "rc=1" "$STDOUT" "metadata failure"
+
+case_begin "path_crates: vc_load alone does not check membership"
+lc '[path_crates]
+"docs/" = ["nope"]' 'vc_load; echo "rc=$?"'
+assert_eq "rc=0" "$STDOUT" "vc_load"
+
+reject "an empty path_crates key" '[path_crates]
+"" = ["alpha"]' "not empty or absolute"
+reject "an absolute path_crates key" '[path_crates]
+"/etc" = ["alpha"]' "not empty or absolute"
+reject "a string path_crates value" '[path_crates]
+".conductor/" = "alpha"' "\`.conductor/\` must be an array"
+reject "an unquoted dotted path_crates key" '[path_crates]
+.conductor = ["a"]' "expected a key"
+reject "a bad crate name in path_crates" '[path_crates]
+"x/" = ["a b"]' "crate names"
+reject "a duplicate path_crates table" '[path_crates]
+"a/" = ["alpha"]
+[path_crates]' "duplicate table"
+
 # --- the pre-build ---------------------------------------------------------------------
 
 PRE='[prebuild]
