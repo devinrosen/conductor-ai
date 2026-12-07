@@ -220,8 +220,8 @@ if ! result=$(jq -c '
   # Blocking findings of the previous review that no reviewer repeated, unless fixed or answered (#3587).
   # fetch-previous-round supplies them (nothing is carried when its data was unreadable);
   # review-reply-check judges fixed/answered. "Fixed" also needs git to show the file changed
-  # since that review commit (`file_changed == true`), so on an unchanged head, or when git
-  # couldn't tell (null or missing), every unanswered finding stays open.
+  # since that review commit (file_changed == true), so on an unchanged head, or when git
+  # could not tell (null or missing), every unanswered finding stays open.
   | ([ $all[] | select(.step == "fetch-previous-round") ] | last // null | if . == null then {} else (parsed // {}) end) as $pf
   | (if ($pf.previous_available // "") == "true" and (($pf.previous_blocking // null) | type) == "array"
      then [ $pf.previous_blocking[] | objects | select(((.file // "") | tostring) != "") ] else [] end) as $prev
