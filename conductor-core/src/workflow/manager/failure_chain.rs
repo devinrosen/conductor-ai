@@ -98,7 +98,7 @@ fn walk(
         let link = match step {
             Some(step) => FailureLink {
                 run_id: run_id.to_string(),
-                workflow_name: run.workflow_name,
+                workflow_name: run.workflow_name.clone(),
                 step_name: step.step_name.clone(),
                 child_run_id: step
                     .child_run_id
@@ -118,7 +118,7 @@ fn walk(
                 };
                 FailureLink {
                     run_id: run_id.to_string(),
-                    workflow_name: run.workflow_name,
+                    workflow_name: run.workflow_name.clone(),
                     step_name: "(run)".to_string(),
                     child_run_id: None,
                     error: one_line(msg),
