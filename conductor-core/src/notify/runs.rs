@@ -154,17 +154,18 @@ pub fn fire_workflow_notification(
 /// The one place that decides Completed, Stopped or Failed: a failed run with a stop reason
 /// stopped on purpose; a succeeded run ignores any stop reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunOutcome {
+enum RunOutcome<'a> {
     Completed,
-    Stopped,
+    /// Stopped on purpose, with the reason.
+    Stopped(&'a str),
     Failed,
 }
 
-impl RunOutcome {
-    fn new(succeeded: bool, stop_reason: Option<&str>) -> Self {
+impl<'a> RunOutcome<'a> {
+    fn new(succeeded: bool, stop_reason: Option<&'a str>) -> Self {
         match (succeeded, stop_reason) {
             (true, _) => Self::Completed,
-            (false, Some(_)) => Self::Stopped,
+            (false, Some(reason)) => Self::Stopped(reason),
             (false, None) => Self::Failed,
         }
     }
@@ -172,7 +173,7 @@ impl RunOutcome {
     fn label(self) -> &'static str {
         match self {
             Self::Completed => "Completed",
-            Self::Stopped => "Stopped",
+            Self::Stopped(_) => "Stopped",
             Self::Failed => "Failed",
         }
     }
@@ -180,7 +181,7 @@ impl RunOutcome {
     fn kind(self) -> &'static str {
         match self {
             Self::Completed => WORKFLOW_RUN_COMPLETED,
-            Self::Stopped => WORKFLOW_RUN_STOPPED,
+            Self::Stopped(_) => WORKFLOW_RUN_STOPPED,
             Self::Failed => WORKFLOW_RUN_FAILED,
         }
     }
@@ -188,7 +189,7 @@ impl RunOutcome {
     fn severity(self) -> Severity {
         match self {
             Self::Completed => Severity::Info,
-            Self::Stopped => Severity::Warning,
+            Self::Stopped(_) => Severity::Warning,
             Self::Failed => Severity::Error,
         }
     }
@@ -204,12 +205,10 @@ pub fn workflow_push_text(
     stop_reason: Option<&str>,
 ) -> (String, String) {
     let outcome = RunOutcome::new(succeeded, stop_reason);
-    let body = match (outcome, stop_reason) {
-        (RunOutcome::Completed, _) => format!("Workflow '{workflow_name}' completed successfully"),
-        (RunOutcome::Stopped, Some(reason)) => {
-            format!("Workflow '{workflow_name}' stopped: {reason}")
-        }
-        _ => format!("Workflow '{workflow_name}' failed"),
+    let body = match outcome {
+        RunOutcome::Completed => format!("Workflow '{workflow_name}' completed successfully"),
+        RunOutcome::Stopped(reason) => format!("Workflow '{workflow_name}' stopped: {reason}"),
+        RunOutcome::Failed => format!("Workflow '{workflow_name}' failed"),
     };
     (format!("Workflow {}", outcome.label()), body)
 }
@@ -263,11 +262,11 @@ pub(crate) fn workflow_event(
         crate::workflow::run_stop_reason(ctx.conn, params.run_id)
     };
     let outcome = RunOutcome::new(params.succeeded, stop_reason.as_deref());
-    match (outcome, stop_reason) {
-        (RunOutcome::Stopped, Some(reason)) => {
-            fields.insert("reason".into(), reason);
+    match outcome {
+        RunOutcome::Stopped(reason) => {
+            fields.insert("reason".into(), reason.into());
         }
-        _ => {
+        RunOutcome::Completed | RunOutcome::Failed => {
             let cause = if outcome == RunOutcome::Failed {
                 crate::workflow::run_failure_cause(ctx.conn, params.run_id)
             } else {
