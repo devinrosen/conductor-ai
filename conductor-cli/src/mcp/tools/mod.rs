@@ -909,8 +909,9 @@ fn all_tools() -> Vec<Tool> {
             "conductor_pipeline_bump",
             "Move a registered repo to a newer pipeline base and open the PR. In a conductor \
              worktree (chore-pipeline-base-X-Y-Z) it rewrites the pin in .conductor/pipeline.toml, \
-             fetches the base, deletes every repo file identical to it and lists the overrides that \
-             remain (never deleted; one that still matches the old base is marked stale), then runs \
+             fetches the base, deletes every repo file identical to it and every unchanged copy of the old base (listed \
+             separately; `keep_stale` keeps those as overrides marked stale), warns about each deleted \
+             path named under .github/, and lists the overrides that remain (never deleted), then runs \
              `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr, review-pr, \
              quick-fix-pr and verify-and-merge. A failed check is a tool error naming it and the \
              worktree path, with nothing committed or pushed. Otherwise it commits .conductor/, pushes \
@@ -937,6 +938,12 @@ fn all_tools() -> Vec<Tool> {
                     "dry_run",
                     "boolean",
                     "Only report what would be deleted and kept: no worktree, checks or PR (default false)",
+                    false,
+                ),
+                (
+                    "keep_stale",
+                    "boolean",
+                    "Keep repo files identical to the old base (but not the new one) as overrides instead of deleting them (default false)",
                     false,
                 ),
             ]),

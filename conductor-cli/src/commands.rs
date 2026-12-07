@@ -1104,8 +1104,10 @@ pub enum PipelineCommands {
     ///
     /// In a conductor worktree (chore-pipeline-base-X-Y-Z, from --from or the repo's default
     /// branch) it rewrites the pin in .conductor/pipeline.toml, fetches the base and deletes
-    /// every repo file identical to it. Overrides that remain are listed with their line
-    /// counts, never deleted; one that still matches the old base is marked stale. It then
+    /// every repo file identical to it, and every unchanged copy of the old base (listed
+    /// separately; --keep-stale keeps those as overrides marked stale). A deleted path
+    /// named under .github/ is reported as a warning. Overrides that remain are listed with
+    /// their line counts and never deleted. It then
     /// runs `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr,
     /// review-pr, quick-fix-pr and verify-and-merge. Any failure stops before the commit,
     /// push and PR, leaving the changes in the worktree. Otherwise it commits .conductor/,
@@ -1133,6 +1135,10 @@ pub enum PipelineCommands {
         /// Print what would be deleted and kept; no worktree, checks or PR
         #[arg(long)]
         dry_run: bool,
+        /// Keep repo files identical to the old base (but not the new one) as overrides
+        /// instead of deleting them
+        #[arg(long)]
+        keep_stale: bool,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
