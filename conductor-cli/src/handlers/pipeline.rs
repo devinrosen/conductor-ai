@@ -679,7 +679,10 @@ mod tests {
         r.github_scan_errors = vec![".github/workflows: permission denied".into()];
         let text = render_bump_text(&r);
         assert!(text.contains(".github/ not fully scanned"), "{text}");
-        assert!(text.contains(".github/workflows: permission denied"), "{text}");
+        assert!(
+            text.contains(".github/workflows: permission denied"),
+            "{text}"
+        );
     }
 
     #[test]
