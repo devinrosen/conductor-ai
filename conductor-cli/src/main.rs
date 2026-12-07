@@ -12,7 +12,10 @@ mod mcp;
 mod queue_host;
 mod setup;
 
-use commands::{AgentCommands, Cli, Commands, SessionCommands, UsageCommands, WorkflowCommands};
+use commands::{
+    AgentCommands, Cli, Commands, PipelineCommands, SessionCommands, UsageCommands,
+    WorkflowCommands,
+};
 
 fn main() -> Result<()> {
     conductor_core::build_info::init(conductor_core::git_build_info!());
@@ -49,8 +52,12 @@ fn main() -> Result<()> {
     }
 
     // `pipeline drift` needs no database unless `--repo` names a slug: dispatch before
-    // `Conductor::open()` so it runs in CI and never migrates the real database.
-    if matches!(cli.command, Commands::Pipeline { .. }) {
+    // `Conductor::open()` so it runs in CI and never migrates the real database. `pipeline
+    // bump` creates a worktree, so it takes the normal path below.
+    if matches!(
+        &cli.command,
+        Commands::Pipeline { command } if !matches!(command, PipelineCommands::Bump { .. })
+    ) {
         init_tracing();
         let Commands::Pipeline { command } = cli.command else {
             unreachable!()
@@ -143,7 +150,18 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Workflow { command } => {
             handlers::workflow::handle_workflow(command, &conductor.conn, &conductor.config)?
         }
-        Commands::Pipeline { .. } => unreachable!("dispatched in main() before the database opens"),
+        Commands::Pipeline { command } => {
+            let code = handlers::pipeline::handle_bump_command(
+                command,
+                &conductor.conn,
+                &conductor.config,
+            )?;
+            if code != 0 {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+        }
         Commands::Setup { command } => handlers::setup::handle_setup(command)?,
         Commands::Mcp { command } => handlers::mcp::handle_mcp(command)?,
         Commands::Usage {

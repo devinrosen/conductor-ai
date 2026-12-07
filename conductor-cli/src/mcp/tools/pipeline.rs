@@ -2,7 +2,7 @@ use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, tool_err, tool_ok};
+use crate::mcp::helpers::{get_arg, get_bool_arg, tool_err, tool_ok};
 
 /// Same JSON as `conductor pipeline drift --json`. Drift is reported in the payload
 /// (`drift: true`), not as a tool error.
@@ -30,6 +30,51 @@ pub(super) fn tool_pipeline_drift(
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
     }
+}
+
+/// Move a repo to a new pipeline base and open the PR: runs
+/// `conductor pipeline bump <version> --repo <repo> --json` as a subprocess of this binary
+/// (the worktree, the checks and the push take a while, and `validate` exits the process)
+/// and returns its JSON report. A failed check or any error is a tool error carrying the
+/// command's output, which names the failure and the worktree holding the changes.
+pub(super) fn tool_pipeline_bump(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let repo_slug = require_arg!(args, "repo");
+    let version = require_arg!(args, "version");
+    if let Err(e) = conductor_core::pipeline::validate_version(version) {
+        return tool_err(e);
+    }
+    if let Err(e) = conductor_core::repo::RepoManager::new(&conductor.conn, &conductor.config)
+        .get_by_slug(repo_slug)
+    {
+        return tool_err(e);
+    }
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return tool_err(format!("cannot find the conductor executable: {e}")),
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["pipeline", "bump", version, "--repo", repo_slug, "--json"]);
+    for (flag, key) in [("--ticket", "ticket"), ("--from", "from")] {
+        if let Some(v) = get_arg(args, key) {
+            cmd.args([flag, v]);
+        }
+    }
+    if get_bool_arg(args, "dry_run") {
+        cmd.arg("--dry-run");
+    }
+    let out = match cmd.stdin(std::process::Stdio::null()).output() {
+        Ok(o) => o,
+        Err(e) => return tool_err(format!("failed to run conductor pipeline bump: {e}")),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        return tool_ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    tool_err(format!("{stdout}\n{stderr}").trim())
 }
 
 #[cfg(test)]
@@ -93,5 +138,36 @@ mod tests {
         assert_eq!(v["base_source"], "checkout");
         assert_eq!(v["overrides"][0]["path"], "scripts/a.sh");
         assert_eq!(v["drift"], true);
+    }
+
+    #[test]
+    fn bump_requires_repo_and_version() {
+        let (_f, conductor) = make_test_conductor();
+        let result = tool_pipeline_bump(&conductor, &serde_json::Map::new());
+        assert!(err_text(&result).contains("Missing required argument: repo"));
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), "alpha".into());
+        let result = tool_pipeline_bump(&conductor, &args);
+        assert!(err_text(&result).contains("Missing required argument: version"));
+    }
+
+    #[test]
+    fn bump_refuses_an_invalid_version() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), "alpha".into());
+        args.insert("version".into(), "v0.26".into());
+        let result = tool_pipeline_bump(&conductor, &args);
+        assert!(err_text(&result).contains("X.Y.Z"), "{result:?}");
+    }
+
+    #[test]
+    fn bump_with_an_unknown_repo_is_an_error() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), "nope".into());
+        args.insert("version".into(), "0.26.0".into());
+        let result = tool_pipeline_bump(&conductor, &args);
+        assert_eq!(result.is_error, Some(true));
     }
 }

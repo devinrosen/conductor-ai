@@ -5,6 +5,7 @@
 //! conductor home. See `conductor pipeline drift`.
 
 pub mod base;
+pub mod bump;
 pub mod pin;
 pub mod resolve;
 
@@ -12,7 +13,13 @@ pub use base::{
     asset_name, base_cache_root, cached_base, default_release_url, ensure_base, fetch_base,
     http_download, FetchedBase, RELEASE_URL_ENV,
 };
-pub use pin::{pin_path, read_pin, validate_version};
+pub use bump::{
+    bump_in_worktree, run_bump, BumpDeps, BumpOptions, BumpReport, CheckResults, CheckStatus,
+    ReleaseInfo, SmokeOutcome, ValidateOutcome, SMOKE_WORKFLOWS,
+};
+pub use pin::{
+    compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
+};
 pub use resolve::{
     cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, ResolvedBase, RunPipeline,
@@ -78,6 +85,17 @@ pub struct Override {
     pub removed: usize,
     /// Non-UTF-8 content: no line counts.
     pub binary: bool,
+}
+
+impl Override {
+    /// The diff size as shown in lists: `binary` or `+<added> -<removed>`.
+    pub fn size_label(&self) -> String {
+        if self.binary {
+            "binary".to_string()
+        } else {
+            format!("+{} -{}", self.added, self.removed)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
