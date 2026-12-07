@@ -9,7 +9,7 @@ Prior step context: {{prior_context}}
 
 ## Engine semantics
 
-The full reference is `docs/workflow/language.md`. This section is a short copy of the rules a reviewer checks; keep it in sync with that file. A script step gets no schema-derived markers (only agent steps do), and a malformed FLOW_OUTPUT block fails a script step. A schema'd agent with a missing or invalid block also fails after correction attempts; a schema-less agent only logs (unless `require_output`).
+The full reference is `docs/workflow/language.md` in devinrosen/conductor-ai (https://github.com/devinrosen/conductor-ai/blob/main/docs/workflow/language.md); inside conductor-ai itself, read the local file. This section is a short copy of the rules a reviewer checks; conductor-ai keeps it in sync with that file. A script step gets no schema-derived markers (only agent steps do), and a malformed FLOW_OUTPUT block fails a script step. A schema'd agent with a missing or invalid block also fails after correction attempts; a schema-less agent only logs (unless `require_output`).
 
 - **Conditions:** `if` and `unless` take only `step.marker` or a bare boolean input name. There is no `&&`, `||`, `!` or comparison. `unless` is the inverse of `if`.
 - **Marker lookup:** a condition reads the **latest** result stored under that step **name**, whatever its iteration. In a loop iteration where the step was skipped (by its own `if`/`unless`, or because its branch wasn't taken), the condition still sees the previous iteration's markers. A step that has never run reads as false.
