@@ -250,6 +250,14 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
             out.push_str(&format!("  {}:{}: {}\n", m.file, m.line, m.text));
         }
     }
+    if !r.github_scan_errors.is_empty() {
+        out.push_str(
+            "\nWarning: .github/ not fully scanned; a reference in these paths isn't listed above:\n",
+        );
+        for e in &r.github_scan_errors {
+            out.push_str(&format!("  {e}\n"));
+        }
+    }
     out.push_str(&format!(
         "\nOverrides kept ({}) (judge by hand):\n",
         r.plan.kept.len()
@@ -567,6 +575,7 @@ mod tests {
                 line: 12,
                 text: "run: .conductor/scripts/c.sh".into(),
             }],
+            github_scan_errors: vec![],
             commit: None,
             pr_url: Some("https://github.com/o/r/pull/1".into()),
             stopped: None,

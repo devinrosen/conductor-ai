@@ -141,6 +141,18 @@ pub struct ReleaseInfo {
     pub body: Option<String>,
 }
 
+impl BumpPlan {
+    /// Every path the bump deletes, of either kind. The one definition of the deleted set:
+    /// applying the deletions and scanning `.github/` both use it.
+    pub fn all_deleted(&self) -> Vec<String> {
+        self.deleted
+            .iter()
+            .chain(&self.deleted_stale)
+            .cloned()
+            .collect()
+    }
+}
+
 /// A line under `.github/` that names a deleted `.conductor/` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubMention {
@@ -180,6 +192,10 @@ pub struct BumpReport {
     /// Deleted files (of either kind) that `.github/` names.
     #[serde(default)]
     pub github_mentions: Vec<GithubMention>,
+    /// Paths under `.github/` the scan couldn't read, with the error: a mention in one of
+    /// them would be missing from `github_mentions`.
+    #[serde(default)]
+    pub github_scan_errors: Vec<String>,
     pub commit: Option<String>,
     pub pr_url: Option<String>,
     /// Why the bump stopped before the PR: a failed check. Set means exit 1.
@@ -271,26 +287,49 @@ pub fn plan_bump(
     })
 }
 
+/// The result of scanning `.github/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GithubScan {
+    pub mentions: Vec<GithubMention>,
+    /// `<path>: <error>` for each directory or file that couldn't be read. Non-UTF-8 files
+    /// are skipped without a report: they hold no text to match.
+    pub errors: Vec<String>,
+}
+
+/// Scan `<root>/.github/` for lines naming a path `plan` deletes.
+pub fn scan_github_for_plan(root: &Path, plan: &BumpPlan) -> GithubScan {
+    scan_github_mentions(root, &plan.all_deleted())
+}
+
 /// Search `<root>/.github/` for lines naming a deleted `.conductor/<rel>` path (plain
-/// substring match). Unreadable and non-UTF-8 files are skipped.
-pub fn scan_github_mentions(root: &Path, deleted: &[String]) -> Vec<GithubMention> {
+/// substring match). A missing `.github/` is no error; other unreadable paths are listed in
+/// `errors`.
+pub fn scan_github_mentions(root: &Path, deleted: &[String]) -> GithubScan {
+    let mut scan = GithubScan::default();
     let mut files = Vec::new();
-    collect_files(&root.join(".github"), &mut files);
-    let mut out = Vec::new();
+    let github = root.join(".github");
+    if github.exists() {
+        collect_files(&github, &mut files, &mut scan.errors);
+    }
     for path in files {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
         let rel_file = path
             .strip_prefix(root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => {
+                scan.errors.push(format!("{rel_file}: {e}"));
+                continue;
+            }
+        };
         for (i, line) in text.lines().enumerate() {
             for rel in deleted {
                 let needle = format!(".conductor/{rel}");
                 if line.contains(&needle) {
-                    out.push(GithubMention {
+                    scan.mentions.push(GithubMention {
                         deleted: needle,
                         file: rel_file.clone(),
                         line: i + 1,
@@ -300,21 +339,35 @@ pub fn scan_github_mentions(root: &Path, deleted: &[String]) -> Vec<GithubMentio
             }
         }
     }
-    out.sort_by(|a, b| (&a.file, a.line, &a.deleted).cmp(&(&b.file, b.line, &b.deleted)));
-    out
+    scan.mentions
+        .sort_by(|a, b| (&a.file, a.line, &a.deleted).cmp(&(&b.file, b.line, &b.deleted)));
+    scan.errors.sort();
+    scan
 }
 
-/// Every regular file under `dir`, recursively; symlinks are not followed.
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+/// Every regular file under `dir`, recursively; symlinks are not followed. Read errors go
+/// to `errors`.
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            errors.push(format!("{}: {e}", dir.display()));
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            collect_files(&entry.path(), out);
-        } else if ft.is_file() {
-            out.push(entry.path());
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => collect_files(&entry.path(), out, errors),
+            Ok(ft) if ft.is_file() => out.push(entry.path()),
+            Ok(_) => {}
+            Err(e) => errors.push(format!("{}: {e}", entry.path().display())),
         }
     }
 }
@@ -574,6 +627,18 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
         body.push('\n');
     }
 
+    if !report.github_scan_errors.is_empty() {
+        body.push_str("## `.github/` not fully scanned\n\n");
+        body.push_str(
+            "These paths couldn't be read, so a reference to a deleted file in them would \
+             not be listed above:\n\n",
+        );
+        for e in &report.github_scan_errors {
+            body.push_str(&format!("- {e}\n"));
+        }
+        body.push('\n');
+    }
+
     body.push_str("## Overrides kept\n\n");
     if report.plan.kept.is_empty() {
         body.push_str("None.\n\n");
@@ -748,14 +813,8 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
     }
 
     let plan = plan_bump(wt, &new, old.as_ref(), ctx.keep_stale)?;
-    let all_deleted: Vec<String> = plan
-        .deleted
-        .iter()
-        .chain(&plan.deleted_stale)
-        .cloned()
-        .collect();
-    apply_deletions(wt, &all_deleted)?;
-    let github_mentions = scan_github_mentions(wt, &all_deleted);
+    apply_deletions(wt, &plan.all_deleted())?;
+    let scan = scan_github_for_plan(wt, &plan);
 
     let (release_notes, release_notes_error) = release_notes_for(deps, ctx.from, ctx.to);
 
@@ -776,7 +835,8 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         release_notes_error,
         old_base_error,
         keep_stale: ctx.keep_stale,
-        github_mentions,
+        github_mentions: scan.mentions,
+        github_scan_errors: scan.errors,
         commit: None,
         pr_url: None,
         stopped,
@@ -924,13 +984,7 @@ pub fn run_bump(
         // The checkout may hold the old pin's files only if it is on the base branch; the
         // plan is the same either way for files identical to the new base.
         let plan = plan_bump(&main_checkout, &new, old.as_ref(), opts.keep_stale)?;
-        let all_deleted: Vec<String> = plan
-            .deleted
-            .iter()
-            .chain(&plan.deleted_stale)
-            .cloned()
-            .collect();
-        let github_mentions = scan_github_mentions(&main_checkout, &all_deleted);
+        let scan = scan_github_for_plan(&main_checkout, &plan);
         let (release_notes, release_notes_error) =
             release_notes_for(deps, from.as_deref(), &opts.version);
         return Ok(BumpReport {
@@ -948,7 +1002,8 @@ pub fn run_bump(
             release_notes_error,
             old_base_error,
             keep_stale: opts.keep_stale,
-            github_mentions,
+            github_mentions: scan.mentions,
+            github_scan_errors: scan.errors,
             commit: None,
             pr_url: None,
             stopped: None,
@@ -1152,10 +1207,12 @@ mod tests {
             "run: ./.conductor/tests/run.sh && .conductor/scripts/b.sh\n",
         );
         std::fs::write(dir.path().join(".github/blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
-        let hits = scan_github_mentions(
+        let scan = scan_github_mentions(
             dir.path(),
             &["tests/run.sh".to_string(), "scripts/b.sh".to_string()],
         );
+        assert!(scan.errors.is_empty(), "non-UTF-8 is not an error");
+        let hits = scan.mentions;
         let got: Vec<_> = hits
             .iter()
             .map(|h| (h.file.as_str(), h.line, h.deleted.as_str()))
@@ -1174,7 +1231,26 @@ mod tests {
     #[test]
     fn github_scan_without_a_github_dir_is_empty() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(scan_github_mentions(dir.path(), &["a.sh".to_string()]).is_empty());
+        let scan = scan_github_mentions(dir.path(), &["a.sh".to_string()]);
+        assert!(scan.mentions.is_empty() && scan.errors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_scan_reports_unreadable_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), ".github/workflows/ci.yml", "run: x\n");
+        let locked = dir.path().join(".github/workflows/locked.yml");
+        std::fs::write(&locked, ".conductor/a.sh\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = scan_github_mentions(dir.path(), &["a.sh".to_string()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if std::fs::read_to_string(&locked).is_ok() && scan.errors.is_empty() {
+            return; // running as root: permissions don't apply
+        }
+        assert_eq!(scan.errors.len(), 1);
+        assert!(scan.errors[0].starts_with(".github/workflows/locked.yml: "));
     }
 
     #[test]
@@ -1308,6 +1384,7 @@ mod tests {
                 line: 12,
                 text: "run: .conductor/scripts/c.sh".into(),
             }],
+            github_scan_errors: vec![],
             commit: None,
             pr_url: None,
             stopped: None,
