@@ -24,3 +24,9 @@ conductor-core = ["test-helpers"]
 analyze-repo-for-agents = ["repo=conductor-ai"]
 analyze-ux = ["repo=conductor-ai"]
 generate-diagrams = ["repo=conductor-ai"]
+
+# A change under one of these paths runs the listed crates' tests, as a change inside them would (#3607):
+# replaceable_verify.rs and cli_tests.rs read .conductor/ and pipeline/.
+[path_crates]
+".conductor/" = ["conductor-core", "conductor-cli"]
+"pipeline/"   = ["conductor-core", "conductor-cli"]

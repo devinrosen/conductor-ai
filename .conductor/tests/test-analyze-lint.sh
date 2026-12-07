@@ -63,6 +63,34 @@ commit_file "$repo" docs/x.md "docs" change
 lint
 has_call "cargo clippy --workspace --all-targets -- -D warnings" || fail "no workspace clippy: $(cat "$STUB_DIR/calls")"
 
+PATH_CRATES='[path_crates]
+"docs/" = ["alpha"]'
+
+case_begin "path_crates: a mapped path plus a crate change adds the mapped crate's clippy"
+new_repo "$PATH_CRATES"
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+commit_file "$repo" docs/x.md "docs" change
+lint
+assert_exit 0
+has_call "cargo clippy -p alpha --all-targets -- -D warnings" || fail "no alpha clippy: $(cat "$STUB_DIR/calls")"
+has_call "cargo clippy -p beta --all-targets -- -D warnings" || fail "no beta clippy: $(cat "$STUB_DIR/calls")"
+if has_call "cargo clippy --workspace --all-targets -- -D warnings"; then fail "workspace clippy ran"; fi
+
+case_begin "path_crates: a mapped-path-only change keeps workspace clippy"
+new_repo "$PATH_CRATES"
+commit_file "$repo" docs/x.md "docs" change
+lint
+has_call "cargo clippy --workspace --all-targets -- -D warnings" || fail "no workspace clippy: $(cat "$STUB_DIR/calls")"
+if has_call "cargo clippy -p alpha --all-targets -- -D warnings"; then fail "scoped clippy ran"; fi
+
+case_begin "path_crates: no table leaves the scoped crates unchanged"
+new_repo NONE
+commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
+commit_file "$repo" docs/x.md "docs" change
+lint
+has_call "cargo clippy -p beta --all-targets -- -D warnings" || fail "no beta clippy"
+if has_call "cargo clippy -p alpha --all-targets -- -D warnings"; then fail "alpha was linted"; fi
+
 case_begin "a clippy failure is has_lint_errors naming the crate"
 new_repo NONE
 commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
