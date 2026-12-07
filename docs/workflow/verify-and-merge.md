@@ -18,9 +18,12 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 
 | Step | What it does |
 | --- | --- |
-| `check-pr-ready` | Refuses unless the PR can be verified and merged (below). Emits `pr_ready` (or `base_merged` or `checks_pending`, below) with `pr_number`, `pr_title`, `base_branch`, `head_sha`, `linked_issues` and `required_checks`. |
+| `check-pr-ready` | Refuses unless the PR can be verified and merged (below). Emits `pr_ready` (or `base_merged`, `needs_rereview` or `checks_pending`, below) with `pr_number`, `pr_title`, `base_branch`, `head_sha`, `rereview_since` (empty unless `needs_rereview`), `linked_issues` and `required_checks`. |
 | `iterate-pr` | Only after a base merge (this run's or an earlier one's): re-reviews the new head and fixes what it finds. |
 | `wait-for-pr-checks` | Only after a base merge (this run's or an earlier one's): polls the required checks on the new head until they pass, one fails, or 45 minutes pass. |
+| `review-pr` | Only on `needs_rereview`: an incremental review (`scope=incremental`, `since=<last reviewed commit>`) of the commits since the last review. No triage or fixing. |
+| `wait-for-rereview-checks` | Only on `needs_rereview`: `wait-for-pr-checks.sh` again, on the new head. |
+| `recheck-after-rereview` | Only on `needs_rereview`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it needs an All Clear review on the new head. |
 | `wait-for-pending-checks` | Only on `checks_pending`: `wait-for-pr-checks.sh` again, polling until the required checks pass, one fails, or 45 minutes pass. |
 | `recheck-after-checks` | Only on `checks_pending`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`. |
 | `recheck-pr-ready` | Only after a base merge (this run's or an earlier one's): `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it confirms the new review is on the head and All Clear. |
@@ -54,7 +57,7 @@ Each is one line, which becomes the step error:
 - a `release/*` PR into the default branch (those are rebase-merged by hand, then `scripts/release/finish.sh`)
 - no `.conductor/verify-recipe.md`
 - the local branch is not the PR head
-- no conductor review by a trusted author (OWNER, MEMBER, COLLABORATOR, or a bot login listed in `TRUSTED_REVIEW_BOTS`, which conductor-ai sets to `conductor-ai-reviewer[bot]`; not dismissed; the rule lives in `lib-trusted-review.sh`), or the latest one predates the head commit, or it is not All Clear
+- no conductor review by a trusted author (OWNER, MEMBER, COLLABORATOR, or a bot login listed in `TRUSTED_REVIEW_BOTS`, which conductor-ai sets to `conductor-ai-reviewer[bot]`; not dismissed; the rule lives in `lib-trusted-review.sh`), or the latest one predates the head commit (with `auto_rereview=false`, or when it is not an ancestor of the head: a rebased or force-pushed branch), or it is not All Clear
 - the review was posted as a comment because the PR changes the review pipeline, and nobody approved it (approve the PR, run with `confirm=true`, or with `sign_off=true`). The refusal reads `review pipeline changed; a person must approve, or re-run with confirm=true`; the queue runner parks an item for sign-off on the phrase `a person must approve`, and `test-verify-and-merge.sh` fails if the script stops saying it
 - a required check failing, or still running with `wait_for_checks=false` (or at a recheck)
 - merge conflicts
@@ -64,7 +67,7 @@ A `dry_run` of the workflow skips every script step (the engine records "dry-run
 
 ## Sign-off
 
-`sign_off` (default `"false"`, template 1.5.0) is passed to every `check-pr-ready` run as `SIGNED_OFF`. When `true` it lets the withheld-approval COMMENT review through, like `confirm=true`, but it opens no gate: it records a person's say-so that happened elsewhere. The milestone queue sets it after `conductor queue approve <ticket>`, so a person decides once, not again at `human_review`. It bypasses only that one refusal: a stale review, a failing check, a conflict and an unmet acceptance criterion still refuse. `check-pr-ready` refuses when `SIGNED_OFF` is not `true` or `false`.
+`sign_off` (default `"false"`, template 1.5.0) is passed to every `check-pr-ready` run as `SIGNED_OFF`. When `true` it lets the withheld-approval COMMENT review through, like `confirm=true`, but it opens no gate: it records a person's say-so that happened elsewhere. The milestone queue sets it after `conductor queue approve <ticket>`, so a person decides once, not again at `human_review`. It bypasses only that one refusal: a stale review, a failing check, a conflict and an unmet acceptance criterion still refuse. `check-pr-ready` refuses when `SIGNED_OFF` is not `true` or `false`. It does not cover commits made after the review that touch review-pipeline files (see "After commits since the last review").
 
 ## Waiting for CI
 
@@ -79,11 +82,25 @@ When the branch doesn't contain its base, `check-pr-ready` merges the base in an
 3. `recheck-pr-ready` runs the readiness checks once more, with no further auto re-review.
 4. Verification and the merge go on as usual.
 
-**A head an earlier run moved.** If a previous run (or a person) already merged the base and pushed, nothing has reviewed that head, so the review predates it, and CI on the merge commit may still be running. With `auto_rereview=true`, `check-pr-ready` treats such a head like a base merge made in this run when every commit since the last trusted review is a merge whose other parents are on `origin/<base>`: the stale review and still-running required checks don't refuse, and it emits `base_merged` for the current head (#3452). The review must still have been All Clear on its own commit, and a failing check still refuses. A head with any other commit since the review (or a rebased history, or a merge of some other branch) still refuses with "predates head", and `auto_rereview=false` keeps both refusals.
+**A head an earlier run moved.** If a previous run (or a person) already merged the base and pushed, nothing has reviewed that head, so the review predates it, and CI on the merge commit may still be running. With `auto_rereview=true`, `check-pr-ready` treats such a head like a base merge made in this run when every commit since the last trusted review is a merge whose other parents are on `origin/<base>`: the stale review and still-running required checks don't refuse, and it emits `base_merged` for the current head (#3452). The review must still have been All Clear on its own commit, and a failing check still refuses. Any other commit since the review takes the path in "After commits since the last review" below, and `auto_rereview=false` keeps both refusals ("predates head").
 
 The run stops with a one-line reason, leaving the PR unmerged, when `iterate-pr` fails or hits max iterations, a required check fails, the wait times out, or the re-check refuses (the review is not All Clear, the base moved again, the head doesn't match). Only one automatic round happens. If `iterate-pr` reaches its human gate (a pushback it can't resolve), the run pauses there. A run that hits a base move costs a review (about $2-2.50) and up to 45 minutes of waiting.
 
 A workflow dry run skips script steps, so `base_merged` is never set and the smoke run takes the direct path. The re-review block is covered by static validation and `iterate-pr`'s own smoke.
+
+## After commits since the last review
+
+After a follow-up fix (a CI fix, a flake fix), the last conductor review predates the head. With `auto_rereview=true` (template 1.6.0, #3610), when that review's commit is still an ancestor of the head and the commits since it are not only merges of the base, `check-pr-ready` emits `needs_rereview` with `rereview_since` set to the reviewed commit, and the run continues:
+
+1. `review-pr` runs with `scope=incremental` and `since=<rereview_since>`: a review of just those commits. There is no triage and no fixing here; `iterate-pr` stays the tool for that.
+2. `wait-for-rereview-checks` polls the required checks on the head.
+3. `recheck-after-rereview` runs `check-pr-ready` with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`: the new review must be All Clear on the head. Only one automatic round happens.
+
+Still refused, with the reason on stderr: a blocking finding in the re-review, a failing required check, a rebased or force-pushed head (the last review is not an ancestor: "not an ancestor"), an old review that wasn't All Clear, and a head that moves during the wait. A branch behind its base takes the base-merge path first (its `iterate-pr` review covers the extra commits too). `auto_rereview=false` keeps the "predates head" refusal.
+
+**Sign-off.** A `sign_off=true` was given for the PR as reviewed, so it does not cover new commits that touch review-pipeline files (the list in `lib-review-pipeline.sh`, shared with `submit-review.sh`'s self-review notice). `check-pr-ready` refuses before spending the re-review: "review pipeline changed in commits after the last review (<files>); a person must approve, or re-run with confirm=true". `confirm=true` or a person's GitHub approval lifts it. New commits that don't touch those files keep the sign-off.
+
+A re-review costs about as much as one incremental review. A workflow dry run skips script steps, so `needs_rereview` is never set and the smoke takes the direct path; the block is covered by static validation and `review-pr`'s own smoke.
 
 ## The recipe
 
@@ -96,9 +113,9 @@ It does not delete the worktree or branch, because the run executes in that work
 ## Adopting it in another repo
 
 1. `conductor_instantiate_template verify-and-merge` into the repo.
-2. Copy `check-pr-ready.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh`, `squash-merge.sh`, `lib-gh-retry.sh`, `wait-for-pr-checks.sh`, `lib-git-retry.sh`, `lib-pr-checks.sh` and `lib-trusted-review.sh` from conductor-ai's `.conductor/scripts/`, plus `.conductor/agents/verify-acceptance.md`, `.conductor/agents/refresh-summary.md`, `.conductor/schemas/verify-acceptance.yaml` and `.conductor/schemas/refresh-summary.yaml`. For the marker, take the summary-head lines of `push-and-pr.sh` too; without it `check-summary` uses the `createdAt` fallback.
+2. Copy `check-pr-ready.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh`, `squash-merge.sh`, `lib-gh-retry.sh`, `wait-for-pr-checks.sh`, `lib-git-retry.sh`, `lib-pr-checks.sh`, `lib-review-pipeline.sh` and `lib-trusted-review.sh` from conductor-ai's `.conductor/scripts/`, plus `.conductor/agents/verify-acceptance.md`, `.conductor/agents/refresh-summary.md`, `.conductor/schemas/verify-acceptance.yaml` and `.conductor/schemas/refresh-summary.yaml`. For the marker, take the summary-head lines of `push-and-pr.sh` too; without it `check-summary` uses the `createdAt` fallback.
 3. The queue needs the `sign_off` input: a copy instantiated before template 1.5.0 has none, and `conductor queue approve` refuses for that repo until the workflow is updated (add the input and `SIGNED_OFF = "{{sign_off}}"` to the env of each `check-pr-ready` script, and copy the current `check-pr-ready.sh`). A copy whose refusal doesn't contain `a person must approve` still works, but its COMMENT reviews park the queue item as a plain refusal.
-4. `wait-for-pr-checks.sh` is needed even without `iterate-pr`: the `if check-pr-ready.checks_pending` block uses it too. The base-merge path calls the `iterate-pr` workflow (the `iterate-pr` template). Without one, drop the `if check-pr-ready.base_merged` block and set the `auto_rereview` default to `"false"`.
+4. `wait-for-pr-checks.sh` is needed even without `iterate-pr`: the `if check-pr-ready.checks_pending` block uses it too. The base-merge path calls the `iterate-pr` workflow (the `iterate-pr` template). Without one, drop the `if check-pr-ready.base_merged` block and set the `auto_rereview` default to `"false"`. The new-commit path calls the `review-pr` workflow directly (the `review-pr` template): without one, drop the `if check-pr-ready.needs_rereview` block too.
 5. Write `.conductor/verify-recipe.md`, and adapt the `as` identities and, for issues outside GitHub, the issue closing in `squash-merge.sh`.
 6. Smoke it: `conductor workflow validate --dry-run verify-and-merge` from a worktree.
 

@@ -175,6 +175,16 @@ assert_stderr_contains "skipping off-diff filter"
 assert_stdout_not_contains "Warning:"
 require_flow_output
 
+case_begin "a change to lib-review-pipeline.sh withholds the approval like any review-pipeline file (#3610)"
+new_case
+commit_file "$repo" .conductor/scripts/lib-review-pipeline.sh change "pipeline lib"
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+run_submit
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_eq "--comment" "$(tail -1 "$stub/posted")" "posted as a comment, not an approval"
+
 case_begin "off-diff labels are allowlisted: an injected label is never created or applied (#3539)"
 new_case
 OLD_PRIOR="$PRIOR"

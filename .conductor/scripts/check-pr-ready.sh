@@ -6,7 +6,7 @@
 # sign_off input, "true" when the milestone queue reruns the merge after `queue approve`,
 # #3496; must be true or false), DRY_RUN, TICKET_SOURCE_ID (fallback
 # for the linked issue), RECIPE_PATH (default .conductor/verify-recipe.md),
-# AUTO_REREVIEW (must be true or false; "true" turns on the base-merge path below),
+# AUTO_REREVIEW (must be true or false; "true" turns on the base-merge and new-commit paths below),
 # WAIT_FOR_CHECKS (must be true or false; "true" emits checks_pending instead of refusing
 # when required checks are still running, #3480),
 # TRUSTED_REVIEW_BOTS (comma-separated bot logins whose reviews are trusted, e.g. the
@@ -24,17 +24,27 @@
 # With AUTO_REREVIEW=true a head that an earlier run (or a person) already moved is
 # treated the same way when every commit since the last review is a merge of the base
 # branch: the stale review and still-running required checks don't refuse, and the script
-# emits base_merged for the current head (#3452). Any other commit since the review, a
-# failing check or a review that isn't All Clear still refuses. recheck-pr-ready runs with
-# AUTO_REREVIEW=false and refuses both, so there is only one automatic round.
+# emits base_merged for the current head (#3452). A failing check or a review that isn't
+# All Clear still refuses. recheck-pr-ready runs with AUTO_REREVIEW=false and refuses a
+# stale review, so there is only one automatic round.
+#
+# With AUTO_REREVIEW=true any other commit after the last review (a follow-up fix) emits
+# needs_rereview with rereview_since=<the last reviewed commit>, as long as that review's
+# commit is still an ancestor of the head (a rebased or force-pushed head refuses). The
+# workflow runs an incremental review-pr on just those commits, waits for the checks and
+# rechecks with AUTO_REREVIEW=false, which needs an All Clear review on the new head: a
+# blocking finding refuses, with no triage here (#3610). sign_off doesn't cover new commits
+# that touch review-pipeline files (lib-review-pipeline.sh): that refuses before the
+# re-review, with the "a person must approve" wording, unless confirm=true or a person
+# approved on GitHub. A base merge (step 7) takes priority over needs_rereview.
 #
 # With WAIT_FOR_CHECKS=true an approved head whose only blocker is still-running required
 # checks emits checks_pending: the workflow waits with wait-for-pr-checks.sh and runs this
 # script again with WAIT_FOR_CHECKS=false (and AUTO_REREVIEW=false), so a check that is still
 # pending then refuses. A base merge takes priority over checks_pending: it replaces the head.
 #
-# On success emits pr_ready (or base_merged or checks_pending) plus pr_number, pr_title, base_branch,
-# head_sha, linked_issues (space-separated same-repo issue numbers from
+# On success emits pr_ready (or base_merged, needs_rereview or checks_pending) plus pr_number,
+# pr_title, base_branch, head_sha, rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves) and required_checks (comma-separated names seen before a merge).
 set -euo pipefail
 
@@ -49,6 +59,8 @@ source "$(lib_path lib-trusted-review.sh)"
 source "$(lib_path lib-git-retry.sh)"
 # shellcheck source=lib-pr-checks.sh
 source "$(lib_path lib-pr-checks.sh)"
+# shellcheck source=lib-review-pipeline.sh
+source "$(lib_path lib-review-pipeline.sh)"
 
 refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
 
@@ -80,15 +92,17 @@ base_merge_only() {
   [ -n "${oldest}" ] && [ "${oldest_first}" = "${r}" ]
 }
 
-# emit MARKER SHA CONTEXT: the base_merged / checks_pending result (see the header).
+# emit MARKER SHA CONTEXT [REREVIEW_SINCE]: the base_merged / needs_rereview /
+# checks_pending result (see the header).
 emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
-    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
+    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
     {markers: [$marker], context: $ctx,
-     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req}' \
+     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, rereview_since: $since, linked_issues: $issues, required_checks: $req}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 STALE_BASE_MERGE=""
+STALE_REREVIEW=""
 CHECKS_PENDING=""
 PENDING=""
 # CONFIRM (a boolean input) and AUTO_REREVIEW (an input with a default) always have a
@@ -163,11 +177,15 @@ if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   if is_true "${AUTO_REREVIEW}"; then
     FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
       || refuse "could not fetch origin/${BASE_BRANCH} to check the head against the review: ${FETCH_ERR}"
+    # base_merge_only refuses a missing, unknown or non-ancestor review commit; returning
+    # 1 means the review is an ancestor but the commits since it are more than base merges.
     if base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}"; then
       STALE_BASE_MERGE=1
+    else
+      STALE_REREVIEW=1
     fi
   fi
-  if [ -z "${STALE_BASE_MERGE}" ]; then
+  if [ -z "${STALE_BASE_MERGE}" ] && [ -z "${STALE_REREVIEW}" ]; then
     refuse "last conductor review (${REVIEW_COMMIT:0:7}) predates head ${PR_HEAD:0:7}"
   fi
 fi
@@ -190,6 +208,21 @@ if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review
   fi
 fi
 
+# New commits after the review: a sign_off was given for the PR as reviewed, so it
+# doesn't cover new commits that change the review pipeline (#3610). Refuse before
+# spending a re-review the recheck would refuse anyway.
+if [ -n "${STALE_REREVIEW}" ]; then
+  # Only the PR's own commits: a two-dot diff would also list files a merge of the base
+  # brought in, which submit-review's three-dot diff leaves out.
+  RANGE_FILES=$(git rev-list --no-merges "${REVIEW_COMMIT}..${PR_HEAD}" "^origin/${BASE_BRANCH}" 2>&1 \
+    | git diff-tree --stdin --no-commit-id --name-only -r --no-renames 2>&1) \
+    || refuse "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
+  PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files | head -5 | paste -sd, - | sed 's/,/, /g')
+  if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
+    refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
+  fi
+fi
+
 # 5. Required checks (read by lib-pr-checks.sh: gh's JSON counts whatever its exit code).
 read_required_checks "${PR_NUMBER}" || refuse "${CHECKS_ERROR}"
 REQUIRED_NAMES=$(printf '%s' "${CHECKS}" | jq -r '[.[].name] | join(",")')
@@ -202,6 +235,8 @@ else
   if [ -n "${PENDING}" ]; then
     if [ -n "${STALE_BASE_MERGE}" ]; then
       echo "Note: required checks still running (${PENDING}); wait-for-pr-checks waits for them." >&2
+    elif [ -n "${STALE_REREVIEW}" ]; then
+      echo "Note: required checks still running (${PENDING}); wait-for-rereview-checks waits for them after the re-review." >&2
     elif is_true "${WAIT_FOR_CHECKS}"; then
       CHECKS_PENDING=1
       echo "Note: required checks still running (${PENDING}); wait-for-pending-checks waits for them." >&2
@@ -252,6 +287,12 @@ if [ -n "${STALE_BASE_MERGE}" ]; then
   exit 0
 fi
 
+if [ -n "${STALE_REREVIEW}" ]; then
+  NEW_COMMITS=$(git rev-list --count "${REVIEW_COMMIT}..${PR_HEAD}" 2>/dev/null || echo "?")
+  emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}); running an incremental review-pr" "${REVIEW_COMMIT}"
+  exit 0
+fi
+
 if [ -n "${CHECKS_PENDING}" ]; then
   emit checks_pending "${PR_HEAD}" "PR #${PR_NUMBER} is reviewed on ${PR_HEAD:0:7}; waiting for required checks: ${PENDING}"
   exit 0
@@ -259,7 +300,7 @@ fi
 
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
-  {markers: ["pr_ready"],
+  {markers: ["pr_ready"], rereview_since: "",
    context: "PR #\($n) is ready to verify: reviewed on \($sha[0:7]), required checks green, base \($base).",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

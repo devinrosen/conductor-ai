@@ -17,6 +17,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
+# shellcheck source=lib-review-pipeline.sh
+source "$(lib_path lib-review-pipeline.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -371,8 +373,7 @@ if [ -z "${BASE_BRANCH:-}" ] || [[ "${BASE_BRANCH}" == *"{{"* ]]; then
 elif ! pr_files=$(git diff --no-renames --name-only "origin/${BASE_BRANCH}...HEAD" 2>"${TMPDIR:-/tmp}/conductor_self_review_diff.err"); then
   SELF_REVIEW_UNCHECKED="git diff against origin/${BASE_BRANCH} failed: $(head -c 300 "${TMPDIR:-/tmp}/conductor_self_review_diff.err" | tr '\n' ' ')"
 else
-  SELF_REVIEW_FILES=$(printf '%s\n' "${pr_files}" | grep -E \
-    '^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry)\.sh)$' || true)
+  SELF_REVIEW_FILES=$(printf '%s\n' "${pr_files}" | review_pipeline_files)
 fi
 rm -f "${TMPDIR:-/tmp}/conductor_self_review_diff.err"
 WITHHOLD_APPROVAL="false"
