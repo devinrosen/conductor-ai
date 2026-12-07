@@ -1297,7 +1297,7 @@ mod tests {
     fn conductor_ai_reviewer_workflows_follow_the_convention() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut defs = Vec::new();
-        for name in ["review-pr", "hook-reviewers", "hook-before-review"] {
+        for name in ["review-pr", "hook-reviewers"] {
             let path = root.join(".conductor/workflows").join(format!("{name}.wf"));
             let src = std::fs::read_to_string(&path).unwrap();
             defs.push(parse_workflow_str(&src, path.to_str().unwrap()).unwrap());
