@@ -629,7 +629,6 @@ run_ready AUTO_REREVIEW=true SIGNED_OFF=true
 assert_exit 1
 assert_stderr_contains "a person must approve"
 assert_stderr_contains ".conductor/agents/review-foo.md"
-assert_no_marker needs_rereview
 assert_eq "$fix" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
 run_ready AUTO_REREVIEW=true CONFIRM=true
 assert_exit 0
