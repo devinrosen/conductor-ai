@@ -1680,6 +1680,22 @@ mod tests {
     }
 
     #[test]
+    fn a_release_body_of_only_release_pr_text_links_the_release() {
+        let mut r = report();
+        r.release_notes = vec![ReleaseNote {
+            version: "0.26.0".into(),
+            body: Some("> **Merge with \"Rebase and merge\", not squash.** 9 commits.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n".into()),
+        }];
+        let body = render_pr_body(&r, None);
+        assert!(!body.contains("Merge with"));
+        assert!(!body.contains("Generated with"));
+        assert!(body.contains(
+            "<summary>0.26.0</summary>\n\nRelease notes: https://github.com/"
+        ));
+        assert!(body.contains("releases/tag/v0.26.0"));
+    }
+
+    #[test]
     fn a_failed_notes_lookup_links_the_releases_page() {
         let mut r = report();
         r.release_notes.clear();
