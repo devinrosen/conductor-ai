@@ -498,7 +498,8 @@ pub fn strip_release_pr_only(body: &str) -> String {
             continue;
         }
         if t.starts_with("🤖 Generated with")
-            || (t.starts_with("https://claude.ai/code/session_") && !t.contains(char::is_whitespace))
+            || (t.starts_with("https://claude.ai/code/session_")
+                && !t.contains(char::is_whitespace))
         {
             continue;
         }
