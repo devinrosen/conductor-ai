@@ -87,6 +87,37 @@ The checksum comes from the same release as the tarball, so it guards against co
 mismatched downloads, not against a compromised release. The trust root is GitHub's TLS and
 the `v*` tag ruleset.
 
+## Running the repo's fixture tests in CI
+
+A repo's CI has no pipeline base, so its fixture tests can't load base libraries or the base's test helpers. The
+`fetch-pipeline-base` action in this repo gives it the pinned one: it reads `base` from `.conductor/pipeline.toml`,
+downloads `conductor-pipeline-base-<version>.tar.gz` and its `.sha256` from the conductor-ai release, and fails
+the step on a checksum mismatch or an unsafe archive entry (absolute path, `..`, outside `.conductor/`, a link). It
+then unpacks the base and exports `CONDUCTOR_PIPELINE_BASE` (the unpacked `.conductor` folder). Like
+`conductor pipeline fetch`, the checksum comes from the same release, so it catches corruption, not a compromised release.
+
+```yaml
+- uses: actions/checkout@<sha>
+- uses: devinrosen/conductor-ai/.github/actions/fetch-pipeline-base@v0.26.0   # a conductor release tag, or its commit SHA
+- run: '"$CONDUCTOR_PIPELINE_BASE/tests/run.sh" --repo .'
+```
+
+Inputs: `pipeline-toml` (default `.conductor/pipeline.toml`), `version` (overrides the pin), `release-url`, `path`
+(where to unpack) and `token` (for a private release). Outputs: `path` and `version`.
+
+`run.sh --repo DIR` runs `DIR/.conductor/tests/test-*.sh` (or the named files) on the base's harness and sets
+`CONDUCTOR_PIPELINE_BASE` (the base's `.conductor`) and `CONDUCTOR_PIPELINE_REPO` (`DIR/.conductor`). A repo test loads the
+base's `lib.sh` with
+
+```bash
+source "$(d=$(dirname "$0"); [ -f "$d/lib.sh" ] && echo "$d/lib.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")"
+```
+
+and a repo script under test loads base libraries with the `lib_path` bootstrap ([above](#scripts-and-libraries-in-overrides)).
+`--repo` needs a base of 0.26.0 or later; the action itself fetches any released base. Add `.conductor/pipeline.toml` to the
+CI path filter, so a pin change re-runs the tests.
+
 ## Layered resolution
 
 A run in a repo that pins a base looks each workflow (including `call workflow` children),
@@ -355,9 +386,12 @@ A repo that carries a fork of the base's workflows moves to the base like this:
 5. Repo-only scripts, agents and detect steps the hooks use stay in the repo. Delete library
    copies (`lib-diff-range.sh`, `lib-branch-home.sh`, ...) kept only because an override
    sources them, and have the override load them with `lib_path` ([above](#scripts-and-libraries-in-overrides)).
-6. Validate and smoke: `conductor workflow validate --all` and `conductor workflow validate
+6. In CI, fetch the base with the action ([above](#running-the-repos-fixture-tests-in-ci)) and run the repo's tests with
+   `run.sh --repo .` (base 0.26.0 or later). Delete the copies of `tests/run.sh`, `tests/lib.sh` and base libraries kept
+   only so those tests run in CI, and have the tests and scripts load them with the bootstraps above.
+7. Validate and smoke: `conductor workflow validate --all` and `conductor workflow validate
    --dry-run <name>` for each of `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr`.
-7. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What
+8. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What
    it still shows that no hook covers is a gap in the hook points: list it in an issue.
 
 ## Replaceable workflows

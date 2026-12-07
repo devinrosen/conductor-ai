@@ -49,4 +49,6 @@ exclude = [
   "tests/test-release-bump.sh",
   "tests/test-release-finish.sh",
   "tests/test-pipeline-base.sh",
+  # Tests conductor-ai's fetch-pipeline-base action, which is not in the base.
+  "tests/test-fetch-pipeline-base.sh",
 ]
