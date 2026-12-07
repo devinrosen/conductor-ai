@@ -14,7 +14,7 @@ use crate::error::Result;
 use crate::text_util::cap_with_suffix;
 use crate::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus};
 
-use super::queries::{get_last_failed_step, get_workflow_run};
+use super::queries::{get_last_failed_step, get_workflow_run_unenriched};
 
 /// Maximum number of levels followed before the walk stops.
 const MAX_DEPTH: usize = 8;
@@ -63,7 +63,7 @@ fn walk(
     seen: &mut HashSet<String>,
 ) -> Result<()> {
     while chain.len() < MAX_DEPTH && seen.insert(run_id.clone()) {
-        let Some(run) = get_workflow_run(conn, &run_id)? else {
+        let Some(run) = get_workflow_run_unenriched(conn, &run_id)? else {
             return Ok(());
         };
         let name = run.workflow_name.clone();
@@ -102,6 +102,92 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Prefix of the stderr line a script writes to stop a run on purpose (#3611).
+///
+/// The line must be the script's last stderr line, so it survives the engine's stderr tail
+/// cap. The step still fails and the run still ends `failed`; conductor reads the marker to
+/// show the run as stopped, with the text after the prefix as the reason.
+pub const STOP_MARKER: &str = "conductor-stop: ";
+
+/// The reason on the last line of `text` that starts with [`STOP_MARKER`].
+///
+/// A failed script step's text is the engine's `Script '…' exited with code N` line
+/// followed by the stderr tail, so the marker sits on a line of its own.
+pub fn stop_reason_in(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        line.trim()
+            .strip_prefix(STOP_MARKER)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(String::from)
+    })
+}
+
+/// Why the deepest failed step of a run was a deliberate stop, or `None` when the run is
+/// not `failed` or ended on an error.
+///
+/// Follows `call workflow` steps into child runs like [`run_failure_chain`], then reads the
+/// leaf step's raw error:
+/// - a script step whose error has a `conductor-stop:` line gives that line's reason;
+/// - a gate step a person rejected gives `rejected at <gate>: <feedback>`, or
+///   `rejected at <gate>` with no feedback.
+///
+/// Lookup errors are logged and yield `None`.
+pub fn run_stop_reason(conn: &Connection, run_id: &str) -> Option<String> {
+    match find_stop_reason(conn, run_id) {
+        Ok(reason) => reason,
+        Err(e) => {
+            tracing::warn!(run_id, error = %e, "stop reason lookup failed");
+            None
+        }
+    }
+}
+
+fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    let mut run_id = run_id.to_string();
+    let mut seen = HashSet::new();
+    for _ in 0..MAX_DEPTH {
+        if !seen.insert(run_id.clone()) {
+            return Ok(None);
+        }
+        let Some(step) = get_last_failed_step(conn, &run_id)? else {
+            return Ok(None);
+        };
+        if is_workflow_call_step(&step) {
+            match step.child_run_id {
+                Some(child) => {
+                    run_id = child;
+                    continue;
+                }
+                None => return Ok(None),
+            }
+        }
+        return Ok(step_stop_reason(&step));
+    }
+    Ok(None)
+}
+
+fn step_stop_reason(step: &WorkflowRunStep) -> Option<String> {
+    if step.gate_type.is_some() {
+        // runkon records a rejection as a failed gate step with the rejecter in
+        // `gate_approved_by`; a timed-out or cancelled gate has none.
+        step.gate_approved_by.as_ref()?;
+        let feedback = step
+            .gate_feedback
+            .as_deref()
+            .map(one_line)
+            .filter(|f| !f.is_empty());
+        return Some(match feedback {
+            Some(f) => format!("rejected at {}: {f}", step.step_name),
+            None => format!("rejected at {}", step.step_name),
+        });
+    }
+    [step.step_error.as_deref(), step.result_text.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(stop_reason_in)
 }
 
 /// Chain starting from a run: its failing step, then down into its child runs.
@@ -226,7 +312,7 @@ pub fn format_failure_cause(chain: &[FailureLink]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::get_workflow_steps;
+    use crate::workflow::{get_workflow_run, get_workflow_steps};
 
     fn setup() -> Connection {
         let conn = crate::test_helpers::setup_db();
@@ -655,5 +741,158 @@ mod tests {
     fn run_failure_cause_none_for_unknown_run() {
         let conn = setup();
         assert_eq!(run_failure_cause(&conn, "missing"), None);
+    }
+
+    #[test]
+    fn stop_reason_in_takes_the_last_marker_line() {
+        assert_eq!(
+            stop_reason_in("Script 'x' exited with code 1\nwarn\nconductor-stop: not merged: stale\n")
+                .as_deref(),
+            Some("not merged: stale")
+        );
+        assert_eq!(
+            stop_reason_in("conductor-stop: first\nconductor-stop: second").as_deref(),
+            Some("second")
+        );
+        assert_eq!(stop_reason_in("exited 1: boom"), None);
+        assert_eq!(stop_reason_in("conductor-stop:   "), None);
+    }
+
+    #[test]
+    fn run_stop_reason_reads_the_marker_of_a_failed_script_step() {
+        let conn = setup();
+        insert_run(&conn, "r1", "verify-and-merge", "failed", None);
+        insert_step(
+            &conn,
+            "s1",
+            "r1",
+            "check-pr-ready",
+            "script",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("Script 'x' exited with code 1\nconductor-stop: not merged: review is stale"),
+        );
+        assert_eq!(
+            run_stop_reason(&conn, "r1").as_deref(),
+            Some("not merged: review is stale")
+        );
+        assert_eq!(
+            get_run(&conn, "r1").stop_reason.as_deref(),
+            Some("not merged: review is stale")
+        );
+    }
+
+    #[test]
+    fn run_stop_reason_is_none_without_a_marker() {
+        let conn = setup();
+        insert_run(&conn, "r1", "wf", "failed", None);
+        insert_step(
+            &conn,
+            "s1",
+            "r1",
+            "leaf",
+            "script",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("Script 'x' exited with code 1\nverify-and-merge: gh failed"),
+        );
+        assert_eq!(run_stop_reason(&conn, "r1"), None);
+        assert_eq!(get_run(&conn, "r1").stop_reason, None);
+    }
+
+    #[test]
+    fn run_stop_reason_is_none_for_a_run_that_did_not_fail() {
+        let conn = setup();
+        insert_run(&conn, "r1", "wf", "completed", None);
+        insert_step(
+            &conn,
+            "s1",
+            "r1",
+            "leaf",
+            "script",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some("conductor-stop: x"),
+        );
+        assert_eq!(get_run(&conn, "r1").stop_reason, None);
+    }
+
+    #[test]
+    fn run_stop_reason_follows_a_child_run() {
+        let conn = setup();
+        insert_run(&conn, "r1", "parent", "failed", None);
+        insert_run(&conn, "r2", "child", "failed", None);
+        insert_step(
+            &conn,
+            "s1",
+            "r1",
+            "workflow:child",
+            "workflow",
+            0,
+            "2026-01-01T00:00:01Z",
+            Some("r2"),
+            Some("Sub-workflow 'child' failed"),
+        );
+        insert_step(
+            &conn,
+            "s2",
+            "r2",
+            "leaf",
+            "script",
+            0,
+            "2026-01-01T00:00:02Z",
+            None,
+            Some("conductor-stop: not merged: check failing"),
+        );
+        assert_eq!(
+            run_stop_reason(&conn, "r1").as_deref(),
+            Some("not merged: check failing")
+        );
+    }
+
+    #[test]
+    fn run_stop_reason_reports_a_rejected_gate() {
+        let conn = setup();
+        insert_run(&conn, "r1", "wf", "failed", None);
+        insert_step(
+            &conn,
+            "g1",
+            "r1",
+            "confirm",
+            "gate",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            None,
+        );
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'human_review', gate_approved_by = 'me', \
+             gate_feedback = 'not now' WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            run_stop_reason(&conn, "r1").as_deref(),
+            Some("rejected at confirm: not now")
+        );
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_feedback = NULL WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            run_stop_reason(&conn, "r1").as_deref(),
+            Some("rejected at confirm")
+        );
+        // A gate that timed out has no rejecter.
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_approved_by = NULL WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(run_stop_reason(&conn, "r1"), None);
     }
 }

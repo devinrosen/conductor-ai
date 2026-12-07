@@ -396,6 +396,14 @@ pub(crate) fn format_run_summary_line_with_repo(
     )
 }
 
+/// `outcome: stopped` and `stop_reason: <reason>` for a failed run that ended on purpose
+/// (a refusal or a rejected gate, #3611). Its stored `status:` stays `failed`.
+fn push_stop_lines(out: &mut String, run: &conductor_core::workflow::ConductorWorkflowRun) {
+    if let Some(reason) = run.stop_reason.as_deref() {
+        out.push_str(&format!("outcome: stopped\nstop_reason: {reason}\n"));
+    }
+}
+
 /// Extra `list_runs` row lines: ended_at, parent run (`child: true`), ticket and PR target.
 /// Each line appears only when the run records it. `ticket_source_id` is the
 /// run's ticket resolved to its source id (e.g. the GitHub issue number).
@@ -407,6 +415,7 @@ pub(crate) fn format_run_extra_lines(
     if run.dry_run {
         out.push_str("dry_run: true\n");
     }
+    push_stop_lines(&mut out, run);
     if let Some(ended) = run.ended_at.as_deref() {
         out.push_str(&format!("ended_at: {ended}\n"));
     }
@@ -449,6 +458,7 @@ fn format_run_detail(
     if run.dry_run {
         out.push_str("dry_run: true\n");
     }
+    push_stop_lines(&mut out, run);
     if run.status == conductor_core::workflow::WorkflowRunStatus::Waiting {
         if let Some(blocked) = run.blocked_on.as_ref() {
             let (line, prompt) = conductor_core::workflow::format_blocked_on(blocked);
@@ -691,6 +701,16 @@ mod tests {
     #[test]
     fn run_extra_lines_empty_when_nothing_recorded() {
         assert_eq!(format_run_extra_lines(&bare_run(), None), "");
+    }
+
+    #[test]
+    fn run_extra_lines_report_a_stopped_run() {
+        let mut run = bare_run();
+        run.stop_reason = Some("not merged: review is stale".into());
+        assert_eq!(
+            format_run_extra_lines(&run, None),
+            "outcome: stopped\nstop_reason: not merged: review is stale\n"
+        );
     }
 
     #[test]

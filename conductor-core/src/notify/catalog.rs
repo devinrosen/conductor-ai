@@ -10,6 +10,7 @@ use serde::Serialize;
 
 pub const WORKFLOW_RUN_COMPLETED: &str = "workflow_run.completed";
 pub const WORKFLOW_RUN_FAILED: &str = "workflow_run.failed";
+pub const WORKFLOW_RUN_STOPPED: &str = "workflow_run.stopped";
 pub const WORKFLOW_RUN_ORPHAN_RESUMED: &str = "workflow_run.orphan_resumed";
 pub const WORKFLOW_RUN_REAPED: &str = "workflow_run.reaped";
 pub const WORKFLOW_RUN_COST_SPIKE: &str = "workflow_run.cost_spike";
@@ -135,6 +136,23 @@ const WORKFLOW_FAILED_FIELDS: &[EventField] = &[
     maybe(
         "error",
         "Error message, ending with ` \u{2014} cause: <cause>` when a cause was found; set only when there is an error or cause",
+    ),
+];
+
+const WORKFLOW_STOPPED_FIELDS: &[EventField] = &[
+    RUN_ID_WORKFLOW,
+    WORKFLOW_NAME,
+    PARENT_RUN_ID,
+    REPO_SLUG,
+    BRANCH,
+    DURATION_MS,
+    TICKET_URL,
+    URL,
+    TIMESTAMP,
+    IS_ROOT,
+    f(
+        "reason",
+        "Why the run stopped, e.g. `not merged: required check failing: Test` or `rejected at confirm: <feedback>`",
     ),
 ];
 
@@ -359,6 +377,14 @@ pub const EVENTS: &[EventSpec] = &[
         description: "A workflow run failed",
         is_workflow: true,
         fields: WORKFLOW_FAILED_FIELDS,
+    },
+    EventSpec {
+        name: WORKFLOW_RUN_STOPPED,
+        label: "Workflow stopped",
+        description:
+            "A workflow run stopped on purpose (a script's refusal or a rejected gate), with its reason",
+        is_workflow: true,
+        fields: WORKFLOW_STOPPED_FIELDS,
     },
     EventSpec {
         name: WORKFLOW_RUN_REAPED,

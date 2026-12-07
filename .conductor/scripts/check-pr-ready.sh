@@ -62,7 +62,11 @@ source "$(lib_path lib-pr-checks.sh)"
 # shellcheck source=lib-review-pipeline.sh
 source "$(lib_path lib-review-pipeline.sh)"
 
-refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
+# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
+# line) makes conductor show the run as stopped, with this reason, instead of failed.
+refuse() { echo "conductor-stop: not merged: $*" >&2; exit 1; }
+# An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
+fail() { echo "verify-and-merge: $*" >&2; exit 1; }
 
 is_true() { [ "${1:-}" = "true" ]; }
 
@@ -78,7 +82,7 @@ base_merge_only() {
   git merge-base --is-ancestor "${r}" "${head}" \
     || refuse "last conductor review (${r:0:7}) predates head ${head:0:7} and is not an ancestor of it (branch rebased or force-pushed?)"
   out=$(git rev-list --first-parent --parents "${r}..${head}" 2>&1) \
-    || refuse "could not list commits ${r:0:7}..${head:0:7}: ${out}"
+    || fail "could not list commits ${r:0:7}..${head:0:7}: ${out}"
   while read -r -a line; do
     c="${line[0]}"
     [ "${#line[@]}" -ge 3 ] || return 1
@@ -113,10 +117,10 @@ CONFIRM="${CONFIRM:-}"
 AUTO_REREVIEW="${AUTO_REREVIEW:-}"
 WAIT_FOR_CHECKS="${WAIT_FOR_CHECKS:-}"
 SIGNED_OFF="${SIGNED_OFF:-}"
-case "${CONFIRM}" in true | false) ;; *) refuse "CONFIRM must be true or false, got '${CONFIRM}' (the workflow's confirm input has no value)" ;; esac
-case "${AUTO_REREVIEW}" in true | false) ;; *) refuse "AUTO_REREVIEW must be true or false, got '${AUTO_REREVIEW}' (the workflow's auto_rereview input has no value)" ;; esac
-case "${WAIT_FOR_CHECKS}" in true | false) ;; *) refuse "WAIT_FOR_CHECKS must be true or false, got '${WAIT_FOR_CHECKS}' (the workflow's wait_for_checks input has no value)" ;; esac
-case "${SIGNED_OFF}" in true | false) ;; *) refuse "SIGNED_OFF must be true or false, got '${SIGNED_OFF}' (the workflow's sign_off input has no value)" ;; esac
+case "${CONFIRM}" in true | false) ;; *) fail "CONFIRM must be true or false, got '${CONFIRM}' (the workflow's confirm input has no value)" ;; esac
+case "${AUTO_REREVIEW}" in true | false) ;; *) fail "AUTO_REREVIEW must be true or false, got '${AUTO_REREVIEW}' (the workflow's auto_rereview input has no value)" ;; esac
+case "${WAIT_FOR_CHECKS}" in true | false) ;; *) fail "WAIT_FOR_CHECKS must be true or false, got '${WAIT_FOR_CHECKS}' (the workflow's wait_for_checks input has no value)" ;; esac
+case "${SIGNED_OFF}" in true | false) ;; *) fail "SIGNED_OFF must be true or false, got '${SIGNED_OFF}' (the workflow's sign_off input has no value)" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
 DRY_RUN="${DRY_RUN:-}"
 # ticket_source_id is injected only when the run has a ticket; it isn't a declared input.
@@ -124,15 +128,15 @@ DRY_RUN="${DRY_RUN:-}"
 
 # 1. The PR for this branch.
 BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
-{ [ -n "${BRANCH}" ] && [ "${BRANCH}" != "HEAD" ]; } || refuse "not on a named branch"
+{ [ -n "${BRANCH}" ] && [ "${BRANCH}" != "HEAD" ]; } || fail "not on a named branch"
 LIST=$(gh_retry gh pr list --head "${BRANCH}" --state open --json number -q '.[0].number // empty') \
-  || refuse "could not list PRs for ${BRANCH}"
+  || fail "could not list PRs for ${BRANCH}"
 [[ "${LIST}" =~ ^[0-9]+$ ]] || refuse "no open PR for branch ${BRANCH}"
 PR_NUMBER="${LIST}"
 
 PR=$(gh_retry gh pr view "${PR_NUMBER}" \
   --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,mergeable,reviewDecision) \
-  || refuse "could not read PR #${PR_NUMBER}"
+  || fail "could not read PR #${PR_NUMBER}"
 pr() { printf '%s' "${PR}" | jq -r "$1"; }
 
 [ "$(pr '.state')" = "OPEN" ] || refuse "PR #${PR_NUMBER} is not open"
@@ -144,7 +148,7 @@ PR_TITLE=$(pr '.title')
 
 # 2. release/* -> default branch is a manual rebase-merge.
 DEFAULT_BRANCH=$(gh_retry gh repo view --json defaultBranchRef -q .defaultBranchRef.name) \
-  || refuse "could not resolve the default branch"
+  || fail "could not resolve the default branch"
 case "${HEAD_BRANCH}" in
   release/*)
     if [ "${BASE_BRANCH}" = "${DEFAULT_BRANCH}" ]; then
@@ -154,15 +158,15 @@ esac
 
 # 3. The repo's recipe.
 RECIPE_PATH="${RECIPE_PATH:-.conductor/verify-recipe.md}"
-[ -f "${RECIPE_PATH}" ] || refuse "no ${RECIPE_PATH}; add one (see docs/workflow/verify-and-merge.md)"
+[ -f "${RECIPE_PATH}" ] || fail "no ${RECIPE_PATH}; add one (see docs/workflow/verify-and-merge.md)"
 
 # 4. The conductor review on the head.
 LOCAL_HEAD=$(git rev-parse HEAD)
 [ "${LOCAL_HEAD}" = "${PR_HEAD}" ] || refuse "local branch (${LOCAL_HEAD:0:7}) is not the PR head (${PR_HEAD:0:7}); pull or push first"
 
-OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || refuse "could not resolve the repository"
+OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
 REVIEWS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" | jq -s 'add // []') \
-  || refuse "could not list the reviews of PR #${PR_NUMBER}"
+  || fail "could not list the reviews of PR #${PR_NUMBER}"
 # Trusted: an OWNER/MEMBER/COLLABORATOR author, or a Bot listed in TRUSTED_REVIEW_BOTS
 # (the rule lives in lib-trusted-review.sh).
 REVIEW=$(printf '%s' "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
@@ -176,7 +180,7 @@ if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   # An earlier run that merged the base leaves a head nothing re-reviewed (#3452).
   if is_true "${AUTO_REREVIEW}"; then
     FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
-      || refuse "could not fetch origin/${BASE_BRANCH} to check the head against the review: ${FETCH_ERR}"
+      || fail "could not fetch origin/${BASE_BRANCH} to check the head against the review: ${FETCH_ERR}"
     # base_merge_only refuses a missing, unknown or non-ancestor review commit; returning
     # 1 means the review is an ancestor but the commits since it are more than base merges.
     if base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}"; then
@@ -216,7 +220,7 @@ if [ -n "${STALE_REREVIEW}" ]; then
   # brought in, which submit-review's three-dot diff leaves out.
   RANGE_FILES=$(git rev-list --no-merges "${REVIEW_COMMIT}..${PR_HEAD}" "^origin/${BASE_BRANCH}" 2>&1 \
     | git diff-tree --stdin --no-commit-id --name-only -r --no-renames 2>&1) \
-    || refuse "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
+    || fail "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
   PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files | head -5 | paste -sd, - | sed 's/,/, /g')
   if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
     refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
@@ -224,7 +228,7 @@ if [ -n "${STALE_REREVIEW}" ]; then
 fi
 
 # 5. Required checks (read by lib-pr-checks.sh: gh's JSON counts whatever its exit code).
-read_required_checks "${PR_NUMBER}" || refuse "${CHECKS_ERROR}"
+read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
 REQUIRED_NAMES=$(printf '%s' "${CHECKS}" | jq -r '[.[].name] | join(",")')
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
   echo "Warning: no required checks reported for PR #${PR_NUMBER}; continuing." >&2
@@ -256,7 +260,7 @@ if [ -z "${LINKED}" ] && [[ "${TICKET_SOURCE_ID:-}" =~ ^[0-9]+$ ]]; then
 fi
 
 # 7. The branch must contain its base.
-git fetch --quiet origin "${BASE_BRANCH}" || refuse "could not fetch origin/${BASE_BRANCH}"
+git fetch --quiet origin "${BASE_BRANCH}" || fail "could not fetch origin/${BASE_BRANCH}"
 if ! git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
   if is_true "${DRY_RUN}"; then
     refuse "branch does not contain origin/${BASE_BRANCH} (dry run: not merging it in)"
@@ -269,9 +273,9 @@ if ! git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
     if [ -n "${CONFLICTED}" ]; then
       refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix"
     fi
-    refuse "merging origin/${BASE_BRANCH} failed: $(printf '%s' "${MERGE_OUT}" | tr '\n' ' ' | head -c 300)"
+    fail "merging origin/${BASE_BRANCH} failed: $(printf '%s' "${MERGE_OUT}" | tr '\n' ' ' | head -c 300)"
   fi
-  git_push_retry origin HEAD >/dev/null || refuse "merged ${BASE_BRANCH} into the branch but the push failed"
+  git_push_retry origin HEAD >/dev/null || fail "merged ${BASE_BRANCH} into the branch but the push failed"
   NEW_HEAD=$(git rev-parse HEAD)
   if is_true "${AUTO_REREVIEW}"; then
     # Every other check passed: the merge is the only thing wrong. The workflow re-reviews

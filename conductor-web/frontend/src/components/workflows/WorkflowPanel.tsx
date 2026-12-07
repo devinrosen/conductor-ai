@@ -216,7 +216,7 @@ export function WorkflowPanel({ repoId, worktreeId, ticketId }: WorkflowPanelPro
                     className="flex items-center gap-3 hover:opacity-80 min-w-0"
                   >
                     <span className="font-medium text-gray-200 truncate">{getWorkflowDisplayName(run)}</span>
-                    <StatusBadge status={run.status} />
+                    <StatusBadge status={run.status} stopReason={run.stop_reason} />
                     {run.dry_run && (
                       <span className="text-xs px-1.5 py-0.5 bg-yellow-900 text-yellow-300 rounded shrink-0">
                         dry-run

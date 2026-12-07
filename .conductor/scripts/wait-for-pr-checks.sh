@@ -20,7 +20,11 @@ source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-pr-checks.sh
 source "$(lib_path lib-pr-checks.sh)"
 
-refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
+# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
+# line) makes conductor show the run as stopped, with this reason, instead of failed.
+refuse() { echo "conductor-stop: not merged: $*" >&2; exit 1; }
+# An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
+fail() { echo "verify-and-merge: $*" >&2; exit 1; }
 
 clean() { local v="${!1:-}"; [[ "${v}" == *"{{"* ]] && v=""; printf '%s' "${v}"; }
 # pr_number is injected only when the branch has a PR and required_checks is a step
@@ -35,7 +39,7 @@ DRY_RUN="${DRY_RUN:-}"
 number_or_default() { # NAME DEFAULT
   local v; v=$(clean "$1")
   [ -n "${v}" ] || v="$2"
-  [[ "${v}" =~ ^[0-9]+$ ]] || refuse "$1 must be a number of seconds, got '${v}'"
+  [[ "${v}" =~ ^[0-9]+$ ]] || fail "$1 must be a number of seconds, got '${v}'"
   printf '%s' "${v}"
 }
 WAIT_TIMEOUT=$(number_or_default WAIT_TIMEOUT 2700)
@@ -53,7 +57,7 @@ if [ "${DRY_RUN}" = "true" ]; then
   exit 0
 fi
 
-[[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || refuse "wait-for-pr-checks needs PR_NUMBER"
+[[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || fail "wait-for-pr-checks needs PR_NUMBER"
 LOCAL_HEAD=$(git rev-parse HEAD)
 SHORT="${LOCAL_HEAD:0:7}"
 START=$(date +%s)
@@ -65,14 +69,14 @@ while :; do
   [ "${ELAPSED}" -ge "${WAIT_TIMEOUT}" ] && TIMED_OUT=true
 
   PR_JSON=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid) \
-    || refuse "could not read PR #${PR_NUMBER}"
+    || fail "could not read PR #${PR_NUMBER}"
   PR_HEAD=$(printf '%s' "${PR_JSON}" | jq -r '.headRefOid // ""')
   if [ "${PR_HEAD}" != "${LOCAL_HEAD}" ]; then
     # GitHub can lag a push; keep polling until the deadline.
     LAST="PR head ${PR_HEAD:0:7} is not the local head ${SHORT}"
     ${TIMED_OUT} && refuse "${LAST} after ${ELAPSED}s"
   else
-    read_required_checks "${PR_NUMBER}" || refuse "${CHECKS_ERROR}"
+    read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
     FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
     [ -z "${FAILING}" ] || refuse "required check failing on ${SHORT}: ${FAILING}"
     # Pending: reported not passing, or named before the merge and not passing yet.

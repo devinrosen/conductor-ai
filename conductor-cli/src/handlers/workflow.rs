@@ -1194,6 +1194,9 @@ pub fn handle_workflow(
                     println!("Workflow Run: {}", run.id);
                     println!("  Name:    {}", run.workflow_name);
                     println!("  Status:  {}", run.status);
+                    if let Some(ref reason) = run.stop_reason {
+                        println!("  Stopped: {reason}");
+                    }
                     println!("  Trigger: {}", run.trigger);
                     println!("  Dry run: {}", run.dry_run);
                     println!("  Started: {}", run.started_at);

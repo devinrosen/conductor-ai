@@ -1176,6 +1176,7 @@ mod tests {
             target_label: None,
             default_bot_name: None,
             usage_limit: None,
+            stop_reason: None,
         }
     }
 

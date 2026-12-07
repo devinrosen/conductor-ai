@@ -16,19 +16,23 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
 
-refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
+# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
+# line) makes conductor show the run as stopped, with this reason, instead of failed.
+refuse() { echo "conductor-stop: not merged: $*" >&2; exit 1; }
+# An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
+fail() { echo "verify-and-merge: $*" >&2; exit 1; }
 
-[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || refuse "no valid PR number"
-[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || refuse "no valid head SHA"
+[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
+[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 DRY_RUN="${DRY_RUN:-}"
 case "${DRY_RUN}" in *"{{"*) DRY_RUN='' ;; esac
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.changed | type) == "boolean"' >/dev/null 2>&1 \
-  || refuse "refresh-summary output unreadable (no boolean changed)"
+  || fail "refresh-summary output unreadable (no boolean changed)"
 CHANGED=$(echo "${PRIOR_OUTPUT}" | jq -r '.changed')
 NEW_SUMMARY=$(echo "${PRIOR_OUTPUT}" | jq -r '.summary // ""' | tr -d '\r')
 if [ "${CHANGED}" = "true" ]; then
-  printf '%s' "${NEW_SUMMARY}" | grep -q '[^[:space:]]' || refuse "refresh-summary rewrote the Summary to nothing"
+  printf '%s' "${NEW_SUMMARY}" | grep -q '[^[:space:]]' || fail "refresh-summary rewrote the Summary to nothing"
   # A heading or comment in the text would break the section or the marker.
   NEW_SUMMARY=$(printf '%s\n' "${NEW_SUMMARY}" | sed -e '/^## Summary[[:space:]]*$/d' -e 's/<!--.*-->//g' | sed -e '/./,$!d')
 fi
@@ -37,9 +41,9 @@ REASON=$(echo "${PRIOR_OUTPUT}" | jq -r '.reason // ""' | tr '\n' ' ')
 [ "$(git rev-parse HEAD)" = "${HEAD_SHA}" ] || refuse "the branch head moved; re-run verify-and-merge"
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
-  || refuse "could not resolve the repository"
+  || fail "could not resolve the repository"
 PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json body) \
-  || refuse "could not read PR #${PR_NUMBER}"
+  || fail "could not read PR #${PR_NUMBER}"
 BODY=$(echo "${PR}" | jq -r '.body // ""' | tr -d '\r')
 
 if [ "${CHANGED}" = "true" ]; then
@@ -49,7 +53,7 @@ if [ "${CHANGED}" = "true" ]; then
     skip && /^## / { skip = 0 }
     !skip { print }
     END { if (!found) exit 3 }' <<< "${BODY}") \
-    || refuse "PR #${PR_NUMBER} has no ## Summary section to rewrite"
+    || fail "PR #${PR_NUMBER} has no ## Summary section to rewrite"
 fi
 
 # Drop every existing marker line, then append the one for this head.
@@ -80,5 +84,5 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/pr_summary_body.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 printf '%s\n' "${NEW_BODY}" > "${BODY_FILE}"
 gh_retry gh pr edit "${PR_NUMBER}" --repo "${OWNER_REPO}" --body-file "${BODY_FILE}" >/dev/null \
-  || refuse "could not update the body of PR #${PR_NUMBER}; nothing was merged"
+  || fail "could not update the body of PR #${PR_NUMBER}; nothing was merged"
 emit "${MSG}"

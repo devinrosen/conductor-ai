@@ -8,7 +8,7 @@ use super::NotifyHooks;
 
 use super::catalog::{
     AGENT_RUN_COMPLETED, AGENT_RUN_FAILED, FEEDBACK_REQUESTED, WORKFLOW_RUN_COMPLETED,
-    WORKFLOW_RUN_FAILED,
+    WORKFLOW_RUN_FAILED, WORKFLOW_RUN_STOPPED,
 };
 use super::{build_workflow_deep_link, notification_body, should_notify};
 
@@ -124,7 +124,9 @@ pub(crate) fn merge_error_and_cause(error: Option<&str>, cause: Option<&str>) ->
 
 /// Fire a notification for a workflow run that reached a terminal state.
 ///
-/// Deduped on `(run_id, "completed"|"failed")` via SQLite.
+/// Deduped on `(run_id, "completed"|"failed"|"stopped")` via SQLite. A failed run that
+/// stopped on purpose (see [`crate::workflow::run_stop_reason`]) is a `stopped` event, gated
+/// like a failure.
 pub fn fire_workflow_notification(
     ctx: &NotificationCtx<'_>,
     params: &WorkflowNotificationArgs<'_>,
@@ -134,12 +136,12 @@ pub fn fire_workflow_notification(
         return;
     }
 
-    let event_type = if params.succeeded {
-        "completed"
-    } else {
-        "failed"
-    };
     let event = workflow_event(ctx, params);
+    let event_type = match event.kind.as_str() {
+        WORKFLOW_RUN_COMPLETED => "completed",
+        WORKFLOW_RUN_STOPPED => "stopped",
+        _ => "failed",
+    };
 
     ctx.hooks
         .runner_for(ctx.conn, &event)
@@ -147,7 +149,8 @@ pub fn fire_workflow_notification(
         .fire_with_dedup(&event, params.run_id, event_type);
 }
 
-/// Build the event for a terminal workflow run, adding the nested failure cause when failed.
+/// Build the event for a terminal workflow run, adding the nested failure cause when failed,
+/// or the stop reason when the run stopped on purpose.
 pub(crate) fn workflow_event(
     ctx: &NotificationCtx<'_>,
     params: &WorkflowNotificationArgs<'_>,
@@ -188,6 +191,22 @@ pub(crate) fn workflow_event(
     ]
     .into_iter()
     .collect();
+
+    let stop_reason = if params.succeeded {
+        None
+    } else {
+        crate::workflow::run_stop_reason(ctx.conn, params.run_id)
+    };
+    if let Some(reason) = stop_reason {
+        fields.insert("reason".into(), reason);
+        return Event {
+            kind: WORKFLOW_RUN_STOPPED.into(),
+            title: "Conductor \u{2014} Workflow Stopped".into(),
+            body,
+            severity: Severity::Warning,
+            fields,
+        };
+    }
 
     let cause = if params.succeeded {
         None

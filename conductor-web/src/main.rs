@@ -379,22 +379,32 @@ async fn main() -> Result<()> {
                 // Collect push payloads for workflow run transitions (sent in outer async context).
                 let mut wf_push_payloads: Vec<PushPayload> = Vec::new();
                 for t in &wf_transitions {
-                    wf_push_payloads.push(PushPayload {
-                        title: if t.succeeded {
-                            "Workflow Completed"
-                        } else {
-                            "Workflow Failed"
-                        }
-                        .to_string(),
-                        body: format!(
-                            "Workflow '{}' {}",
-                            t.workflow_name,
-                            if t.succeeded {
-                                "completed successfully"
-                            } else {
-                                "failed"
-                            }
+                    // A failed run that stopped on purpose says so, with its reason.
+                    let stop_reason = if t.succeeded {
+                        None
+                    } else {
+                        workflow_runs
+                            .iter()
+                            .find(|r| r.id == t.run_id)
+                            .and_then(|r| r.stop_reason.as_deref())
+                    };
+                    let (title, body) = match (t.succeeded, stop_reason) {
+                        (true, _) => (
+                            "Workflow Completed",
+                            format!("Workflow '{}' completed successfully", t.workflow_name),
                         ),
+                        (false, Some(reason)) => (
+                            "Workflow Stopped",
+                            format!("Workflow '{}' stopped: {reason}", t.workflow_name),
+                        ),
+                        (false, None) => (
+                            "Workflow Failed",
+                            format!("Workflow '{}' failed", t.workflow_name),
+                        ),
+                    };
+                    wf_push_payloads.push(PushPayload {
+                        title: title.to_string(),
+                        body,
                         tag: Some(format!("workflow-run-{}", t.run_id)),
                         url: Some(format!("/workflows/runs/{}", t.run_id)),
                     });

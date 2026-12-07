@@ -289,7 +289,7 @@ export function WorkflowRunDetailPage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-center gap-3 flex-wrap">
           <h2 className="text-xl font-bold text-gray-900">{getWorkflowDisplayName(run)}</h2>
-          <StatusBadge status={run.status} />
+          <StatusBadge status={run.status} stopReason={run.stop_reason} />
           {run.dry_run && (
             <span className="text-xs px-2 py-0.5 bg-yellow-100 text-yellow-700 rounded border border-yellow-200">
               dry-run

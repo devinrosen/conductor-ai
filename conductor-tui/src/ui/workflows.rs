@@ -1230,7 +1230,14 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                     }
 
                     if run.status == WorkflowRunStatus::Failed {
-                        if let Some(ref err) = run.error {
+                        if let Some(ref reason) = run.stop_reason {
+                            // A deliberate stop (a refusal, a rejected gate) is not an error.
+                            let snippet = truncate(reason.lines().next().unwrap_or(""), 50);
+                            spans.push(Span::styled(
+                                format!("  stopped: {snippet}"),
+                                Style::default().fg(state.theme.label_warning),
+                            ));
+                        } else if let Some(ref err) = run.error {
                             let snippet = truncate(err.lines().next().unwrap_or(""), 50);
                             spans.push(Span::styled(
                                 format!("  {snippet}"),
@@ -1293,7 +1300,14 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                     }
 
                     if run.status == WorkflowRunStatus::Failed {
-                        if let Some(ref err) = run.error {
+                        if let Some(ref reason) = run.stop_reason {
+                            // A deliberate stop (a refusal, a rejected gate) is not an error.
+                            let snippet = truncate(reason.lines().next().unwrap_or(""), 40);
+                            spans.push(Span::styled(
+                                format!("  stopped: {snippet}"),
+                                Style::default().fg(state.theme.label_warning),
+                            ));
+                        } else if let Some(ref err) = run.error {
                             let snippet = truncate(err.lines().next().unwrap_or(""), 40);
                             spans.push(Span::styled(
                                 format!("  {snippet}"),
@@ -1554,10 +1568,22 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
                 Span::raw(started_display),
             ]),
             // Row 7: Summary (show "see pane below" when Error pane is visible)
-            if has_error {
+            if has_error && run.stop_reason.is_none() {
                 Line::from(vec![
                     Span::styled(" Summary:  ", label_style),
                     Span::styled("—", Style::default().fg(state.theme.label_secondary)),
+                ])
+            } else if let Some(reason) = run
+                .stop_reason
+                .as_ref()
+                .filter(|_| run.status == WorkflowRunStatus::Failed)
+            {
+                Line::from(vec![
+                    Span::styled(" Stopped:  ", Style::default().fg(state.theme.label_warning)),
+                    Span::styled(
+                        reason.clone(),
+                        Style::default().fg(state.theme.label_warning),
+                    ),
                 ])
             } else if run.status == WorkflowRunStatus::Failed {
                 Line::from(vec![

@@ -66,6 +66,9 @@ const MAX_STEP_PATH_DEPTH: usize = 8;
 pub enum WaitOutcome {
     Completed,
     Failed,
+    /// The run failed on purpose: a script wrote the `conductor-stop:` marker or a person
+    /// rejected a gate (#3611). The stored status is still `failed`.
+    Stopped,
     Cancelled,
     Timeout,
     Stalled,
@@ -74,11 +77,11 @@ pub enum WaitOutcome {
 }
 
 impl WaitOutcome {
-    /// Process exit code: 0 completed, 1 failed or cancelled, 2 timeout, 3 stalled, 4 waiting at a gate.
+    /// Process exit code: 0 completed, 1 failed, stopped or cancelled, 2 timeout, 3 stalled, 4 waiting at a gate.
     pub fn exit_code(self) -> i32 {
         match self {
             Self::Completed => 0,
-            Self::Failed | Self::Cancelled => 1,
+            Self::Failed | Self::Stopped | Self::Cancelled => 1,
             Self::Timeout => 2,
             Self::Stalled => 3,
             Self::GateWaiting => 4,
@@ -89,6 +92,7 @@ impl WaitOutcome {
         match self {
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Stopped => "stopped",
             Self::Cancelled => "cancelled",
             Self::Timeout => "timeout",
             Self::Stalled => "stalled",
@@ -208,6 +212,9 @@ pub struct WaitSummary {
     /// Raw run status at the time the wait ended.
     pub status: String,
     pub error: Option<String>,
+    /// Why the run stopped on purpose. Only set for `Stopped`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     pub elapsed_secs: u64,
     /// Seconds since the newest sign of life in the run tree, if any. Never negative.
     pub last_signal_age_secs: Option<i64>,
@@ -394,6 +401,11 @@ fn build_summary(
         outcome,
         status: run.status.to_string(),
         error: run.error.clone(),
+        stop_reason: if outcome == WaitOutcome::Stopped {
+            run.stop_reason.clone()
+        } else {
+            None
+        },
         elapsed_secs: started.elapsed().as_secs(),
         last_signal_age_secs: liveness.last_signal_age_secs,
         stall_reason,
@@ -531,6 +543,7 @@ fn evaluate(
         let outcome = match status {
             WorkflowRunStatus::Completed => WaitOutcome::Completed,
             WorkflowRunStatus::Cancelled => WaitOutcome::Cancelled,
+            _ if run.stop_reason.is_some() => WaitOutcome::Stopped,
             _ => WaitOutcome::Failed,
         };
         return Ok(Some(build_summary(conn, &run, outcome, opts, started)?));
@@ -632,9 +645,11 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
             WorkflowRunStatus::Cancelled => RunClass::Cancelled,
             _ => {
                 let pending_resume = resume_pending(conn, &run)?;
+                // A deliberate stop's own reason is the best one to park or report with.
                 let reason = run
-                    .error
+                    .stop_reason
                     .clone()
+                    .or_else(|| run.error.clone())
                     .or_else(|| run.result_summary.clone())
                     .filter(|r| !r.trim().is_empty())
                     .unwrap_or_else(|| "the run failed".to_string());
@@ -799,6 +814,9 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
         s.status,
         s.elapsed_secs
     );
+    if let Some(reason) = &s.stop_reason {
+        out.push_str(&format!("stop reason: {reason}\n"));
+    }
     if let Some(err) = &s.error {
         out.push_str(&format!("error: {err}\n"));
     }
@@ -1364,6 +1382,7 @@ mod tests {
             outcome,
             status: "running".into(),
             error: None,
+            stop_reason: None,
             elapsed_secs: 5,
             last_signal_age_secs: Some(123),
             stall_reason: None,
@@ -1375,6 +1394,47 @@ mod tests {
             last_step: None,
             gates: Vec::new(),
         }
+    }
+
+    fn failed_run_with_step_text(id: &str, text: Option<&str>) -> Connection {
+        let conn = setup();
+        insert_run(&conn, id, None, "failed", None, "-1 minutes");
+        insert_step(&conn, "s1", id, "check-pr-ready", "-1 minutes", Some("-30 seconds"));
+        set_step(&conn, "s1", "failed", 0, text);
+        conn
+    }
+
+    #[test]
+    fn stopped_run_reports_the_stop_outcome_and_reason() {
+        let conn = failed_run_with_step_text(
+            "r",
+            Some("Script 'x' exited with code 1\nconductor-stop: not merged: review is stale"),
+        );
+        let s = eval(&conn, "r").unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Stopped);
+        assert_eq!(s.outcome.exit_code(), 1);
+        assert_eq!(s.outcome.as_str(), "stopped");
+        assert_eq!(s.stop_reason.as_deref(), Some("not merged: review is stale"));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["outcome"], "stopped");
+        assert_eq!(json["stop_reason"], "not merged: review is stale");
+        let text = format_wait_summary(&s);
+        assert!(text.starts_with("outcome: stopped\n"));
+        assert!(text.contains("stop reason: not merged: review is stale\n"));
+        assert!(matches!(
+            classify_run(&conn, "r").unwrap(),
+            RunClass::Failed { reason, .. } if reason == "not merged: review is stale"
+        ));
+    }
+
+    #[test]
+    fn failed_run_without_a_marker_stays_failed() {
+        let conn = failed_run_with_step_text("r", Some("Script 'x' exited with code 1\nboom"));
+        let s = eval(&conn, "r").unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Failed);
+        assert_eq!(s.stop_reason, None);
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("stop_reason"));
     }
 
     #[test]
