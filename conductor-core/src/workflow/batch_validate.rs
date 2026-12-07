@@ -718,7 +718,7 @@ where
         // --- Engine registry checks (gate types, executors, item providers) ---
         wf_errors.extend(registry_errors(&validation_engine, workflow));
 
-        // --- Reviewer naming convention (review-pr, hook-reviewers) ---
+        // --- Reviewer naming convention (review-pr, hook-reviewers, hook-before-review) ---
         let (naming_errors, naming_warnings) = reviewer_naming_issues(workflow);
         wf_errors.extend(naming_errors);
         warnings.extend(naming_warnings);
@@ -1297,7 +1297,7 @@ mod tests {
     fn conductor_ai_reviewer_workflows_follow_the_convention() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut defs = Vec::new();
-        for name in ["review-pr", "hook-reviewers"] {
+        for name in ["review-pr", "hook-reviewers", "hook-before-review"] {
             let path = root.join(".conductor/workflows").join(format!("{name}.wf"));
             let src = std::fs::read_to_string(&path).unwrap();
             defs.push(parse_workflow_str(&src, path.to_str().unwrap()).unwrap());

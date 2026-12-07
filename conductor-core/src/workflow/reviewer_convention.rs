@@ -1,4 +1,4 @@
-//! Reviewer naming convention for `review-pr` and `hook-reviewers` (#3565).
+//! Reviewer naming convention for `review-pr`, `hook-reviewers` and `hook-before-review` (#3565).
 //!
 //! `.conductor/scripts/aggregate-reviews.sh` finds reviewers by step name: every
 //! `review-*` step except `review-reply-check` and `review-aggregator`, plus
@@ -14,7 +14,8 @@ use runkon_flow::dsl::{AgentRef, ValidationError, WorkflowDef, WorkflowNode};
 use super::batch_validate::BatchValidationWarning;
 
 /// Workflows the aggregator reads reviewers from.
-pub(crate) const REVIEWER_WORKFLOWS: &[&str] = &["review-pr", "hook-reviewers"];
+pub(crate) const REVIEWER_WORKFLOWS: &[&str] =
+    &["review-pr", "hook-reviewers", "hook-before-review"];
 
 /// `review-*` step names the aggregator does not treat as reviewers. Mirrors
 /// `is_reviewer` in `.conductor/scripts/aggregate-reviews.sh`; change both together.

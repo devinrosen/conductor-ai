@@ -80,6 +80,20 @@ workflow review-pr {
     }
   }
 
+  // Extension point: a repo's hook-before-review workflow runs here, before the reviewers
+  // (conductor-ai fills none). A step it names review-* that emits the review-findings
+  // shape counts as a reviewer in the aggregate, which is how a repo makes the verdict
+  // depend on the hook's result. Never name a non-reviewer step review-*. The hook
+  // declares these inputs (default "") since a child doesn't see this workflow's variables.
+  call workflow hook-before-review {
+    optional = true
+    inputs {
+      base_branch = "{{base_branch}}"
+      scope       = "{{scope}}"
+      since       = "{{since}}"
+    }
+  }
+
   parallel {
     output    = "review-findings"
     with      = ["review-diff-scope", "off-diff-findings", "repo-context"]
