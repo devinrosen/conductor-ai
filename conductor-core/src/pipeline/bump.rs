@@ -1163,16 +1163,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (
-                    ".github/actions/x/action.yml",
-                    1,
-                    ".conductor/scripts/b.sh"
-                ),
-                (
-                    ".github/actions/x/action.yml",
-                    1,
-                    ".conductor/tests/run.sh"
-                ),
+                (".github/actions/x/action.yml", 1, ".conductor/scripts/b.sh"),
+                (".github/actions/x/action.yml", 1, ".conductor/tests/run.sh"),
                 (".github/workflows/ci.yml", 2, ".conductor/tests/run.sh"),
             ]
         );
@@ -1713,7 +1705,10 @@ mod tests {
         assert_eq!(report.github_mentions.len(), 1);
         assert_eq!(report.github_mentions[0].file, ".github/workflows/ci.yml");
         assert_eq!(report.github_mentions[0].line, 3);
-        assert_eq!(report.github_mentions[0].text, "run: .conductor/scripts/c.sh");
+        assert_eq!(
+            report.github_mentions[0].text,
+            "run: .conductor/scripts/c.sh"
+        );
         assert!(
             f.wt.join(".conductor/scripts/a.sh").exists(),
             "nothing deleted"
@@ -1752,7 +1747,11 @@ mod tests {
         );
         assert!(report.plan.kept.iter().all(|k| !k.stale_copy_of_from));
         assert!(report.plan.deleted_stale.is_empty());
-        assert!(report.plan.kept.iter().any(|k| k.file.path == "scripts/c.sh"));
+        assert!(report
+            .plan
+            .kept
+            .iter()
+            .any(|k| k.file.path == "scripts/c.sh"));
         let mut r = report;
         r.dry_run = false;
         let body = render_pr_body(&r, None);

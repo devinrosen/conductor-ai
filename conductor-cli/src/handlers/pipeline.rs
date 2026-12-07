@@ -240,9 +240,7 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
         for f in &r.plan.deleted_stale {
             out.push_str(&format!("  {f}\n"));
         }
-        out.push_str(
-            "  restore one if something outside conductor (e.g. CI) runs it directly\n",
-        );
+        out.push_str("  restore one if something outside conductor (e.g. CI) runs it directly\n");
     }
     if !r.github_mentions.is_empty() {
         out.push_str(
