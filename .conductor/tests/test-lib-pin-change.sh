@@ -24,5 +24,12 @@ assert_eq "" "$(pin_at HEAD)" "missing key"
 commit_file "$repo" .conductor/pipeline.toml 'base = "latest"' "bad"
 assert_eq "PIN_UNPARSEABLE" "$(pin_at HEAD)" "bad value"
 assert_eq "" "$(pin_at HEAD~5 2>/dev/null)" "missing rev"
+pin_at HEAD~5 2>/dev/null && fail "a bad rev must fail, not look like no pin"
+
+case_begin "pin_change_section fails on a rev that isn't a commit instead of reporting 'pin added'"
+out=$(pin_change_section HEAD~5 HEAD 2>/dev/null); rc=$?
+assert_eq "1" "$rc" "exit status"
+case "$out" in *"Couldn't read the pin"*) ;; *) fail "no explanation: $out" ;; esac
+case "$out" in *"pin added"*) fail "bad rev reported as pin added: $out" ;; esac
 
 finish

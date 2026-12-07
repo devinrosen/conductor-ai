@@ -13,9 +13,11 @@ PIN_CHANGE_RELEASES_REPO="devinrosen/conductor-ai"
 PIN_CHANGE_FILE_CAP=60
 
 # pin_at REV: the `base` value of .conductor/pipeline.toml at REV. Prints nothing when the file
-# or key is missing, and PIN_UNPARSEABLE when the value isn't X.Y.Z.
+# or key is missing, and PIN_UNPARSEABLE when the value isn't X.Y.Z. Returns 1 when REV doesn't
+# resolve to a commit, so a bad rev is not mistaken for "no pin".
 pin_at() {
   local raw
+  git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1 || return 1
   raw=$(git show "$1:.conductor/pipeline.toml" 2>/dev/null \
     | sed -n 's/^[[:space:]]*base[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
   [ -z "$raw" ] && return 0
@@ -27,19 +29,22 @@ pin_at() {
 }
 
 # base_tree VERSION: print the cached `.conductor` dir's root (the fetched tree) for VERSION.
-# On failure returns 1 with the reason in PIN_CHANGE_ERR.
+# On failure returns 1 and prints the reason instead of a path (the caller runs this in `$(...)`,
+# so a variable set here would be lost).
 base_tree() {
   local out err_file path
   err_file=$(mktemp "${TMPDIR:-/tmp}/pin_change_err.XXXXXXXXXX")
   if ! out=$(conductor pipeline fetch "$1" --json 2>"$err_file"); then
-    PIN_CHANGE_ERR="conductor pipeline fetch $1 failed: $(head -c 200 "$err_file" | tr '\n' ' ')"
+    local msg
+    msg="conductor pipeline fetch $1 failed: $(head -c 200 "$err_file" | tr '\n' ' ')"
     rm -f "$err_file"
+    printf '%s\n' "$msg"
     return 1
   fi
   rm -f "$err_file"
   path=$(printf '%s' "$out" | jq -r '.path // empty' 2>/dev/null)
   if [ -z "$path" ] || [ ! -d "$path" ]; then
-    PIN_CHANGE_ERR="conductor pipeline fetch $1 gave no usable path"
+    printf '%s\n' "conductor pipeline fetch $1 gave no usable path"
     return 1
   fi
   printf '%s\n' "$path"
@@ -101,8 +106,10 @@ _release_links() { # versions on stdin
 # is the same on both sides or absent on both.
 pin_change_section() {
   local old new releases links changed n tree_old tree_new reason releases_url
-  old=$(pin_at "$1")
-  new=$(pin_at "$2")
+  if ! old=$(pin_at "$1") || ! new=$(pin_at "$2"); then
+    printf "### Pipeline base pin\n\nCouldn't read the pin: %s or %s is not a commit here.\n" "$1" "$2"
+    return 1
+  fi
   [ "$old" = "$new" ] && return 0
   releases_url="https://github.com/${PIN_CHANGE_RELEASES_REPO}/releases"
 
@@ -134,8 +141,9 @@ pin_change_section() {
     printf "Couldn't list releases; see %s\n\n" "$releases_url"
   fi
 
-  PIN_CHANGE_ERR=""
-  if tree_old=$(base_tree "$old") && tree_new=$(base_tree "$new"); then
+  reason=""
+  tree_old=$(base_tree "$old") && tree_new=$(base_tree "$new") || reason="${tree_new:-$tree_old}"
+  if [ -z "$reason" ]; then
     changed=$(changed_review_files "$tree_old" "$tree_new")
     if [ -z "$changed" ]; then
       printf 'No review files changed in the base between the two versions.\n'
@@ -148,7 +156,6 @@ pin_change_section() {
       [ "$n" -gt "$PIN_CHANGE_FILE_CAP" ] && printf -- '- … and %s more\n' "$((n - PIN_CHANGE_FILE_CAP))"
     fi
   else
-    reason="${PIN_CHANGE_ERR:-unknown error}"
     printf "Couldn't compare the base trees (%s).\n" "$reason"
   fi
   return 0

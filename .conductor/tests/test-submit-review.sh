@@ -353,4 +353,42 @@ assert_exit 0
 assert_jq '.event == "COMMENT"'
 case "$(pin_body)" in *"not a plain X.Y.Z"*) ;; *) fail "unparseable pin not reported" ;; esac
 
+case_begin "pin removed: heading says so, no file list"
+pin_case 0.25.0 ""
+printf '# no pin\n' > .conductor/pipeline.toml
+git add -A && git commit -q -m "drop pin"
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"### Pipeline base pin removed"*) ;; *) fail "no pin-removed heading: $body" ;; esac
+case "$body" in *"Review files that changed"*) fail "file list for a removed pin: $body" ;; esac
+
+case_begin "pin bump with identical review files: says none changed"
+pin_case 0.25.0 0.25.1
+cp -R "$trees/0.25.0/.conductor/." "$trees/0.25.1/.conductor/"
+rm -f "$trees/0.25.1/.conductor/scripts/detect-x.sh"
+run_pin
+assert_exit 0
+case "$(pin_body)" in *"No review files changed in the base"*) ;; *) fail "empty diff not reported: $(pin_body)" ;; esac
+
+case_begin "pin bump over the file cap: 60 listed, the rest counted"
+pin_case 0.25.0 0.25.1
+for i in $(seq 1 61); do echo "n$i" > "$trees/0.25.1/.conductor/scripts/detect-n$i.sh"; done
+run_pin
+assert_exit 0
+body=$(pin_body)
+listed=$(printf '%s\n' "$body" | grep -c '^- .* `\.conductor/')
+# 62 changed files (61 new detect scripts + detect-x.sh + review-correctness.md = 63), 60 listed
+case "$body" in *"… and 3 more"*) ;; *) fail "no overflow line: $body" ;; esac
+[ "$listed" = 60 ] || fail "expected 60 listed files, got $listed"
+
+case_begin "base fetch failure names the failing version and the cause"
+pin_case 0.25.0 0.25.1
+rm -rf "$trees/0.25.0"
+run_pin
+assert_exit 0
+case "$(pin_body)" in *"conductor pipeline fetch 0.25.0"*) ;; *) fail "fetch reason lost: $(pin_body)" ;; esac
+case "$(pin_body)" in *"unknown error"*) fail "reason fell back to unknown error" ;; esac
+
 finish

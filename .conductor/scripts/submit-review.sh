@@ -393,8 +393,18 @@ if [ -n "${SELF_REVIEW_FILES}" ]; then
 ${SELF_REVIEW_LIST}"
   if printf '%s\n' "${SELF_REVIEW_FILES}" | grep -qx '\.conductor/pipeline\.toml'; then
     PIN_SECTION=""
-    if PIN_MB=$(git merge-base "origin/${BASE_BRANCH}" HEAD 2>/dev/null); then
-      PIN_SECTION=$(pin_change_section "${PIN_MB}" HEAD) || PIN_SECTION=""
+    PIN_FAIL=""
+    if ! PIN_MB=$(git merge-base "origin/${BASE_BRANCH}" HEAD 2>&1); then
+      PIN_FAIL="git merge-base failed: $(printf '%s' "${PIN_MB}" | head -c 200 | tr '\n' ' ')"
+    elif ! PIN_SECTION=$(pin_change_section "${PIN_MB}" HEAD); then
+      PIN_FAIL="the pin could not be read at the merge base or at HEAD"
+      PIN_SECTION=""
+    fi
+    if [ -n "${PIN_FAIL}" ]; then
+      echo "Warning: couldn't compute what changed in the base pin (${PIN_FAIL})." >&2
+      PIN_SECTION="### Pipeline base pin
+
+Couldn't compute what changed in the base (${PIN_FAIL}); check \`pipeline.toml\` by hand."
     fi
     if [ -n "${PIN_SECTION}" ]; then
       REVIEW_BODY="${REVIEW_BODY}
