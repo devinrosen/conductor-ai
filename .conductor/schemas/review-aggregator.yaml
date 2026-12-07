@@ -43,6 +43,7 @@ fields:
       message: string
       answered_by: string
       reply: string
+      answered_by_person?: boolean
       carried_from?: string
   decided_findings?:
     type: array

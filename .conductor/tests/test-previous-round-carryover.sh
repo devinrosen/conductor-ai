@@ -118,4 +118,64 @@ assert_exit 0
 assert_marker approved
 assert_jq '(.blocking_findings | length) == 0 and (.answered_findings | length) == 1'
 
+case_begin "a finding fixed two rounds back is reported fixed, not carried (#3624)"
+repo2=$(scratch_repo)
+commit_file "$repo2" src/f.rs $'fn f() {\n  old();\n}' "A"
+a_sha=$(git -C "$repo2" rev-parse HEAD)
+commit_file "$repo2" src/f.rs $'fn f() {\n  fixed();\n}' "B fix"
+commit_file "$repo2" src/other.rs "fn o() {}" "C"
+c_sha=$(git -C "$repo2" rev-parse HEAD)
+cd "$repo2" || die "cd failed"
+payload2=$(jq -nc --arg cf "${a_sha:0:8}" '{v: 1, overall_approved: false, summary: "1", scope: "incremental", since: "",
+  reviewed_by: "Security", answered_findings: [],
+  blocking_findings: [{reviewer: "Security", file: "src/f.rs", line: 2, severity: "critical", carried_from: $cf,
+                       message: "Still open from the previous review (\($cf)): neither fixed nor answered. old() is unsafe"}]}')
+body2=$(printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$payload2")")
+jq -nc --arg c "$c_sha" --arg b "$body2" --arg bot "$BOT" \
+  '[{id: 55, user: {login: $bot, type: "Bot"}, author_association: "NONE", state: "CHANGES_REQUESTED",
+     commit_id: $c, body: $b, submitted_at: "2026-01-02T00:00:00Z", html_url: "https://example/r/55"}]' > "$stub/reviews.json"
+run_script fetch-previous-round.sh "${ENVV[@]}"
+assert_exit 0
+assert_jq '.previous_needs_check == "true" and .previous_blocking[0].file_changed == true'
+prev2=$(flow_output | jq -c .)
+none_replies=$(jq -cn '{markers: [], context: "", replies: []}')
+fixed_check=$(jq -cn '{answered: [], previous: [{reviewer: "review-security", file: "src/f.rs", line: 2, status: "fixed", reason: "head shows fixed()"}], summary: "s"}')
+PC=$(jq -cn \
+  --argjson a "$(ctx fetch-previous-round "${prev2}")" \
+  --argjson b "$(ctx fetch-pr-replies "${none_replies}")" \
+  --argjson k "$(ctx review-reply-check "${fixed_check}")" \
+  --argjson c "$(ctx review-architecture "${approve}")" \
+  --argjson d "$(ctx review-security "${approve}")" '[$a, $b, $k, $c, $d]')
+run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+assert_exit 0
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.summary | contains("fixed or answered"))'
+
+case_begin "a person's basename-only reply answers a carried Security finding; a bot's doesn't (#3624)"
+person_replies=$(jq -cn '{markers: ["has_replies"], context: "", replies: [
+  {kind: "comment", author: "owner", author_type: "User", author_association: "OWNER", path: "", body: "Security, f.rs:2 was fixed in B"}]}')
+bot_replies=$(jq -cn '{markers: ["has_replies"], context: "", replies: [
+  {kind: "comment", author: "triage[bot]", author_type: "Bot", author_association: "NONE", path: "", body: "Security, f.rs:2 is fine"}]}')
+ans_check() { jq -cn --arg by "$1" '{answered: [], previous: [{reviewer: "review-security", file: "src/f.rs", line: 2, status: "answered", answered_by: $by, reply: "r", reason: "r"}], summary: "s"}'; }
+PC=$(jq -cn \
+  --argjson a "$(ctx fetch-previous-round "${prev2}")" \
+  --argjson b "$(ctx fetch-pr-replies "${person_replies}")" \
+  --argjson k "$(ctx review-reply-check "$(ans_check owner)")" \
+  --argjson c "$(ctx review-architecture "${approve}")" \
+  --argjson d "$(ctx review-security "${approve}")" '[$a, $b, $k, $c, $d]')
+run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+assert_exit 0
+assert_marker approved
+assert_jq '(.answered_findings | length) == 1 and .answered_findings[0].answered_by_person == true'
+PC=$(jq -cn \
+  --argjson a "$(ctx fetch-previous-round "${prev2}")" \
+  --argjson b "$(ctx fetch-pr-replies "${bot_replies}")" \
+  --argjson k "$(ctx review-reply-check "$(ans_check 'triage[bot]')")" \
+  --argjson c "$(ctx review-architecture "${approve}")" \
+  --argjson d "$(ctx review-security "${approve}")" '[$a, $b, $k, $c, $d]')
+run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+assert_exit 0
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1'
+
 finish

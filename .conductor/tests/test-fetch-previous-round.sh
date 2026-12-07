@@ -215,4 +215,55 @@ assert_exit 0
 assert_jq '.previous_blocking | length == 1 and .[0].reviewer == "DRY Abstraction"'
 assert_jq '.previous_round | contains("2 blocking finding(s)")'
 
+# --- a finding fixed two rounds back (#3624) ---
+# A (finding's file), B (the fix), C (only another file): the latest review is at C and carries
+# the finding from A. The file is unchanged since C, but the fix is since A.
+R2=$(scratch_repo)
+commit_file "$R2" src/a.rs $'fn a() {\n  old();\n}' "A"
+A_SHA=$(git -C "$R2" rev-parse HEAD)
+commit_file "$R2" src/a.rs $'fn a() {\n  fixed();\n}' "B: the fix"
+commit_file "$R2" src/other.rs "fn o() {}" "C: other file"
+C_SHA=$(git -C "$R2" rev-parse HEAD)
+carried='[{"file":"src/a.rs","line":2,"severity":"warning","reviewer":"Security","message":"old() is unsafe","carried_from":"'"${A_SHA:0:8}"'"}]'
+run_prev2() {
+  pushd "$R2" >/dev/null || die "cd failed"
+  run_script fetch-previous-round.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS="$BOT" "$@"
+  popd >/dev/null || die "cd failed"
+}
+
+case_begin "a finding fixed two rounds back: file_changed from its origin, with the code at HEAD"
+new_case "$(REVIEW_COMMIT="$C_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$carried")")")"
+run_prev2
+assert_exit 0
+assert_jq '.previous_needs_check == "true"'
+assert_jq ".previous_blocking[0] | .file_changed == true and .since_commit == \"$A_SHA\" and (.diff | contains(\"fixed();\"))"
+assert_jq '.previous_blocking[0].head_excerpt | contains("2:   fixed();") and (contains("old()") | not)'
+
+case_begin "the same on an unchanged head (latest review at HEAD): still changed since the origin"
+new_case "$(REVIEW_COMMIT="$C_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$carried")")")"
+run_prev2
+assert_exit 0
+assert_jq '.previous_head == "'"$C_SHA"'" and .previous_blocking[0].file_changed == true'
+
+case_begin "a carried_from that doesn't resolve falls back to the latest review's commit"
+unres='[{"file":"src/a.rs","line":2,"severity":"warning","reviewer":"Security","message":"m","carried_from":"deadbeef"}]'
+new_case "$(REVIEW_COMMIT="$C_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$unres")")")"
+run_prev2
+assert_exit 0
+assert_jq ".previous_blocking[0] | .file_changed == false and .since_commit == \"$C_SHA\""
+
+case_begin "a finding that isn't carried: since_commit is the latest review's commit"
+plain='[{"file":"src/a.rs","line":2,"severity":"warning","reviewer":"Security","message":"m"}]'
+new_case "$(REVIEW_COMMIT="$A_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$plain")")")"
+run_prev2
+assert_exit 0
+assert_jq ".previous_blocking[0] | .file_changed == true and .since_commit == \"$A_SHA\""
+
+case_begin "a file deleted at HEAD: the excerpt says so"
+git -C "$R2" rm -q src/a.rs && git -C "$R2" commit -q -m "delete a"
+new_case "$(REVIEW_COMMIT="$C_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$carried")")")"
+run_prev2
+assert_exit 0
+assert_jq '.previous_blocking[0].head_excerpt == "(file not present at HEAD)" and .previous_blocking[0].file_changed == true'
+
 finish
