@@ -188,6 +188,13 @@ pub fn parse_smoke_output(
                 outcome.status = pipeline::CheckStatus::Fail;
                 outcome.error = Some("the command exited with an error".into());
             }
+            // `validate <name> --dry-run` reports a required input with no value (ticket-to-pr's
+            // ticket_id when the bump has no --ticket) as a failure; only `--all` makes it a
+            // skip. For a bump it is a skip: the workflow can't start, which says nothing about
+            // the new base.
+            if outcome.status == pipeline::CheckStatus::Fail && !outcome.missing_inputs.is_empty() {
+                outcome.status = pipeline::CheckStatus::Skip;
+            }
             outcome
         }
         None => pipeline::SmokeOutcome {
@@ -568,6 +575,30 @@ mod tests {
         );
         assert_eq!(s.status, pipeline::CheckStatus::Skip);
         assert_eq!(s.missing_inputs, vec!["ticket_id"]);
+    }
+
+    #[test]
+    fn a_failure_for_missing_inputs_is_a_skip() {
+        // What `validate ticket-to-pr --dry-run --json` prints, exit 1, without a ticket_id.
+        let s = parse_smoke_output(
+            "ticket-to-pr",
+            "SMOKE FAIL  ticket-to-pr  start: missing required input\n{\"workflow\":\"ticket-to-pr\",\"status\":\"fail\",\"error\":\"missing required input: ticket_id\",\"missing_inputs\":[\"ticket_id\"]}\n",
+            "",
+            false,
+        );
+        assert_eq!(s.status, pipeline::CheckStatus::Skip);
+        assert_eq!(s.missing_inputs, vec!["ticket_id"]);
+    }
+
+    #[test]
+    fn a_failure_without_missing_inputs_stays_a_failure() {
+        let s = parse_smoke_output(
+            "review-pr",
+            "{\"workflow\":\"review-pr\",\"status\":\"fail\",\"error\":\"boom\"}\n",
+            "",
+            false,
+        );
+        assert_eq!(s.status, pipeline::CheckStatus::Fail);
     }
 
     #[test]
