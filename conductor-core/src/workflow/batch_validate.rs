@@ -718,7 +718,7 @@ where
         // --- Engine registry checks (gate types, executors, item providers) ---
         wf_errors.extend(registry_errors(&validation_engine, workflow));
 
-        // --- Reviewer naming convention (review-pr, hook-reviewers) ---
+        // --- Reviewer naming convention (review-pr, hook-reviewers, hook-before-review) ---
         let (naming_errors, naming_warnings) = reviewer_naming_issues(workflow);
         wf_errors.extend(naming_errors);
         warnings.extend(naming_warnings);

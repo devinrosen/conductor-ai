@@ -140,14 +140,28 @@ validate` lists an unfilled hook as info.
 | `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | none (host variables such as `{{feature_base_branch}}` are available) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | none |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | none |
+| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | none (`{{pr_number}}` is a host variable, and `pr_url` is not, so a hook derives the URL from it, for example with `gh pr view`) |
+| `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | none |
+| `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
 
 To replace a whole stage instead of adding steps around it, see [Replaceable workflows](#replaceable-workflows). To fill a hook, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
-is passed and the host variables, so `hook-reviewers` declares all five inputs with
+is passed and the host variables, so `hook-reviewers` declares all five inputs (and `hook-before-review` its three) with
 `default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
 those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
 an optional hook call, so a repo with only `pipeline.toml` can run them all.
+
+**`hook-after-pr-opened` vs `hook-after-pr`.** `hook-after-pr-opened` runs as soon as the PR
+exists, before any review, in `ticket-to-pr` and `quick-fix-pr` (post the PR link to a tracker,
+screenshots). `hook-after-pr` runs at the end of `ticket-to-pr` only, after `iterate-pr` and any
+auto-merge, possibly hours later; `quick-fix-pr` has no `hook-after-pr`.
+
+**`hook-after-iterate`** runs every time `iterate-pr` runs, including a hand-run `iterate-pr` and
+the second `iterate-pr` in `ticket-to-pr`'s `auto_merge` path, so it can run twice in one
+`ticket-to-pr` run: make a hook that must run once idempotent. Anything it commits it must push
+itself, and that commit is not reviewed. In `quick-fix-pr` it is not reached when the run fails or
+a gate is rejected.
 
 **Reviewers.** `aggregate-reviews.sh` finds reviewers by name: every step named `review-*`
 except `review-reply-check` and `review-aggregator`, plus `validate-workflows`. A reviewer a
@@ -158,6 +172,16 @@ the review closed instead of being dropped. A reviewer the aggregator's table do
 a name derived from its step name (`review-db-migrations` is "DB Migrations", words of two
 letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
 name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
+
+**Making the verdict depend on `hook-before-review`.** No engine change is needed: a child's step
+contexts reach `review-pr`'s `prior_contexts`, so a step the hook names `review-<name>` (a script
+or an agent) that emits the `review-findings` shape (`approved`, `summary`, `findings`,
+`off_diff_findings`) is read as a reviewer and a blocking finding blocks the verdict. Give such a
+finding `file: ""` (whole PR): the aggregator doesn't carry a file-less finding over to the next
+round, so it clears once the check passes. Weaker routes: a hook step's exported top-level string
+fields become `{{var}}`s in `review-pr` (only a repo override of a script can read them), and its
+markers are visible to `if <step>.<marker>`. `conductor workflow validate` checks reviewer naming in
+`hook-before-review` as in `review-pr` and `hook-reviewers`.
 
 Hooks need a base that contains them (0.24.0 or later) and a conductor that implements
 runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
@@ -274,8 +298,8 @@ A repo that carries a fork of the base's workflows moves to the base like this:
 2. Run `conductor pipeline drift` to see which of the repo's `.conductor/` files differ from
    the pinned base, and which exist only in the repo.
 3. For each differing workflow, work out why it differs. A step added at a hook point
-   (before the push, after the PR, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
-   `hook-after-pr` or `hook-reviewers`. Delete the repo copy of the workflow.
+   (before the push, after the PR opens, after the review settles, before the reviewers, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
+   `hook-after-pr-opened`, `hook-after-pr`, `hook-after-iterate`, `hook-before-review` or `hook-reviewers`. Delete the repo copy of the workflow.
 4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh` and
    `analyze-lint.sh` that only changed the crates, features, clippy flags, conductor command, templates or
    frontend build with a `.conductor/verify.toml` (above), then delete them.

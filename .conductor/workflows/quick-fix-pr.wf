@@ -75,6 +75,10 @@ workflow quick-fix-pr {
   }
 
   unless push-and-pr.no_changes {
+    // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
+    // before the first review. Skipped when absent.
+    call workflow hook-after-pr-opened { optional = true }
+
     // The first review covers the whole PR (#3074).
     script review-scope {
       run = ".conductor/scripts/review-scope.sh"
@@ -229,5 +233,10 @@ workflow quick-fix-pr {
         }
       }
     }
+
+    // Extension point: a repo's hook-after-iterate workflow runs here, once the review has
+    // settled (after a human_review gate is approved). Not reached when the run fails or a
+    // gate is rejected. Skipped when absent.
+    call workflow hook-after-iterate { optional = true }
   }
 }

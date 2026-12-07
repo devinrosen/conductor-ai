@@ -61,6 +61,18 @@ workflow review-pr {
     run = ".conductor/scripts/detect-file-types.sh"
   }
 
+  // Extension point: a repo's hook-before-review workflow runs here, before the reviewers.
+  // A step it names review-* that emits the review-findings schema counts in the verdict.
+  // Skipped when absent. The hook declares these inputs.
+  call workflow hook-before-review {
+    optional = true
+    inputs {
+      base_branch = "{{base_branch}}"
+      scope       = "{{scope}}"
+      since       = "{{since}}"
+    }
+  }
+
   parallel {
     output    = "review-findings"
     with      = ["review-diff-scope", "off-diff-findings", "repo-context"]

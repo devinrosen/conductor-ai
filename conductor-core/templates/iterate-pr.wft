@@ -64,4 +64,9 @@ workflow iterate-pr {
       call workflow lint-fix
     }
   } while review-pr.has_blocking_findings
+
+  // Extension point: a repo's hook-after-iterate workflow runs once the review loop has
+  // settled and the last push is done. Anything it commits it must push itself, and that
+  // is not reviewed. Skipped when absent.
+  call workflow hook-after-iterate { optional = true }
 }

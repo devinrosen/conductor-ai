@@ -81,6 +81,10 @@ workflow ticket-to-pr {
   }
 
   unless push-and-pr.no_changes {
+    // Extension point: a repo's hook-after-pr-opened workflow runs once the PR is open, before
+    // any review. Skipped when absent.
+    call workflow hook-after-pr-opened { optional = true }
+
     call workflow iterate-pr {
       inputs {
         plan_decisions = "{{plan_decisions}}"
