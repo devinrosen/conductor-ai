@@ -1895,7 +1895,11 @@ mod tests {
         write_fixture(&f.wt, ".conductor/scripts/a.sh", "fixed locally\n");
         let again = run(&f, all_pass(), &c).unwrap();
         assert!(!again.plan.deleted.iter().any(|p| p == "scripts/a.sh"));
-        assert!(again.plan.kept.iter().any(|k| k.file.path == "scripts/a.sh"));
+        assert!(again
+            .plan
+            .kept
+            .iter()
+            .any(|k| k.file.path == "scripts/a.sh"));
         assert!(f.wt.join(".conductor/scripts/a.sh").exists());
     }
 
