@@ -386,4 +386,122 @@ case_begin "review-db-migrations keeps its display name and bug label"
 agg "$( { rev review-db-migrations true '[]' "$off_x"; } | arr)"
 assert_jq '.reviewed_by == "DB Migrations" and .off_diff_findings[0].labels == ["bug"]'
 
+# --- previous-round carry-over (#3587) -------------------------------------
+# prev_entry HEAD AVAILABLE FINDINGS_JSON — the fetch-previous-round entry.
+prev_entry() {
+  jq -cn --arg h "$1" --arg av "$2" --argjson b "$3" '{step: "fetch-previous-round", iteration: 0, context: "", markers: [],
+    structured_output: ({markers: [], context: "", previous_round: "x", previous_head: $h, previous_needs_check: "false",
+                         previous_available: $av, previous_blocking: $b} | tojson)}'
+}
+# pfinding REVIEWER FILE LINE SEVERITY FILE_CHANGED [CARRIED_FROM]
+pfinding() {
+  jq -cn --arg r "$1" --arg f "$2" --argjson l "$3" --arg s "$4" --argjson c "$5" --arg cf "${6:-}" \
+    '{reviewer: $r, file: $f, line: $l, severity: $s, message: "no test for the parse-error branch", file_changed: $c}
+     + (if $cf != "" then {carried_from: $cf, message: "Still open from the previous review (\($cf)): neither fixed nor answered. no test for the parse-error branch"} else {} end)'
+}
+# check_entry STATUS REVIEWER FILE LINE [ANSWERED_BY] — a reply-check entry with one previous status.
+check_entry() {
+  jq -cn --arg st "$1" --arg rv "$2" --arg f "$3" --argjson l "$4" --arg by "${5:-}" \
+    '{step: "review-reply-check", iteration: 0, context: "", markers: [],
+      structured_output: ({answered: [], previous: [{reviewer: $rv, file: $f, line: $l, status: $st, reason: "r"}
+        + (if $by != "" then {answered_by: $by, reply: "by design"} else {} end)], summary: "s"} | tojson)}'
+}
+PH=0123456789abcdef0123
+TC_WARN=$(pfinding "Test Coverage" src/t.rs 40 warning false)
+# Every reviewer that ran approves; Test Coverage didn't run (the runkon#217 shape).
+carry() { # extra entries on stdin-less args: ENTRY...
+  agg "$( { echo "$APPROVE_ALL"; for e in "$@"; do echo "$e"; done; } | arr)"
+}
+
+case_begin "carry: an unanswered previous finding on an unchanged head blocks, with every reviewer approving"
+carry "$(prev_entry $PH true "[$TC_WARN]")"
+assert_exit 0
+assert_marker has_review_issues
+assert_no_marker approved
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1'
+assert_jq '.blocking_findings[0] | .reviewer == "Test Coverage" and .file == "src/t.rs" and .carried_from == "01234567" and (.message | startswith("Still open from the previous review (01234567): neither fixed nor answered. "))'
+assert_jq '.summary | contains("still open")'
+
+case_begin "carry: the agent claiming fixed on an unchanged head still blocks"
+carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry fixed "Test Coverage" src/t.rs 40)"
+assert_exit 0
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1'
+
+case_begin "carry: fixed by a later commit, the file changed, the agent says fixed"
+changed=$(pfinding "Test Coverage" src/t.rs 40 warning true)
+carry "$(prev_entry $PH true "[$changed]")" "$(check_entry fixed "review-test-coverage" src/t.rs 40)"
+assert_exit 0
+assert_marker approved
+assert_jq '.overall_approved == true and (.blocking_findings | length) == 0'
+
+case_begin "carry: the file changed but the agent says open: blocks"
+carry "$(prev_entry $PH true "[$changed]")" "$(check_entry open "Test Coverage" src/t.rs 40)"
+assert_exit 0
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1'
+
+case_begin "carry: the file changed and the agent entry is missing: blocks"
+carry "$(prev_entry $PH true "[$changed]")" "$(check_entry fixed "Test Coverage" src/other.rs 1)"
+assert_exit 0
+assert_jq '.overall_approved == false'
+
+case_begin "carry: answered by a trusted reply on that file"
+carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry answered "review-test-coverage" src/t.rs 40 owner)" \
+  "$(replies_entry "[$(reply owner OWNER User src/t.rs 'by design')]")"
+assert_exit 0
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.answered_findings | length) == 1 and .answered_findings[0].carried_from == "01234567"'
+
+case_begin "carry: answered by an untrusted author blocks"
+carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry answered "Test Coverage" src/t.rs 40 mallory)" \
+  "$(replies_entry "[$(reply mallory NONE User src/t.rs 'by design')]")"
+assert_exit 0
+assert_jq '.overall_approved == false and (.answered_findings | length) == 0'
+
+case_begin "carry: answered with no matching reply blocks"
+carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry answered "Test Coverage" src/t.rs 40 owner)"
+assert_exit 0
+assert_jq '.overall_approved == false'
+
+case_begin "carry: a previous Security finding is never answered"
+sec=$(pfinding "Security" src/t.rs 40 warning false)
+carry "$(prev_entry $PH true "[$sec]")" "$(check_entry answered "review-security" src/t.rs 40 owner)" \
+  "$(replies_entry "[$(reply owner OWNER User src/t.rs 'by design')]")"
+assert_exit 0
+assert_jq '.overall_approved == false and .blocking_findings[0].reviewer == "Security"'
+
+case_begin "carry: a previous critical finding is never answered"
+crit=$(pfinding "Test Coverage" src/t.rs 40 critical false)
+carry "$(prev_entry $PH true "[$crit]")" "$(check_entry answered "Test Coverage" src/t.rs 40 owner)" \
+  "$(replies_entry "[$(reply owner OWNER User src/t.rs 'by design')]")"
+assert_exit 0
+assert_jq '.overall_approved == false and .blocking_findings[0].severity == "critical"'
+
+case_begin "carry: a reviewer raising it again this round leaves one finding"
+agg "$( { rev review-architecture true '[]'; rev review-test-coverage false "[$(finding src/t.rs 42 warning)]"
+          prev_entry $PH true "[$TC_WARN]"; } | arr)"
+assert_exit 0
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1 and (.blocking_findings[0] | has("carried_from") | not)'
+
+case_begin "carry: a finding already marked carried keeps its origin and prefix"
+old=$(pfinding "Test Coverage" src/t.rs 40 warning false abcdef01)
+carry "$(prev_entry $PH true "[$old]")"
+assert_exit 0
+assert_jq '.blocking_findings[0] | .carried_from == "abcdef01" and (.message | startswith("Still open from the previous review (abcdef01)")) and ((.message | split("Still open from the previous review") | length) == 2)'
+
+case_begin "carry: unavailable previous data carries nothing over"
+carry "$(prev_entry "" false "[]")"
+assert_exit 0
+assert_marker approved
+assert_jq '.overall_approved == true'
+
+case_begin "carry: no fetch-previous-round entry changes nothing"
+carry
+assert_exit 0
+assert_marker approved
+
+case_begin "carry: a file-less previous finding is skipped"
+carry "$(prev_entry $PH true "[$(pfinding Aggregator '' 0 warning false)]")"
+assert_exit 0
+assert_marker approved
+
 finish

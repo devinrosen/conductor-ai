@@ -22,6 +22,15 @@
 #   to answered_findings, except: Security findings and critical findings,
 #   which block until fixed (submit-review enforces Security too), and answers
 #   from anyone but a repo owner, member or collaborator or an installed app.
+# - Every blocking finding of the previous review (fetch-previous-round's previous_blocking,
+#   #3587) is accounted for, so the aggregate can't approve while one is neither fixed nor
+#   answered, even when no reviewer repeats it. A finding is set aside when a reviewer raised
+#   it again this round (same reviewer and file, within 10 lines), when review-reply-check says
+#   it was fixed and git shows the file changed since that review's commit (never on an
+#   unchanged head), or when it was answered (the same trust rules as above). Any other one
+#   is carried over as blocking, marked `carried_from` with a "Still open from the previous
+#   review" note. A missing or failed reply-check leaves them open. When the previous review's
+#   data is unreadable, nothing is carried over.
 # - A finding a reviewer tagged with `decision: N` only disputes decision N the user made at
 #   the plan gate (#3484). When N is within 1..decision_count of the last fetch-plan-decisions
 #   entry, it moves to decided_findings and doesn't block, except Security findings and
@@ -189,21 +198,66 @@ if ! result=$(jq -c '
      | [ .[]? | objects
          | select(((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR")) or .author_type == "Bot")
          | {author: ((.author // "") | tostring), path: ((.path // "") | tostring), body: ((.body // "") | tostring)} ]) as $trusted_replies
-  # review-reply-check names the reviewer by step name; accept the display name too.
-  | [ $blocking_all[] | . as $b
+  # A reply from a trusted author, about the file, backs an agent claim that it answered.
+  | def trusted_answer($who; $file):
+      $who != "" and $file != ""
+      and any($trusted_replies[]; .author == $who and (.path == $file or (.body | contains($file))));
+    # review-reply-check names the reviewer by step name; accept the display name too. The
+    # reverse lookup works even when the reviewer did not run this round.
+    def same_reviewer($x; $display):
+      $x == $display or (($x | startswith("review-")) and (($x | reviewer_info).name) == $display);
+  [ $blocking_all[] | . as $b
       | ([ $revs[] | select(.name == $b.reviewer) | .step ] | first // "") as $b_step
       | ([ $answers[]? | objects
            | select(((.reviewer // "") | IN($b.reviewer, $b_step)) and ((.file // "") | tostring) == $b.file
                     and (((.line // 0) | tonumber? // 0)) == $b.line) ] | first) as $a
       | if $a != null and $b.reviewer != "Security" and $b.severity != "critical"
-           and $b.file != ""
-           and ((($a.answered_by // "") | tostring) as $who
-                | $who != "" and any($trusted_replies[]; .author == $who and (.path == $b.file or (.body | contains($b.file)))))
+           and trusted_answer((($a.answered_by // "") | tostring); $b.file)
         then $b + {answered: true, answered_by: (($a.answered_by // "") | tostring), reply: (($a.reply // "") | tostring)}
         else $b + {answered: false} end
     ] as $marked
-  | [ $marked[] | select(.answered | not) | del(.answered) ] | merge_findings as $blocking
-  | [ $marked[] | select(.answered) | del(.answered, ._symbols) ] as $answered
+
+  # Blocking findings of the previous review that no reviewer repeated, unless fixed or answered (#3587).
+  # fetch-previous-round supplies them (nothing is carried when its data was unreadable);
+  # review-reply-check judges fixed/answered. "Fixed" also needs git to show the file changed
+  # since that review commit, so on an unchanged head every unanswered finding stays open.
+  | ([ $all[] | select(.step == "fetch-previous-round") ] | last // null | if . == null then {} else (parsed // {}) end) as $pf
+  | (if ($pf.previous_available // "") == "true" and (($pf.previous_blocking // null) | type) == "array"
+     then [ $pf.previous_blocking[] | objects | select(((.file // "") | tostring) != "") ] else [] end) as $prev
+  | (($pf.previous_head // "") | tostring | .[0:8]) as $prev_sha
+  | ([ $all[] | select(.step == "review-reply-check") ] | last // null
+     | if . == null then [] else ((parsed // {}) | .previous // []) end) as $prev_status
+  | [ $prev[] | . as $p
+      | {reviewer: ((.reviewer // "") | tostring), file: (.file | tostring), line: ((.line // 0) | tonumber? // 0),
+         severity: (if (.severity // "") == "critical" then "critical" else "warning" end),
+         message: ((.message // "") | tostring)} as $f
+      | ([ $prev_status[]? | objects
+           | select(same_reviewer((.reviewer // "") | tostring; $f.reviewer)
+                    and ((.file // "") | tostring) == $f.file
+                    and (((.line // 0) | tonumber? // 0)) == $f.line) ] | first) as $s
+      | ([ $answers[]? | objects
+           | select(same_reviewer((.reviewer // "") | tostring; $f.reviewer)
+                    and ((.file // "") | tostring) == $f.file
+                    and (((.line // 0) | tonumber? // 0)) == $f.line) ] | first) as $ans
+      | (($s.answered_by // $ans.answered_by // "") | tostring) as $who
+      | ((($s.status // "") == "answered") or ($ans != null)) as $says_answered
+      | (if any($reviewer_findings[]; .reviewer == $f.reviewer and .file == $f.file
+                and ((.line - $f.line) | if . < 0 then -. else . end) <= merge_window) then "covered"
+         elif ($s.status // "") == "fixed" and $p.file_changed != false then "fixed"
+         elif $says_answered and $f.reviewer != "Security" and $f.severity != "critical"
+              and trusted_answer($who; $f.file) then "answered"
+         else "open" end) as $state
+      | $f + {state: $state,
+              carried_from: (($p.carried_from // "") | tostring | if . == "" then $prev_sha else . end),
+              answered_by: $who, reply: (($s.reply // $ans.reply // "") | tostring)}
+    ] as $prev_classified
+  | [ $prev_classified[] | select(.state == "open") | del(.state, .answered_by, .reply)
+      | . + {message: (if (.message | startswith("Still open from the previous review")) then .message
+                       else "Still open from the previous review (\(.carried_from)): neither fixed nor answered. " + .message end)} ] as $open
+  | [ $prev_classified[] | select(.state == "answered") | del(.state) ] as $prev_answered
+  | ([ $marked[] | select(.answered | not) | del(.answered) ] + $open | merge_findings) as $blocking
+  | ([ $marked[] | select(.answered) | del(.answered, ._symbols) ] + $prev_answered) as $answered
+  | ([ $prev_classified[] | select(.state == "fixed" or .state == "answered") ] | length) as $prev_settled
 
   # Off-diff findings: dedupe by (file, line), keep the higher severity.
   | [ $revs[] | . as $v | ($v.out.off_diff_findings // [])[]? | objects
@@ -231,9 +285,11 @@ if ! result=$(jq -c '
         elif $approved then "All reviewers approved."
           + (if ($answered | length) > 0 then " \($answered | length) finding(s) were already answered on the PR." else "" end)
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
+          + (if $prev_settled > 0 then " \($prev_settled) finding(s) from the previous review were fixed or answered." else "" end)
         else "\($blocking | length) blocking finding(s) from \([ $blocking[] | .reviewer, (.also_raised_by // [])[] ] | unique | join(", "))."
           + (if ($answered | length) > 0 then " \($answered | length) already answered." else "" end)
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
+          + (if ($open | length) > 0 then " \($open | length) finding(s) from the previous review are still open." else "" end)
         end)
     }
   | .context = .summary

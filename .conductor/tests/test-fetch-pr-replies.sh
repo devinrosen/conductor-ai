@@ -54,7 +54,7 @@ new_case() {
 
 run_fetch() {
   run_script fetch-pr-replies.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 \
-    TRUSTED_REVIEW_BOTS="$BOT"
+    TRUSTED_REVIEW_BOTS="$BOT" "$@"
 }
 
 case_begin "trusted bot review: its window holds, its own posts are excluded, later replies included"
@@ -104,5 +104,43 @@ echo "[$(comment 10 alice 2026-01-03T00:00:00Z 'reply')]" > "$stub/issue_comment
 run_script fetch-pr-replies.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS=
 assert_exit 0
 assert_jq '.replies | length == 1'
+
+case_begin "needs_reply_check is set with replies"
+new_case
+echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "r $MARK")]" > "$stub/reviews.json"
+echo "[$(comment 5 alice 2026-01-02T00:00:00Z "fine as is")]" > "$stub/issue_comments.json"
+run_fetch
+assert_exit 0
+assert_marker has_replies
+assert_marker needs_reply_check
+
+case_begin "needs_reply_check is set without replies when a previous finding's file changed"
+new_case
+echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "r $MARK")]" > "$stub/reviews.json"
+run_fetch PREVIOUS_NEEDS_CHECK=true
+assert_exit 0
+assert_no_marker has_replies
+assert_marker needs_reply_check
+
+case_begin "needs_reply_check is set on the no-earlier-review branch too when asked"
+new_case
+echo '[]' > "$stub/reviews.json"
+run_fetch PREVIOUS_NEEDS_CHECK=true
+assert_exit 0
+assert_marker needs_reply_check
+
+case_begin "needs_reply_check is absent with no replies and nothing to check"
+new_case
+echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "r $MARK")]" > "$stub/reviews.json"
+run_fetch PREVIOUS_NEEDS_CHECK=false
+assert_exit 0
+assert_no_markers
+
+case_begin "an unsubstituted PREVIOUS_NEEDS_CHECK counts as false"
+new_case
+echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "r $MARK")]" > "$stub/reviews.json"
+run_fetch 'PREVIOUS_NEEDS_CHECK={{previous_needs_check}}'
+assert_exit 0
+assert_no_markers
 
 finish
