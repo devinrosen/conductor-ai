@@ -391,4 +391,42 @@ assert_exit 0
 case "$(pin_body)" in *"conductor pipeline fetch 0.25.0"*) ;; *) fail "fetch reason lost: $(pin_body)" ;; esac
 case "$(pin_body)" in *"unknown error"*) fail "reason fell back to unknown error" ;; esac
 
+# git_shim MODE — a git on PATH that fails one call and runs the real git for the rest. The failing
+# `git merge-base` can't be had from a real repo: the earlier `git diff A...HEAD` needs a merge base too.
+#   merge-base  `git merge-base` fails
+#   commit      `git rev-parse --verify ... ^{commit}` (pin_at's rev check) fails
+git_shim() {
+  real_git=$(command -v git)
+  cat > "$stub/bin/git" <<SHIM
+#!/usr/bin/env bash
+case "$1:\$1" in
+  merge-base:merge-base) echo "fatal: shim says no merge base" >&2; exit 1 ;;
+  commit:rev-parse) case "\$*" in *'^{commit}'*) exit 1 ;; esac ;;
+esac
+exec "$real_git" "\$@"
+SHIM
+  chmod +x "$stub/bin/git"
+}
+
+case_begin "git merge-base fails: COMMENT with the fallback section and a stderr warning"
+pin_case 0.25.0 0.25.1
+git_shim merge-base
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"Couldn't compute what changed in the base (git merge-base failed: fatal: shim says no merge base)"*"by hand"*) ;; *) fail "no fallback section with the reason: $body" ;; esac
+case "$body" in *"Review files that changed"*) fail "file list despite the failure: $body" ;; esac
+assert_stderr_contains "Warning: couldn't compute what changed in the base pin (git merge-base failed"
+
+case_begin "pin_change_section fails (pin unreadable at a rev): COMMENT with the fallback section and a stderr warning"
+pin_case 0.25.0 0.25.1
+git_shim commit
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"Couldn't compute what changed in the base (the pin could not be read at the merge base or at HEAD)"*) ;; *) fail "no fallback section with the reason: $body" ;; esac
+assert_stderr_contains "Warning: couldn't compute what changed in the base pin (the pin could not be read"
+
 finish
