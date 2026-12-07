@@ -113,6 +113,11 @@ workflow ticket-to-pr {
   // push-and-pr exports plan_decisions, the PR body's ## Decisions text, and iterate-pr
   // passes it to review-pr so the reviewers see what the user decided at the plan gate (#3484).
   unless push-and-pr.no_changes {
+    // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
+    // before any review (post the PR link to a tracker, screenshots). hook-after-pr runs at
+    // the end, after review and any merge. Skipped when absent.
+    call workflow hook-after-pr-opened { optional = true }
+
     call workflow iterate-pr {
       inputs {
         plan_decisions = "{{plan_decisions}}"
