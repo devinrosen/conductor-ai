@@ -2308,15 +2308,18 @@ fn usage_waiter_resumes_the_run_after_the_reset_time() {
     let (_fx, marker, run_id) = failed_usage_limit_run(home.path(), Some(&after_ts));
     std::fs::write(&marker, "").unwrap();
 
-    let started = std::time::Instant::now();
     conductor_cmd(home.path())
         .args(["workflow", "resume", &run_id, "--after", &after_ts])
         .assert()
         .success()
         .stdout(predicate::str::contains("completed successfully"));
+    // Compare with the reset time, not with how long the command took: the setup above
+    // (launching and failing a run) can use up most of the 3 s under load (#3605).
+    let finished = chrono::Utc::now();
     assert!(
-        started.elapsed() >= std::time::Duration::from_secs(1),
-        "the waiter must sleep until the reset time"
+        finished >= after,
+        "the waiter must sleep until the reset time ({after_ts}), but the resume finished at {}",
+        finished.to_rfc3339()
     );
     let (status, resume_after, pid, resumes) = run_cols(home.path(), &run_id);
     assert_eq!(status, "completed");
