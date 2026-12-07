@@ -13,9 +13,11 @@
 # It also emits that round's blocking findings as structured data (#3587), for
 # review-reply-check and aggregate-reviews.sh, so a finding no reviewer repeats can't be
 # dropped silently: `previous_blocking` (findings with a file; file-less synthetic ones
-# aren't carried), each with `file_changed` (false when the file is unchanged between that
-# review's commit and HEAD, null when the commit isn't available locally) and, when changed,
-# a capped `diff`; `previous_head` (that review's commit); `previous_needs_check` ("true"
+# aren't carried), each with `file_changed` (false when the file is unchanged between the
+# review that first raised the finding (its `carried_from`, else the latest review) and HEAD,
+# null when that commit isn't available locally), `since_commit` (that base commit), when
+# changed a capped `diff`, and `head_excerpt` (the cited lines at HEAD, numbered, so "fixed"
+# is judged against the code and not the message, #3624); `previous_head` (that review's commit); `previous_needs_check` ("true"
 # when some file changed or can't be compared, so the reply-check agent must judge "fixed");
 # `previous_available` ("true" when the data was readable). Unreadable data carries nothing
 # over, as before.
@@ -34,6 +36,8 @@ source "$(lib_path lib-trusted-review.sh)"
 MAX_FINDINGS=30
 MAX_MESSAGE_CHARS=600
 MAX_DIFF_CHARS=4000
+MAX_EXCERPT_CHARS=3000
+EXCERPT_RADIUS=30
 
 emit() {
   # $1 = context, $2 = previous_round text, $3 = previous_head, $4 = needs_check,
@@ -126,25 +130,54 @@ N=0
 while IFS= read -r item; do
   [ -z "${item}" ] && continue
   file=$(echo "${item}" | jq -r '.file')
+  line=$(echo "${item}" | jq -r '.line')
   changed=null
   diff=""
-  if [ -n "${PREV_HEAD}" ] && [ "${PREV_HEAD}" = "${CUR_HEAD}" ]; then
+  excerpt=""
+  # The base of the comparison is the review that first raised the finding (carried_from,
+  # when it resolves locally), not the latest review: a fix that landed before an earlier
+  # round must still be seen as a change (#3624). Falls back to the latest review's commit.
+  base="${PREV_HEAD}"
+  have_base="${HAVE_PREV}"
+  cf=$(echo "${item}" | jq -r '.carried_from // ""')
+  if [ -n "${cf}" ] && [[ "${cf}" =~ ^[0-9a-fA-F]{4,40}$ ]]; then
+    if resolved=$(git rev-parse --verify --quiet "${cf}^{commit}" 2>/dev/null) && [ -n "${resolved}" ]; then
+      base="${resolved}"
+      have_base=true
+    fi
+  fi
+  if [ -n "${base}" ] && [ "${base}" = "${CUR_HEAD}" ]; then
     changed=false
-  elif [ "${HAVE_PREV}" = true ] && [ -n "${CUR_HEAD}" ]; then
-    if git diff --quiet "${PREV_HEAD}" "${CUR_HEAD}" -- "${file}" 2>/dev/null; then
+  elif [ "${have_base}" = true ] && [ -n "${CUR_HEAD}" ]; then
+    if git diff --quiet "${base}" "${CUR_HEAD}" -- "${file}" 2>/dev/null; then
       changed=false
     elif [ "$?" -eq 1 ]; then
       changed=true
       # Past the cap a finding is still carried over, just without a diff.
       if [ "${N}" -lt "${MAX_FINDINGS}" ]; then
-        diff=$(git diff "${PREV_HEAD}" "${CUR_HEAD}" -- "${file}" 2>/dev/null | head -c "${MAX_DIFF_CHARS}" || true)
+        diff=$(git diff "${base}" "${CUR_HEAD}" -- "${file}" 2>/dev/null | head -c "${MAX_DIFF_CHARS}" || true)
         if [ "${#diff}" -ge "${MAX_DIFF_CHARS}" ]; then diff="${diff}"$'\n'"[truncated]"; fi
       fi
     fi
   fi
+  # The cited lines at HEAD, so "fixed" is judged against the code, not the message's claim.
+  if [ "${N}" -lt "${MAX_FINDINGS}" ] && [ -n "${CUR_HEAD}" ]; then
+    if content=$(git show "HEAD:${file}" 2>/dev/null); then
+      start=$((line - EXCERPT_RADIUS)); [ "${start}" -lt 1 ] && start=1
+      end=$((line + EXCERPT_RADIUS))
+      excerpt=$(printf '%s\n' "${content}" | awk -v s="${start}" -v e="${end}" 'NR>=s && NR<=e {printf "%d: %s\n", NR, $0}' | head -c "${MAX_EXCERPT_CHARS}" || true)
+      if [ "${#excerpt}" -ge "${MAX_EXCERPT_CHARS}" ]; then excerpt="${excerpt}"$'\n'"[truncated]"; fi
+      [ -z "${excerpt}" ] && excerpt="(line ${line} is past the end of the file at HEAD)"
+    else
+      excerpt="(file not present at HEAD)"
+    fi
+  fi
   [ "${changed}" != false ] && NEEDS=true
   OUT=$(jq -cn --argjson out "${OUT}" --argjson item "${item}" --argjson changed "${changed}" --arg diff "${diff}" \
-    '$out + [$item + {file_changed: $changed} + (if $diff != "" then {diff: $diff} else {} end)]')
+    --arg since "${base}" --arg excerpt "${excerpt}" \
+    '$out + [$item + {file_changed: $changed} + (if $since != "" then {since_commit: $since} else {} end)
+             + (if $diff != "" then {diff: $diff} else {} end)
+             + (if $excerpt != "" then {head_excerpt: $excerpt} else {} end)]')
   N=$((N + 1))
 done < <(echo "${ITEMS}" | jq -c '.[]')
 
