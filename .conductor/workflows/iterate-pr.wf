@@ -103,27 +103,7 @@ workflow iterate-pr {
           }
         }
 
-        script verify {
-          run = ".conductor/scripts/verify.sh"
-          env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-        }
-
-        if verify.has_failures {
-          call address-reviews {
-            retries = 1
-            as      = "developer"
-          }
-          script fmt-fix-pre-reverify {
-            run = ".conductor/scripts/fmt-fix.sh"
-            env = {
-              FMT_FIX_ALLOW_FAILURE = "1"
-            }
-          }
-          script verify {
-            run = ".conductor/scripts/verify.sh"
-            env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-          }
-        }
+        call workflow verify
 
         call workflow lint-fix
         script fmt-fix {

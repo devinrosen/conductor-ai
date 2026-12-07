@@ -1,0 +1,83 @@
+// Verify: run the checks, fix what fails, and stop the run when failures remain.
+//
+// Contract (a repo replaces this whole workflow by shipping its own
+// .conductor/workflows/verify.wf; see pipeline/README.md, "Replaceable workflows"):
+//   - Success means the checks pass and every fix is committed.
+//   - Unfixed failures FAIL the workflow, which fails the caller's step and so the run.
+//     Callers read no marker, so a replacement needs no `has_failures` of its own.
+//   - A step named `verify` whose structured output has verify.sh's shape (`passed`,
+//     `checks`, `smokes`) feeds the PR body's ## Verification and ## Smokes. Optional.
+//
+// The same-name `verify` retry is deliberate: a condition reads the latest result under
+// a name, and resume matches repeated names by occurrence order. fix-verify runs twice
+// for the same reason.
+workflow verify {
+  meta {
+    title       = "Verify"
+    description = "Run the checks, fix failures with up to two fix-verify attempts, and fail the run when failures remain"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  script verify {
+    run = ".conductor/scripts/verify.sh"
+    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+  }
+
+  if verify.has_failures {
+    call fix-verify {
+      retries = 1
+      as      = "developer"
+    }
+    script fmt-fix-pre-reverify {
+      run = ".conductor/scripts/fmt-fix.sh"
+      env = {
+        FMT_FIX_ALLOW_FAILURE = "1"
+      }
+    }
+    script verify {
+      run = ".conductor/scripts/verify.sh"
+      env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+    }
+
+    // Still failing after the first fix. verify-progress compares the last two
+    // verify signatures (#3486): when they differ and the failures shrank, the
+    // fix made progress, so one more attempt goes to fix-verify and a third,
+    // final verify. That caps the loop at two fix attempts. An unchanged or
+    // larger failure list stops below.
+    if verify.has_failures {
+      script verify-progress {
+        run = ".conductor/scripts/verify-progress.sh"
+        env = { PRIOR_CONTEXTS = "{{prior_contexts}}" }
+      }
+
+      if verify-progress.failures_shrank {
+        call fix-verify {
+          retries = 1
+          as      = "developer"
+        }
+        script fmt-fix-pre-final-verify {
+          run = ".conductor/scripts/fmt-fix.sh"
+          env = {
+            FMT_FIX_ALLOW_FAILURE = "1"
+          }
+        }
+        script verify {
+          run = ".conductor/scripts/verify.sh"
+          env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+        }
+      }
+
+      // Still failing: stop before lint-fix and push-and-pr can open a PR with
+      // failing checks (#3216). verify.has_failures reads the latest verify,
+      // the third if it ran, else the second.
+      if verify.has_failures {
+        script fail-verify {
+          run = ".conductor/scripts/fail-verify.sh"
+          env = { VERIFY_CONTEXT = "{{prior_context}}" }
+        }
+      }
+    }
+  }
+}

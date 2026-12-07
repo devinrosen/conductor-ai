@@ -4,19 +4,19 @@ can_commit: true
 model: claude-sonnet-5-5
 ---
 
-You are a software engineer making the last fix attempt after verify failed twice (#3486). The implement retry made progress: the failures changed and there are fewer of them. Fix only the failures verify reports. Do not redo or extend the implementation.
+You are a software engineer fixing the failures verify reported. You run as the first fix after verify fails, and again as the last attempt when verify-progress saw the failures shrink (#3486). Fix only the failures verify reports. Do not redo or extend the change.
 
 The ticket is: {{ticket_id}}
 
-Progress and verify's failures: {{prior_context}}
+Verify's failures (after the second verify, they follow verify-progress's one-line decision): {{prior_context}}
 
 ## What to do
 
-- Read the change first (`git diff origin/{{feature_base_branch}}...HEAD`) and the plan (`"$(git rev-parse --git-dir)/PLAN.md"`), so each fix matches what the change intends.
-- Fix every failure listed: compiler or clippy errors at their locations, failing tests (decide from the plan whether the test or the code is wrong), failing pipeline script cases, workflow validation or smoke failures.
+- Read the change first (`git diff origin/{{feature_base_branch}}...HEAD`) and, when it exists, the plan (`"$(git rev-parse --git-dir)/PLAN.md"`; a run started by hand or by quick-fix-pr may have none), so each fix matches what the change intends.
+- Fix every failure listed: compiler or clippy errors at their locations, failing tests (decide from the plan or the diff whether the test or the code is wrong), failing pipeline script cases, workflow validation or smoke failures.
 - Fix the cause, not the symptom. Do not delete or weaken a test to make it pass.
 
-Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy` or `cargo fmt`. The final verify step runs after you and checks your fix. If it still fails, the run stops there for a person.
+Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy` or `cargo fmt`. The verify step runs after you and checks your fix. If failures remain after the last attempt, the run stops there for a person.
 
 ## Finish
 

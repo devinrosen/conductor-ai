@@ -279,6 +279,16 @@ assert_stdout_contains "Run against a copy of the conductor database: this branc
 body "$(contexts "$(entry plan x "$PLAN")" "$(entry verify PASS "$SMOKES")")" PR_BODY_SECTION=smokes
 assert_stdout_not_contains "Run against"
 
+case_begin "a call-workflow summary entry after the structured verify keeps Verification and Smokes"
+SUMM="$(entry verify 'Child workflow verify completed.')"
+body "$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Did it.')" "$(entry verify PASS "$SMOKES")" "$SUMM")"
+assert_exit 0
+assert_stdout_contains "## Verification"
+assert_stdout_contains "- cargo build"
+assert_stdout_contains '- `child` (changed): pass, run `01RUNCHILD`'
+body "$(contexts "$(entry plan x "$PLAN")" "$(entry verify PASS "$SMOKES")" "$SUMM")" PR_BODY_SECTION=smokes
+assert_stdout_contains '- `parent` (calls child): pass, run `01RUNPARENT`'
+
 case_begin "decisions mode: prints the section body without the heading (#3484)"
 dbody "PR_BODY_SECTION=decisions" "PLAN_GATE_FEEDBACK=Fix them here."
 assert_exit 0
