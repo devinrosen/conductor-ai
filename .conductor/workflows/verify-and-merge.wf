@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.5.0
+// Generated from template: verify-and-merge v1.6.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -9,7 +9,8 @@ workflow verify-and-merge {
 
   inputs {
     confirm boolean
-    // "false" restores the old stop after a base merge: merge, push, refuse (#3436).
+    // "false" restores the old stop after a base merge: merge, push, refuse (#3436); it also
+    // refuses new commits after the last review instead of re-reviewing them (#3610).
     auto_rereview default = "true"
     // "false" restores the refusal when required checks are still running (#3480).
     wait_for_checks default = "true"
@@ -36,6 +37,29 @@ workflow verify-and-merge {
     }
 
     script recheck-pr-ready {
+      run = ".conductor/scripts/check-pr-ready.sh"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
+    }
+  }
+
+  // Commits after the last review (a follow-up fix): review just those commits, wait for CI on
+  // the head, then recheck with AUTO_REREVIEW off. No triage here: a blocking finding refuses
+  // and iterate-pr stays the tool for fixing (#3610).
+  if check-pr-ready.needs_rereview {
+    call workflow review-pr {
+      inputs {
+        scope = "incremental"
+        since = "{{rereview_since}}"
+      }
+    }
+
+    script wait-for-rereview-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks.sh"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-rereview {
       run = ".conductor/scripts/check-pr-ready.sh"
       env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" }
     }
