@@ -189,8 +189,14 @@ fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
 fn step_stop_reason(step: &WorkflowRunStep) -> Option<String> {
     if step.gate_type.is_some() {
         // runkon records a rejection as a failed gate step with the rejecter in
-        // `gate_approved_by`; a timed-out or cancelled gate has none.
-        step.gate_approved_by.as_ref()?;
+        // `gate_approved_by`; a timed-out or cancelled gate has none. Only a person's
+        // rejection is a stop: a resolver deciding the gate (`pr_checks` on red CI,
+        // `pr_approval` with changes requested) records `gate_resolver:<type>` and the
+        // run stays failed.
+        let rejecter = step.gate_approved_by.as_deref()?;
+        if rejecter.starts_with(runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX) {
+            return None;
+        }
         let feedback = step
             .gate_feedback
             .as_deref()
@@ -914,6 +920,15 @@ mod tests {
         // A gate that timed out has no rejecter.
         conn.execute(
             "UPDATE workflow_run_steps SET gate_approved_by = NULL WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(run_stop_reason(&conn, "r1"), None);
+        // A resolver's rejection (red CI at pr_checks) is a failure, not a stop.
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'pr_checks', \
+             gate_approved_by = 'gate_resolver:pr_checks', gate_feedback = 'CI failed' \
+             WHERE id = 'g1'",
             [],
         )
         .unwrap();

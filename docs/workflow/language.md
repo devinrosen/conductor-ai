@@ -196,7 +196,7 @@ There are five types:
 - A gate's `prompt` substitutes `{{name}}` variables when the gate starts: inputs, engine variables, earlier steps' FLOW_OUTPUT fields (such as `{{plan_path}}`) and gate feedback. The stored prompt and what hosts show are the resolved text. An unknown `{{name}}` stays literal.
 - While a gate waits, its run's status is `waiting` and `blocked_on` describes the gate (`human_approval`, `human_review`, `pr_approval`, `pr_checks`, or `gate` for any other type). It returns to `running`, or to a terminal status, after approve, reject or timeout, with `blocked_on` cleared. Only the run that holds the gate is `waiting`; a parent that runs it through `call workflow` stays `running`. A live engine owns the gate's timeout, so the orphan reaper only cancels a waiting run whose engine lease has expired. `conductor workflow wait` exits 4 for a gate anywhere in the run tree.
 - `options = analyze-mobile-ux.findings` takes a `step.field` reference to a JSON object of labels keyed by value, from a step with a schema, and offers it to the approver as choices. The step must already have a result, or the gate fails before it is created.
-- A rejected gate fails the run, and conductor shows it as [stopped](#stopping-a-run-on-purpose).
+- A rejected gate fails the run. Conductor shows a person's rejection as [stopped](#stopping-a-run-on-purpose); a resolver's rejection (`pr_checks`, `pr_approval`) stays failed.
 - In a [dry run](#dry-run) every gate except `quality_gate` is auto-approved and recorded Completed; `quality_gate` is still evaluated.
 - The step name is the type, so two `gate pr_checks` in one workflow share a name.
 
@@ -382,8 +382,8 @@ The user answered at the gate: {{gate_feedback}}
 
 A run that ends because a script or a person decided not to go on is not a crash, and conductor shows it differently (#3611). There is no engine statement for it: the step fails as usual and conductor reads the cause when it reads the run.
 
-- A **script** stops the run by writing `conductor-stop: <reason>` as its last stderr line and exiting non-zero. It must be the last line so the 2000-character stderr tail kept in the step error still holds it. The last such line of the failed step wins.
-- A **gate a person rejected** counts as a stop, with the reason `rejected at <gate>: <feedback>` (or `rejected at <gate>` without feedback). A gate that timed out does not.
+- A **script** stops the run by writing `conductor-stop: <reason>` as its last stderr line and exiting non-zero. It must be the last line so the 2000-character stderr tail kept in the step error still holds it. Only the last non-empty line of the step error is checked: a marker anywhere else is ignored and the run shows as failed.
+- A **gate a person rejected** counts as a stop, with the reason `rejected at <gate>: <feedback>` (or `rejected at <gate>` without feedback). A gate that timed out does not, and neither does a gate its resolver rejected (`pr_checks` on red CI, `pr_approval` with changes requested, recorded as `gate_resolver:<type>`): those stay failed.
 - The reason is read from the deepest failed step, following `call workflow` steps into child runs, so a parent shows the child's stop.
 - The stored status stays `failed`, so resume works as for any failed run, a stopped child still fails its parent, and an older conductor sees an ordinary failure. Conductor derives `stop_reason` on the run, and shows it as outcome `stopped` in `workflow wait` (exit code 1, as for failed), in run lists in the CLI, MCP, TUI and web, and as the `workflow_run.stopped` notification instead of `workflow_run.failed`.
 - A script error, a crash, a timeout, a usage-limit failure and a gate timeout have no marker and still show as failed.
