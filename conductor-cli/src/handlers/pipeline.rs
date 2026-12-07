@@ -51,6 +51,7 @@ pub fn handle_bump_command(
         ticket,
         from,
         dry_run,
+        keep_stale,
         json,
     } = command
     else {
@@ -75,6 +76,7 @@ pub fn handle_bump_command(
         from_branch: from,
         ticket,
         dry_run,
+        keep_stale,
     };
     let report = pipeline::run_bump(conn, config, &slug, &opts, &deps)?;
     if json {
@@ -229,14 +231,35 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
     for f in &r.plan.deleted {
         out.push_str(&format!("  {f}\n"));
     }
+    if !r.plan.deleted_stale.is_empty() {
+        out.push_str(&format!(
+            "\nDeleted: unchanged copies of {} ({}):\n",
+            r.from.as_deref().unwrap_or("the old base"),
+            r.plan.deleted_stale.len()
+        ));
+        for f in &r.plan.deleted_stale {
+            out.push_str(&format!("  {f}\n"));
+        }
+        out.push_str(
+            "  restore one if something outside conductor (e.g. CI) runs it directly\n",
+        );
+    }
+    if !r.github_mentions.is_empty() {
+        out.push_str(
+            "\nWarning: deleted files named under .github/ (conductor's checks don't cover these):\n",
+        );
+        for m in &r.github_mentions {
+            out.push_str(&format!("  {}:{}: {}\n", m.file, m.line, m.text));
+        }
+    }
     out.push_str(&format!(
-        "\nOverrides kept ({}) (judge by hand; never deleted):\n",
+        "\nOverrides kept ({}) (judge by hand):\n",
         r.plan.kept.len()
     ));
     for k in &r.plan.kept {
         let size = k.file.size_label();
         let stale = if k.stale_copy_of_from {
-            "  (unchanged copy of the old base: consider deleting)"
+            "  (kept with --keep-stale: unchanged copy of the old base)"
         } else {
             ""
         };
@@ -244,7 +267,7 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
     }
     if let Some(e) = &r.old_base_error {
         out.push_str(&format!(
-            "\nCould not fetch the old base ({e}); unchanged copies of it are not flagged.\n"
+            "\nCould not fetch the old base ({e}): unchanged copies of it can't be identified, so any are kept among the overrides above.\n"
         ));
     }
     out.push_str(&format!(
@@ -506,6 +529,7 @@ mod tests {
             branch: Some("chore/pipeline-base-0-26-0".into()),
             plan: pipeline::bump::BumpPlan {
                 deleted: vec!["scripts/a.sh".into()],
+                deleted_stale: vec!["scripts/c.sh".into()],
                 kept: vec![pipeline::bump::KeptOverride {
                     file: Override {
                         path: "scripts/b.sh".into(),
@@ -538,6 +562,13 @@ mod tests {
             release_notes: vec![],
             release_notes_error: None,
             old_base_error: None,
+            keep_stale: true,
+            github_mentions: vec![pipeline::bump::GithubMention {
+                deleted: ".conductor/scripts/c.sh".into(),
+                file: ".github/workflows/ci.yml".into(),
+                line: 12,
+                text: "run: .conductor/scripts/c.sh".into(),
+            }],
             commit: None,
             pr_url: Some("https://github.com/o/r/pull/1".into()),
             stopped: None,
@@ -607,7 +638,23 @@ mod tests {
         assert!(text.contains("pipeline base 0.25.0 -> 0.26.0"), "{text}");
         assert!(text.contains("Deleted (1)"), "{text}");
         assert!(
-            text.contains("scripts/b.sh  +3 -1  (unchanged copy"),
+            text.contains("scripts/b.sh  +3 -1  (kept with --keep-stale"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Deleted: unchanged copies of 0.25.0 (1):\n  scripts/c.sh\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("restore one if something outside conductor"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Warning: deleted files named under .github/"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  .github/workflows/ci.yml:12: run: .conductor/scripts/c.sh\n"),
             "{text}"
         );
         assert!(text.contains("smoke review-pr: pass, run R1"), "{text}");
