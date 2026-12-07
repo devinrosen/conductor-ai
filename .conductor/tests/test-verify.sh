@@ -669,6 +669,84 @@ assert_eq "none" "$(smoke_status)" "smokes status"
 assert_eq "none" "$(check_status)" "pipeline script tests status"
 has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 
+# --- [path_crates] (#3607) --------------------------------------------------------
+# A copy of conductor-ai's config plus its [path_crates] table; the shared
+# CONDUCTOR_AI_CONFIG stays without it, so the cases above keep their selection.
+CONDUCTOR_AI_PATH_CONFIG="${CONDUCTOR_AI_CONFIG}
+
+[path_crates]
+\".conductor/\" = [\"conductor-core\", \"conductor-cli\"]
+\"pipeline/\"   = [\"conductor-core\", \"conductor-cli\"]"
+
+case_begin "path_crates: a verify.wf-only change runs conductor-core's and conductor-cli's nextest"
+REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/verify.wf "workflow verify {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p conductor-core --no-fail-fast --no-tests=pass --features test-helpers" || fail "no core nextest: $(cat "$STUB_DIR/calls")"
+has_call "nextest run -p conductor-cli --no-fail-fast --no-tests=pass" || fail "no cli nextest: $(cat "$STUB_DIR/calls")"
+has_call "clippy -p conductor-core --all-targets -- -D warnings" || fail "no core clippy"
+has_call "clippy -p conductor-cli --all-targets -- -D warnings" || fail "no cli clippy"
+if grep -qE 'nextest run -p conductor-(tui|web)|clippy -p conductor-(tui|web)' "$STUB_DIR/calls"; then fail "tui or web was checked: $(cat "$STUB_DIR/calls")"; fi
+assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 1'
+assert_eq "pass" "$(smoke_status)" "smokes status"
+unset REPO_CONFIG
+
+case_begin "path_crates: a pipeline/-only change runs the mapped crates and no validate"
+REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
+new_repo "$PASSING"
+commit_file "$repo" pipeline/README.md "docs" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+has_call "nextest run -p conductor-core --no-fail-fast --no-tests=pass --features test-helpers" || fail "no core nextest: $(cat "$STUB_DIR/calls")"
+has_call "nextest run -p conductor-cli --no-fail-fast --no-tests=pass" || fail "no cli nextest"
+assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 0'
+unset REPO_CONFIG
+
+case_begin "path_crates: a tui Rust change plus a .conductor/ change checks tui, core and cli"
+REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
+new_repo "$PASSING"
+commit_file "$repo" conductor-tui/src/lib.rs "pub fn t() {}" change
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest")) | .name] == ["cargo nextest -p conductor-core", "cargo nextest -p conductor-cli", "cargo nextest -p conductor-tui"]'
+unset REPO_CONFIG
+
+case_begin "path_crates: a path outside every key still skips the checks"
+REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
+new_repo "$PASSING"
+commit_file "$repo" docs/x.md "docs" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_context_contains "checks skipped"
+unset REPO_CONFIG
+
+case_begin "path_crates: a mapped crate that is not checked fails as a config error"
+REPO_CONFIG='crates = ["conductor-core"]
+
+[path_crates]
+"pipeline/" = ["conductor-cli"]'
+new_repo "$PASSING"
+commit_file "$repo" pipeline/README.md "docs" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_context_contains "not a checked crate"
+unset REPO_CONFIG
+
+case_begin "path_crates: no table, a .conductor/-only change runs no nextest"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/verify.wf "workflow verify {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+if grep -qF -- nextest "$STUB_DIR/calls"; then fail "nextest ran without the table: $(cat "$STUB_DIR/calls")"; fi
+assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 1'
+commit_file "$repo" docs/x.md "docs" docs
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 0'
+
 case_begin "config: only the configured crates are checked, mapped by directory"
 REPO_CONFIG='crates = ["beta"]'
 new_repo "$PASSING"

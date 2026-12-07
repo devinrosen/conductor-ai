@@ -246,6 +246,9 @@ core = ["test-helpers"]
 
 [smoke_inputs]                  # extra --input k=v per workflow for the dry-run smokes
 analyze-ux = ["repo=my-repo"]
+
+[path_crates]                   # default: empty. A change under a path runs these crates' tests too
+".conductor/" = ["core", "cli"] # the key is a quoted, repo-relative directory or file
 ```
 
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
@@ -258,7 +261,22 @@ isn't a member is an error). If `cargo metadata` fails, a configured `crates` li
 to directory = name with a warning, and with no list verify fails closed. conductor-ai's
 `verify.toml` reproduces its own behaviour: four crates without `conductor-desktop`,
 `conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
-and the `conductor-web` frontend build.
+the `conductor-web` frontend build, and the `.conductor/` and `pipeline/` path mappings.
+
+`[path_crates]` covers tests that read repo files outside any crate. conductor-ai's
+`replaceable_verify.rs` loads the real `.conductor/workflows/verify.wf`, and a PR that changed
+only that file passed verify and failed CI (#3604), because verify runs a crate's tests only
+when a file inside the crate changes. A key is a path relative to the repo root and must be
+quoted; it matches that path or anything under it (`".conductor/"` and `".conductor"` are the
+same, and neither matches `.conductorx/`), and it may name one file. When a changed file matches,
+verify adds the listed crates to its per-crate set, so they get nextest (with their `[features]`),
+the flaky rerun and clippy as for a Rust change, and the diff no longer skips the checks.
+analyze-lint adds them to its scoped clippy runs; when no crate changed it still lints the whole
+workspace. Every crate listed must be a checked crate: a non-member, or a member that `crates`
+leaves out, is an error naming the file and the crate. The cost is those crates' tests on every
+matching change. conductor-ai maps `.conductor/` and `pipeline/` to `conductor-core` and
+`conductor-cli`, which adds about 1–3 minutes to a `.conductor/`-only PR. Without the table,
+crate selection is unchanged.
 
 A change to `verify.toml` or `pipeline.toml` counts as a pipeline change (#3578), because either
 can change how validate and the smokes run: `detect-workflow-changes.sh` reports
@@ -268,7 +286,7 @@ runs `conductor workflow validate`. Neither change runs smokes; those follow cha
 
 The file is a strict TOML subset parsed in awk, because the scripts run on macOS's bash 3.2
 with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line,
-and the three tables above, with bare or quoted keys. A multi-line array, an inline table, a
+and the four tables above, with bare or quoted keys. A multi-line array, an inline table, a
 dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
 and line; it is never ignored. A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, makes validate-workflows report one blocking finding,

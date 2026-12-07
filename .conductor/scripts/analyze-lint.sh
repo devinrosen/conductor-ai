@@ -3,7 +3,8 @@
 # when no crate changed), fmt, and `workflow validate` of each changed .wf file. The
 # crates, the conductor command and the pre-build (conductor-ai's frontend build) come
 # from .conductor/verify.toml (lib-verify-config.sh, #3569); a config error emits
-# has_lint_errors.
+# has_lint_errors. A changed file under a [path_crates] path adds the crates it lists to
+# the per-crate clippy runs (#3607).
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -73,12 +74,23 @@ else
 fi
 
 CHANGED_CRATES=""
+CHANGED_FILES=$(git diff --name-only "$DIFF_TARGET")
 while IFS= read -r changed_file; do
   [ -n "$changed_file" ] || continue
   crate_of=$(vc_crate_of "$changed_file")
   [ -n "$crate_of" ] && CHANGED_CRATES="${CHANGED_CRATES}${crate_of}"$'\n'
-done < <(git diff --name-only "$DIFF_TARGET")
-CHANGED_CRATES=$(printf '%s' "$CHANGED_CRATES" | sort -u)
+done <<< "$CHANGED_FILES"
+# [path_crates] (#3607): when clippy is already scoped by crate, a changed file under a
+# mapped path adds the listed crates. With no crate changed the workspace fallback below
+# already covers every crate, so the table never narrows the lint scope.
+if [ -n "$CHANGED_CRATES" ] && [ -n "$VC_PATH_CRATES" ]; then
+  while IFS= read -r changed_file; do
+    [ -n "$changed_file" ] || continue
+    mapped=$(vc_path_crates_of "$changed_file")
+    [ -n "$mapped" ] && CHANGED_CRATES="${CHANGED_CRATES}"$'\n'"${mapped}"
+  done <<< "$CHANGED_FILES"
+fi
+CHANGED_CRATES=$(printf '%s' "$CHANGED_CRATES" | sed '/^$/d' | sort -u)
 
 if [ -z "$CHANGED_CRATES" ]; then
   # No crate-level changes detected — fall back to full workspace (matches CI)

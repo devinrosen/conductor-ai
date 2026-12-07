@@ -7,7 +7,9 @@
 #   cargo clippy -p <crate> --all-targets [<clippy_args>] -- -D warnings
 #   cargo fmt --all --check
 # A root Cargo.toml or Cargo.lock change checks every crate. Only .rs files,
-# Cargo.toml, Cargo.lock and build.rs count as Rust changes. A change under
+# Cargo.toml, Cargo.lock and build.rs count as Rust changes, and so does a change under a
+# [path_crates] path of verify.toml, which selects the crates it lists (#3607: tests that
+# read .conductor/ or pipeline/). A change under
 # .conductor/ (any file, including verify.toml and pipeline.toml, #3578) or the
 # configured templates directory also runs
 #   <conductor> workflow validate --all [--templates]
@@ -26,7 +28,7 @@
 # <templates>/*.wft template also runs the dry-run smokes CLAUDE.md
 # requires, through smoke-workflows.sh (#3453): `conductor workflow validate --dry-run`
 # of each changed workflow and of each workflow that calls one, directly or through others. Anything else (.md,
-# frontend files) skips the checks.
+# frontend files) that no [path_crates] key maps skips the checks.
 #
 # The branch build must not migrate the real conductor database (#3469): the static
 # validate opens the database read-only and never migrates it (#3470), so it needs
@@ -230,16 +232,26 @@ else
   if printf '%s\n' "${all_changed}" | grep -qE '^\.conductor/(scripts|tests)/'; then
     script_tests=1
   fi
-  if [ -z "${rust_files}" ] && [ "${validate_pipeline}" -eq 0 ]; then
+  # [path_crates] (#3607): a changed file under a mapped path selects the listed crates.
+  path_crate_hits=""
+  if [ -n "${VC_PATH_CRATES}" ]; then
+    while IFS= read -r f; do
+      [ -n "${f}" ] || continue
+      path_crate_hits="${path_crate_hits}
+$(vc_path_crates_of "${f}")"
+    done <<< "${all_changed}"
+    path_crate_hits=$(printf '%s\n' "${path_crate_hits}" | sed '/^$/d' | sort -u)
+  fi
+  if [ -z "${rust_files}" ] && [ "${validate_pipeline}" -eq 0 ] && [ -z "${path_crate_hits}" ]; then
     emit '[]' "PASS: no Rust or pipeline changes; checks skipped." true
     exit 0
   fi
-  if [ -z "${rust_files}" ]; then
-    : # pipeline files only: build conductor and validate, no per-crate checks
-  elif printf '%s\n' "${rust_files}" | grep -qE '^Cargo\.(toml|lock)$'; then
+  if [ -n "${rust_files}" ] && printf '%s\n' "${rust_files}" | grep -qE '^Cargo\.(toml|lock)$'; then
     crates=(${all_crates[@]+"${all_crates[@]}"})
+  elif [ -z "${rust_files}" ] && [ -z "${path_crate_hits}" ]; then
+    : # pipeline files only: build conductor and validate, no per-crate checks
   else
-    changed_crates=""
+    changed_crates="${path_crate_hits}"
     while IFS= read -r f; do
       [ -n "${f}" ] || continue
       changed_crates="${changed_crates}

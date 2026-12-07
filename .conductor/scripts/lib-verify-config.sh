@@ -33,10 +33,16 @@
 #   [smoke_inputs]                 # extra --input k=v per workflow for the dry-run smokes
 #   analyze-ux = ["repo=my-repo"]
 #
+#   [path_crates]                  # a change under a path outside any crate runs these crates'
+#   ".conductor/" = ["core", "cli"] # checks, as a change inside them would (#3607). The key is a
+#                                  # quoted repo-relative path (a directory, or one file); it
+#                                  # matches that path or anything under it. Each crate must be
+#                                  # a checked crate (see `crates`)
+#
 # The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
 # python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
 # escapes, or 'literal' strings), `key = ["a", "b"]` (a single-line array of strings), and
-# the three tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
+# the four tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
 # (an unknown key or table, a multi-line array, an unquoted value, a duplicate key) is an
 # error naming the file and line: vc_load returns 1 with VC_ERROR set, and each script
 # reports it as a failure instead of silently using a default.
@@ -50,6 +56,8 @@
 #   VC_PREBUILD_COMMAND, VC_PREBUILD_CREATES, VC_PREBUILD_TOOL, VC_PREBUILD_CRATES (newline list)
 #   VC_FEATURES           lines `crate<TAB>feature`; vc_features CRATE prints `--features a,b`
 #   VC_SMOKE_INPUTS       lines `workflow<TAB>k=v`; vc_smoke_inputs WORKFLOW prints the k=v lines
+#   VC_PATH_CRATES        lines `path<TAB>crate` (path without a trailing slash);
+#                         vc_path_crates_of PATH prints the crates mapped to PATH
 # vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo) then sets
 #   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a
 #                         root package), in `crates` order or cargo's order
@@ -61,7 +69,7 @@ _VC_TAB=$'\t'
 # _vc_parse FILE — print one record per value, fields separated by US:
 #   V US table US key US element     (an empty array prints `E US table US key`)
 #   ERR US line US message           (and stop)
-# table is `top`, `prebuild`, `features` or `smoke_inputs`.
+# table is `top`, `prebuild`, `features`, `smoke_inputs` or `path_crates`.
 _vc_parse() {
   awk '
     function err(msg) { printf "ERR\037%d\037%s\n", NR, msg; bad = 1 }
@@ -95,7 +103,7 @@ _vc_parse() {
         if (key == "crates") return "array"
         return ""
       }
-      return "array"   # features and smoke_inputs: any key, array of strings
+      return "array"   # features, smoke_inputs and path_crates: any key, array of strings
     }
     BEGIN { table = "top" }
     {
@@ -105,7 +113,7 @@ _vc_parse() {
       if (substr(line, 1, 1) == "[") {
         if (line !~ /^\[[A-Za-z_]+\][ \t]*(#.*)?$/) { err("malformed table header (arrays of tables and dotted tables are not supported)"); next }
         t = line; sub(/^\[/, "", t); sub(/\].*$/, "", t)
-        if (t != "prebuild" && t != "features" && t != "smoke_inputs") { err("unknown table [" t "]"); next }
+        if (t != "prebuild" && t != "features" && t != "smoke_inputs" && t != "path_crates") { err("unknown table [" t "]"); next }
         if (t in seen_table) { err("duplicate table [" t "]"); next }
         seen_table[t] = 1; table = t
         next
@@ -153,8 +161,10 @@ _vc_parse() {
         if (index(v, "\t") || index(v, "\037")) { err("a value contains a tab or control character"); next }
         if (table == "top" && key == "clippy_args" && v == "--") { err("clippy_args takes cargo flags; lint flags after `--` are not supported"); next }
         if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err("smoke_inputs entries must be k=v, got `" v "`"); next }
+        if (table == "path_crates" && v !~ /^[A-Za-z0-9_-]+$/) { err("path_crates entries are crate names (letters, digits, _ and - only), got `" v "`"); next }
         if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err("feature names may use letters, digits and _ / : . - only, got `" v "`"); next }
       }
+      if (table == "path_crates" && (key == "" || key == "/" || substr(key, 1, 1) == "/")) { err("path_crates keys are paths relative to the repo root, not empty or absolute"); next }
       if (nelem == 0) printf "E\037%s\037%s\n", table, key
       for (i = 1; i <= nelem; i++) printf "V\037%s\037%s\037%s\n", table, key, elem[i]
     }
@@ -175,6 +185,7 @@ vc_load() {
   VC_PREBUILD_CRATES=""
   VC_FEATURES=""
   VC_SMOKE_INPUTS=""
+  VC_PATH_CRATES=""
   VC_CRATES=""
   _VC_CFG_CRATES=""
   _VC_CFG_CRATES_SET=0
@@ -213,6 +224,7 @@ vc_load() {
           prebuild:crates) have_prebuild=1; VC_PREBUILD_CRATES="${VC_PREBUILD_CRATES:+${VC_PREBUILD_CRATES}${nl}}${c}" ;;
           features:*) VC_FEATURES="${VC_FEATURES:+${VC_FEATURES}${nl}}${b}${_VC_TAB}${c}" ;;
           smoke_inputs:*) VC_SMOKE_INPUTS="${VC_SMOKE_INPUTS:+${VC_SMOKE_INPUTS}${nl}}${b}${_VC_TAB}${c}" ;;
+          path_crates:*) VC_PATH_CRATES="${VC_PATH_CRATES:+${VC_PATH_CRATES}${nl}}${b%/}${_VC_TAB}${c}" ;;
         esac
         ;;
     esac
@@ -279,6 +291,7 @@ vc_resolve_crates() {
     if [ "${metadata_ok}" -eq 0 ]; then
       echo "WARNING: cargo metadata failed; assuming each configured crate's directory is its name (a crate whose directory differs from its name will not match its changed files): $(printf '%s' "${meta}" | tail -n 3)" >&2
     fi
+    _vc_check_path_crates || return 1
     return 0
   fi
 
@@ -287,6 +300,24 @@ vc_resolve_crates() {
     return 1
   fi
   VC_CRATES="${members}"
+  _vc_check_path_crates || return 1
+  return 0
+}
+
+# _vc_check_path_crates — fail (VC_ERROR set, VC_CRATES cleared) when a [path_crates] crate
+# is not one of the resolved, checked crates: a non-member, or a member `crates` leaves out.
+_vc_check_path_crates() {
+  local path crate names
+  [ -n "${VC_PATH_CRATES}" ] || return 0
+  names=$(vc_crate_names)
+  while IFS="${_VC_TAB}" read -r path crate; do
+    [ -n "${path}" ] || continue
+    if ! printf '%s\n' "${names}" | grep -qxF -- "${crate}"; then
+      VC_ERROR="${VC_CONFIG_FILE}: [path_crates] \"${path}\" lists \`${crate}\`, which is not a checked crate (checked: $(printf '%s' "${names}" | paste -sd' ' -))"
+      VC_CRATES=""
+      return 1
+    fi
+  done <<< "${VC_PATH_CRATES}"
   return 0
 }
 
@@ -322,6 +353,20 @@ vc_crate_of() {
     fi
   done <<< "${VC_CRATES}"
   printf '%s' "${best}"
+}
+
+# vc_path_crates_of PATH — print, one per line, the crates mapped by every [path_crates]
+# key that equals PATH or is a directory prefix of it (`.conductor` matches
+# `.conductor/x`, not `.conductorx/x`).
+vc_path_crates_of() {
+  local path="$1" key crate
+  [ -n "${VC_PATH_CRATES}" ] || return 0
+  while IFS="${_VC_TAB}" read -r key crate; do
+    [ -n "${key}" ] || continue
+    case "${path}" in
+      "${key}"|"${key}"/*) printf '%s\n' "${crate}" ;;
+    esac
+  done <<< "${VC_PATH_CRATES}"
 }
 
 # vc_features CRATE — print `--features a,b` for the crate, or nothing.
