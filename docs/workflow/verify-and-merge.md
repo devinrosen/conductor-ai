@@ -51,7 +51,9 @@ The squash commit's body comes from the PR's `## Summary`, which `pr-body.sh` wr
 
 ## Refusals
 
-Each is one line, which becomes the step error:
+A refusal leaves the PR open on purpose, so it is recorded as **stopped**, not failed (#3611). The scripts write `conductor-stop: not merged: <reason>` as their last stderr line (the `refuse` helper), and conductor shows the run as `stopped` with `not merged: <reason>`: `outcome: stopped` and `stop_reason` in `conductor workflow wait --json` and the MCP wait, list and get tools, a "stopped" badge in the TUI and web run lists, and a "Workflow Stopped" notification (`workflow_run.stopped`). Rejecting the `human_review` gate also shows as stopped (`rejected at human_review: <feedback>`). The stored status is still `failed`, so resume and the exit code (1) are unchanged. A real error stays **failed**: a gh or git call that could not read, fetch or post, an invalid input, a missing `.conductor/verify-recipe.md`, an unreadable verification report, a failed push or merge, a script crash and a usage-limit failure. Those scripts use the `fail` helper, which writes no marker. The marker must stay the last stderr line, so nothing may print after `refuse`.
+
+Each refusal is one line, which becomes the step error:
 
 - no open PR for the branch, or the PR is a draft
 - a `release/*` PR into the default branch (those are rebase-merged by hand, then `scripts/release/finish.sh`)

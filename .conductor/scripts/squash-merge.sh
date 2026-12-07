@@ -25,20 +25,26 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
 
-refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
+# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
+# line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
+# flatten their message to one line, so embedded command output can neither push the marker off
+# the last line nor put a line of its own that starts with it.
+refuse() { printf 'conductor-stop: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+# An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || refuse "no valid PR number"
-[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || refuse "no valid head SHA"
+[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
+[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 for v in BASE_BRANCH LINKED_ISSUES DRY_RUN; do
   case "${!v:-}" in *"{{"*) eval "${v}=''" ;; esac
 done
 ISSUES="${LINKED_ISSUES:-}"
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
-  || refuse "could not resolve the repository"
+  || fail "could not resolve the repository"
 
 PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json title,body,state,headRefOid,baseRefName,commits) \
-  || refuse "could not read PR #${PR_NUMBER}"
+  || fail "could not read PR #${PR_NUMBER}"
 
 # A resume after gh pr merge succeeded finds the PR MERGED at the verified head: skip
 # the merge and go on to the issue closing.
@@ -110,11 +116,11 @@ fi
 if [ -z "${ALREADY_MERGED}" ]; then
   gh_retry gh pr merge "${PR_NUMBER}" --repo "${OWNER_REPO}" --squash --match-head-commit "${HEAD_SHA}" \
     --subject "${SUBJECT}" --body-file "${BODY_FILE}" >/dev/null \
-    || refuse "gh pr merge failed for PR #${PR_NUMBER}"
+    || fail "gh pr merge failed for PR #${PR_NUMBER}"
 fi
 
-MERGED=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json state,mergeCommit) || refuse "could not re-read PR #${PR_NUMBER}"
-[ "$(echo "${MERGED}" | jq -r '.state')" = "MERGED" ] || refuse "PR #${PR_NUMBER} is not MERGED after gh pr merge"
+MERGED=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json state,mergeCommit) || fail "could not re-read PR #${PR_NUMBER}"
+[ "$(echo "${MERGED}" | jq -r '.state')" = "MERGED" ] || fail "PR #${PR_NUMBER} is not MERGED after gh pr merge"
 MERGE_SHA=$(echo "${MERGED}" | jq -r '.mergeCommit.oid // ""')
 
 # A merge into the default branch closes linked issues; one into a release branch

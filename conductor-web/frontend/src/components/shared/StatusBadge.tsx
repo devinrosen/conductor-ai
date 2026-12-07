@@ -10,13 +10,23 @@ const colors: Record<string, string> = {
   running: "bg-yellow-100 text-yellow-800",
   waiting_for_feedback: "bg-yellow-100 text-yellow-800",
   idle: "bg-sky-100 text-sky-800",
+  stopped: "bg-amber-100 text-amber-800",
 };
 
-export function StatusBadge({ status }: { status: string }) {
-  const color = colors[status] ?? "bg-gray-100 text-gray-600";
+/**
+ * A failed workflow run that stopped on purpose (`stopReason` set) shows as "stopped",
+ * with the reason as a tooltip, so it doesn't look like a crash.
+ */
+export function StatusBadge({ status, stopReason }: { status: string; stopReason?: string | null }) {
+  const stopped = status === "failed" && !!stopReason;
+  const label = stopped ? "stopped" : status;
+  const color = colors[label] ?? "bg-gray-100 text-gray-600";
   return (
-    <span className={`inline-block px-2 py-0.5 text-xs font-medium rounded-full ${color}`}>
-      {status}
+    <span
+      className={`inline-block px-2 py-0.5 text-xs font-medium rounded-full ${color}`}
+      title={stopped ? (stopReason ?? undefined) : undefined}
+    >
+      {label}
     </span>
   );
 }

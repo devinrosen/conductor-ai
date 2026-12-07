@@ -17,6 +17,7 @@ flowchart TD
     subgraph WF["workflow_run domain"]
         WRC["workflow_run.completed"]
         WRF["workflow_run.failed"]
+        WRS["workflow_run.stopped"]
         WRO["workflow_run.orphan_resumed"]
         WRR["workflow_run.reaped"]
         WCS["workflow_run.cost_spike"]
@@ -53,6 +54,8 @@ flowchart TD
 ```
 
 The `EVENTS` registry in `conductor-core/src/notify/catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. The hook × event matrix UI uses the non-threshold events; `workflow_run.cost_spike`, `workflow_run.duration_spike`, and `gate.pending_too_long` require threshold filter fields and are excluded from it.
+
+A failed run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.failed` (#3611): a script that wrote a final `conductor-stop: <reason>` stderr line, or a gate a person rejected. It is gated by the same failure setting, but a hook that lists only `workflow_run.failed` doesn't see it; list `workflow_run.stopped` too, or use `workflow_run.*`.
 
 ---
 
@@ -329,6 +332,24 @@ A workflow run failed. (supports `:root`)
 | `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
 | `RUNKON_NOTIFY_FIELD_CAUSE` | no | Nested failing step, e.g. `workflow:review-pr › submit-review: exited 1`; set only when one was found |
 | `RUNKON_NOTIFY_FIELD_ERROR` | no | Error message, ending with ` — cause: <cause>` when a cause was found; set only when there is an error or cause |
+
+#### `workflow_run.stopped`
+
+A workflow run stopped on purpose (a script's refusal or a rejected gate), with its reason. (supports `:root`)
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | Workflow run ID |
+| `RUNKON_NOTIFY_FIELD_WORKFLOW_NAME` | yes | Workflow name |
+| `RUNKON_NOTIFY_FIELD_PARENT_WORKFLOW_RUN_ID` | yes | Parent workflow run ID; empty for root runs |
+| `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
+| `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
+| `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
+| `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+| `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
+| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the run stopped, e.g. `not merged: required check failing: Test` or `rejected at confirm: <feedback>` |
 
 #### `workflow_run.reaped`
 

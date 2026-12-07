@@ -143,7 +143,7 @@ export function WorkflowSidebar({ repoId, worktreeId, ticketId }: WorkflowSideba
                   >
                     {run.workflow_name}
                   </Link>
-                  <StatusBadge status={run.status} />
+                  <StatusBadge status={run.status} stopReason={run.stop_reason} />
                 </div>
                 <div className="flex items-center justify-between mt-0.5">
                   <span className="text-[10px] text-gray-600">

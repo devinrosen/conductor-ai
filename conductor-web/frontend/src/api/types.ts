@@ -241,6 +241,8 @@ export interface WorkflowRun {
   worktree_id: string | null;
   parent_run_id: string;
   status: "pending" | "running" | "completed" | "failed" | "cancelled" | "waiting";
+  /** Set on a failed run that stopped on purpose (a refusal or a rejected gate). */
+  stop_reason?: string | null;
   dry_run: boolean;
   trigger: string;
   started_at: string;

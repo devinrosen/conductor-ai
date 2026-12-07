@@ -24,12 +24,18 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
 
-refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
+# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
+# line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
+# flatten their message to one line, so embedded command output can neither push the marker off
+# the last line nor put a line of its own that starts with it.
+refuse() { printf 'conductor-stop: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+# An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || refuse "no valid PR number"
-[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || refuse "no valid head SHA"
+[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
+[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 case "${BASE_BRANCH:-}" in *"{{"*) BASE_BRANCH='' ;; esac
-[ -n "${BASE_BRANCH:-}" ] || refuse "no base branch"
+[ -n "${BASE_BRANCH:-}" ] || fail "no base branch"
 
 emit() { # MARKER CONTEXT [JSON-EXTRA]
   local extra="${3:-}"
@@ -39,9 +45,9 @@ emit() { # MARKER CONTEXT [JSON-EXTRA]
 }
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
-  || refuse "could not resolve the repository"
+  || fail "could not resolve the repository"
 PR=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json body,createdAt) \
-  || refuse "could not read PR #${PR_NUMBER}"
+  || fail "could not read PR #${PR_NUMBER}"
 BODY=$(echo "${PR}" | jq -r '.body // ""' | tr -d '\r')
 CREATED=$(echo "${PR}" | jq -r '.createdAt // ""')
 
@@ -59,28 +65,28 @@ MARKER=$(printf '%s\n' "${BODY}" \
 
 git fetch origin "${BASE_BRANCH}" --quiet 2>/dev/null || true
 git rev-parse --verify --quiet "origin/${BASE_BRANCH}" >/dev/null \
-  || refuse "origin/${BASE_BRANCH} is not in this checkout"
+  || fail "origin/${BASE_BRANCH} is not in this checkout"
 
 COMMITS=""   # "<short sha> <subject>" lines, oldest first
 if [ -n "${MARKER}" ]; then
   if git rev-parse --verify --quiet "${MARKER}^{commit}" >/dev/null \
      && git merge-base --is-ancestor "${MARKER}" HEAD 2>/dev/null; then
     COMMITS=$(git log --reverse --no-merges --format='%h %s' "${MARKER}..HEAD" --not "origin/${BASE_BRANCH}") \
-      || refuse "could not list the commits since ${MARKER:0:7}"
+      || fail "could not list the commits since ${MARKER:0:7}"
     CURRENT_WHY="the head is still the commit the Summary describes (${MARKER:0:7})"
   else
     COMMITS=$(git log --reverse --no-merges --format='%h %s' "origin/${BASE_BRANCH}..HEAD") \
-      || refuse "could not list the commits on the branch"
+      || fail "could not list the commits on the branch"
     [ -n "${COMMITS}" ] || COMMITS="(the branch was rebased; no commits to list)"
     CURRENT_WHY=""
   fi
 else
-  [ -n "${CREATED}" ] || refuse "PR #${PR_NUMBER} has no createdAt"
+  [ -n "${CREATED}" ] || fail "PR #${PR_NUMBER} has no createdAt"
   # Not --since: git stops at the first older commit. Compare in epoch seconds.
   CREATED_EPOCH=$(jq -rn --arg t "${CREATED}" '$t | fromdateiso8601') \
-    || refuse "unreadable createdAt: ${CREATED}"
+    || fail "unreadable createdAt: ${CREATED}"
   LOG=$(git log --reverse --no-merges --format='%ct %h %s' "origin/${BASE_BRANCH}..HEAD") \
-    || refuse "could not list the commits on the branch"
+    || fail "could not list the commits on the branch"
   COMMITS=$(printf '%s\n' "${LOG}" | awk -v c="${CREATED_EPOCH}" 'NF && $1 > c { $1 = ""; sub(/^ /, ""); print }')
   CURRENT_WHY="no commit came after the PR opened"
 fi

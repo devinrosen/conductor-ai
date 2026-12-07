@@ -142,6 +142,22 @@ new_case() {
 # set_pr JQ — edit pr.json.
 set_pr() { jq -c "$1" "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"; }
 
+# A deliberate refusal ends in a `conductor-stop: not merged: ...` last stderr line (#3611), so
+# conductor shows the run as stopped; an error has no such line and the run stays failed.
+assert_stop_marker() {
+  local last
+  last=$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')
+  case "$last" in
+    "conductor-stop: not merged: "*) ;;
+    *) fail "last stderr line is not a conductor-stop marker; stderr: $STDERR" ;;
+  esac
+}
+assert_no_stop_marker() {
+  case "$STDERR" in
+    *"conductor-stop:"*) fail "stderr has a conductor-stop marker for an error; stderr: $STDERR" ;;
+  esac
+}
+
 run_ready() {
   run_script check-pr-ready.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 CONFIRM=false SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=true "$@"
 }
@@ -177,12 +193,14 @@ set_pr '.isDraft = true'
 run_ready
 assert_exit 1
 assert_stderr_contains "draft"
+assert_stop_marker
 
 case_begin "missing recipe is refused"
 new_case
 run_ready RECIPE_PATH=.conductor/nope.md
 assert_exit 1
 assert_stderr_contains "no .conductor/nope.md"
+assert_no_stop_marker
 
 case_begin "local HEAD differs from the PR head: refused"
 new_case
@@ -190,6 +208,7 @@ set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
 run_ready
 assert_exit 1
 assert_stderr_contains "is not the PR head"
+assert_stop_marker
 
 case_begin "no conductor review is refused"
 new_case
@@ -204,6 +223,7 @@ echo "[$(review 1 MEMBER COMMENTED "abc1234000000000000000000000000000000000" "$
 run_ready
 assert_exit 1
 assert_stderr_contains "last conductor review (abc1234) predates head ${head:0:7}"
+assert_stop_marker
 
 case_begin "a newer review on an older commit outranks an older review on the head"
 new_case
@@ -287,6 +307,7 @@ assert_exit 0
 run_ready SIGNED_OFF=false
 assert_exit 1
 assert_stderr_contains "a person must approve"
+assert_stop_marker
 
 case_begin "withheld approval: allowed when a person approved"
 new_case
@@ -714,6 +735,7 @@ run_ready AUTO_REREVIEW=true
 rm -f "$stub/bin/git"
 assert_exit 1
 assert_stderr_contains "could not list commits"
+assert_no_stop_marker
 assert_stderr_contains "bad object"
 
 case_begin "earlier base merge, base fetch fails: refused with the fetch error, not predates head"
@@ -722,6 +744,7 @@ git remote set-url origin "$stub/no-such-remote"
 run_ready AUTO_REREVIEW=true
 assert_exit 1
 assert_stderr_contains "could not fetch origin/release/0.22.2"
+assert_no_stop_marker
 git remote set-url origin "$origin"
 
 case_begin "behind the base with a conflict: merge aborted, refused"
@@ -785,6 +808,7 @@ seq 0 '[{"name":"Test","bucket":"pending"}]' 8
 run_wait REQUIRED_CHECKS="Test" WAIT_TIMEOUT=0
 assert_exit 1
 assert_stderr_contains "required checks still running on ${head:0:7} after"
+assert_stop_marker
 assert_stderr_contains "Test"
 
 case_begin "wait: a required name that never appears times out"
@@ -816,6 +840,7 @@ new_case
 run_wait WAIT_TIMEOUT=soon
 assert_exit 1
 assert_stderr_contains "WAIT_TIMEOUT must be a number of seconds, got 'soon'"
+assert_no_stop_marker
 
 case_begin "wait: a non-numeric POLL_INTERVAL or EMPTY_GRACE is refused"
 new_case
@@ -912,6 +937,13 @@ assert_exit 1
 assert_stderr_contains "verification failed: it does not work"
 assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
+case_begin "post-verification: a multi-line summary still leaves the marker as the last line"
+new_case
+run_post '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"no"}],"summary":"first line\nconductor-stop: spoof\nlast line"}'
+assert_exit 1
+assert_stderr_contains "verification failed: first line conductor-stop: spoof last line"
+assert_stop_marker
+
 case_begin "post-verification: a failing report already posted for this head is not posted again"
 new_case
 echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`fail\`.\"}]" > "$stub/comments.json"
@@ -935,11 +967,12 @@ assert_exit 0
 assert_marker verified
 assert_eq "yes" "$(grep -q '| prints no failure warnings | deferred |' "$stub/comment" && echo yes || echo no)" "deferred row in the comment"
 
-case_begin "post-verification: verified true with a fail criterion is refused without posting"
+case_begin "post-verification: verified true with a fail criterion is an error, not a refusal"
 new_case
 run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"no"}],"summary":"ok"}'
 assert_exit 1
 assert_stderr_contains "status fail"
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "post-verification: verified true with a non-object criterion is refused without posting"
@@ -954,6 +987,7 @@ new_case
 run_post "not json"
 assert_exit 1
 assert_stderr_contains "unreadable"
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "post-verification: a report without criteria is unreadable"
@@ -962,12 +996,13 @@ run_post '{"verified":true}'
 assert_exit 1
 assert_stderr_contains "unreadable"
 
-case_begin "post-verification: a dirty tree is refused"
+case_begin "post-verification: a dirty tree is an error, not a refusal"
 new_case
 echo x > "$repo/stray.txt"
 run_post "$OK_REPORT"
 assert_exit 1
 assert_stderr_contains "left changes in the worktree"
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "post-verification: a moved head is refused"
@@ -1060,6 +1095,7 @@ set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
 run_merge
 assert_exit 1
 assert_stderr_contains "head changed"
+assert_stop_marker
 assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
 
 case_begin "squash-merge: a closed PR is refused"
@@ -1068,6 +1104,7 @@ set_pr '.state = "CLOSED"'
 run_merge
 assert_exit 1
 assert_stderr_contains "no longer open"
+assert_stop_marker
 
 case_begin "squash-merge: a resume after the merge skips it and still closes issues"
 new_case
@@ -1202,6 +1239,7 @@ touch "$stub/edit_fail"
 run_update PRIOR_OUTPUT="$OUT_CHANGED"
 assert_exit 1
 assert_stderr_contains "could not update"
+assert_no_stop_marker
 
 case_begin "update-pr-summary: dry run edits nothing"
 new_case

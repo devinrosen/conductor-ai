@@ -416,6 +416,7 @@ pub fn failed_step_message(conn: &rusqlite::Connection, run_id: &str) -> Option<
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .filter(|l| !(l.starts_with("Script ") && l.contains(" exited with code ")))
+        .map(|l| l.strip_prefix(crate::workflow::STOP_MARKER).unwrap_or(l))
         .collect();
     (!lines.is_empty()).then(|| lines.join("; "))
 }
