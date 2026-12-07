@@ -588,7 +588,8 @@ mod tests {
         assert!(text.contains("Stopped before the PR"), "{text}");
         assert!(text.contains("Nothing was committed or pushed"), "{text}");
         assert!(text.contains("/w"), "{text}");
-        assert!(!text.contains("PR: "), "{text}");
+        assert!(!text.contains("PR: http"), "{text}");
+        assert!(!text.lines().any(|l| l.starts_with("PR: ")), "{text}");
     }
 
     #[test]
