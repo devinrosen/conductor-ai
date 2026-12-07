@@ -795,8 +795,93 @@ pub struct WorktreeBump<'a> {
     pub keep_stale: bool,
 }
 
+/// Files under `.conductor/` that the branch already deletes relative to its fork point on
+/// the base branch, sorted like `plan_bump` sorts them: `(deleted, deleted_stale)`. A stopped
+/// run has deleted them from the worktree, so a re-run's plan can't see them. Each is judged
+/// by its content at the fork point: identical to the new base is `deleted`, an unchanged
+/// copy of the old base is `deleted_stale` (not with `keep_stale`); anything else is a
+/// deletion the person made and isn't a bump deletion. A file restored in the worktree isn't
+/// deleted, so it stays an override. Without a base ref or fork point nothing is added.
+fn earlier_deletions(
+    wt: &Path,
+    base_branch: &str,
+    new: &FetchedBase,
+    old: Option<&FetchedBase>,
+    keep_stale: bool,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let none = || Ok((Vec::new(), Vec::new()));
+    let resolve = |name: &str| -> Option<String> {
+        let out = git_in(wt)
+            .args(["rev-parse", "--verify", "-q", name])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let Some(base_ref) = resolve(&format!("origin/{base_branch}")).or_else(|| resolve(base_branch))
+    else {
+        return none();
+    };
+    let Ok(mb) = check_output(git_in(wt).args(["merge-base", "HEAD", &base_ref])) else {
+        return none();
+    };
+    let mb = String::from_utf8_lossy(&mb.stdout).trim().to_string();
+    let out = check_output(git_in(wt).args([
+        "diff",
+        "--name-only",
+        "-z",
+        "--diff-filter=D",
+        "--no-renames",
+        &mb,
+        "--",
+        ".conductor",
+    ]))?;
+    let new_tree = read_repo_tree(&new.path)?;
+    let old_tree = match old {
+        Some(o) if !keep_stale => Some(read_repo_tree(&o.path)?),
+        _ => None,
+    };
+    let (mut deleted, mut stale) = (Vec::new(), Vec::new());
+    for path in String::from_utf8_lossy(&out.stdout).split('\0') {
+        let Some(rel) = path.strip_prefix(".conductor/") else {
+            continue;
+        };
+        if !rel
+            .split('/')
+            .next()
+            .is_some_and(|d| super::PIPELINE_DIRS.contains(&d))
+        {
+            continue;
+        }
+        let Ok(blob) = check_output(git_in(wt).args(["show", &format!("{mb}:{path}")])) else {
+            continue;
+        };
+        if new_tree.get(rel) == Some(&blob.stdout) {
+            deleted.push(rel.to_string());
+        } else if old_tree
+            .as_ref()
+            .is_some_and(|t| t.get(rel) == Some(&blob.stdout))
+        {
+            stale.push(rel.to_string());
+        }
+    }
+    Ok((deleted, stale))
+}
+
+/// Add `earlier` (see `earlier_deletions`) to the plan's deletions, sorted and deduplicated.
+fn merge_earlier_deletions(plan: &mut BumpPlan, earlier: (Vec<String>, Vec<String>)) {
+    let union = |list: &mut Vec<String>, extra: Vec<String>| {
+        let set: BTreeSet<String> = list.drain(..).chain(extra).collect();
+        list.extend(set);
+    };
+    union(&mut plan.deleted, earlier.0);
+    union(&mut plan.deleted_stale, earlier.1);
+}
+
 /// Steps 3 to 7 inside an existing worktree: fetch the new base, rewrite the pin, delete
-/// identical files, check, and publish when everything passed. A failed check is not an
+/// identical files, check, and publish when everything passed. The plan also lists the
+/// deletions an earlier stopped run already made, relative to the base branch. A failed check is not an
 /// `Err`: the report's `stopped` says why, and nothing was committed or pushed.
 pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<BumpReport> {
     let (new, old, old_base_error) = fetch_bases(deps, ctx.to, ctx.from)?;
@@ -817,8 +902,13 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         )));
     }
 
-    let plan = plan_bump(wt, &new, old.as_ref(), ctx.keep_stale)?;
+    let mut plan = plan_bump(wt, &new, old.as_ref(), ctx.keep_stale)?;
+    // Only this run's deletions are applied: the earlier ones are already gone.
     apply_deletions(wt, &plan.all_deleted())?;
+    merge_earlier_deletions(
+        &mut plan,
+        earlier_deletions(wt, ctx.base_branch, &new, old.as_ref(), ctx.keep_stale)?,
+    );
     let scan = scan_github_for_plan(wt, &plan);
 
     let (release_notes, release_notes_error) = release_notes_for(deps, ctx.from, ctx.to);
@@ -1749,6 +1839,64 @@ mod tests {
         assert_eq!(again.stopped, None);
         assert_eq!(commit_count(&f.wt), 2, "no second commit");
         assert_eq!(c.published.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_rerun_after_a_failed_smoke_reports_the_earlier_deletions() {
+        let clean = fixture();
+        let want = run(&clean, all_pass(), &calls()).unwrap();
+        assert_eq!(want.plan.deleted, ["scripts/a.sh"]);
+        assert_eq!(want.plan.deleted_stale, ["scripts/c.sh"]);
+
+        let f = fixture();
+        let c = calls();
+        let mut failing = all_pass();
+        failing.smokes[0].status = CheckStatus::Fail;
+        failing.smokes[0].error = Some("bad".into());
+        let first = run(&f, failing, &c).unwrap();
+        assert!(first.stopped.is_some());
+        let again = run(&f, all_pass(), &c).unwrap();
+        assert_eq!(again.stopped, None);
+        assert_eq!(again.plan, want.plan);
+        assert_eq!(again.github_mentions, want.github_mentions);
+        assert!(!again.github_mentions.is_empty());
+        let body = &c.published.borrow()[0].body;
+        assert!(body.contains("`.conductor/scripts/a.sh`"), "{body}");
+        assert!(body.contains("`.conductor/scripts/c.sh`"), "{body}");
+    }
+
+    #[test]
+    fn a_committed_rerun_keeps_the_deletion_lists() {
+        let f = fixture();
+        let c = calls();
+        run(&f, all_pass(), &c).unwrap();
+        let again = run(&f, all_pass(), &c).unwrap();
+        assert_eq!(again.plan.deleted, ["scripts/a.sh"]);
+        assert_eq!(again.plan.deleted_stale, ["scripts/c.sh"]);
+    }
+
+    #[test]
+    fn a_file_the_person_deleted_is_not_listed() {
+        let f = fixture();
+        std::fs::remove_file(f.wt.join(".conductor/scripts/b.sh")).unwrap();
+        let r = run(&f, all_pass(), &calls()).unwrap();
+        assert!(!r.plan.deleted.iter().any(|p| p == "scripts/b.sh"));
+        assert!(!r.plan.deleted_stale.iter().any(|p| p == "scripts/b.sh"));
+    }
+
+    #[test]
+    fn a_file_restored_after_a_stop_is_kept_on_the_rerun() {
+        let f = fixture();
+        let c = calls();
+        let mut failing = all_pass();
+        failing.smokes[0].status = CheckStatus::Fail;
+        failing.smokes[0].error = Some("bad".into());
+        run(&f, failing, &c).unwrap();
+        write_fixture(&f.wt, ".conductor/scripts/a.sh", "fixed locally\n");
+        let again = run(&f, all_pass(), &c).unwrap();
+        assert!(!again.plan.deleted.iter().any(|p| p == "scripts/a.sh"));
+        assert!(again.plan.kept.iter().any(|k| k.file.path == "scripts/a.sh"));
+        assert!(f.wt.join(".conductor/scripts/a.sh").exists());
     }
 
     // -- run_bump -----------------------------------------------------------------------
