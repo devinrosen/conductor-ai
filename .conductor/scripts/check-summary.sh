@@ -25,10 +25,12 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
-# line) makes conductor show the run as stopped, with this reason, instead of failed.
-refuse() { echo "conductor-stop: not merged: $*" >&2; exit 1; }
+# line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
+# flatten their message to one line, so embedded command output can neither push the marker off
+# the last line nor put a line of its own that starts with it.
+refuse() { printf 'conductor-stop: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 # An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
-fail() { echo "verify-and-merge: $*" >&2; exit 1; }
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"

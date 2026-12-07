@@ -388,20 +388,11 @@ async fn main() -> Result<()> {
                             .find(|r| r.id == t.run_id)
                             .and_then(|r| r.stop_reason.as_deref())
                     };
-                    let (title, body) = match (t.succeeded, stop_reason) {
-                        (true, _) => (
-                            "Workflow Completed",
-                            format!("Workflow '{}' completed successfully", t.workflow_name),
-                        ),
-                        (false, Some(reason)) => (
-                            "Workflow Stopped",
-                            format!("Workflow '{}' stopped: {reason}", t.workflow_name),
-                        ),
-                        (false, None) => (
-                            "Workflow Failed",
-                            format!("Workflow '{}' failed", t.workflow_name),
-                        ),
-                    };
+                    let (title, body) = conductor_core::notify::workflow_push_text(
+                        t.succeeded,
+                        &t.workflow_name,
+                        stop_reason,
+                    );
                     wf_push_payloads.push(PushPayload {
                         title: title.to_string(),
                         body,

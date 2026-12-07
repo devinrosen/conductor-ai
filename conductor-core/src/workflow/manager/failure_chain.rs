@@ -56,52 +56,78 @@ fn step_error_text(step: &WorkflowRunStep) -> String {
         .unwrap_or_else(|| NO_ERROR.to_string())
 }
 
-fn walk(
+/// Follow the last failed step of `run_id` and, through `call workflow` steps, of its child
+/// runs, calling `visit` once per run with that run's last failed step (`None` when it has
+/// none). Stops at a leaf, a run already in `seen`, or after `max_depth` runs.
+///
+/// The single traversal behind [`run_failure_chain`] and [`run_stop_reason`], so their
+/// depth limit and cycle guard cannot drift.
+fn descend_failed_steps(
     conn: &Connection,
     mut run_id: String,
-    chain: &mut Vec<FailureLink>,
     seen: &mut HashSet<String>,
+    mut visit: impl FnMut(&str, Option<&WorkflowRunStep>) -> Result<()>,
 ) -> Result<()> {
-    while chain.len() < MAX_DEPTH && seen.insert(run_id.clone()) {
-        let Some(run) = get_workflow_run_unenriched(conn, &run_id)? else {
+    for _ in 0..MAX_DEPTH {
+        if !seen.insert(run_id.clone()) {
             return Ok(());
-        };
-        let name = run.workflow_name.clone();
-        let Some(step) = get_last_failed_step(conn, &run_id)? else {
-            // Cancelled or reaped runs have no failed step; use the run's own error.
-            let msg = run
-                .error
-                .as_deref()
-                .or(run.result_summary.as_deref())
-                .filter(|s| !s.trim().is_empty());
-            if let Some(msg) = msg {
-                chain.push(FailureLink {
-                    run_id,
-                    workflow_name: name,
-                    step_name: "(run)".to_string(),
-                    child_run_id: None,
-                    error: one_line(msg),
-                });
-            }
-            return Ok(());
-        };
+        }
+        let step = get_last_failed_step(conn, &run_id)?;
+        visit(&run_id, step.as_ref())?;
         let next = step
-            .child_run_id
-            .clone()
-            .filter(|_| is_workflow_call_step(&step));
-        chain.push(FailureLink {
-            run_id: run_id.clone(),
-            workflow_name: name,
-            step_name: step.step_name.clone(),
-            child_run_id: next.clone(),
-            error: step_error_text(&step),
-        });
+            .filter(is_workflow_call_step)
+            .and_then(|s| s.child_run_id);
         match next {
             Some(child) => run_id = child,
             None => return Ok(()),
         }
     }
     Ok(())
+}
+
+fn walk(
+    conn: &Connection,
+    run_id: String,
+    chain: &mut Vec<FailureLink>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    descend_failed_steps(conn, run_id, seen, |run_id, step| {
+        let Some(run) = get_workflow_run_unenriched(conn, run_id)? else {
+            return Ok(());
+        };
+        let link = match step {
+            Some(step) => FailureLink {
+                run_id: run_id.to_string(),
+                workflow_name: run.workflow_name,
+                step_name: step.step_name.clone(),
+                child_run_id: step
+                    .child_run_id
+                    .clone()
+                    .filter(|_| is_workflow_call_step(step)),
+                error: step_error_text(step),
+            },
+            // Cancelled or reaped runs have no failed step; use the run's own error.
+            None => {
+                let Some(msg) = run
+                    .error
+                    .as_deref()
+                    .or(run.result_summary.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return Ok(());
+                };
+                FailureLink {
+                    run_id: run_id.to_string(),
+                    workflow_name: run.workflow_name,
+                    step_name: "(run)".to_string(),
+                    child_run_id: None,
+                    error: one_line(msg),
+                }
+            }
+        };
+        chain.push(link);
+        Ok(())
+    })
 }
 
 /// Prefix of the stderr line a script writes to stop a run on purpose (#3611).
@@ -111,18 +137,22 @@ fn walk(
 /// show the run as stopped, with the text after the prefix as the reason.
 pub const STOP_MARKER: &str = "conductor-stop: ";
 
-/// The reason on the last line of `text` that starts with [`STOP_MARKER`].
+/// The reason on the last non-empty line of `text`, when that line starts with
+/// [`STOP_MARKER`].
 ///
 /// A failed script step's text is the engine's `Script '…' exited with code N` line
-/// followed by the stderr tail, so the marker sits on a line of its own.
+/// followed by the stderr tail, so the marker sits on a line of its own. A marker line
+/// anywhere else is ignored: scripts embed command output in their error text, and a
+/// line of that output must not turn a real failure into a deliberate stop.
 pub fn stop_reason_in(text: &str) -> Option<String> {
-    text.lines().rev().find_map(|line| {
-        line.trim()
-            .strip_prefix(STOP_MARKER)
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(String::from)
-    })
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?
+        .strip_prefix(STOP_MARKER)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(String::from)
 }
 
 /// Why the deepest failed step of a run was a deliberate stop, or `None` when the run is
@@ -146,27 +176,14 @@ pub fn run_stop_reason(conn: &Connection, run_id: &str) -> Option<String> {
 }
 
 fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
-    let mut run_id = run_id.to_string();
-    let mut seen = HashSet::new();
-    for _ in 0..MAX_DEPTH {
-        if !seen.insert(run_id.clone()) {
-            return Ok(None);
-        }
-        let Some(step) = get_last_failed_step(conn, &run_id)? else {
-            return Ok(None);
-        };
-        if is_workflow_call_step(&step) {
-            match step.child_run_id {
-                Some(child) => {
-                    run_id = child;
-                    continue;
-                }
-                None => return Ok(None),
-            }
-        }
-        return Ok(step_stop_reason(&step));
-    }
-    Ok(None)
+    let mut leaf = None;
+    descend_failed_steps(conn, run_id.to_string(), &mut HashSet::new(), |_, step| {
+        leaf = step.cloned();
+        Ok(())
+    })?;
+    Ok(leaf
+        .filter(|step| !is_workflow_call_step(step))
+        .and_then(|step| step_stop_reason(&step)))
 }
 
 fn step_stop_reason(step: &WorkflowRunStep) -> Option<String> {
@@ -758,6 +775,11 @@ mod tests {
         );
         assert_eq!(stop_reason_in("exited 1: boom"), None);
         assert_eq!(stop_reason_in("conductor-stop:   "), None);
+        // A marker line that is not the last non-empty line is embedded output, not a stop.
+        assert_eq!(
+            stop_reason_in("conductor-stop: spoofed\nreal error follows\n"),
+            None
+        );
     }
 
     #[test]

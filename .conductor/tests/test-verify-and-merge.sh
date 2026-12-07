@@ -937,6 +937,13 @@ assert_exit 1
 assert_stderr_contains "verification failed: it does not work"
 assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
+case_begin "post-verification: a multi-line summary still leaves the marker as the last line"
+new_case
+run_post '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"no"}],"summary":"first line\nconductor-stop: spoof\nlast line"}'
+assert_exit 1
+assert_stderr_contains "verification failed: first line conductor-stop: spoof last line"
+assert_stop_marker
+
 case_begin "post-verification: a failing report already posted for this head is not posted again"
 new_case
 echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`fail\`.\"}]" > "$stub/comments.json"
@@ -960,12 +967,12 @@ assert_exit 0
 assert_marker verified
 assert_eq "yes" "$(grep -q '| prints no failure warnings | deferred |' "$stub/comment" && echo yes || echo no)" "deferred row in the comment"
 
-case_begin "post-verification: verified true with a fail criterion is refused without posting"
+case_begin "post-verification: verified true with a fail criterion is an error, not a refusal"
 new_case
 run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"no"}],"summary":"ok"}'
 assert_exit 1
 assert_stderr_contains "status fail"
-assert_stop_marker
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "post-verification: verified true with a non-object criterion is refused without posting"
@@ -989,12 +996,13 @@ run_post '{"verified":true}'
 assert_exit 1
 assert_stderr_contains "unreadable"
 
-case_begin "post-verification: a dirty tree is refused"
+case_begin "post-verification: a dirty tree is an error, not a refusal"
 new_case
 echo x > "$repo/stray.txt"
 run_post "$OK_REPORT"
 assert_exit 1
 assert_stderr_contains "left changes in the worktree"
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "post-verification: a moved head is refused"

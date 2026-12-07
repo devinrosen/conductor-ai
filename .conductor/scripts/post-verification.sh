@@ -18,10 +18,12 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
-# line) makes conductor show the run as stopped, with this reason, instead of failed.
-refuse() { echo "conductor-stop: not merged: $*" >&2; exit 1; }
+# line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
+# flatten their message to one line, so embedded command output can neither push the marker off
+# the last line nor put a line of its own that starts with it.
+refuse() { printf 'conductor-stop: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 # An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
-fail() { echo "verify-and-merge: $*" >&2; exit 1; }
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
@@ -33,10 +35,10 @@ echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria
 
 # A report claiming verified while a criterion failed must never reach the merge.
 echo "${PRIOR_OUTPUT}" | jq -e '.verified == true and ([.criteria[] | select(.status == "fail")] | length) > 0' >/dev/null 2>&1 \
-  && refuse "report says verified but a criterion has status fail; nothing was merged"
+  && fail "report says verified but a criterion has status fail; nothing was merged"
 
 [ "$(git rev-parse HEAD)" = "${HEAD_SHA}" ] || refuse "the branch head moved during verification; re-run verify-and-merge"
-[ -z "$(git status --porcelain)" ] || refuse "verify-acceptance left changes in the worktree; nothing was merged"
+[ -z "$(git status --porcelain)" ] || fail "verify-acceptance left changes in the worktree; nothing was merged"
 
 VERIFIED=$(echo "${PRIOR_OUTPUT}" | jq -r '.verified')
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")

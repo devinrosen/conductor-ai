@@ -149,6 +149,31 @@ pub fn fire_workflow_notification(
         .fire_with_dedup(&event, params.run_id, event_type);
 }
 
+/// Title and body of a web push for a terminal workflow run.
+///
+/// `stop_reason` is the run's `stop_reason` (set only on a failed run that stopped on
+/// purpose); it picks "Stopped" over "Failed", so a host never decides that itself.
+pub fn workflow_push_text(
+    succeeded: bool,
+    workflow_name: &str,
+    stop_reason: Option<&str>,
+) -> (&'static str, String) {
+    match (succeeded, stop_reason) {
+        (true, _) => (
+            "Workflow Completed",
+            format!("Workflow '{workflow_name}' completed successfully"),
+        ),
+        (false, Some(reason)) => (
+            "Workflow Stopped",
+            format!("Workflow '{workflow_name}' stopped: {reason}"),
+        ),
+        (false, None) => (
+            "Workflow Failed",
+            format!("Workflow '{workflow_name}' failed"),
+        ),
+    }
+}
+
 /// Build the event for a terminal workflow run, adding the nested failure cause when failed,
 /// or the stop reason when the run stopped on purpose.
 pub(crate) fn workflow_event(
