@@ -10,7 +10,13 @@ job when `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**` 
 ```bash
 .conductor/tests/run.sh                      # everything
 .conductor/tests/run.sh test-fmt-fix.sh      # one file
+.conductor/tests/run.sh --repo DIR           # a downstream repo's own tests (#3595)
 ```
+
+With `--repo DIR`, run.sh runs `DIR/.conductor/tests/test-*.sh` and sets `CONDUCTOR_PIPELINE_BASE` (its own `.conductor`) and
+`CONDUCTOR_PIPELINE_REPO` (`DIR/.conductor`). A repo test sources the base's `lib.sh` with
+`source "$(d=$(dirname "$0"); [ -f "$d/lib.sh" ] && echo "$d/lib.sh" || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")"`
+(`test-run-repo.sh` covers it; `test-fetch-pipeline-base.sh` covers `.github/actions/fetch-pipeline-base`, and the base leaves it out).
 
 The runner unsets `CONDUCTOR_*` and `FLOW_*`, then points `CONDUCTOR_HOME` at an empty temp dir,
 so no case reads your real `~/.conductor`; a case that needs a database makes one with

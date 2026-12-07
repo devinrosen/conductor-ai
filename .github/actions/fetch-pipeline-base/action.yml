@@ -1,0 +1,43 @@
+name: Fetch pipeline base
+description: >
+  Download the conductor pipeline base pinned in .conductor/pipeline.toml from the conductor-ai
+  release, check its SHA-256, unpack it and export CONDUCTOR_PIPELINE_BASE.
+# Usage (pin the action at a conductor release tag):
+#   - uses: actions/checkout@<sha>
+#   - uses: devinrosen/conductor-ai/.github/actions/fetch-pipeline-base@v0.26.0
+#   - run: '"$CONDUCTOR_PIPELINE_BASE/tests/run.sh" --repo .'
+inputs:
+  pipeline-toml:
+    description: Path to the repo's pipeline.toml.
+    default: .conductor/pipeline.toml
+  version:
+    description: Base version to fetch instead of the pinned one.
+    default: ''
+  release-url:
+    description: Release download root; empty means the conductor-ai releases.
+    default: ''
+  path:
+    description: Directory to unpack into; empty means a folder under the runner temp dir.
+    default: ''
+  token:
+    description: Token sent as an Authorization header, for a private release.
+    default: ''
+outputs:
+  path:
+    description: The unpacked base's .conductor folder.
+    value: ${{ steps.fetch.outputs.path }}
+  version:
+    description: The base version fetched.
+    value: ${{ steps.fetch.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      shell: bash
+      env:
+        PIPELINE_TOML: ${{ inputs.pipeline-toml }}
+        PIPELINE_BASE_VERSION: ${{ inputs.version }}
+        CONDUCTOR_PIPELINE_RELEASE_URL: ${{ inputs.release-url }}
+        PIPELINE_BASE_DEST: ${{ inputs.path }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: '"$GITHUB_ACTION_PATH/fetch-pipeline-base.sh"'
