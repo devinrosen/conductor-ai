@@ -12,8 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::is_pipeline_dir;
 use super::pin::{io_err, read_pin, validate_version};
-use super::PIPELINE_DIRS;
 
 const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -140,7 +140,7 @@ fn checked_entry_path(raw: &Path) -> Result<PathBuf> {
     }
     let allowed = match second {
         Some("pipeline-base.toml") => parts.len() == 2,
-        Some(dir) => PIPELINE_DIRS.contains(&dir),
+        Some(dir) => is_pipeline_dir(dir),
         None => true,
     };
     if !allowed {

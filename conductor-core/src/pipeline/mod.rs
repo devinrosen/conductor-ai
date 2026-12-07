@@ -49,6 +49,11 @@ pub const PIPELINE_DIRS: &[&str] = &[
     "tests",
 ];
 
+/// Whether `dir`, the first segment under `.conductor/`, is one of [`PIPELINE_DIRS`].
+pub fn is_pipeline_dir(dir: &str) -> bool {
+    PIPELINE_DIRS.contains(&dir)
+}
+
 pub const BASE_OWNER: &str = "devinrosen";
 pub const BASE_REPO: &str = "conductor-ai";
 pub const BASE_CLONE_URL: &str = "https://github.com/devinrosen/conductor-ai";
