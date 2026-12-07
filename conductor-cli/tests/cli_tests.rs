@@ -2838,3 +2838,42 @@ fn workflow_validate_all_passes_in_a_repo_holding_only_the_pin_to_the_real_base(
             .stdout(predicate::str::contains(format!("SMOKE PASS  {name}")));
     }
 }
+
+#[test]
+fn pipeline_bump_requires_a_version() {
+    let dir = tempfile::tempdir().unwrap();
+    conductor_cmd(dir.path())
+        .args(["pipeline", "bump"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("<VERSION>"));
+}
+
+#[test]
+fn pipeline_bump_rejects_an_invalid_version_and_an_unknown_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    conductor_cmd(dir.path())
+        .args(["pipeline", "bump", "not-a-version", "--repo", "nope"])
+        .assert()
+        .failure();
+    conductor_cmd(dir.path())
+        .args(["pipeline", "bump", "9.9.9", "--repo", "nope"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn pipeline_bump_help_lists_its_options() {
+    let dir = tempfile::tempdir().unwrap();
+    conductor_cmd(dir.path())
+        .args(["pipeline", "bump", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("--repo")
+                .and(predicate::str::contains("--ticket"))
+                .and(predicate::str::contains("--from"))
+                .and(predicate::str::contains("--dry-run"))
+                .and(predicate::str::contains("--json")),
+        );
+}
