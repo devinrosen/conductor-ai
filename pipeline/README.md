@@ -16,9 +16,9 @@ Base overrides: `package-base.sh` also applies an overlay. A file at
 `pipeline/base-overrides/<dir>/<path>` (`<dir>` one of the six above) replaces or adds
 `.conductor/<dir>/<path>` in the package, after the excludes, read from the packaged ref like
 everything else; a path outside the six directories fails the build. conductor-ai uses it for
-`prompts/repo-context.md`: its own tree keeps its own copy, the base ships a neutral one.
-`conductor pipeline drift` lists that file as a difference from conductor-ai's copy; it is an
-expected override.
+`prompts/repo-context.md` and `prompts/developer-context.md`: its own tree keeps its own copies,
+the base ships neutral ones. `conductor pipeline drift` lists those files as differences from
+conductor-ai's copies; they are expected overrides.
 
 Excluded, and why:
 
@@ -289,6 +289,32 @@ applies the All reviewers section and its own. Override this one file instead of
 later fixes to the briefs reach the repo. The file goes to every reviewer, so keep it to checks,
 not instructions for people.
 
+### Repository context for developers
+
+The base's developer briefs (`plan`, `implement`, `implement-ticket`, `address-reviews`,
+`fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
+to a repo goes in one file, `.conductor/prompts/developer-context.md`, which every call of
+those agents loads (`with = ["developer-context"]`). The base ships a neutral one. A repo
+writes its own under a `## Developer context` heading with these sections:
+
+- `### Conventions to read first`: the files to read before writing code (a `CLAUDE.md`).
+- `### Commit subjects`: the commit-subject convention, including any ticket reference (a
+  trailing `(#<n>)`, a Jira key).
+- `### Commands not to run`: the build, test, lint and format commands the agents must leave
+  to the verify step.
+- `### Formatting and lint`: the formatter and linter commands `lint-fix-impl` may run.
+- `### Reviews`: how the repo's review is posted, for `address-reviews`.
+- `### Examples`: a sample `Modified:` line for the FLOW_OUTPUT context.
+
+Override this one file instead of the briefs, so later fixes to the briefs (the plan-gate
+decisions, the gate feedback) reach the repo. It is a separate file from `repo-context.md`
+because the audiences differ: `repo-context.md` goes to every swarm reviewer as checks, and
+putting commit and toolchain rules there would send them to reviewers; this file instructs the
+developer agents. A repo overrides either without touching the other. The `(review)` suffix of
+`address-reviews` commits is pipeline convention and stays in the brief. The briefs' tests
+(`test-pipeline-base.sh`) fail when a packaged brief names cargo, a conductor-ai path or a
+`(#n)` commit subject.
+
 ### Migrating a repo
 
 A repo that carries a fork of the base's workflows moves to the base like this:
@@ -303,6 +329,8 @@ A repo that carries a fork of the base's workflows moves to the base like this:
 4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh` and
    `analyze-lint.sh` that only changed the crates, features, clippy flags, conductor command, templates or
    frontend build with a `.conductor/verify.toml` (above), then delete them.
+   Replace overrides of the developer briefs that only changed the toolchain, commit-subject
+   convention, conventions file or review description with a `developer-context.md` (above).
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
    script, agent, schema or workflow the repo really changes (its own `verify.wf` ([above](#replaceable-workflows)), its own
    aggregator or `submit-review.sh`). A kept override shadows the base file of the same name.

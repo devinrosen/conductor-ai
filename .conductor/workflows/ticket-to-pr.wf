@@ -21,7 +21,10 @@ workflow ticket-to-pr {
     }
   }
 
-  call plan { output = "task-plan" }
+  call plan {
+    output = "task-plan"
+    with = ["developer-context"]
+  }
 
   // A plan that needs the user's call stops here instead of implementing a
   // default nobody chose (#3128). The answer reaches implement as gate_feedback.
@@ -38,6 +41,7 @@ workflow ticket-to-pr {
   }
 
   call implement {
+    with = ["developer-context"]
     retries = 2
     as      = "developer"
   }
@@ -49,6 +53,7 @@ workflow ticket-to-pr {
   call check-plan { output = "plan-check" }
   if check-plan.plan_incomplete {
     call complete-plan {
+      with = ["developer-context"]
       retries = 1
       as      = "developer"
     }
@@ -73,6 +78,7 @@ workflow ticket-to-pr {
   // make resume's occurrence matching and prior_contexts lookups ambiguous.
   if precheck-tests.has_precheck_failures {
     call fix-precheck {
+      with = ["developer-context"]
       retries = 1
       as      = "developer"
     }

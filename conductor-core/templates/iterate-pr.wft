@@ -5,6 +5,7 @@ version: "1.0.0"
 target_types:
   - worktree
 hints:
+  - "Copy the base's generic .conductor/prompts/developer-context.md and fill in its sections (conventions to read first, commit subjects, commands not to run, formatting and lint, reviews, examples) with the repo's own toolchain, commit-subject convention and review description; the developer agents load it with `with`. It is the one file to override instead of the developer briefs"
   - Check how the repo handles rebasing vs merging — if the team prefers merge commits, replace rebase-worktree with a merge step
   - Look at the repo's lint/fmt commands to ensure the fmt-fix script uses the right toolchain (cargo fmt, prettier, eslint --fix, etc.)
   - Inspect what "blocking" means in this repo's review culture — some teams treat all findings as blocking, others only security/correctness issues
@@ -49,6 +50,7 @@ workflow iterate-pr {
 
     if review-pr.has_blocking_findings {
       call address-reviews {
+        with = ["developer-context"]
         as = "developer"
       }
       script fmt-fix {

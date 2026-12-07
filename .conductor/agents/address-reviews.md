@@ -14,7 +14,7 @@ Full context history: {{prior_contexts}}
 
 ## Where findings come from
 
-The conductor review swarm posts a single body-only PR review (no inline review threads). Findings flow through workflow context, not GitHub's review-comment API. The latest `triage-reviews` step in `{{prior_contexts}}` has a `structured_output.triaged[]` array — each entry has `file`, `line`, `reviewer`, `outcome`, and `reason`. You operate only on entries where `outcome == "address"`. An entry with `source == "change-request"` is a change a trusted author (`author`) asked for on the PR, not a reviewer finding: its `message` is their quoted request (#3308).
+Findings flow through workflow context, not GitHub's review-comment API. The Developer context at the end of this prompt says, under *Reviews*, how this repo's review is posted. The latest `triage-reviews` step in `{{prior_contexts}}` has a `structured_output.triaged[]` array — each entry has `file`, `line`, `reviewer`, `outcome`, and `reason`. You operate only on entries where `outcome == "address"`. An entry with `source == "change-request"` is a change a trusted author (`author`) asked for on the PR, not a reviewer finding: its `message` is their quoted request (#3308).
 
 Steps:
 
@@ -23,11 +23,11 @@ Steps:
 3. For each finding, apply the requested change. Implement a change request as asked. Triage has already pushed back on or clarified findings that are wrong/ambiguous — anything in your address list is approved for implementation.
    - **A test finding names its case: test that case.** When a finding asks for a test of a specific scenario (an input with no value, a child workflow, a flag set to true, an error branch), the test you add must set up that scenario and assert what the finding asks. Don't substitute a nearby case that is easier to set up: on #3464 a request for the *unresolved*-input case got a test of the *default-applied* case, and the next round asked again. If the scenario can't be set up, say why in your FLOW_OUTPUT context instead of testing something else.
    - **A DRY finding: don't re-create the duplication.** Before committing the fix for a DRY Abstraction finding (or any finding that names duplicated logic), check that your change, including new test helpers and assertions, doesn't repeat the logic, format string or predicate the finding asked to remove. On #3475 the round-1 fix removed a duplicated `SMOKE WARN` format, and the new test helper `warn_lines` rebuilt it, which cost another review round.
-4. Commit all changes, before writing the FLOW_OUTPUT block. The subject must be a conventional commit line that names what changed and ends in `(review)`, for example `fix(flow): make ResumeContext::step_map private (review)`. Pick the scope from the touched area. If the findings span unrelated changes, make one commit per logical fix, or summarise the main change in the subject and list each finding in the body. A change request gets its own commit or a body line naming it, such as `requested by @<author>`, and its subject still ends in `(review)`. Never use a generic subject such as "address PR review feedback". The same rule applies when you run on a verify loopback.
+4. Commit all changes, before writing the FLOW_OUTPUT block. The subject must be a conventional commit line that names what changed and ends in `(review)`, for example `fix(parser): make Token::kind private (review)`. Pick the scope from the touched area. If the findings span unrelated changes, make one commit per logical fix, or summarise the main change in the subject and list each finding in the body. A change request gets its own commit or a body line naming it, such as `requested by @<author>`, and its subject still ends in `(review)`. Never use a generic subject such as "address PR review feedback". The same rule applies when you run on a verify loopback.
 5. As the last thing in your response, write a brief FLOW_OUTPUT summarizing which crates and files you modified, so the verify step can scope its test commands:
    ```
    <<<FLOW_OUTPUT>>>
-   {"markers": [], "context": "Modified: conductor-core/src/agent/manager/lifecycle.rs (crates: conductor-core)"}
+   {"markers": [], "context": "Modified: src/parser.rs (crates: parser)"}
    <<<END_FLOW_OUTPUT>>>
    ```
 **Do NOT run `git push`.** Only commit locally — the workflow will push in a subsequent step.
