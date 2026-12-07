@@ -73,7 +73,10 @@ done <<EOF_NAMES
 $names
 EOF_NAMES
 # Links: the first character of a verbose listing line is the entry type.
-if tar -tzvf "$work/$asset" | grep -Eq '^[lh]'; then
+# Capture the listing first: a `grep -q` reader that exits early can SIGPIPE tar,
+# and under pipefail that would skip this refusal.
+listing=$(tar -tzvf "$work/$asset") || die "$asset is not a readable archive"
+if printf '%s\n' "$listing" | grep -Eq '^[lh]'; then
   die "$asset contains a symlink or hard link entry"
 fi
 
