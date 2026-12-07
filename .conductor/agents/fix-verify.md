@@ -13,14 +13,14 @@ Verify's failures (after the second verify, they follow verify-progress's one-li
 ## What to do
 
 - Read the change first (`git diff origin/{{feature_base_branch}}...HEAD`) and, when it exists, the plan (`"$(git rev-parse --git-dir)/PLAN.md"`; a run started by hand or by quick-fix-pr may have none), so each fix matches what the change intends.
-- Fix every failure listed: compiler or clippy errors at their locations, failing tests (decide from the plan or the diff whether the test or the code is wrong), failing pipeline script cases, workflow validation or smoke failures.
+- Fix every failure listed: compiler or lint errors at their locations, failing tests (decide from the plan or the diff whether the test or the code is wrong), failing pipeline script cases, workflow validation or smoke failures.
 - Fix the cause, not the symptom. Do not delete or weaken a test to make it pass.
 
-Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy` or `cargo fmt`. The verify step runs after you and checks your fix. If failures remain after the last attempt, the run stops there for a person.
+Do NOT run the build, tests, linters or formatters (the Developer context at the end of this prompt lists this repo's commands under *Commands not to run*). The verify step runs after you and checks your fix. If failures remain after the last attempt, the run stops there for a person.
 
 ## Finish
 
-Commit the fixes. The subject is a conventional commit line naming what it fixed, for example `fix(flow): dispatch the resumed step through the state's registry (#3486)`.
+Commit the fixes. The subject is a conventional commit line naming what it fixed, with the ticket reference the Developer context's *Commit subjects* gives, for example `fix(parser): dispatch the resumed step through the registry`.
 
 Then emit:
 

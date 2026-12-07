@@ -11,22 +11,22 @@ Run every command in the foreground and wait for it to finish. Never end your tu
 Prior step context: {{prior_context}}
 
 Guidelines:
-- Start by reproducing each failing check with the exact `Command:` the prior context gives for it. Don't substitute a broader command: `cargo clippy -p <crate>` builds the crate without the features other workspace members turn on, so it can fail (for example on a test that needs a feature) where `cargo clippy --workspace` passes.
-- Run `cargo fmt --all` to fix formatting issues
-- Apply clippy suggestions where appropriate
-- For complex clippy warnings, use your judgment on the best fix
+- Start by reproducing each failing check with the exact `Command:` the prior context gives for it. Don't substitute a broader or narrower command; the Developer context at the end of this prompt says under *Formatting and lint* what to watch for.
+- Fix formatting issues with the formatter command the Developer context's *Formatting and lint* names, or the one a failing check's `Command:` names
+- Apply linter suggestions where appropriate
+- For complex lint warnings, use your judgment on the best fix
 - After applying fixes, re-verify with **only** these commands — nothing else:
   - each failing check's `Command:` from the prior context
-  - `cargo fmt --all --check`
+  - the formatter's check command, if the Developer context names one
 - Commit all fixes with a descriptive commit message
 
 **Do NOT run any of the following** — these are covered by later workflow steps and are out of scope for this agent:
-- `cargo build` (any profile)
-- `cargo test` or `cargo nextest` (any variant)
+- The full build (any profile)
+- The test suite (any variant)
 - End-to-end or integration tests
 - Workflow execution
 
-**Bound iteration cost:** If clippy still fails after one round of fixes within a single invocation, stop and let the workflow's outer `max_iterations` envelope drive the next attempt. Do not chain many internal fix-verify cycles inside one invocation.
+**Bound iteration cost:** If the linter still fails after one round of fixes within a single invocation, stop and let the workflow's outer `max_iterations` envelope drive the next attempt. Do not chain many internal fix-verify cycles inside one invocation.
 
 ## Fixing Workflow Syntax Errors
 
@@ -38,5 +38,5 @@ If the prior context includes workflow validation errors:
    ```
    conductor workflow validate <name> --path .
    ```
-   Fall back to `cargo run --bin conductor -- workflow validate <name> --path .` if needed.
-4. Bundle workflow fixes into the same commit as any Rust lint fixes.
+   If it fails to run, use the fallback the Developer context names, if any.
+4. Bundle workflow fixes into the same commit as any lint fixes.

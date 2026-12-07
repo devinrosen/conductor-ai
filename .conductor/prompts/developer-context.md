@@ -1,0 +1,32 @@
+## Developer context
+
+### Conventions to read first
+
+Read `CLAUDE.md` at the repository root before writing code. It holds the architecture, the threading rule, the testing rules and the release process.
+
+### Commit subjects
+
+A commit subject is a conventional commit line ending in `(#<ticket number>)`: `<type>(<scope>): <imperative summary> (#<ticket number>)`, for example `fix(flow): match resumed steps by occurrence within an iteration (#108)`. A commit made to address review findings ends in `(review)` instead, as the address-reviews brief says.
+
+### Commands not to run
+
+Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy`, or `cargo fmt`. The verify step runs the build, tests, clippy and fmt as a script, keeping cargo's output out of your context window. If a plan or ticket lists cargo commands as a "definition of done", ignore them; verify owns that work.
+
+### Formatting and lint
+
+The lint-fix agent may run these, and only these:
+
+- `cargo fmt --all` fixes formatting; `cargo fmt --all --check` re-checks it.
+- Reproduce a failing clippy check with the exact `Command:` the prior context gives. Don't substitute a broader or narrower one: `cargo clippy -p <crate>` builds the crate without the features other workspace members turn on, so it can fail (for example on a test that needs a feature) where `cargo clippy --workspace` passes.
+- Never run `cargo build` (any profile) or `cargo test` / `cargo nextest` (any variant).
+- To validate a workflow, fall back to `cargo run --bin conductor -- workflow validate <name> --path .` if the installed `conductor` fails.
+
+### Reviews
+
+The conductor review swarm posts a single body-only PR review (no inline review threads). Findings flow through workflow context, not GitHub's review-comment API.
+
+### Examples
+
+A FLOW_OUTPUT context lists the files and crates you modified, so the verify step can scope its test commands:
+
+`Modified: conductor-core/src/workflow/coordinator.rs, conductor-core/src/agent/manager/mod.rs (crates: conductor-core)`

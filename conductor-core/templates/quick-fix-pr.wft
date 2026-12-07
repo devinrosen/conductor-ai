@@ -5,6 +5,7 @@ version: "1.0.0"
 target_types:
   - worktree
 hints:
+  - "Copy the base's generic .conductor/prompts/developer-context.md and fill in its sections (conventions to read first, commit subjects, commands not to run, formatting and lint, reviews, examples) with the repo's own toolchain, commit-subject convention and review description; the developer agents load it with `with`. It is the one file to override instead of the developer briefs"
   - The implement agent's brief is the ticket itself. Have it fetch the full ticket and its comments, and ask for feedback instead of guessing when the ticket lacks clear acceptance criteria
   - Use this for small changes only (a few files, clear acceptance criteria, prompt and workflow edits, small bugs). Keep ticket-to-pr for anything that needs a plan
   - The single re-review is deliberate. If the repo wants more cycles, call iterate-pr instead of inlining the review
@@ -25,6 +26,7 @@ workflow quick-fix-pr {
   }
 
   call implement-ticket {
+    with = ["developer-context"]
     retries = 2
     as      = "developer"
   }
@@ -68,6 +70,7 @@ workflow quick-fix-pr {
 
     if review-pr.has_blocking_findings {
       call address-reviews {
+        with = ["developer-context"]
         as = "developer"
       }
 

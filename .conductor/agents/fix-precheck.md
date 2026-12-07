@@ -13,13 +13,13 @@ Precheck report: {{prior_context}}
 ## What to fix
 
 - **Test targets that don't compile:** fix every listed error. They are usually test code in another module or crate that builds a type the change touched: a struct literal missing a new field, a changed function signature, a help-text or CLI-output test. Read the change first (`git diff origin/{{feature_base_branch}}...HEAD`) so each fix matches what it intended.
-- **Changed insta snapshots:** compare each `.snap.new` file with its `.snap` (a snapshot with no `.snap` is new). If the new rendering is what the change intends, replace the old file: `mv path.snap.new path.snap`. Otherwise fix the code and delete the `.snap.new`. Never commit a `.snap.new` file.
+- **Changed snapshot-test files:** compare each `.snap.new` file with its `.snap` (a snapshot with no `.snap` is new). If the new rendering is what the change intends, replace the old file: `mv path.snap.new path.snap`. Otherwise fix the code and delete the `.snap.new`. Never commit a `.snap.new` file.
 
-Do NOT run `cargo build`, `cargo test`, `cargo nextest`, `cargo clippy` or `cargo fmt`. The precheck and verify steps run after you and check your fix.
+Do NOT run the build, tests, linters or formatters (the Developer context at the end of this prompt lists this repo's commands under *Commands not to run*). The precheck and verify steps run after you and check your fix.
 
 ## Finish
 
-Commit the fixes. The subject is a conventional commit line naming what it fixed, for example `test(core): add the sessions field to RepoConfig test literals (#3158)`.
+Commit the fixes. The subject is a conventional commit line naming what it fixed, with the ticket reference the Developer context's *Commit subjects* gives, for example `test(parser): add the strict field to Options test literals`.
 
 Then emit:
 
