@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# verify-progress.sh — did the implement retry make progress? (#3486)
+# verify-progress.sh — did the first fix-verify make progress? (#3486)
 #
-# ticket-to-pr runs this after its second verify still fails. It reads the last
+# verify.wf runs this after its second verify still fails. It reads the last
 # two `verify` entries of PRIOR_CONTEXTS (JSON) and emits `failures_shrank` only
 # when both carry a failure signature (`failures` array and numeric
 # `failure_count`, from verify.sh), the signatures differ, and the count went

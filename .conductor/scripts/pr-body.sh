@@ -17,7 +17,9 @@
 #                      the feedback quoted). verify-acceptance reads it to mark a deferred
 #                      criterion `deferred` instead of `fail` (#3423). PLAN_GATE_FEEDBACK unset or
 #                      the literal {{human_review.feedback}} (the gate never ran) omits it.
-#   ## Verification    what the last verify entry ran, when it passed
+#   ## Verification    what the last verify entry ran, when it passed. "Last" skips the summary
+#                      entry (context only, no structured output) that `call workflow verify`
+#                      appends under the child's name after the child's own entries
 #   ## Smokes          the last verify entry's `smokes` (#3453): each workflow whose dry-run smoke
 #                      verify ran (changed, or calling a changed child), its result and run ID.
 #                      A failing smoke is listed as FAIL, never dropped. Omitted when verify ran
@@ -87,7 +89,12 @@ printf '%s' "$contexts" | jq -r --arg section "$section" --argjson gate "$gate_r
               | last | (.structured_output // "null") | (try fromjson catch null);
     def impl: [.[] | select(.step == "implement" or .step == "implement-ticket")]
               | first | (.context // "") | scrub | scrubpaths;
-    def verify: [.[] | select(.step == "verify")] | last;
+    # The last verify entry with structured output, else the last verify entry. A
+    # `call workflow verify` appends a summary entry named verify after the own entries of the child,
+    # with the final context of the child and no structured output; it must not hide the checks.
+    def verify:
+      ([.[] | select(.step == "verify" and (.structured_output // null) != null)] | last)
+      // ([.[] | select(.step == "verify")] | last);
     def verification:
       verify as $v
       | if $v == null then ""

@@ -10,6 +10,8 @@ mod output;
 mod pipeline_base;
 #[cfg(unix)]
 mod pipeline_markers;
+#[cfg(unix)]
+mod replaceable_verify;
 mod resumption;
 mod smoke;
 mod types;

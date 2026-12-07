@@ -142,7 +142,7 @@ validate` lists an unfilled hook as info.
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | none |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
 
-To fill one, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
+To replace a whole stage instead of adding steps around it, see [Replaceable workflows](#replaceable-workflows). To fill a hook, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
 is passed and the host variables, so `hook-reviewers` declares all five inputs with
 `default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
@@ -280,7 +280,7 @@ A repo that carries a fork of the base's workflows moves to the base like this:
    `analyze-lint.sh` that only changed the crates, features, clippy flags, conductor command, templates or
    frontend build with a `.conductor/verify.toml` (above), then delete them.
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
-   script, agent, schema or workflow the repo really changes (a different `verify`, its own
+   script, agent, schema or workflow the repo really changes (its own `verify.wf` ([above](#replaceable-workflows)), its own
    aggregator or `submit-review.sh`). A kept override shadows the base file of the same name.
 5. Repo-only scripts, agents and detect steps the hooks use stay in the repo. Delete library
    copies (`lib-diff-range.sh`, `lib-branch-home.sh`, ...) kept only because an override
@@ -290,6 +290,46 @@ A repo that carries a fork of the base's workflows moves to the base like this:
 7. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What
    it still shows that no hook covers is a gap in the hook points: list it in an issue.
 
+## Replaceable workflows
+
+A base child workflow is replaced whole by shipping `.conductor/workflows/<name>.wf` in the
+repo: layered lookup prefers the repo's copy, the run records `workflows/<name>.wf` as an
+override, and `conductor pipeline drift` lists it. Use this to replace a whole stage; to add
+steps around a stage, use a [hook](#hooks). A replacement must keep what its callers rely on,
+below. A child sees only the inputs it is passed and the host variables
+(`{{feature_base_branch}}`, `{{ticket_id}}`, `{{prior_contexts}}`, ...).
+
+| Workflow | Called by | Inputs |
+|---|---|---|
+| `verify` | `ticket-to-pr` (after the precheck), `iterate-pr` (after `address-reviews`), `quick-fix-pr` (before the first push and after review fixes) | none |
+| `lint-fix` | the same three after verify; `iterate-pr` also after a rebase that pulled commits | none |
+| `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
+| `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
+
+**What callers rely on, and the identity of fix steps**
+
+- **`verify`.** Callers read no marker. Success means the checks pass and every fix is
+  committed; unfixed failures must **fail** the workflow, which fails the caller's step and so
+  the run, before `lint-fix` and the push. The base loop is `verify.sh`, up to two `fix-verify`
+  attempts (the second only when `verify-progress.sh` sees the failures shrink) with `fmt-fix`
+  between them, then `fail-verify.sh`. Optionally a step named `verify` whose structured output
+  has verify.sh's shape (`passed`, `checks`, `smokes`) fills the PR body's `## Verification` and
+  `## Smokes`; without one those sections are left out. Fix steps run `as = "developer"` and
+  commit conventional-commit subjects. `precheck-tests` stays in the callers. Resume after a
+  stop with `--from-step workflow:verify`, which restarts the child fresh.
+- **`lint-fix`.** No marker is read. It fails after `max_iterations` (3) rounds of
+  `lint-fix-impl`, which runs with no `as` (the run's default identity).
+- **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
+  step's markers are those of the child's **last completed** step, so that step must emit
+  `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).
+  `resolve-conflicts` runs with no `as`.
+- **`qualify-ticket`.** No marker is read. Its `human_review` gate blocks the parent, and it
+  fails after 3 rounds of open questions.
+
+aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven loop. How
+`call workflow` passes markers, context and failure to its caller is in
+[language.md](../docs/workflow/language.md#call-workflow).
+
 ## Known gaps
 
 Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
@@ -297,6 +337,6 @@ Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
 `conductor-web/frontend/bun.lock` (harmless when absent), and `verify.sh` and `analyze-lint.sh`
 need a `Cargo.toml` (a repo without one still overrides them).
 
-The hook points are the three above. Others a repo might want, such as after the review
-(`hook-after-review`) or before verify, are not defined until a real fork needs one. The
+The hook points are the ones above (replacing `verify.wf` covers the verify stage). Others a repo might want, such as after the review
+(`hook-after-review`), are not defined until a real fork needs one. The
 switchboard, runkon and aperture-live-ios migrations to the base follow the 0.24.0 release.
