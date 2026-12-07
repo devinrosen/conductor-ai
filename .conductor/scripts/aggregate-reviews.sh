@@ -27,7 +27,7 @@
 #   answered, even when no reviewer repeats it. A finding is set aside when a reviewer raised
 #   it again this round (same reviewer and file, within 10 lines), when review-reply-check says
 #   it was fixed and git shows the file changed since that review's commit (never on an
-#   unchanged head), or when it was answered (the same trust rules as above). Any other one
+#   unchanged head, or when git couldn't tell), or when it was answered (the same trust rules as above). Any other one
 #   is carried over as blocking, marked `carried_from` with a "Still open from the previous
 #   review" note. A missing or failed reply-check leaves them open. When the previous review's
 #   data is unreadable, nothing is carried over.
@@ -220,7 +220,8 @@ if ! result=$(jq -c '
   # Blocking findings of the previous review that no reviewer repeated, unless fixed or answered (#3587).
   # fetch-previous-round supplies them (nothing is carried when its data was unreadable);
   # review-reply-check judges fixed/answered. "Fixed" also needs git to show the file changed
-  # since that review commit, so on an unchanged head every unanswered finding stays open.
+  # since that review commit (`file_changed == true`), so on an unchanged head, or when git
+  # couldn't tell (null or missing), every unanswered finding stays open.
   | ([ $all[] | select(.step == "fetch-previous-round") ] | last // null | if . == null then {} else (parsed // {}) end) as $pf
   | (if ($pf.previous_available // "") == "true" and (($pf.previous_blocking // null) | type) == "array"
      then [ $pf.previous_blocking[] | objects | select(((.file // "") | tostring) != "") ] else [] end) as $prev
@@ -243,7 +244,7 @@ if ! result=$(jq -c '
       | ((($s.status // "") == "answered") or ($ans != null)) as $says_answered
       | (if any($reviewer_findings[]; .reviewer == $f.reviewer and .file == $f.file
                 and ((.line - $f.line) | if . < 0 then -. else . end) <= merge_window) then "covered"
-         elif ($s.status // "") == "fixed" and $p.file_changed != false then "fixed"
+         elif ($s.status // "") == "fixed" and $p.file_changed == true then "fixed"
          elif $says_answered and $f.reviewer != "Security" and $f.severity != "critical"
               and trusted_answer($who; $f.file) then "answered"
          else "open" end) as $state
