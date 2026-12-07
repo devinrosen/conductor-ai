@@ -81,6 +81,7 @@ jobs:
               - '.conductor/tests/**'
               - 'pipeline/**'
               - 'scripts/release/**'
+              - '.github/actions/**'
               - '.github/workflows/ci.yml'
 
   fmt:
@@ -200,6 +201,16 @@ jobs:
       - name: Run pipeline script tests
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: .conductor/tests/run.sh
+      - name: Fetch the released pipeline base (smoke of the action)
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        uses: ./.github/actions/fetch-pipeline-base
+        with:
+          version: 0.25.1
+      - name: Check the fetched base
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: |
+          test -f "$CONDUCTOR_PIPELINE_BASE/scripts/lib-path.sh"
+          test -f "$CONDUCTOR_PIPELINE_BASE/pipeline-base.toml"
 
   schema-diagram-count:
     name: Schema Diagram Count
