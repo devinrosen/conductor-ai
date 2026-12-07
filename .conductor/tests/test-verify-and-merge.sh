@@ -155,6 +155,7 @@ assert_jq ".head_sha == \"$head\" and .pr_number == \"7\" and .base_branch == \"
 assert_jq '.linked_issues == "1 2"'
 assert_jq '.pr_title == "fix: a thing"'
 assert_jq '.required_checks == "Clippy,Test,Docs"'
+assert_jq '.rereview_since == ""'
 
 case_begin "no Closes line: falls back to TICKET_SOURCE_ID"
 new_case
@@ -522,23 +523,138 @@ run_ready AUTO_REREVIEW=true
 assert_exit 1
 assert_stderr_contains "required check failing: Test"
 
-case_begin "earlier base merge plus a non-merge commit: predates head"
+case_begin "earlier base merge plus a non-merge commit: needs_rereview since the reviewed commit (#3610)"
 merged_head_case
 commit_file "$repo" extra.txt more "an extra commit" && git push -q origin feature
-set_pr ".headRefOid = \"$(git rev-parse HEAD)\""
+extra=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$extra\""
 run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".head_sha == \"$extra\" and .rereview_since == \"$head\""
+run_ready AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "last conductor review (${head:0:7}) predates head $(git rev-parse --short=7 HEAD)"
 
-case_begin "a merge of a branch that is not the base: predates head"
+case_begin "a merge of a branch that is not the base: needs_rereview"
 new_case
 git checkout -q -b side main && commit_file "$repo" side.txt side "side work" && git checkout -q feature
 git merge -q --no-ff --no-edit side >/dev/null 2>&1
 git push -q origin feature
 set_pr ".headRefOid = \"$(git rev-parse HEAD)\""
 run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\""
+
+# new_commit_case — new_case plus one non-merge commit (FILE) after the All Clear review.
+new_commit_case() { # [FILE]
+  new_case
+  commit_file "$repo" "${1:-fix.txt}" fix "a follow-up fix" && git push -q origin feature
+  fix=$(git rev-parse HEAD)
+  set_pr ".headRefOid = \"$fix\""
+}
+
+case_begin "one non-merge commit after an All Clear review: needs_rereview, nothing pushed (#3610)"
+new_commit_case
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker pr_ready
+assert_no_marker checks_pending
+assert_no_marker base_merged
+assert_jq ".head_sha == \"$fix\" and .rereview_since == \"$head\" and .pr_number == \"7\""
+assert_jq '.required_checks == "Clippy,Test,Docs" and .linked_issues == "1 2"'
+assert_eq "$fix" "$(git rev-parse HEAD)" "local head unchanged"
+assert_eq "$fix" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+run_ready
 assert_exit 1
 assert_stderr_contains "predates head"
+
+case_begin "one non-merge commit with checks still running: needs_rereview, not checks_pending"
+new_commit_case
+echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' > "$stub/checks.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker checks_pending
+
+case_begin "one non-merge commit with a failing check: refused"
+new_commit_case
+echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' > "$stub/checks.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "required check failing: Test"
+
+case_begin "one non-merge commit, old review not All Clear: refused"
+new_commit_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body false)")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "not All Clear"
+
+case_begin "one non-merge commit on a rebased history: refused, not an ancestor"
+new_commit_case
+git checkout -q -b old "$head~1" && commit_file "$repo" old.txt old "old line" && old=$(git rev-parse HEAD) && git checkout -q feature
+echo "[$(review 1 MEMBER COMMENTED "$old" "$(review_body true)")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "not an ancestor"
+
+case_begin "one non-merge commit and the branch behind the base: base_merged wins"
+new_commit_case
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker base_merged
+assert_no_marker needs_rereview
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$fix\""
+assert_eq "$(git rev-parse HEAD)" "$(git -C "$origin" rev-parse feature)" "pushed head"
+
+case_begin "the recheck: a review on the new head is pr_ready, a blocking one refuses"
+new_commit_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)"), $(review 2 MEMBER COMMENTED "$fix" "$(review_body true)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready WAIT_FOR_CHECKS=false
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$fix\" and .rereview_since == \"\""
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)"), $(review 2 MEMBER COMMENTED "$fix" "$(review_body false)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready WAIT_FOR_CHECKS=false
+assert_exit 1
+assert_stderr_contains "not All Clear"
+
+case_begin "sign-off rule: a new review-pipeline file commit needs a person, sign_off is not enough (#3610)"
+new_commit_case .conductor/agents/review-foo.md
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+assert_stderr_contains ".conductor/agents/review-foo.md"
+assert_no_marker needs_rereview
+assert_eq "$fix" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+run_ready AUTO_REREVIEW=true CONFIRM=true
+assert_exit 0
+assert_marker needs_rereview
+set_pr '.reviewDecision = "APPROVED"'
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+
+case_begin "sign-off rule: lib-review-pipeline.sh itself counts as a pipeline file"
+new_commit_case .conductor/scripts/lib-review-pipeline.sh
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+
+case_begin "sign-off rule: a new non-pipeline commit keeps the sign-off, and the recheck passes on a withheld review"
+new_commit_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 0
+assert_marker needs_rereview
+echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD"), $(review 2 MEMBER COMMENTED "$fix" "$WITHHELD" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready WAIT_FOR_CHECKS=false SIGNED_OFF=true
+assert_exit 0
+assert_marker pr_ready
 
 case_begin "earlier base merge, then the base moved again: merged and pushed, base_merged emitted"
 merged_head_case
