@@ -65,6 +65,9 @@ pub(super) fn tool_pipeline_bump(
     if get_bool_arg(args, "dry_run") {
         cmd.arg("--dry-run");
     }
+    if get_bool_arg(args, "keep_stale") {
+        cmd.arg("--keep-stale");
+    }
     let out = match cmd.stdin(std::process::Stdio::null()).output() {
         Ok(o) => o,
         Err(e) => return tool_err(format!("failed to run conductor pipeline bump: {e}")),

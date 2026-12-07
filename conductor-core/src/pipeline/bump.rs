@@ -107,7 +107,8 @@ pub struct KeptOverride {
     #[serde(flatten)]
     pub file: Override,
     /// The repo's copy is byte-identical to the old base's: the new base changed the file,
-    /// and the repo never did. Listed for a person to delete, never deleted here.
+    /// and the repo never did. Kept only with `--keep-stale`; otherwise such a file is in
+    /// `BumpPlan::deleted_stale`.
     pub stale_copy_of_from: bool,
 }
 
@@ -116,6 +117,10 @@ pub struct KeptOverride {
 pub struct BumpPlan {
     /// Repo files (relative to `.conductor/`) identical to the new base's copy.
     pub deleted: Vec<String>,
+    /// Repo files identical to the old base's copy and different from the new base's: the
+    /// repo never edited them. Deleted unless `--keep-stale`.
+    #[serde(default)]
+    pub deleted_stale: Vec<String>,
     pub kept: Vec<KeptOverride>,
     /// Files only the repo has; never touched.
     pub repo_only_count: usize,
@@ -136,6 +141,31 @@ pub struct ReleaseInfo {
     pub body: Option<String>,
 }
 
+impl BumpPlan {
+    /// Every path the bump deletes, of either kind. The one definition of the deleted set:
+    /// applying the deletions and scanning `.github/` both use it.
+    pub fn all_deleted(&self) -> Vec<String> {
+        self.deleted
+            .iter()
+            .chain(&self.deleted_stale)
+            .cloned()
+            .collect()
+    }
+}
+
+/// A line under `.github/` that names a deleted `.conductor/` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubMention {
+    /// The deleted path, `.conductor/<rel>`.
+    pub deleted: String,
+    /// The file that names it, relative to the repo root.
+    pub file: String,
+    /// 1-based line number.
+    pub line: usize,
+    /// The line, trimmed.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BumpReport {
     pub repo: String,
@@ -152,10 +182,20 @@ pub struct BumpReport {
     pub release_notes: Vec<ReleaseNote>,
     /// Why the release notes are missing, when the lookup failed.
     pub release_notes_error: Option<String>,
-    /// Why the old base couldn't be fetched, when it couldn't: stale copies of it are then
-    /// not flagged among the kept overrides.
+    /// Why the old base couldn't be fetched, when it couldn't: unchanged copies of it can't
+    /// be identified then, so any are kept among the overrides.
     #[serde(default)]
     pub old_base_error: Option<String>,
+    /// The bump ran with `--keep-stale`.
+    #[serde(default)]
+    pub keep_stale: bool,
+    /// Deleted files (of either kind) that `.github/` names.
+    #[serde(default)]
+    pub github_mentions: Vec<GithubMention>,
+    /// Paths under `.github/` the scan couldn't read, with the error: a mention in one of
+    /// them would be missing from `github_mentions`.
+    #[serde(default)]
+    pub github_scan_errors: Vec<String>,
     pub commit: Option<String>,
     pub pr_url: Option<String>,
     /// Why the bump stopped before the PR: a failed check. Set means exit 1.
@@ -193,17 +233,21 @@ pub struct BumpOptions {
     /// Conductor ticket ID to link the worktree to.
     pub ticket: Option<String>,
     pub dry_run: bool,
+    /// Keep unchanged copies of the old base as overrides instead of deleting them.
+    pub keep_stale: bool,
 }
 
 // ---------------------------------------------------------------------------------------
 // Plan
 
 /// Decide what a bump to `new` deletes and keeps in the repo at `repo_root`. `old` is the
-/// base the repo is moving from, used to flag stale copies.
+/// base the repo is moving from, used to find stale copies: they are deleted unless
+/// `keep_stale`, and kept (marked) with it.
 pub fn plan_bump(
     repo_root: &Path,
     new: &FetchedBase,
     old: Option<&FetchedBase>,
+    keep_stale: bool,
 ) -> Result<BumpPlan> {
     let report = drift_against_base(repo_root, new)?;
     let old_tree = match old {
@@ -215,28 +259,122 @@ pub fn plan_bump(
     } else {
         None
     };
-    let kept = report
-        .overrides
-        .into_iter()
-        .map(|file| {
-            let stale = match (&old_tree, &repo_tree) {
-                (Some(old), Some(mine)) => match (old.get(&file.path), mine.get(&file.path)) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => false,
-                },
+    let mut deleted_stale = Vec::new();
+    let mut kept = Vec::new();
+    for file in report.overrides {
+        let stale = match (&old_tree, &repo_tree) {
+            (Some(old), Some(mine)) => match (old.get(&file.path), mine.get(&file.path)) {
+                (Some(a), Some(b)) => a == b,
                 _ => false,
-            };
-            KeptOverride {
+            },
+            _ => false,
+        };
+        if stale && !keep_stale {
+            deleted_stale.push(file.path);
+        } else {
+            kept.push(KeptOverride {
                 file,
                 stale_copy_of_from: stale,
-            }
-        })
-        .collect();
+            });
+        }
+    }
+    deleted_stale.sort();
     Ok(BumpPlan {
         deleted: report.unchanged,
+        deleted_stale,
         kept,
         repo_only_count: report.repo_only.len(),
     })
+}
+
+/// The result of scanning `.github/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GithubScan {
+    pub mentions: Vec<GithubMention>,
+    /// `<path>: <error>` for each directory or file that couldn't be read. Non-UTF-8 files
+    /// are skipped without a report: they hold no text to match.
+    pub errors: Vec<String>,
+}
+
+/// Scan `<root>/.github/` for lines naming a path `plan` deletes.
+pub fn scan_github_for_plan(root: &Path, plan: &BumpPlan) -> GithubScan {
+    scan_github_mentions(root, &plan.all_deleted())
+}
+
+/// Search `<root>/.github/` for lines naming a deleted `.conductor/<rel>` path (plain
+/// substring match). A missing `.github/` is no error; other unreadable paths are listed in
+/// `errors`.
+pub fn scan_github_mentions(root: &Path, deleted: &[String]) -> GithubScan {
+    let mut scan = GithubScan::default();
+    let mut files = Vec::new();
+    let github = root.join(".github");
+    if github.exists() {
+        collect_files(root, &github, &mut files, &mut scan.errors);
+    }
+    for path in files {
+        let rel_file = scan_rel(root, &path);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(e) => {
+                scan.errors.push(format!("{rel_file}: {e}"));
+                continue;
+            }
+        };
+        for (i, line) in text.lines().enumerate() {
+            for rel in deleted {
+                let needle = format!(".conductor/{rel}");
+                if line.contains(&needle) {
+                    scan.mentions.push(GithubMention {
+                        deleted: needle,
+                        file: rel_file.clone(),
+                        line: i + 1,
+                        text: line.trim().to_string(),
+                    });
+                }
+            }
+        }
+    }
+    scan.mentions
+        .sort_by(|a, b| (&a.file, a.line, &a.deleted).cmp(&(&b.file, b.line, &b.deleted)));
+    scan.errors.sort();
+    scan
+}
+
+/// `path` relative to `root` with forward slashes: the one form every scan result and error
+/// uses, so no local absolute path reaches the report or the PR body.
+fn scan_rel(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Every regular file under `dir`, recursively; symlinks are not followed. Read errors go
+/// to `errors` as `<path relative to root>: <error>`.
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            errors.push(format!("{}: {e}", scan_rel(root, dir)));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                errors.push(format!("{}: {e}", scan_rel(root, dir)));
+                continue;
+            }
+        };
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => collect_files(root, &entry.path(), out, errors),
+            Ok(ft) if ft.is_file() => out.push(entry.path()),
+            Ok(_) => {}
+            Err(e) => errors.push(format!("{}: {e}", scan_rel(root, &entry.path()))),
+        }
+    }
 }
 
 /// Delete the planned files under `<root>/.conductor/` and the directories that leaves empty
@@ -438,8 +576,16 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     body.push_str("## Summary\n\n");
     body.push_str(&format!(
         "Moves the pipeline base from {from_text} to `{to}` (`conductor pipeline bump`): \
-         {} repo file(s) identical to the new base deleted, {} override(s) kept.\n\n",
+         {} repo file(s) identical to the new base deleted, {}{} override(s) kept.\n\n",
         report.plan.deleted.len(),
+        if report.plan.deleted_stale.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{} unchanged copie(s) of the old base deleted, ",
+                report.plan.deleted_stale.len()
+            )
+        },
         report.plan.kept.len()
     ));
 
@@ -456,18 +602,60 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
         body.push('\n');
     }
 
+    if !report.plan.deleted_stale.is_empty() {
+        let from = report.from.as_deref().unwrap_or("the old base");
+        body.push_str(&format!("## Deleted: unchanged copies of `{from}`\n\n"));
+        body.push_str(&format!(
+            "Byte-identical to base `{from}`, which the new base changed: the repo never \
+             edited them, so the new base's versions take over. Restore one if something \
+             outside conductor (CI, a Makefile) runs it directly.\n\n"
+        ));
+        for p in &report.plan.deleted_stale {
+            body.push_str(&format!("- `.conductor/{p}`\n"));
+        }
+        body.push('\n');
+    }
+    if !report.github_mentions.is_empty() {
+        body.push_str("## Referenced outside conductor\n\n");
+        body.push_str(
+            "These deleted files are named under `.github/`; conductor's checks don't cover \
+             them. Restore the file or update the reference.\n\n",
+        );
+        for m in &report.github_mentions {
+            let text: String = m.text.chars().take(200).collect();
+            let fence = if text.contains('`') { "``" } else { "`" };
+            body.push_str(&format!(
+                "- `{}:{}`: {fence} {text} {fence}\n",
+                m.file, m.line
+            ));
+        }
+        body.push('\n');
+    }
+
+    if !report.github_scan_errors.is_empty() {
+        body.push_str("## `.github/` not fully scanned\n\n");
+        body.push_str(
+            "These paths couldn't be read, so a reference to a deleted file in them would \
+             not be listed above:\n\n",
+        );
+        for e in &report.github_scan_errors {
+            body.push_str(&format!("- {e}\n"));
+        }
+        body.push('\n');
+    }
+
     body.push_str("## Overrides kept\n\n");
     if report.plan.kept.is_empty() {
         body.push_str("None.\n\n");
     } else {
         body.push_str(
-            "Listed for a person to judge (some may now be configuration); the bump never \
-             deletes them.\n\n",
+            "Listed for a person to judge (some may now be configuration); the bump doesn't \
+             delete them.\n\n",
         );
         for k in &report.plan.kept {
             let size = k.file.size_label();
             let stale = if k.stale_copy_of_from {
-                " — unchanged copy of the old base: the new base changed this file, consider deleting"
+                " — kept with --keep-stale: unchanged copy of the old base, and the new base changed this file"
             } else {
                 ""
             };
@@ -477,7 +665,7 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     }
     if let Some(e) = &report.old_base_error {
         body.push_str(&format!(
-            "Could not fetch the old base ({e}), so unchanged copies of it are not flagged above.\n\n"
+            "Could not fetch the old base ({e}): unchanged copies of it can't be identified, so any are kept among the overrides above.\n\n"
         ));
     }
 
@@ -603,6 +791,8 @@ pub struct WorktreeBump<'a> {
     pub to: &'a str,
     /// The target repo's GitHub issue number to close and name in the subject.
     pub ticket_number: Option<&'a str>,
+    /// Keep unchanged copies of the old base instead of deleting them.
+    pub keep_stale: bool,
 }
 
 /// Steps 3 to 7 inside an existing worktree: fetch the new base, rewrite the pin, delete
@@ -627,8 +817,9 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         )));
     }
 
-    let plan = plan_bump(wt, &new, old.as_ref())?;
-    apply_deletions(wt, &plan.deleted)?;
+    let plan = plan_bump(wt, &new, old.as_ref(), ctx.keep_stale)?;
+    apply_deletions(wt, &plan.all_deleted())?;
+    let scan = scan_github_for_plan(wt, &plan);
 
     let (release_notes, release_notes_error) = release_notes_for(deps, ctx.from, ctx.to);
 
@@ -648,6 +839,9 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         release_notes,
         release_notes_error,
         old_base_error,
+        keep_stale: ctx.keep_stale,
+        github_mentions: scan.mentions,
+        github_scan_errors: scan.errors,
         commit: None,
         pr_url: None,
         stopped,
@@ -794,7 +988,8 @@ pub fn run_bump(
         let (new, old, old_base_error) = fetch_bases(deps, &opts.version, from.as_deref())?;
         // The checkout may hold the old pin's files only if it is on the base branch; the
         // plan is the same either way for files identical to the new base.
-        let plan = plan_bump(&main_checkout, &new, old.as_ref())?;
+        let plan = plan_bump(&main_checkout, &new, old.as_ref(), opts.keep_stale)?;
+        let scan = scan_github_for_plan(&main_checkout, &plan);
         let (release_notes, release_notes_error) =
             release_notes_for(deps, from.as_deref(), &opts.version);
         return Ok(BumpReport {
@@ -811,6 +1006,9 @@ pub fn run_bump(
             release_notes,
             release_notes_error,
             old_base_error,
+            keep_stale: opts.keep_stale,
+            github_mentions: scan.mentions,
+            github_scan_errors: scan.errors,
             commit: None,
             pr_url: None,
             stopped: None,
@@ -846,6 +1044,7 @@ pub fn run_bump(
             from: from.as_deref(),
             to: &opts.version,
             ticket_number: ticket_number.as_deref(),
+            keep_stale: opts.keep_stale,
         },
         deps,
     )
@@ -950,15 +1149,39 @@ mod tests {
             ("scripts/b.sh", "old b\n"),
             ("scripts/own.sh", "mine\n"),
         ]);
-        let plan = plan_bump(repo.path(), &new, Some(&old)).unwrap();
+        let plan = plan_bump(repo.path(), &new, Some(&old), false).unwrap();
         assert_eq!(plan.deleted, vec!["scripts/a.sh"]);
-        assert_eq!(plan.kept.len(), 1);
-        assert_eq!(plan.kept[0].file.path, "scripts/b.sh");
-        assert!(
-            plan.kept[0].stale_copy_of_from,
+        assert_eq!(
+            plan.deleted_stale,
+            vec!["scripts/b.sh"],
             "b.sh equals the old base's"
         );
+        assert!(plan.kept.is_empty());
         assert_eq!(plan.repo_only_count, 1);
+    }
+
+    #[test]
+    fn with_keep_stale_an_unchanged_copy_is_kept_and_marked() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(cache.path(), "0.25.0", &[("scripts/b.sh", "old b\n")]);
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/b.sh", "new b\n")]);
+        let repo = repo_with(&[("scripts/b.sh", "old b\n")]);
+        let plan = plan_bump(repo.path(), &new, Some(&old), true).unwrap();
+        assert!(plan.deleted_stale.is_empty());
+        assert_eq!(plan.kept.len(), 1);
+        assert_eq!(plan.kept[0].file.path, "scripts/b.sh");
+        assert!(plan.kept[0].stale_copy_of_from);
+    }
+
+    #[test]
+    fn without_an_old_base_nothing_is_stale() {
+        let cache = tempfile::tempdir().unwrap();
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/b.sh", "new b\n")]);
+        let repo = repo_with(&[("scripts/b.sh", "old b\n")]);
+        let plan = plan_bump(repo.path(), &new, None, false).unwrap();
+        assert!(plan.deleted_stale.is_empty());
+        assert_eq!(plan.kept.len(), 1);
+        assert!(!plan.kept[0].stale_copy_of_from);
     }
 
     #[test]
@@ -967,11 +1190,72 @@ mod tests {
         let old = fetched(cache.path(), "0.25.0", &[("scripts/b.sh", "old b\n")]);
         let new = fetched(cache.path(), "0.26.0", &[("scripts/b.sh", "new b\n")]);
         let repo = repo_with(&[("scripts/b.sh", "my b\nline\n")]);
-        let plan = plan_bump(repo.path(), &new, Some(&old)).unwrap();
+        let plan = plan_bump(repo.path(), &new, Some(&old), false).unwrap();
         assert!(plan.deleted.is_empty());
+        assert!(plan.deleted_stale.is_empty());
         assert!(!plan.kept[0].stale_copy_of_from);
         assert_eq!(plan.kept[0].file.added, 2);
         assert_eq!(plan.kept[0].file.removed, 1);
+    }
+
+    #[test]
+    fn github_scan_reports_file_line_and_text_of_each_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(
+            dir.path(),
+            ".github/workflows/ci.yml",
+            "name: ci\n  - run: .conductor/tests/run.sh\n  - run: ls\n",
+        );
+        write_fixture(
+            dir.path(),
+            ".github/actions/x/action.yml",
+            "run: ./.conductor/tests/run.sh && .conductor/scripts/b.sh\n",
+        );
+        std::fs::write(dir.path().join(".github/blob.bin"), [0xff, 0xfe, 0x00]).unwrap();
+        let scan = scan_github_mentions(
+            dir.path(),
+            &["tests/run.sh".to_string(), "scripts/b.sh".to_string()],
+        );
+        assert!(scan.errors.is_empty(), "non-UTF-8 is not an error");
+        let hits = scan.mentions;
+        let got: Vec<_> = hits
+            .iter()
+            .map(|h| (h.file.as_str(), h.line, h.deleted.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (".github/actions/x/action.yml", 1, ".conductor/scripts/b.sh"),
+                (".github/actions/x/action.yml", 1, ".conductor/tests/run.sh"),
+                (".github/workflows/ci.yml", 2, ".conductor/tests/run.sh"),
+            ]
+        );
+        assert_eq!(hits[2].text, "- run: .conductor/tests/run.sh");
+    }
+
+    #[test]
+    fn github_scan_without_a_github_dir_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let scan = scan_github_mentions(dir.path(), &["a.sh".to_string()]);
+        assert!(scan.mentions.is_empty() && scan.errors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_scan_reports_unreadable_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), ".github/workflows/ci.yml", "run: x\n");
+        let locked = dir.path().join(".github/workflows/locked.yml");
+        std::fs::write(&locked, ".conductor/a.sh\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = scan_github_mentions(dir.path(), &["a.sh".to_string()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if std::fs::read_to_string(&locked).is_ok() && scan.errors.is_empty() {
+            return; // running as root: permissions don't apply
+        }
+        assert_eq!(scan.errors.len(), 1);
+        assert!(scan.errors[0].starts_with(".github/workflows/locked.yml: "));
     }
 
     #[test]
@@ -1065,6 +1349,7 @@ mod tests {
             branch: Some("chore/pipeline-base-0-26-0".into()),
             plan: BumpPlan {
                 deleted: vec!["scripts/a.sh".into()],
+                deleted_stale: vec!["scripts/c.sh".into()],
                 kept: vec![KeptOverride {
                     file: Override {
                         path: "scripts/b.sh".into(),
@@ -1097,6 +1382,14 @@ mod tests {
             }],
             release_notes_error: None,
             old_base_error: None,
+            keep_stale: true,
+            github_mentions: vec![GithubMention {
+                deleted: ".conductor/scripts/c.sh".into(),
+                file: ".github/workflows/ci.yml".into(),
+                line: 12,
+                text: "run: .conductor/scripts/c.sh".into(),
+            }],
+            github_scan_errors: vec![],
             commit: None,
             pr_url: None,
             stopped: None,
@@ -1110,6 +1403,8 @@ mod tests {
         let order = [
             "## Summary",
             "## Deleted",
+            "## Deleted: unchanged copies of `0.25.0`",
+            "## Referenced outside conductor",
             "## Overrides kept",
             "## Checks",
             "## Smokes",
@@ -1119,7 +1414,11 @@ mod tests {
             assert!(at(w[0]) < at(w[1]), "{} before {}", w[0], w[1]);
         }
         assert!(body.contains("- `.conductor/scripts/a.sh`"));
-        assert!(body.contains("`.conductor/scripts/b.sh` (+3 -1) — unchanged copy"));
+        assert!(body.contains("`.conductor/scripts/b.sh` (+3 -1) — kept with --keep-stale"));
+        assert!(body.contains("- `.conductor/scripts/c.sh`"));
+        assert!(body.contains("Restore one if something outside conductor"));
+        assert!(body.contains("- `.github/workflows/ci.yml:12`: ` run: .conductor/scripts/c.sh `"));
+        assert!(body.contains("1 unchanged copie(s) of the old base deleted"));
         assert!(body.contains("- `review-pr`: pass, run `R2`"));
         assert!(
             body.contains("- `ticket-to-pr`: skipped, required input without a value: ticket_id")
@@ -1132,6 +1431,42 @@ mod tests {
     #[test]
     fn body_has_no_closes_without_a_ticket() {
         assert!(!render_pr_body(&report(), None).contains("Closes"));
+    }
+
+    #[test]
+    fn body_lists_github_scan_errors_only_when_there_are_some() {
+        let mut r = report();
+        assert!(!render_pr_body(&r, None).contains("not fully scanned"));
+        r.github_scan_errors = vec![".github/workflows: permission denied".into()];
+        let body = render_pr_body(&r, None);
+        assert!(body.contains("## `.github/` not fully scanned"), "{body}");
+        assert!(
+            body.contains("- .github/workflows: permission denied"),
+            "{body}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_scan_reports_an_unreadable_directory_relative_to_the_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), ".github/workflows/ci.yml", "run: x\n");
+        let locked = dir.path().join(".github/workflows/locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = scan_github_mentions(dir.path(), &["a.sh".to_string()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if scan.errors.is_empty() {
+            return; // running as root: permissions don't apply
+        }
+        assert_eq!(scan.errors.len(), 1);
+        assert!(
+            scan.errors[0].starts_with(".github/workflows/locked: "),
+            "{:?}",
+            scan.errors
+        );
+        assert!(!scan.errors[0].contains(dir.path().to_str().unwrap()));
     }
 
     #[test]
@@ -1214,6 +1549,12 @@ mod tests {
         write_fixture(&wt, ".conductor/scripts/a.sh", "same\n");
         write_fixture(&wt, ".conductor/scripts/b.sh", "mine\n");
         write_fixture(&wt, ".conductor/scripts/own.sh", "own\n");
+        write_fixture(&wt, ".conductor/scripts/c.sh", "old c\n");
+        write_fixture(
+            &wt,
+            ".github/workflows/ci.yml",
+            "jobs:\n  t:\n    run: .conductor/scripts/c.sh\n",
+        );
         git_fixture(&wt, &["add", "-A"]);
         git_fixture(&wt, &["commit", "-q", "-m", "init"]);
         git_fixture(&wt, &["checkout", "-q", "-b", "chore/pipeline-base-0-26-0"]);
@@ -1221,12 +1562,20 @@ mod tests {
         install_fixture_base(
             &cache,
             "0.25.0",
-            &[("scripts/a.sh", "old a\n"), ("scripts/b.sh", "old b\n")],
+            &[
+                ("scripts/a.sh", "old a\n"),
+                ("scripts/b.sh", "old b\n"),
+                ("scripts/c.sh", "old c\n"),
+            ],
         );
         install_fixture_base(
             &cache,
             "0.26.0",
-            &[("scripts/a.sh", "same\n"), ("scripts/b.sh", "new b\n")],
+            &[
+                ("scripts/a.sh", "same\n"),
+                ("scripts/b.sh", "new b\n"),
+                ("scripts/c.sh", "new c\n"),
+            ],
         );
         Fixture {
             _root: root,
@@ -1269,6 +1618,7 @@ mod tests {
                 from: Some("0.25.0"),
                 to: "0.26.0",
                 ticket_number: Some("7"),
+                keep_stale: false,
             },
             &deps,
         )
@@ -1300,6 +1650,10 @@ mod tests {
         );
         assert_eq!(report.plan.deleted, vec!["scripts/a.sh"]);
         assert_eq!(report.plan.kept[0].file.path, "scripts/b.sh");
+        assert_eq!(report.plan.deleted_stale, vec!["scripts/c.sh"]);
+        assert_eq!(report.github_mentions.len(), 1);
+        assert_eq!(report.github_mentions[0].file, ".github/workflows/ci.yml");
+        assert_eq!(report.github_mentions[0].line, 3);
 
         // One new commit with the pin and the deletion, not the stray file.
         assert_eq!(commit_count(&f.wt), 2);
@@ -1308,6 +1662,8 @@ mod tests {
         let files = String::from_utf8_lossy(&files.stdout).to_string();
         assert!(files.contains(".conductor/pipeline.toml"), "{files}");
         assert!(files.contains(".conductor/scripts/a.sh"), "{files}");
+        assert!(files.contains(".conductor/scripts/c.sh"), "{files}");
+        assert!(!f.wt.join(".conductor/scripts/c.sh").exists());
         assert!(!files.contains("unrelated"), "{files}");
         assert!(!f.wt.join(".conductor/scripts/a.sh").exists());
         assert!(f.wt.join(".conductor/scripts/b.sh").exists());
@@ -1326,6 +1682,12 @@ mod tests {
         assert_eq!(req.base_branch, "main");
         assert!(req.body.contains("`.conductor/scripts/a.sh`"));
         assert!(req.body.contains("`.conductor/scripts/b.sh`"));
+        assert!(req
+            .body
+            .contains("## Deleted: unchanged copies of `0.25.0`"));
+        assert!(req.body.contains("- `.conductor/scripts/c.sh`"));
+        assert!(req.body.contains("## Referenced outside conductor"));
+        assert!(req.body.contains("`.github/workflows/ci.yml:3`"));
         assert!(req.body.contains("run `R1`"));
         assert!(req.body.contains("ref devinrosen/conductor-ai#5"));
     }
@@ -1393,6 +1755,15 @@ mod tests {
 
     /// Run `run_bump` for a repo registered at the fixture's checkout (pinned to 0.25.0).
     fn run_bump_on(f: &Fixture, version: &str, dry_run: bool) -> Result<BumpReport> {
+        run_bump_with(f, version, dry_run, false)
+    }
+
+    fn run_bump_with(
+        f: &Fixture,
+        version: &str,
+        dry_run: bool,
+        keep_stale: bool,
+    ) -> Result<BumpReport> {
         let conn = crate::test_helpers::create_test_conn();
         crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", &f.wt.display().to_string());
         let lister = || Ok(vec![rel("v0.26.0", "notes")]);
@@ -1415,6 +1786,7 @@ mod tests {
                 from_branch: Some("main".into()),
                 ticket: None,
                 dry_run,
+                keep_stale,
             },
             &deps,
         )
@@ -1447,11 +1819,39 @@ mod tests {
         assert_eq!(report.plan.kept.len(), 1);
         assert_eq!(report.plan.kept[0].file.path, "scripts/b.sh");
         assert_eq!(report.old_base_error, None);
+        assert_eq!(report.plan.deleted_stale, vec!["scripts/c.sh".to_string()]);
+        assert_eq!(report.github_mentions.len(), 1);
+        assert_eq!(report.github_mentions[0].file, ".github/workflows/ci.yml");
+        assert_eq!(report.github_mentions[0].line, 3);
+        assert_eq!(
+            report.github_mentions[0].text,
+            "run: .conductor/scripts/c.sh"
+        );
         assert!(
             f.wt.join(".conductor/scripts/a.sh").exists(),
             "nothing deleted"
         );
+        assert!(f.wt.join(".conductor/scripts/c.sh").exists());
         assert_eq!(read_pin(&f.wt).unwrap().as_deref(), Some("0.25.0"));
+    }
+
+    #[test]
+    fn run_bump_with_keep_stale_keeps_the_copy() {
+        let f = fixture();
+        let report = run_bump_with(&f, "0.26.0", true, true).unwrap();
+        assert!(report.keep_stale);
+        assert!(report.plan.deleted_stale.is_empty());
+        let c = report
+            .plan
+            .kept
+            .iter()
+            .find(|k| k.file.path == "scripts/c.sh")
+            .expect("c.sh kept");
+        assert!(c.stale_copy_of_from);
+        assert!(report
+            .github_mentions
+            .iter()
+            .all(|m| m.deleted != ".conductor/scripts/c.sh"));
     }
 
     #[test]
@@ -1464,5 +1864,16 @@ mod tests {
             "the failed fetch is in the report"
         );
         assert!(report.plan.kept.iter().all(|k| !k.stale_copy_of_from));
+        assert!(report.plan.deleted_stale.is_empty());
+        assert!(report
+            .plan
+            .kept
+            .iter()
+            .any(|k| k.file.path == "scripts/c.sh"));
+        let mut r = report;
+        r.dry_run = false;
+        let body = render_pr_body(&r, None);
+        assert!(body.contains("can't be identified"), "{body}");
+        assert!(body.contains("are kept among the overrides"), "{body}");
     }
 }
