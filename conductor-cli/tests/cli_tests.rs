@@ -639,6 +639,8 @@ fn workflow_run_background_reports_unknown_worktree() {
 
 /// Run the hidden `workflow launch-detached` with `spec` on stdin. Its notify fd
 /// is 2, so what the child reports on the pipe arrives as the captured stderr.
+/// That stderr also carries the child's log lines until it redirects its output,
+/// so the reply is not necessarily the first line: use `launched_run_id`.
 ///
 /// The shared helper pins `PATH` to `/usr/bin:/bin` so `claude`, `gh` and `tmux`
 /// are missing, as on CI: a prerequisite warning must never reach the notify pipe.
@@ -662,6 +664,22 @@ fn launch_detached(home: &std::path::Path, spec: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+/// The run ID from a launch reply: the first word of the line shaped like
+/// `<run id> <version> <sha>`. Log lines can precede it on stderr. Panics with the
+/// whole output when no line has that shape.
+#[cfg(unix)]
+fn launched_run_id(reply: &str) -> String {
+    reply
+        .lines()
+        .find_map(|line| {
+            let mut words = line.split_whitespace();
+            let id = words.next()?;
+            (id.len() == 26 && words.next() == Some(env!("CARGO_PKG_VERSION")))
+                .then(|| id.to_string())
+        })
+        .unwrap_or_else(|| panic!("no run ID line in the launch output: {reply:?}"))
+}
+
 /// The MCP server's launch path: the child reports the run ID and its build, and
 /// the run completes in that process (#3124).
 #[cfg(unix)]
@@ -683,19 +701,16 @@ fn workflow_launch_detached_reports_run_id_and_build_and_completes() {
         String::from_utf8_lossy(&out.stderr)
     );
     let reply = String::from_utf8(out.stderr).unwrap();
-    let mut words = reply.split_whitespace();
-    let run_id = words.next().unwrap();
-    assert_eq!(run_id.len(), 26, "reply: {reply:?}");
-    assert_eq!(words.next(), Some(env!("CARGO_PKG_VERSION")), "{reply:?}");
+    let run_id = launched_run_id(&reply);
 
     let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
     let status: String = conn
         .query_row(
             "SELECT status FROM workflow_runs WHERE id = ?1",
-            [run_id],
+            [&run_id],
             |r| r.get(0),
         )
-        .unwrap();
+        .unwrap_or_else(|e| panic!("no row for {run_id}: {e}; launch output: {reply:?}"));
     assert_eq!(status, "completed");
 }
 
@@ -740,13 +755,13 @@ fn workflow_launch_detached_applies_input_defaults() {
         String::from_utf8_lossy(&out.stderr)
     );
     let reply = String::from_utf8(out.stderr).unwrap();
-    let run_id = reply.split_whitespace().next().unwrap();
+    let run_id = launched_run_id(&reply);
 
     let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
     let (status, inputs): (String, String) = conn
         .query_row(
             "SELECT status, inputs FROM workflow_runs WHERE id = ?1",
-            [run_id],
+            [&run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
@@ -775,7 +790,10 @@ fn workflow_launch_detached_reports_a_missing_workflow() {
     let out = launch_detached(home.path(), &spec.to_string());
     assert!(!out.status.success());
     let reply = String::from_utf8(out.stderr).unwrap();
-    assert!(reply.starts_with("ERROR:"), "reply: {reply:?}");
+    assert!(
+        reply.lines().any(|l| l.starts_with("ERROR:")),
+        "reply: {reply:?}"
+    );
 }
 
 /// A resume of a run that doesn't exist is reported as an `ERROR:` line.
@@ -787,7 +805,10 @@ fn workflow_launch_detached_resume_reports_an_unknown_run() {
     let out = launch_detached(home.path(), &spec.to_string());
     assert!(!out.status.success());
     let reply = String::from_utf8(out.stderr).unwrap();
-    assert!(reply.starts_with("ERROR:"), "reply: {reply:?}");
+    assert!(
+        reply.lines().any(|l| l.starts_with("ERROR:")),
+        "reply: {reply:?}"
+    );
 }
 
 /// A resume of a run that already completed can't be resumed: the child reports
@@ -804,13 +825,16 @@ fn workflow_launch_detached_resume_reports_a_non_resumable_run() {
     let out = launch_detached(home.path(), &run_spec.to_string());
     assert!(out.status.success());
     let reply = String::from_utf8(out.stderr).unwrap();
-    let run_id = reply.split_whitespace().next().unwrap().to_string();
+    let run_id = launched_run_id(&reply);
 
     let spec = serde_json::json!({"kind": "resume", "run_id": run_id});
     let out = launch_detached(home.path(), &spec.to_string());
     assert!(!out.status.success());
     let reply = String::from_utf8(out.stderr).unwrap();
-    assert!(reply.starts_with("ERROR:"), "reply: {reply:?}");
+    assert!(
+        reply.lines().any(|l| l.starts_with("ERROR:")),
+        "reply: {reply:?}"
+    );
 }
 
 /// A spec the child can't parse is reported the same way.
@@ -822,7 +846,9 @@ fn workflow_launch_detached_reports_an_invalid_spec() {
     assert!(!out.status.success());
     let reply = String::from_utf8(out.stderr).unwrap();
     assert!(
-        reply.starts_with("ERROR:") && reply.contains("launch spec"),
+        reply
+            .lines()
+            .any(|l| l.starts_with("ERROR:") && l.contains("launch spec")),
         "reply: {reply:?}"
     );
 }
@@ -2239,7 +2265,8 @@ fn failed_usage_limit_run(
     });
     let out = launch_detached(home, &spec.to_string());
     let reply = String::from_utf8(out.stderr).unwrap();
-    let run_id = reply.split_whitespace().next().unwrap().to_string();
+    assert!(out.status.success(), "launch failed: {reply:?}");
+    let run_id = launched_run_id(&reply);
     let wt_id =
         register_repo_and_worktree_fixture(home, fixture.path(), Some(fixture.path())).unwrap();
     let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
@@ -2249,7 +2276,7 @@ fn failed_usage_limit_run(
             [&run_id],
             |r| r.get(0),
         )
-        .unwrap();
+        .unwrap_or_else(|e| panic!("no row for {run_id}: {e}; launch output: {reply:?}"));
     assert_eq!(status, "failed", "the first attempt must fail: {reply}");
     conn.execute(
         "UPDATE workflow_runs SET worktree_id = ?1, \
@@ -2281,15 +2308,18 @@ fn usage_waiter_resumes_the_run_after_the_reset_time() {
     let (_fx, marker, run_id) = failed_usage_limit_run(home.path(), Some(&after_ts));
     std::fs::write(&marker, "").unwrap();
 
-    let started = std::time::Instant::now();
     conductor_cmd(home.path())
         .args(["workflow", "resume", &run_id, "--after", &after_ts])
         .assert()
         .success()
         .stdout(predicate::str::contains("completed successfully"));
+    // Compare with the reset time, not with how long the command took: the setup above
+    // (launching and failing a run) can use up most of the 3 s under load (#3605).
+    let finished = chrono::Utc::now();
     assert!(
-        started.elapsed() >= std::time::Duration::from_secs(1),
-        "the waiter must sleep until the reset time"
+        finished >= after,
+        "the waiter must sleep until the reset time ({after_ts}), but the resume finished at {}",
+        finished.to_rfc3339()
     );
     let (status, resume_after, pid, resumes) = run_cols(home.path(), &run_id);
     assert_eq!(status, "completed");
