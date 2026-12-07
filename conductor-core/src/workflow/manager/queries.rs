@@ -165,7 +165,45 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
         .optional()?)
 }
 
+/// Set `stop_reason` on a `Failed` run whose deepest failed step is a deliberate stop
+/// (see [`super::failure_chain::run_stop_reason`]). Other runs are left as they are.
+pub(super) fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
+    if run.status == WorkflowRunStatus::Failed {
+        run.stop_reason = super::failure_chain::run_stop_reason(conn, &run.id);
+    }
+}
+
+/// Run a list query that selects run rows and fill `stop_reason` on each `Failed` one.
+///
+/// Every run-list query goes through here so none can forget the enrichment. Each `Failed`
+/// row costs a last-failed-step lookup plus one per child run below it (at most
+/// `MAX_DEPTH`), on every poll of the TUI and web lists; non-failed rows cost nothing.
+fn query_runs<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<ConductorWorkflowRun>> {
+    let mut runs = query_collect(conn, sql, params, row_to_conductor_run)?;
+    for run in &mut runs {
+        fill_stop_reason(conn, run);
+    }
+    Ok(runs)
+}
+
 pub fn get_workflow_run(conn: &Connection, id: &str) -> Result<Option<ConductorWorkflowRun>> {
+    let mut run = get_workflow_run_unenriched(conn, id)?;
+    if let Some(r) = run.as_mut() {
+        fill_stop_reason(conn, r);
+    }
+    Ok(run)
+}
+
+/// Run lookup that leaves `stop_reason` unset. The stop classifier walks runs through this,
+/// so reading a run to classify it never classifies again.
+pub(super) fn get_workflow_run_unenriched(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<ConductorWorkflowRun>> {
     Ok(conn
         .query_row(
             &format!("SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs WHERE id = :id"),
@@ -493,14 +531,13 @@ pub fn list_workflow_runs_for_worktree(
     worktree_id: &str,
     include_dry_run: bool,
 ) -> Result<Vec<ConductorWorkflowRun>> {
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
              WHERE worktree_id = :worktree_id AND {DRY_RUN_FILTER} ORDER BY started_at DESC"
         ),
         named_params! { ":worktree_id": worktree_id, ":include_dry_run": include_dry_run },
-        row_to_conductor_run,
     )
 }
 
@@ -512,7 +549,7 @@ pub fn list_workflow_runs_filtered(
 ) -> Result<Vec<ConductorWorkflowRun>> {
     if let Some(s) = status {
         let status_str = s.to_string();
-        query_collect(
+        query_runs(
             conn,
             &format!(
                 "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
@@ -521,7 +558,6 @@ pub fn list_workflow_runs_filtered(
                      ORDER BY started_at DESC"
             ),
             named_params! { ":worktree_id": worktree_id, ":status": status_str, ":include_dry_run": include_dry_run },
-            row_to_conductor_run,
         )
     } else {
         list_workflow_runs_for_worktree(conn, worktree_id, include_dry_run)
@@ -548,7 +584,7 @@ pub fn list_workflow_runs_by_repo_id_filtered(
         ACTIVE_WORKTREE_GUARD
     };
     let status_str = status.map(|s| s.to_string());
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT workflow_runs.* \
@@ -562,7 +598,6 @@ pub fn list_workflow_runs_by_repo_id_filtered(
                  ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset"
         ),
         named_params! { ":repo_id": repo_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":limit": limit as i64, ":offset": offset as i64 },
-        row_to_conductor_run,
     )
 }
 
@@ -579,7 +614,7 @@ pub fn list_workflow_runs_filtered_paginated(
     flags: RunListFlags,
 ) -> Result<Vec<ConductorWorkflowRun>> {
     let status_str = status.map(|s| s.to_string());
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
@@ -590,7 +625,6 @@ pub fn list_workflow_runs_filtered_paginated(
                  ORDER BY started_at DESC LIMIT :limit OFFSET :offset"
         ),
         named_params! { ":worktree_id": worktree_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":limit": limit as i64, ":offset": offset as i64 },
-        row_to_conductor_run,
     )
 }
 
@@ -601,7 +635,7 @@ pub fn list_all_workflow_runs(
     conn: &Connection,
     limit: usize,
 ) -> Result<Vec<ConductorWorkflowRun>> {
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT workflow_runs.* \
@@ -612,7 +646,6 @@ pub fn list_all_workflow_runs(
                  ORDER BY workflow_runs.started_at DESC LIMIT :limit"
         ),
         named_params! { ":limit": limit as i64 },
-        row_to_conductor_run,
     )
 }
 
@@ -724,7 +757,7 @@ pub fn list_workflow_runs_by_repo_id(
     limit: usize,
     offset: usize,
 ) -> Result<Vec<ConductorWorkflowRun>> {
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT workflow_runs.* \
@@ -736,7 +769,6 @@ pub fn list_workflow_runs_by_repo_id(
                  ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset"
         ),
         named_params! { ":repo_id": repo_id, ":limit": limit as i64, ":offset": offset as i64 },
-        row_to_conductor_run,
     )
 }
 
@@ -765,7 +797,7 @@ pub fn list_root_workflow_runs(
     conn: &Connection,
     limit: usize,
 ) -> Result<Vec<ConductorWorkflowRun>> {
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
@@ -773,7 +805,6 @@ pub fn list_root_workflow_runs(
                  ORDER BY started_at DESC LIMIT :limit"
         ),
         named_params! { ":limit": limit as i64 },
-        row_to_conductor_run,
     )
 }
 
@@ -789,7 +820,7 @@ pub fn list_active_non_worktree_workflow_runs(
     conn: &Connection,
     limit: i64,
 ) -> Result<Vec<ConductorWorkflowRun>> {
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS}{CONDUCTOR_RUN_EXTRA} FROM workflow_runs \
@@ -806,7 +837,6 @@ pub fn list_active_non_worktree_workflow_runs(
                  ORDER BY started_at DESC LIMIT :limit"
         ),
         named_params! { ":limit": limit },
-        row_to_conductor_run,
     )
 }
 
@@ -869,7 +899,7 @@ pub fn list_workflow_runs_for_repo(
     repo_id: &str,
     limit: usize,
 ) -> Result<Vec<ConductorWorkflowRun>> {
-    query_collect(
+    query_runs(
         conn,
         &format!(
             "SELECT DISTINCT workflow_runs.* \
@@ -880,7 +910,6 @@ pub fn list_workflow_runs_for_repo(
              ORDER BY workflow_runs.started_at DESC LIMIT :limit"
         ),
         named_params! { ":repo_id": repo_id, ":limit": limit as i64 },
-        row_to_conductor_run,
     )
 }
 
@@ -987,12 +1016,7 @@ pub fn list_workflow_runs_page(
              ORDER BY workflow_runs.started_at DESC, workflow_runs.id DESC \
              LIMIT ? OFFSET ?"
     );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(params.iter()),
-        row_to_conductor_run,
-    )?;
-    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    query_runs(conn, &sql, rusqlite::params_from_iter(params.iter()))
 }
 
 /// Batch-lookup the parent `workflow_run_id` for a set of agent run IDs.

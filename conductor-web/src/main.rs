@@ -379,22 +379,23 @@ async fn main() -> Result<()> {
                 // Collect push payloads for workflow run transitions (sent in outer async context).
                 let mut wf_push_payloads: Vec<PushPayload> = Vec::new();
                 for t in &wf_transitions {
+                    // A failed run that stopped on purpose says so, with its reason.
+                    let stop_reason = if t.succeeded {
+                        None
+                    } else {
+                        workflow_runs
+                            .iter()
+                            .find(|r| r.id == t.run_id)
+                            .and_then(|r| r.stop_reason.as_deref())
+                    };
+                    let (title, body) = conductor_core::notify::workflow_push_text(
+                        t.succeeded,
+                        &t.workflow_name,
+                        stop_reason,
+                    );
                     wf_push_payloads.push(PushPayload {
-                        title: if t.succeeded {
-                            "Workflow Completed"
-                        } else {
-                            "Workflow Failed"
-                        }
-                        .to_string(),
-                        body: format!(
-                            "Workflow '{}' {}",
-                            t.workflow_name,
-                            if t.succeeded {
-                                "completed successfully"
-                            } else {
-                                "failed"
-                            }
-                        ),
+                        title,
+                        body,
                         tag: Some(format!("workflow-run-{}", t.run_id)),
                         url: Some(format!("/workflows/runs/{}", t.run_id)),
                     });

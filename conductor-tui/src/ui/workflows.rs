@@ -1229,15 +1229,7 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                         ));
                     }
 
-                    if run.status == WorkflowRunStatus::Failed {
-                        if let Some(ref err) = run.error {
-                            let snippet = truncate(err.lines().next().unwrap_or(""), 50);
-                            spans.push(Span::styled(
-                                format!("  {snippet}"),
-                                Style::default().fg(state.theme.label_error),
-                            ));
-                        }
-                    }
+                    spans.extend(failure_snippet_span(run, &state.theme, 50));
                     push_usage_limit_span(&mut spans, run, state.theme.label_warning);
 
                     ListItem::new(Line::from(spans))
@@ -1292,15 +1284,7 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
                         ));
                     }
 
-                    if run.status == WorkflowRunStatus::Failed {
-                        if let Some(ref err) = run.error {
-                            let snippet = truncate(err.lines().next().unwrap_or(""), 40);
-                            spans.push(Span::styled(
-                                format!("  {snippet}"),
-                                Style::default().fg(state.theme.label_error),
-                            ));
-                        }
-                    }
+                    spans.extend(failure_snippet_span(run, &state.theme, 40));
                     push_usage_limit_span(&mut spans, run, state.theme.label_warning);
 
                     ListItem::new(Line::from(spans))
@@ -1554,10 +1538,25 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
                 Span::raw(started_display),
             ]),
             // Row 7: Summary (show "see pane below" when Error pane is visible)
-            if has_error {
+            if has_error && run.stop_reason.is_none() {
                 Line::from(vec![
                     Span::styled(" Summary:  ", label_style),
                     Span::styled("—", Style::default().fg(state.theme.label_secondary)),
+                ])
+            } else if let Some(reason) = run
+                .stop_reason
+                .as_ref()
+                .filter(|_| run.status == WorkflowRunStatus::Failed)
+            {
+                Line::from(vec![
+                    Span::styled(
+                        " Stopped:  ",
+                        Style::default().fg(state.theme.label_warning),
+                    ),
+                    Span::styled(
+                        reason.clone(),
+                        Style::default().fg(state.theme.label_warning),
+                    ),
                 ])
             } else if run.status == WorkflowRunStatus::Failed {
                 Line::from(vec![
@@ -2247,6 +2246,32 @@ fn ordinal_suffix(n: i64) -> &'static str {
 }
 
 /// Appends the "⏲ resume time" span for a run failed by a usage limit.
+/// The snippet after a failed run's name in a run list: `stopped: <reason>` in the warning
+/// colour for a deliberate stop (a refusal, a rejected gate), else the first line of the
+/// error in the error colour. `None` for a run that did not fail or has neither.
+fn failure_snippet_span(
+    run: &ConductorWorkflowRun,
+    theme: &Theme,
+    width: usize,
+) -> Option<Span<'static>> {
+    if run.status != WorkflowRunStatus::Failed {
+        return None;
+    }
+    if let Some(reason) = &run.stop_reason {
+        let snippet = truncate(reason.lines().next().unwrap_or(""), width);
+        return Some(Span::styled(
+            format!("  stopped: {snippet}"),
+            Style::default().fg(theme.label_warning),
+        ));
+    }
+    let err = run.error.as_ref()?;
+    let snippet = truncate(err.lines().next().unwrap_or(""), width);
+    Some(Span::styled(
+        format!("  {snippet}"),
+        Style::default().fg(theme.label_error),
+    ))
+}
+
 fn push_usage_limit_span(
     spans: &mut Vec<Span<'static>>,
     run: &conductor_core::workflow::ConductorWorkflowRun,

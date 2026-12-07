@@ -359,6 +359,7 @@ mod tests {
             target_label: Some("my-repo/main".into()),
             default_bot_name: None,
             usage_limit: None,
+            stop_reason: None,
         }];
         let output = format_active_runs_for_slack(&runs);
         assert!(output.contains("Active workflow runs (1)"));

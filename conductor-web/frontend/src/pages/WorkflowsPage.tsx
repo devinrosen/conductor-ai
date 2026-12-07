@@ -456,7 +456,7 @@ export function WorkflowsPage() {
                     </td>
                     <td className="px-3 py-1.5">
                       <div className="flex items-center gap-1.5">
-                        <StatusBadge status={run.status} />
+                        <StatusBadge status={run.status} stopReason={run.stop_reason} />
                         {run.dry_run && (
                           <span className="text-[10px] px-1 py-0.5 bg-yellow-100 text-yellow-700 rounded">dry</span>
                         )}

@@ -21,6 +21,11 @@ pub struct ConductorWorkflowRun {
     /// Set on a run that failed on a Claude usage limit and can resume later (#3492).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<UsageLimitState>,
+    /// Set on a `failed` run that ended on purpose: a script wrote the `conductor-stop:`
+    /// marker as its last stderr line, or a person rejected a gate. The stored status stays
+    /// `failed`; every surface reads this field to show the run as stopped (#3611).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
 }
 
 /// A usage-limit failure waiting for its window to reset.

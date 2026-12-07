@@ -17,22 +17,28 @@ source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
 
-refuse() { echo "verify-and-merge: $*" >&2; exit 1; }
+# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
+# line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
+# flatten their message to one line, so embedded command output can neither push the marker off
+# the last line nor put a line of its own that starts with it.
+refuse() { printf 'conductor-stop: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+# An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
-[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || refuse "no valid PR number"
-[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || refuse "no valid head SHA"
+[[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
+[[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 # dry_run is an engine built-in, always set.
 DRY_RUN="${DRY_RUN:-}"
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object")' >/dev/null 2>&1 \
-  || refuse "verification report unreadable (verify-acceptance gave no verified/criteria)"
+  || fail "verification report unreadable (verify-acceptance gave no verified/criteria)"
 
 # A report claiming verified while a criterion failed must never reach the merge.
 echo "${PRIOR_OUTPUT}" | jq -e '.verified == true and ([.criteria[] | select(.status == "fail")] | length) > 0' >/dev/null 2>&1 \
-  && refuse "report says verified but a criterion has status fail; nothing was merged"
+  && fail "report says verified but a criterion has status fail; nothing was merged"
 
 [ "$(git rev-parse HEAD)" = "${HEAD_SHA}" ] || refuse "the branch head moved during verification; re-run verify-and-merge"
-[ -z "$(git status --porcelain)" ] || refuse "verify-acceptance left changes in the worktree; nothing was merged"
+[ -z "$(git status --porcelain)" ] || fail "verify-acceptance left changes in the worktree; nothing was merged"
 
 VERIFIED=$(echo "${PRIOR_OUTPUT}" | jq -r '.verified')
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
@@ -68,18 +74,18 @@ else
   # A resume or re-run must not post a second report for the same head and verdict;
   # a pass after an earlier fail at the same head still posts.
   VERDICT=pass; [ "${VERIFIED}" = "true" ] || VERDICT=fail
-  OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || refuse "could not resolve the repository"
+  OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
   # Only a report from a trusted author counts (the same rule as check-pr-ready's review
   # check): anyone else's look-alike comment must not suppress the real report.
   EXISTING=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" | jq -s --arg sha "${HEAD_SHA:0:7}" --arg verdict "${VERDICT}" --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
     [ add // [] | .[] | select((.body // "") | contains("<!-- conductor-verification -->"))
       | select(trusted_author($bots))
       | select((.body // "") | contains("Head: `" + $sha + "`. Verdict: `" + $verdict + "`")) ] | length') \
-    || refuse "could not list the comments of PR #${PR_NUMBER}"
+    || fail "could not list the comments of PR #${PR_NUMBER}"
   if [ "${EXISTING}" -gt 0 ]; then
     echo "A verification report for ${HEAD_SHA:0:7} is already on PR #${PR_NUMBER}; not posting another." >&2
   else
-    gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null || refuse "could not post the report on PR #${PR_NUMBER}"
+    gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null || fail "could not post the report on PR #${PR_NUMBER}"
   fi
 fi
 
