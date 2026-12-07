@@ -74,7 +74,8 @@ pub use manager::definitions::{
 pub use manager::failure_chain::{
     chain_or_empty, child_failure_chain, failed_call_step_chain, format_failure_cause,
     is_workflow_call_step, render_failure_tree, render_step_failure_tree, run_chain_if_failed,
-    run_failure_cause, run_failure_chain, run_stop_reason, stop_reason_in, FailureLink, STOP_MARKER,
+    run_failure_cause, run_failure_chain, run_stop_reason, stop_reason_in, FailureLink,
+    STOP_MARKER,
 };
 pub use manager::fan_out::{
     cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items,

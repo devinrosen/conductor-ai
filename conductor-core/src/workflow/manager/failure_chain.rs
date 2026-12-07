@@ -746,8 +746,10 @@ mod tests {
     #[test]
     fn stop_reason_in_takes_the_last_marker_line() {
         assert_eq!(
-            stop_reason_in("Script 'x' exited with code 1\nwarn\nconductor-stop: not merged: stale\n")
-                .as_deref(),
+            stop_reason_in(
+                "Script 'x' exited with code 1\nwarn\nconductor-stop: not merged: stale\n"
+            )
+            .as_deref(),
             Some("not merged: stale")
         );
         assert_eq!(

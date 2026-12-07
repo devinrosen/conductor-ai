@@ -590,9 +590,9 @@ pub fn list_workflow_runs_by_repo_id_filtered(
     with_stop_reasons(
         conn,
         query_collect(
-        conn,
-        &format!(
-            "SELECT workflow_runs.* \
+            conn,
+            &format!(
+                "SELECT workflow_runs.* \
                  FROM workflow_runs \
                  LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
                  WHERE workflow_runs.repo_id = :repo_id \
@@ -601,9 +601,9 @@ pub fn list_workflow_runs_by_repo_id_filtered(
                    AND {TOP_LEVEL_FILTER} \
                    AND {DRY_RUN_FILTER} \
                  ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset"
-        ),
-        named_params! { ":repo_id": repo_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":limit": limit as i64, ":offset": offset as i64 },
-        row_to_conductor_run,
+            ),
+            named_params! { ":repo_id": repo_id, ":status": status_str, ":top_level_only": flags.top_level_only, ":include_dry_run": flags.include_dry_run, ":limit": limit as i64, ":offset": offset as i64 },
+            row_to_conductor_run,
         ),
     )
 }
@@ -649,17 +649,17 @@ pub fn list_all_workflow_runs(
     with_stop_reasons(
         conn,
         query_collect(
-        conn,
-        &format!(
-            "SELECT workflow_runs.* \
+            conn,
+            &format!(
+                "SELECT workflow_runs.* \
                  FROM workflow_runs \
                  LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
                  WHERE ({ACTIVE_WORKTREE_GUARD}) \
                    AND {NOT_DRY_RUN} \
                  ORDER BY workflow_runs.started_at DESC LIMIT :limit"
-        ),
-        named_params! { ":limit": limit as i64 },
-        row_to_conductor_run,
+            ),
+            named_params! { ":limit": limit as i64 },
+            row_to_conductor_run,
         ),
     )
 }
@@ -775,18 +775,18 @@ pub fn list_workflow_runs_by_repo_id(
     with_stop_reasons(
         conn,
         query_collect(
-        conn,
-        &format!(
-            "SELECT workflow_runs.* \
+            conn,
+            &format!(
+                "SELECT workflow_runs.* \
                  FROM workflow_runs \
                  LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
                  WHERE workflow_runs.repo_id = :repo_id \
                    AND ({ACTIVE_WORKTREE_GUARD}) \
                    AND {NOT_DRY_RUN} \
                  ORDER BY workflow_runs.started_at DESC LIMIT :limit OFFSET :offset"
-        ),
-        named_params! { ":repo_id": repo_id, ":limit": limit as i64, ":offset": offset as i64 },
-        row_to_conductor_run,
+            ),
+            named_params! { ":repo_id": repo_id, ":limit": limit as i64, ":offset": offset as i64 },
+            row_to_conductor_run,
         ),
     )
 }
@@ -929,17 +929,17 @@ pub fn list_workflow_runs_for_repo(
     with_stop_reasons(
         conn,
         query_collect(
-        conn,
-        &format!(
-            "SELECT DISTINCT workflow_runs.* \
+            conn,
+            &format!(
+                "SELECT DISTINCT workflow_runs.* \
              FROM workflow_runs \
              LEFT JOIN worktrees ON worktrees.id = workflow_runs.worktree_id \
              WHERE (workflow_runs.repo_id = :repo_id OR worktrees.repo_id = :repo_id) \
                AND {NOT_DRY_RUN} \
              ORDER BY workflow_runs.started_at DESC LIMIT :limit"
-        ),
-        named_params! { ":repo_id": repo_id, ":limit": limit as i64 },
-        row_to_conductor_run,
+            ),
+            named_params! { ":repo_id": repo_id, ":limit": limit as i64 },
+            row_to_conductor_run,
         ),
     )
 }

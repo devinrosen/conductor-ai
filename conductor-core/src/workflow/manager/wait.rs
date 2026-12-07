@@ -1399,7 +1399,14 @@ mod tests {
     fn failed_run_with_step_text(id: &str, text: Option<&str>) -> Connection {
         let conn = setup();
         insert_run(&conn, id, None, "failed", None, "-1 minutes");
-        insert_step(&conn, "s1", id, "check-pr-ready", "-1 minutes", Some("-30 seconds"));
+        insert_step(
+            &conn,
+            "s1",
+            id,
+            "check-pr-ready",
+            "-1 minutes",
+            Some("-30 seconds"),
+        );
         set_step(&conn, "s1", "failed", 0, text);
         conn
     }
@@ -1414,7 +1421,10 @@ mod tests {
         assert_eq!(s.outcome, WaitOutcome::Stopped);
         assert_eq!(s.outcome.exit_code(), 1);
         assert_eq!(s.outcome.as_str(), "stopped");
-        assert_eq!(s.stop_reason.as_deref(), Some("not merged: review is stale"));
+        assert_eq!(
+            s.stop_reason.as_deref(),
+            Some("not merged: review is stale")
+        );
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["outcome"], "stopped");
         assert_eq!(json["stop_reason"], "not merged: review is stale");

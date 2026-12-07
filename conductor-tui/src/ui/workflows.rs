@@ -1579,7 +1579,10 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
                 .filter(|_| run.status == WorkflowRunStatus::Failed)
             {
                 Line::from(vec![
-                    Span::styled(" Stopped:  ", Style::default().fg(state.theme.label_warning)),
+                    Span::styled(
+                        " Stopped:  ",
+                        Style::default().fg(state.theme.label_warning),
+                    ),
                     Span::styled(
                         reason.clone(),
                         Style::default().fg(state.theme.label_warning),
