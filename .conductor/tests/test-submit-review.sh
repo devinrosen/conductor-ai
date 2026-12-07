@@ -164,6 +164,22 @@ payload=$(printf '%s' "$posted_body" | sed -n 's/.*conductor-review-data:v1 \([A
 assert_eq "1" "$(printf '%s' "$payload" | jq '.decided_findings | length' 2>/dev/null)" "decided_findings in the payload"
 assert_eq "true" "$(printf '%s' "$payload" | jq '.overall_approved' 2>/dev/null)" "approved in the payload"
 
+case_begin "an answered Security finding goes back to blocking unless a person answered it (#3624)"
+new_case
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Security","summary":"s","blocking_findings":[],"off_diff_findings":[],
+  "answered_findings":[{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Security","message":"m","answered_by":"bot","reply":"r","answered_by_person":false}]}'
+run_submit
+assert_exit 0
+assert_jq '.event == "REQUEST_CHANGES"'
+new_case
+PRIOR='{"overall_approved":true,"reviewed_by":"Security","summary":"s","blocking_findings":[],"off_diff_findings":[],
+  "answered_findings":[{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Security","message":"m","answered_by":"owner","reply":"r","answered_by_person":true}]}'
+run_submit
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_jq '.event != "REQUEST_CHANGES"'
+
 case_begin "warnings go to stderr, not next to the FLOW_OUTPUT on stdout (#3537)"
 new_case
 # origin/same points at HEAD, so the diff against it is empty.

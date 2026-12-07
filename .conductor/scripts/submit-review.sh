@@ -54,14 +54,15 @@ FILE_OFF_DIFF_ENABLED="true"
 # 1a. Security findings always block.
 #
 # The aggregator may set aside findings that a PR reply already answered
-# (answered_findings). A reply never clears a Security finding, so move any
-# that ended up there back into blocking_findings.
+# (answered_findings). A bot's reply never clears a Security finding; only a person's
+# does (the aggregator sets answered_by_person after checking the reply's author), so
+# move any other answered Security finding back into blocking_findings.
 # ---------------------------------------------------------------------------
 PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq '
-  ((.answered_findings // []) | map(select(.reviewer == "Security"))) as $sec
+  ((.answered_findings // []) | map(select(.reviewer == "Security" and (.answered_by_person != true)))) as $sec
   | if ($sec | length) > 0 then
-      .blocking_findings = ((.blocking_findings // []) + ($sec | map(del(.answered_by, .reply))))
-      | .answered_findings = ((.answered_findings // []) | map(select(.reviewer != "Security")))
+      .blocking_findings = ((.blocking_findings // []) + ($sec | map(del(.answered_by, .reply, .answered_by_person))))
+      | .answered_findings = ((.answered_findings // []) | map(select(.reviewer != "Security" or (.answered_by_person == true))))
     else . end
 ')
 

@@ -19,14 +19,17 @@
 #   read as approval.
 # - review-reply-check (a small agent that runs only when the PR has replies
 #   since the last review) lists findings a reply already answered. Those move
-#   to answered_findings, except: Security findings and critical findings,
-#   which block until fixed (submit-review enforces Security too), and answers
-#   from anyone but a repo owner, member or collaborator or an installed app.
+#   to answered_findings, except: answers from anyone but a repo owner, member or
+#   collaborator or an installed app, and Security and critical findings, which a
+#   bot's reply (triage pushback) can't answer: only a person's (a User with that
+#   association) can, and the entry then has answered_by_person (#3624;
+#   submit-review keeps only those). A reply counts when it is an inline comment on the
+#   file or names it by full path or by basename as a whole token (`queries.rs:181`).
 # - Every blocking finding of the previous review (fetch-previous-round's previous_blocking,
 #   #3587) is accounted for, so the aggregate can't approve while one is neither fixed nor
 #   answered, even when no reviewer repeats it. A finding is set aside when a reviewer raised
 #   it again this round (same reviewer and file, within 10 lines), when review-reply-check says
-#   it was fixed and git shows the file changed since that review's commit (never on an
+#   it was fixed and git shows the file changed since the review that first raised it (#3624) (never on an
 #   unchanged head, or when git couldn't tell), or when it was answered (the same trust rules as above). Any other one
 #   is carried over as blocking, marked `carried_from` with a "Still open from the previous
 #   review" note. A missing or failed reply-check leaves them open. When the previous review's
@@ -197,11 +200,25 @@ if ! result=$(jq -c '
      | if . == null then [] else ((parsed // {}) | .replies // []) end
      | [ .[]? | objects
          | select(((.author_association // "") | IN("OWNER", "MEMBER", "COLLABORATOR")) or .author_type == "Bot")
-         | {author: ((.author // "") | tostring), path: ((.path // "") | tostring), body: ((.body // "") | tostring)} ]) as $trusted_replies
+         | {author: ((.author // "") | tostring), author_type: ((.author_type // "") | tostring),
+            association: ((.author_association // "") | tostring), path: ((.path // "") | tostring), body: ((.body // "") | tostring)} ]) as $trusted_replies
   # A reply from a trusted author, about the file, backs an agent claim that it answered.
-  | def trusted_answer($who; $file):
+  | def basename_re($file):
+      ($file | split("/") | last | gsub("(?<c>[.^$*+?()\\[\\]{}|\\\\-])"; "\\\(.c)"))
+      | "(^|[^A-Za-z0-9_./-])" + . + "($|[^A-Za-z0-9_])";
+    def names_file($r; $file):
+      $r.path == $file or ($r.body | contains($file)) or ($r.body | test(basename_re($file)));
+    def trusted_answer($who; $file):
       $who != "" and $file != ""
-      and any($trusted_replies[]; .author == $who and (.path == $file or (.body | contains($file))));
+      and any($trusted_replies[]; .author == $who and names_file(.; $file));
+    # A person (not an app) with write access: the only author whose reply can answer a
+    # Security or critical finding (#3624).
+    def person_answer($who; $file):
+      $who != "" and $file != ""
+      and any($trusted_replies[]; .author == $who and .author_type != "Bot" and names_file(.; $file));
+    def can_answer($who; $file; $sev; $reviewer):
+      if $reviewer == "Security" or $sev == "critical" then person_answer($who; $file)
+      else trusted_answer($who; $file) end;
     # review-reply-check names the reviewer by step name; accept the display name too. The
     # reverse lookup works even when the reviewer did not run this round.
     def same_reviewer($x; $display):
@@ -211,9 +228,9 @@ if ! result=$(jq -c '
       | ([ $answers[]? | objects
            | select(((.reviewer // "") | IN($b.reviewer, $b_step)) and ((.file // "") | tostring) == $b.file
                     and (((.line // 0) | tonumber? // 0)) == $b.line) ] | first) as $a
-      | if $a != null and $b.reviewer != "Security" and $b.severity != "critical"
-           and trusted_answer((($a.answered_by // "") | tostring); $b.file)
-        then $b + {answered: true, answered_by: (($a.answered_by // "") | tostring), reply: (($a.reply // "") | tostring)}
+      | if $a != null and can_answer((($a.answered_by // "") | tostring); $b.file; $b.severity; $b.reviewer)
+        then $b + {answered: true, answered_by: (($a.answered_by // "") | tostring), reply: (($a.reply // "") | tostring),
+                   answered_by_person: person_answer((($a.answered_by // "") | tostring); $b.file)}
         else $b + {answered: false} end
     ] as $marked
 
@@ -245,14 +262,14 @@ if ! result=$(jq -c '
       | (if any($reviewer_findings[]; .reviewer == $f.reviewer and .file == $f.file
                 and ((.line - $f.line) | if . < 0 then -. else . end) <= merge_window) then "covered"
          elif ($s.status // "") == "fixed" and $p.file_changed == true then "fixed"
-         elif $says_answered and $f.reviewer != "Security" and $f.severity != "critical"
-              and trusted_answer($who; $f.file) then "answered"
+         elif $says_answered and can_answer($who; $f.file; $f.severity; $f.reviewer) then "answered"
          else "open" end) as $state
       | $f + {state: $state,
               carried_from: (($p.carried_from // "") | tostring | if . == "" then $prev_sha else . end),
-              answered_by: $who, reply: (($s.reply // $ans.reply // "") | tostring)}
+              answered_by: $who, reply: (($s.reply // $ans.reply // "") | tostring),
+              answered_by_person: person_answer($who; $f.file)}
     ] as $prev_classified
-  | [ $prev_classified[] | select(.state == "open") | del(.state, .answered_by, .reply)
+  | [ $prev_classified[] | select(.state == "open") | del(.state, .answered_by, .reply, .answered_by_person)
       | . + {message: (if (.message | startswith("Still open from the previous review")) then .message
                        else "Still open from the previous review (\(.carried_from)): neither fixed nor answered. " + .message end)} ] as $open
   | [ $prev_classified[] | select(.state == "answered") | del(.state) ] as $prev_answered

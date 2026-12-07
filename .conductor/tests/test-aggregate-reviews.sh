@@ -275,12 +275,35 @@ case_begin "trust: a file-less finding is never answered"
 trust owner "[$(reply owner OWNER User '' 'anything at all')]" review-architecture review-architecture ""
 assert_blocked
 
-case_begin "trust: a Security finding stays blocking even with an owner reply"
+case_begin "trust: a person's reply answers a Security finding, flagged answered_by_person (#3624)"
 trust owner "[$(reply owner OWNER User src/a.rs 'fixed')]" x Security src/a.rs warning review-security
+assert_answered
+assert_jq '.answered_findings[0].answered_by_person == true'
+
+case_begin "trust: a person's reply answers a critical finding (#3624)"
+trust owner "[$(reply owner OWNER User src/a.rs 'fixed')]" x review-architecture src/a.rs critical
+assert_answered
+assert_jq '.answered_findings[0].answered_by_person == true'
+
+case_begin "trust: a bot's pushback can't answer a Security finding (#3624)"
+trust "conductor[bot]" "[$(reply 'conductor[bot]' NONE Bot src/a.rs 'pushback')]" x Security src/a.rs warning review-security
 assert_blocked
 
-case_begin "trust: a critical finding stays blocking even with an owner reply"
-trust owner "[$(reply owner OWNER User src/a.rs 'fixed')]" x review-architecture src/a.rs critical
+case_begin "trust: a bot's pushback can't answer a critical finding (#3624)"
+trust "conductor[bot]" "[$(reply 'conductor[bot]' NONE Bot src/a.rs 'pushback')]" x review-architecture src/a.rs critical
+assert_blocked
+
+case_begin "trust: a bot's answer on an ordinary finding is not flagged answered_by_person"
+trust "conductor[bot]" "[$(reply 'conductor[bot]' NONE Bot src/a.rs 'pushback')]"
+assert_answered
+assert_jq '.answered_findings[0].answered_by_person == false'
+
+case_begin "trust: a reply naming the file by basename answers the finding (#3624)"
+trust owner "[$(reply owner OWNER User '' 'Performance, a.rs:10 was answered earlier')]"
+assert_answered
+
+case_begin "trust: a basename inside a longer file name does not match (#3624)"
+trust owner "[$(reply owner OWNER User '' 'see data.rs:10 and mya.rs')]" x review-architecture 'src/a.rs'
 assert_blocked
 
 case_begin "trust: reply-check naming the reviewer by display name matches"
@@ -474,19 +497,31 @@ carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry answered "Test Covera
 assert_exit 0
 assert_jq '.overall_approved == false'
 
-case_begin "carry: a previous Security finding is never answered"
+case_begin "carry: a bot can't answer a previous Security finding"
 sec=$(pfinding "Security" src/t.rs 40 warning false)
-carry "$(prev_entry $PH true "[$sec]")" "$(check_entry answered "review-security" src/t.rs 40 owner)" \
-  "$(replies_entry "[$(reply owner OWNER User src/t.rs 'by design')]")"
+carry "$(prev_entry $PH true "[$sec]")" "$(check_entry answered "review-security" src/t.rs 40 bot)" \
+  "$(replies_entry "[$(reply bot NONE Bot src/t.rs 'pushback')]")"
 assert_exit 0
 assert_jq '.overall_approved == false and .blocking_findings[0].reviewer == "Security"'
 
-case_begin "carry: a previous critical finding is never answered"
-crit=$(pfinding "Test Coverage" src/t.rs 40 critical false)
-carry "$(prev_entry $PH true "[$crit]")" "$(check_entry answered "Test Coverage" src/t.rs 40 owner)" \
+case_begin "carry: a person's reply answers a previous Security finding (#3624)"
+carry "$(prev_entry $PH true "[$sec]")" "$(check_entry answered "review-security" src/t.rs 40 owner)" \
   "$(replies_entry "[$(reply owner OWNER User src/t.rs 'by design')]")"
 assert_exit 0
+assert_jq '.overall_approved == true and .answered_findings[0].answered_by_person == true'
+
+case_begin "carry: a bot can't answer a previous critical finding"
+crit=$(pfinding "Test Coverage" src/t.rs 40 critical false)
+carry "$(prev_entry $PH true "[$crit]")" "$(check_entry answered "Test Coverage" src/t.rs 40 bot)" \
+  "$(replies_entry "[$(reply bot NONE Bot src/t.rs 'pushback')]")"
+assert_exit 0
 assert_jq '.overall_approved == false and .blocking_findings[0].severity == "critical"'
+
+case_begin "carry: a person's reply naming only the basename answers a carried finding (#3624)"
+carry "$(prev_entry $PH true "[$TC_WARN]")" "$(check_entry answered "Test Coverage" src/t.rs 40 owner)" \
+  "$(replies_entry "[$(reply owner OWNER User '' 'Test Coverage, t.rs:40: answered earlier')]")"
+assert_exit 0
+assert_jq '.overall_approved == true and (.answered_findings | length) == 1'
 
 case_begin "carry: a reviewer raising it again this round leaves one finding"
 agg "$( { rev review-architecture true '[]'; rev review-test-coverage false "[$(finding src/t.rs 42 warning)]"
