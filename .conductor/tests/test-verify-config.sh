@@ -156,12 +156,27 @@ x = ["novalue"]' "smoke_inputs entries must be k=v"
 reject "a feature with a space" '[features]
 a = ["x y"]' "feature names may use"
 reject "an empty conductor command" 'conductor = ""' "conductor must not be empty"
+reject "an element -- in clippy_args" 'clippy_args = ["--all-features", "--"]' "lint flags after"
+reject "a string clippy_args" 'clippy_args = "--all-features"' "\`clippy_args\` must be an array"
+reject "a duplicate clippy_args" 'clippy_args = ["-q"]
+clippy_args = ["-q"]' ".conductor/verify.toml:2: duplicate key"
 reject "a prebuild without creates" '[prebuild]
 command = "make"' "[prebuild] needs both command and creates"
 
 case_begin "a quoted key and CRLF line endings parse"
 lc "$(printf '[features]\r\n"a-b" = ["x"]\r\n')" 'vc_load && vc_features a-b'
 assert_eq "--features x" "$STDOUT" "features"
+
+case_begin "clippy_args: unset and empty give no args, elements stay separate"
+lc NONE 'vc_load; echo "n=${#VC_CLIPPY_ARGS[@]}"'
+assert_eq "n=0" "$STDOUT" "no file"
+lc 'clippy_args = []' 'vc_load; echo "n=${#VC_CLIPPY_ARGS[@]}"'
+assert_eq "n=0" "$STDOUT" "empty array"
+lc 'clippy_args = ["--features", "a b", "--all-features"]' 'vc_load; echo "n=${#VC_CLIPPY_ARGS[@]}"; printf "[%s]\n" "${VC_CLIPPY_ARGS[@]}"'
+assert_eq "n=3
+[--features]
+[a b]
+[--all-features]" "$STDOUT" "three elements"
 
 case_begin "an empty crates array checks no crates"
 lc 'crates = []' 'vc_load && vc_resolve_crates; echo "rc=$? crates=[$VC_CRATES]"'
