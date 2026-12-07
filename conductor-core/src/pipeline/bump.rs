@@ -410,7 +410,10 @@ fn smoke_line(s: &SmokeOutcome) -> String {
         ),
         CheckStatus::Skip => {
             let why = if !s.missing_inputs.is_empty() {
-                format!("required input without a value: {}", s.missing_inputs.join(", "))
+                format!(
+                    "required input without a value: {}",
+                    s.missing_inputs.join(", ")
+                )
             } else {
                 s.error.clone().unwrap_or_else(|| "no detail".to_string())
             };
@@ -440,7 +443,9 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     if report.plan.deleted.is_empty() {
         body.push_str("None: no repo file equals the new base's copy.\n\n");
     } else {
-        body.push_str(&format!("Identical to base `{to}`; the base provides them.\n\n"));
+        body.push_str(&format!(
+            "Identical to base `{to}`; the base provides them.\n\n"
+        ));
         for p in &report.plan.deleted {
             body.push_str(&format!("- `.conductor/{p}`\n"));
         }
@@ -523,10 +528,7 @@ fn render_notes(report: &BumpReport, links_only: bool) -> String {
             "https://github.com/{BASE_OWNER}/{BASE_REPO}/releases/tag/v{}",
             n.version
         );
-        out.push_str(&format!(
-            "<details>\n<summary>{}</summary>\n\n",
-            n.version
-        ));
+        out.push_str(&format!("<details>\n<summary>{}</summary>\n\n", n.version));
         match (&n.body, links_only) {
             (Some(b), false) => {
                 let linked = linkify_notes(b.trim());
@@ -712,12 +714,13 @@ pub fn run_bump(
 ) -> Result<BumpReport> {
     validate_version(&opts.version)?;
     let repo = crate::repo::RepoManager::new(conn, config).get_by_slug(repo_slug)?;
-    let (owner, repo_name) = crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
-        ConductorError::InvalidInput(format!(
-            "{repo_slug}: remote {} is not a GitHub repo, so the PR can't be opened",
-            repo.remote_url
-        ))
-    })?;
+    let (owner, repo_name) =
+        crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
+            ConductorError::InvalidInput(format!(
+                "{repo_slug}: remote {} is not a GitHub repo, so the PR can't be opened",
+                repo.remote_url
+            ))
+        })?;
     if owner == BASE_OWNER && repo_name == BASE_REPO {
         return Err(ConductorError::InvalidInput(
             "conductor-ai's own .conductor/ is the pipeline base's source; there is nothing to bump"
@@ -884,7 +887,11 @@ mod tests {
     /// A repo checkout with the given `.conductor/` files, plus a cache holding bases.
     fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        write_fixture(dir.path(), ".conductor/pipeline.toml", "base = \"0.25.0\"\n");
+        write_fixture(
+            dir.path(),
+            ".conductor/pipeline.toml",
+            "base = \"0.25.0\"\n",
+        );
         for (p, c) in files {
             write_fixture(dir.path(), &format!(".conductor/{p}"), c);
         }
@@ -928,7 +935,10 @@ mod tests {
         assert_eq!(plan.deleted, vec!["scripts/a.sh"]);
         assert_eq!(plan.kept.len(), 1);
         assert_eq!(plan.kept[0].file.path, "scripts/b.sh");
-        assert!(plan.kept[0].stale_copy_of_from, "b.sh equals the old base's");
+        assert!(
+            plan.kept[0].stale_copy_of_from,
+            "b.sh equals the old base's"
+        );
         assert_eq!(plan.repo_only_count, 1);
     }
 
@@ -1016,7 +1026,10 @@ mod tests {
             linkify_notes("Closes #12, fixes: #13\n"),
             "ref devinrosen/conductor-ai#12, ref: devinrosen/conductor-ai#13\n"
         );
-        assert_eq!(linkify_notes("thanks @someone-1!\n"), "thanks `@someone-1`!\n");
+        assert_eq!(
+            linkify_notes("thanks @someone-1!\n"),
+            "thanks `@someone-1`!\n"
+        );
         assert_eq!(linkify_notes("mail a@b.com\n"), "mail a@b.com\n");
     }
 
@@ -1088,7 +1101,9 @@ mod tests {
         assert!(body.contains("- `.conductor/scripts/a.sh`"));
         assert!(body.contains("`.conductor/scripts/b.sh` (+3 -1) — unchanged copy"));
         assert!(body.contains("- `review-pr`: pass, run `R2`"));
-        assert!(body.contains("- `ticket-to-pr`: skipped, required input without a value: ticket_id"));
+        assert!(
+            body.contains("- `ticket-to-pr`: skipped, required input without a value: ticket_id")
+        );
         assert!(body.contains("<summary>0.26.0</summary>"));
         assert!(body.contains("ref devinrosen/conductor-ai#99 by `@bob`"));
         assert!(body.ends_with("Closes #7\n"));
@@ -1171,7 +1186,11 @@ mod tests {
         git_fixture(&wt, &["config", "user.email", "t@example.com"]);
         git_fixture(&wt, &["config", "commit.gpgsign", "false"]);
         write_fixture(&wt, "src/lib.rs", "// code\n");
-        write_fixture(&wt, ".conductor/pipeline.toml", "# pin\nbase = \"0.25.0\"\n");
+        write_fixture(
+            &wt,
+            ".conductor/pipeline.toml",
+            "# pin\nbase = \"0.25.0\"\n",
+        );
         write_fixture(&wt, ".conductor/scripts/a.sh", "same\n");
         write_fixture(&wt, ".conductor/scripts/b.sh", "mine\n");
         write_fixture(&wt, ".conductor/scripts/own.sh", "own\n");
@@ -1255,14 +1274,17 @@ mod tests {
         let report = run(&f, all_pass(), &c).unwrap();
 
         assert_eq!(report.stopped, None);
-        assert_eq!(report.pr_url.as_deref(), Some("https://github.com/o/r/pull/1"));
+        assert_eq!(
+            report.pr_url.as_deref(),
+            Some("https://github.com/o/r/pull/1")
+        );
         assert_eq!(report.plan.deleted, vec!["scripts/a.sh"]);
         assert_eq!(report.plan.kept[0].file.path, "scripts/b.sh");
 
         // One new commit with the pin and the deletion, not the stray file.
         assert_eq!(commit_count(&f.wt), 2);
-        let files = check_output(git_in(&f.wt).args(["show", "--name-only", "--format=", "HEAD"]))
-            .unwrap();
+        let files =
+            check_output(git_in(&f.wt).args(["show", "--name-only", "--format=", "HEAD"])).unwrap();
         let files = String::from_utf8_lossy(&files.stdout).to_string();
         assert!(files.contains(".conductor/pipeline.toml"), "{files}");
         assert!(files.contains(".conductor/scripts/a.sh"), "{files}");
@@ -1277,7 +1299,10 @@ mod tests {
         let published = c.published.borrow();
         assert_eq!(published.len(), 1);
         let req = &published[0];
-        assert_eq!(req.title, "chore(pipeline): move to pipeline base 0.26.0 (#7)");
+        assert_eq!(
+            req.title,
+            "chore(pipeline): move to pipeline base 0.26.0 (#7)"
+        );
         assert_eq!(req.base_branch, "main");
         assert!(req.body.contains("`.conductor/scripts/a.sh`"));
         assert!(req.body.contains("`.conductor/scripts/b.sh`"));

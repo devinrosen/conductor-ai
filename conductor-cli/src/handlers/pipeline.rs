@@ -121,7 +121,10 @@ fn tail_of(text: &str) -> String {
 /// of this binary: `validate` prints directly and exits the process, so its behaviour (layer
 /// resolution, branch databases, JSON) stays exactly the existing command's. The smokes are
 /// skipped when the static validation failed.
-fn run_checks(exe: &Path, worktree: &Path) -> conductor_core::error::Result<pipeline::CheckResults> {
+fn run_checks(
+    exe: &Path,
+    worktree: &Path,
+) -> conductor_core::error::Result<pipeline::CheckResults> {
     let wt = worktree.display().to_string();
     let spawn = |args: &[&str]| -> conductor_core::error::Result<std::process::Output> {
         std::process::Command::new(exe)
@@ -230,7 +233,10 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
         };
         out.push_str(&format!("  {}  {size}{stale}\n", k.file.path));
     }
-    out.push_str(&format!("\n{} repo-only file(s) untouched\n", r.plan.repo_only_count));
+    out.push_str(&format!(
+        "\n{} repo-only file(s) untouched\n",
+        r.plan.repo_only_count
+    ));
     if let Some(v) = &r.validate {
         out.push_str(&format!(
             "\nvalidate --all: {} ({})\n",
@@ -540,12 +546,7 @@ mod tests {
 
     #[test]
     fn a_pass_object_from_a_failed_command_is_a_failure() {
-        let s = parse_smoke_output(
-            "x",
-            "{\"workflow\":\"x\",\"status\":\"pass\"}\n",
-            "",
-            false,
-        );
+        let s = parse_smoke_output("x", "{\"workflow\":\"x\",\"status\":\"pass\"}\n", "", false);
         assert_eq!(s.status, pipeline::CheckStatus::Fail);
     }
 
@@ -566,9 +567,15 @@ mod tests {
         let text = render_bump_text(&bump_report());
         assert!(text.contains("pipeline base 0.25.0 -> 0.26.0"), "{text}");
         assert!(text.contains("Deleted (1)"), "{text}");
-        assert!(text.contains("scripts/b.sh  +3 -1  (unchanged copy"), "{text}");
+        assert!(
+            text.contains("scripts/b.sh  +3 -1  (unchanged copy"),
+            "{text}"
+        );
         assert!(text.contains("smoke review-pr: pass, run R1"), "{text}");
-        assert!(text.contains("smoke ticket-to-pr: skip, needs ticket_id"), "{text}");
+        assert!(
+            text.contains("smoke ticket-to-pr: skip, needs ticket_id"),
+            "{text}"
+        );
         assert!(text.contains("PR: https://github.com/o/r/pull/1"), "{text}");
     }
 

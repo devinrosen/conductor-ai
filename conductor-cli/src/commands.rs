@@ -1099,7 +1099,8 @@ pub enum PipelineCommands {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
-    },    /// Move a registered repo to a newer pipeline base and open the PR.
+    },
+    /// Move a registered repo to a newer pipeline base and open the PR.
     ///
     /// In a conductor worktree (chore-pipeline-base-X-Y-Z, from --from or the repo's default
     /// branch) it rewrites the pin in .conductor/pipeline.toml, fetches the base and deletes
