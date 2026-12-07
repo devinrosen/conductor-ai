@@ -125,6 +125,7 @@ pub(in crate::workflow) fn row_to_conductor_run(
     Ok(ConductorWorkflowRun {
         run,
         usage_limit,
+        stop_reason: None,
         worktree_id: row.get("worktree_id")?,
         ticket_id: row.get("ticket_id")?,
         repo_id: row.get("repo_id")?,

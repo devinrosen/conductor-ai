@@ -109,6 +109,7 @@ pub fn create_workflow_run_with_targets(
         target_label: target_label.map(String::from),
         default_bot_name: None,
         usage_limit: None,
+        stop_reason: None,
     })
 }
 

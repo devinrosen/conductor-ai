@@ -56,6 +56,27 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             .into_iter()
             .collect(),
         },
+        catalog::WORKFLOW_RUN_STOPPED => Event {
+            kind: name.into(),
+            title: "Conductor \u{2014} Workflow Stopped".into(),
+            body: "test-workflow on test-repo/main".into(),
+            severity: Severity::Warning,
+            fields: [
+                ("run_id".into(), run_id),
+                ("workflow_name".into(), "test-workflow".into()),
+                ("parent_workflow_run_id".into(), String::new()),
+                ("repo_slug".into(), "test-repo".into()),
+                ("branch".into(), "main".into()),
+                ("duration_ms".into(), "1000".into()),
+                ("ticket_url".into(), ticket_url),
+                ("url".into(), url),
+                ("timestamp".into(), now.clone()),
+                ("is_root".into(), "true".into()),
+                ("reason".into(), "not merged: Test reason".into()),
+            ]
+            .into_iter()
+            .collect(),
+        },
         // The remaining events go through the production builders, so a test notification
         // carries exactly the fields a real one does.
         catalog::WORKFLOW_RUN_ORPHAN_RESUMED => anomalies::orphan_resumed_event(

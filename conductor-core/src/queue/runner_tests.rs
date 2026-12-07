@@ -1049,6 +1049,36 @@ fn a_refused_merge_parks_the_item_with_the_refusal_and_notifies() {
 }
 
 #[test]
+fn a_stopped_merge_run_parks_with_its_stop_reason() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_merge(
+        &run,
+        "Script 'check-pr-ready' exited with code 1\nconductor-stop: not merged: required checks failing: Test",
+    );
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(
+        item.parked_reason.as_deref(),
+        Some("verify-and-merge: not merged: required checks failing: Test")
+    );
+    assert_eq!(item.sign_off, None);
+}
+
+#[test]
+fn a_stopped_sign_off_refusal_still_asks_for_sign_off() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.fail_merge(
+        &run,
+        "Script 'check-pr-ready' exited with code 1\nconductor-stop: not merged: review pipeline changed; a person must approve the PR on GitHub",
+    );
+    f.tick();
+    assert_eq!(f.item(1).sign_off, Some(SignOff::Needed));
+}
+
+#[test]
 fn a_refusal_without_the_verify_and_merge_prefix_gets_one() {
     let f = Fixture::new(1);
     let run = f.to_merging(1);

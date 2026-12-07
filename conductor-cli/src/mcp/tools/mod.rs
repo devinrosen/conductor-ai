@@ -499,7 +499,7 @@ fn all_tools() -> Vec<Tool> {
             "conductor_wait_run",
             "Block until a workflow run (and its child runs) reaches a terminal status, it \
              shows no lease or step activity for stall_after_secs (stalled), or timeout_secs passes. Returns the outcome \
-             (completed|failed|cancelled|timeout|stalled|gate_waiting), error, and the last step with its \
+             (completed|failed|stopped|cancelled|timeout|stalled|gate_waiting; stopped is a failed run that refused or was rejected on purpose, with stop_reason), error, and the last step with its \
              context. gate_waiting means a step in the run or a child run waits at a gate for a person: \
              the result lists each gate's run_id, step, type, prompt, timeout, options and plan path. \
              Approve it (conductor_approve_gate with the gate's run_id), then call again. Pass \

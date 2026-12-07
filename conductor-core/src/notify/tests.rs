@@ -835,6 +835,41 @@ fn failed_workflow_event_carries_cause_and_merged_error() {
 }
 
 #[test]
+fn stopped_workflow_event_says_stopped_with_the_reason() {
+    let conn = crate::test_helpers::setup_db();
+    crate::test_helpers::insert_test_wf_run(&conn, "r1", "parent", "failed", None);
+    crate::test_helpers::insert_test_wf_step(
+        &conn,
+        "s1",
+        "r1",
+        "check-pr-ready",
+        "script",
+        "failed",
+        0,
+        "2026-01-01T00:00:01Z",
+        None,
+        Some("Script 'x' exited with code 1\nconductor-stop: not merged: required check failing: Test"),
+    );
+    let event = workflow_event_for(&conn, false);
+    assert_eq!(event.kind, crate::notify::catalog::WORKFLOW_RUN_STOPPED);
+    assert!(event.title.contains("Workflow Stopped"));
+    assert_eq!(
+        event.fields.get("reason").map(String::as_str),
+        Some("not merged: required check failing: Test")
+    );
+    assert!(!event.fields.contains_key("cause"));
+}
+
+#[test]
+fn failed_workflow_event_without_a_marker_stays_failed() {
+    let conn = crate::test_helpers::setup_db();
+    insert_failed_parent_and_child(&conn);
+    let event = workflow_event_for(&conn, false);
+    assert_eq!(event.kind, crate::notify::catalog::WORKFLOW_RUN_FAILED);
+    assert!(!event.fields.contains_key("reason"));
+}
+
+#[test]
 fn succeeded_workflow_event_has_no_cause() {
     let conn = crate::test_helpers::setup_db();
     insert_failed_parent_and_child(&conn);
@@ -1121,6 +1156,41 @@ fn every_produced_event_matches_registry() {
             );
         }
     }
+
+    // A failed run whose step wrote the stop marker is a `workflow_run.stopped` event.
+    crate::test_helpers::insert_test_wf_run(&conn, "stoprun", "wf", "failed", None);
+    crate::test_helpers::insert_test_wf_step(
+        &conn,
+        "stopstep",
+        "stoprun",
+        "check-pr-ready",
+        "script",
+        "failed",
+        0,
+        "2026-01-01T00:00:01Z",
+        None,
+        Some("Script 'x' exited with code 1\nconductor-stop: not merged: review is stale"),
+    );
+    check(
+        runs::workflow_event(
+            &ctx,
+            &runs::WorkflowNotificationArgs {
+                run_id: "stoprun",
+                workflow_name: "wf",
+                target_label: Some("repo/main"),
+                succeeded: false,
+                parent_workflow_run_id: None,
+                repo_slug: "repo",
+                branch: "main",
+                duration_ms: Some(10),
+                ticket_url: None,
+                error: Some("Step failed"),
+                repo_id: None,
+                worktree_id: None,
+            },
+        ),
+        "workflow_event (stopped)",
+    );
 
     for (succeeded, error_msg) in [(true, None), (false, Some("boom")), (false, None)] {
         check(
