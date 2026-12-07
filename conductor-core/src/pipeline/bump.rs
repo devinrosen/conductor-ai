@@ -1,0 +1,1346 @@
+//! `conductor pipeline bump`: move a repo from its pinned pipeline base X to a newer base Y
+//! and open the PR (#3593).
+//!
+//! The bump runs in a conductor worktree: it rewrites the pin, deletes every repo file
+//! identical to Y's copy, lists the overrides that remain, runs the validate and smoke
+//! checks, and only when they pass commits `.conductor/`, pushes and opens the PR. The
+//! checks and the publishing are injected ([`BumpDeps`]) so the logic runs without the
+//! network, `gh` or the `conductor` binary.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use super::base::{fetch_base, Downloader, FetchedBase};
+use super::pin::{
+    compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
+};
+use super::{drift_against_base, read_repo_tree, Override, BASE_OWNER, BASE_REPO};
+use crate::config::Config;
+use crate::error::{ConductorError, Result};
+use crate::git::{check_output, git_in};
+use crate::pipeline::pin::io_err;
+
+/// The workflows whose dry-run smokes a bump runs.
+pub const SMOKE_WORKFLOWS: &[&str] = &[
+    "ticket-to-pr",
+    "iterate-pr",
+    "review-pr",
+    "quick-fix-pr",
+    "verify-and-merge",
+];
+
+/// Most characters of one version's release notes kept in the PR body.
+const MAX_NOTES_CHARS: usize = 8000;
+/// A PR body longer than this drops the release notes' text for links (GitHub's limit is 65536).
+const MAX_BODY_CHARS: usize = 60_000;
+
+/// The result of one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    /// Not run, for example because a required input has no value. A skip doesn't block.
+    Skip,
+}
+
+/// One workflow's dry-run smoke. Mirrors the JSON object `conductor workflow validate
+/// <name> --dry-run --json` prints; only the fields the bump uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmokeOutcome {
+    pub workflow: String,
+    pub status: CheckStatus,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub missing_inputs: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// The static validation of every workflow (`conductor workflow validate --all`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidateOutcome {
+    pub passed: bool,
+    /// The command's summary line, or the tail of its output when it failed.
+    pub detail: String,
+}
+
+/// What the injected checker returns for a worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckResults {
+    pub validate: ValidateOutcome,
+    pub smokes: Vec<SmokeOutcome>,
+}
+
+impl CheckResults {
+    /// The first failure, as a sentence, or `None` when nothing failed.
+    pub fn failure(&self) -> Option<String> {
+        if !self.validate.passed {
+            return Some(format!(
+                "`conductor workflow validate --all` failed: {}",
+                self.validate.detail
+            ));
+        }
+        self.smokes
+            .iter()
+            .find(|s| s.status == CheckStatus::Fail)
+            .map(|s| {
+                format!(
+                    "the dry-run smoke of `{}` failed: {}",
+                    s.workflow,
+                    s.error.as_deref().unwrap_or("no detail")
+                )
+            })
+    }
+}
+
+/// An override the bump keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptOverride {
+    #[serde(flatten)]
+    pub file: Override,
+    /// The repo's copy is byte-identical to the old base's: the new base changed the file,
+    /// and the repo never did. Listed for a person to delete, never deleted here.
+    pub stale_copy_of_from: bool,
+}
+
+/// What a bump deletes and keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BumpPlan {
+    /// Repo files (relative to `.conductor/`) identical to the new base's copy.
+    pub deleted: Vec<String>,
+    pub kept: Vec<KeptOverride>,
+    /// Files only the repo has; never touched.
+    pub repo_only_count: usize,
+}
+
+/// One released version's notes. `body` is `None` when they couldn't be fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseNote {
+    pub version: String,
+    pub body: Option<String>,
+}
+
+/// A GitHub release: its tag (`vX.Y.Z`) and notes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BumpReport {
+    pub repo: String,
+    /// The version pinned before; `None` for a repo that had no pin.
+    pub from: Option<String>,
+    pub to: String,
+    pub base_branch: String,
+    pub dry_run: bool,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+    pub plan: BumpPlan,
+    pub validate: Option<ValidateOutcome>,
+    pub smokes: Vec<SmokeOutcome>,
+    pub release_notes: Vec<ReleaseNote>,
+    /// Why the release notes are missing, when the lookup failed.
+    pub release_notes_error: Option<String>,
+    pub commit: Option<String>,
+    pub pr_url: Option<String>,
+    /// Why the bump stopped before the PR: a failed check. Set means exit 1.
+    pub stopped: Option<String>,
+}
+
+/// What the publisher gets to push and open the PR.
+#[derive(Debug, Clone)]
+pub struct PublishRequest {
+    pub worktree_path: PathBuf,
+    pub owner: String,
+    pub repo: String,
+    pub branch: String,
+    pub base_branch: String,
+    pub title: String,
+    pub body: String,
+}
+
+pub struct BumpDeps<'a> {
+    pub download: Downloader<'a>,
+    pub cache_root: PathBuf,
+    pub release_url: String,
+    /// Every release of conductor-ai.
+    pub release_lister: &'a dyn Fn() -> Result<Vec<ReleaseInfo>>,
+    /// Runs validate and the smokes against a worktree.
+    pub checker: &'a dyn Fn(&Path) -> Result<CheckResults>,
+    /// Pushes the branch and opens the PR; returns its URL.
+    pub publisher: &'a dyn Fn(&PublishRequest) -> Result<String>,
+}
+
+pub struct BumpOptions {
+    pub version: String,
+    /// Branch the worktree starts from and the PR targets (default: the repo's default).
+    pub from_branch: Option<String>,
+    /// Conductor ticket ID to link the worktree to.
+    pub ticket: Option<String>,
+    pub dry_run: bool,
+}
+
+// ---------------------------------------------------------------------------------------
+// Plan
+
+/// Decide what a bump to `new` deletes and keeps in the repo at `repo_root`. `old` is the
+/// base the repo is moving from, used to flag stale copies.
+pub fn plan_bump(
+    repo_root: &Path,
+    new: &FetchedBase,
+    old: Option<&FetchedBase>,
+) -> Result<BumpPlan> {
+    let report = drift_against_base(repo_root, new)?;
+    let old_tree = match old {
+        Some(o) => Some(read_repo_tree(&o.path)?),
+        None => None,
+    };
+    let repo_tree = if old_tree.is_some() && !report.overrides.is_empty() {
+        Some(read_repo_tree(repo_root)?)
+    } else {
+        None
+    };
+    let kept = report
+        .overrides
+        .into_iter()
+        .map(|file| {
+            let stale = match (&old_tree, &repo_tree) {
+                (Some(old), Some(mine)) => match (old.get(&file.path), mine.get(&file.path)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                },
+                _ => false,
+            };
+            KeptOverride {
+                file,
+                stale_copy_of_from: stale,
+            }
+        })
+        .collect();
+    Ok(BumpPlan {
+        deleted: report.unchanged,
+        kept,
+        repo_only_count: report.repo_only.len(),
+    })
+}
+
+/// Delete the planned files under `<root>/.conductor/` and the directories that leaves empty
+/// (never `.conductor/` itself or its top-level pipeline directories' parents).
+pub fn apply_deletions(root: &Path, deleted: &[String]) -> Result<()> {
+    let base = root.join(".conductor");
+    let mut dirs = BTreeSet::new();
+    for rel in deleted {
+        let path = base.join(rel);
+        std::fs::remove_file(&path).map_err(|e| io_err("delete", &path, e))?;
+        let mut parent = path.parent();
+        while let Some(p) = parent {
+            if p == base.as_path() {
+                break;
+            }
+            dirs.insert(p.to_path_buf());
+            parent = p.parent();
+        }
+    }
+    // Deepest first, so a parent empties after its children.
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    for dir in dirs {
+        // Fails when the directory still has files: that is the point.
+        let _ = std::fs::remove_dir(&dir);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Release notes
+
+/// The releases in `(from, to]`, ascending; only `to` when there is no `from`. Tags that
+/// aren't `vX.Y.Z` are ignored. A version in range with no release gets `body: None`.
+pub fn releases_between(
+    releases: &[ReleaseInfo],
+    from: Option<&str>,
+    to: &str,
+) -> Vec<ReleaseNote> {
+    let mut notes: Vec<(String, Option<String>)> = releases
+        .iter()
+        .filter_map(|r| {
+            let v = r.tag.strip_prefix('v')?;
+            validate_version(v).ok()?;
+            let after_from = match from {
+                Some(f) => compare_versions(v, f) == Ordering::Greater,
+                None => v == to,
+            };
+            (after_from && compare_versions(v, to) != Ordering::Greater)
+                .then(|| (v.to_string(), r.body.clone()))
+        })
+        .collect();
+    notes.sort_by(|a, b| compare_versions(&a.0, &b.0));
+    notes.dedup_by(|a, b| a.0 == b.0);
+    let mut out: Vec<ReleaseNote> = notes
+        .into_iter()
+        .map(|(version, body)| ReleaseNote { version, body })
+        .collect();
+    if !out.iter().any(|n| n.version == to) {
+        out.push(ReleaseNote {
+            version: to.to_string(),
+            body: None,
+        });
+    }
+    out
+}
+
+const CLOSING_WORDS: &[&str] = &[
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+/// Make release notes safe to paste into another repo's PR: `#N` points at conductor-ai
+/// (bare, it would link the target repo's issue N), a closing keyword in front of a
+/// reference becomes `ref` (it would close the issue on merge), and `@name` mentions are
+/// wrapped in backticks (they would notify people). Code spans and fences are left alone.
+pub fn linkify_notes(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut in_fence = false;
+    for line in body.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&linkify_line(line));
+    }
+    out
+}
+
+fn linkify_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut in_code = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+        let word_before = prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, '/' | '_' | '-'));
+        if c == '`' {
+            in_code = !in_code;
+            out.push(c);
+            i += 1;
+        } else if in_code || word_before {
+            out.push(c);
+            i += 1;
+        } else if c == '#' && chars.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            neutralize_closing_word(&mut out);
+            out.push_str(&format!("{BASE_OWNER}/{BASE_REPO}"));
+            out.extend(&chars[i..j]);
+            i = j;
+        } else if c == '@' && chars.get(i + 1).is_some_and(|d| d.is_ascii_alphanumeric()) {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '-') {
+                j += 1;
+            }
+            out.push('`');
+            out.extend(&chars[i..j]);
+            out.push('`');
+            i = j;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// If `out` ends with a closing keyword (and optional `:` and spaces), replace the keyword
+/// with `ref`.
+fn neutralize_closing_word(out: &mut String) {
+    let trimmed_len = out.trim_end_matches([' ', ':']).len();
+    let head = &out[..trimmed_len];
+    let word_start = head
+        .rfind(|c: char| !c.is_ascii_alphabetic())
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let word = &head[word_start..];
+    if CLOSING_WORDS.contains(&word.to_ascii_lowercase().as_str()) {
+        let tail = out[trimmed_len..].to_string();
+        out.truncate(word_start);
+        out.push_str("ref");
+        out.push_str(&tail);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// PR body
+
+/// The PR title and commit subject.
+pub fn pr_title(to: &str, ticket_number: Option<&str>) -> String {
+    match ticket_number {
+        Some(n) => format!("chore(pipeline): move to pipeline base {to} (#{n})"),
+        None => format!("chore(pipeline): move to pipeline base {to}"),
+    }
+}
+
+fn smoke_line(s: &SmokeOutcome) -> String {
+    match s.status {
+        CheckStatus::Pass => match &s.run_id {
+            Some(id) => format!("- `{}`: pass, run `{id}`", s.workflow),
+            None => format!("- `{}`: pass", s.workflow),
+        },
+        CheckStatus::Fail => format!(
+            "- `{}`: FAIL, {}",
+            s.workflow,
+            s.error.as_deref().unwrap_or("no detail")
+        ),
+        CheckStatus::Skip => {
+            let why = if !s.missing_inputs.is_empty() {
+                format!("required input without a value: {}", s.missing_inputs.join(", "))
+            } else {
+                s.error.clone().unwrap_or_else(|| "no detail".to_string())
+            };
+            format!("- `{}`: skipped, {why}", s.workflow)
+        }
+    }
+}
+
+/// The PR description. `closes` is the target repo's issue number to close, if any.
+pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
+    let to = &report.to;
+    let from_text = report
+        .from
+        .as_deref()
+        .map(|f| format!("`{f}`"))
+        .unwrap_or_else(|| "no pin".to_string());
+    let mut body = String::new();
+    body.push_str("## Summary\n\n");
+    body.push_str(&format!(
+        "Moves the pipeline base from {from_text} to `{to}` (`conductor pipeline bump`): \
+         {} repo file(s) identical to the new base deleted, {} override(s) kept.\n\n",
+        report.plan.deleted.len(),
+        report.plan.kept.len()
+    ));
+
+    body.push_str("## Deleted\n\n");
+    if report.plan.deleted.is_empty() {
+        body.push_str("None: no repo file equals the new base's copy.\n\n");
+    } else {
+        body.push_str(&format!("Identical to base `{to}`; the base provides them.\n\n"));
+        for p in &report.plan.deleted {
+            body.push_str(&format!("- `.conductor/{p}`\n"));
+        }
+        body.push('\n');
+    }
+
+    body.push_str("## Overrides kept\n\n");
+    if report.plan.kept.is_empty() {
+        body.push_str("None.\n\n");
+    } else {
+        body.push_str(
+            "Listed for a person to judge (some may now be configuration); the bump never \
+             deletes them.\n\n",
+        );
+        for k in &report.plan.kept {
+            let size = if k.file.binary {
+                "binary".to_string()
+            } else {
+                format!("+{} -{}", k.file.added, k.file.removed)
+            };
+            let stale = if k.stale_copy_of_from {
+                " — unchanged copy of the old base: the new base changed this file, consider deleting"
+            } else {
+                ""
+            };
+            body.push_str(&format!("- `.conductor/{}` ({size}){stale}\n", k.file.path));
+        }
+        body.push('\n');
+    }
+
+    body.push_str("## Checks\n\n");
+    match &report.validate {
+        Some(v) if v.passed => {
+            body.push_str("- `conductor workflow validate --all`: passed\n\n");
+        }
+        Some(v) => {
+            body.push_str(&format!(
+                "- `conductor workflow validate --all`: FAILED, {}\n\n",
+                v.detail
+            ));
+        }
+        None => body.push_str("- not run\n\n"),
+    }
+
+    body.push_str("## Smokes\n\n");
+    if report.smokes.is_empty() {
+        body.push_str("None run.\n\n");
+    } else {
+        for s in &report.smokes {
+            body.push_str(&smoke_line(s));
+            body.push('\n');
+        }
+        body.push('\n');
+    }
+
+    let notes = render_notes(report, false);
+    let mut with_notes = format!("{body}{notes}");
+    if with_notes.chars().count() > MAX_BODY_CHARS {
+        with_notes = format!("{body}{}", render_notes(report, true));
+    }
+    if let Some(n) = closes {
+        with_notes.push_str(&format!("Closes #{n}\n"));
+    }
+    with_notes
+}
+
+fn render_notes(report: &BumpReport, links_only: bool) -> String {
+    let mut out = String::from("## Base release notes\n\n");
+    if report.release_notes.is_empty() {
+        match &report.release_notes_error {
+            Some(e) => out.push_str(&format!(
+                "Could not fetch them ({e}); see https://github.com/{BASE_OWNER}/{BASE_REPO}/releases.\n\n"
+            )),
+            None => out.push_str("None.\n\n"),
+        }
+        return out;
+    }
+    for n in &report.release_notes {
+        let url = format!(
+            "https://github.com/{BASE_OWNER}/{BASE_REPO}/releases/tag/v{}",
+            n.version
+        );
+        out.push_str(&format!(
+            "<details>\n<summary>{}</summary>\n\n",
+            n.version
+        ));
+        match (&n.body, links_only) {
+            (Some(b), false) => {
+                let linked = linkify_notes(b.trim());
+                if linked.chars().count() > MAX_NOTES_CHARS {
+                    let cut: String = linked.chars().take(MAX_NOTES_CHARS).collect();
+                    out.push_str(&format!("{cut}\n\n… truncated; full notes: {url}\n"));
+                } else {
+                    out.push_str(&format!("{linked}\n"));
+                }
+            }
+            (Some(_), true) => out.push_str(&format!("Release notes: {url}\n")),
+            (None, _) => out.push_str(&format!("Release notes unavailable: {url}\n")),
+        }
+        out.push_str("\n</details>\n\n");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// Orchestration
+
+/// Everything the worktree phase needs.
+pub struct WorktreeBump<'a> {
+    pub repo: &'a str,
+    pub owner: &'a str,
+    pub repo_name: &'a str,
+    pub worktree_path: &'a Path,
+    pub branch: &'a str,
+    pub base_branch: &'a str,
+    pub from: Option<&'a str>,
+    pub to: &'a str,
+    /// The target repo's GitHub issue number to close and name in the subject.
+    pub ticket_number: Option<&'a str>,
+}
+
+/// Steps 3 to 7 inside an existing worktree: fetch the new base, rewrite the pin, delete
+/// identical files, check, and publish when everything passed. A failed check is not an
+/// `Err`: the report's `stopped` says why, and nothing was committed or pushed.
+pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<BumpReport> {
+    let new = fetch_base(
+        &deps.cache_root,
+        ctx.to,
+        &deps.release_url,
+        false,
+        deps.download,
+    )?;
+    // Best effort: only used to flag stale copies.
+    let old = ctx.from.and_then(|f| {
+        fetch_base(&deps.cache_root, f, &deps.release_url, false, deps.download).ok()
+    });
+
+    let wt = ctx.worktree_path;
+    let pin_file = pin_path(wt);
+    let existing = std::fs::read_to_string(&pin_file).ok();
+    if let Some(parent) = pin_file.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_err("create", parent, e))?;
+    }
+    std::fs::write(&pin_file, rewrite_pin(existing.as_deref(), ctx.to))
+        .map_err(|e| io_err("write", &pin_file, e))?;
+    if read_pin(wt)?.as_deref() != Some(ctx.to) {
+        return Err(ConductorError::InvalidInput(format!(
+            "{} does not pin {} after the rewrite",
+            pin_file.display(),
+            ctx.to
+        )));
+    }
+
+    let plan = plan_bump(wt, &new, old.as_ref())?;
+    apply_deletions(wt, &plan.deleted)?;
+
+    let (release_notes, release_notes_error) = match (deps.release_lister)() {
+        Ok(all) => (releases_between(&all, ctx.from, ctx.to), None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+
+    let checks = (deps.checker)(wt)?;
+    let stopped = checks.failure();
+    let mut report = BumpReport {
+        repo: ctx.repo.to_string(),
+        from: ctx.from.map(str::to_string),
+        to: ctx.to.to_string(),
+        base_branch: ctx.base_branch.to_string(),
+        dry_run: false,
+        worktree_path: Some(wt.display().to_string()),
+        branch: Some(ctx.branch.to_string()),
+        plan,
+        validate: Some(checks.validate),
+        smokes: checks.smokes,
+        release_notes,
+        release_notes_error,
+        commit: None,
+        pr_url: None,
+        stopped,
+    };
+    if report.stopped.is_some() {
+        return Ok(report);
+    }
+
+    let title = pr_title(ctx.to, ctx.ticket_number);
+    check_output(git_in(wt).args(["add", "-A", ".conductor"]))?;
+    let nothing_staged = git_in(wt)
+        .args(["diff", "--cached", "--quiet"])
+        .status()
+        .map_err(ConductorError::Io)?
+        .success();
+    // Nothing staged: an earlier run committed already and failed later (the push).
+    if !nothing_staged {
+        check_output(git_in(wt).args(["commit", "-q", "-m", &title]))?;
+    }
+    let head = check_output(git_in(wt).args(["rev-parse", "HEAD"]))?;
+    report.commit = Some(String::from_utf8_lossy(&head.stdout).trim().to_string());
+
+    let body = render_pr_body(&report, ctx.ticket_number);
+    let url = (deps.publisher)(&PublishRequest {
+        worktree_path: wt.to_path_buf(),
+        owner: ctx.owner.to_string(),
+        repo: ctx.repo_name.to_string(),
+        branch: ctx.branch.to_string(),
+        base_branch: ctx.base_branch.to_string(),
+        title,
+        body,
+    })?;
+    report.pr_url = Some(url);
+    Ok(report)
+}
+
+/// The default publisher: `git push -u origin <branch>`, then `gh pr create`.
+pub fn publish_with_gh(req: &PublishRequest) -> Result<String> {
+    check_output(git_in(&req.worktree_path).args(["push", "-u", "origin", &req.branch]))?;
+    crate::github::create_pr_with_body(
+        &req.owner,
+        &req.repo,
+        &req.branch,
+        &req.title,
+        &req.body,
+        Some(&req.base_branch),
+    )
+}
+
+/// The default release lister: `gh api repos/<owner>/<repo>/releases --paginate`.
+pub fn list_releases_with_gh() -> Result<Vec<ReleaseInfo>> {
+    let out = std::process::Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{BASE_OWNER}/{BASE_REPO}/releases"),
+            "--paginate",
+            "--jq",
+            ".[] | {tag: .tag_name, body: .body}",
+        ])
+        .output()
+        .map_err(|e| ConductorError::InvalidInput(format!("failed to run gh: {e}")))?;
+    if !out.status.success() {
+        return Err(ConductorError::InvalidInput(format!(
+            "gh api releases failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    parse_release_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_release_lines(text: &str) -> Result<Vec<ReleaseInfo>> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<ReleaseInfo>(l).map_err(|e| {
+                ConductorError::InvalidInput(format!("unreadable release listing: {e}"))
+            })
+        })
+        .collect()
+}
+
+/// Move the registered repo `repo_slug` to pipeline base `opts.version`.
+///
+/// Creates (or reuses) the conductor worktree `chore-pipeline-base-X-Y-Z`, then runs
+/// [`bump_in_worktree`]. With `dry_run`, only the plan is computed, against the repo's main
+/// checkout: nothing is written.
+pub fn run_bump(
+    conn: &Connection,
+    config: &Config,
+    repo_slug: &str,
+    opts: &BumpOptions,
+    deps: &BumpDeps<'_>,
+) -> Result<BumpReport> {
+    validate_version(&opts.version)?;
+    let repo = crate::repo::RepoManager::new(conn, config).get_by_slug(repo_slug)?;
+    let (owner, repo_name) = crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
+        ConductorError::InvalidInput(format!(
+            "{repo_slug}: remote {} is not a GitHub repo, so the PR can't be opened",
+            repo.remote_url
+        ))
+    })?;
+    if owner == BASE_OWNER && repo_name == BASE_REPO {
+        return Err(ConductorError::InvalidInput(
+            "conductor-ai's own .conductor/ is the pipeline base's source; there is nothing to bump"
+                .into(),
+        ));
+    }
+    let base_branch = opts
+        .from_branch
+        .clone()
+        .unwrap_or_else(|| repo.default_branch.clone());
+    let main_checkout = PathBuf::from(&repo.local_path);
+
+    // The ticket decides the PR subject and its Closes line, but only a GitHub issue of
+    // this repo can be closed by number.
+    let ticket_number = match &opts.ticket {
+        Some(id) => {
+            let t = crate::tickets::TicketSyncer::new(conn).get_by_id(id)?;
+            (t.repo_id == repo.id && t.source_type == "github").then_some(t.source_id)
+        }
+        None => None,
+    };
+
+    let from = pin_before(&main_checkout, &base_branch)?;
+    if let Some(f) = &from {
+        match compare_versions(&opts.version, f) {
+            Ordering::Equal => {
+                return Err(ConductorError::InvalidInput(format!(
+                    "{repo_slug} already pins pipeline base {f} on {base_branch}"
+                )))
+            }
+            Ordering::Less => {
+                return Err(ConductorError::InvalidInput(format!(
+                    "{repo_slug} pins {f} on {base_branch}, newer than {}: refusing to go back",
+                    opts.version
+                )))
+            }
+            Ordering::Greater => {}
+        }
+    }
+
+    if opts.dry_run {
+        let new = fetch_base(
+            &deps.cache_root,
+            &opts.version,
+            &deps.release_url,
+            false,
+            deps.download,
+        )?;
+        let old = from.as_deref().and_then(|f| {
+            fetch_base(&deps.cache_root, f, &deps.release_url, false, deps.download).ok()
+        });
+        // The checkout may hold the old pin's files only if it is on the base branch; the
+        // plan is the same either way for files identical to the new base.
+        let plan = plan_bump(&main_checkout, &new, old.as_ref())?;
+        let (release_notes, release_notes_error) = match (deps.release_lister)() {
+            Ok(all) => (releases_between(&all, from.as_deref(), &opts.version), None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        };
+        return Ok(BumpReport {
+            repo: repo_slug.to_string(),
+            from,
+            to: opts.version.clone(),
+            base_branch,
+            dry_run: true,
+            worktree_path: None,
+            branch: None,
+            plan,
+            validate: None,
+            smokes: Vec::new(),
+            release_notes,
+            release_notes_error,
+            commit: None,
+            pr_url: None,
+            stopped: None,
+        });
+    }
+
+    let wt_name = format!("chore-pipeline-base-{}", opts.version.replace('.', "-"));
+    let manager = crate::worktree::WorktreeManager::new(conn, config);
+    let wt = match manager.get_by_slug(&repo.id, &wt_name) {
+        Ok(existing) if existing.is_active() => existing,
+        _ => {
+            manager
+                .create(
+                    repo_slug,
+                    &wt_name,
+                    crate::worktree::WorktreeCreateOptions {
+                        from_branch: Some(base_branch.clone()),
+                        ticket_id: opts.ticket.clone(),
+                        ..Default::default()
+                    },
+                )?
+                .0
+        }
+    };
+    bump_in_worktree(
+        &WorktreeBump {
+            repo: repo_slug,
+            owner: &owner,
+            repo_name: &repo_name,
+            worktree_path: Path::new(&wt.path),
+            branch: &wt.branch,
+            base_branch: &base_branch,
+            from: from.as_deref(),
+            to: &opts.version,
+            ticket_number: ticket_number.as_deref(),
+        },
+        deps,
+    )
+}
+
+/// The pin on the base branch: `origin/<base>` when it exists, else the checkout's file.
+/// Reading the branch, not a worktree, keeps a re-run after a failure (whose worktree
+/// already holds the new pin) on the right old version.
+fn pin_before(main_checkout: &Path, base_branch: &str) -> Result<Option<String>> {
+    match read_pin_at_ref(main_checkout, &format!("origin/{base_branch}")) {
+        Ok(pin) => Ok(pin),
+        Err(ConductorError::Git(_)) => read_pin(main_checkout),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::resolve::install_fixture_base;
+    use crate::test_helpers::{git_fixture, write_fixture};
+    use std::cell::{Cell, RefCell};
+
+    fn rel(tag: &str, body: &str) -> ReleaseInfo {
+        ReleaseInfo {
+            tag: tag.into(),
+            body: Some(body.into()),
+        }
+    }
+
+    fn pass(workflow: &str, id: &str) -> SmokeOutcome {
+        SmokeOutcome {
+            workflow: workflow.into(),
+            status: CheckStatus::Pass,
+            run_id: Some(id.into()),
+            error: None,
+            missing_inputs: vec![],
+            warnings: vec![],
+        }
+    }
+
+    fn all_pass() -> CheckResults {
+        CheckResults {
+            validate: ValidateOutcome {
+                passed: true,
+                detail: "5/5 workflow(s) passed.".into(),
+            },
+            smokes: vec![pass("ticket-to-pr", "R1"), pass("review-pr", "R2")],
+        }
+    }
+
+    fn no_download(_: &str) -> Result<Vec<u8>> {
+        Err(ConductorError::InvalidInput("network used".into()))
+    }
+
+    // -- plan -------------------------------------------------------------------------
+
+    /// A repo checkout with the given `.conductor/` files, plus a cache holding bases.
+    fn repo_with(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), ".conductor/pipeline.toml", "base = \"0.25.0\"\n");
+        for (p, c) in files {
+            write_fixture(dir.path(), &format!(".conductor/{p}"), c);
+        }
+        dir
+    }
+
+    fn fetched(cache: &Path, version: &str, files: &[(&str, &str)]) -> FetchedBase {
+        let sha256 = install_fixture_base(cache, version, files);
+        FetchedBase {
+            path: cache.join(version),
+            version: version.into(),
+            sha256,
+            commit: "fixture".into(),
+            fetched: false,
+        }
+    }
+
+    #[test]
+    fn identical_file_is_deleted_and_differing_one_is_kept() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(
+            cache.path(),
+            "0.25.0",
+            &[("scripts/a.sh", "old a\n"), ("scripts/b.sh", "old b\n")],
+        );
+        let new = fetched(
+            cache.path(),
+            "0.26.0",
+            &[
+                ("scripts/a.sh", "same\n"),
+                ("scripts/b.sh", "new b\n"),
+                ("scripts/c.sh", "new c\n"),
+            ],
+        );
+        let repo = repo_with(&[
+            ("scripts/a.sh", "same\n"),
+            ("scripts/b.sh", "old b\n"),
+            ("scripts/own.sh", "mine\n"),
+        ]);
+        let plan = plan_bump(repo.path(), &new, Some(&old)).unwrap();
+        assert_eq!(plan.deleted, vec!["scripts/a.sh"]);
+        assert_eq!(plan.kept.len(), 1);
+        assert_eq!(plan.kept[0].file.path, "scripts/b.sh");
+        assert!(plan.kept[0].stale_copy_of_from, "b.sh equals the old base's");
+        assert_eq!(plan.repo_only_count, 1);
+    }
+
+    #[test]
+    fn a_real_override_is_not_a_stale_copy() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(cache.path(), "0.25.0", &[("scripts/b.sh", "old b\n")]);
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/b.sh", "new b\n")]);
+        let repo = repo_with(&[("scripts/b.sh", "my b\nline\n")]);
+        let plan = plan_bump(repo.path(), &new, Some(&old)).unwrap();
+        assert!(plan.deleted.is_empty());
+        assert!(!plan.kept[0].stale_copy_of_from);
+        assert_eq!(plan.kept[0].file.added, 2);
+        assert_eq!(plan.kept[0].file.removed, 1);
+    }
+
+    #[test]
+    fn deletions_prune_empty_directories_only() {
+        let repo = repo_with(&[
+            ("prompts/snippets/x.md", "x\n"),
+            ("prompts/keep.md", "k\n"),
+            ("agents/a.md", "a\n"),
+        ]);
+        apply_deletions(
+            repo.path(),
+            &["prompts/snippets/x.md".into(), "agents/a.md".into()],
+        )
+        .unwrap();
+        let c = repo.path().join(".conductor");
+        assert!(!c.join("prompts/snippets").exists());
+        assert!(!c.join("agents").exists());
+        assert!(c.join("prompts/keep.md").exists());
+        assert!(c.join("pipeline.toml").exists());
+    }
+
+    // -- notes ------------------------------------------------------------------------
+
+    #[test]
+    fn releases_between_orders_numerically_and_ignores_other_tags() {
+        let all = vec![
+            rel("v0.25.10", "ten"),
+            rel("v0.25.9", "nine"),
+            rel("v0.25.1", "one"),
+            rel("nightly", "x"),
+            rel("v0.27.0", "later"),
+        ];
+        let got = releases_between(&all, Some("0.25.1"), "0.25.10");
+        let versions: Vec<_> = got.iter().map(|n| n.version.as_str()).collect();
+        assert_eq!(versions, vec!["0.25.9", "0.25.10"]);
+    }
+
+    #[test]
+    fn releases_between_without_a_from_has_only_the_target() {
+        let all = vec![rel("v0.25.0", "a"), rel("v0.26.0", "b")];
+        let got = releases_between(&all, None, "0.26.0");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].version, "0.26.0");
+    }
+
+    #[test]
+    fn a_missing_release_is_listed_as_unavailable() {
+        let got = releases_between(&[rel("v0.25.2", "a")], Some("0.25.1"), "0.25.3");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].version, "0.25.3");
+        assert_eq!(got[1].body, None);
+    }
+
+    #[test]
+    fn linkify_points_refs_at_conductor_ai() {
+        assert_eq!(
+            linkify_notes("see #12 and (#3)\n"),
+            "see devinrosen/conductor-ai#12 and (devinrosen/conductor-ai#3)\n"
+        );
+        assert_eq!(
+            linkify_notes("owner/repo#12 abc#12 `#5`\n"),
+            "owner/repo#12 abc#12 `#5`\n"
+        );
+        assert_eq!(linkify_notes("```\n#5\n```\n"), "```\n#5\n```\n");
+        assert_eq!(linkify_notes("# Heading\n"), "# Heading\n");
+    }
+
+    #[test]
+    fn linkify_defuses_closing_keywords_and_mentions() {
+        assert_eq!(
+            linkify_notes("Closes #12, fixes: #13\n"),
+            "ref devinrosen/conductor-ai#12, ref: devinrosen/conductor-ai#13\n"
+        );
+        assert_eq!(linkify_notes("thanks @someone-1!\n"), "thanks `@someone-1`!\n");
+        assert_eq!(linkify_notes("mail a@b.com\n"), "mail a@b.com\n");
+    }
+
+    // -- body -------------------------------------------------------------------------
+
+    fn report() -> BumpReport {
+        BumpReport {
+            repo: "alpha".into(),
+            from: Some("0.25.0".into()),
+            to: "0.26.0".into(),
+            base_branch: "main".into(),
+            dry_run: false,
+            worktree_path: Some("/w".into()),
+            branch: Some("chore/pipeline-base-0-26-0".into()),
+            plan: BumpPlan {
+                deleted: vec!["scripts/a.sh".into()],
+                kept: vec![KeptOverride {
+                    file: Override {
+                        path: "scripts/b.sh".into(),
+                        added: 3,
+                        removed: 1,
+                        binary: false,
+                    },
+                    stale_copy_of_from: true,
+                }],
+                repo_only_count: 2,
+            },
+            validate: Some(ValidateOutcome {
+                passed: true,
+                detail: "ok".into(),
+            }),
+            smokes: vec![
+                pass("review-pr", "R2"),
+                SmokeOutcome {
+                    workflow: "ticket-to-pr".into(),
+                    status: CheckStatus::Skip,
+                    run_id: None,
+                    error: None,
+                    missing_inputs: vec!["ticket_id".into()],
+                    warnings: vec![],
+                },
+            ],
+            release_notes: vec![ReleaseNote {
+                version: "0.26.0".into(),
+                body: Some("Fixes #99 by @bob\n".into()),
+            }],
+            release_notes_error: None,
+            commit: None,
+            pr_url: None,
+            stopped: None,
+        }
+    }
+
+    #[test]
+    fn body_has_every_section_in_order() {
+        let body = render_pr_body(&report(), Some("7"));
+        let at = |h: &str| body.find(h).unwrap_or_else(|| panic!("no {h}: {body}"));
+        let order = [
+            "## Summary",
+            "## Deleted",
+            "## Overrides kept",
+            "## Checks",
+            "## Smokes",
+            "## Base release notes",
+        ];
+        for w in order.windows(2) {
+            assert!(at(w[0]) < at(w[1]), "{} before {}", w[0], w[1]);
+        }
+        assert!(body.contains("- `.conductor/scripts/a.sh`"));
+        assert!(body.contains("`.conductor/scripts/b.sh` (+3 -1) — unchanged copy"));
+        assert!(body.contains("- `review-pr`: pass, run `R2`"));
+        assert!(body.contains("- `ticket-to-pr`: skipped, required input without a value: ticket_id"));
+        assert!(body.contains("<summary>0.26.0</summary>"));
+        assert!(body.contains("ref devinrosen/conductor-ai#99 by `@bob`"));
+        assert!(body.ends_with("Closes #7\n"));
+    }
+
+    #[test]
+    fn body_has_no_closes_without_a_ticket() {
+        assert!(!render_pr_body(&report(), None).contains("Closes"));
+    }
+
+    #[test]
+    fn a_huge_body_falls_back_to_release_links() {
+        let mut r = report();
+        r.release_notes = (0..20)
+            .map(|i| ReleaseNote {
+                version: format!("0.26.{i}"),
+                body: Some("x".repeat(7000)),
+            })
+            .collect();
+        let body = render_pr_body(&r, None);
+        assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
+        assert!(body.contains("releases/tag/v0.26.19"));
+    }
+
+    #[test]
+    fn a_failed_notes_lookup_links_the_releases_page() {
+        let mut r = report();
+        r.release_notes.clear();
+        r.release_notes_error = Some("gh not found".into());
+        let body = render_pr_body(&r, None);
+        assert!(body.contains("Could not fetch them (gh not found)"));
+    }
+
+    #[test]
+    fn title_names_the_ticket() {
+        assert_eq!(
+            pr_title("0.26.0", Some("12")),
+            "chore(pipeline): move to pipeline base 0.26.0 (#12)"
+        );
+    }
+
+    #[test]
+    fn check_failure_names_the_first_problem() {
+        assert_eq!(all_pass().failure(), None);
+        let mut c = all_pass();
+        c.smokes[1].status = CheckStatus::Fail;
+        c.smokes[1].error = Some("boom".into());
+        assert!(c.failure().unwrap().contains("`review-pr`"));
+        c.validate.passed = false;
+        assert!(c.failure().unwrap().contains("validate --all"));
+    }
+
+    #[test]
+    fn release_lines_parse() {
+        let got = parse_release_lines(
+            "{\"tag\":\"v0.1.0\",\"body\":\"a\"}\n\n{\"tag\":\"v0.2.0\",\"body\":null}\n",
+        )
+        .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].body, None);
+        assert!(parse_release_lines("nope").is_err());
+    }
+
+    // -- bump_in_worktree ---------------------------------------------------------------
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        wt: PathBuf,
+        cache: PathBuf,
+    }
+
+    /// A git repo (standing in for a worktree) pinned to 0.25.0 with one file identical to
+    /// base 0.26.0 and one override; bases 0.25.0 and 0.26.0 sit in a cache.
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let wt = root.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        git_fixture(&wt, &["init", "-q", "-b", "main"]);
+        git_fixture(&wt, &["config", "user.name", "t"]);
+        git_fixture(&wt, &["config", "user.email", "t@example.com"]);
+        git_fixture(&wt, &["config", "commit.gpgsign", "false"]);
+        write_fixture(&wt, "src/lib.rs", "// code\n");
+        write_fixture(&wt, ".conductor/pipeline.toml", "# pin\nbase = \"0.25.0\"\n");
+        write_fixture(&wt, ".conductor/scripts/a.sh", "same\n");
+        write_fixture(&wt, ".conductor/scripts/b.sh", "mine\n");
+        write_fixture(&wt, ".conductor/scripts/own.sh", "own\n");
+        git_fixture(&wt, &["add", "-A"]);
+        git_fixture(&wt, &["commit", "-q", "-m", "init"]);
+        git_fixture(&wt, &["checkout", "-q", "-b", "chore/pipeline-base-0-26-0"]);
+        let cache = root.path().join("cache");
+        install_fixture_base(
+            &cache,
+            "0.25.0",
+            &[("scripts/a.sh", "old a\n"), ("scripts/b.sh", "old b\n")],
+        );
+        install_fixture_base(
+            &cache,
+            "0.26.0",
+            &[("scripts/a.sh", "same\n"), ("scripts/b.sh", "new b\n")],
+        );
+        Fixture {
+            _root: root,
+            wt,
+            cache,
+        }
+    }
+
+    struct Calls {
+        published: RefCell<Vec<PublishRequest>>,
+        checks: Cell<usize>,
+    }
+
+    fn run(f: &Fixture, results: CheckResults, calls: &Calls) -> Result<BumpReport> {
+        let lister = || Ok(vec![rel("v0.26.0", "Closes #5")]);
+        let checker = |_: &Path| {
+            calls.checks.set(calls.checks.get() + 1);
+            Ok(results.clone())
+        };
+        let publisher = |req: &PublishRequest| {
+            calls.published.borrow_mut().push(req.clone());
+            Ok("https://github.com/o/r/pull/1".to_string())
+        };
+        let deps = BumpDeps {
+            download: &no_download,
+            cache_root: f.cache.clone(),
+            release_url: "http://unused".into(),
+            release_lister: &lister,
+            checker: &checker,
+            publisher: &publisher,
+        };
+        bump_in_worktree(
+            &WorktreeBump {
+                repo: "alpha",
+                owner: "o",
+                repo_name: "r",
+                worktree_path: &f.wt,
+                branch: "chore/pipeline-base-0-26-0",
+                base_branch: "main",
+                from: Some("0.25.0"),
+                to: "0.26.0",
+                ticket_number: Some("7"),
+            },
+            &deps,
+        )
+    }
+
+    fn calls() -> Calls {
+        Calls {
+            published: RefCell::new(vec![]),
+            checks: Cell::new(0),
+        }
+    }
+
+    fn commit_count(wt: &Path) -> usize {
+        let out = check_output(git_in(wt).args(["rev-list", "--count", "HEAD"])).unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    #[test]
+    fn all_checks_passing_commits_only_conductor_and_opens_the_pr() {
+        let f = fixture();
+        write_fixture(&f.wt, "src/unrelated.rs", "// stray\n");
+        let c = calls();
+        let report = run(&f, all_pass(), &c).unwrap();
+
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.pr_url.as_deref(), Some("https://github.com/o/r/pull/1"));
+        assert_eq!(report.plan.deleted, vec!["scripts/a.sh"]);
+        assert_eq!(report.plan.kept[0].file.path, "scripts/b.sh");
+
+        // One new commit with the pin and the deletion, not the stray file.
+        assert_eq!(commit_count(&f.wt), 2);
+        let files = check_output(git_in(&f.wt).args(["show", "--name-only", "--format=", "HEAD"]))
+            .unwrap();
+        let files = String::from_utf8_lossy(&files.stdout).to_string();
+        assert!(files.contains(".conductor/pipeline.toml"), "{files}");
+        assert!(files.contains(".conductor/scripts/a.sh"), "{files}");
+        assert!(!files.contains("unrelated"), "{files}");
+        assert!(!f.wt.join(".conductor/scripts/a.sh").exists());
+        assert!(f.wt.join(".conductor/scripts/b.sh").exists());
+        assert_eq!(
+            std::fs::read_to_string(f.wt.join(".conductor/pipeline.toml")).unwrap(),
+            "# pin\nbase = \"0.26.0\"\n"
+        );
+
+        let published = c.published.borrow();
+        assert_eq!(published.len(), 1);
+        let req = &published[0];
+        assert_eq!(req.title, "chore(pipeline): move to pipeline base 0.26.0 (#7)");
+        assert_eq!(req.base_branch, "main");
+        assert!(req.body.contains("`.conductor/scripts/a.sh`"));
+        assert!(req.body.contains("`.conductor/scripts/b.sh`"));
+        assert!(req.body.contains("run `R1`"));
+        assert!(req.body.contains("ref devinrosen/conductor-ai#5"));
+    }
+
+    #[test]
+    fn a_failed_validate_stops_before_commit_and_pr() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.validate = ValidateOutcome {
+            passed: false,
+            detail: "1 workflow failed".into(),
+        };
+        let c = calls();
+        let report = run(&f, results, &c).unwrap();
+        assert!(report.stopped.unwrap().contains("validate --all"));
+        assert_eq!(report.pr_url, None);
+        assert!(c.published.borrow().is_empty());
+        assert_eq!(commit_count(&f.wt), 1, "nothing committed");
+    }
+
+    #[test]
+    fn a_failed_smoke_stops_before_commit_and_pr() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.smokes[0].status = CheckStatus::Fail;
+        results.smokes[0].error = Some("bad".into());
+        let c = calls();
+        let report = run(&f, results, &c).unwrap();
+        assert!(report.stopped.unwrap().contains("`ticket-to-pr`"));
+        assert!(c.published.borrow().is_empty());
+        assert_eq!(commit_count(&f.wt), 1);
+    }
+
+    #[test]
+    fn a_skipped_smoke_does_not_block() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.smokes[0] = SmokeOutcome {
+            workflow: "ticket-to-pr".into(),
+            status: CheckStatus::Skip,
+            run_id: None,
+            error: None,
+            missing_inputs: vec!["ticket_id".into()],
+            warnings: vec![],
+        };
+        let c = calls();
+        let report = run(&f, results, &c).unwrap();
+        assert_eq!(report.stopped, None);
+        assert_eq!(c.published.borrow().len(), 1);
+        assert_eq!(c.checks.get(), 1);
+    }
+
+    #[test]
+    fn a_rerun_with_the_commit_already_made_still_publishes() {
+        let f = fixture();
+        let c = calls();
+        run(&f, all_pass(), &c).unwrap();
+        let again = run(&f, all_pass(), &c).unwrap();
+        assert_eq!(again.stopped, None);
+        assert_eq!(commit_count(&f.wt), 2, "no second commit");
+        assert_eq!(c.published.borrow().len(), 2);
+    }
+}

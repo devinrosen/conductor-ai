@@ -32,7 +32,242 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             };
             handle_fetch(&repo_root, version, force, json)
         }
+        PipelineCommands::Bump { .. } => {
+            bail!("`pipeline bump` needs the database and is dispatched after it opens")
+        }
     }
+}
+
+/// Run `pipeline bump`, which needs the database for its worktree. Exit 0 when the PR was
+/// opened (or with `--dry-run`), 1 when a check failed.
+pub fn handle_bump_command(
+    command: PipelineCommands,
+    conn: &Connection,
+    config: &conductor_core::config::Config,
+) -> Result<i32> {
+    let PipelineCommands::Bump {
+        version,
+        repo,
+        ticket,
+        from,
+        dry_run,
+        json,
+    } = command
+    else {
+        bail!("not a pipeline bump command");
+    };
+    let slug = match repo {
+        Some(slug) => slug,
+        None => registered_repo_of_cwd(conn, config)?,
+    };
+    let exe = std::env::current_exe().context("cannot find the conductor executable")?;
+    let checker = |worktree: &Path| run_checks(&exe, worktree);
+    let deps = pipeline::BumpDeps {
+        download: &pipeline::http_download,
+        cache_root: pipeline::base_cache_root(),
+        release_url: pipeline::default_release_url(),
+        release_lister: &pipeline::bump::list_releases_with_gh,
+        checker: &checker,
+        publisher: &pipeline::bump::publish_with_gh,
+    };
+    let opts = pipeline::BumpOptions {
+        version,
+        from_branch: from,
+        ticket,
+        dry_run,
+    };
+    let report = pipeline::run_bump(conn, config, &slug, &opts, &deps)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", render_bump_text(&report));
+    }
+    Ok(if report.stopped.is_some() { 1 } else { 0 })
+}
+
+/// The slug of the registered repo whose checkout or worktree holds the current directory.
+fn registered_repo_of_cwd(
+    conn: &Connection,
+    config: &conductor_core::config::Config,
+) -> Result<String> {
+    let top = git_toplevel(&std::env::current_dir()?)?;
+    let top = std::fs::canonicalize(&top).unwrap_or(top);
+    let repos = conductor_core::repo::RepoManager::new(conn, config).list()?;
+    repos
+        .into_iter()
+        .find(|r| {
+            let local = Path::new(&r.local_path);
+            std::fs::canonicalize(local).unwrap_or_else(|_| local.to_path_buf()) == top
+        })
+        .map(|r| r.slug)
+        .with_context(|| {
+            format!(
+                "{} is not a registered repo's checkout; pass --repo <slug>",
+                top.display()
+            )
+        })
+}
+
+const SMOKE_TIMEOUT_TAIL_LINES: usize = 8;
+
+/// The last few lines of `text`, joined with `" | "`.
+fn tail_of(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(SMOKE_TIMEOUT_TAIL_LINES);
+    lines[start..].join(" | ")
+}
+
+/// Run `workflow validate --all` and the dry-run smokes against `worktree` as subprocesses
+/// of this binary: `validate` prints directly and exits the process, so its behaviour (layer
+/// resolution, branch databases, JSON) stays exactly the existing command's. The smokes are
+/// skipped when the static validation failed.
+fn run_checks(exe: &Path, worktree: &Path) -> conductor_core::error::Result<pipeline::CheckResults> {
+    let wt = worktree.display().to_string();
+    let spawn = |args: &[&str]| -> conductor_core::error::Result<std::process::Output> {
+        std::process::Command::new(exe)
+            .args(args)
+            .args(["--path", &wt])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(conductor_core::error::ConductorError::Io)
+    };
+    let out = spawn(&["workflow", "validate", "--all"])?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let detail = text
+        .lines()
+        .rev()
+        .find(|l| l.contains("workflow(s) passed"))
+        .map(|l| l.trim().to_string())
+        .unwrap_or_else(|| tail_of(&format!("{text}\n{}", String::from_utf8_lossy(&out.stderr))));
+    let validate = pipeline::ValidateOutcome {
+        passed: out.status.success(),
+        detail,
+    };
+    let mut smokes = Vec::new();
+    if validate.passed {
+        for name in pipeline::SMOKE_WORKFLOWS {
+            let out = spawn(&["workflow", "validate", name, "--dry-run", "--json"])?;
+            smokes.push(parse_smoke_output(
+                name,
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+                out.status.success(),
+            ));
+        }
+    }
+    Ok(pipeline::CheckResults { validate, smokes })
+}
+
+/// A smoke's result from the JSON object `workflow validate --dry-run --json` prints (the
+/// last line that parses as one). Output with no such object, such as a crash, is a failure.
+pub fn parse_smoke_output(
+    name: &str,
+    stdout: &str,
+    stderr: &str,
+    success: bool,
+) -> pipeline::SmokeOutcome {
+    let parsed = stdout
+        .lines()
+        .rev()
+        .filter(|l| l.trim_start().starts_with('{'))
+        .find_map(|l| serde_json::from_str::<pipeline::SmokeOutcome>(l).ok());
+    match parsed {
+        Some(mut outcome) => {
+            // The object is the result; a nonzero exit with a pass object can't happen, but
+            // never report a pass for a command that failed.
+            if !success && outcome.status == pipeline::CheckStatus::Pass {
+                outcome.status = pipeline::CheckStatus::Fail;
+                outcome.error = Some("the command exited with an error".into());
+            }
+            outcome
+        }
+        None => pipeline::SmokeOutcome {
+            workflow: name.to_string(),
+            status: pipeline::CheckStatus::Fail,
+            run_id: None,
+            error: Some(format!(
+                "no smoke result in the output: {}",
+                tail_of(&format!("{stdout}\n{stderr}"))
+            )),
+            missing_inputs: Vec::new(),
+            warnings: Vec::new(),
+        },
+    }
+}
+
+pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
+    let from = r.from.as_deref().unwrap_or("no pin");
+    let mut out = format!(
+        "{}: pipeline base {from} -> {} (from {})\n",
+        r.repo, r.to, r.base_branch
+    );
+    out.push_str(&format!(
+        "\nDeleted ({}){}:\n",
+        r.plan.deleted.len(),
+        if r.plan.deleted.is_empty() {
+            ""
+        } else {
+            " (identical to the new base)"
+        }
+    ));
+    for f in &r.plan.deleted {
+        out.push_str(&format!("  {f}\n"));
+    }
+    out.push_str(&format!(
+        "\nOverrides kept ({}) (judge by hand; never deleted):\n",
+        r.plan.kept.len()
+    ));
+    for k in &r.plan.kept {
+        let size = if k.file.binary {
+            "binary".to_string()
+        } else {
+            format!("+{} -{}", k.file.added, k.file.removed)
+        };
+        let stale = if k.stale_copy_of_from {
+            "  (unchanged copy of the old base: consider deleting)"
+        } else {
+            ""
+        };
+        out.push_str(&format!("  {}  {size}{stale}\n", k.file.path));
+    }
+    out.push_str(&format!("\n{} repo-only file(s) untouched\n", r.plan.repo_only_count));
+    if let Some(v) = &r.validate {
+        out.push_str(&format!(
+            "\nvalidate --all: {} ({})\n",
+            if v.passed { "passed" } else { "FAILED" },
+            v.detail
+        ));
+    }
+    for s in &r.smokes {
+        let status = match s.status {
+            pipeline::CheckStatus::Pass => "pass",
+            pipeline::CheckStatus::Fail => "FAIL",
+            pipeline::CheckStatus::Skip => "skip",
+        };
+        let detail = match (&s.run_id, &s.error, s.missing_inputs.is_empty()) {
+            (Some(id), _, _) => format!(", run {id}"),
+            (None, _, false) => format!(", needs {}", s.missing_inputs.join(", ")),
+            (None, Some(e), true) => format!(", {e}"),
+            _ => String::new(),
+        };
+        out.push_str(&format!("smoke {}: {status}{detail}\n", s.workflow));
+    }
+    if r.dry_run {
+        out.push_str("\n--dry-run: nothing written, no worktree, no checks, no PR.\n");
+    }
+    if let Some(reason) = &r.stopped {
+        out.push_str(&format!("\nStopped before the PR: {reason}\n"));
+        if let Some(wt) = &r.worktree_path {
+            out.push_str(&format!(
+                "Nothing was committed or pushed. The changes are in {wt}; fix them there and \
+                 re-run the command.\n"
+            ));
+        }
+    }
+    if let Some(url) = &r.pr_url {
+        out.push_str(&format!("\nPR: {url}\n"));
+    }
+    out
 }
 
 /// Open the conductor database read-only; a failure warns and yields `None`, so a repo path
@@ -239,6 +474,123 @@ pub fn render_drift_text(r: &DriftReport) -> String {
 mod tests {
     use super::*;
     use conductor_core::pipeline::{BaseSource, Override};
+
+    fn bump_report() -> pipeline::BumpReport {
+        pipeline::BumpReport {
+            repo: "alpha".into(),
+            from: Some("0.25.0".into()),
+            to: "0.26.0".into(),
+            base_branch: "main".into(),
+            dry_run: false,
+            worktree_path: Some("/w".into()),
+            branch: Some("chore/pipeline-base-0-26-0".into()),
+            plan: pipeline::bump::BumpPlan {
+                deleted: vec!["scripts/a.sh".into()],
+                kept: vec![pipeline::bump::KeptOverride {
+                    file: Override {
+                        path: "scripts/b.sh".into(),
+                        added: 3,
+                        removed: 1,
+                        binary: false,
+                    },
+                    stale_copy_of_from: true,
+                }],
+                repo_only_count: 2,
+            },
+            validate: Some(pipeline::ValidateOutcome {
+                passed: true,
+                detail: "5/5 workflow(s) passed.".into(),
+            }),
+            smokes: vec![
+                parse_smoke_output(
+                    "review-pr",
+                    "{\"workflow\":\"review-pr\",\"status\":\"pass\",\"run_id\":\"R1\"}\n",
+                    "",
+                    true,
+                ),
+                parse_smoke_output(
+                    "ticket-to-pr",
+                    "{\"workflow\":\"ticket-to-pr\",\"status\":\"skip\",\"missing_inputs\":[\"ticket_id\"]}\n",
+                    "",
+                    true,
+                ),
+            ],
+            release_notes: vec![],
+            release_notes_error: None,
+            commit: None,
+            pr_url: Some("https://github.com/o/r/pull/1".into()),
+            stopped: None,
+        }
+    }
+
+    #[test]
+    fn smoke_output_takes_the_last_json_object() {
+        let out = "SMOKE PASS review-pr\n{\"workflow\":\"review-pr\",\"status\":\"pass\",\"run_id\":\"R9\",\"stopped_at\":null,\"warnings\":[],\"info\":[],\"error\":null,\"missing_inputs\":[]}\n";
+        let s = parse_smoke_output("review-pr", out, "", true);
+        assert_eq!(s.status, pipeline::CheckStatus::Pass);
+        assert_eq!(s.run_id.as_deref(), Some("R9"));
+    }
+
+    #[test]
+    fn smoke_output_without_json_is_a_failure() {
+        let s = parse_smoke_output("review-pr", "", "error: build failed\n", false);
+        assert_eq!(s.status, pipeline::CheckStatus::Fail);
+        assert!(s.error.unwrap().contains("build failed"));
+    }
+
+    #[test]
+    fn a_pass_object_from_a_failed_command_is_a_failure() {
+        let s = parse_smoke_output(
+            "x",
+            "{\"workflow\":\"x\",\"status\":\"pass\"}\n",
+            "",
+            false,
+        );
+        assert_eq!(s.status, pipeline::CheckStatus::Fail);
+    }
+
+    #[test]
+    fn a_skip_for_missing_inputs_stays_a_skip() {
+        let s = parse_smoke_output(
+            "ticket-to-pr",
+            "{\"workflow\":\"ticket-to-pr\",\"status\":\"skip\",\"missing_inputs\":[\"ticket_id\"]}\n",
+            "",
+            true,
+        );
+        assert_eq!(s.status, pipeline::CheckStatus::Skip);
+        assert_eq!(s.missing_inputs, vec!["ticket_id"]);
+    }
+
+    #[test]
+    fn bump_text_lists_deleted_kept_smokes_and_pr() {
+        let text = render_bump_text(&bump_report());
+        assert!(text.contains("pipeline base 0.25.0 -> 0.26.0"), "{text}");
+        assert!(text.contains("Deleted (1)"), "{text}");
+        assert!(text.contains("scripts/b.sh  +3 -1  (unchanged copy"), "{text}");
+        assert!(text.contains("smoke review-pr: pass, run R1"), "{text}");
+        assert!(text.contains("smoke ticket-to-pr: skip, needs ticket_id"), "{text}");
+        assert!(text.contains("PR: https://github.com/o/r/pull/1"), "{text}");
+    }
+
+    #[test]
+    fn bump_text_for_a_stop_names_the_worktree() {
+        let mut r = bump_report();
+        r.pr_url = None;
+        r.stopped = Some("the dry-run smoke of `review-pr` failed: boom".into());
+        let text = render_bump_text(&r);
+        assert!(text.contains("Stopped before the PR"), "{text}");
+        assert!(text.contains("Nothing was committed or pushed"), "{text}");
+        assert!(text.contains("/w"), "{text}");
+        assert!(!text.contains("PR: "), "{text}");
+    }
+
+    #[test]
+    fn bump_json_round_trips() {
+        let r = bump_report();
+        let json = serde_json::to_string(&r).unwrap();
+        let back: pipeline::BumpReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, r);
+    }
 
     fn report(overrides: Vec<Override>, missing: Vec<String>) -> DriftReport {
         let mut r = DriftReport {

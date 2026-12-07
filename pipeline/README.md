@@ -364,6 +364,19 @@ developer agents. A repo overrides either without touching the other. The `(revi
 (`test-pipeline-base.sh`) fail when a packaged brief names cargo, a conductor-ai path or a
 `(#n)` commit subject.
 
+### Moving to a new base version
+
+`conductor pipeline bump <X.Y.Z> --repo <slug>` (MCP: `conductor_pipeline_bump`) does the routine part of moving a repo from its pinned base to a newer one, and opens the PR:
+
+1. It creates (or reuses) the conductor worktree `chore-pipeline-base-X-Y-Z`, from `--from` or the repo's default branch, and reads the old pin from that branch on `origin`, so a re-run after a failure still knows the old version. It refuses a version that isn't newer than the pin, and conductor-ai itself.
+2. It fetches the new base, rewrites the `base = "…"` line of `.conductor/pipeline.toml` (comments survive) and **deletes every repo file under `workflows`, `scripts`, `agents`, `prompts`, `schemas` and `tests` that is byte-identical to the new base's copy**, with the directories that leaves empty.
+3. It **keeps** every file that differs and lists it with `+added -removed` line counts, for a person to judge: some may now be configuration. One that still equals the old base's copy is marked as a stale copy (the new base changed the file, the repo never did); it is listed, not deleted. Repo-only files are never touched.
+4. It runs `conductor workflow validate --all` and the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and `verify-and-merge`, as subprocesses of the same binary. A smoke whose required input has no value is skipped and named, not failed; `--ticket <id>` links the worktree to a ticket, which `ticket-to-pr` and `quick-fix-pr` need.
+5. **Any failed validate or smoke stops here.** Nothing is committed or pushed, the failure is printed with the worktree path, and the command exits 1. Fix the worktree and run the command again.
+6. Otherwise it commits `.conductor/` only (`chore(pipeline): move to pipeline base X.Y.Z`, with `(#N)` for a `--ticket` that is a GitHub issue of the repo), pushes and opens the PR. The body has `## Summary`, `## Deleted`, `## Overrides kept`, `## Checks`, `## Smokes` (with the run IDs), `## Base release notes` (one block per version skipped, with `#N` pointed at conductor-ai, closing keywords and `@mentions` defused so the PR neither closes nor notifies anyone) and a `Closes #N` line for the ticket. A release note that can't be fetched becomes a link, not a failure.
+
+`--dry-run` prints what would be deleted and kept, against the repo's main checkout, without a worktree, the checks or a PR. The first move to a base from a fork of the base's files still needs the manual steps under [Migrating a repo](#migrating-a-repo) (verify.toml, developer context, hooks); the bump covers the pin, the identical copies and the checks.
+
 ### Migrating a repo
 
 A repo that carries a fork of the base's workflows moves to the base like this:

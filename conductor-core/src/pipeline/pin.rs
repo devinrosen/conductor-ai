@@ -43,6 +43,17 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
     ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
 }
 
+/// Parse the text of a pin file. `origin` names it in errors.
+pub(super) fn parse_pin(text: &str, origin: &str) -> Result<String> {
+    let config: PipelineConfig = toml::from_str(text)
+        .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
+    let base = config
+        .base
+        .ok_or_else(|| ConductorError::InvalidInput(format!("{origin} has no `base` version")))?;
+    validate_version(&base).map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
+    Ok(base)
+}
+
 /// Read the pinned base version from `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when
 /// the file doesn't exist; an error naming the file when it is malformed.
 pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
@@ -52,14 +63,79 @@ pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_err("read", &path, e)),
     };
-    let config: PipelineConfig = toml::from_str(&text)
-        .map_err(|e| ConductorError::InvalidInput(format!("invalid {}: {e}", path.display())))?;
-    let base = config.base.ok_or_else(|| {
-        ConductorError::InvalidInput(format!("{} has no `base` version", path.display()))
-    })?;
-    validate_version(&base)
-        .map_err(|e| ConductorError::InvalidInput(format!("{}: {e}", path.display())))?;
-    Ok(Some(base))
+    parse_pin(&text, &path.display().to_string()).map(Some)
+}
+
+/// The version pinned at git ref `git_ref` of the repo at `repo_root`. `Ok(None)` when the
+/// ref has no pin file; an error when the ref doesn't exist or the file is malformed.
+pub fn read_pin_at_ref(repo_root: &Path, git_ref: &str) -> Result<Option<String>> {
+    let spec = format!("{git_ref}:{PIN_FILE}");
+    let exists = crate::git::git_in(repo_root)
+        .args(["cat-file", "-e", &spec])
+        .output()
+        .map_err(ConductorError::Io)?
+        .status
+        .success();
+    if !exists {
+        // Distinguish a missing ref from a missing file.
+        crate::git::check_output(crate::git::git_in(repo_root).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{git_ref}^{{commit}}"),
+        ]))?;
+        return Ok(None);
+    }
+    let out = crate::git::check_output(crate::git::git_in(repo_root).args(["show", &spec]))?;
+    parse_pin(&String::from_utf8_lossy(&out.stdout), &spec).map(Some)
+}
+
+/// `text` (the current pin file, if any) with its `base` set to `version`. The `base = ...`
+/// line is replaced in place so comments and other lines survive; without one, a line is
+/// added.
+pub fn rewrite_pin(text: Option<&str>, version: &str) -> String {
+    let line = format!("base = \"{version}\"");
+    let Some(text) = text else {
+        return format!("{line}\n");
+    };
+    let mut replaced = false;
+    let mut out = String::with_capacity(text.len() + line.len());
+    for l in text.split_inclusive('\n') {
+        let key = l.trim_start();
+        let is_base = key.starts_with("base")
+            && key["base".len()..].trim_start().starts_with('=')
+            && !replaced;
+        if is_base {
+            out.push_str(&line);
+            if l.ends_with('\n') {
+                out.push('\n');
+            }
+            replaced = true;
+        } else {
+            out.push_str(l);
+        }
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Order two `X.Y.Z` versions numerically (so 0.25.10 > 0.25.9). Inputs that aren't
+/// `X.Y.Z` compare as 0.0.0; validate them first.
+pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    fn parts(v: &str) -> [u64; 3] {
+        let mut out = [0u64; 3];
+        for (i, p) in v.split('.').take(3).enumerate() {
+            out[i] = p.parse().unwrap_or(0);
+        }
+        out
+    }
+    parts(a).cmp(&parts(b))
 }
 
 #[cfg(test)]
@@ -123,5 +199,27 @@ mod tests {
     #[test]
     fn invalid_toml_names_the_file() {
         assert!(err_of("base = = 1").contains("pipeline.toml"));
+    }
+
+    #[test]
+    fn rewrite_keeps_comments_and_other_lines() {
+        let text = "# pinned\nbase = \"0.24.0\" # was 0.23\n";
+        assert_eq!(
+            rewrite_pin(Some(text), "0.25.1"),
+            "# pinned\nbase = \"0.25.1\"\n"
+        );
+        assert_eq!(
+            rewrite_pin(Some("# only a comment\n"), "0.25.1"),
+            "# only a comment\nbase = \"0.25.1\"\n"
+        );
+        assert_eq!(rewrite_pin(None, "0.25.1"), "base = \"0.25.1\"\n");
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_versions("0.25.10", "0.25.9"), Greater);
+        assert_eq!(compare_versions("0.25.1", "0.25.1"), Equal);
+        assert_eq!(compare_versions("0.9.0", "0.25.0"), Less);
     }
 }
