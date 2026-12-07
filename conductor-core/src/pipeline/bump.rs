@@ -309,14 +309,10 @@ pub fn scan_github_mentions(root: &Path, deleted: &[String]) -> GithubScan {
     let mut files = Vec::new();
     let github = root.join(".github");
     if github.exists() {
-        collect_files(&github, &mut files, &mut scan.errors);
+        collect_files(root, &github, &mut files, &mut scan.errors);
     }
     for path in files {
-        let rel_file = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_file = scan_rel(root, &path);
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
@@ -345,13 +341,22 @@ pub fn scan_github_mentions(root: &Path, deleted: &[String]) -> GithubScan {
     scan
 }
 
+/// `path` relative to `root` with forward slashes: the one form every scan result and error
+/// uses, so no local absolute path reaches the report or the PR body.
+fn scan_rel(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 /// Every regular file under `dir`, recursively; symlinks are not followed. Read errors go
-/// to `errors`.
-fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
+/// to `errors` as `<path relative to root>: <error>`.
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
-            errors.push(format!("{}: {e}", dir.display()));
+            errors.push(format!("{}: {e}", scan_rel(root, dir)));
             return;
         }
     };
@@ -359,15 +364,15 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>, errors: &mut Vec<String>) {
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                errors.push(format!("{}: {e}", dir.display()));
+                errors.push(format!("{}: {e}", scan_rel(root, dir)));
                 continue;
             }
         };
         match entry.file_type() {
-            Ok(ft) if ft.is_dir() => collect_files(&entry.path(), out, errors),
+            Ok(ft) if ft.is_dir() => collect_files(root, &entry.path(), out, errors),
             Ok(ft) if ft.is_file() => out.push(entry.path()),
             Ok(_) => {}
-            Err(e) => errors.push(format!("{}: {e}", entry.path().display())),
+            Err(e) => errors.push(format!("{}: {e}", scan_rel(root, &entry.path()))),
         }
     }
 }
@@ -1426,6 +1431,42 @@ mod tests {
     #[test]
     fn body_has_no_closes_without_a_ticket() {
         assert!(!render_pr_body(&report(), None).contains("Closes"));
+    }
+
+    #[test]
+    fn body_lists_github_scan_errors_only_when_there_are_some() {
+        let mut r = report();
+        assert!(!render_pr_body(&r, None).contains("not fully scanned"));
+        r.github_scan_errors = vec![".github/workflows: permission denied".into()];
+        let body = render_pr_body(&r, None);
+        assert!(body.contains("## `.github/` not fully scanned"), "{body}");
+        assert!(
+            body.contains("- .github/workflows: permission denied"),
+            "{body}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn github_scan_reports_an_unreadable_directory_relative_to_the_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_fixture(dir.path(), ".github/workflows/ci.yml", "run: x\n");
+        let locked = dir.path().join(".github/workflows/locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = scan_github_mentions(dir.path(), &["a.sh".to_string()]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if scan.errors.is_empty() {
+            return; // running as root: permissions don't apply
+        }
+        assert_eq!(scan.errors.len(), 1);
+        assert!(
+            scan.errors[0].starts_with(".github/workflows/locked: "),
+            "{:?}",
+            scan.errors
+        );
+        assert!(!scan.errors[0].contains(dir.path().to_str().unwrap()));
     }
 
     #[test]

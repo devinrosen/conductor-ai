@@ -673,6 +673,16 @@ mod tests {
     }
 
     #[test]
+    fn bump_text_lists_github_scan_errors_only_when_there_are_some() {
+        let mut r = bump_report();
+        assert!(!render_bump_text(&r).contains("not fully scanned"));
+        r.github_scan_errors = vec![".github/workflows: permission denied".into()];
+        let text = render_bump_text(&r);
+        assert!(text.contains(".github/ not fully scanned"), "{text}");
+        assert!(text.contains(".github/workflows: permission denied"), "{text}");
+    }
+
+    #[test]
     fn bump_text_for_a_stop_names_the_worktree() {
         let mut r = bump_report();
         r.pr_url = None;
