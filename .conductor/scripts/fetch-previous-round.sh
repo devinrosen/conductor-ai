@@ -10,7 +10,17 @@
 # only the new commits and can flag the fix for its own previous finding (#3461), or turn
 # a request it made conditional into a blocking one (#3464).
 #
-# Always emits the field, since exported variables persist across loop iterations
+# It also emits that round's blocking findings as structured data (#3587), for
+# review-reply-check and aggregate-reviews.sh, so a finding no reviewer repeats can't be
+# dropped silently: `previous_blocking` (findings with a file; file-less synthetic ones
+# aren't carried), each with `file_changed` (false when the file is unchanged between that
+# review's commit and HEAD, null when the commit isn't available locally) and, when changed,
+# a capped `diff`; `previous_head` (that review's commit); `previous_needs_check` ("true"
+# when some file changed or can't be compared, so the reply-check agent must judge "fixed");
+# `previous_available` ("true" when the data was readable). Unreadable data carries nothing
+# over, as before.
+#
+# Always emits every field, since exported variables persist across loop iterations
 # (iterate-pr calls review-pr in a loop). Never fails the review: on any error the field
 # says the previous round is unavailable.
 set -euo pipefail
@@ -23,10 +33,15 @@ source "$(lib_path lib-trusted-review.sh)"
 
 MAX_FINDINGS=30
 MAX_MESSAGE_CHARS=600
+MAX_DIFF_CHARS=4000
 
 emit() {
-  # $1 = context, $2 = previous_round text
-  jq -cn --arg context "$1" --arg prev "$2" '{markers: [], context: $context, previous_round: $prev}' \
+  # $1 = context, $2 = previous_round text, $3 = previous_head, $4 = needs_check,
+  # $5 = available, $6 = previous_blocking JSON array
+  jq -cn --arg context "$1" --arg prev "$2" --arg head "${3:-}" --arg needs "${4:-false}" \
+    --arg avail "${5:-false}" --argjson blocking "${6:-[]}" \
+    '{markers: [], context: $context, previous_round: $prev, previous_head: $head,
+      previous_needs_check: $needs, previous_available: $avail, previous_blocking: $blocking}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 NONE="None: this is the first conductor review of this PR."
@@ -92,4 +107,46 @@ if ! TEXT=$(jq -rn --argjson review "${LAST}" --argjson p "${PAYLOAD}" \
 fi
 
 COUNT=$(echo "${PAYLOAD}" | jq '.blocking_findings | length' 2>/dev/null || echo "?")
-emit "Previous conductor review on PR #${PR_NUMBER}: ${COUNT} blocking finding(s)." "${TEXT}"
+
+# Structured findings for the reply-check agent and the aggregator (#3587).
+PREV_HEAD=$(echo "${LAST}" | jq -r '.commit_id // ""')
+CUR_HEAD=$(git rev-parse HEAD 2>/dev/null || true)
+HAVE_PREV=false
+if [ -n "${PREV_HEAD}" ] && git cat-file -e "${PREV_HEAD}^{commit}" 2>/dev/null; then HAVE_PREV=true; fi
+
+ITEMS=$(echo "${PAYLOAD}" | jq -c '
+  [.blocking_findings[]? | objects | select(((.file // "") | tostring) != "")
+   | {reviewer: ((.reviewer // "") | tostring), file: (.file | tostring), line: ((.line // 0) | tonumber? // 0),
+      severity: (if (.severity // "") == "critical" then "critical" else "warning" end),
+      message: ((.message // "") | tostring)}
+     + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)]' 2>/dev/null || echo "[]")
+OUT="[]"
+NEEDS=false
+N=0
+while IFS= read -r item; do
+  [ -z "${item}" ] && continue
+  file=$(echo "${item}" | jq -r '.file')
+  changed=null
+  diff=""
+  if [ -n "${PREV_HEAD}" ] && [ "${PREV_HEAD}" = "${CUR_HEAD}" ]; then
+    changed=false
+  elif [ "${HAVE_PREV}" = true ] && [ -n "${CUR_HEAD}" ]; then
+    if git diff --quiet "${PREV_HEAD}" "${CUR_HEAD}" -- "${file}" 2>/dev/null; then
+      changed=false
+    elif [ "$?" -eq 1 ]; then
+      changed=true
+      # Past the cap a finding is still carried over, just without a diff.
+      if [ "${N}" -lt "${MAX_FINDINGS}" ]; then
+        diff=$(git diff "${PREV_HEAD}" "${CUR_HEAD}" -- "${file}" 2>/dev/null | head -c "${MAX_DIFF_CHARS}" || true)
+        if [ "${#diff}" -ge "${MAX_DIFF_CHARS}" ]; then diff="${diff}"$'\n'"[truncated]"; fi
+      fi
+    fi
+  fi
+  [ "${changed}" != false ] && NEEDS=true
+  OUT=$(jq -cn --argjson out "${OUT}" --argjson item "${item}" --argjson changed "${changed}" --arg diff "${diff}" \
+    '$out + [$item + {file_changed: $changed} + (if $diff != "" then {diff: $diff} else {} end)]')
+  N=$((N + 1))
+done < <(echo "${ITEMS}" | jq -c '.[]')
+
+emit "Previous conductor review on PR #${PR_NUMBER}: ${COUNT} blocking finding(s)." "${TEXT}" \
+  "${PREV_HEAD}" "${NEEDS}" true "${OUT}"

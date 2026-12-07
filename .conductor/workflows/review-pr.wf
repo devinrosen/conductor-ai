@@ -27,7 +27,9 @@ workflow review-pr {
   }
   // The previous conductor review's findings, exported as {{previous_round}}
   // for the shared review-diff-scope prompt, so an incremental round doesn't
-  // flag the fix for its own earlier finding (#3465). Never fails the review.
+  // flag the fix for its own earlier finding (#3465). It also outputs those findings as
+  // structured data (previous_blocking, previous_head, previous_needs_check) that
+  // review-reply-check and the aggregator account for (#3587). Never fails the review.
   script fetch-previous-round {
     run = ".conductor/scripts/fetch-previous-round.sh"
     env = {
@@ -110,18 +112,22 @@ workflow review-pr {
   }
 
   // Replies posted on the PR since the last conductor review, so findings
-  // that were already answered can be set aside (#3050).
+  // that were already answered can be set aside (#3050). Its needs_reply_check marker
+  // is also set when a previous-round finding's file changed since that round (#3587).
   script fetch-pr-replies {
     run = ".conductor/scripts/fetch-pr-replies.sh"
     env = {
-      PR_NUMBER           = "{{pr_number}}"
-      TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
+      PR_NUMBER            = "{{pr_number}}"
+      TRUSTED_REVIEW_BOTS  = "conductor-ai-reviewer[bot]"
+      PREVIOUS_NEEDS_CHECK = "{{previous_needs_check}}"
     }
   }
 
-  // Deciding whether a reply answers a finding is the only judgment left in
-  // aggregation, so the agent runs only when there are replies (#3064).
-  if fetch-pr-replies.has_replies {
+  // Deciding whether a reply answers a finding, or a later commit fixed a previous-round
+  // finding, is the only judgment left in aggregation, so the agent runs only when there
+  // are replies or a previous finding's file changed (#3064, #3587). With neither, the
+  // aggregator carries every previous finding over as still open.
+  if fetch-pr-replies.needs_reply_check {
     call review-reply-check { output = "review-reply-check" retries = 1 }
   }
 

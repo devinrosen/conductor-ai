@@ -2,8 +2,11 @@
 # fetch-pr-replies.sh — collect PR replies posted since the last conductor review
 # Called as a script step before review-reply-check and review-aggregator.
 # Env vars: PR_NUMBER, TRUSTED_REVIEW_BOTS (comma-separated bot logins whose
-# reviews count as conductor reviews, besides OWNER/MEMBER/COLLABORATOR authors).
-# Sets the has_replies marker when there are replies.
+# reviews count as conductor reviews, besides OWNER/MEMBER/COLLABORATOR authors),
+# PREVIOUS_NEEDS_CHECK (fetch-previous-round's previous_needs_check, #3587).
+# Sets the has_replies marker when there are replies, and needs_reply_check when there are
+# replies or a previous-round finding's file changed (so review-reply-check must judge
+# whether it was fixed). The DSL has no `||`, hence the combined marker.
 #
 # Emits a FLOW_OUTPUT block whose `replies` field (read by review-reply-check
 # as structured_output) lists issue comments, review bodies and inline review
@@ -28,10 +31,15 @@ source "$(lib_path lib-trusted-review.sh)"
 MAX_REPLIES=40
 MAX_BODY_CHARS=2000
 
+NEEDS_PREV=false
+[ "${PREVIOUS_NEEDS_CHECK:-}" = "true" ] && NEEDS_PREV=true
+
 emit() {
   # $1 = context string, $2 = replies JSON array
-  jq -cn --arg context "$1" --argjson replies "$2" \
-    '{markers: (if ($replies | length) > 0 then ["has_replies"] else [] end), context: $context, replies: $replies}' \
+  jq -cn --arg context "$1" --argjson replies "$2" --argjson prev "${NEEDS_PREV}" \
+    '{markers: ((if ($replies | length) > 0 then ["has_replies"] else [] end)
+                + (if ($replies | length) > 0 or $prev then ["needs_reply_check"] else [] end)),
+      context: $context, replies: $replies}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
