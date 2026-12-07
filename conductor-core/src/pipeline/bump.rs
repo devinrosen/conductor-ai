@@ -152,6 +152,10 @@ pub struct BumpReport {
     pub release_notes: Vec<ReleaseNote>,
     /// Why the release notes are missing, when the lookup failed.
     pub release_notes_error: Option<String>,
+    /// Why the old base couldn't be fetched, when it couldn't: stale copies of it are then
+    /// not flagged among the kept overrides.
+    #[serde(default)]
+    pub old_base_error: Option<String>,
     pub commit: Option<String>,
     pub pr_url: Option<String>,
     /// Why the bump stopped before the PR: a failed check. Set means exit 1.
@@ -461,11 +465,7 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
              deletes them.\n\n",
         );
         for k in &report.plan.kept {
-            let size = if k.file.binary {
-                "binary".to_string()
-            } else {
-                format!("+{} -{}", k.file.added, k.file.removed)
-            };
+            let size = k.file.size_label();
             let stale = if k.stale_copy_of_from {
                 " — unchanged copy of the old base: the new base changed this file, consider deleting"
             } else {
@@ -474,6 +474,11 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
             body.push_str(&format!("- `.conductor/{}` ({size}){stale}\n", k.file.path));
         }
         body.push('\n');
+    }
+    if let Some(e) = &report.old_base_error {
+        body.push_str(&format!(
+            "Could not fetch the old base ({e}), so unchanged copies of it are not flagged above.\n\n"
+        ));
     }
 
     body.push_str("## Checks\n\n");
@@ -550,6 +555,42 @@ fn render_notes(report: &BumpReport, links_only: bool) -> String {
 // ---------------------------------------------------------------------------------------
 // Orchestration
 
+/// The new base, and the old one when it can be had. The old base only flags stale copies, so
+/// a failed fetch of it is returned as a message for the report, not as an error.
+fn fetch_bases(
+    deps: &BumpDeps<'_>,
+    to: &str,
+    from: Option<&str>,
+) -> Result<(FetchedBase, Option<FetchedBase>, Option<String>)> {
+    let new = fetch_base(
+        &deps.cache_root,
+        to,
+        &deps.release_url,
+        false,
+        deps.download,
+    )?;
+    let (old, old_error) = match from {
+        Some(f) => match fetch_base(&deps.cache_root, f, &deps.release_url, false, deps.download) {
+            Ok(o) => (Some(o), None),
+            Err(e) => (None, Some(format!("base {f}: {e}"))),
+        },
+        None => (None, None),
+    };
+    Ok((new, old, old_error))
+}
+
+/// The release notes of every version from `from` (exclusive) to `to`, or why they are missing.
+fn release_notes_for(
+    deps: &BumpDeps<'_>,
+    from: Option<&str>,
+    to: &str,
+) -> (Vec<ReleaseNote>, Option<String>) {
+    match (deps.release_lister)() {
+        Ok(all) => (releases_between(&all, from, to), None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    }
+}
+
 /// Everything the worktree phase needs.
 pub struct WorktreeBump<'a> {
     pub repo: &'a str,
@@ -568,17 +609,7 @@ pub struct WorktreeBump<'a> {
 /// identical files, check, and publish when everything passed. A failed check is not an
 /// `Err`: the report's `stopped` says why, and nothing was committed or pushed.
 pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<BumpReport> {
-    let new = fetch_base(
-        &deps.cache_root,
-        ctx.to,
-        &deps.release_url,
-        false,
-        deps.download,
-    )?;
-    // Best effort: only used to flag stale copies.
-    let old = ctx.from.and_then(|f| {
-        fetch_base(&deps.cache_root, f, &deps.release_url, false, deps.download).ok()
-    });
+    let (new, old, old_base_error) = fetch_bases(deps, ctx.to, ctx.from)?;
 
     let wt = ctx.worktree_path;
     let pin_file = pin_path(wt);
@@ -599,10 +630,7 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
     let plan = plan_bump(wt, &new, old.as_ref())?;
     apply_deletions(wt, &plan.deleted)?;
 
-    let (release_notes, release_notes_error) = match (deps.release_lister)() {
-        Ok(all) => (releases_between(&all, ctx.from, ctx.to), None),
-        Err(e) => (Vec::new(), Some(e.to_string())),
-    };
+    let (release_notes, release_notes_error) = release_notes_for(deps, ctx.from, ctx.to);
 
     let checks = (deps.checker)(wt)?;
     let stopped = checks.failure();
@@ -619,6 +647,7 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         smokes: checks.smokes,
         release_notes,
         release_notes_error,
+        old_base_error,
         commit: None,
         pr_url: None,
         stopped,
@@ -762,23 +791,12 @@ pub fn run_bump(
     }
 
     if opts.dry_run {
-        let new = fetch_base(
-            &deps.cache_root,
-            &opts.version,
-            &deps.release_url,
-            false,
-            deps.download,
-        )?;
-        let old = from.as_deref().and_then(|f| {
-            fetch_base(&deps.cache_root, f, &deps.release_url, false, deps.download).ok()
-        });
+        let (new, old, old_base_error) = fetch_bases(deps, &opts.version, from.as_deref())?;
         // The checkout may hold the old pin's files only if it is on the base branch; the
         // plan is the same either way for files identical to the new base.
         let plan = plan_bump(&main_checkout, &new, old.as_ref())?;
-        let (release_notes, release_notes_error) = match (deps.release_lister)() {
-            Ok(all) => (releases_between(&all, from.as_deref(), &opts.version), None),
-            Err(e) => (Vec::new(), Some(e.to_string())),
-        };
+        let (release_notes, release_notes_error) =
+            release_notes_for(deps, from.as_deref(), &opts.version);
         return Ok(BumpReport {
             repo: repo_slug.to_string(),
             from,
@@ -792,6 +810,7 @@ pub fn run_bump(
             smokes: Vec::new(),
             release_notes,
             release_notes_error,
+            old_base_error,
             commit: None,
             pr_url: None,
             stopped: None,
@@ -1077,6 +1096,7 @@ mod tests {
                 body: Some("Fixes #99 by @bob\n".into()),
             }],
             release_notes_error: None,
+            old_base_error: None,
             commit: None,
             pr_url: None,
             stopped: None,
@@ -1367,5 +1387,82 @@ mod tests {
         assert_eq!(again.stopped, None);
         assert_eq!(commit_count(&f.wt), 2, "no second commit");
         assert_eq!(c.published.borrow().len(), 2);
+    }
+
+    // -- run_bump -----------------------------------------------------------------------
+
+    /// Run `run_bump` for a repo registered at the fixture's checkout (pinned to 0.25.0).
+    fn run_bump_on(f: &Fixture, version: &str, dry_run: bool) -> Result<BumpReport> {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", &f.wt.display().to_string());
+        let lister = || Ok(vec![rel("v0.26.0", "notes")]);
+        let checker = |_: &Path| -> Result<CheckResults> { panic!("no checks in these tests") };
+        let publisher = |_: &PublishRequest| -> Result<String> { panic!("no PR in these tests") };
+        let deps = BumpDeps {
+            download: &no_download,
+            cache_root: f.cache.clone(),
+            release_url: "http://unused".into(),
+            release_lister: &lister,
+            checker: &checker,
+            publisher: &publisher,
+        };
+        run_bump(
+            &conn,
+            &Config::default(),
+            "alpha",
+            &BumpOptions {
+                version: version.into(),
+                from_branch: Some("main".into()),
+                ticket: None,
+                dry_run,
+            },
+            &deps,
+        )
+    }
+
+    #[test]
+    fn run_bump_refuses_the_version_already_pinned() {
+        let f = fixture();
+        let err = run_bump_on(&f, "0.25.0", false).unwrap_err().to_string();
+        assert!(err.contains("already pins"), "{err}");
+    }
+
+    #[test]
+    fn run_bump_refuses_an_older_version() {
+        let f = fixture();
+        let err = run_bump_on(&f, "0.24.0", false).unwrap_err().to_string();
+        assert!(err.contains("refusing to go back"), "{err}");
+    }
+
+    #[test]
+    fn run_bump_dry_run_plans_without_a_worktree_or_writes() {
+        let f = fixture();
+        let report = run_bump_on(&f, "0.26.0", true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.worktree_path, None);
+        assert_eq!(report.branch, None);
+        assert_eq!(report.pr_url, None);
+        assert!(report.validate.is_none() && report.smokes.is_empty());
+        assert_eq!(report.plan.deleted, vec!["scripts/a.sh".to_string()]);
+        assert_eq!(report.plan.kept.len(), 1);
+        assert_eq!(report.plan.kept[0].file.path, "scripts/b.sh");
+        assert_eq!(report.old_base_error, None);
+        assert!(
+            f.wt.join(".conductor/scripts/a.sh").exists(),
+            "nothing deleted"
+        );
+        assert_eq!(read_pin(&f.wt).unwrap().as_deref(), Some("0.25.0"));
+    }
+
+    #[test]
+    fn an_unfetchable_old_base_is_reported_not_dropped() {
+        let f = fixture();
+        std::fs::remove_dir_all(f.cache.join("0.25.0")).ok();
+        let report = run_bump_on(&f, "0.26.0", true).unwrap();
+        assert!(
+            report.old_base_error.is_some(),
+            "the failed fetch is in the report"
+        );
+        assert!(report.plan.kept.iter().all(|k| !k.stale_copy_of_from));
     }
 }

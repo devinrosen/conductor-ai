@@ -132,7 +132,13 @@ fn run_checks(
             .args(["--path", &wt])
             .stdin(std::process::Stdio::null())
             .output()
-            .map_err(conductor_core::error::ConductorError::Io)
+            .map_err(|e| {
+                conductor_core::error::ConductorError::InvalidInput(format!(
+                    "failed to run `{} {} --path {wt}`: {e}",
+                    exe.display(),
+                    args.join(" ")
+                ))
+            })
     };
     let out = spawn(&["workflow", "validate", "--all"])?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -221,17 +227,18 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
         r.plan.kept.len()
     ));
     for k in &r.plan.kept {
-        let size = if k.file.binary {
-            "binary".to_string()
-        } else {
-            format!("+{} -{}", k.file.added, k.file.removed)
-        };
+        let size = k.file.size_label();
         let stale = if k.stale_copy_of_from {
             "  (unchanged copy of the old base: consider deleting)"
         } else {
             ""
         };
         out.push_str(&format!("  {}  {size}{stale}\n", k.file.path));
+    }
+    if let Some(e) = &r.old_base_error {
+        out.push_str(&format!(
+            "\nCould not fetch the old base ({e}); unchanged copies of it are not flagged.\n"
+        ));
     }
     out.push_str(&format!(
         "\n{} repo-only file(s) untouched\n",
@@ -523,6 +530,7 @@ mod tests {
             ],
             release_notes: vec![],
             release_notes_error: None,
+            old_base_error: None,
             commit: None,
             pr_url: Some("https://github.com/o/r/pull/1".into()),
             stopped: None,

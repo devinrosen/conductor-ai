@@ -87,6 +87,17 @@ pub struct Override {
     pub binary: bool,
 }
 
+impl Override {
+    /// The diff size as shown in lists: `binary` or `+<added> -<removed>`.
+    pub fn size_label(&self) -> String {
+        if self.binary {
+            "binary".to_string()
+        } else {
+            format!("+{} -{}", self.added, self.removed)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftReport {
     pub repo_path: String,

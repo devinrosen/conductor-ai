@@ -222,4 +222,29 @@ mod tests {
         assert_eq!(compare_versions("0.25.1", "0.25.1"), Equal);
         assert_eq!(compare_versions("0.9.0", "0.25.0"), Less);
     }
+
+    #[test]
+    fn read_pin_at_ref_reports_a_pin_no_pin_file_and_a_missing_ref() {
+        use crate::test_helpers::{git_fixture, write_fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_fixture(root, &["init", "-q", "-b", "main"]);
+        git_fixture(root, &["config", "user.name", "t"]);
+        git_fixture(root, &["config", "user.email", "t@example.com"]);
+        git_fixture(root, &["config", "commit.gpgsign", "false"]);
+        write_fixture(root, "README.md", "x\n");
+        git_fixture(root, &["add", "-A"]);
+        git_fixture(root, &["commit", "-q", "-m", "no pin"]);
+        git_fixture(root, &["branch", "nopin"]);
+        write_fixture(root, ".conductor/pipeline.toml", "base = \"0.25.1\"\n");
+        git_fixture(root, &["add", "-A"]);
+        git_fixture(root, &["commit", "-q", "-m", "pin"]);
+
+        assert_eq!(
+            read_pin_at_ref(root, "HEAD").unwrap().as_deref(),
+            Some("0.25.1")
+        );
+        assert_eq!(read_pin_at_ref(root, "nopin").unwrap(), None);
+        assert!(read_pin_at_ref(root, "no-such-ref").is_err());
+    }
 }
