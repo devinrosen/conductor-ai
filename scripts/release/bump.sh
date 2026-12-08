@@ -2,7 +2,7 @@
 # Version bump and the `release: X.Y.Z` commit.
 #
 # Usage:
-#   scripts/release/bump.sh [--no-commit] <version>
+#   scripts/release/bump.sh [--no-commit] [--remake] <version>
 #     e.g. scripts/release/bump.sh 0.18.1
 #
 # Edits `[workspace.package] version` in the root Cargo.toml and `"version"` in
@@ -24,21 +24,32 @@
 # Refuses to run if the files it edits have uncommitted changes, or if anything is staged.
 # Unstaged changes to other files are fine; they stay out of the commit. If a check fails
 # the edits are left in place for inspection and the undo command is printed.
+#
+# --remake X.Y.Z re-stamps a release after a change landed on top of its `release: X.Y.Z`
+# commit, so the release commit is the branch's last again without a revert or force push.
+# It requires Cargo.toml's [workspace.package], plugin.json and pipeline/base.toml to be at
+# X.Y.Z already, an earlier `release: X.Y.Z` commit in HEAD's history (one this script
+# validated), HEAD not to be that commit, and nothing staged. It then makes an empty
+# `release: X.Y.Z` commit: the version files are already right, and finish.sh and the
+# Release workflow match on the subject and use the newest such commit. It edits nothing and
+# does not run cargo update. --no-commit prints the commit command instead.
 # Ported from runkon/runkon's scripts/release/bump.sh.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
-  echo "usage: $0 [--no-commit] <version>   (e.g. 0.18.1)" >&2
+  echo "usage: $0 [--no-commit] [--remake] <version>   (e.g. 0.18.1)" >&2
   exit 2
 }
 
 commit=1
+remake=0
 new=""
 for arg in "$@"; do
   case $arg in
     --no-commit) commit=0 ;;
+    --remake) remake=1 ;;
     -*) usage ;;
     *) [[ -z $new ]] || usage; new=$arg ;;
   esac
@@ -57,21 +68,38 @@ old=$(awk '
   in_pkg && /^version = "/ { v = $0; sub(/^version = "/, "", v); sub(/".*$/, "", v); print v; exit }
 ' Cargo.toml)
 [[ -n $old ]] || { echo "error: no version found in [workspace.package] of Cargo.toml" >&2; exit 1; }
-if [[ $old == "$new" ]]; then
-  echo "error: already at $new" >&2
-  exit 1
-fi
-
 plugin_old=$(jq -r .version "$plugin")
-if [[ $plugin_old != "$old" ]]; then
-  echo "error: $plugin is at $plugin_old but Cargo.toml is at $old; fix that first" >&2
-  exit 1
-fi
-
 base_old=$(sed -n 's/^version = "\(.*\)"[[:space:]]*$/\1/p' "$base" | head -1)
-if [[ $base_old != "$old" ]]; then
-  echo "error: $base is at '$base_old' but Cargo.toml is at $old; fix that first" >&2
-  exit 1
+
+if [[ $remake -eq 1 ]]; then
+  # A remake re-stamps a release whose files are all at X.Y.Z already.
+  stale=0
+  for pair in "Cargo.toml:$old" "$plugin:$plugin_old" "$base:$base_old"; do
+    if [[ ${pair#*:} != "$new" ]]; then
+      echo "error: ${pair%%:*} is at '${pair#*:}', not $new; --remake needs every version file at $new" >&2
+      stale=1
+    fi
+  done
+  if [[ $stale -eq 1 ]]; then
+    echo "       a version still below $new needs a normal bump first: $0 $new" >&2
+    exit 1
+  fi
+else
+  if [[ $old == "$new" ]]; then
+    echo "error: already at $new" >&2
+    echo "       if a change landed after the release commit, remake it with --remake $new" >&2
+    exit 1
+  fi
+
+  if [[ $plugin_old != "$old" ]]; then
+    echo "error: $plugin is at $plugin_old but Cargo.toml is at $old; fix that first" >&2
+    exit 1
+  fi
+
+  if [[ $base_old != "$old" ]]; then
+    echo "error: $base is at '$base_old' but Cargo.toml is at $old; fix that first" >&2
+    exit 1
+  fi
 fi
 
 files=(Cargo.toml Cargo.lock "$plugin" "$base")
@@ -85,6 +113,45 @@ if ! git diff --cached --quiet; then
   echo "error: changes are staged; commit or unstage them first (the release commit holds only the version files):" >&2
   git diff --cached --name-only | sed 's/^/  /' >&2
   exit 1
+fi
+
+if [[ $remake -eq 1 ]]; then
+  # Read git log to the end (awk, not grep -q / head) so pipefail never sees a SIGPIPE.
+  previous=$(git log --format='%h %s' HEAD | awk -v s="release: $new" '
+    !found { h = $1; sub(/^[^ ]* /, ""); if ($0 == s) { found = 1; print h } }
+  ')
+  if [[ -z $previous ]]; then
+    echo "error: no 'release: $new' commit in HEAD's history; nothing to remake (run a normal bump: $0 $new)" >&2
+    exit 1
+  fi
+  if [[ $(git log -1 --format=%s) == "release: $new" ]]; then
+    echo "error: HEAD is already the release commit 'release: $new'; nothing to remake" >&2
+    exit 1
+  fi
+
+  if [[ $commit -eq 0 ]]; then
+    echo "commit: git commit --allow-empty -m \"release: $new\""
+    exit 0
+  fi
+
+  if ! git commit -q --allow-empty -m "release: $new"; then
+    echo "error: git commit failed" >&2
+    exit 1
+  fi
+
+  # The Release workflow and finish.sh match on the subject; check what was committed.
+  subject=$(git log -1 --format=%s)
+  committed=$(git diff-tree --no-commit-id --name-only -r HEAD)
+  if [[ $subject != "release: $new" || -n $committed ]]; then
+    echo "error: HEAD is not the expected empty release commit (subject: '$subject'; files: $(echo $committed))" >&2
+    echo "undo: git reset --soft HEAD~1" >&2
+    exit 1
+  fi
+
+  git show --stat --format='%h %s' HEAD
+  echo "remade release commit $new (previous: $previous)"
+  echo "next: git push origin HEAD:release/$new"
+  exit 0
 fi
 
 tmp=$(mktemp -d)
