@@ -150,18 +150,10 @@ pub fn repo_slug_for_path(
         .map(|r| r.slug))
 }
 
-/// The slug of repo `repo_id`, looked up only when the user has per-repo settings at all.
-pub fn repo_slug_for_id(
-    conn: &Connection,
-    config: &Config,
-    repo_id: &str,
-) -> Result<Option<String>> {
-    if repo_id.is_empty() || config.repos.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(
-        RepoManager::new(conn, config).get_by_id(repo_id)?.slug,
-    ))
+/// The slug of repo `repo_id`. The caller skips this when the user has no per-repo settings,
+/// so it never touches the connection for nothing.
+pub fn repo_slug_for_id(conn: &Connection, config: &Config, repo_id: &str) -> Result<String> {
+    Ok(RepoManager::new(conn, config).get_by_id(repo_id)?.slug)
 }
 
 /// The user's `[repos.<slug>.models]` table, when it has entries.
@@ -219,11 +211,10 @@ pub fn model_override_warnings(
     repo_path: &str,
 ) -> Result<Vec<String>> {
     // The user's table is checked when the database finds the repo.
-    let slug = conn.and_then(|conn| {
-        repo_slug_for_path(conn, config, Path::new(repo_path))
-            .ok()
-            .flatten()
-    });
+    let slug = match conn {
+        Some(conn) => repo_slug_for_path(conn, config, Path::new(repo_path))?,
+        None => None,
+    };
     let user = slug
         .as_deref()
         .and_then(|slug| user_model_overrides(config, Some(slug)).map(|m| (slug, m)));

@@ -79,7 +79,9 @@ impl RkActionExecutorAdapter {
             return Ok(Some(model.to_string()));
         }
         let slug = match ctx.get(crate::workflow::engine_keys::REPO_ID) {
-            Some(id) => {
+            // The user's per-repo tables are the only reason to look the slug up: with none
+            // configured, don't touch the connection.
+            Some(id) if !id.is_empty() && !self.config.repos.is_empty() => {
                 let conn = self.conn.lock().map_err(bridge_lock_err)?;
                 crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
                     .map_err(|e| {
@@ -88,9 +90,8 @@ impl RkActionExecutorAdapter {
                         );
                     })
                     .ok()
-                    .flatten()
             }
-            None => None,
+            _ => None,
         };
         let user = crate::pipeline::user_model_overrides(&self.config, slug.as_deref());
         let repo_path = ctx
