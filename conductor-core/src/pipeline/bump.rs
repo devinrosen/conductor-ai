@@ -1209,13 +1209,39 @@ pub fn run_bump(
 
 /// The pin on the base branch: `origin/<base>` when it exists, else the checkout's file.
 /// Reading the branch, not a worktree, keeps a re-run after a failure (whose worktree
-/// already holds the new pin) on the right old version.
+/// already holds the new pin) on the right old version. It fetches `origin <base>` first,
+/// so a stale remote-tracking ref can't give the wrong old version (#3640).
 fn pin_before(main_checkout: &Path, base_branch: &str) -> Result<Option<String>> {
+    fetch_base_branch(main_checkout, base_branch)?;
     match read_pin_at_ref(main_checkout, &format!("origin/{base_branch}")) {
         Ok(pin) => Ok(pin),
         Err(ConductorError::Git(_)) => read_pin(main_checkout),
         Err(e) => Err(e),
     }
+}
+
+/// Bring `origin/<base>` up to date in the main checkout. A checkout with no `origin`
+/// remote has nothing to fetch (the pin then comes from the checkout's file); a failed
+/// fetch stops the bump rather than reading a possibly stale ref.
+fn fetch_base_branch(main_checkout: &Path, base_branch: &str) -> Result<()> {
+    let has_origin = git_in(main_checkout)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_origin {
+        return Ok(());
+    }
+    // An explicit refspec, so the fetch doesn't depend on `remote.origin.fetch`; its
+    // `+refs/heads/` prefix also keeps a branch name from being read as an option.
+    let refspec = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
+    check_output(git_in(main_checkout).args(["fetch", "-q", "origin", &refspec]))
+        .map(|_| ())
+        .map_err(|e| {
+            ConductorError::InvalidInput(format!(
+                "could not fetch origin {base_branch} to read the current pin: {e}"
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -2069,6 +2095,87 @@ mod tests {
         let f = fixture();
         let err = run_bump_on(&f, "0.25.0", false).unwrap_err().to_string();
         assert!(err.contains("already pins"), "{err}");
+    }
+
+    /// Give the fixture's checkout an `origin` (a bare clone on disk) and then move the
+    /// remote's `main` to pin `pin` from a second clone, leaving the checkout's
+    /// `origin/main` behind the remote.
+    fn put_tracking_ref_behind(f: &Fixture, pin: &str) -> PathBuf {
+        let root = f._root.path();
+        let origin = root.join("origin.git");
+        git_fixture(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &f.wt.display().to_string(),
+                &origin.display().to_string(),
+            ],
+        );
+        git_fixture(
+            &f.wt,
+            &["remote", "add", "origin", &origin.display().to_string()],
+        );
+        git_fixture(&f.wt, &["fetch", "-q", "origin"]);
+        let other = root.join("other");
+        git_fixture(
+            root,
+            &[
+                "clone",
+                "-q",
+                "-b",
+                "main",
+                &origin.display().to_string(),
+                &other.display().to_string(),
+            ],
+        );
+        write_fixture(
+            &other,
+            ".conductor/pipeline.toml",
+            &format!("# pin\nbase = \"{pin}\"\n"),
+        );
+        git_fixture(&other, &["commit", "-q", "-am", "move the pin"]);
+        git_fixture(&other, &["push", "-q", "origin", "main"]);
+        let stale = read_pin_at_ref(&f.wt, "origin/main").unwrap();
+        assert_eq!(stale.as_deref(), Some("0.25.0"), "the tracking ref is behind");
+        other
+    }
+
+    fn head_of(dir: &Path, name: &str) -> String {
+        let out = check_output(git_in(dir).args(["rev-parse", name])).unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn run_bump_reads_the_remotes_pin_when_the_tracking_ref_is_behind() {
+        let f = fixture();
+        install_fixture_base(&f.cache, "0.25.1", &[("scripts/c.sh", "old c\n")]);
+        let other = put_tracking_ref_behind(&f, "0.25.1");
+        let report = run_bump_on(&f, "0.26.0", true).unwrap();
+        assert_eq!(report.from.as_deref(), Some("0.25.1"));
+        assert_eq!(report.old_base_error, None);
+        assert_eq!(head_of(&f.wt, "origin/main"), head_of(&other, "HEAD"));
+    }
+
+    #[test]
+    fn run_bump_refuses_when_the_remote_already_pins_the_target() {
+        let f = fixture();
+        put_tracking_ref_behind(&f, "0.26.0");
+        let err = run_bump_on(&f, "0.26.0", true).unwrap_err().to_string();
+        assert!(err.contains("already pins"), "{err}");
+    }
+
+    #[test]
+    fn run_bump_stops_when_origin_cannot_be_fetched() {
+        let f = fixture();
+        let missing = f._root.path().join("missing.git");
+        git_fixture(
+            &f.wt,
+            &["remote", "add", "origin", &missing.display().to_string()],
+        );
+        let err = run_bump_on(&f, "0.26.0", true).unwrap_err().to_string();
+        assert!(err.contains("could not fetch origin main"), "{err}");
     }
 
     #[test]
