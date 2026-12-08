@@ -128,6 +128,7 @@ workflow ticket-to-pr {
       review_rounds   = "{{hook_review_rounds}}"
       review_blocking = "{{hook_review_blocking}}"
       review_summary  = "{{hook_review_summary}}"
+      pr_created      = "{{hook_pr_created}}"
     }
   }
   script push-and-pr {
@@ -144,6 +145,8 @@ workflow ticket-to-pr {
 
   // push-and-pr exports plan_decisions, the PR body's ## Decisions text, and iterate-pr
   // passes it to review-pr so the reviewers see what the user decided at the plan gate (#3484).
+  // It also sets the pr_created marker when it opened a new PR (#3629); hook-context passes
+  // that on as the pr_created caller value ("true"/"false").
   unless push-and-pr.no_changes {
     // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
     // before any review (post the PR link to a tracker, screenshots). hook-after-pr runs at
@@ -170,6 +173,7 @@ workflow ticket-to-pr {
         review_rounds   = "{{hook_review_rounds}}"
         review_blocking = "{{hook_review_blocking}}"
         review_summary  = "{{hook_review_summary}}"
+        pr_created      = "{{hook_pr_created}}"
       }
     }
 
@@ -238,6 +242,7 @@ workflow ticket-to-pr {
         review_rounds   = "{{hook_review_rounds}}"
         review_blocking = "{{hook_review_blocking}}"
         review_summary  = "{{hook_review_summary}}"
+        pr_created      = "{{hook_pr_created}}"
       }
     }
   }

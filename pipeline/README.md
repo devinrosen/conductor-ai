@@ -235,7 +235,7 @@ validate` lists an unfilled hook as info.
 | `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
-| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number` and `pr_url` |
+| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
 | `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
@@ -251,6 +251,11 @@ an optional hook call, so a repo with only `pipeline.toml` can run them all.
 exists, before any review, in `ticket-to-pr` and `quick-fix-pr` (post the PR link to a tracker,
 screenshots). `hook-after-pr` runs at the end of `ticket-to-pr` only, after `iterate-pr` and any
 auto-merge, possibly hours later; `quick-fix-pr` has no `hook-after-pr`.
+`pr_created` lets a `hook-after-pr-opened` act only on a new PR, for example to stamp the PR body
+once: it is `true` when this run's `push-and-pr` created the PR and `false` when the PR was
+already open (a resumed run that re-runs `push-and-pr` after the PR exists reports `false`). In a
+workflow override, `push-and-pr`'s `pr_created` marker gives the same answer to
+`if push-and-pr.pr_created`.
 
 **`hook-after-iterate`** runs every time `iterate-pr` runs, including a hand-run `iterate-pr` and
 the second `iterate-pr` in `ticket-to-pr`'s `auto_merge` path, so it can run twice in one
@@ -303,6 +308,7 @@ HEAD, and the call passes the same fixed set of values as inputs:
 | `review_rounds` | the number of `review-aggregator` results, reused reviews included | same |
 | `review_blocking` | that aggregator's number of `blocking_findings` | same |
 | `review_summary` | that aggregator's one-line `summary` | same |
+| `pr_created` | `true` when this run's last `push-and-pr` created the PR (its `pr_created` marker), `false` when it found the PR already open or had no changes (#3629) | no `push-and-pr` in this workflow's contexts (`iterate-pr`, and `hook-before-push` in `ticket-to-pr` and `quick-fix-pr`) |
 
 - Every value is always passed, as a string, and `""` when it isn't known; a hook never gets a
   literal `{{name}}` in a real run. A hook declares the ones it reads with `default = ""`, so a
@@ -316,7 +322,9 @@ HEAD, and the call passes the same fixed set of values as inputs:
 - `review_summary` is the aggregator's one-line summary, not the findings; those stay in the PR
   review. To pass more (the `blocking_findings`, `reviewed_by` of the `review-aggregator`
   structured output), a repo overrides `hook-context.sh` (layered resolution) to export more
-  `hook_*` fields, and the calling workflow to pass them: the base calls pass only the ten above.
+  `hook_*` fields, and the calling workflow to pass them: the base calls pass only the eleven above. A repo that overrides `hook-context.sh` must export
+  every key the base calls pass (now including `hook_pr_created`), or the hook gets the literal
+  `{{hook_*}}` text.
 - Dry-run smokes skip script steps, so in a smoke `hook-context` exports nothing and a filled
   hook receives the literal `{{hook_*}}` text. That is harmless, since the smoke also skips the
   hook's scripts and stops at its first agent step, but don't expect clean values in a smoke.

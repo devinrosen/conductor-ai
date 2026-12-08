@@ -17,7 +17,9 @@
 #
 # Emits: hook_pr_number, hook_pr_url, hook_head_sha, hook_verify_result (passed/failed),
 # hook_verify_failures, hook_verify_runs, hook_review_verdict (approved/changes_requested),
-# hook_review_rounds, hook_review_blocking, hook_review_summary.
+# hook_review_rounds, hook_review_blocking, hook_review_summary, hook_pr_created (#3629:
+# "true" when the last push-and-pr step created the PR (its pr_created marker), "false"
+# when it found the PR already open or had no changes, "" when no push-and-pr ran).
 set -uo pipefail
 
 unset_if_placeholder() {
@@ -64,6 +66,7 @@ if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_
   | with_output("review-aggregator") as $reviews
   | ($verifies | last) as $v
   | ($reviews | last) as $r
+  | ([ .[] | objects | select(.step == "push-and-pr") ] | last) as $push
   | {
       hook_pr_number: $pr_number,
       hook_pr_url: $pr_url,
@@ -86,11 +89,17 @@ if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_
       hook_review_rounds: (if ($reviews | length) == 0 then "" else ($reviews | length | tostring) end),
       hook_review_blocking:
         (if $r == null then "" else (($r.blocking_findings // []) | length | tostring) end),
-      hook_review_summary: (if $r == null then "" else ($r.summary // "" | tostring) end)
+      hook_review_summary: (if $r == null then "" else ($r.summary // "" | tostring) end),
+      hook_pr_created:
+        (if $push == null then ""
+         elif ($push.markers | if type == "array" then any(.[]; . == "pr_created") else false end)
+         then "true"
+         else "false" end)
     }
   | . as $f
   | {markers: [],
      context: ("Hook caller values: PR " + (if $f.hook_pr_number == "" then "none" else "#" + $f.hook_pr_number end)
+       + (if $f.hook_pr_created == "true" then " (created)" else "" end)
        + ", verify " + (if $f.hook_verify_result == "" then "none" else $f.hook_verify_result end)
        + ", review " + (if $f.hook_review_verdict == "" then "none" else $f.hook_review_verdict end) + ".")}
     + $f
@@ -98,6 +107,6 @@ if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_
   # jq failed (unexpected input shape, jq missing or too old): keep the all-keys contract
   # with empty strings so the hook still runs on its defaults, and say why on stderr.
   echo "hook-context.sh: jq failed, passing empty hook values (jq error above)" >&2
-  out='{"markers":[],"context":"Hook caller values: unavailable (jq failed).","hook_pr_number":"","hook_pr_url":"","hook_head_sha":"","hook_verify_result":"","hook_verify_failures":"","hook_verify_runs":"","hook_review_verdict":"","hook_review_rounds":"","hook_review_blocking":"","hook_review_summary":""}'
+  out='{"markers":[],"context":"Hook caller values: unavailable (jq failed).","hook_pr_number":"","hook_pr_url":"","hook_head_sha":"","hook_verify_result":"","hook_verify_failures":"","hook_verify_runs":"","hook_review_verdict":"","hook_review_rounds":"","hook_review_blocking":"","hook_review_summary":"","hook_pr_created":""}'
 fi
 printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$out"
