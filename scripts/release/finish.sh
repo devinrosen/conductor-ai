@@ -2,7 +2,7 @@
 # Steps after the `release/X.Y.Z` -> `main` release PR merges.
 #
 # Usage:
-#   scripts/release/finish.sh [--dry-run] <version>
+#   scripts/release/finish.sh [--dry-run] [--no-restart-web] <version>
 #     e.g. scripts/release/finish.sh 0.21.1
 #
 # Run it from the main checkout, on `main`, with no uncommitted changes to tracked files.
@@ -22,15 +22,29 @@
 #   3. For every later `release/*` branch with no `v` tag, fast-forward it to main when it
 #      has no commits of its own (a plain, non-force push). Otherwise print that main needs
 #      merging in; this script never merges or force-pushes.
-#   4. `./install-cli.sh`, then `conductor pipeline fetch X.Y.Z` (downloads the base into the
+#   4. `./install-cli.sh`, then `./install-web.sh` (builds the frontend with bun and installs
+#      conductor-web; a failure is left over, not fatal). After a web install, a running
+#      conductor-web that predates it (`conductor dev processes --json`, kind web, stale) is
+#      restarted when it runs the installed ~/.cargo/bin/conductor-web: SIGTERM, a wait of up
+#      to FINISH_WEB_WAIT seconds (default 15, never SIGKILL), then the same command with its
+#      CONDUCTOR_HOST, CONDUCTOR_PORT, CONDUCTOR_HOME and RUST_LOG, typed into its tmux pane
+#      when it has one, otherwise launched detached with output appended to
+#      ~/.conductor/logs/web.log (FINISH_WEB_LOG overrides it); the new PID is printed. The
+#      restart is held, and left over, while `conductor workflow active` lists a run (the web
+#      runs workflows in its own process), with --no-restart-web, or when the server runs
+#      another binary (a restart wouldn't pick up the install). Then
+#      `conductor pipeline fetch X.Y.Z` (downloads the base into the
 #      cache and checks its SHA-256, end to end; skipped when step 1 found the assets
 #      missing), then (when `claude` is on PATH) `claude plugin marketplace update conductor-ai` and
 #      `claude plugin update conductor@conductor-ai`, and check the plugin is at X.Y.Z.
 #   5. Print what is left by hand: restart Claude Code or run `/mcp`, plus anything
-#      steps 1-4 could not do (a missing `claude` or a failed plugin update included).
+#      steps 1-4 could not do (a missing `claude`, a failed plugin update or web install,
+#      or a stale conductor-web that wasn't restarted included).
 #
 # --dry-run runs the read-only checks (including the wait for the Release workflow) and
 # prints each action it would take instead of taking it, the plugin commands included.
+# It lists the running conductor-web servers it would restart, killing and launching
+# nothing (when the installed conductor predates `dev processes --json`, it says so).
 # It doesn't pull; when the script differs on origin/main it says it would re-exec the
 # updated copy, and carries on with the current one.
 #
@@ -44,15 +58,17 @@ self="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE
 cd "$(git rev-parse --show-toplevel)"
 
 usage() {
-  echo "usage: $0 [--dry-run] <version>   (e.g. 0.21.1)" >&2
+  echo "usage: $0 [--dry-run] [--no-restart-web] <version>   (e.g. 0.21.1)" >&2
   exit 2
 }
 
 dry=0
+restart_web=1
 v=
 for arg in "$@"; do
   case $arg in
     --dry-run) dry=1 ;;
+    --no-restart-web) restart_web=0 ;;
     -*) usage ;;
     *) [[ -z $v ]] || usage; v=$arg ;;
   esac
@@ -81,6 +97,254 @@ plugin_version() {
   ver=$(jq -r --arg id "$plugin" '.[] | select(.id == $id) | .version' <<<"$out") \
     || { echo "could not parse claude plugin list output" >&2; return 1; }
   printf '%s' "${ver%%$'\n'*}"
+}
+
+# --- conductor-web restart helpers (step 4) ---------------------------------
+web_wait=${FINISH_WEB_WAIT:-15}
+web_log=${FINISH_WEB_LOG:-$HOME/.conductor/logs/web.log}
+# Field separator for the jq records below: not whitespace, so empty fields survive `read`.
+fs=$'\x1f'
+
+# Single-quote $1 for a shell command line.
+shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+# $1 with its directory resolved through symlinks (unchanged when the directory is missing).
+canon_path() {
+  local d
+  d=$(dirname "$1")
+  if [[ -d $d ]]; then
+    printf '%s/%s' "$(cd -P "$d" && pwd -P)" "$(basename "$1")"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+installed_web=$(canon_path "${CARGO_HOME:-$HOME/.cargo}/bin/conductor-web")
+
+# Controlling tty of PID (e.g. ttys009, pts/3); empty when it has none.
+web_tty() {
+  local t
+  t=$(ps -o tty= -p "$1" 2>/dev/null | tr -d ' ') || t=
+  case $t in '' | '?' | '??' | '-') ;; *) printf '%s' "$t" ;; esac
+}
+
+# "<pane_id> <session>:<window>.<pane>" of the tmux pane on tty $1; empty when none.
+tmux_pane_for_tty() {
+  [[ -n $1 ]] || return 0
+  command -v tmux >/dev/null || return 0
+  tmux list-panes -a -F '#{pane_tty} #{pane_id} #{session_name}:#{window_index}.#{pane_index}' 2>/dev/null \
+    | awk -v t="/dev/$1" '!f && $1 == t { sub(/^[^ ]+ /, ""); print; f = 1 }' || true
+}
+
+# Sets w_tty, w_pane_id, w_target and w_where (a description) for the web server PID $1.
+web_location() {
+  local pane
+  w_tty=$(web_tty "$1")
+  pane=$(tmux_pane_for_tty "$w_tty")
+  w_pane_id=${pane%% *}
+  w_target=${pane#* }
+  if [[ -n $pane ]]; then
+    w_where="tty $w_tty, tmux pane $w_target"
+  elif [[ -n $w_tty ]]; then
+    w_where="tty $w_tty, no tmux pane"
+  else
+    w_where="no tty"
+  fi
+}
+
+# The conductor-web variables of PID $1's environment, one KEY=value per line (best effort:
+# /proc on Linux, `ps -E` on macOS). Only these four, so no other secrets are carried over.
+web_env() {
+  local raw key line
+  if [[ -r /proc/$1/environ ]]; then
+    raw=$(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null) || raw=
+  else
+    raw=$(ps -E -ww -o command= -p "$1" 2>/dev/null | tr ' ' '\n') || raw=
+  fi
+  for key in CONDUCTOR_HOST CONDUCTOR_PORT CONDUCTOR_HOME RUST_LOG; do
+    line=$(grep -m1 "^$key=" <<<"$raw") || line=
+    if [[ -n $line ]]; then printf '%s\n' "$line"; fi
+  done
+}
+
+# Stale web records from `conductor dev processes --json`, one per line:
+# pid, exe, cwd, reason separated by $fs. Returns 1 when the command or its JSON fails.
+stale_web_records() {
+  local json
+  json=$(conductor dev processes --json 2>/dev/null) || return 1
+  jq -r --arg fs "$fs" \
+    '.[] | select(.kind == "web" and .stale) | [(.pid | tostring), .exe, (.cwd // ""), (.reason // "")] | join($fs)' \
+    <<<"$json" 2>/dev/null
+}
+
+# PIDs of every registered web server, as a JSON array ("[]" when it can't be read).
+web_pids_json() {
+  local out
+  out=$(conductor dev processes --json 2>/dev/null | jq -c '[.[] | select(.kind == "web") | .pid]' 2>/dev/null) || out=
+  printf '%s' "${out:-[]}"
+}
+
+# restart_web PID EXE CWD: stop the stale conductor-web PID and start EXE again with the same
+# arguments and conductor-web variables, in its tmux pane (w_pane_id/w_target from
+# web_location) when it has one, detached with a log otherwise. Problems become leftovers.
+restart_web() {
+  local pid=$1 exe=$2 cwd=$3 cmd rest line e a i new before
+  local envs=() args=()
+  cmd=$(ps -ww -o command= -p "$pid" 2>/dev/null) || cmd=
+  if [[ -z $cmd ]]; then
+    echo "conductor-web pid $pid is no longer running; nothing to restart"
+    return 0
+  fi
+  if [[ $cmd == "$exe"* ]]; then
+    rest=${cmd#"$exe"}
+  elif [[ $cmd == *" "* ]]; then
+    rest=${cmd#* }
+  else
+    rest=
+  fi
+  read -r -a args <<<"$rest" || true
+  while IFS= read -r line; do
+    if [[ -n $line ]]; then envs+=("$line"); fi
+  done <<<"$(web_env "$pid")"
+  if [[ ${#envs[@]} -eq 0 ]]; then
+    echo "  no CONDUCTOR_HOST/PORT/HOME or RUST_LOG read from its environment; relaunching without them"
+  fi
+  before=$(web_pids_json)
+
+  echo "stopping conductor-web pid $pid (SIGTERM)"
+  if ! kill -TERM "$pid" 2>/dev/null; then
+    echo "warning: could not signal conductor-web pid $pid"
+    leftover "restart conductor-web pid $pid ($w_where): kill $pid, then run $exe"
+    return 0
+  fi
+  for ((i = 0; i < web_wait; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "warning: conductor-web pid $pid is still running ${web_wait}s after SIGTERM; not relaunching"
+    leftover "conductor-web pid $pid ($w_where) did not stop on SIGTERM; stop it, then run $exe"
+    return 0
+  fi
+
+  local where
+  if [[ -n $w_pane_id ]] && command -v tmux >/dev/null; then
+    local cmdline=
+    for e in ${envs[@]+"${envs[@]}"}; do cmdline+="${e%%=*}=$(shq "${e#*=}") "; done
+    cmdline+=$(shq "$exe")
+    for a in ${args[@]+"${args[@]}"}; do cmdline+=" $(shq "$a")"; done
+    if tmux display -p -t "$w_pane_id" '#{pane_id}' >/dev/null 2>&1; then
+      tmux send-keys -t "$w_pane_id" "$cmdline" Enter
+      where="in tmux pane $w_target"
+    else
+      # The server was the pane's own command, so the pane closed with it.
+      local session=${w_target%%:*} win
+      if win=$(tmux new-window -d -P -F '#{session_name}:#{window_index}.#{pane_index}' \
+        -t "$session:" -c "${cwd:-$HOME}" "$cmdline" 2>/dev/null); then
+        where="in new tmux window $win (pane $w_target closed with the old server)"
+      else
+        echo "warning: tmux pane $w_target closed and a new window failed"
+        leftover "conductor-web pid $pid was stopped but not relaunched; run in a terminal: $cmdline"
+        return 0
+      fi
+    fi
+  else
+    mkdir -p "$(dirname "$web_log")"
+    (cd "${cwd:-$HOME}" 2>/dev/null || cd "$HOME"
+      env ${envs[@]+"${envs[@]}"} nohup "$exe" ${args[@]+"${args[@]}"} >>"$web_log" 2>&1 </dev/null &)
+    where="detached, log $web_log"
+  fi
+
+  new=
+  for ((i = 0; i < web_wait; i++)); do
+    new=$(conductor dev processes --json 2>/dev/null | jq -r --argjson before "$before" \
+      '[.[] | select(.kind == "web" and (.stale | not)) | .pid as $p | select(($before | index($p)) == null) | .pid] | first // empty' \
+      2>/dev/null) || new=
+    [[ -z $new ]] || break
+    sleep 1
+  done
+  if [[ -n $new ]]; then
+    echo "conductor-web restarted: pid $new $where"
+  else
+    echo "warning: no new conductor-web registered within ${web_wait}s ($where)"
+    leftover "conductor-web was relaunched $where but did not register; check it (conductor dev processes)"
+  fi
+}
+
+# Step 4's check after the web install: report each stale conductor-web and restart it.
+restart_stale_web() {
+  local records pid exe cwd reason active= active_read=0 hint
+  if ! records=$(stale_web_records); then
+    echo "warning: could not list conductor processes (conductor dev processes --json)"
+    leftover "check for a stale conductor-web: conductor dev processes"
+    return 0
+  fi
+  if [[ -z $records ]]; then
+    echo "no running conductor-web predates the install"
+    return 0
+  fi
+  while IFS=$fs read -r -u 3 pid exe cwd reason; do
+    [[ -n $pid ]] || continue
+    web_location "$pid"
+    echo "conductor-web pid $pid ($w_where) runs a build that predates the install: $reason"
+    if [[ -n $w_target ]] && [[ -n $w_pane_id ]]; then
+      hint="restart it: kill $pid, then run $exe in tmux pane $w_target"
+    elif [[ -n $w_tty ]]; then
+      hint="restart it: kill $pid, then run $exe in tty $w_tty"
+    else
+      hint="restart it: kill $pid, then run $exe"
+    fi
+    if [[ $(canon_path "$exe") != "$installed_web" ]]; then
+      echo "  it runs $exe, not the installed $installed_web; restarting it would not pick up the install"
+      leftover "conductor-web pid $pid ($w_where) runs $exe, not $installed_web; rebuild or restart it by hand"
+      continue
+    fi
+    if [[ $restart_web == 0 ]]; then
+      echo "  --no-restart-web: $hint"
+      leftover "conductor-web pid $pid ($w_where) predates the install; $hint"
+      continue
+    fi
+    if [[ $active_read == 0 ]]; then
+      active=$(conductor workflow active 2>/dev/null) || active="could not list active workflow runs (conductor workflow active failed)"
+      active_read=1
+    fi
+    if ! grep -qxF "No active workflow runs." <<<"$active"; then
+      echo "  not restarting it: conductor-web runs workflows in its own process, and runs are active:"
+      printf '%s\n' "$active" | sed 's/^/    /'
+      leftover "restart conductor-web pid $pid ($w_where) once the active workflow runs finish; $hint"
+      continue
+    fi
+    restart_web "$pid" "$exe" "$cwd"
+  done 3<<<"$records"
+}
+
+# Dry run of the above: what it would restart now, killing and launching nothing.
+dry_run_stale_web() {
+  local json records pid exe cwd reason
+  if ! command -v conductor >/dev/null || ! json=$(conductor dev processes --json 2>/dev/null) \
+    || ! records=$(jq -r --arg fs "$fs" \
+      '.[] | select(.kind == "web") | [(.pid | tostring), .exe, (.cwd // ""), (.reason // "")] | join($fs)' \
+      <<<"$json" 2>/dev/null); then
+    echo "[dry-run] would check for a stale conductor-web after the install"
+    return 0
+  fi
+  if [[ -z $records ]]; then
+    echo "no conductor-web is running"
+    return 0
+  fi
+  while IFS=$fs read -r -u 3 pid exe cwd reason; do
+    [[ -n $pid ]] || continue
+    web_location "$pid"
+    if [[ $(canon_path "$exe") != "$installed_web" ]]; then
+      echo "[dry-run] conductor-web pid $pid ($w_where) runs $exe, not the installed binary; would only report it"
+    elif [[ $restart_web == 0 ]]; then
+      echo "[dry-run] conductor-web pid $pid ($w_where) would predate the install; --no-restart-web: would print a restart hint"
+    elif [[ -n $w_pane_id ]]; then
+      echo "[dry-run] would restart conductor-web pid $pid in tmux pane $w_target (unless workflow runs are active)"
+    else
+      echo "[dry-run] would restart conductor-web pid $pid detached, log $web_log (unless workflow runs are active)"
+    fi
+  done 3<<<"$records"
 }
 
 # --- Preflight -------------------------------------------------------------
@@ -234,10 +498,12 @@ done
 [[ $found_any == 1 ]] || echo "no other open release branches"
 
 # --- 4. Update and install -------------------------------------------------
-say "Step 4: install, update the plugin"
+say "Step 4: install the CLI and web, update the plugin"
 plugin_cmds="claude plugin marketplace update $marketplace && claude plugin update $plugin"
 if [[ $dry == 1 ]]; then
   echo "[dry-run] would run: ./install-cli.sh"
+  echo "[dry-run] would run: ./install-web.sh"
+  dry_run_stale_web
   if [[ $base_ok == 1 ]]; then
     echo "[dry-run] would run: conductor pipeline fetch $v"
   else
@@ -257,6 +523,15 @@ if [[ $dry == 1 ]]; then
   fi
 else
   ./install-cli.sh
+  if [[ ! -x ./install-web.sh ]]; then
+    echo "warning: no ./install-web.sh in this checkout; conductor-web not installed"
+    leftover "install conductor-web: build conductor-web/frontend with bun, then cargo install --path conductor-web --locked --force"
+  elif ./install-web.sh; then
+    restart_stale_web
+  else
+    echo "warning: ./install-web.sh failed; conductor-web not installed"
+    leftover "install conductor-web: ./install-web.sh (needs bun)"
+  fi
   if [[ $base_ok == 0 ]]; then
     echo "skipping conductor pipeline fetch $v: the release assets are missing"
   elif ! conductor pipeline fetch "$v"; then
