@@ -19,8 +19,8 @@ use super::pin::{
     compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
 };
 use super::{
-    drift_against_base, mark_base_changes, read_repo_tree, FileTree, Override, BASE_OWNER,
-    BASE_REPO,
+    base_changed_first, drift_against_base, mark_base_changes, read_repo_tree, FileTree, Override,
+    BASE_OWNER, BASE_REPO,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -316,7 +316,7 @@ pub fn plan_bump(
     old: Option<&FetchedBase>,
     keep_stale: bool,
 ) -> Result<BumpPlan> {
-    let mut report = drift_against_base(repo_root, new)?;
+    let (mut report, _) = drift_against_base(repo_root, new)?;
     let old_tree = match old {
         Some(o) => Some(read_repo_tree(&o.path)?),
         None => None,
@@ -355,9 +355,7 @@ pub fn plan_bump(
         }
     }
     deleted_stale.sort();
-    kept.sort_by(|a: &KeptOverride, b: &KeptOverride| {
-        (!a.file.base_changed, &a.file.path).cmp(&(!b.file.base_changed, &b.file.path))
-    });
+    kept.sort_by(|a, b| base_changed_first(&a.file, &b.file));
     Ok(BumpPlan {
         deleted: report.unchanged,
         deleted_stale,

@@ -25,7 +25,8 @@ pub use models::{
 };
 pub use pin::{
     compare_versions, parse_pipeline_toml, pin_path, read_model_overrides, read_pin,
-    read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, PipelineToml,
+    read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, PipelineToml, ReviewConfig,
+    ReviewDelivery,
 };
 pub use resolve::{
     cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, repo_layer_is_worktree,
@@ -464,7 +465,12 @@ pub fn mark_base_changes(
 
 /// Sort overrides with the base-changed ones first, each group by path.
 pub fn sort_base_changed_first(overrides: &mut [Override]) {
-    overrides.sort_by(|a, b| (!a.base_changed, &a.path).cmp(&(!b.base_changed, &b.path)));
+    overrides.sort_by(base_changed_first);
+}
+
+/// The ordering [`sort_base_changed_first`] applies: base-changed first, then by path.
+pub fn base_changed_first(a: &Override, b: &Override) -> std::cmp::Ordering {
+    (!a.base_changed, &a.path).cmp(&(!b.base_changed, &b.path))
 }
 
 /// The unified diff (3 lines of context) of the base's copy of `path` from `old` (at `from`;
@@ -687,7 +693,7 @@ fn drift_files_for_repo(
             &default_release_url(),
             download,
         )? {
-            return drift_against_base_tree(repo_root, &fetched);
+            return drift_against_base(repo_root, &fetched);
         }
     }
     let source_checkout = match conn {
@@ -696,7 +702,7 @@ fn drift_files_for_repo(
     };
     let base_ref = base.map(str::to_string).unwrap_or_else(default_base_ref);
     let clone_url = std::env::var(BASE_URL_ENV).unwrap_or_else(|_| BASE_CLONE_URL.to_string());
-    drift_tree(
+    drift(
         repo_root,
         &base_ref,
         source_checkout.as_deref(),
@@ -705,13 +711,9 @@ fn drift_files_for_repo(
     )
 }
 
-/// Compare `repo_root`'s pipeline files with a fetched pipeline base.
-pub fn drift_against_base(repo_root: &Path, fetched: &FetchedBase) -> Result<DriftReport> {
-    drift_against_base_tree(repo_root, fetched).map(|(report, _)| report)
-}
-
-/// [`drift_against_base`], also returning the base's tree.
-fn drift_against_base_tree(
+/// Compare `repo_root`'s pipeline files with a fetched pipeline base, returning the base's
+/// tree with the report.
+pub fn drift_against_base(
     repo_root: &Path,
     fetched: &FetchedBase,
 ) -> Result<(DriftReport, FileTree)> {
@@ -729,19 +731,9 @@ fn drift_against_base_tree(
     Ok((report, base_tree))
 }
 
-/// Compare `repo_root`'s pipeline files with conductor-ai's at `base_ref`.
+/// Compare `repo_root`'s pipeline files with conductor-ai's at `base_ref`, returning the
+/// reference tree with the report.
 pub fn drift(
-    repo_root: &Path,
-    base_ref: &str,
-    source_checkout: Option<&Path>,
-    cache_dir: &Path,
-    clone_url: &str,
-) -> Result<DriftReport> {
-    drift_tree(repo_root, base_ref, source_checkout, cache_dir, clone_url).map(|(r, _)| r)
-}
-
-/// [`drift`], also returning the reference tree.
-fn drift_tree(
     repo_root: &Path,
     base_ref: &str,
     source_checkout: Option<&Path>,
@@ -883,7 +875,7 @@ mod tests {
         let base = fixture_base();
         let repo = fixture_repo();
         let cache = tempfile::tempdir().unwrap();
-        let report = drift(
+        let (report, _) = drift(
             repo.path(),
             "v9.9.9",
             Some(base.path()),
@@ -909,7 +901,7 @@ mod tests {
             ".conductor/prompts/bin.bin",
             [0, 159, 146, 150],
         );
-        let report = drift(
+        let (report, _) = drift(
             same.path(),
             "v9.9.9",
             Some(base.path()),
@@ -942,7 +934,7 @@ mod tests {
         git_fixture(base.path(), &["commit", "-q", "-m", "more"]);
         git_fixture(base.path(), &["tag", "v9.9.10"]);
         let repo = fixture_repo();
-        let report = drift(repo.path(), "v9.9.10", None, &cache_dir, &url).unwrap();
+        let (report, _) = drift(repo.path(), "v9.9.10", None, &cache_dir, &url).unwrap();
         assert_eq!(report.base_source, BaseSource::Cache);
         assert!(report.missing.contains(&"scripts/new.sh".to_string()));
 
@@ -1010,7 +1002,7 @@ mod tests {
             &dl,
         )
         .unwrap();
-        let report = drift_against_base(repo.path(), &fetched).unwrap();
+        let (report, _) = drift_against_base(repo.path(), &fetched).unwrap();
         assert_eq!(report.base_source, BaseSource::Pinned);
         assert_eq!(report.base_ref, "0.24.0");
         assert_eq!(report.base_commit, "abc123");
