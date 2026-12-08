@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # lib-verify-config.sh — per-repo configuration for verify.sh, validate-workflows.sh,
-# smoke-workflows.sh, analyze-lint.sh and detect-workflow-changes.sh (#3569).
+# smoke-workflows.sh, analyze-lint.sh, detect-workflow-changes.sh (#3569) and
+# detect-file-types.sh (#3628).
 # Source it; it defines functions and VC_* variables and runs nothing.
 #
 # The config file is `.conductor/verify.toml` (relative to the current directory, the
@@ -39,10 +40,18 @@
 #                                  # matches that path or anything under it. Each crate must be
 #                                  # a checked crate (see `crates`)
 #
+#   [review]                       # detect-file-types.sh only (#3628)
+#   code_extensions = ["swift"]    # extensions without the dot that count as code; replaces
+#                                  # the default rs ts tsx js css. An empty array: none
+#   code_names = ["Package.resolved"] # exact base names that count as code; replaces the
+#                                  # default Cargo.toml Cargo.lock. An empty array: none
+#   detect_diff = "full"           # "full": decide from the PR's full diff even on an
+#                                  # incremental review. Default "scope"
+#
 # The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
 # python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
 # escapes, or 'literal' strings), `key = ["a", "b"]` (a single-line array of strings), and
-# the four tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
+# the five tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
 # (an unknown key or table, a multi-line array, an unquoted value, a duplicate key) is an
 # error naming the file and line: vc_load returns 1 with VC_ERROR set, and each script
 # reports it as a failure instead of silently using a default.
@@ -58,6 +67,9 @@
 #   VC_SMOKE_INPUTS       lines `workflow<TAB>k=v`; vc_smoke_inputs WORKFLOW prints the k=v lines
 #   VC_PATH_CRATES        lines `path<TAB>crate` (path without a trailing slash);
 #                         vc_path_crates_of PATH prints the crates mapped to PATH
+#   VC_REVIEW_CODE_EXTENSIONS, VC_REVIEW_CODE_NAMES  newline lists; each has a _SET flag
+#                         (1 when the key is present, an empty array included)
+#   VC_REVIEW_DETECT_DIFF `full` or `scope` (the default)
 # vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo) then sets
 #   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a
 #                         root package), in `crates` order or cargo's order
@@ -69,7 +81,7 @@ _VC_TAB=$'\t'
 # _vc_parse FILE — print one record per value, fields separated by US:
 #   V US table US key US element     (an empty array prints `E US table US key`)
 #   ERR US line US message           (and stop)
-# table is `top`, `prebuild`, `features`, `smoke_inputs` or `path_crates`.
+# table is `top`, `prebuild`, `features`, `smoke_inputs`, `path_crates` or `review`.
 _vc_parse() {
   awk '
     function err(msg) { printf "ERR\037%d\037%s\n", NR, msg; bad = 1 }
@@ -103,6 +115,11 @@ _vc_parse() {
         if (key == "crates") return "array"
         return ""
       }
+      if (tbl == "review") {
+        if (key == "detect_diff") return "string"
+        if (key == "code_extensions" || key == "code_names") return "array"
+        return ""
+      }
       return "array"   # features, smoke_inputs and path_crates: any key, array of strings
     }
     BEGIN { table = "top" }
@@ -113,7 +130,7 @@ _vc_parse() {
       if (substr(line, 1, 1) == "[") {
         if (line !~ /^\[[A-Za-z_]+\][ \t]*(#.*)?$/) { err("malformed table header (arrays of tables and dotted tables are not supported)"); next }
         t = line; sub(/^\[/, "", t); sub(/\].*$/, "", t)
-        if (t != "prebuild" && t != "features" && t != "smoke_inputs" && t != "path_crates") { err("unknown table [" t "]"); next }
+        if (t != "prebuild" && t != "features" && t != "smoke_inputs" && t != "path_crates" && t != "review") { err("unknown table [" t "]"); next }
         if (t in seen_table) { err("duplicate table [" t "]"); next }
         seen_table[t] = 1; table = t
         next
@@ -162,6 +179,9 @@ _vc_parse() {
         if (table == "top" && key == "clippy_args" && v == "--") { err("clippy_args takes cargo flags; lint flags after `--` are not supported"); next }
         if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err("smoke_inputs entries must be k=v, got `" v "`"); next }
         if (table == "path_crates" && v !~ /^[A-Za-z0-9_-]+$/) { err("path_crates entries are crate names (letters, digits, _ and - only), got `" v "`"); next }
+        if (table == "review" && key == "code_extensions" && v !~ /^[A-Za-z0-9_+-]+(\.[A-Za-z0-9_+-]+)*$/) { err("code_extensions entries are extensions without the dot (letters, digits and _ + - .), got `" v "`"); next }
+        if (table == "review" && key == "code_names" && (v == "" || v ~ /[\/*?[]/)) { err("code_names entries are file names without a directory or glob characters, got `" v "`"); next }
+        if (table == "review" && key == "detect_diff" && v != "full" && v != "scope") { err("detect_diff must be \"full\" or \"scope\", got `" v "`"); next }
         if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err("feature names may use letters, digits and _ / : . - only, got `" v "`"); next }
       }
       if (table == "path_crates" && (key == "" || key == "/" || substr(key, 1, 1) == "/")) { err("path_crates keys are paths relative to the repo root, not empty or absolute"); next }
@@ -186,6 +206,11 @@ vc_load() {
   VC_FEATURES=""
   VC_SMOKE_INPUTS=""
   VC_PATH_CRATES=""
+  VC_REVIEW_CODE_EXTENSIONS=""
+  VC_REVIEW_CODE_EXTENSIONS_SET=0
+  VC_REVIEW_CODE_NAMES=""
+  VC_REVIEW_CODE_NAMES_SET=0
+  VC_REVIEW_DETECT_DIFF="scope"
   VC_CRATES=""
   _VC_CFG_CRATES=""
   _VC_CFG_CRATES_SET=0
@@ -210,6 +235,8 @@ vc_load() {
         # an empty array: the key is set, with no elements
         [ "${a}:${b}" = "top:crates" ] && _VC_CFG_CRATES_SET=1
         [ "${a}" = "prebuild" ] && have_prebuild=1
+        [ "${a}:${b}" = "review:code_extensions" ] && VC_REVIEW_CODE_EXTENSIONS_SET=1
+        [ "${a}:${b}" = "review:code_names" ] && VC_REVIEW_CODE_NAMES_SET=1
         ;;
       V)
         # a = table, b = key, c = element
@@ -224,6 +251,9 @@ vc_load() {
           prebuild:crates) have_prebuild=1; VC_PREBUILD_CRATES="${VC_PREBUILD_CRATES:+${VC_PREBUILD_CRATES}${nl}}${c}" ;;
           features:*) VC_FEATURES="${VC_FEATURES:+${VC_FEATURES}${nl}}${b}${_VC_TAB}${c}" ;;
           smoke_inputs:*) VC_SMOKE_INPUTS="${VC_SMOKE_INPUTS:+${VC_SMOKE_INPUTS}${nl}}${b}${_VC_TAB}${c}" ;;
+          review:code_extensions) VC_REVIEW_CODE_EXTENSIONS_SET=1; VC_REVIEW_CODE_EXTENSIONS="${VC_REVIEW_CODE_EXTENSIONS:+${VC_REVIEW_CODE_EXTENSIONS}${nl}}${c}" ;;
+          review:code_names) VC_REVIEW_CODE_NAMES_SET=1; VC_REVIEW_CODE_NAMES="${VC_REVIEW_CODE_NAMES:+${VC_REVIEW_CODE_NAMES}${nl}}${c}" ;;
+          review:detect_diff) VC_REVIEW_DETECT_DIFF="${c}" ;;
           path_crates:*) VC_PATH_CRATES="${VC_PATH_CRATES:+${VC_PATH_CRATES}${nl}}${b%/}${_VC_TAB}${c}" ;;
         esac
         ;;

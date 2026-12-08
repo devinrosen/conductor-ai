@@ -118,6 +118,100 @@ case_begin "another .conductor/ file is still not a workflow change"
 only_repo .conductor/quality-config.toml 'x = 1'
 run_script detect-workflow-changes.sh BASE_BRANCH=main
 assert_exit 0; assert_no_markers
+
+# detect-file-types.sh and the [review] table in .conductor/verify.toml (#3628)
+review_repo() { # CONFIG FILE... — verify.toml CONFIG (none for NONE) on origin/main, FILEs changed
+  local r cfg="$1" f
+  shift
+  r=$(scratch_repo)
+  commit_file "$r" README.md base base
+  [ "$cfg" = NONE ] || commit_file "$r" .conductor/verify.toml "$cfg" config
+  git -C "$r" update-ref refs/remotes/origin/main HEAD
+  git -C "$r" checkout -q -b feature
+  for f in "$@"; do commit_file "$r" "$f" x "add $f"; done
+  cd "$r" || die "cd failed"
+}
+
+case_begin "review: code_extensions = [swift] makes .swift code"
+review_repo '[review]
+code_extensions = ["swift"]' App/x.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains "App/x.swift"
+
+case_begin "review: code_extensions replaces the defaults, so .rs is not code"
+review_repo '[review]
+code_extensions = ["swift"]' src/lib.rs
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "review: *.sh is still code with code_extensions = [swift]"
+review_repo '[review]
+code_extensions = ["swift"]' scripts/x.sh
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+
+case_begin "review: without the table .swift is not code"
+review_repo NONE App/x.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "review: code_names matches the base name in any directory"
+review_repo '[review]
+code_names = ["Package.resolved"]' Foo/Package.resolved
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "Foo/Package.resolved"
+
+case_begin "review: code_names replaces the defaults, so Cargo.lock is not code"
+review_repo '[review]
+code_names = ["Package.resolved"]' Cargo.lock
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "review: code_names leaves the default extensions"
+review_repo '[review]
+code_names = ["Package.resolved"]' src/lib.rs
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+
+case_begin "review: code_extensions = [] counts only shell scripts and hooks"
+review_repo '[review]
+code_extensions = []' src/lib.rs web/x.ts
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+review_repo '[review]
+code_extensions = []' .githooks/pre-push
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+
+# A code commit, then a docs commit; SINCE is the code commit.
+since_repo() { # CONFIG
+  review_repo "$1" src/lib.rs
+  SINCE_CODE=$(git rev-parse HEAD)
+  commit_file "$PWD" docs/x.md docs "docs"
+}
+
+case_begin "review: detect_diff = full decides from the PR diff on an incremental review"
+since_repo '[review]
+detect_diff = "full"'
+run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE_CODE"
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "the PR diff against origin/main"
+
+case_begin "review: without detect_diff the same incremental review sees no code"
+since_repo NONE
+run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE_CODE"
+assert_exit 0; assert_no_markers
+assert_context_contains "commits since ${SINCE_CODE:0:8}"
+
+case_begin "review: a config error reports both markers from the full diff"
+since_repo '[review]
+code_extensions = swift'
+run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE_CODE"
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains ".conductor/verify.toml:2"
+assert_context_contains "the PR diff against origin/main"
 cd "$repo" || die "cd failed"
 
 case_begin "unset BASE_BRANCH fails"
