@@ -1550,7 +1550,10 @@ mod tests {
         let plan = plan_bump(repo.path(), &new, None, false).unwrap();
         let paths: Vec<&str> = plan.kept.iter().map(|k| k.file.path.as_str()).collect();
         assert_eq!(paths, ["scripts/x.sh", "scripts/y.sh", "scripts/z.sh"]);
-        assert!(plan.kept.iter().all(|k| !k.file.base_changed && k.file.base_diff.is_none()));
+        assert!(plan
+            .kept
+            .iter()
+            .all(|k| !k.file.base_changed && k.file.base_diff.is_none()));
     }
 
     #[test]
@@ -1879,7 +1882,8 @@ mod tests {
 
     #[test]
     fn body_marks_base_changed_overrides_first_with_the_base_diff() {
-        let diff = "--- base 0.25.0/scripts/x.sh\n+++ base 0.26.0/scripts/x.sh\n@@ -1 +1 @@\n-v1\n+v2\n";
+        let diff =
+            "--- base 0.25.0/scripts/x.sh\n+++ base 0.26.0/scripts/x.sh\n@@ -1 +1 @@\n-v1\n+v2\n";
         let body = render_pr_body(&report_with_base_change(Some(diff)), None);
         assert!(
             body.contains("2 override(s) kept, 1 of them changed in the base since `0.25.0`."),
@@ -1900,7 +1904,10 @@ mod tests {
             .find("  <details><summary>Base diff 0.25.0 → 0.26.0</summary>\n\n  ```diff\n  --- base 0.25.0/scripts/x.sh\n")
             .unwrap_or_else(|| panic!("{body}"));
         assert!(marked < details && details < unmarked, "{body}");
-        assert!(body.contains("  -v1\n  +v2\n  ```\n\n  </details>\n"), "{body}");
+        assert!(
+            body.contains("  -v1\n  +v2\n  ```\n\n  </details>\n"),
+            "{body}"
+        );
         // Only the marked override has a diff block.
         assert_eq!(body.matches("<summary>Base diff").count(), 1);
     }
@@ -1943,7 +1950,9 @@ mod tests {
 
     #[test]
     fn a_huge_body_drops_the_base_diffs_after_the_notes() {
-        let diff: String = (0..80).map(|i| format!("+{}\n", "x".repeat(48 + i % 2))).collect();
+        let diff: String = (0..80)
+            .map(|i| format!("+{}\n", "x".repeat(48 + i % 2)))
+            .collect();
         let mut r = report_with_base_change(Some(diff.as_str()));
         let template = r.plan.kept[0].clone();
         r.plan.kept = (0..30)
@@ -1957,7 +1966,9 @@ mod tests {
         assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
         assert!(!body.contains("<summary>Base diff"), "{body}");
         assert!(
-            body.contains("Base diffs omitted for size; run `conductor pipeline drift --since 0.25.0`"),
+            body.contains(
+                "Base diffs omitted for size; run `conductor pipeline drift --since 0.25.0`"
+            ),
             "{body}"
         );
         assert!(body.contains("**base changed since your pin**"));

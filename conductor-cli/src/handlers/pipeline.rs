@@ -357,13 +357,8 @@ pub fn handle_drift(
     json: bool,
 ) -> Result<i32> {
     let repo_root = resolve_repo_root(conn, config, &repo)?;
-    let report = pipeline::drift_for_repo(
-        conn,
-        config,
-        &repo_root,
-        base.as_deref(),
-        since.as_deref(),
-    )?;
+    let report =
+        pipeline::drift_for_repo(conn, config, &repo_root, base.as_deref(), since.as_deref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

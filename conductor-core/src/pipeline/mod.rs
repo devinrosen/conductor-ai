@@ -1081,8 +1081,8 @@ mod tests {
             None,
             &never,
         )
-            .unwrap_err()
-            .to_string();
+        .unwrap_err()
+        .to_string();
         std::env::remove_var(BASE_URL_ENV);
         assert!(err.contains("v0.0.0-nope"), "{err}");
     }
@@ -1107,23 +1107,38 @@ mod tests {
     #[test]
     fn mark_base_changes_compares_two_base_trees() {
         let old = tree(&[
-            ("scripts/changed.sh", b"a
+            (
+                "scripts/changed.sh",
+                b"a
 b
 c
-"),
-            ("scripts/same.sh", b"same
-"),
+",
+            ),
+            (
+                "scripts/same.sh",
+                b"same
+",
+            ),
             ("prompts/bin.bin", &[0, 159, 146, 150]),
         ]);
         let new = tree(&[
-            ("scripts/changed.sh", b"a
+            (
+                "scripts/changed.sh",
+                b"a
 B
 c
-"),
-            ("scripts/same.sh", b"same
-"),
-            ("scripts/added.sh", b"new
-"),
+",
+            ),
+            (
+                "scripts/same.sh",
+                b"same
+",
+            ),
+            (
+                "scripts/added.sh",
+                b"new
+",
+            ),
             ("prompts/bin.bin", &[0, 159, 146, 151]),
         ]);
         let mut overrides = overrides_for(&[
@@ -1153,12 +1168,17 @@ c
             "{added}"
         );
         assert!(added.contains("--- /dev/null\n"), "{added}");
-        assert!(added.contains("+++ base 0.26.0/scripts/added.sh\n"), "{added}");
+        assert!(
+            added.contains("+++ base 0.26.0/scripts/added.sh\n"),
+            "{added}"
+        );
         assert!(added.contains("\n+new\n"), "{added}");
         // Changed: the base's own change, old to new.
         let changed = overrides[2].base_diff.as_deref().unwrap();
         assert!(
-            changed.starts_with("--- base 0.25.0/scripts/changed.sh\n+++ base 0.26.0/scripts/changed.sh\n"),
+            changed.starts_with(
+                "--- base 0.25.0/scripts/changed.sh\n+++ base 0.26.0/scripts/changed.sh\n"
+            ),
             "{changed}"
         );
         assert!(changed.contains("\n-b\n+B\n"), "{changed}");
@@ -1190,8 +1210,14 @@ c
     fn a_long_base_diff_is_cut_with_a_note() {
         let old: String = (0..200).map(|i| format!("line {i}\n")).collect();
         let new: String = (0..200).map(|i| format!("LINE {i}\n")).collect();
-        let diff = base_diff("scripts/x.sh", Some(old.as_bytes()), new.as_bytes(), "1.0.0", "1.1.0")
-            .unwrap();
+        let diff = base_diff(
+            "scripts/x.sh",
+            Some(old.as_bytes()),
+            new.as_bytes(),
+            "1.0.0",
+            "1.1.0",
+        )
+        .unwrap();
         let lines: Vec<&str> = diff.lines().collect();
         assert_eq!(lines.len(), MAX_BASE_DIFF_LINES + 1, "{diff}");
         assert!(diff.chars().count() <= MAX_BASE_DIFF_CHARS + 40, "{diff}");
@@ -1205,9 +1231,19 @@ c
         // The character cap cuts long lines first.
         let old = format!("{}\n", "a".repeat(3000));
         let new = format!("{}\n", "b".repeat(3000));
-        let diff = base_diff("scripts/x.sh", Some(old.as_bytes()), new.as_bytes(), "1.0.0", "1.1.0")
-            .unwrap();
-        assert!(diff.chars().count() <= MAX_BASE_DIFF_CHARS + 40, "{}", diff.len());
+        let diff = base_diff(
+            "scripts/x.sh",
+            Some(old.as_bytes()),
+            new.as_bytes(),
+            "1.0.0",
+            "1.1.0",
+        )
+        .unwrap();
+        assert!(
+            diff.chars().count() <= MAX_BASE_DIFF_CHARS + 40,
+            "{}",
+            diff.len()
+        );
         assert!(diff.ends_with("… 1 more line(s) not shown\n"), "{diff}");
 
         // A short diff is whole.
@@ -1261,7 +1297,10 @@ c
         );
         let diff = report.overrides[0].base_diff.as_deref().unwrap();
         assert!(diff.contains("-echo old\n+echo new\n"), "{diff}");
-        assert!(diff.contains(&format!("+++ base {pinned}/scripts/changed.sh")), "{diff}");
+        assert!(
+            diff.contains(&format!("+++ base {pinned}/scripts/changed.sh")),
+            "{diff}"
+        );
         assert!(report.drift);
 
         // An invalid version is refused before anything is read.
