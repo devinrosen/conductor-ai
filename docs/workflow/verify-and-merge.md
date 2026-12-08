@@ -28,7 +28,7 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 | `recheck-after-checks` | Only on `checks_pending`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`. |
 | `recheck-pr-ready` | Only after a base merge (this run's or an earlier one's): `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it confirms the new review is on the head and All Clear. |
 | `verify-acceptance` | An agent reads the linked issue's acceptance criteria and the diff, follows `.conductor/verify-recipe.md`, builds and exercises the branch, and returns a pass / fail / not_verifiable verdict with evidence per criterion. It changes nothing. |
-| `post-verification` | Refuses if the head moved or the agent left changes in the worktree, posts the report as a PR comment, and stops the run when verification failed. |
+| `post-verification` | Refuses if the head moved or the agent left changes in the worktree, posts the report as a PR comment, and stops the run when verification failed or was incomplete (a required check was cut short and nothing failed). |
 | `check-summary` | Decides whether the PR's `## Summary` may be stale (see "The Summary"). Emits `summary_stale` or `summary_current`; with no `## Summary` section it is current. |
 | `refresh-summary` | Only on `summary_stale`: an agent (Sonnet) checks the Summary against `origin/<base>...HEAD` and the commits since the PR opened, and returns "still accurate" or a rewrite in the same style. It edits nothing. |
 | `update-pr-summary` | Only on `summary_stale`: writes the rewrite into the PR body and sets the head marker. A failed edit stops the run before the merge. |
@@ -64,6 +64,8 @@ Each refusal is one line, which becomes the step error:
 - a required check failing, or still running with `wait_for_checks=false` (or at a recheck)
 - at `squash-merge`, a required check on the head failing (`required check failing on <sha>: <names>`) or still running (`required checks not green on <sha>: <names>; resume after CI passes`): checks that registered after `check-pr-ready` read them. Resume the run once CI passes
 - merge conflicts
+- at `post-verification`, `verification failed: <summary>`: a criterion or a required check failed, or a required check could not run
+- at `post-verification`, `verification incomplete: <summary>; nothing failed, so a resume or a hand merge is safe once the cut-short check passes` (#3659): a required check was cut short (the agent's command timeout, or the recipe's cap) and nothing failed. The report is headed "Verification incomplete" with verdict `incomplete`. Resume the run, or run the check yourself and merge by hand
 - the branch does not contain its base, with `auto_rereview=false`: the base is merged in and pushed, then the run stops so the new head gets reviewed (`iterate-pr`), and you re-run verify-and-merge. With the default, see below; the same refusal applies if the base moves again during the re-review
 
 A `dry_run` of the workflow skips every script step (the engine records "dry-run: script not executed", `runkon-flow` `src/executors/script.rs`), so `check-pr-ready`, `post-verification`, `check-summary` and `squash-merge` never run and nothing is posted, merged or pushed. Their `DRY_RUN=true` branches apply only when you run a script by hand, where it prints what it would do.
@@ -107,7 +109,7 @@ A re-review costs about as much as one incremental review. A workflow dry run sk
 
 ## The recipe
 
-`.conductor/verify-recipe.md` is the repo's own instructions to `verify-acceptance`: how to build the branch, how to exercise each kind of change (CLI, API, UI), what never to touch (production data, real config homes, a migrated database), which pipeline checks to run for changed scripts or workflows, and what a correct release-branch target is. conductor-ai's is the reference. Without it the run refuses before any agent call.
+`.conductor/verify-recipe.md` is the repo's own instructions to `verify-acceptance`: how to build the branch, how to exercise each kind of change (CLI, API, UI), what never to touch (production data, real config homes, a migrated database), which pipeline checks to run for changed scripts or workflows, and what a correct release-branch target is. conductor-ai's is the reference. The agent's Bash tool stops a command after 10 minutes, so the recipe names the checks that can outlive that (conductor-ai's `.conductor/tests/run.sh`), and the brief runs those detached with output in a file under `$TMPDIR` and polls it until the check ends; one still cut short is recorded as `incomplete`. Without it the run refuses before any agent call.
 
 ## What it does not do
 

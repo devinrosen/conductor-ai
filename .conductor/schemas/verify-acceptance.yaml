@@ -1,7 +1,7 @@
 fields:
   verified:
     type: boolean
-    desc: "true only when no criterion is `fail` (`deferred` does not count as one) and every check the recipe requires passed; false when the recipe is missing"
+    desc: "true only when no criterion is `fail` (`deferred` does not count as one) and every check the recipe requires passed; false when the recipe is missing or a required check is `incomplete`"
   issues:
     type: array
     desc: "Numbers of the issues whose criteria were checked"
@@ -26,7 +26,7 @@ fields:
       command: string
       result:
         type: string
-        desc: "pass or fail"
+        desc: "pass, fail, or incomplete (cut short by a timeout or stopped before it reported a result)"
       excerpt:
         type: string
         desc: "A short excerpt of the output"

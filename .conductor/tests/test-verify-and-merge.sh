@@ -1060,6 +1060,67 @@ assert_exit 1
 assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 assert_eq "yes" "$(grep -q 'Verdict: `fail`' "$stub/comment" && echo yes || echo no)" "fail verdict in the comment"
 
+# A required check cut short with nothing failed is incomplete, not failed (#3659).
+INCOMPLETE_REPORT='{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"ran"}],"checks":[{"command":"conductor x","result":"pass","excerpt":"ok"},{"command":".conductor/tests/run.sh","result":"incomplete","excerpt":"killed at 10 minutes"}],"summary":"verification incomplete: .conductor/tests/run.sh timed out"}'
+
+case_begin "post-verification: an incomplete-only report posts as incomplete and stops without saying failed"
+new_case
+run_post "$INCOMPLETE_REPORT"
+assert_exit 1
+assert_stderr_contains "verification incomplete: .conductor/tests/run.sh timed out; nothing failed, so a resume or a hand merge is safe"
+assert_stderr_contains "PR #7 left open"
+assert_stop_marker
+assert_eq "no" "$(printf '%s' "$STDERR" | grep -q 'verification failed' && echo yes || echo no)" "says verification failed"
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+assert_eq "yes" "$(grep -q '^## verify-and-merge — Verification incomplete$' "$stub/comment" && echo yes || echo no)" "incomplete heading"
+assert_eq "yes" "$(grep -q 'Verdict: `incomplete`' "$stub/comment" && echo yes || echo no)" "incomplete verdict in the comment"
+
+case_begin "post-verification: an incomplete check plus a failed check is still failed"
+new_case
+run_post "$(echo "$INCOMPLETE_REPORT" | jq -c '.checks[0].result = "fail" | .summary = "x broke"')"
+assert_exit 1
+assert_stderr_contains "verification failed: x broke"
+assert_stop_marker
+assert_eq "yes" "$(grep -q '^## verify-and-merge — Verification failed$' "$stub/comment" && grep -q 'Verdict: `fail`' "$stub/comment" && echo yes || echo no)" "failed heading and verdict"
+
+case_begin "post-verification: an incomplete check plus a failed criterion is still failed"
+new_case
+run_post "$(echo "$INCOMPLETE_REPORT" | jq -c '.criteria[0].status = "FAIL" | .summary = "it does not work"')"
+assert_exit 1
+assert_stderr_contains "verification failed: it does not work"
+assert_eq "yes" "$(grep -q 'Verdict: `fail`' "$stub/comment" && echo yes || echo no)" "fail verdict in the comment"
+
+case_begin "post-verification: not verified with no incomplete check and nothing failed is still failed"
+new_case
+run_post '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"ran"}],"checks":[{"command":"conductor x","result":"pass","excerpt":"ok"}],"summary":"could not run the smoke"}'
+assert_exit 1
+assert_stderr_contains "verification failed: could not run the smoke"
+assert_eq "yes" "$(grep -q 'Verdict: `fail`' "$stub/comment" && echo yes || echo no)" "fail verdict in the comment"
+
+case_begin "post-verification: an incomplete report already posted for this head is not posted again"
+new_case
+echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`incomplete\`.\"}]" > "$stub/comments.json"
+run_post "$INCOMPLETE_REPORT"
+assert_exit 1
+assert_stderr_contains "verification incomplete:"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: an earlier incomplete report at the same head does not suppress a passing one"
+new_case
+echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`incomplete\`.\"}]" > "$stub/comments.json"
+run_post "$OK_REPORT"
+assert_exit 0
+assert_marker verified
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "post-verification: an earlier incomplete report at the same head does not suppress a failing one"
+new_case
+echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`incomplete\`.\"}]" > "$stub/comments.json"
+run_post "$BAD_REPORT"
+assert_exit 1
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+assert_eq "yes" "$(grep -q 'Verdict: `fail`' "$stub/comment" && echo yes || echo no)" "fail verdict in the comment"
+
 case_begin "post-verification: a deferred criterion with verified true posts it as deferred and emits verified"
 new_case
 run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"prints no failure warnings","status":"deferred","evidence":"PR Decisions defers it to runkon/runkon#209"},{"criterion":"it works","status":"pass","evidence":"ran"}],"summary":"ok"}'
