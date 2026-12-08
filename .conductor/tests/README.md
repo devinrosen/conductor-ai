@@ -61,6 +61,12 @@ A `nextest` call with `-E` is a rerun of changed tests (#3485): the stub counts 
 it when `flaky_on` holds that number (naming the test in `flaky_name`).
 A `pass_nextest` file is the output of a passing (non-rerun) nextest call, for the leaky-test cases (#3535); `fail_nextest` is the failing one.
 
+Command mode (`[commands]` in verify.toml, #3625) has cases in `test-verify-config.sh` (the parser, labels and the
+cargo-only key conflicts), `test-verify.sh` (stub `cmd-ok`/`cmd-fail` commands that log to `$CARGO_STUB_DIR/cmds`),
+`test-analyze-lint.sh` (`lint-ok`/`lint-fail`, logging to `calls`) and `test-fmt-fix.sh` (`fixer`/`fixer-fail` and a
+`cargo` stub that logs any call, on the `PATH` of those cases only, so they need no crate). Each asserts that no cargo
+ran.
+
 `test-smoke-workflows.sh` covers `smoke-workflows.sh` (changed-file and caller detection (transitive) with
 `SMOKE_DETECT_ONLY=1`; result classification with a stub `conductor` set through `SMOKE_CONDUCTOR`, driven by
 `$SMOKE_STUB_DIR/<workflow>.out` (the JSON the real CLI prints with `--json`) and `.rc`, logging its arguments to `calls`) and `update-pr-smokes.sh`

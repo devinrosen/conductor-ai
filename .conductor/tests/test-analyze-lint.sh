@@ -193,4 +193,73 @@ assert_marker has_lint_errors
 assert_context_contains ".conductor/verify.toml:1"
 [ ! -e "$STUB_DIR/calls" ] || fail "something ran: $(cat "$STUB_DIR/calls")"
 
+# --- command mode: [commands] lint replaces clippy and fmt (#3625) ----------------------
+# lint-ok / lint-fail log "lint-ok ARGS" to calls; lint-fail prints a lint error and exits 1.
+cat > "$STUB_DIR/bin/lint-ok" <<'STUB'
+#!/usr/bin/env bash
+echo "lint-ok $*" >> "$STUB_DIR/calls"
+STUB
+cat > "$STUB_DIR/bin/lint-fail" <<'STUB'
+#!/usr/bin/env bash
+echo "lint-fail $*" >> "$STUB_DIR/calls"
+echo "Sources/App.swift:3:1: error: Trailing Whitespace Violation"
+exit 2
+STUB
+chmod +x "$STUB_DIR/bin/lint-ok" "$STUB_DIR/bin/lint-fail"
+no_cargo() {
+  if grep -q '^cargo ' "$STUB_DIR/calls" 2>/dev/null; then fail "cargo ran: $(cat "$STUB_DIR/calls")"; fi
+}
+
+case_begin "commands: each lint command runs, and no clippy, fmt or cargo metadata"
+new_repo '[commands]
+lint = ["lint-ok format --lint", "lint-ok swiftlint"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+lint
+assert_exit 0
+assert_no_markers
+assert_context_contains "All lint checks passed"
+has_call "lint-ok format --lint" || fail "calls: $(cat "$STUB_DIR/calls")"
+has_call "lint-ok swiftlint" || fail "calls: $(cat "$STUB_DIR/calls")"
+no_cargo
+
+case_begin "commands: a failing lint command is has_lint_errors with its command and excerpt"
+new_repo '[commands]
+lint = ["lint-ok format --lint", "lint-fail swiftlint --strict"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+lint
+assert_exit 0
+assert_marker has_lint_errors
+assert_context_contains "lint: lint-fail swiftlint --strict"
+assert_context_contains "Command: lint-fail swiftlint --strict"
+assert_context_contains "Trailing Whitespace Violation"
+no_cargo
+
+case_begin "commands: a report-only lint command (|| true) passes"
+new_repo '[commands]
+lint = ["lint-fail swiftlint || true"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+lint
+assert_no_markers
+has_call "lint-fail swiftlint" || fail "calls: $(cat "$STUB_DIR/calls")"
+
+case_begin "commands: no lint key validates workflows only and says no lint commands are set"
+new_repo '[commands]
+fix = ["lint-ok fix"]'
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+lint
+assert_no_markers
+assert_context_contains "No lint commands are set"
+has_call "conductor workflow validate x --path ." || fail "calls: $(cat "$STUB_DIR/calls")"
+if has_call "lint-ok fix"; then fail "a fix command ran"; fi
+no_cargo
+
+case_begin "commands: [commands] with clippy_args is a config error"
+new_repo 'clippy_args = ["-q"]
+[commands]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+lint
+assert_marker has_lint_errors
+assert_context_contains "remove \`clippy_args\`"
+[ ! -e "$STUB_DIR/calls" ] || fail "something ran: $(cat "$STUB_DIR/calls")"
+
 finish

@@ -874,4 +874,133 @@ assert_exit 0
 assert_jq '[.checks[] | .name] | index("cargo nextest -p alpha") != null'
 unset REPO_CONFIG
 
+# --- command mode: [commands] replaces cargo (#3625) ----------------------------------
+# cmd-ok NAME / cmd-fail NAME append NAME to $CARGO_STUB_DIR/cmds; cmd-fail prints an
+# error line among noise and exits 1. The scratch repos have no Cargo.toml.
+cat > "$STUB_DIR/bin/cmd-ok" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$CARGO_STUB_DIR/cmds"
+echo "ok $*"
+STUB
+cat > "$STUB_DIR/bin/cmd-fail" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$CARGO_STUB_DIR/cmds"
+echo "compiling noise-line"
+echo "error: $* broke"
+exit 1
+STUB
+chmod +x "$STUB_DIR/bin/cmd-ok" "$STUB_DIR/bin/cmd-fail"
+
+# cmd_repo CONFIG — new_repo with CONFIG as verify.toml and an empty cmds log.
+cmd_repo() {
+  REPO_CONFIG="$1"
+  new_repo "$PASSING"
+  unset REPO_CONFIG
+  rm -f "$STUB_DIR/cmds"
+}
+cmds_run() { paste -sd, - < "$STUB_DIR/cmds" 2>/dev/null; }
+no_cargo_calls() {
+  if grep -v '^conductor ' "$STUB_DIR/calls" 2>/dev/null | grep -q .; then
+    fail "cargo ran in command mode: $(cat "$STUB_DIR/calls")"
+  fi
+}
+check_names() { flow_output | jq -c '[.checks[].name]'; }
+
+CMD_CONFIG='[commands]
+build = "cmd-ok build"
+test = ["cmd-ok unit", "cmd-ok ui"]
+lint = ["cmd-ok lint"]'
+
+case_begin "commands: a code change runs build, each test and lint, and no cargo"
+cmd_repo "$CMD_CONFIG"
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_jq '.passed == true and .failures == [] and .failure_count == 0 and .leaky == []'
+assert_eq '["build","test: cmd-ok unit","test: cmd-ok ui","lint: cmd-ok lint"]' "$(check_names)" "checks"
+assert_eq "build,unit,ui,lint" "$(cmds_run)" "commands run"
+no_cargo_calls
+
+case_begin "commands: a failing test command fails with its command, error lines and check name"
+cmd_repo '[commands]
+test = ["cmd-ok unit", "cmd-fail ui"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_marker has_failures
+assert_jq '.passed == false'
+assert_jq '[.checks[] | select(.name == "test: cmd-fail ui")][0].status == "fail"'
+assert_jq '[.checks[] | select(.name == "test: cmd-ok unit")][0].status == "pass"'
+assert_context_contains "Command: cmd-fail ui"
+assert_context_contains "error: ui broke"
+assert_jq '(.context | contains("noise-line")) | not'
+assert_jq '.failures == ["test: cmd-fail ui"] and .failure_count == 1'
+no_cargo_calls
+
+case_begin "commands: a failing build skips the tests but still runs lint"
+cmd_repo '[commands]
+build = "cmd-fail build"
+test = ["cmd-ok unit"]
+lint = ["cmd-ok lint"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "build")][0].status == "fail"'
+assert_jq '[.checks[] | select(.name == "test: cmd-ok unit")][0] | .status == "skipped" and .summary == "not run: build failed"'
+assert_jq '[.checks[] | select(.name == "lint: cmd-ok lint")][0].status == "pass"'
+assert_eq "build,lint" "$(cmds_run)" "commands run"
+assert_jq '.failures == ["build"]'
+
+case_begin "commands: a Markdown-only change skips every check"
+cmd_repo "$CMD_CONFIG"
+commit_file "$repo" docs/notes.md "notes" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_context_contains "checks skipped"
+assert_eq "" "$(cmds_run)" "commands run"
+no_cargo_calls
+
+case_begin "commands: a .conductor/-only change runs validate and smokes without the build"
+cmd_repo '[commands]
+build = "cmd-fail build"
+test = ["cmd-ok unit"]'
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_eq '["conductor workflow validate","workflow smokes"]' "$(check_names)" "checks"
+assert_eq "" "$(cmds_run)" "commands run"
+no_cargo_calls
+
+case_begin "commands: a long command's check name is cut to 60 characters"
+long="cmd-ok xcodebuild test -scheme App -destination platform=iOS-Simulator,name=iPhone-16"
+cmd_repo "[commands]
+test = [\"$long\"]"
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_no_markers
+assert_eq "[\"test: $(printf '%s' "$long" | cut -c1-59)…\"]" "$(check_names)" "checks"
+
+case_begin "commands: no commands configured still passes a code change"
+cmd_repo '[commands]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_context_contains "no checks ran"
+no_cargo_calls
+
+case_begin "commands: [commands] with crates fails the verify config check and runs nothing"
+cmd_repo 'crates = ["alpha"]
+[commands]
+test = ["cmd-ok unit"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '.checks[0].name == "verify config" and (.checks | length) == 1'
+assert_context_contains "[commands] replaces cargo; remove \`crates\`"
+assert_eq "" "$(cmds_run)" "commands run"
+
 finish
