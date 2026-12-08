@@ -51,11 +51,11 @@ run_hc() { # [ENV=VAL...]
 
 has_call() { grep -q -- "$1" "$stub/calls" 2>/dev/null; }
 
-# entry STEP [STRUCTURED_OUTPUT_JSON] — structured_output is a JSON string, as the engine
-# serializes it; omitted when empty.
+# entry STEP [STRUCTURED_OUTPUT_JSON] [MARKERS_JSON] — structured_output is a JSON string,
+# as the engine serializes it; omitted when empty. MARKERS_JSON defaults to [].
 entry() {
-  jq -nc --arg step "$1" --arg so "${2:-}" \
-    '{step:$step, iteration:0, context:"x", markers:[]} + (if $so == "" then {} else {structured_output:$so} end)'
+  jq -nc --arg step "$1" --arg so "${2:-}" --argjson m "${3:-[]}" \
+    '{step:$step, iteration:0, context:"x", markers:$m} + (if $so == "" then {} else {structured_output:$so} end)'
 }
 contexts() { printf '%s\n' "$@" | jq -sc .; }
 
@@ -64,7 +64,7 @@ VERIFY_FAIL='{"passed":false,"checks":[{"name":"test","status":"fail","summary":
 AGG_OK='{"overall_approved":true,"blocking_findings":[],"summary":"Looks good."}'
 AGG_CR='{"overall_approved":false,"blocking_findings":[{"file":"a"},{"file":"b"}],"summary":"Two blocking findings."}'
 
-ALL_KEYS='["hook_pr_number","hook_pr_url","hook_head_sha","hook_verify_result","hook_verify_failures","hook_verify_runs","hook_review_verdict","hook_review_rounds","hook_review_blocking","hook_review_summary"]'
+ALL_KEYS='["hook_pr_number","hook_pr_url","hook_head_sha","hook_verify_result","hook_verify_failures","hook_verify_runs","hook_review_verdict","hook_review_rounds","hook_review_blocking","hook_review_summary","hook_pr_created"]'
 assert_all_strings() {
   assert_jq ". as \$o | $ALL_KEYS | all(. as \$k | \$o | has(\$k) and (.[\$k] | type) == \"string\")"
 }
@@ -112,7 +112,7 @@ new_stub
 run_hc 'PRIOR_CONTEXTS=[]' PR_NUMBER=7 "PR_URL=$URL"
 assert_exit 0
 assert_all_strings
-assert_jq '[.hook_verify_result, .hook_verify_failures, .hook_verify_runs, .hook_review_verdict, .hook_review_rounds, .hook_review_blocking, .hook_review_summary] | all(. == "")'
+assert_jq '[.hook_verify_result, .hook_verify_failures, .hook_verify_runs, .hook_review_verdict, .hook_review_rounds, .hook_review_blocking, .hook_review_summary, .hook_pr_created] | all(. == "")'
 
 case_begin "literal placeholders and a failing gh leave the PR fields empty"
 new_stub
@@ -159,7 +159,56 @@ run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
 assert_exit 0
 assert_jq '.hook_verify_result == "failed" and .hook_review_verdict == "changes_requested"'
 
-case_begin "jq fails: exit 0, all ten hook_* keys empty, and a stderr message"
+case_begin "push-and-pr with the pr_created marker: pr_created is true"
+new_stub
+CTX=$(contexts "$(entry push-and-pr "" '["pr_created"]')")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_all_strings
+assert_jq '.hook_pr_created == "true"'
+assert_context_contains "(created)"
+
+case_begin "push-and-pr without the marker (PR already open): pr_created is false"
+new_stub
+CTX=$(contexts "$(entry push-and-pr)")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_pr_created == "false"'
+
+case_begin "push-and-pr with no_changes: pr_created is false"
+new_stub
+CTX=$(contexts "$(entry push-and-pr "" '["no_changes"]')")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_pr_created == "false"'
+
+case_begin "no push-and-pr step: pr_created is empty"
+new_stub
+CTX=$(contexts "$(entry verify "$VERIFY_PASS")" "$(entry other "" '["pr_created"]')")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_pr_created == ""'
+
+case_begin "two push-and-pr entries: the last one wins"
+new_stub
+CTX=$(contexts "$(entry push-and-pr "" '["pr_created"]')" "$(entry push-and-pr)")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_pr_created == "false"'
+CTX=$(contexts "$(entry push-and-pr)" "$(entry push-and-pr "" '["pr_created"]')")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_pr_created == "true"'
+
+case_begin "push-and-pr with non-array markers: pr_created is false"
+new_stub
+CTX=$(jq -nc '[{step:"push-and-pr", markers:"pr_created"}]')
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_all_strings
+assert_jq '.hook_pr_created == "false"'
+
+case_begin "jq fails: exit 0, all eleven hook_* keys empty, and a stderr message"
 new_stub
 mkdir -p "$stub/bin"
 printf '#!/usr/bin/env bash\necho "jq: shim failure" >&2\nexit 1\n' > "$stub/bin/jq"
@@ -169,6 +218,6 @@ run_script hook-context.sh PATH="$stub/bin:$STUB_ROOT/bin:$PATH" GH_STUB_DIR="$s
 assert_exit 0
 assert_stderr_contains "jq failed"
 assert_all_strings
-assert_jq '([.hook_pr_number,.hook_pr_url,.hook_head_sha,.hook_verify_result,.hook_verify_failures,.hook_verify_runs,.hook_review_verdict,.hook_review_rounds,.hook_review_blocking,.hook_review_summary] | length == 10 and all(. == ""))'
+assert_jq '([.hook_pr_number,.hook_pr_url,.hook_head_sha,.hook_verify_result,.hook_verify_failures,.hook_verify_runs,.hook_review_verdict,.hook_review_rounds,.hook_review_blocking,.hook_review_summary,.hook_pr_created] | length == 11 and all(. == ""))'
 
 finish

@@ -123,11 +123,11 @@ The base's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` call the
 
 | Hook | Where | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push (before `push-and-pr`), after `lint-fix` and `fmt-fix`, just before the push | none; the child gets the host variables such as `{{feature_base_branch}}` |
-| `hook-before-push-review` | `quick-fix-pr`'s second push, in the review-fix block. A separate hook because two same-named calls in one workflow collide; a repo's file can just `call workflow hook-before-push` | none |
-| `hook-after-pr` | end of `ticket-to-pr`'s success path, after `iterate-pr` (and the merge, with `auto_merge`) | none |
-| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR (first step inside `unless push-and-pr.no_changes`), before the first review. Unlike `hook-after-pr`, which runs at the end of `ticket-to-pr` after review and any merge | none; `{{pr_number}}` is a host variable, and `pr_url` is not, so a hook derives the URL from it, for example with `gh pr view` |
-| `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; last step of `quick-fix-pr`'s review handling. Runs on every `iterate-pr` run, so twice in a `ticket-to-pr` run with `auto_merge` that pulls new commits | none |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push (before `push-and-pr`), after `lint-fix` and `fmt-fix`, just before the push | the caller values (`pr_number`, `pr_url`, `head_sha`, the verify and review results, `pr_created`), from a `hook-context` step; see [pipeline/README.md](../../pipeline/README.md#caller-values); the child also gets the host variables such as `{{feature_base_branch}}` |
+| `hook-before-push-review` | `quick-fix-pr`'s second push, in the review-fix block. A separate hook because two same-named calls in one workflow collide; a repo's file can just `call workflow hook-before-push` | the caller values |
+| `hook-after-pr` | end of `ticket-to-pr`'s success path, after `iterate-pr` (and the merge, with `auto_merge`) | the caller values |
+| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR (first step inside `unless push-and-pr.no_changes`), before the first review. Unlike `hook-after-pr`, which runs at the end of `ticket-to-pr` after review and any merge | the caller values, including `pr_number`, `pr_url` and `pr_created` (`true` when this run's `push-and-pr` created the PR, `false` when it was already open), so a hook can act only on a new PR |
+| `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; last step of `quick-fix-pr`'s review handling. Runs on every `iterate-pr` run, so twice in a `ticket-to-pr` run with `auto_merge` that pulls new commits | the caller values |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers' `parallel` | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers' `parallel` and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
 

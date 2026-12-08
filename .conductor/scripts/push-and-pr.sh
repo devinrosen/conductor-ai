@@ -33,10 +33,11 @@ git fetch origin "$base" --quiet
 # Early exit if no commits ahead of base
 ahead=$(git rev-list --count "origin/$base..HEAD")
 if [ "$ahead" -eq 0 ]; then
-  # plan_decisions is always emitted (#3484), so {{plan_decisions}} is never left literal.
+  # plan_decisions is always emitted (#3484), so {{plan_decisions}} is never left literal;
+  # likewise pr_created (#3629): nothing was created.
   echo "<<<FLOW_OUTPUT>>>"
   jq -cn --arg ctx "No commits ahead of $base — nothing to push or PR" \
-    '{markers: ["no_changes"], context: $ctx, plan_decisions: ""}'
+    '{markers: ["no_changes"], context: $ctx, plan_decisions: "", pr_created: "false"}'
   echo "<<<END_FLOW_OUTPUT>>>"
   exit 0
 fi
@@ -147,8 +148,19 @@ fi
 # ticket-to-pr starts before the PR exists, so {{pr_number}} isn't an input there.
 pr_number=$(printf '%s' "$pr_url" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p')
 
+# Whether this step created the PR (#3629): the pr_created marker (for `if push-and-pr.pr_created`)
+# and a pr_created "true"/"false" field. hook-context.sh passes it to the hooks, so a
+# hook-after-pr-opened can act only on a new PR. A PR that was already open gives "false".
+if [ "$created" -eq 1 ]; then
+  pr_state="PR created at $pr_url"
+else
+  pr_state="PR already open at $pr_url"
+fi
+
 echo "<<<FLOW_OUTPUT>>>"
-jq -cn --arg ctx "PR is open at $pr_url$link_warning" --arg pd "$plan_decisions" \
-  --arg url "$pr_url" --arg num "$pr_number" \
-  '{markers: [], context: $ctx, plan_decisions: $pd, pr_url: $url, pr_number: $num}'
+jq -cn --arg ctx "$pr_state$link_warning" --arg pd "$plan_decisions" \
+  --arg url "$pr_url" --arg num "$pr_number" --arg created "$created" \
+  '{markers: (if $created == "1" then ["pr_created"] else [] end), context: $ctx,
+    plan_decisions: $pd, pr_url: $url, pr_number: $num,
+    pr_created: (if $created == "1" then "true" else "false" end)}'
 echo "<<<END_FLOW_OUTPUT>>>"
