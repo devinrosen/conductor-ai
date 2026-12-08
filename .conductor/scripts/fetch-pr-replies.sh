@@ -19,6 +19,11 @@
 # would otherwise set the window and hide or inject replies. It is treated as an
 # ordinary reply instead.
 #
+# With `[review] delivery = "comment"` (lib-review-delivery.sh, #3626) the conductor reviews are
+# marked issue comments, usually posted under the user's own identity: the replies then exclude
+# the review comments themselves, not the reviewer's login, whose other comments (the user's
+# answers, triage's [Pushback on …]) are what this step is for.
+#
 # Failures are non-fatal: with no replies, every finding stays blocking.
 set -euo pipefail
 
@@ -27,6 +32,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 MAX_REPLIES=40
 MAX_BODY_CHARS=2000
@@ -58,7 +65,8 @@ if [ -z "${OWNER_REPO}" ]; then
   exit 0
 fi
 
-if ! REVIEWS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" --jq '.[]' 2>/dev/null | jq -s '.'); then
+DELIVERY=$(review_delivery) || DELIVERY=""
+if [ -z "${DELIVERY}" ] || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
   emit "Could not fetch reviews for PR #${PR_NUMBER}; no replies fetched." "[]"
   exit 0
 fi
@@ -75,9 +83,15 @@ if [ -z "${LAST_REVIEW}" ]; then
 fi
 SINCE=$(echo "${LAST_REVIEW}" | jq -r '.submitted_at')
 REVIEWER_LOGIN=$(echo "${LAST_REVIEW}" | jq -r '.user.login')
+# Comment delivery: the reviews are issue comments (already in REVIEWS), so drop the marked ones
+# from the comments below instead of the reviewer's login.
+[ "${DELIVERY}" = "comment" ] && REVIEWER_LOGIN=""
 
 if ! ISSUE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.'); then
   ISSUE_COMMENTS="[]"
+fi
+if [ "${DELIVERY}" = "comment" ]; then
+  ISSUE_COMMENTS=$(echo "${ISSUE_COMMENTS}" | jq -c '[.[] | select((.body // "") | contains("<!-- conductor-review -->") | not)]')
 fi
 if ! INLINE_COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.'); then
   INLINE_COMMENTS="[]"
@@ -104,7 +118,7 @@ REPLIES=$(jq -cn \
                   at: .created_at, path: .path, line: (.line // .original_line),
                   body: (.body // "")})
   ]
-  | map(select(.at > $since and .author != $reviewer))
+  | map(select(.at > $since and ($reviewer == "" or .author != $reviewer)))
   | map(.body |= trim_body)
   | sort_by(.at) | .[-$max:]')
 

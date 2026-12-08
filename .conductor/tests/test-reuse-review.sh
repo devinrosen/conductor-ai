@@ -7,6 +7,7 @@ source "$(dirname "$0")/lib.sh"
 #   review.json   what `gh api repos/o/r/pulls/7/reviews/ID` prints
 #   reviews.json  one JSON array: the PR's reviews (`gh api --paginate .../reviews`, which the
 #                 script reads with `--jq '.[]'`, so the stub prints one review per line)
+#   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (printed one per line)
 # Any call it doesn't know fails loudly, so a test can't reach the network.
 write_stub() { # DIR
   mkdir -p "$1/bin"
@@ -16,6 +17,7 @@ d="${GH_STUB_DIR:?}"
 case "$1 $2" in
   "repo view") echo "o/r"; exit 0 ;;
   "api --paginate") jq -c '.[]' "$d/reviews.json"; exit 0 ;;
+  "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
 esac
 case "$1 $2" in
   "api repos/o/r/pulls/7/reviews/"*) cat "$d/review.json"; exit 0 ;;
@@ -134,5 +136,37 @@ new_case alice User COLLABORATOR
 run_scope
 assert_exit 0
 assert_marker reuse_review
+
+# comment_case MINIMIZED — a scratch repo whose HEAD a MEMBER's review comment (id 55) covers.
+comment_case() {
+  new_case alice User MEMBER
+  jq -nc --argjson min "$1" --arg body "$(review_body)
+<!-- conductor-review-commit: $head -->" \
+    '[{id: "IC_55", databaseId: 55, isMinimized: $min, createdAt: "2026-01-02T00:00:00Z",
+       url: "https://example/c/55", body: $body, authorAssociation: "MEMBER",
+       author: {login: "alice", __typename: "User"}}]' > "$stub/nodes.json"
+  echo '[]' > "$stub/reviews.json"
+  echo '{}' > "$stub/review.json"
+}
+
+case_begin "comment delivery: review-scope and reuse-review reuse a review comment on HEAD (#3626)"
+comment_case false
+run_scope REVIEW_DELIVERY=comment
+assert_exit 0
+assert_marker reuse_review
+assert_jq '.reuse_review_id == "55"'
+run_reuse REVIEW_DELIVERY=comment
+assert_exit 0
+assert_marker approved
+
+case_begin "comment delivery: a folded review comment is not reused"
+comment_case true
+run_scope REVIEW_DELIVERY=comment
+assert_exit 0
+assert_no_markers
+assert_jq '.review_scope == "full"'
+run_reuse REVIEW_DELIVERY=comment
+assert_exit 1
+assert_stderr_contains "was dismissed"
 
 finish

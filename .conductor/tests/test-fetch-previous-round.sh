@@ -7,6 +7,7 @@ source "$(dirname "$0")/lib.sh"
 #   reviews.json  one JSON array: the PR's reviews (`gh api --paginate .../reviews`, which the
 #                 script reads with `--jq '.[]'`, so the stub prints one review per line)
 #   fail_reviews  when present, that call fails
+#   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (printed one per line)
 # `gh pr view` always fails (no PR for the branch). Any other call fails loudly.
 write_stub() { # DIR
   mkdir -p "$1/bin"
@@ -16,6 +17,7 @@ d="${GH_STUB_DIR:?}"
 case "$1 $2" in
   "repo view") echo "o/r"; exit 0 ;;
   "pr view") exit 1 ;;
+  "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
   "api --paginate")
     [ -e "$d/fail_reviews" ] && exit 1
     jq -c '.[]' "$d/reviews.json"; exit 0 ;;
@@ -64,6 +66,22 @@ run_prev() {
   run_script fetch-previous-round.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS="$BOT" "$@"
   popd >/dev/null || die "cd failed"
 }
+
+case_begin "comment delivery: the latest review comment that isn't folded, its commit from the marker (#3626)"
+new_case
+cnode() { # DBID MINIMIZED AT BODY
+  jq -nc --argjson db "$1" --argjson min "$2" --arg at "$3" --arg body "$4" \
+    '{id: "IC_\($db)", databaseId: $db, isMinimized: $min, createdAt: $at, url: "https://example/c/\($db)",
+      body: $body, authorAssociation: "MEMBER", author: {login: "alice", __typename: "User"}}'
+}
+echo "[$(cnode 1 false 2026-01-01T00:00:00Z "$(body "$(payload "$FINDINGS")")
+<!-- conductor-review-commit: $C1 -->"),
+      $(cnode 2 true 2026-01-02T00:00:00Z "$(body "$(payload '[]')")")]" > "$stub/nodes.json"
+run_prev REVIEW_DELIVERY=comment
+assert_exit 0
+assert_jq '.previous_round | contains("2 blocking finding(s)")'
+assert_jq '.previous_head == "'"$C1"'"'
+assert_jq '.previous_round | contains("on '"${C1:0:8}"'")'
 
 case_begin "a trusted bot's review lists its blocking findings"
 new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$FINDINGS")")")"
