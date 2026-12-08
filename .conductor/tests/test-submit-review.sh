@@ -9,6 +9,7 @@ source "$(dirname "$0")/lib.sh"
 #   poster        JSON user of reviews posted by `gh pr review` (default: the conductor bot)
 #   reviews.json  the PR's reviews, one JSON array per page; `gh pr review` appends to the last page
 #   drop_post     when present, `gh pr review` posts nothing
+#   releases      tag names `gh api .../releases` prints; releases_fail makes it fail
 #   posted        written: the review flag of each `gh pr review`
 # Any call it doesn't know fails loudly, so a test can't reach the network.
 write_stub() { # DIR
@@ -26,6 +27,9 @@ case "$1 $2" in
     [ -f "$d/reviews.json" ] || echo '[]' > "$d/reviews.json"
     if [ "${4:-}" = "--jq" ]; then jq -r "$5" "$d/reviews.json"; else cat "$d/reviews.json"; fi
     exit 0 ;;
+  "api repos/devinrosen/conductor-ai/releases")
+    [ -f "$d/releases_fail" ] && { echo "gh: HTTP 404" >&2; exit 1; }
+    cat "$d/releases"; exit 0 ;;
   "api --method") exit 0 ;;
   "label create") echo "$3" >> "$d/labels_created"; exit 0 ;;
   "issue list") echo '[]'; exit 0 ;;
@@ -55,6 +59,18 @@ echo "gh stub: unexpected call: $*" >&2
 exit 1
 STUB
   chmod +x "$1/bin/gh"
+  # conductor pipeline fetch V --json: the fixture tree $CONDUCTOR_STUB_DIR/V, or a failure.
+  cat > "$1/bin/conductor" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1 $2" = "pipeline fetch" ] && [ "${4:-}" = "--json" ]; then
+  [ -d "${CONDUCTOR_STUB_DIR:?}/$3" ] || { echo "no such base $3" >&2; exit 1; }
+  printf '{"version":"%s","path":"%s/%s"}\n' "$3" "$CONDUCTOR_STUB_DIR" "$3"
+  exit 0
+fi
+echo "conductor stub: unexpected call: $*" >&2
+exit 1
+STUB
+  chmod +x "$1/bin/conductor"
 }
 
 PRIOR='{"overall_approved":false,"reviewed_by":"Correctness","summary":"s",
@@ -228,5 +244,189 @@ produced=$( { grep -o 'labels: \[[^]]*\]' "$SCRIPTS/aggregate-reviews.sh" | grep
 for l in $produced; do
   case " $allow " in *" $l "*) ;; *) fail "label $l from aggregate-reviews.sh is not in the allowlist [$allow]" ;; esac
 done
+
+# --- pin change section (#3596) ---
+APPROVED='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+
+# pin_case OLD NEW — a repo whose main pins OLD (empty: no pipeline.toml) and whose branch pins NEW
+# (empty: file untouched), with fixture base trees under $trees and a releases list.
+pin_case() {
+  repo=$(scratch_repo)
+  cd "$repo" || die "cd failed"
+  commit_file "$repo" README.md base init
+  [ -n "$1" ] && commit_file "$repo" .conductor/pipeline.toml "base = \"$1\"" "pin"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b feature
+  commit_file "$repo" src/a.txt change "change"
+  [ -n "$2" ] && commit_file "$repo" .conductor/pipeline.toml "# bumped
+base = \"$2\"" "bump"
+  stub=$(scratch_dir)
+  write_stub "$stub"
+  echo bob > "$stub/author"
+  printf 'v0.24.0\nv0.25.0\nv0.25.1\nv0.26.0\nnightly\nv0.9.0\n' > "$stub/releases"
+  trees=$(scratch_dir)
+  for v in 0.24.0 0.25.0 0.25.1; do
+    mkdir -p "$trees/$v/.conductor/agents" "$trees/$v/.conductor/scripts"
+    echo same > "$trees/$v/.conductor/agents/review-style.md"
+    echo "agent $v" > "$trees/$v/.conductor/agents/review-correctness.md"
+    echo "other $v" > "$trees/$v/.conductor/agents/developer.md"
+  done
+  echo new > "$trees/0.25.1/.conductor/scripts/detect-x.sh"
+}
+run_pin() {
+  run_script submit-review.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" CONDUCTOR_STUB_DIR="$trees" \
+    GH_RETRY_DELAYS=0 PR_NUMBER=7 BASE_BRANCH=main FILE_OFF_DIFF=false PRIOR_OUTPUT="$APPROVED"
+}
+pin_body() { jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json"; }
+
+case_begin "pin bump: COMMENT naming both versions, the in-between release and the changed review files"
+pin_case 0.25.0 0.25.1
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"### Pipeline base pin changed: 0.25.0 → 0.25.1"*) ;; *) fail "no pin heading: $body" ;; esac
+case "$body" in *"releases/tag/v0.25.1)"*) ;; *) fail "no v0.25.1 link: $body" ;; esac
+case "$body" in *"releases/tag/v0.25.0)"*|*"releases/tag/v0.26.0)"*) fail "links a release outside (0.25.0, 0.25.1]: $body" ;; esac
+case "$body" in *"modified \`.conductor/agents/review-correctness.md\`"*) ;; *) fail "changed review agent not listed: $body" ;; esac
+case "$body" in *"added \`.conductor/scripts/detect-x.sh\`"*) ;; *) fail "added review script not listed: $body" ;; esac
+case "$body" in *developer.md*|*review-style.md*) fail "unchanged or non-review file listed: $body" ;; esac
+
+case_begin "pin jump over several releases links each one in ascending order"
+pin_case 0.24.0 0.25.1
+run_pin
+assert_exit 0
+body=$(pin_body)
+line=$(printf '%s\n' "$body" | grep '^Releases in between:')
+case "$line" in
+  *"[0.25.0]("*"[0.25.1]("*) ;;
+  *) fail "releases not linked in order: $line" ;;
+esac
+case "$line" in *0.24.0*|*0.26.0*|*0.9.0*) fail "release outside the range: $line" ;; esac
+
+case_begin "pipeline.toml edited without changing the pin: withheld approval, no pin section"
+pin_case 0.25.0 0.25.0
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+case "$(pin_body)" in *"Pipeline base pin"*) fail "pin section for an unchanged pin" ;; esac
+
+case_begin "pipeline.toml untouched: approved as before, no pin section"
+pin_case 0.25.0 ""
+run_pin
+assert_exit 0
+assert_jq '.event == "APPROVE"'
+case "$(pin_body)" in *"Pipeline base pin"*) fail "pin section without a pin change" ;; esac
+
+case_begin "pin added: names the new version, no file list"
+pin_case "" 0.25.1
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"### Pipeline base pin added: 0.25.1"*) ;; *) fail "no pin-added heading: $body" ;; esac
+case "$body" in *"Review files that changed"*) fail "file list for an added pin: $body" ;; esac
+
+case_begin "base fetch failure: COMMENT, versions still named, the failure said"
+pin_case 0.25.0 0.25.1
+rm -rf "$trees/0.25.0"
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"0.25.0 → 0.25.1"*"Couldn't compare the base trees"*) ;; *) fail "fetch failure not reported: $body" ;; esac
+
+case_begin "releases lookup failure: falls back to the releases page"
+pin_case 0.25.0 0.25.1
+touch "$stub/releases_fail"
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"Couldn't list releases; see https://github.com/devinrosen/conductor-ai/releases"*) ;; *) fail "no releases fallback: $body" ;; esac
+case "$body" in *"modified \`.conductor/agents/review-correctness.md\`"*) ;; *) fail "file list lost when releases failed: $body" ;; esac
+
+case_begin "a pin that isn't X.Y.Z never reaches conductor"
+pin_case 0.25.0 '0.25.1; rm -rf x'
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+case "$(pin_body)" in *"not a plain X.Y.Z"*) ;; *) fail "unparseable pin not reported" ;; esac
+
+case_begin "pin removed: heading says so, no file list"
+pin_case 0.25.0 ""
+printf '# no pin\n' > .conductor/pipeline.toml
+git add -A && git commit -q -m "drop pin"
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"### Pipeline base pin removed"*) ;; *) fail "no pin-removed heading: $body" ;; esac
+case "$body" in *"Review files that changed"*) fail "file list for a removed pin: $body" ;; esac
+
+case_begin "pin bump with identical review files: says none changed"
+pin_case 0.25.0 0.25.1
+cp -R "$trees/0.25.0/.conductor/." "$trees/0.25.1/.conductor/"
+rm -f "$trees/0.25.1/.conductor/scripts/detect-x.sh"
+run_pin
+assert_exit 0
+case "$(pin_body)" in *"No review files changed in the base"*) ;; *) fail "empty diff not reported: $(pin_body)" ;; esac
+
+case_begin "pin bump over the file cap: 60 listed, the rest counted"
+pin_case 0.25.0 0.25.1
+for i in $(seq 1 61); do echo "n$i" > "$trees/0.25.1/.conductor/scripts/detect-n$i.sh"; done
+run_pin
+assert_exit 0
+body=$(pin_body)
+listed=$(printf '%s\n' "$body" | grep -c '^- .* `\.conductor/')
+# 62 changed files (61 new detect scripts + detect-x.sh + review-correctness.md = 63), 60 listed
+case "$body" in *"… and 3 more"*) ;; *) fail "no overflow line: $body" ;; esac
+[ "$listed" = 60 ] || fail "expected 60 listed files, got $listed"
+
+case_begin "base fetch failure names the failing version and the cause"
+pin_case 0.25.0 0.25.1
+rm -rf "$trees/0.25.0"
+run_pin
+assert_exit 0
+case "$(pin_body)" in *"conductor pipeline fetch 0.25.0"*) ;; *) fail "fetch reason lost: $(pin_body)" ;; esac
+case "$(pin_body)" in *"unknown error"*) fail "reason fell back to unknown error" ;; esac
+
+# git_shim MODE — a git on PATH that fails one call and runs the real git for the rest. The failing
+# `git merge-base` can't be had from a real repo: the earlier `git diff A...HEAD` needs a merge base too.
+#   merge-base  `git merge-base` fails
+#   commit      `git rev-parse --verify ... ^{commit}` (pin_at's rev check) fails
+git_shim() {
+  real_git=$(command -v git)
+  cat > "$stub/bin/git" <<SHIM
+#!/usr/bin/env bash
+case "$1:\$1" in
+  merge-base:merge-base) echo "fatal: shim says no merge base" >&2; exit 1 ;;
+  commit:rev-parse) case "\$*" in *'^{commit}'*) exit 1 ;; esac ;;
+esac
+exec "$real_git" "\$@"
+SHIM
+  chmod +x "$stub/bin/git"
+}
+
+case_begin "git merge-base fails: COMMENT with the fallback section and a stderr warning"
+pin_case 0.25.0 0.25.1
+git_shim merge-base
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"Couldn't compute what changed in the base (git merge-base failed: fatal: shim says no merge base)"*"by hand"*) ;; *) fail "no fallback section with the reason: $body" ;; esac
+case "$body" in *"Review files that changed"*) fail "file list despite the failure: $body" ;; esac
+assert_stderr_contains "Warning: couldn't compute what changed in the base pin (git merge-base failed"
+
+case_begin "pin_change_section fails (pin unreadable at a rev): COMMENT with the fallback section and a stderr warning"
+pin_case 0.25.0 0.25.1
+git_shim commit
+run_pin
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+body=$(pin_body)
+case "$body" in *"Couldn't compute what changed in the base (the pin could not be read at the merge base or at HEAD)"*) ;; *) fail "no fallback section with the reason: $body" ;; esac
+assert_stderr_contains "Warning: couldn't compute what changed in the base pin (the pin could not be read"
 
 finish
