@@ -2346,6 +2346,72 @@ mod tests {
         assert!(!body.contains("Closes #42"), "{body}");
     }
 
+    /// The `Smoked with ticket` line of the PR body a fallback ticket titled `title` produces.
+    fn smoked_line_for_title(title: &str) -> String {
+        let f = fixture();
+        let c = calls();
+        let t = SmokeTicket {
+            title: title.into(),
+            ..fallback_ticket()
+        };
+        run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        let published = c.published.borrow();
+        let body = published[0].body.clone();
+        body.lines()
+            .find(|l| l.starts_with("Smoked with ticket"))
+            .unwrap_or_else(|| panic!("no Smoked line in {body}"))
+            .to_string()
+    }
+
+    #[test]
+    fn a_title_with_backticks_is_fenced_longer_than_its_longest_run() {
+        for title in ["a `` b", "a ``` b", "`lead", "trail`", "``` ``"] {
+            let line = smoked_line_for_title(title);
+            let fence = "`".repeat(longest_backtick_run(title) + 1);
+            let expected = format!("({fence} {title} {fence})");
+            assert!(line.contains(&expected), "{title:?}: {line}");
+            // Nothing outside the span's own fences is as long as the fence.
+            assert!(
+                longest_backtick_run(&line.replace(&expected, "")) < fence.len(),
+                "{title:?}: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_loses_newlines_and_control_characters() {
+        let line = smoked_line_for_title("one\ntwo\r\n@someone\t\u{7}three\u{1b}[0m");
+        assert!(
+            line.contains("(` onetwo@someonethree[0m `)"),
+            "single line without controls: {line}"
+        );
+        assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
+    }
+
+    #[test]
+    fn is_repo_github_issue_needs_the_same_repo_and_a_github_source() {
+        let ticket = |repo_id: &str, source_type: &str| crate::tickets::Ticket {
+            id: "01T".into(),
+            repo_id: repo_id.into(),
+            source_type: source_type.into(),
+            source_id: "1".into(),
+            title: "t".into(),
+            body: String::new(),
+            state: "open".into(),
+            labels: String::new(),
+            assignee: None,
+            priority: None,
+            url: String::new(),
+            synced_at: String::new(),
+            raw_json: String::new(),
+            workflow: None,
+            agent_map: None,
+        };
+        assert!(is_repo_github_issue(&ticket("r1", "github"), "r1"));
+        assert!(!is_repo_github_issue(&ticket("r2", "github"), "r1"));
+        assert!(!is_repo_github_issue(&ticket("r1", "jira"), "r1"));
+    }
+
     #[test]
     fn a_given_ticket_is_not_passed_to_the_checker_or_named_as_a_fallback() {
         let f = fixture();
