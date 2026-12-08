@@ -138,6 +138,7 @@ workflow iterate-pr {
             review_rounds   = "{{hook_review_rounds}}"
             review_blocking = "{{hook_review_blocking}}"
             review_summary  = "{{hook_review_summary}}"
+            pr_created      = "{{hook_pr_created}}"
           }
         }
       }
@@ -216,6 +217,7 @@ workflow iterate-pr {
       review_rounds   = "{{hook_review_rounds}}"
       review_blocking = "{{hook_review_blocking}}"
       review_summary  = "{{hook_review_summary}}"
+      pr_created      = "{{hook_pr_created}}"
     }
   }
 }

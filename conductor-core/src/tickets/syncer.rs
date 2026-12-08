@@ -698,6 +698,21 @@ impl<'a> TicketSyncer<'a> {
             .map_err(ticket_not_found(ticket_id))
     }
 
+    /// The ticket `conductor pipeline bump` smokes `ticket-to-pr` and `quick-fix-pr` with when
+    /// no `--ticket` is given: one of the repo's tickets, open first, then the most recently
+    /// synced (ULID order breaks ties). `None` when the repo has no tickets.
+    pub fn smoke_ticket_for_repo(&self, repo_id: &str) -> Result<Option<Ticket>> {
+        use rusqlite::OptionalExtension;
+        let sql = format!(
+            "SELECT {TICKET_COLS_BARE} FROM tickets WHERE repo_id = :repo_id \
+             ORDER BY (state = 'open') DESC, synced_at DESC, id DESC LIMIT 1"
+        );
+        Ok(self
+            .conn
+            .query_row(&sql, named_params! { ":repo_id": repo_id }, map_ticket_row)
+            .optional()?)
+    }
+
     /// Fetch multiple tickets by their internal IDs in a single query.
     /// Unknown IDs are simply absent from the result. Returns an empty Vec when
     /// `ids` is empty (avoids a syntax-error `IN ()` clause).

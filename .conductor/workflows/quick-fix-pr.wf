@@ -89,6 +89,7 @@ workflow quick-fix-pr {
       review_rounds   = "{{hook_review_rounds}}"
       review_blocking = "{{hook_review_blocking}}"
       review_summary  = "{{hook_review_summary}}"
+      pr_created      = "{{hook_pr_created}}"
     }
   }
   script push-and-pr {
@@ -102,6 +103,8 @@ workflow quick-fix-pr {
     }
   }
 
+  // push-and-pr sets the pr_created marker when it opened a new PR (#3629); hook-context
+  // passes that on as the pr_created caller value ("true"/"false").
   unless push-and-pr.no_changes {
     // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
     // before the first review. Skipped when absent.
@@ -127,6 +130,7 @@ workflow quick-fix-pr {
         review_rounds   = "{{hook_review_rounds}}"
         review_blocking = "{{hook_review_blocking}}"
         review_summary  = "{{hook_review_summary}}"
+        pr_created      = "{{hook_pr_created}}"
       }
     }
 
@@ -218,6 +222,7 @@ workflow quick-fix-pr {
             review_rounds   = "{{hook_review_rounds}}"
             review_blocking = "{{hook_review_blocking}}"
             review_summary  = "{{hook_review_summary}}"
+            pr_created      = "{{hook_pr_created}}"
           }
         }
 
@@ -335,6 +340,7 @@ workflow quick-fix-pr {
         review_rounds   = "{{hook_review_rounds}}"
         review_blocking = "{{hook_review_blocking}}"
         review_summary  = "{{hook_review_summary}}"
+        pr_created      = "{{hook_pr_created}}"
       }
     }
   }

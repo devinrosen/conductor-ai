@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-verify-config.sh
+source "$(lib_path lib-verify-config.sh)"
 
 # Runs `cargo fmt --all` and commits only what rustfmt changed.
+#
+# Command mode (#3625): when .conductor/verify.toml has a [commands] table, runs each
+# `fix` command (bash -c, from the repo root) instead and commits the tracked files they
+# changed as "style: format". Without `fix` it formats nothing. A config error fails the
+# step (exit 0 under FMT_FIX_ALLOW_FAILURE, leaving verify to report it).
 #
 # Every step that runs before this script (implement, implement-ticket,
 # address-reviews, lint-fix-impl) commits its own work. Uncommitted changes to
@@ -17,9 +27,9 @@ set -euo pipefail
 # build or verify step. Those changes are committed on their own as
 # "chore(deps): update lockfiles" instead of failing the step.
 #
-# FMT_FIX_ALLOW_FAILURE=1: used before verify. If rustfmt can't format the code
-# (usually a parse error), leave it for verify to report instead of failing the
-# run. It does not relax the tracked-changes check.
+# FMT_FIX_ALLOW_FAILURE=1: used before verify. If rustfmt (or a fix command) can't
+# format the code (usually a parse error), leave it for verify to report instead of
+# failing the run. It does not relax the tracked-changes check.
 
 LOCKFILES=(Cargo.lock conductor-web/frontend/bun.lock)
 lock_excludes=()
@@ -30,7 +40,7 @@ done
 tracked=$(git status --porcelain --untracked-files=no -- . "${lock_excludes[@]}")
 if [ -n "${tracked}" ]; then
   {
-    echo "fmt-fix: tracked files have uncommitted changes before cargo fmt ran:"
+    echo "fmt-fix: tracked files have uncommitted changes before formatting ran:"
     echo "${tracked}" | sed 's/^/  /'
     echo "The previous step should have committed these, so it probably ended early."
     echo "Nothing was committed. Resume the run from that step, or commit or discard"
@@ -62,17 +72,47 @@ if [ -n "${untracked}" ]; then
   } >&2
 fi
 
-if ! cargo fmt --all; then
+# Loaded after the tracked-changes check, so FMT_FIX_ALLOW_FAILURE never skips it.
+if ! vc_load; then
+  echo "fmt-fix: ${VC_ERROR}" >&2
   if [ -n "${FMT_FIX_ALLOW_FAILURE:-}" ]; then
-    echo "cargo fmt failed (likely a parse error); leaving it to verify" >&2
+    echo "fmt-fix: the verify config is invalid; leaving it to verify" >&2
     exit 0
   fi
   exit 1
 fi
 
-# The tree was clean before rustfmt ran, so every change is rustfmt's. rustfmt
-# only rewrites tracked files, so stage those and nothing else.
+if vc_command_mode; then
+  if [ -z "${VC_CMD_FIX}" ]; then
+    echo "fmt-fix: no fix commands in verify.toml [commands]; nothing to format" >&2
+    exit 0
+  fi
+  while IFS= read -r cmd; do
+    [ -n "${cmd}" ] || continue
+    if ! bash -c "${cmd}" < /dev/null >&2; then
+      if [ -n "${FMT_FIX_ALLOW_FAILURE:-}" ]; then
+        echo "fmt-fix: \`${cmd}\` failed; leaving it to verify" >&2
+        exit 0
+      fi
+      echo "fmt-fix: \`${cmd}\` failed" >&2
+      exit 1
+    fi
+  done <<< "${VC_CMD_FIX}"
+  subject="style: format"
+else
+  if ! cargo fmt --all; then
+    if [ -n "${FMT_FIX_ALLOW_FAILURE:-}" ]; then
+      echo "cargo fmt failed (likely a parse error); leaving it to verify" >&2
+      exit 0
+    fi
+    exit 1
+  fi
+  subject="style: cargo fmt"
+fi
+
+# The tree was clean before formatting ran, so every change is the formatter's. Stage
+# only tracked files: untracked ones (listed in the warning above) are never committed.
 if ! git diff --quiet; then
   git add -u
-  git commit -m "style: cargo fmt"
+  git commit -m "${subject}"
 fi

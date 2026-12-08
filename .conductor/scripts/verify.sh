@@ -30,6 +30,18 @@
 # of each changed workflow and of each workflow that calls one, directly or through others. Anything else (.md,
 # frontend files) that no [path_crates] key maps skips the checks.
 #
+# Command mode (#3625): when verify.toml has a [commands] table, no cargo runs and the
+# repo needs no Cargo.toml. A changed file outside .conductor/ that isn't Markdown runs
+# the configured commands, each with bash -c from the repo root, as checks:
+#   build                (`build`; when it fails the test checks are skipped)
+#   test: <command>      (each `test` command)
+#   lint: <command>      (each `lint` command, run even after a failed build)
+# (names cut to 60 characters). A failing one reports `Command:` and its error-like lines
+# or log tail, and its signature entry is the check name. There is no flaky-test rerun
+# and no cargo fmt check; validate, the smokes, the script tests and the tripwire run as
+# in cargo mode, except that validate and the smokes don't wait on a build. VERIFY_CRATES
+# is ignored.
+#
 # The branch build must not migrate the real conductor database (#3469): the static
 # validate opens the database read-only and never migrates it (#3470), so it needs
 # no isolation, the smokes go through lib-branch-home.sh (a copy when this branch adds a migration), and a tripwire reads
@@ -189,6 +201,8 @@ if ! vc_load || ! vc_resolve_crates; then
   emit '["has_failures"]' "FAIL:${fail_details}" false
   exit 0
 fi
+cmd_mode=0
+vc_command_mode && cmd_mode=1
 while IFS= read -r name; do
   [ -n "${name}" ] && all_crates+=("${name}")
 done < <(vc_crate_names)
@@ -206,7 +220,10 @@ script_tests=0
 smoke_workflows=0
 smoke_unknown=0
 all_changed=""
-if [ -n "${VERIFY_CRATES:-}" ]; then
+# Command mode: whether the configured commands run (any change outside .conductor/ that
+# isn't Markdown, or an unknown diff).
+run_cmds=0
+if [ "${cmd_mode}" -eq 0 ] && [ -n "${VERIFY_CRATES:-}" ]; then
   read -ra crates <<< "${VERIFY_CRATES}"
 elif ! merge_base=$(git merge-base HEAD "origin/${base}" 2>/dev/null || git merge-base HEAD "${base}" 2>/dev/null); then
   echo "WARNING: could not find the merge base with ${base}; checking every crate" >&2
@@ -214,12 +231,14 @@ elif ! merge_base=$(git merge-base HEAD "origin/${base}" 2>/dev/null || git merg
   validate_pipeline=1
   script_tests=1
   smoke_unknown=1
+  run_cmds=1
 elif ! changed=$(git diff --name-only "${merge_base}") || ! untracked=$(git ls-files --others --exclude-standard); then
   echo "WARNING: git could not list the changed files; checking every crate" >&2
   crates=(${all_crates[@]+"${all_crates[@]}"})
   validate_pipeline=1
   script_tests=1
   smoke_unknown=1
+  run_cmds=1
 else
   all_changed=$(printf '%s\n%s\n' "${changed}" "${untracked}")
   rust_files=$(printf '%s\n' "${all_changed}" | grep -E '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$' || true)
@@ -232,6 +251,15 @@ else
   if printf '%s\n' "${all_changed}" | grep -qE '^\.conductor/(scripts|tests)/'; then
     script_tests=1
   fi
+  if [ "${cmd_mode}" -eq 1 ]; then
+    if printf '%s\n' "${all_changed}" | grep -v -E '^\.conductor/|\.md$' | grep -q .; then
+      run_cmds=1
+    fi
+    if [ "${run_cmds}" -eq 0 ] && [ "${validate_pipeline}" -eq 0 ]; then
+      emit '[]' "PASS: no code or pipeline changes; checks skipped." true
+      exit 0
+    fi
+  fi
   # [path_crates] (#3607): a changed file under a mapped path selects the listed crates.
   path_crate_hits=""
   if [ -n "${VC_PATH_CRATES}" ]; then
@@ -242,7 +270,9 @@ $(vc_path_crates_of "${f}")"
     done <<< "${all_changed}"
     path_crate_hits=$(printf '%s\n' "${path_crate_hits}" | sed '/^$/d' | sort -u)
   fi
-  if [ -z "${rust_files}" ] && [ "${validate_pipeline}" -eq 0 ] && [ -z "${path_crate_hits}" ]; then
+  if [ "${cmd_mode}" -eq 1 ]; then
+    : # command mode: no crates
+  elif [ -z "${rust_files}" ] && [ "${validate_pipeline}" -eq 0 ] && [ -z "${path_crate_hits}" ]; then
     emit '[]' "PASS: no Rust or pipeline changes; checks skipped." true
     exit 0
   fi
@@ -322,21 +352,72 @@ changed_tests() {
   done <<< "${all_changed}" | sort -u
 }
 
-# --- cargo build -------------------------------------------------------------
-# The other checks would only repeat a build failure, so they're skipped then.
+# cmd_errors LOG — the first error-like lines of a configured command's log, else its tail.
+cmd_errors() {
+  local out
+  out=$(grep -iE '(^|[^a-z])(error|fail(ed|ure)?)[: ]' "$1" | head -n 40)
+  [ -n "${out}" ] || out=$(tail -n 30 "$1")
+  printf '%s' "${out}"
+}
+
+# run_cmd_check NAME COMMAND — run a configured command (#3625) with bash -c and record
+# it as check NAME; a failure's signature entry is NAME alone. Returns its exit status.
+cmd_log_n=0
+run_cmd_check() {
+  local name="$1" cmd="$2" log status=0
+  cmd_log_n=$((cmd_log_n + 1))
+  log="${logs}/cmd-${cmd_log_n}.log"
+  bash -c "${cmd}" > "${log}" 2>&1 < /dev/null || status=$?
+  if [ "${status}" -eq 0 ]; then
+    record "${name}" pass "ok"
+  else
+    record "${name}" fail "exited ${status}" "Command: ${cmd}
+$(cmd_errors "${log}")"
+  fi
+  return "${status}"
+}
+
+# --- configured commands (command mode, #3625) ---------------------------------
+# build first; a failed build skips the tests, which would only repeat it. lint doesn't
+# depend on the build, so it always runs.
 build_ok=0
-if cargo build > "${logs}/build.log" 2>&1; then
+if [ "${cmd_mode}" -eq 1 ]; then
   build_ok=1
-  record "cargo build" pass "ok"
-else
-  record "cargo build" fail "build failed" "$(first_errors "${logs}/build.log")" "$(error_sig "${logs}/build.log")"
-  for crate in ${crates[@]+"${crates[@]}"}; do
-    record "cargo nextest -p ${crate}" skipped "not run: cargo build failed"
-    record "cargo clippy -p ${crate}" skipped "not run: cargo build failed"
-  done
+  if [ "${run_cmds}" -eq 1 ]; then
+    if [ -n "${VC_CMD_BUILD}" ] && ! run_cmd_check "build" "${VC_CMD_BUILD}"; then
+      build_ok=0
+    fi
+    while IFS="${_VC_TAB}" read -r name cmd; do
+      [ -n "${name}" ] || continue
+      if [ "${build_ok}" -eq 1 ]; then
+        run_cmd_check "${name}" "${cmd}" || true
+      else
+        record "${name}" skipped "not run: build failed"
+      fi
+    done < <(vc_cmd_checks test)
+    while IFS="${_VC_TAB}" read -r name cmd; do
+      [ -n "${name}" ] || continue
+      run_cmd_check "${name}" "${cmd}" || true
+    done < <(vc_cmd_checks lint)
+  fi
 fi
 
-if [ "${failed}" -eq 0 ]; then
+# --- cargo build -------------------------------------------------------------
+# The other checks would only repeat a build failure, so they're skipped then.
+if [ "${cmd_mode}" -eq 0 ]; then
+  if cargo build > "${logs}/build.log" 2>&1; then
+    build_ok=1
+    record "cargo build" pass "ok"
+  else
+    record "cargo build" fail "build failed" "$(first_errors "${logs}/build.log")" "$(error_sig "${logs}/build.log")"
+    for crate in ${crates[@]+"${crates[@]}"}; do
+      record "cargo nextest -p ${crate}" skipped "not run: cargo build failed"
+      record "cargo clippy -p ${crate}" skipped "not run: cargo build failed"
+    done
+  fi
+fi
+
+if [ "${cmd_mode}" -eq 0 ] && [ "${failed}" -eq 0 ]; then
   # --- cargo nextest, per crate ----------------------------------------------
   nextest_passed=""
   for crate in ${crates[@]+"${crates[@]}"}; do
@@ -477,8 +558,9 @@ fi
 # installed conductor migrated it) makes the read-only open fail with a schema error
 # unrelated to the change. That error has no FAIL/✗ line, so the detail below falls
 # back to the log's tail; the fix is to rebuild from a branch with that migration.
+# In command mode the build is the repo's app, not conductor, so validate doesn't wait on it.
 if [ "${validate_pipeline}" -eq 1 ]; then
-  if [ "${build_ok}" -eq 0 ]; then
+  if [ "${cmd_mode}" -eq 0 ] && [ "${build_ok}" -eq 0 ]; then
     record "conductor workflow validate" skipped "not run: cargo build failed"
   elif "${conductor_cmd[@]}" workflow validate --all ${VC_TEMPLATES:+--templates} --path . > "${logs}/validate.log" 2>&1; then
     record "conductor workflow validate" pass "$(tail -n 1 "${logs}/validate.log")"
@@ -495,7 +577,7 @@ fi
 if [ "${smoke_workflows}" -eq 1 ] || { [ "${smoke_unknown}" -eq 1 ] && [ "${validate_pipeline}" -eq 1 ]; }; then
   if [ "${smoke_workflows}" -eq 0 ]; then
     record "workflow smokes" skipped "not run: could not list the changed files"
-  elif [ "${build_ok}" -eq 0 ]; then
+  elif [ "${cmd_mode}" -eq 0 ] && [ "${build_ok}" -eq 0 ]; then
     record "workflow smokes" skipped "not run: cargo build failed"
   elif [ "$(printf '%s' "${checks_json}" | jq -r '[.[] | select(.name == "conductor workflow validate") | .status][0]')" != "pass" ]; then
     record "workflow smokes" skipped "not run: conductor workflow validate failed"
@@ -539,11 +621,14 @@ fi
 
 # --- cargo fmt -----------------------------------------------------------------
 # fmt-fix runs just before verify, so a failure here means rustfmt itself
-# couldn't format the code, usually a parse error.
-if cargo fmt --all --check -- --color never > "${logs}/fmt.log" 2>&1; then
-  record "cargo fmt" pass "ok"
-else
-  record "cargo fmt" fail "cargo fmt --all --check failed after fmt-fix (rustfmt couldn't format the code, usually a parse error)" "$(head -n 30 "${logs}/fmt.log")"
+# couldn't format the code, usually a parse error. Command mode's lint commands cover
+# formatting instead.
+if [ "${cmd_mode}" -eq 0 ]; then
+  if cargo fmt --all --check -- --color never > "${logs}/fmt.log" 2>&1; then
+    record "cargo fmt" pass "ok"
+  else
+    record "cargo fmt" fail "cargo fmt --all --check failed after fmt-fix (rustfmt couldn't format the code, usually a parse error)" "$(head -n 30 "${logs}/fmt.log")"
+  fi
 fi
 
 # --- schema tripwire -----------------------------------------------------------
@@ -559,7 +644,7 @@ if [ -n "${schema_before}" ]; then
 fi
 
 if [ "${failed}" -eq 0 ]; then
-  emit '[]' "PASS: ${pass_names}." true
+  emit '[]' "PASS: ${pass_names:-no checks ran}." true
 else
   context="FAIL:${fail_details}"
   context="${context:0:${max_context}}"

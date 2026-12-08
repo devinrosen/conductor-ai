@@ -1078,6 +1078,11 @@ pub enum PipelineCommands {
         /// installed version's tag, vX.Y.Z)
         #[arg(long)]
         base: Option<String>,
+        /// Released base version X.Y.Z to compare the base's own copies with: overrides
+        /// whose base copy changed since then are marked and listed first, with the base's
+        /// diff (fetched like a pin)
+        #[arg(long)]
+        since: Option<String>,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -1107,16 +1112,20 @@ pub enum PipelineCommands {
     /// every repo file identical to it, and every unchanged copy of the old base (listed
     /// separately; --keep-stale keeps those as overrides marked stale). A deleted path
     /// named under .github/ is reported as a warning. Overrides that remain are listed with
-    /// their line counts and never deleted. It then
+    /// their line counts and never deleted; those whose base copy changed between the old
+    /// pin and the new one are marked "base changed since your pin" and listed first, with
+    /// the base's diff. It then
     /// runs `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr,
     /// review-pr, quick-fix-pr and verify-and-merge. Any failure stops before the commit,
     /// push and PR, leaving the changes in the worktree. Otherwise it commits .conductor/,
     /// pushes and opens a PR listing the deleted files, the overrides kept, the checks
     /// and `## Smokes`, and the release notes of every version skipped.
     ///
-    /// A smoke whose required input has no value (ticket-to-pr and quick-fix-pr need
-    /// --ticket) is skipped, not failed. --dry-run only prints what would be deleted and
-    /// kept, without a worktree or any check.
+    /// Without --ticket, the smokes of ticket-to-pr and quick-fix-pr use the repo's most
+    /// recent known ticket (open first), without linking or closing it; a repo with no
+    /// known tickets skips them. A smoke whose required input has no value is skipped, not
+    /// failed. --dry-run only prints what would be deleted and kept, without a worktree or
+    /// any check.
     ///
     /// Exit status: 0 when the PR was opened (or --dry-run), 1 on an error or a failed check.
     Bump {
@@ -1126,7 +1135,8 @@ pub enum PipelineCommands {
         #[arg(long)]
         repo: Option<String>,
         /// Conductor ticket ID: links the worktree, so the smokes find their ticket, and
-        /// adds its number to the PR title and a Closes line (GitHub issues of the repo)
+        /// adds its number to the PR title and a Closes line (GitHub issues of the repo).
+        /// Without it the smokes use the repo's most recent known ticket
         #[arg(long)]
         ticket: Option<String>,
         /// Branch the worktree starts from and the PR targets (default: the repo's default)

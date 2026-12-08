@@ -16,7 +16,7 @@ pub use base::{
 };
 pub use bump::{
     bump_in_worktree, run_bump, BumpDeps, BumpOptions, BumpReport, CheckResults, CheckStatus,
-    ReleaseInfo, SmokeOutcome, ValidateOutcome, SMOKE_WORKFLOWS,
+    ReleaseInfo, SmokeOutcome, SmokeTicket, ValidateOutcome, NO_TICKETS_NOTE, SMOKE_WORKFLOWS,
 };
 pub use models::{
     active_model_overrides, agent_model_override, model_override_warnings, model_overrides,
@@ -89,7 +89,7 @@ impl BaseSource {
 }
 
 /// A file present on both sides with different content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Override {
     pub path: String,
     /// Lines added going from the reference to the repo's copy.
@@ -98,6 +98,16 @@ pub struct Override {
     pub removed: usize,
     /// Non-UTF-8 content: no line counts.
     pub binary: bool,
+    /// The base's own copy of this file changed between an earlier base (a bump's old pin,
+    /// or drift's `--since`) and the reference: the override may be missing the base's
+    /// change. A file the earlier base didn't have counts as changed. See
+    /// [`mark_base_changes`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_changed: bool,
+    /// The base's change, earlier base to reference, as a capped unified diff. `None` when
+    /// not marked, or when either copy is binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_diff: Option<String>,
 }
 
 impl Override {
@@ -129,6 +139,11 @@ pub struct DriftReport {
     /// intended, so it never counts as drift.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_overrides: Vec<ModelOverride>,
+    /// The released base version the overrides' base copies were compared with
+    /// (`--since`): overrides whose base copy changed since it are marked `base_changed`
+    /// and listed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
 }
 
 impl DriftReport {
@@ -160,6 +175,7 @@ impl DriftReport {
             repo_only,
             drift: false,
             model_overrides: Vec::new(),
+            since: None,
         };
         report.drift = report.has_drift();
         report
@@ -407,15 +423,104 @@ fn diff_stat(path: &str, base: &[u8], mine: &[u8]) -> Override {
                 added,
                 removed,
                 binary: false,
+                ..Default::default()
             }
         }
         _ => Override {
             path: path.to_string(),
-            added: 0,
-            removed: 0,
             binary: true,
+            ..Default::default()
         },
     }
+}
+
+/// Most lines of one base diff kept in [`Override::base_diff`].
+pub const MAX_BASE_DIFF_LINES: usize = 80;
+/// Most characters of one base diff kept in [`Override::base_diff`].
+pub const MAX_BASE_DIFF_CHARS: usize = 4000;
+
+/// Mark each override whose base copy changed between `old_tree` (the base at `from`) and
+/// `new_tree` (the reference, at `to`): its bytes differ, or `old_tree` lacks the path (the
+/// base added the file since `from`). A marked override gets the base's diff, capped (see
+/// [`base_diff`]). An override whose path `new_tree` lacks is left alone.
+pub fn mark_base_changes(
+    overrides: &mut [Override],
+    old_tree: &FileTree,
+    new_tree: &FileTree,
+    from: &str,
+    to: &str,
+) {
+    for o in overrides.iter_mut() {
+        let Some(new) = new_tree.get(&o.path) else {
+            continue;
+        };
+        let old = old_tree.get(&o.path);
+        if old == Some(new) {
+            continue;
+        }
+        o.base_changed = true;
+        o.base_diff = base_diff(&o.path, old.map(Vec::as_slice), new, from, to);
+    }
+}
+
+/// Sort overrides with the base-changed ones first, each group by path.
+pub fn sort_base_changed_first(overrides: &mut [Override]) {
+    overrides.sort_by(|a, b| (!a.base_changed, &a.path).cmp(&(!b.base_changed, &b.path)));
+}
+
+/// The unified diff (3 lines of context) of the base's copy of `path` from `old` (at `from`;
+/// `None` when that base didn't have the file) to `new` (at `to`), capped at
+/// [`MAX_BASE_DIFF_LINES`] lines and [`MAX_BASE_DIFF_CHARS`] characters, whichever comes
+/// first; a cut diff ends with a line saying how many lines were left out. A file new in the
+/// base starts with a line saying so and diffs against empty. `None` when either side is
+/// not UTF-8.
+pub fn base_diff(
+    path: &str,
+    old: Option<&[u8]>,
+    new: &[u8],
+    from: &str,
+    to: &str,
+) -> Option<String> {
+    let old_text = match old {
+        Some(bytes) => std::str::from_utf8(bytes).ok()?,
+        None => "",
+    };
+    let new_text = std::str::from_utf8(new).ok()?;
+    let old_label = if old.is_some() {
+        format!("base {from}/{path}")
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_label = format!("base {to}/{path}");
+    let diff = similar::TextDiff::from_lines(old_text, new_text);
+    let full = diff
+        .unified_diff()
+        .context_radius(3)
+        .header(&old_label, &new_label)
+        .to_string();
+
+    let mut out = String::new();
+    if old.is_none() {
+        out.push_str(&format!("# new in the base since {from}\n"));
+    }
+    let lines: Vec<&str> = full.lines().collect();
+    let mut chars = out.chars().count();
+    let mut kept = 0;
+    for line in &lines {
+        let len = line.chars().count() + 1;
+        if kept >= MAX_BASE_DIFF_LINES || chars + len > MAX_BASE_DIFF_CHARS {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        chars += len;
+        kept += 1;
+    }
+    let cut = lines.len() - kept;
+    if cut > 0 {
+        out.push_str(&format!("… {cut} more line(s) not shown\n"));
+    }
+    Some(out)
 }
 
 /// A registered repo whose remote is conductor-ai, if any.
@@ -503,25 +608,47 @@ pub const BASE_URL_ENV: &str = "CONDUCTOR_PIPELINE_BASE_URL";
 /// the pipeline-base cache on first use); the installed conductor's tag. Owns the
 /// source-checkout lookup, the cache dirs and the URL overrides, so every consumer (CLI,
 /// MCP) resolves them the same way. `conn` is optional: without it no registered checkout
-/// is used and the cached clone is read.
+/// is used and the cached clone is read. With `since` (a released base version, fetched
+/// like a pin), overrides whose base copy changed between it and the reference are marked
+/// (see [`mark_base_changes`]) and listed first.
 pub fn drift_for_repo(
     conn: Option<&Connection>,
     config: &Config,
     repo_root: &Path,
     base: Option<&str>,
+    since: Option<&str>,
 ) -> Result<DriftReport> {
-    drift_for_repo_with(conn, config, repo_root, base, &http_download)
+    drift_for_repo_with(conn, config, repo_root, base, since, &http_download)
 }
 
-/// [`drift_for_repo`] with an injectable downloader for the pinned base's release assets.
+/// [`drift_for_repo`] with an injectable downloader for the pinned base's and the `since`
+/// base's release assets.
 pub fn drift_for_repo_with(
     conn: Option<&Connection>,
     config: &Config,
     repo_root: &Path,
     base: Option<&str>,
+    since: Option<&str>,
     download: base::Downloader<'_>,
 ) -> Result<DriftReport> {
-    let mut report = drift_files_for_repo(conn, config, repo_root, base, download)?;
+    if let Some(since) = since {
+        validate_version(since)?;
+    }
+    let (mut report, reference) = drift_files_for_repo(conn, config, repo_root, base, download)?;
+    if let Some(since) = since {
+        let earlier = fetch_base(
+            &base_cache_root(),
+            since,
+            &default_release_url(),
+            false,
+            download,
+        )?;
+        let earlier_tree = read_repo_tree(&earlier.path)?;
+        let to = report.base_ref.clone();
+        mark_base_changes(&mut report.overrides, &earlier_tree, &reference, since, &to);
+        sort_base_changed_first(&mut report.overrides);
+        report.since = Some(since.to_string());
+    }
     report.model_overrides = repo_model_overrides(conn, config, repo_root)?;
     Ok(report)
 }
@@ -544,14 +671,15 @@ fn repo_model_overrides(
     ))
 }
 
-/// [`drift_for_repo_with`] without the model overrides.
+/// [`drift_for_repo_with`] without the model overrides or the `since` marks. Also returns
+/// the reference tree.
 fn drift_files_for_repo(
     conn: Option<&Connection>,
     config: &Config,
     repo_root: &Path,
     base: Option<&str>,
     download: base::Downloader<'_>,
-) -> Result<DriftReport> {
+) -> Result<(DriftReport, FileTree)> {
     if base.is_none() {
         // An invalid pipeline.toml is an error, never a silent fallback.
         if let Some(fetched) = ensure_base(
@@ -560,7 +688,7 @@ fn drift_files_for_repo(
             &default_release_url(),
             download,
         )? {
-            return drift_against_base(repo_root, &fetched);
+            return drift_against_base_tree(repo_root, &fetched);
         }
     }
     let source_checkout = match conn {
@@ -569,7 +697,7 @@ fn drift_files_for_repo(
     };
     let base_ref = base.map(str::to_string).unwrap_or_else(default_base_ref);
     let clone_url = std::env::var(BASE_URL_ENV).unwrap_or_else(|_| BASE_CLONE_URL.to_string());
-    drift(
+    drift_tree(
         repo_root,
         &base_ref,
         source_checkout.as_deref(),
@@ -580,17 +708,26 @@ fn drift_files_for_repo(
 
 /// Compare `repo_root`'s pipeline files with a fetched pipeline base.
 pub fn drift_against_base(repo_root: &Path, fetched: &FetchedBase) -> Result<DriftReport> {
+    drift_against_base_tree(repo_root, fetched).map(|(report, _)| report)
+}
+
+/// [`drift_against_base`], also returning the base's tree.
+fn drift_against_base_tree(
+    repo_root: &Path,
+    fetched: &FetchedBase,
+) -> Result<(DriftReport, FileTree)> {
     let repo_tree = read_repo_tree(repo_root)?;
     let base_tree = read_repo_tree(&fetched.path)?;
-    let (unchanged, overrides, missing, repo_only) = compare(&base_tree, &repo_tree);
-    Ok(DriftReport::from_comparison(
+    let comparison = compare(&base_tree, &repo_tree);
+    let report = DriftReport::from_comparison(
         repo_root,
         fetched.version.clone(),
         fetched.commit.clone(),
         BaseSource::Pinned,
         Some(fetched.sha256.clone()),
-        (unchanged, overrides, missing, repo_only),
-    ))
+        comparison,
+    );
+    Ok((report, base_tree))
 }
 
 /// Compare `repo_root`'s pipeline files with conductor-ai's at `base_ref`.
@@ -601,18 +738,30 @@ pub fn drift(
     cache_dir: &Path,
     clone_url: &str,
 ) -> Result<DriftReport> {
+    drift_tree(repo_root, base_ref, source_checkout, cache_dir, clone_url).map(|(r, _)| r)
+}
+
+/// [`drift`], also returning the reference tree.
+fn drift_tree(
+    repo_root: &Path,
+    base_ref: &str,
+    source_checkout: Option<&Path>,
+    cache_dir: &Path,
+    clone_url: &str,
+) -> Result<(DriftReport, FileTree)> {
     let repo_tree = read_repo_tree(repo_root)?;
     let (git_dir, source) = resolve_base_source(source_checkout, base_ref, cache_dir, clone_url)?;
     let (commit, ref_tree) = read_ref_tree(&git_dir, base_ref)?;
-    let (unchanged, overrides, missing, repo_only) = compare(&ref_tree, &repo_tree);
-    Ok(DriftReport::from_comparison(
+    let comparison = compare(&ref_tree, &repo_tree);
+    let report = DriftReport::from_comparison(
         repo_root,
         base_ref.to_string(),
         commit,
         source,
         None,
-        (unchanged, overrides, missing, repo_only),
-    ))
+        comparison,
+    );
+    Ok((report, ref_tree))
 }
 
 #[cfg(test)]
@@ -679,13 +828,15 @@ mod tests {
                     path: "b".into(),
                     added: 2,
                     removed: 1,
-                    binary: false
+                    binary: false,
+                    ..Default::default()
                 },
                 Override {
                     path: "d".into(),
                     added: 0,
                     removed: 0,
-                    binary: true
+                    binary: true,
+                    ..Default::default()
                 },
             ]
         );
@@ -887,7 +1038,7 @@ mod tests {
         );
         let never = |_: &str| -> Result<Vec<u8>> { panic!("network used") };
         let report =
-            drift_for_repo_with(None, &Config::default(), repo.path(), None, &never).unwrap();
+            drift_for_repo_with(None, &Config::default(), repo.path(), None, None, &never).unwrap();
         assert_eq!(report.base_source, BaseSource::Pinned);
         assert!(!report.drift, "{report:?}");
         assert_eq!(
@@ -913,7 +1064,7 @@ mod tests {
         let never = |_: &str| -> Result<Vec<u8>> { panic!("network used") };
         let config = Config::default();
         // With no --base the invalid pin is reported.
-        let err = drift_for_repo_with(None, &config, repo.path(), None, &never)
+        let err = drift_for_repo_with(None, &config, repo.path(), None, None, &never)
             .unwrap_err()
             .to_string();
         assert!(
@@ -923,10 +1074,240 @@ mod tests {
         // With --base the pin is not consulted: the git path runs (and fails on this ref).
         let url = base.path().to_string_lossy().into_owned();
         std::env::set_var(BASE_URL_ENV, &url);
-        let err = drift_for_repo_with(None, &config, repo.path(), Some("v0.0.0-nope"), &never)
-            .unwrap_err()
-            .to_string();
+        let err = drift_for_repo_with(
+            None,
+            &config,
+            repo.path(),
+            Some("v0.0.0-nope"),
+            None,
+            &never,
+        )
+        .unwrap_err()
+        .to_string();
         std::env::remove_var(BASE_URL_ENV);
         assert!(err.contains("v0.0.0-nope"), "{err}");
+    }
+
+    fn marked(overrides: &[Override]) -> Vec<(&str, bool)> {
+        overrides
+            .iter()
+            .map(|o| (o.path.as_str(), o.base_changed))
+            .collect()
+    }
+
+    fn overrides_for(paths: &[&str]) -> Vec<Override> {
+        paths
+            .iter()
+            .map(|p| Override {
+                path: p.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mark_base_changes_compares_two_base_trees() {
+        let old = tree(&[
+            (
+                "scripts/changed.sh",
+                b"a
+b
+c
+",
+            ),
+            (
+                "scripts/same.sh",
+                b"same
+",
+            ),
+            ("prompts/bin.bin", &[0, 159, 146, 150]),
+        ]);
+        let new = tree(&[
+            (
+                "scripts/changed.sh",
+                b"a
+B
+c
+",
+            ),
+            (
+                "scripts/same.sh",
+                b"same
+",
+            ),
+            (
+                "scripts/added.sh",
+                b"new
+",
+            ),
+            ("prompts/bin.bin", &[0, 159, 146, 151]),
+        ]);
+        let mut overrides = overrides_for(&[
+            "prompts/bin.bin",
+            "scripts/added.sh",
+            "scripts/changed.sh",
+            "scripts/not-in-base.sh",
+            "scripts/same.sh",
+        ]);
+        mark_base_changes(&mut overrides, &old, &new, "0.25.0", "0.26.0");
+        assert_eq!(
+            marked(&overrides),
+            [
+                ("prompts/bin.bin", true),
+                ("scripts/added.sh", true),
+                ("scripts/changed.sh", true),
+                ("scripts/not-in-base.sh", false),
+                ("scripts/same.sh", false),
+            ]
+        );
+        // Binary content: marked, no diff.
+        assert_eq!(overrides[0].base_diff, None);
+        // New in the base: says so and diffs against empty.
+        let added = overrides[1].base_diff.as_deref().unwrap();
+        assert!(
+            added.starts_with("# new in the base since 0.25.0\n"),
+            "{added}"
+        );
+        assert!(added.contains("--- /dev/null\n"), "{added}");
+        assert!(
+            added.contains("+++ base 0.26.0/scripts/added.sh\n"),
+            "{added}"
+        );
+        assert!(added.contains("\n+new\n"), "{added}");
+        // Changed: the base's own change, old to new.
+        let changed = overrides[2].base_diff.as_deref().unwrap();
+        assert!(
+            changed.starts_with(
+                "--- base 0.25.0/scripts/changed.sh\n+++ base 0.26.0/scripts/changed.sh\n"
+            ),
+            "{changed}"
+        );
+        assert!(changed.contains("\n-b\n+B\n"), "{changed}");
+        // Unmarked ones carry nothing.
+        assert_eq!(overrides[3].base_diff, None);
+        assert_eq!(overrides[4].base_diff, None);
+
+        // An unmarked override serializes without the new fields.
+        let json = serde_json::to_value(&overrides[4]).unwrap();
+        assert!(json.get("base_changed").is_none(), "{json}");
+        assert!(json.get("base_diff").is_none(), "{json}");
+        let json = serde_json::to_value(&overrides[2]).unwrap();
+        assert_eq!(json["base_changed"], true);
+
+        sort_base_changed_first(&mut overrides);
+        assert_eq!(
+            marked(&overrides),
+            [
+                ("prompts/bin.bin", true),
+                ("scripts/added.sh", true),
+                ("scripts/changed.sh", true),
+                ("scripts/not-in-base.sh", false),
+                ("scripts/same.sh", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_base_diff_is_cut_with_a_note() {
+        let old: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let new: String = (0..200).map(|i| format!("LINE {i}\n")).collect();
+        let diff = base_diff(
+            "scripts/x.sh",
+            Some(old.as_bytes()),
+            new.as_bytes(),
+            "1.0.0",
+            "1.1.0",
+        )
+        .unwrap();
+        let lines: Vec<&str> = diff.lines().collect();
+        assert_eq!(lines.len(), MAX_BASE_DIFF_LINES + 1, "{diff}");
+        assert!(diff.chars().count() <= MAX_BASE_DIFF_CHARS + 40, "{diff}");
+        // 2 header lines, 1 hunk header, 400 changed lines.
+        let total = 403;
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("… {} more line(s) not shown", total - MAX_BASE_DIFF_LINES)
+        );
+
+        // The character cap cuts long lines first.
+        let old = format!("{}\n", "a".repeat(3000));
+        let new = format!("{}\n", "b".repeat(3000));
+        let diff = base_diff(
+            "scripts/x.sh",
+            Some(old.as_bytes()),
+            new.as_bytes(),
+            "1.0.0",
+            "1.1.0",
+        )
+        .unwrap();
+        assert!(
+            diff.chars().count() <= MAX_BASE_DIFF_CHARS + 40,
+            "{}",
+            diff.len()
+        );
+        assert!(diff.ends_with("… 1 more line(s) not shown\n"), "{diff}");
+
+        // A short diff is whole.
+        let diff = base_diff("scripts/x.sh", Some(b"a\n"), b"b\n", "1.0.0", "1.1.0").unwrap();
+        assert!(!diff.contains("not shown"), "{diff}");
+    }
+
+    #[test]
+    fn drift_since_marks_overrides_whose_base_copy_changed() {
+        let (since, pinned) = ("8.7.1", "8.7.2");
+        resolve::install_fixture_base(
+            &base_cache_root(),
+            since,
+            &[
+                ("scripts/changed.sh", "echo old\n"),
+                ("scripts/same.sh", "echo same\n"),
+            ],
+        );
+        resolve::install_fixture_base(
+            &base_cache_root(),
+            pinned,
+            &[
+                ("scripts/changed.sh", "echo new\n"),
+                ("scripts/same.sh", "echo same\n"),
+            ],
+        );
+        let repo = tempfile::tempdir().unwrap();
+        write_fixture(
+            repo.path(),
+            ".conductor/pipeline.toml",
+            format!("base = \"{pinned}\"\n"),
+        );
+        write_fixture(repo.path(), ".conductor/scripts/changed.sh", "mine\n");
+        write_fixture(repo.path(), ".conductor/scripts/same.sh", "mine too\n");
+        let never = |_: &str| -> Result<Vec<u8>> { panic!("network used") };
+        let config = Config::default();
+
+        // Without --since nothing is marked.
+        let plain = drift_for_repo_with(None, &config, repo.path(), None, None, &never).unwrap();
+        assert_eq!(plain.since, None);
+        assert!(plain.overrides.iter().all(|o| !o.base_changed));
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("since").is_none(), "{json}");
+
+        let report =
+            drift_for_repo_with(None, &config, repo.path(), None, Some(since), &never).unwrap();
+        assert_eq!(report.since.as_deref(), Some(since));
+        assert_eq!(
+            marked(&report.overrides),
+            [("scripts/changed.sh", true), ("scripts/same.sh", false)]
+        );
+        let diff = report.overrides[0].base_diff.as_deref().unwrap();
+        assert!(diff.contains("-echo old\n+echo new\n"), "{diff}");
+        assert!(
+            diff.contains(&format!("+++ base {pinned}/scripts/changed.sh")),
+            "{diff}"
+        );
+        assert!(report.drift);
+
+        // An invalid version is refused before anything is read.
+        let err = drift_for_repo_with(None, &config, repo.path(), None, Some("nope"), &never)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nope"), "{err}");
     }
 }

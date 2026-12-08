@@ -83,6 +83,13 @@ overrides the download location.
 `conductor pipeline drift` compares with the pinned base by default (`--base <ref>` still
 compares with a git ref). Pinning a version before its release exists fails with a 404 message.
 
+`conductor pipeline drift --since <X.Y.Z>` (MCP `since`) also fetches that released base and
+marks each override whose base copy changed between it and the reference ("base changed since
+X.Y.Z", `base_changed: true` in the JSON), with the base's diff (capped at 80 lines or 4,000
+characters) in `base_diff`, and lists those first. A file the base added since X.Y.Z counts as
+changed. The marks don't change the exit code. Use it after a bump with the old pin, to see
+which overrides may be missing a base fix.
+
 The checksum comes from the same release as the tarball, so it guards against corrupt or
 mismatched downloads, not against a compromised release. The trust root is GitHub's TLS and
 the `v*` tag ruleset.
@@ -266,7 +273,7 @@ validate` lists an unfilled hook as info.
 | `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
 | `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
-| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number` and `pr_url` |
+| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
 | `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
@@ -282,6 +289,11 @@ an optional hook call, so a repo with only `pipeline.toml` can run them all.
 exists, before any review, in `ticket-to-pr` and `quick-fix-pr` (post the PR link to a tracker,
 screenshots). `hook-after-pr` runs at the end of `ticket-to-pr` only, after `iterate-pr` and any
 auto-merge, possibly hours later; `quick-fix-pr` has no `hook-after-pr`.
+`pr_created` lets a `hook-after-pr-opened` act only on a new PR, for example to stamp the PR body
+once: it is `true` when this run's `push-and-pr` created the PR and `false` when the PR was
+already open (a resumed run that re-runs `push-and-pr` after the PR exists reports `false`). In a
+workflow override, `push-and-pr`'s `pr_created` marker gives the same answer to
+`if push-and-pr.pr_created`.
 
 **`hook-after-iterate`** runs every time `iterate-pr` runs, including a hand-run `iterate-pr` and
 the second `iterate-pr` in `ticket-to-pr`'s `auto_merge` path, so it can run twice in one
@@ -334,6 +346,7 @@ HEAD, and the call passes the same fixed set of values as inputs:
 | `review_rounds` | the number of `review-aggregator` results, reused reviews included | same |
 | `review_blocking` | that aggregator's number of `blocking_findings` | same |
 | `review_summary` | that aggregator's one-line `summary` | same |
+| `pr_created` | `true` when this run's last `push-and-pr` created the PR (its `pr_created` marker), `false` when it found the PR already open or had no changes (#3629) | no `push-and-pr` in this workflow's contexts (`iterate-pr`, and `hook-before-push` in `ticket-to-pr` and `quick-fix-pr`) |
 
 - Every value is always passed, as a string, and `""` when it isn't known; a hook never gets a
   literal `{{name}}` in a real run. A hook declares the ones it reads with `default = ""`, so a
@@ -347,7 +360,9 @@ HEAD, and the call passes the same fixed set of values as inputs:
 - `review_summary` is the aggregator's one-line summary, not the findings; those stay in the PR
   review. To pass more (the `blocking_findings`, `reviewed_by` of the `review-aggregator`
   structured output), a repo overrides `hook-context.sh` (layered resolution) to export more
-  `hook_*` fields, and the calling workflow to pass them: the base calls pass only the ten above.
+  `hook_*` fields, and the calling workflow to pass them: the base calls pass only the eleven above. A repo that overrides `hook-context.sh` must export
+  every key the base calls pass (now including `hook_pr_created`), or the hook gets the literal
+  `{{hook_*}}` text.
 - Dry-run smokes skip script steps, so in a smoke `hook-context` exports nothing and a filled
   hook receives the literal `{{hook_*}}` text. That is harmless, since the smoke also skips the
   hook's scripts and stops at its first agent step, but don't expect clean values in a smoke.
@@ -387,11 +402,12 @@ in the repo layer; a base script keeps loading its own folder's copy. Notes:
 
 ### Repo configuration: `.conductor/verify.toml`
 
-`verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh` and
-`detect-workflow-changes.sh` read the repo's crates, conductor command and templates from
-`.conductor/verify.toml` (#3569), through `lib-verify-config.sh`, so a repo doesn't override
-the scripts. Every key is optional; without the file the scripts check the cargo workspace
-members with the installed `conductor` and no templates.
+`verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh`, `fmt-fix.sh`,
+`precheck-tests.sh` and `detect-workflow-changes.sh` read the repo's crates (or, for another
+toolchain, its commands), conductor command and templates from `.conductor/verify.toml`
+(#3569), through `lib-verify-config.sh`, so a repo doesn't override the scripts. Every key is
+optional; without the file the scripts check the cargo workspace members with the installed
+`conductor` and no templates.
 
 ```toml
 conductor = "cargo run -q --bin conductor --"   # default: conductor (word-split, no shell)
@@ -417,6 +433,43 @@ analyze-ux = ["repo=my-repo"]
 [path_crates]                   # default: empty. A change under a path runs these crates' tests too
 ".conductor/" = ["core", "cli"] # the key is a quoted, repo-relative directory or file
 ```
+
+A repo that isn't built with cargo declares its commands instead (#3625):
+
+```toml
+[commands]                      # present (even empty) = command mode: no cargo anywhere
+build = "xcodebuild build -scheme App -destination 'generic/platform=iOS Simulator'"
+test = ["xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 16'"]
+lint = ["swift package plugin --allow-writing-to-package-directory swiftformat . --lint",
+        "swift package plugin --allow-writing-to-package-directory swiftlint lint || true"]
+fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]
+```
+
+(Each array stays on one line in a real file; it is wrapped here to fit.) With a `[commands]`
+table the repo needs no `Cargo.toml`, and each command runs with `bash -c` from the repo root,
+so a report-only check is written `… || true`. Every key is optional:
+
+- **verify** runs the commands when a changed file is outside `.conductor/` and isn't Markdown
+  (a failed diff runs them too): `build` first as check `build`, then each `test` command as
+  `test: <command>` (skipped when the build failed), then each `lint` command as
+  `lint: <command>` (run even after a failed build). Check names are cut to 60 characters and
+  numbered when two would match. A failure reports `Command:` with the full command and its
+  first error-like lines (or the log's tail), and its failure signature entry is the check name.
+  There is no flaky-test rerun and no `cargo fmt` check. `conductor workflow validate`, the
+  smokes, the pipeline script tests and the schema tripwire run as in cargo mode, except that
+  validate and the smokes don't wait on the build, which is the repo's app and not conductor.
+- **analyze-lint** runs each `lint` command instead of clippy and `cargo fmt --check`, plus
+  the `.wf` validation; without `lint` it only validates workflows.
+- **fmt-fix** runs each `fix` command in order and commits the tracked files they changed as
+  `style: format`; a failing command follows `FMT_FIX_ALLOW_FAILURE` as a rustfmt failure does.
+  Without `fix` it formats nothing. The uncommitted-changes check and the lockfile commit are
+  unchanged.
+- **precheck-tests** skips itself.
+
+`crates`, `clippy_args`, `[prebuild]`, `[features]` and `[path_crates]` are cargo-only:
+combining one with `[commands]` is an error naming the key. `conductor`, `templates` and
+`[smoke_inputs]` apply in both modes. A repo with no `[commands]` keeps the cargo behaviour
+above exactly; there is no mode that adds commands on top of cargo.
 
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
 flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy
@@ -453,10 +506,11 @@ runs `conductor workflow validate`. Neither change runs smokes; those follow cha
 
 The file is a strict TOML subset parsed in awk, because the scripts run on macOS's bash 3.2
 with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line,
-and the four tables above, with bare or quoted keys. A multi-line array, an inline table, a
+and the five tables above, with bare or quoted keys. A multi-line array, an inline table, a
 dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
 and line; it is never ignored. A config error fails verify (a `verify config` check), makes
-analyze-lint emit `has_lint_errors`, makes validate-workflows report one blocking finding,
+analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
+leaving verify to report it), makes validate-workflows report one blocking finding,
 fails smoke-workflows, and makes detect-workflow-changes report a workflow change so
 validate-workflows runs and says so. It is a separate file because `pipeline.toml` refuses
 unknown keys in every released binary and requires a base pin.
@@ -507,12 +561,12 @@ developer agents. A repo overrides either without touching the other. The `(revi
 
 1. It creates (or reuses) the conductor worktree `chore-pipeline-base-X-Y-Z`, from `--from` or the repo's default branch, and reads the old pin from that branch on `origin`, so a re-run after a failure still knows the old version. It fetches `origin <branch>` first (also on `--dry-run`, which touches only the remote-tracking ref), so a stale local tracking ref can't give the wrong old version, and stops if that fetch fails; a checkout with no `origin` remote reads its own file. It refuses a version that isn't newer than the pin, and conductor-ai itself.
 2. It fetches the new base, rewrites the `base = "…"` line of `.conductor/pipeline.toml` (comments survive) and **deletes every repo file under `workflows`, `scripts`, `agents`, `prompts`, `schemas` and `tests` that is byte-identical to the new base's copy**, with the directories that leaves empty. It also **deletes every file byte-identical to the old base's copy** (and different from the new one): the repo never edited it, and keeping it would shadow the new base's version. Those go in their own list, "Deleted: unchanged copies of `<old>`". `--keep-stale` (MCP `keep_stale`) keeps them as overrides marked stale instead. When the old base can't be fetched, such copies can't be identified: they are kept and the report says so.
-3. It **keeps** every other file that differs and lists it with `+added -removed` line counts, for a person to judge: some may now be configuration. Repo-only files are never touched.
+3. It **keeps** every other file that differs and lists it with `+added -removed` line counts, for a person to judge: some may now be configuration. Repo-only files are never touched. A kept override whose base copy changed between the old pin and the new one (or that the base added since the old pin) is marked **base changed since your pin** (`base_changed: true` in the plan JSON, with the base's diff, capped, in `base_diff`) and listed first: the override may be missing the base's change. When there is no old pin, or the old base can't be fetched, nothing is marked and the report says so.
 
    A deleted path of either kind that appears under `.github/` (plain text search for `.conductor/<path>`) is reported as a warning with its file, line and text: conductor's checks don't cover CI or other outside callers. Restore the file or update the reference.
-4. It runs `conductor workflow validate --all` and the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and `verify-and-merge`, as subprocesses of the same binary. A smoke whose required input has no value is skipped and named, not failed; `--ticket <id>` links the worktree to a ticket, which `ticket-to-pr` and `quick-fix-pr` need.
+4. It runs `conductor workflow validate --all` and the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and `verify-and-merge`, as subprocesses of the same binary. `--ticket <id>` links the worktree to a ticket, which the smokes of `ticket-to-pr` and `quick-fix-pr` use. Without it, those two smokes get the repo's most recent ticket conductor knows (open first, then the most recently synced) as `--input ticket_id=<id>`: a dry run changes nothing, so the ticket only has to resolve. The worktree isn't linked to it and the PR doesn't close it; the report and `## Smokes` name it. Only a repo with no known tickets skips the two, and the skip says so (sync its tickets or pass `--ticket`). Any other smoke whose required input has no value is skipped and named, not failed.
 5. **Any failed validate or smoke stops here.** Nothing is committed or pushed, the failure is printed with the worktree path, and the command exits 1. Fix the worktree and run the command again.
-6. Otherwise it commits `.conductor/` only (`chore(pipeline): move to pipeline base X.Y.Z`, with `(#N)` for a `--ticket` that is a GitHub issue of the repo), pushes and opens the PR. The body has `## Summary`, `## Deleted`, `## Deleted: unchanged copies of <old>` (with a note to restore one that something outside conductor runs), `## Referenced outside conductor` (the `.github/` hits), `## Overrides kept`, `## Checks`, `## Smokes` (with the run IDs), `## Base release notes` (one block per version skipped, with `#N` pointed at conductor-ai, closing keywords and `@mentions` defused so the PR neither closes nor notifies anyone; text meant only for the release PR is dropped: a `<!-- release-pr-only -->` section, the `> **Merge with` blockquote, the `🤖 Generated with` line and the session link) and a `Closes #N` line for the ticket. A release note that can't be fetched becomes a link, not a failure.
+6. Otherwise it commits `.conductor/` only (`chore(pipeline): move to pipeline base X.Y.Z`, with `(#N)` for a `--ticket` that is a GitHub issue of the repo), pushes and opens the PR. The body has `## Summary`, `## Deleted`, `## Deleted: unchanged copies of <old>` (with a note to restore one that something outside conductor runs), `## Referenced outside conductor` (the `.github/` hits), `## Overrides kept` (the marked ones first, each with the base's diff in a collapsed block; when the body would pass GitHub's size limit after the release notes became links, the diffs are left out with a pointer to `pipeline drift --since <old>`), `## Checks`, `## Smokes` (with the run IDs), `## Base release notes` (one block per version skipped, with `#N` pointed at conductor-ai, closing keywords and `@mentions` defused so the PR neither closes nor notifies anyone; text meant only for the release PR is dropped: a `<!-- release-pr-only -->` section, the `> **Merge with` blockquote, the `🤖 Generated with` line and the session link) and a `Closes #N` line for the ticket. A release note that can't be fetched becomes a link, not a failure.
 
 **Review of a bump PR.** A PR that changes `.conductor/pipeline.toml` changes the reviewers that review it, so review-pr posts a COMMENT, not an approval, and a person signs off. The review's self-review notice adds a "Pipeline base pin changed: X → Y" section (`lib-pin-change.sh`): the two versions, a link to each conductor-ai release in between, and the base's review files (review agents, review schemas, `review-pr.wf` and the review scripts) that were added, removed or modified between the two versions. It fetches both with `conductor pipeline fetch` and compares the cached trees, so it works with any installed conductor from 0.24.0. When a fetch or the release list fails, the section says so and the approval is still withheld.
 
@@ -534,9 +588,10 @@ pin-only PR first, or restart `iterate-pr` on the PR when a run fails with `Work
 3. For each differing workflow, work out why it differs. A step added at a hook point
    (before the push, after the PR opens, after the review settles, before the reviewers, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
    `hook-after-pr-opened`, `hook-after-pr`, `hook-after-iterate`, `hook-before-review` or `hook-reviewers`. Delete the repo copy of the workflow.
-4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh` and
-   `analyze-lint.sh` that only changed the crates, features, clippy flags, conductor command, templates or
-   frontend build with a `.conductor/verify.toml` (above), then delete them.
+4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`,
+   `analyze-lint.sh` and `fmt-fix.sh` that only changed the crates, features, clippy flags, conductor command, templates or
+   frontend build, or swapped cargo for another toolchain's build, test, lint and format commands
+   (`[commands]`), with a `.conductor/verify.toml` (above), then delete them.
    Replace overrides of the developer briefs that only changed the toolchain, commit-subject
    convention, conventions file or review description with a `developer-context.md` (above).
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
@@ -585,6 +640,11 @@ below. A child sees only the inputs it is passed and the host variables
 - **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
   step's markers are those of the child's **last completed** step, so that step must emit
   `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).
+  The base's `push-rebased.sh` and `push.sh` (iterate-pr, quick-fix-pr) refuse to push the base
+  branch, a detached HEAD or a branch other than `worktree_branch`, and push with
+  `--force-with-lease=<branch>:<sha>` on the commit the worktree last saw (no tracking ref: the
+  branch must not exist on origin yet), through `lib-push-guard.sh`, so a repo needs no `push.sh`
+  override for that (#3630).
   `resolve-conflicts` runs with no `as`.
 - **`qualify-ticket`.** No marker is read. Its `human_review` gate blocks the parent, and it
   fails after 3 rounds of open questions.
@@ -597,8 +657,9 @@ aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven lo
 
 Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
 `conductor-core/src/db/migrations.rs` (a no-op elsewhere), `fmt-fix.sh` lists
-`conductor-web/frontend/bun.lock` (harmless when absent), and `verify.sh` and `analyze-lint.sh`
-need a `Cargo.toml` (a repo without one still overrides them).
+`conductor-web/frontend/bun.lock` (harmless when absent). A repo without a `Cargo.toml` sets
+`[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
+`fmt-fix.sh` (#3625).
 
 The hook points are the ones above (replacing `verify.wf` covers the verify stage). Others a repo might want, such as after the review
 (`hook-after-review`), are not defined until a real fork needs one. The

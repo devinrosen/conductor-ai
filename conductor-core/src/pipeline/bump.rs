@@ -18,7 +18,10 @@ use super::base::{fetch_base, Downloader, FetchedBase};
 use super::pin::{
     compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
 };
-use super::{drift_against_base, read_repo_tree, FileTree, Override, BASE_OWNER, BASE_REPO};
+use super::{
+    drift_against_base, mark_base_changes, read_repo_tree, FileTree, Override, BASE_OWNER,
+    BASE_REPO,
+};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::git::{check_output, git_in};
@@ -62,6 +65,56 @@ pub struct SmokeOutcome {
     pub missing_inputs: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// An explanation the bump adds, for example why a ticket smoke has no ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Why a smoke needing `ticket_id` was skipped when the bump had no ticket to give it.
+pub const NO_TICKETS_NOTE: &str =
+    "the repo has no tickets conductor knows; sync its tickets or pass --ticket";
+
+/// The ticket the smokes ran with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmokeTicket {
+    /// Conductor's ticket ID (ULID).
+    pub id: String,
+    pub source_id: String,
+    pub source_type: String,
+    pub title: String,
+    /// The ticket came from `--ticket`; otherwise it is the repo's most recent known ticket,
+    /// used only by the smokes (no worktree link, no Closes).
+    pub given: bool,
+    /// A GitHub issue of the bumped repo, so `#<source_id>` names it there.
+    #[serde(default)]
+    pub same_repo_github: bool,
+}
+
+/// A GitHub issue of the repo, the only kind `#N` and a Closes line can name.
+fn is_repo_github_issue(t: &crate::tickets::Ticket, repo_id: &str) -> bool {
+    t.repo_id == repo_id && t.source_type == "github"
+}
+
+impl SmokeTicket {
+    fn from_ticket(t: &crate::tickets::Ticket, repo_id: &str, given: bool) -> Self {
+        Self {
+            id: t.id.clone(),
+            source_id: t.source_id.clone(),
+            source_type: t.source_type.clone(),
+            title: t.title.clone(),
+            given,
+            same_repo_github: is_repo_github_issue(t, repo_id),
+        }
+    }
+
+    /// `#N` for a GitHub issue of the bumped repo, else the source type and ID.
+    pub fn label(&self) -> String {
+        if self.same_repo_github {
+            format!("#{}", self.source_id)
+        } else {
+            format!("{} {}", self.source_type, self.source_id)
+        }
+    }
 }
 
 /// The static validation of every workflow (`conductor workflow validate --all`).
@@ -179,6 +232,9 @@ pub struct BumpReport {
     pub plan: BumpPlan,
     pub validate: Option<ValidateOutcome>,
     pub smokes: Vec<SmokeOutcome>,
+    /// The ticket the smokes ran with, if any.
+    #[serde(default)]
+    pub smoke_ticket: Option<SmokeTicket>,
     pub release_notes: Vec<ReleaseNote>,
     /// Why the release notes are missing, when the lookup failed.
     pub release_notes_error: Option<String>,
@@ -220,8 +276,9 @@ pub struct BumpDeps<'a> {
     pub release_url: String,
     /// Every release of conductor-ai.
     pub release_lister: &'a dyn Fn() -> Result<Vec<ReleaseInfo>>,
-    /// Runs validate and the smokes against a worktree.
-    pub checker: &'a dyn Fn(&Path) -> Result<CheckResults>,
+    /// Runs validate and the smokes against a worktree. The second argument is a ticket ID
+    /// to give every smoke as `--input ticket_id=<id>` (`None`: pass nothing).
+    pub checker: &'a dyn Fn(&Path, Option<&str>) -> Result<CheckResults>,
     /// Pushes the branch and opens the PR; returns its URL.
     pub publisher: &'a dyn Fn(&PublishRequest) -> Result<String>,
 }
@@ -250,18 +307,32 @@ fn is_stale_copy(old_tree: Option<&FileTree>, path: &str, content: &[u8]) -> boo
 
 /// Decide what a bump to `new` deletes and keeps in the repo at `repo_root`. `old` is the
 /// base the repo is moving from, used to find stale copies: they are deleted unless
-/// `keep_stale`, and kept (marked) with it.
+/// `keep_stale`, and kept (marked) with it. With `old`, each kept override whose base copy
+/// changed between `old` and `new` is marked `base_changed` with the base's diff, and the
+/// marked ones are listed first; without it nothing is marked.
 pub fn plan_bump(
     repo_root: &Path,
     new: &FetchedBase,
     old: Option<&FetchedBase>,
     keep_stale: bool,
 ) -> Result<BumpPlan> {
-    let report = drift_against_base(repo_root, new)?;
+    let mut report = drift_against_base(repo_root, new)?;
     let old_tree = match old {
         Some(o) => Some(read_repo_tree(&o.path)?),
         None => None,
     };
+    if let (Some(o), Some(old_tree)) = (old, &old_tree) {
+        if !report.overrides.is_empty() {
+            let new_tree = read_repo_tree(&new.path)?;
+            mark_base_changes(
+                &mut report.overrides,
+                old_tree,
+                &new_tree,
+                &o.version,
+                &new.version,
+            );
+        }
+    }
     let repo_tree = if old_tree.is_some() && !report.overrides.is_empty() {
         Some(read_repo_tree(repo_root)?)
     } else {
@@ -284,6 +355,9 @@ pub fn plan_bump(
         }
     }
     deleted_stale.sort();
+    kept.sort_by(|a: &KeptOverride, b: &KeptOverride| {
+        (!a.file.base_changed, &a.file.path).cmp(&(!b.file.base_changed, &b.file.path))
+    });
     Ok(BumpPlan {
         deleted: report.unchanged,
         deleted_stale,
@@ -630,7 +704,10 @@ fn smoke_line(s: &SmokeOutcome) -> String {
             } else {
                 s.error.clone().unwrap_or_else(|| "no detail".to_string())
             };
-            format!("- `{}`: skipped, {why}", s.workflow)
+            match &s.note {
+                Some(note) => format!("- `{}`: skipped, {why}; {note}", s.workflow),
+                None => format!("- `{}`: skipped, {why}", s.workflow),
+            }
         }
     }
 }
@@ -647,7 +724,7 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     body.push_str("## Summary\n\n");
     body.push_str(&format!(
         "Moves the pipeline base from {from_text} to `{to}` (`conductor pipeline bump`): \
-         {} repo file(s) identical to the new base deleted, {}{} override(s) kept.\n\n",
+         {} repo file(s) identical to the new base deleted, {}{} override(s) kept{}.\n\n",
         report.plan.deleted.len(),
         if report.plan.deleted_stale.is_empty() {
             String::new()
@@ -657,7 +734,11 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
                 report.plan.deleted_stale.len()
             )
         },
-        report.plan.kept.len()
+        report.plan.kept.len(),
+        match (base_changed_count(report), report.from.as_deref()) {
+            (0, _) | (_, None) => String::new(),
+            (n, Some(f)) => format!(", {n} of them changed in the base since `{f}`"),
+        }
     ));
 
     body.push_str("## Deleted\n\n");
@@ -715,30 +796,8 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
         body.push('\n');
     }
 
-    body.push_str("## Overrides kept\n\n");
-    if report.plan.kept.is_empty() {
-        body.push_str("None.\n\n");
-    } else {
-        body.push_str(
-            "Listed for a person to judge (some may now be configuration); the bump doesn't \
-             delete them.\n\n",
-        );
-        for k in &report.plan.kept {
-            let size = k.file.size_label();
-            let stale = if k.stale_copy_of_from {
-                " — kept with --keep-stale: unchanged copy of the old base, and the new base changed this file"
-            } else {
-                ""
-            };
-            body.push_str(&format!("- `.conductor/{}` ({size}){stale}\n", k.file.path));
-        }
-        body.push('\n');
-    }
-    if let Some(e) = &report.old_base_error {
-        body.push_str(&format!(
-            "Could not fetch the old base ({e}): unchanged copies of it can't be identified, so any are kept among the overrides above.\n\n"
-        ));
-    }
+    // The overrides section goes between `head` and what `body` collects from here on.
+    let head = std::mem::take(&mut body);
 
     body.push_str("## Checks\n\n");
     match &report.validate {
@@ -755,6 +814,20 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     }
 
     body.push_str("## Smokes\n\n");
+    if let Some(t) = report.smoke_ticket.as_ref().filter(|t| !t.given) {
+        let title: String = t
+            .title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        let fence = "`".repeat(longest_backtick_run(&title) + 1);
+        body.push_str(&format!(
+            "Smoked with ticket {} ({fence} {title} {fence}), the repo's most recent known \
+             ticket; a dry run changes nothing.\n\n",
+            t.label()
+        ));
+    }
     if report.smokes.is_empty() {
         body.push_str("None run.\n\n");
     } else {
@@ -765,15 +838,127 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
         body.push('\n');
     }
 
-    let notes = render_notes(report, false);
-    let mut with_notes = format!("{body}{notes}");
-    if with_notes.chars().count() > MAX_BODY_CHARS {
-        with_notes = format!("{body}{}", render_notes(report, true));
+    // Too long: the release notes' text gives way to links first, then the base diffs.
+    let assemble = |with_diffs: bool, links_only: bool| {
+        format!(
+            "{head}{}{body}{}",
+            render_overrides(report, with_diffs),
+            render_notes(report, links_only)
+        )
+    };
+    let mut out = assemble(true, false);
+    if out.chars().count() > MAX_BODY_CHARS {
+        out = assemble(true, true);
+    }
+    if out.chars().count() > MAX_BODY_CHARS {
+        out = assemble(false, true);
     }
     if let Some(n) = closes {
-        with_notes.push_str(&format!("Closes #{n}\n"));
+        out.push_str(&format!("Closes #{n}\n"));
     }
-    with_notes
+    out
+}
+
+/// How many kept overrides are marked base changed.
+fn base_changed_count(report: &BumpReport) -> usize {
+    report
+        .plan
+        .kept
+        .iter()
+        .filter(|k| k.file.base_changed)
+        .count()
+}
+
+/// The `## Overrides kept` section, and the note when the old base couldn't be fetched.
+/// Without `with_diffs` the base diffs are left out, with a pointer to `pipeline drift
+/// --since`.
+fn render_overrides(report: &BumpReport, with_diffs: bool) -> String {
+    let mut out = String::from("## Overrides kept\n\n");
+    let from = report.from.as_deref().unwrap_or("the old base");
+    let to = &report.to;
+    if report.plan.kept.is_empty() {
+        out.push_str("None.\n\n");
+    } else {
+        out.push_str(
+            "Listed for a person to judge (some may now be configuration); the bump doesn't \
+             delete them.\n\n",
+        );
+        let marked = base_changed_count(report);
+        if marked > 0 {
+            out.push_str(&format!(
+                "{marked} override(s) marked **base changed since your pin**: the base changed \
+                 its own copy between `{from}` and `{to}`, so the override may be missing that \
+                 change. Re-check each against the base diff under it before merging.\n\n"
+            ));
+            if !with_diffs {
+                out.push_str(&format!(
+                    "Base diffs omitted for size; run `conductor pipeline drift --since {from}` \
+                     in the PR's branch to see them.\n\n"
+                ));
+            }
+        }
+        for k in &report.plan.kept {
+            let size = k.file.size_label();
+            let changed = if k.file.base_changed {
+                format!(" — **base changed since your pin** (`{from}` → `{to}`)")
+            } else {
+                String::new()
+            };
+            let stale = if k.stale_copy_of_from {
+                " — kept with --keep-stale: unchanged copy of the old base, and the new base changed this file"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- `.conductor/{}` ({size}){changed}{stale}\n",
+                k.file.path
+            ));
+            if k.file.base_changed && with_diffs {
+                out.push_str(&render_base_diff(k.file.base_diff.as_deref(), from, to));
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(e) = &report.old_base_error {
+        out.push_str(&format!(
+            "Could not fetch the old base ({e}): unchanged copies of it can't be identified, so \
+             any are kept among the overrides above, and the bump can't tell whether the base \
+             changed an override's file since the old pin, so none is marked.\n\n"
+        ));
+    }
+    out
+}
+
+/// A collapsed block under a list item holding one override's base diff, in a `diff` fence
+/// longer than any backtick run in the diff.
+fn render_base_diff(diff: Option<&str>, from: &str, to: &str) -> String {
+    let mut out = format!("\n  <details><summary>Base diff {from} → {to}</summary>\n\n");
+    match diff {
+        Some(d) => {
+            let fence = "`".repeat(longest_backtick_run(d).max(2) + 1);
+            out.push_str(&format!("  {fence}diff\n"));
+            for line in d.lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
+            out.push_str(&format!("  {fence}\n"));
+        }
+        None => out.push_str("  Binary file; no diff.\n"),
+    }
+    out.push_str("\n  </details>\n\n");
+    out
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let (mut longest, mut run) = (0, 0);
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
 }
 
 fn render_notes(report: &BumpReport, links_only: bool) -> String {
@@ -865,6 +1050,9 @@ pub struct WorktreeBump<'a> {
     pub to: &'a str,
     /// The target repo's GitHub issue number to close and name in the subject.
     pub ticket_number: Option<&'a str>,
+    /// The ticket the smokes run with: the `--ticket` one, else the repo's most recent known
+    /// ticket (see [`resolve_smoke_ticket`]). `None` when the repo has none.
+    pub smoke_ticket: Option<&'a SmokeTicket>,
     /// Keep unchanged copies of the old base instead of deleting them.
     pub keep_stale: bool,
 }
@@ -980,7 +1168,17 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
 
     let (release_notes, release_notes_error) = release_notes_for(deps, ctx.from, ctx.to);
 
-    let checks = (deps.checker)(wt)?;
+    // A `--ticket` ticket reaches the smokes through the worktree link; only the fallback
+    // ticket, which isn't linked, is passed as an input.
+    let smoke_input = ctx.smoke_ticket.filter(|t| !t.given).map(|t| t.id.as_str());
+    let mut checks = (deps.checker)(wt, smoke_input)?;
+    if ctx.smoke_ticket.is_none() {
+        for s in &mut checks.smokes {
+            if s.status == CheckStatus::Skip && s.missing_inputs.iter().any(|i| i == "ticket_id") {
+                s.note = Some(NO_TICKETS_NOTE.to_string());
+            }
+        }
+    }
     let stopped = checks.failure();
     let mut report = BumpReport {
         repo: ctx.repo.to_string(),
@@ -993,6 +1191,7 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         plan,
         validate: Some(checks.validate),
         smokes: checks.smokes,
+        smoke_ticket: ctx.smoke_ticket.cloned(),
         release_notes,
         release_notes_error,
         old_base_error,
@@ -1115,13 +1314,15 @@ pub fn run_bump(
 
     // The ticket decides the PR subject and its Closes line, but only a GitHub issue of
     // this repo can be closed by number.
-    let ticket_number = match &opts.ticket {
-        Some(id) => {
-            let t = crate::tickets::TicketSyncer::new(conn).get_by_id(id)?;
-            (t.repo_id == repo.id && t.source_type == "github").then_some(t.source_id)
-        }
+    let given = match &opts.ticket {
+        Some(id) => Some(crate::tickets::TicketSyncer::new(conn).get_by_id(id)?),
         None => None,
     };
+    let ticket_number = given
+        .as_ref()
+        .filter(|t| is_repo_github_issue(t, &repo.id))
+        .map(|t| t.source_id.clone());
+    let smoke_ticket = resolve_smoke_ticket(conn, &repo.id, given.as_ref())?;
 
     let from = pin_before(&main_checkout, &base_branch)?;
     if let Some(f) = &from {
@@ -1160,6 +1361,7 @@ pub fn run_bump(
             plan,
             validate: None,
             smokes: Vec::new(),
+            smoke_ticket,
             release_notes,
             release_notes_error,
             old_base_error,
@@ -1201,10 +1403,27 @@ pub fn run_bump(
             from: from.as_deref(),
             to: &opts.version,
             ticket_number: ticket_number.as_deref(),
+            smoke_ticket: smoke_ticket.as_ref(),
             keep_stale: opts.keep_stale,
         },
         deps,
     )
+}
+
+/// The ticket the smokes of `ticket-to-pr` and `quick-fix-pr` run with: the `--ticket` one
+/// when given, else the repo's most recent known ticket (open first), which only the smokes
+/// use. `None` when the repo has no tickets.
+pub fn resolve_smoke_ticket(
+    conn: &Connection,
+    repo_id: &str,
+    given: Option<&crate::tickets::Ticket>,
+) -> Result<Option<SmokeTicket>> {
+    if let Some(t) = given {
+        return Ok(Some(SmokeTicket::from_ticket(t, repo_id, true)));
+    }
+    Ok(crate::tickets::TicketSyncer::new(conn)
+        .smoke_ticket_for_repo(repo_id)?
+        .map(|t| SmokeTicket::from_ticket(&t, repo_id, false)))
 }
 
 /// The pin on the base branch: `origin/<base>` when it exists, else the checkout's file.
@@ -1266,6 +1485,7 @@ mod tests {
             error: None,
             missing_inputs: vec![],
             warnings: vec![],
+            note: None,
         }
     }
 
@@ -1379,6 +1599,84 @@ mod tests {
         assert!(!plan.kept[0].stale_copy_of_from);
         assert_eq!(plan.kept[0].file.added, 2);
         assert_eq!(plan.kept[0].file.removed, 1);
+    }
+
+    #[test]
+    fn overrides_whose_base_copy_changed_are_marked_and_listed_first() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(
+            cache.path(),
+            "0.25.0",
+            &[("scripts/x.sh", "v1\n"), ("scripts/y.sh", "same\n")],
+        );
+        let new = fetched(
+            cache.path(),
+            "0.26.0",
+            &[
+                ("scripts/x.sh", "v2\n"),
+                ("scripts/y.sh", "same\n"),
+                ("scripts/z.sh", "added\n"),
+            ],
+        );
+        let repo = repo_with(&[
+            ("scripts/x.sh", "mine x\n"),
+            ("scripts/y.sh", "mine y\n"),
+            ("scripts/z.sh", "mine z\n"),
+        ]);
+        let plan = plan_bump(repo.path(), &new, Some(&old), false).unwrap();
+        let order: Vec<(&str, bool)> = plan
+            .kept
+            .iter()
+            .map(|k| (k.file.path.as_str(), k.file.base_changed))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("scripts/x.sh", true),
+                ("scripts/z.sh", true),
+                ("scripts/y.sh", false),
+            ]
+        );
+        let x = plan.kept[0].file.base_diff.as_deref().unwrap();
+        assert!(x.contains("--- base 0.25.0/scripts/x.sh"), "{x}");
+        assert!(x.contains("+++ base 0.26.0/scripts/x.sh"), "{x}");
+        assert!(x.contains("-v1\n+v2\n"), "{x}");
+        let z = plan.kept[1].file.base_diff.as_deref().unwrap();
+        assert!(z.starts_with("# new in the base since 0.25.0\n"), "{z}");
+        assert!(z.contains("+added\n"), "{z}");
+        assert_eq!(plan.kept[2].file.base_diff, None);
+
+        // The plan JSON carries the marker flat on each kept override.
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["kept"][0]["base_changed"], true);
+        assert!(json["kept"][0]["base_diff"].is_string());
+        assert!(json["kept"][2].get("base_changed").is_none(), "{json}");
+
+        // Without the old base nothing is marked, and the order is by path.
+        let plan = plan_bump(repo.path(), &new, None, false).unwrap();
+        let paths: Vec<&str> = plan.kept.iter().map(|k| k.file.path.as_str()).collect();
+        assert_eq!(paths, ["scripts/x.sh", "scripts/y.sh", "scripts/z.sh"]);
+        assert!(plan
+            .kept
+            .iter()
+            .all(|k| !k.file.base_changed && k.file.base_diff.is_none()));
+    }
+
+    #[test]
+    fn a_stale_copy_kept_with_keep_stale_is_also_base_changed() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(cache.path(), "0.25.0", &[("scripts/b.sh", "old b\n")]);
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/b.sh", "new b\n")]);
+        let repo = repo_with(&[("scripts/b.sh", "old b\n")]);
+        let plan = plan_bump(repo.path(), &new, Some(&old), true).unwrap();
+        assert!(plan.kept[0].stale_copy_of_from);
+        assert!(plan.kept[0].file.base_changed);
+        assert!(plan.kept[0]
+            .file
+            .base_diff
+            .as_deref()
+            .unwrap()
+            .contains("-old b\n+new b\n"));
     }
 
     #[test]
@@ -1539,6 +1837,7 @@ mod tests {
                         added: 3,
                         removed: 1,
                         binary: false,
+                        ..Default::default()
                     },
                     stale_copy_of_from: true,
                 }],
@@ -1557,8 +1856,10 @@ mod tests {
                     error: None,
                     missing_inputs: vec!["ticket_id".into()],
                     warnings: vec![],
+                    note: None,
                 },
             ],
+            smoke_ticket: None,
             release_notes: vec![ReleaseNote {
                 version: "0.26.0".into(),
                 body: Some("Fixes #99 by @bob\n".into()),
@@ -1664,6 +1965,123 @@ mod tests {
         let body = render_pr_body(&r, None);
         assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
         assert!(body.contains("releases/tag/v0.26.19"));
+    }
+
+    /// `report()` with a base-changed override ahead of the unmarked one.
+    fn report_with_base_change(diff: Option<&str>) -> BumpReport {
+        let mut r = report();
+        r.plan.kept.insert(
+            0,
+            KeptOverride {
+                file: Override {
+                    path: "scripts/x.sh".into(),
+                    added: 1,
+                    removed: 1,
+                    binary: diff.is_none(),
+                    base_changed: true,
+                    base_diff: diff.map(str::to_string),
+                },
+                stale_copy_of_from: false,
+            },
+        );
+        r.plan.kept[1].stale_copy_of_from = false;
+        r
+    }
+
+    #[test]
+    fn body_marks_base_changed_overrides_first_with_the_base_diff() {
+        let diff =
+            "--- base 0.25.0/scripts/x.sh\n+++ base 0.26.0/scripts/x.sh\n@@ -1 +1 @@\n-v1\n+v2\n";
+        let body = render_pr_body(&report_with_base_change(Some(diff)), None);
+        assert!(
+            body.contains("2 override(s) kept, 1 of them changed in the base since `0.25.0`."),
+            "{body}"
+        );
+        assert!(
+            body.contains("1 override(s) marked **base changed since your pin**"),
+            "{body}"
+        );
+        let marked = body
+            .find("- `.conductor/scripts/x.sh` (+1 -1) — **base changed since your pin** (`0.25.0` → `0.26.0`)\n")
+            .unwrap_or_else(|| panic!("{body}"));
+        let unmarked = body
+            .find("- `.conductor/scripts/b.sh` (+3 -1)\n")
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(marked < unmarked, "{body}");
+        let details = body
+            .find("  <details><summary>Base diff 0.25.0 → 0.26.0</summary>\n\n  ```diff\n  --- base 0.25.0/scripts/x.sh\n")
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(marked < details && details < unmarked, "{body}");
+        assert!(
+            body.contains("  -v1\n  +v2\n  ```\n\n  </details>\n"),
+            "{body}"
+        );
+        // Only the marked override has a diff block.
+        assert_eq!(body.matches("<summary>Base diff").count(), 1);
+    }
+
+    #[test]
+    fn a_base_diff_with_backticks_gets_a_longer_fence() {
+        let diff = "@@ -1 +1 @@\n-echo `a`\n+echo ```b```\n";
+        let body = render_pr_body(&report_with_base_change(Some(diff)), None);
+        assert!(body.contains("  ````diff\n"), "{body}");
+        assert!(body.contains("\n  ````\n"), "{body}");
+        assert_eq!(longest_backtick_run(diff), 3);
+        assert_eq!(longest_backtick_run("none"), 0);
+    }
+
+    #[test]
+    fn a_binary_base_change_says_there_is_no_diff() {
+        let body = render_pr_body(&report_with_base_change(None), None);
+        assert!(body.contains("**base changed since your pin**"), "{body}");
+        assert!(body.contains("  Binary file; no diff.\n"), "{body}");
+    }
+
+    #[test]
+    fn without_marks_the_body_has_no_marker_or_count() {
+        let body = render_pr_body(&report(), None);
+        assert!(!body.contains("base changed since your pin"), "{body}");
+        assert!(!body.contains("of them changed in the base"), "{body}");
+        assert!(!body.contains("<summary>Base diff"), "{body}");
+    }
+
+    #[test]
+    fn an_unfetched_old_base_says_overrides_are_not_marked() {
+        let mut r = report();
+        r.old_base_error = Some("base 0.25.0: 404".into());
+        let body = render_pr_body(&r, None);
+        assert!(
+            body.contains("can't tell whether the base changed an override's file since the old pin, so none is marked"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_huge_body_drops_the_base_diffs_after_the_notes() {
+        let diff: String = (0..80)
+            .map(|i| format!("+{}\n", "x".repeat(48 + i % 2)))
+            .collect();
+        let mut r = report_with_base_change(Some(diff.as_str()));
+        let template = r.plan.kept[0].clone();
+        r.plan.kept = (0..30)
+            .map(|i| {
+                let mut k = template.clone();
+                k.file.path = format!("scripts/x{i:02}.sh");
+                k
+            })
+            .collect();
+        let body = render_pr_body(&r, None);
+        assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
+        assert!(!body.contains("<summary>Base diff"), "{body}");
+        assert!(
+            body.contains(
+                "Base diffs omitted for size; run `conductor pipeline drift --since 0.25.0`"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("**base changed since your pin**"));
+        // The release notes went to links first.
+        assert!(!body.contains("ref devinrosen/conductor-ai#99"), "{body}");
     }
 
     #[test]
@@ -1823,12 +2241,27 @@ mod tests {
     struct Calls {
         published: RefCell<Vec<PublishRequest>>,
         checks: Cell<usize>,
+        /// The ticket ID each checker call got.
+        smoke_tickets: RefCell<Vec<Option<String>>>,
     }
 
     fn run(f: &Fixture, results: CheckResults, calls: &Calls) -> Result<BumpReport> {
+        run_with_ticket(f, results, calls, None)
+    }
+
+    fn run_with_ticket(
+        f: &Fixture,
+        results: CheckResults,
+        calls: &Calls,
+        smoke_ticket: Option<&SmokeTicket>,
+    ) -> Result<BumpReport> {
         let lister = || Ok(vec![rel("v0.26.0", "Closes #5")]);
-        let checker = |_: &Path| {
+        let checker = |_: &Path, ticket: Option<&str>| {
             calls.checks.set(calls.checks.get() + 1);
+            calls
+                .smoke_tickets
+                .borrow_mut()
+                .push(ticket.map(str::to_string));
             Ok(results.clone())
         };
         let publisher = |req: &PublishRequest| {
@@ -1854,6 +2287,7 @@ mod tests {
                 from: Some("0.25.0"),
                 to: "0.26.0",
                 ticket_number: Some("7"),
+                smoke_ticket,
                 keep_stale: false,
             },
             &deps,
@@ -1864,7 +2298,214 @@ mod tests {
         Calls {
             published: RefCell::new(vec![]),
             checks: Cell::new(0),
+            smoke_tickets: RefCell::new(vec![]),
         }
+    }
+
+    fn fallback_ticket() -> SmokeTicket {
+        SmokeTicket {
+            id: "01TICKET".into(),
+            source_id: "42".into(),
+            source_type: "github".into(),
+            title: "Some open issue".into(),
+            given: false,
+            same_repo_github: true,
+        }
+    }
+
+    fn ticket_skip() -> SmokeOutcome {
+        SmokeOutcome {
+            workflow: "ticket-to-pr".into(),
+            status: CheckStatus::Skip,
+            run_id: None,
+            error: None,
+            missing_inputs: vec!["ticket_id".into()],
+            warnings: vec![],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn the_fallback_ticket_reaches_the_checker_and_the_body_names_it() {
+        let f = fixture();
+        let c = calls();
+        let t = fallback_ticket();
+        let report = run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        assert_eq!(
+            *c.smoke_tickets.borrow(),
+            vec![Some("01TICKET".to_string())]
+        );
+        assert_eq!(report.smoke_ticket, Some(t));
+        let published = c.published.borrow();
+        let body = &published[0].body;
+        assert!(
+            body.contains("Smoked with ticket #42 (` Some open issue `)"),
+            "{body}"
+        );
+        // The fallback ticket is never closed; the Closes line stays the --ticket one.
+        assert!(!body.contains("Closes #42"), "{body}");
+    }
+
+    /// The `Smoked with ticket` line of the PR body a fallback ticket titled `title` produces.
+    fn smoked_line_for_title(title: &str) -> String {
+        let f = fixture();
+        let c = calls();
+        let t = SmokeTicket {
+            title: title.into(),
+            ..fallback_ticket()
+        };
+        run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        let published = c.published.borrow();
+        let body = published[0].body.clone();
+        body.lines()
+            .find(|l| l.starts_with("Smoked with ticket"))
+            .unwrap_or_else(|| panic!("no Smoked line in {body}"))
+            .to_string()
+    }
+
+    #[test]
+    fn a_title_with_backticks_is_fenced_longer_than_its_longest_run() {
+        for title in ["a `` b", "a ``` b", "`lead", "trail`", "``` ``"] {
+            let line = smoked_line_for_title(title);
+            let fence = "`".repeat(longest_backtick_run(title) + 1);
+            let expected = format!("({fence} {title} {fence})");
+            assert!(line.contains(&expected), "{title:?}: {line}");
+            // Nothing outside the span's own fences is as long as the fence.
+            assert!(
+                longest_backtick_run(&line.replace(&expected, "")) < fence.len(),
+                "{title:?}: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_loses_newlines_and_control_characters() {
+        let line = smoked_line_for_title("one\ntwo\r\n@someone\t\u{7}three\u{1b}[0m");
+        assert!(
+            line.contains("(` onetwo@someonethree[0m `)"),
+            "single line without controls: {line}"
+        );
+        assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
+    }
+
+    #[test]
+    fn is_repo_github_issue_needs_the_same_repo_and_a_github_source() {
+        let ticket = |repo_id: &str, source_type: &str| crate::tickets::Ticket {
+            id: "01T".into(),
+            repo_id: repo_id.into(),
+            source_type: source_type.into(),
+            source_id: "1".into(),
+            title: "t".into(),
+            body: String::new(),
+            state: "open".into(),
+            labels: String::new(),
+            assignee: None,
+            priority: None,
+            url: String::new(),
+            synced_at: String::new(),
+            raw_json: String::new(),
+            workflow: None,
+            agent_map: None,
+        };
+        assert!(is_repo_github_issue(&ticket("r1", "github"), "r1"));
+        assert!(!is_repo_github_issue(&ticket("r2", "github"), "r1"));
+        assert!(!is_repo_github_issue(&ticket("r1", "jira"), "r1"));
+    }
+
+    #[test]
+    fn a_given_ticket_is_not_passed_to_the_checker_or_named_as_a_fallback() {
+        let f = fixture();
+        let c = calls();
+        let t = SmokeTicket {
+            given: true,
+            ..fallback_ticket()
+        };
+        run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        assert_eq!(*c.smoke_tickets.borrow(), vec![None]);
+        assert!(!c.published.borrow()[0].body.contains("Smoked with ticket"));
+    }
+
+    #[test]
+    fn without_any_ticket_a_ticket_skip_says_the_repo_has_none() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.smokes[0] = ticket_skip();
+        let c = calls();
+        let report = run_with_ticket(&f, results, &c, None).unwrap();
+        assert_eq!(*c.smoke_tickets.borrow(), vec![None]);
+        assert_eq!(report.smokes[0].note.as_deref(), Some(NO_TICKETS_NOTE));
+        // Other smokes get no note.
+        assert_eq!(report.smokes[1].note, None);
+        let published = c.published.borrow();
+        let body = &published[0].body;
+        assert!(
+            body.contains(
+                "- `ticket-to-pr`: skipped, required input without a value: ticket_id; \
+                 the repo has no tickets conductor knows"
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn with_a_ticket_a_ticket_skip_gets_no_note() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.smokes[0] = ticket_skip();
+        let c = calls();
+        let t = fallback_ticket();
+        let report = run_with_ticket(&f, results, &c, Some(&t)).unwrap();
+        assert_eq!(report.smokes[0].note, None);
+    }
+
+    fn ticket_row(conn: &Connection, repo_id: &str, source_id: &str, state: &str, ts: &str) {
+        let mut input = crate::test_helpers::make_ticket(source_id, &format!("Issue {source_id}"));
+        input.state = state.to_string();
+        crate::tickets::TicketSyncer::new(conn)
+            .upsert_tickets(repo_id, &[input])
+            .unwrap();
+        conn.execute(
+            "UPDATE tickets SET synced_at = ?1 WHERE repo_id = ?2 AND source_id = ?3",
+            rusqlite::params![ts, repo_id, source_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_smoke_ticket_without_tickets_is_none() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        assert_eq!(resolve_smoke_ticket(&conn, "r1", None).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_smoke_ticket_falls_back_to_the_most_recent_open_ticket() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        ticket_row(&conn, "r1", "1", "open", "2026-01-01T00:00:00Z");
+        ticket_row(&conn, "r1", "2", "open", "2026-02-01T00:00:00Z");
+        ticket_row(&conn, "r1", "3", "closed", "2026-03-01T00:00:00Z");
+        let t = resolve_smoke_ticket(&conn, "r1", None).unwrap().unwrap();
+        assert_eq!(t.source_id, "2");
+        assert!(!t.given);
+        assert!(t.same_repo_github);
+        assert_eq!(t.label(), "#2");
+    }
+
+    #[test]
+    fn resolve_smoke_ticket_prefers_the_given_ticket() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        ticket_row(&conn, "r1", "1", "open", "2026-01-01T00:00:00Z");
+        ticket_row(&conn, "r1", "2", "closed", "2020-01-01T00:00:00Z");
+        let given = crate::tickets::TicketSyncer::new(&conn)
+            .get_by_source_id("r1", "2")
+            .unwrap();
+        let t = resolve_smoke_ticket(&conn, "r1", Some(&given))
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.id, given.id);
+        assert!(t.given);
     }
 
     fn commit_count(wt: &Path) -> usize {
@@ -1968,6 +2609,7 @@ mod tests {
             error: None,
             missing_inputs: vec!["ticket_id".into()],
             warnings: vec![],
+            note: None,
         };
         let c = calls();
         let report = run(&f, results, &c).unwrap();
@@ -2065,7 +2707,9 @@ mod tests {
         let conn = crate::test_helpers::create_test_conn();
         crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", &f.wt.display().to_string());
         let lister = || Ok(vec![rel("v0.26.0", "notes")]);
-        let checker = |_: &Path| -> Result<CheckResults> { panic!("no checks in these tests") };
+        let checker = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            panic!("no checks in these tests")
+        };
         let publisher = |_: &PublishRequest| -> Result<String> { panic!("no PR in these tests") };
         let deps = BumpDeps {
             download: &no_download,
