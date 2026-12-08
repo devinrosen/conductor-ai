@@ -11,7 +11,11 @@
 # sentences naming a local path (a /Users/ or /home/ directory, a .git/worktrees/ path or
 # a PLAN.md path, #3422) and HTML comments (the summary-head marker, #3471), a Closes line per linked issue and the commits' Co-Authored-By
 # and Claude-Session trailers, deduplicated.
-# --match-head-commit means a push after verification is never merged. The branch is
+# --match-head-commit means a push after verification is never merged. Just before the
+# merge it reads the head's required checks again (lib-pr-checks.sh) and refuses when one is
+# failing, cancelled or still running, so checks that registered late are never merged
+# untested (#3642). An empty list merges: the repo may have no required checks, and
+# check-pr-ready has already waited for them to register. The branch is
 # not deleted (it is checked out by this worktree), and neither is the worktree: the
 # run is executing in it, so the cleanup command is printed instead (only while the
 # worktree is still there).
@@ -24,6 +28,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)"
+# shellcheck source=lib-pr-checks.sh
+source "$(lib_path lib-pr-checks.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
 # line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
@@ -114,6 +120,12 @@ if [ "${DRY_RUN:-}" = "true" ]; then
 fi
 
 if [ -z "${ALREADY_MERGED}" ]; then
+  # The head's required checks must be green (skipped counts as passed).
+  read_required_checks "${PR_NUMBER}" "${OWNER_REPO}" || fail "${CHECKS_ERROR}"
+  FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
+  [ -z "${FAILING}" ] || refuse "required check failing on ${HEAD_SHA:0:7}: ${FAILING}"
+  PENDING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ")')
+  [ -z "${PENDING}" ] || refuse "required checks not green on ${HEAD_SHA:0:7}: ${PENDING}; resume after CI passes"
   gh_retry gh pr merge "${PR_NUMBER}" --repo "${OWNER_REPO}" --squash --match-head-commit "${HEAD_SHA}" \
     --subject "${SUBJECT}" --body-file "${BODY_FILE}" >/dev/null \
     || fail "gh pr merge failed for PR #${PR_NUMBER}"
