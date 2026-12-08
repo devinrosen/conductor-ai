@@ -5,6 +5,10 @@
 # from .conductor/verify.toml (lib-verify-config.sh, #3569); a config error emits
 # has_lint_errors. A changed file under a [path_crates] path adds the crates it lists to
 # the per-crate clippy runs (#3607).
+#
+# Command mode (#3625): when verify.toml has a [commands] table, no cargo runs. Each
+# `lint` command runs with bash -c from the repo root as check `lint: <command>` (cut to
+# 60 characters), a failure reporting the full command; .wf validation is unchanged.
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -55,11 +59,6 @@ run_check() {
   fi
 }
 
-# Run the configured pre-build if its output is missing (conductor-web needs the
-# frontend built to compile).
-vc_run_prebuild
-
-# Detect which workspace crates have changed files.
 # If FEATURE_BASE_BRANCH is set (passed by the workflow), diff against the
 # merge-base with that branch so committed changes within the worktree are
 # included. Falling back to HEAD only sees uncommitted edits, which means
@@ -73,47 +72,63 @@ else
   DIFF_TARGET=HEAD
 fi
 
-CHANGED_CRATES=""
-CHANGED_FILES=$(git diff --name-only "$DIFF_TARGET")
-while IFS= read -r changed_file; do
-  [ -n "$changed_file" ] || continue
-  crate_of=$(vc_crate_of "$changed_file")
-  [ -n "$crate_of" ] && CHANGED_CRATES="${CHANGED_CRATES}${crate_of}"$'\n'
-done <<< "$CHANGED_FILES"
-# [path_crates] (#3607): when clippy is already scoped by crate, a changed file under a
-# mapped path adds the listed crates. With no crate changed the workspace fallback below
-# already covers every crate, so the table never narrows the lint scope.
-if [ -n "$CHANGED_CRATES" ] && [ -n "$VC_PATH_CRATES" ]; then
+if vc_command_mode; then
+  # Command mode (#3625): the configured lint commands replace clippy and fmt.
+  if [ -z "$VC_CMD_LINT" ]; then
+    echo "No [commands] lint commands configured; only workflow validation runs"
+  fi
+  while IFS=$'\t' read -r name cmd; do
+    [ -n "$name" ] || continue
+    CHECK_DISPLAY="$cmd" run_check "$name" bash -c "$cmd" < /dev/null
+  done < <(vc_cmd_checks lint)
+else
+  # Run the configured pre-build if its output is missing (conductor-web needs the
+  # frontend built to compile).
+  vc_run_prebuild
+
+  # Detect which workspace crates have changed files (against DIFF_TARGET above).
+  CHANGED_CRATES=""
+  CHANGED_FILES=$(git diff --name-only "$DIFF_TARGET")
   while IFS= read -r changed_file; do
     [ -n "$changed_file" ] || continue
-    mapped=$(vc_path_crates_of "$changed_file")
-    [ -n "$mapped" ] && CHANGED_CRATES="${CHANGED_CRATES}"$'\n'"${mapped}"
+    crate_of=$(vc_crate_of "$changed_file")
+    [ -n "$crate_of" ] && CHANGED_CRATES="${CHANGED_CRATES}${crate_of}"$'\n'
   done <<< "$CHANGED_FILES"
-fi
-CHANGED_CRATES=$(printf '%s' "$CHANGED_CRATES" | sed '/^$/d' | sort -u)
+  # [path_crates] (#3607): when clippy is already scoped by crate, a changed file under a
+  # mapped path adds the listed crates. With no crate changed the workspace fallback below
+  # already covers every crate, so the table never narrows the lint scope.
+  if [ -n "$CHANGED_CRATES" ] && [ -n "$VC_PATH_CRATES" ]; then
+    while IFS= read -r changed_file; do
+      [ -n "$changed_file" ] || continue
+      mapped=$(vc_path_crates_of "$changed_file")
+      [ -n "$mapped" ] && CHANGED_CRATES="${CHANGED_CRATES}"$'\n'"${mapped}"
+    done <<< "$CHANGED_FILES"
+  fi
+  CHANGED_CRATES=$(printf '%s' "$CHANGED_CRATES" | sed '/^$/d' | sort -u)
 
-if [ -z "$CHANGED_CRATES" ]; then
-  # No crate-level changes detected — fall back to full workspace (matches CI)
-  excludes=()
-  while IFS= read -r crate; do
-    [ -n "$crate" ] || continue
-    if vc_prebuild_missing "$crate"; then
-      echo "Warning: ${VC_PREBUILD_CREATES} not built, excluding $crate from clippy"
-      excludes+=(--exclude "$crate")
-    fi
-  done <<< "$VC_PREBUILD_CRATES"
-  run_check "clippy:workspace" cargo clippy --workspace --all-targets ${excludes[@]+"${excludes[@]}"} ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
-else
-  # Scope clippy to changed crates only
-  for crate in $CHANGED_CRATES; do
-    if vc_prebuild_missing "$crate"; then
-      echo "Warning: ${VC_PREBUILD_CREATES} not built, skipping $crate clippy"
-      continue
-    fi
-    run_check "clippy:$crate" cargo clippy -p "$crate" --all-targets ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
-  done
+  if [ -z "$CHANGED_CRATES" ]; then
+    # No crate-level changes detected — fall back to full workspace (matches CI)
+    excludes=()
+    while IFS= read -r crate; do
+      [ -n "$crate" ] || continue
+      if vc_prebuild_missing "$crate"; then
+        echo "Warning: ${VC_PREBUILD_CREATES} not built, excluding $crate from clippy"
+        excludes+=(--exclude "$crate")
+      fi
+    done <<< "$VC_PREBUILD_CRATES"
+    run_check "clippy:workspace" cargo clippy --workspace --all-targets ${excludes[@]+"${excludes[@]}"} ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
+  else
+    # Scope clippy to changed crates only
+    for crate in $CHANGED_CRATES; do
+      if vc_prebuild_missing "$crate"; then
+        echo "Warning: ${VC_PREBUILD_CREATES} not built, skipping $crate clippy"
+        continue
+      fi
+      run_check "clippy:$crate" cargo clippy -p "$crate" --all-targets ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"} -- -D warnings
+    done
+  fi
+  run_check "fmt" cargo fmt --all --check
 fi
-run_check "fmt" cargo fmt --all --check
 
 # Validate changed or new .wf files.
 #
@@ -145,6 +160,12 @@ if [ ${#FAILED_CHECKS[@]} -gt 0 ]; then
     OUTPUT="{\"markers\": [\"has_lint_errors\"], \"context\": \"Failing checks: ${JOINED}\"}"
   fi
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$OUTPUT"
+elif vc_command_mode && [ -z "$VC_CMD_LINT" ]; then
+  cat <<'OUT'
+<<<FLOW_OUTPUT>>>
+{"markers": [], "context": "No lint commands are set in verify.toml [commands]; workflow validation passed"}
+<<<END_FLOW_OUTPUT>>>
+OUT
 else
   cat <<'OUT'
 <<<FLOW_OUTPUT>>>
