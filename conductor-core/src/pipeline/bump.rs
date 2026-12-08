@@ -658,9 +658,12 @@ fn linkify_line(line: &str) -> String {
 fn neutralize_closing_word(out: &mut String) {
     let trimmed_len = out.trim_end_matches([' ', ':']).len();
     let head = &out[..trimmed_len];
+    // Step past the whole non-letter character: it may be more than one byte (`–`, `→`).
     let word_start = head
-        .rfind(|c: char| !c.is_ascii_alphabetic())
-        .map(|p| p + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_alphabetic())
+        .map(|(p, c)| p + c.len_utf8())
         .unwrap_or(0);
     let word = &head[word_start..];
     if CLOSING_WORDS.contains(&word.to_ascii_lowercase().as_str()) {
@@ -1813,6 +1816,27 @@ mod tests {
             "thanks `@someone-1`!\n"
         );
         assert_eq!(linkify_notes("mail a@b.com\n"), "mail a@b.com\n");
+    }
+
+    #[test]
+    fn linkify_handles_non_ascii_before_refs() {
+        assert_eq!(
+            linkify_notes("(#3625–#3630)\n"),
+            "(devinrosen/conductor-ai#3625–devinrosen/conductor-ai#3630)\n"
+        );
+        assert_eq!(
+            linkify_notes("a —#5 →#5 🎉#5\n"),
+            "a —devinrosen/conductor-ai#5 →devinrosen/conductor-ai#5 🎉devinrosen/conductor-ai#5\n"
+        );
+    }
+
+    #[test]
+    fn linkify_defuses_closing_keyword_after_non_ascii() {
+        assert_eq!(
+            linkify_notes("–Closes #12 —fixes #3 →resolves: #4 🎉closes #5\n"),
+            "–ref devinrosen/conductor-ai#12 —ref devinrosen/conductor-ai#3 \
+             →ref: devinrosen/conductor-ai#4 🎉ref devinrosen/conductor-ai#5\n"
+        );
     }
 
     // -- body -------------------------------------------------------------------------
