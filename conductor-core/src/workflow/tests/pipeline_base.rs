@@ -335,7 +335,10 @@ fn write_tool(e: &Env, name: &str, body: &str) -> std::path::PathBuf {
     let path = e.ws.path().join(name);
     std::fs::write(
         &path,
-        format!("#!/bin/sh\n{body}\n{}", OK_SCRIPT.trim_start_matches("#!/bin/sh\n")),
+        format!(
+            "#!/bin/sh\n{body}\n{}",
+            OK_SCRIPT.trim_start_matches("#!/bin/sh\n")
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -371,7 +374,10 @@ fn a_run_that_adds_the_first_pin_finds_a_deleted_override_in_the_base() {
     write_repo_file(
         &e.ws,
         "workflows/review-pr.wf",
-        &wf("review-pr", " script rv { run = \".conductor/scripts/repo-only.sh\" }"),
+        &wf(
+            "review-pr",
+            " script rv { run = \".conductor/scripts/repo-only.sh\" }",
+        ),
     );
     write_repo_file(&e.ws, "scripts/repo-only.sh", OK_SCRIPT);
 
@@ -413,7 +419,10 @@ fn a_run_that_started_without_a_pin_and_never_gets_one_records_nothing() {
     std::fs::remove_file(e.ws.path().join(".conductor/pipeline.toml")).unwrap();
     write_repo_file(&e.ws, "scripts/plain.sh", OK_SCRIPT);
     let def = runkon_flow::dsl::parse_workflow_str(
-        &wf("plain", " script s { run = \".conductor/scripts/plain.sh\" }"),
+        &wf(
+            "plain",
+            " script s { run = \".conductor/scripts/plain.sh\" }",
+        ),
         "<test>",
     )
     .unwrap();
@@ -434,7 +443,10 @@ fn a_run_that_started_with_a_base_does_not_adopt_a_rewritten_pin() {
         &[
             (
                 "workflows/only-v2.wf",
-                &wf("only-v2", " script s { run = \".conductor/scripts/one.sh\" }"),
+                &wf(
+                    "only-v2",
+                    " script s { run = \".conductor/scripts/one.sh\" }",
+                ),
             ),
             ("scripts/one.sh", OK_SCRIPT),
         ],
@@ -459,6 +471,9 @@ fn a_run_that_started_with_a_base_does_not_adopt_a_rewritten_pin() {
     .unwrap();
     let result = crate::workflow::execute_workflow_standalone(&params(&e, def));
     let failed = result.map(|r| !r.all_succeeded).unwrap_or(true);
-    assert!(failed, "the run must not find a workflow only the new pin has");
+    assert!(
+        failed,
+        "the run must not find a workflow only the new pin has"
+    );
     assert_eq!(recorded(&e, "keeps-base").unwrap().base_version, v1);
 }
