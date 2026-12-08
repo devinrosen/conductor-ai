@@ -195,12 +195,13 @@ restart_web() {
     echo "conductor-web pid $pid is no longer running; nothing to restart"
     return 0
   fi
-  if [[ $cmd == "$exe"* ]]; then
+  if [[ $cmd == "$exe" || $cmd == "$exe "* ]]; then
     rest=${cmd#"$exe"}
-  elif [[ $cmd == *" "* ]]; then
-    rest=${cmd#* }
   else
-    rest=
+    # The registry's PID may have been recycled: never signal a process that isn't conductor-web.
+    echo "warning: pid $pid is not running $exe (command: $cmd); not stopping it"
+    leftover "conductor-web pid $pid ($w_where) was not signalled because its command is not $exe; check conductor dev processes"
+    return 0
   fi
   read -r -a args <<<"$rest" || true
   while IFS= read -r line; do
@@ -234,7 +235,11 @@ restart_web() {
     cmdline+=$(shq "$exe")
     for a in ${args[@]+"${args[@]}"}; do cmdline+=" $(shq "$a")"; done
     if tmux display -p -t "$w_pane_id" '#{pane_id}' >/dev/null 2>&1; then
-      tmux send-keys -t "$w_pane_id" "$cmdline" Enter
+      if ! tmux send-keys -t "$w_pane_id" "$cmdline" Enter; then
+        echo "warning: could not send the relaunch command to tmux pane $w_target"
+        leftover "conductor-web pid $pid was stopped but not relaunched; run in a terminal: $cmdline"
+        return 0
+      fi
       where="in tmux pane $w_target"
     else
       # The server was the pane's own command, so the pane closed with it.
@@ -249,7 +254,11 @@ restart_web() {
       fi
     fi
   else
-    mkdir -p "$(dirname "$web_log")"
+    if ! mkdir -p "$(dirname "$web_log")"; then
+      echo "warning: could not create the log directory for $web_log"
+      leftover "conductor-web pid $pid was stopped but not relaunched; run: $exe ${args[*]-}"
+      return 0
+    fi
     (cd "${cwd:-$HOME}" 2>/dev/null || cd "$HOME"
       env ${envs[@]+"${envs[@]}"} nohup "$exe" ${args[@]+"${args[@]}"} >>"$web_log" 2>&1 </dev/null &)
     where="detached, log $web_log"
