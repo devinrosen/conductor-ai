@@ -382,8 +382,8 @@ fn a_hook_reads_caller_values_passed_as_inputs() {
  }"#,
     );
 
-    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
-        .expect("the run completes");
+    let result =
+        crate::workflow::execute_workflow_standalone(&params(&e, def)).expect("the run completes");
     assert!(result.all_succeeded);
     let steps = steps_of(&e, "hook-after-iterate");
     assert_eq!(
@@ -405,8 +405,8 @@ fn a_hook_called_without_inputs_runs_on_its_defaults() {
     hook_reading_caller_values(&e);
     let def = parent(" call workflow hook-after-iterate { optional = true }");
 
-    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
-        .expect("the run completes");
+    let result =
+        crate::workflow::execute_workflow_standalone(&params(&e, def)).expect("the run completes");
     assert!(result.all_succeeded);
     assert_eq!(
         context_of(&e, "hook-after-iterate", "read-values").as_deref(),
