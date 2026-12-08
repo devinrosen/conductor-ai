@@ -334,8 +334,8 @@ impl ConductorChildWorkflowRunner {
     /// because the parent's base is the wrong one for it.
     ///
     /// A parent that started without a base records one when it adopts its worktree's first
-    /// pin (#3618). That happens inside `fallback_roots()`, which `load_parent_layered` reads
-    /// before this runs, so keep that order: the load adopts and records, this reads the row.
+    /// pin (#3618). Adoption happens lazily in `fallback_roots()` (the engine's trait offers
+    /// no other hook), so this reads it first, which makes the row current whatever ran before.
     fn child_pipeline(
         &self,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
@@ -344,6 +344,8 @@ impl ConductorChildWorkflowRunner {
     ) -> Result<crate::pipeline::RunPipeline, EngineError> {
         use crate::pipeline::{FetchPolicy, RunPipeline};
         let wrap = |e: crate::error::ConductorError| EngineError::Workflow(e.to_string());
+        // Adopt a late pin now, so the row read below holds it (#3618).
+        let _ = parent_ctx.run_ctx.fallback_roots();
         let (wd, repo) = effective_paths(&target.working_dir, &target.repo_path);
         let (wd, repo) = (std::path::Path::new(wd), std::path::Path::new(repo));
         if target.retargeted && target.repo_path != parent_repo_path {
@@ -419,11 +421,12 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             .run_ctx
             .get(crate::workflow::engine_keys::REPO_PATH)
             .unwrap_or_default();
-        // Load before `child_pipeline` below: the load may adopt the parent's first pin and
-        // record it on the parent's row, which `child_pipeline` then reads (#3618).
         let core_def = load_parent_layered(parent_ctx, workflow_name).map_err(|e| {
+            let cause = crate::pipeline::late_base_error(parent_ctx.run_ctx.run_id())
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
             EngineError::Workflow(format!(
-                "failed to load sub-workflow '{}': {e}",
+                "failed to load sub-workflow '{}': {e}{cause}",
                 workflow_name
             ))
         })?;

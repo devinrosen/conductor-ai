@@ -117,6 +117,9 @@ impl RunContext for WorktreeRunContext {
         &self.lookup_repo
     }
 
+    /// Lazy by necessity: the engine's trait has no separate adopt step, so for a run without
+    /// a base this reads the worktree's pin and, on the first pin, fetches and records it.
+    /// Callers that need the recorded row current (`child_pipeline`) call this first.
     fn fallback_roots(&self) -> &FallbackRoots {
         if !self.fallback.is_empty() {
             return &self.fallback;
@@ -368,6 +371,23 @@ mod late_base_tests {
         let ctx = WorktreeRunContext::new(w, w, None, None, None, "r", "wf", None, None)
             .with_late_base(Arc::new(LateBase::new(ws.path(), ws.path(), "/no/db", "r")));
         assert!(ctx.fallback_roots().is_empty());
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_adopted_leaves_its_cause_for_the_miss_error() {
+        let ws = bare_ws(Some("not a version!"));
+        let w = ws.path().to_str().unwrap();
+        let run_id = "r-late-base-error";
+        let ctx = WorktreeRunContext::new(w, w, None, None, None, run_id, "wf", None, None)
+            .with_late_base(Arc::new(LateBase::new(
+                ws.path(),
+                ws.path(),
+                "/no/db",
+                run_id,
+            )));
+        assert!(ctx.fallback_roots().is_empty());
+        let cause = crate::pipeline::late_base_error(run_id).expect("a recorded cause");
+        assert!(cause.contains("pin"), "{cause}");
     }
 
     #[test]

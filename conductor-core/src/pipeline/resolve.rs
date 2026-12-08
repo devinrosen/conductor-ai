@@ -12,7 +12,7 @@
 //! base its worktree pins later, once ([`LateBase`], #3618). It records that base on its row,
 //! and from then on behaves like any run that started with one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -277,6 +277,31 @@ impl RunPipeline {
 /// needed), records it on the run's row, and serves its roots from then on. The base layer is
 /// searched last, so adopting it only turns a miss into a hit. A run that started with a base
 /// never has a `LateBase`, so it never re-reads the pin.
+/// Why each run's late adoption failed, by run id, for the lookup-miss errors of the run's
+/// children. The engine's `RunContext` is a trait object with no hook to carry it, so it is
+/// kept here until the run adopts successfully (#3618).
+static ADOPTION_ERRORS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+fn set_adoption_error(run_id: &str, error: Option<String>) {
+    let mut guard = ADOPTION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    match error {
+        Some(e) => {
+            map.insert(run_id.to_string(), e);
+        }
+        None => {
+            map.remove(run_id);
+        }
+    }
+}
+
+/// The reason a run's pipeline pin, added after it started, could not be adopted, if it
+/// failed. Append it to a lookup-miss error so the miss names its cause (#3618).
+pub fn late_base_error(run_id: &str) -> Option<String> {
+    let guard = ADOPTION_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().and_then(|m| m.get(run_id).cloned())
+}
+
 pub struct LateBase {
     working_dir: PathBuf,
     repo_path: PathBuf,
@@ -327,6 +352,12 @@ impl LateBase {
                 let key = format!("invalid: {e}");
                 if failed.as_deref() != Some(key.as_str()) {
                     tracing::warn!(run_id = %self.run_id, "ignoring the pipeline pin: {e}");
+                    set_adoption_error(
+                        &self.run_id,
+                        Some(format!(
+                            "the pipeline pin added after the run started is invalid: {e}"
+                        )),
+                    );
                     *failed = Some(key);
                 }
                 return None;
@@ -341,12 +372,19 @@ impl LateBase {
                     run_id = %self.run_id,
                     "adopted pipeline base {version} that the worktree pinned after the run started"
                 );
+                set_adoption_error(&self.run_id, None);
                 Some(self.adopted.get_or_init(|| pipeline.fallback))
             }
             Err(e) => {
                 tracing::warn!(
                     run_id = %self.run_id,
                     "could not adopt pipeline base {version} pinned after the run started: {e}"
+                );
+                set_adoption_error(
+                    &self.run_id,
+                    Some(format!(
+                        "pipeline base {version}, pinned after the run started, could not be adopted: {e}"
+                    )),
                 );
                 *failed = Some(version);
                 None

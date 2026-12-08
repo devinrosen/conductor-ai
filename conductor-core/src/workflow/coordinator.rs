@@ -852,6 +852,52 @@ fn build_rk_engine_components(
     }
 }
 
+/// The per-run values of a `WorktreeRunContext`.
+struct RunContextIds {
+    working_dir: String,
+    repo_path: String,
+    worktree_id: Option<String>,
+    ticket_id: Option<String>,
+    repo_id: Option<String>,
+    run_id: String,
+    workflow_name: String,
+    parent_run_id: Option<String>,
+    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// The run context of a start or resume: the pipeline's fallback roots, and for a run that
+/// recorded no base, the adoption of the first pin its worktree gains (#3618).
+fn build_run_context(
+    pipeline: &crate::pipeline::RunPipeline,
+    db: &std::path::Path,
+    ids: RunContextIds,
+) -> Arc<dyn runkon_flow::traits::run_context::RunContext> {
+    let late = pipeline.base.is_none().then(|| {
+        Arc::new(crate::pipeline::LateBase::new(
+            &ids.working_dir,
+            &ids.repo_path,
+            db,
+            ids.run_id.clone(),
+        ))
+    });
+    let mut ctx = super::run_context::WorktreeRunContext::new(
+        ids.working_dir,
+        ids.repo_path,
+        ids.worktree_id,
+        ids.ticket_id,
+        ids.repo_id,
+        ids.run_id,
+        ids.workflow_name,
+        ids.parent_run_id,
+        ids.shutdown,
+    )
+    .with_fallback_roots(pipeline.fallback.clone());
+    if let Some(late) = late {
+        ctx = ctx.with_late_base(late);
+    }
+    Arc::new(ctx)
+}
+
 /// Build a schema resolver closure for the given workflow name.
 ///
 /// The caller closes over `working_dir` and `repo_path` so the returned
@@ -1190,28 +1236,21 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         Some(repo_owner.clone()),
     );
 
-    let mut run_ctx = super::run_context::WorktreeRunContext::new(
-        params.working_dir.clone(),
-        params.repo_path.clone(),
-        params.worktree_id.clone(),
-        params.ticket_id.clone(),
-        effective_repo_id_owned,
-        wf_run_id.clone(),
-        workflow.name.clone(),
-        parent_run_id_opt(&parent_run_id),
-        params.exec_config.shutdown.clone(),
-    )
-    .with_fallback_roots(pipeline.fallback.clone());
-    if pipeline.base.is_none() {
-        // A run without a base adopts the first pin its worktree gains (#3618).
-        run_ctx = run_ctx.with_late_base(Arc::new(crate::pipeline::LateBase::new(
-            &params.working_dir,
-            &params.repo_path,
-            &db,
-            wf_run_id.clone(),
-        )));
-    }
-    let run_ctx = Arc::new(run_ctx);
+    let run_ctx = build_run_context(
+        &pipeline,
+        &db,
+        RunContextIds {
+            working_dir: params.working_dir.clone(),
+            repo_path: params.repo_path.clone(),
+            worktree_id: params.worktree_id.clone(),
+            ticket_id: params.ticket_id.clone(),
+            repo_id: effective_repo_id_owned,
+            run_id: wf_run_id.clone(),
+            workflow_name: workflow.name.clone(),
+            parent_run_id: parent_run_id_opt(&parent_run_id),
+            shutdown: params.exec_config.shutdown.clone(),
+        },
+    );
 
     let schema_resolver = make_schema_resolver(
         workflow.name.clone(),
@@ -1868,28 +1907,21 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         Some(repo_owner.clone()),
     );
 
-    let mut run_ctx = super::run_context::WorktreeRunContext::new(
-        worktree_path.clone(),
-        repo_path.clone(),
-        wf_run.worktree_id.clone(),
-        wf_run.ticket_id.clone(),
-        wf_run.repo_id.clone(),
-        wf_run.id.clone(),
-        wf_run.workflow_name.clone(),
-        parent_run_id_opt(&wf_run.parent_run_id),
-        input.shutdown.clone(),
-    )
-    .with_fallback_roots(pipeline.fallback.clone());
-    if pipeline.base.is_none() {
-        // A resume of a run without a base adopts the first pin its worktree has (#3618).
-        run_ctx = run_ctx.with_late_base(Arc::new(crate::pipeline::LateBase::new(
-            &worktree_path,
-            &repo_path,
-            &db,
-            wf_run.id.clone(),
-        )));
-    }
-    let run_ctx = Arc::new(run_ctx);
+    let run_ctx = build_run_context(
+        &pipeline,
+        &db,
+        RunContextIds {
+            working_dir: worktree_path.clone(),
+            repo_path: repo_path.clone(),
+            worktree_id: wf_run.worktree_id.clone(),
+            ticket_id: wf_run.ticket_id.clone(),
+            repo_id: wf_run.repo_id.clone(),
+            run_id: wf_run.id.clone(),
+            workflow_name: wf_run.workflow_name.clone(),
+            parent_run_id: parent_run_id_opt(&wf_run.parent_run_id),
+            shutdown: input.shutdown.clone(),
+        },
+    );
 
     let schema_resolver = make_schema_resolver(
         wf_run.workflow_name.clone(),
