@@ -120,6 +120,7 @@ assert_eq main "$(arg_after --base)" "--base"
 grep -q "Plan summary text." "$stub/created_body" || fail "body lacks the plan summary"
 grep -q "conductor-summary-head:" "$stub/created_body" || fail "body lacks the summary-head comment"
 assert_context_contains "$URL"
+assert_jq ".pr_url == \"$URL\" and .pr_number == \"7\""
 assert_eq "$(git -C "$work" rev-parse HEAD)" "$(git -C "$origin" rev-parse feature 2>/dev/null)" "pushed head"
 
 case_begin "no usable contexts falls back to --fill, still with --title"
@@ -168,6 +169,7 @@ assert_exit 0
 has_call "pr view --json url" || fail "gh pr view --json url was not called"
 has_call "pr edit" && fail "gh pr edit was called"
 assert_context_contains "$URL"
+assert_jq ".pr_url == \"$URL\" and .pr_number == \"7\""
 
 case_begin "another pr create failure fails the step with gh's error"
 new_case

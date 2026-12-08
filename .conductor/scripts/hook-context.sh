@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# hook-context.sh — the caller values passed to a non-review hook (#3620).
+#
+# A hook runs as a child workflow: it starts with no prior contexts and sees only the
+# inputs its call passes. This step runs right before each non-review hook call in
+# ticket-to-pr, iterate-pr and quick-fix-pr, and exports a fixed set of hook_* strings
+# that the call passes on as plain inputs (see pipeline/README.md, Hooks).
+#
+# Every field is always emitted, as a string, with "" when the value isn't known, so the
+# call's {{hook_*}} placeholders are never left as literal text. Never fails because of gh.
+#
+# Env:
+#   PRIOR_CONTEXTS  the engine's prior_contexts JSON array
+#   PR_NUMBER       the PR number, when known
+#   PR_URL          the PR URL, when known
+# An empty value, or a placeholder the engine left literal ({{pr_url}}), counts as unset.
+#
+# Emits: hook_pr_number, hook_pr_url, hook_head_sha, hook_verify_result (passed/failed),
+# hook_verify_failures, hook_verify_runs, hook_review_verdict (approved/changes_requested),
+# hook_review_rounds, hook_review_blocking, hook_review_summary.
+set -uo pipefail
+
+unset_if_placeholder() {
+  case "$1" in
+    '{{'*'}}') echo "" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
+if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
+  PRIOR_CONTEXTS="[]"
+fi
+
+pr_number=$(unset_if_placeholder "${PR_NUMBER:-}")
+pr_url=$(unset_if_placeholder "${PR_URL:-}")
+case "$pr_number" in
+  *[!0-9]*) pr_number="" ;;
+esac
+
+if [ -z "$pr_number" ] && [ -n "$pr_url" ]; then
+  pr_number=$(printf '%s' "$pr_url" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p')
+elif [ -n "$pr_number" ] && [ -z "$pr_url" ]; then
+  pr_url=$(gh pr view "$pr_number" --json url -q .url 2>/dev/null) || pr_url=""
+elif [ -z "$pr_number" ] && [ -z "$pr_url" ]; then
+  if pr_json=$(gh pr view --json number,url 2>/dev/null); then
+    pr_number=$(jq -r '.number // "" | tostring' <<< "$pr_json" 2>/dev/null) || pr_number=""
+    pr_url=$(jq -r '.url // ""' <<< "$pr_json" 2>/dev/null) || pr_url=""
+  fi
+fi
+case "$pr_number" in
+  *[!0-9]*) pr_number="" ;;
+esac
+
+head_sha=$(git rev-parse HEAD 2>/dev/null) || head_sha=""
+
+if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_sha "$head_sha" '
+  def json_obj: if type == "string" then (try fromjson catch null) else . end | objects;
+  # Only entries with structured output count: the summary entry `call workflow verify`
+  # appends shares the name verify and has none.
+  def with_output($name):
+    [ .[] | objects | select(.step == $name) | (.structured_output // empty) | json_obj ];
+  with_output("verify") as $verifies
+  | with_output("review-aggregator") as $reviews
+  | ($verifies | last) as $v
+  | ($reviews | last) as $r
+  | {
+      hook_pr_number: $pr_number,
+      hook_pr_url: $pr_url,
+      hook_head_sha: $head_sha,
+      hook_verify_result:
+        (if $v == null then ""
+         elif $v.passed == true then "passed"
+         elif $v.passed == false then "failed"
+         else "" end),
+      hook_verify_failures:
+        (if $v == null then ""
+         elif ($v.failure_count | type) == "number" then ($v.failure_count | tostring)
+         else ([ ($v.checks // [])[] | select(.status == "fail") ] | length | tostring) end),
+      hook_verify_runs: (if ($verifies | length) == 0 then "" else ($verifies | length | tostring) end),
+      hook_review_verdict:
+        (if $r == null then ""
+         elif $r.overall_approved == true then "approved"
+         elif $r.overall_approved == false then "changes_requested"
+         else "" end),
+      hook_review_rounds: (if ($reviews | length) == 0 then "" else ($reviews | length | tostring) end),
+      hook_review_blocking:
+        (if $r == null then "" else (($r.blocking_findings // []) | length | tostring) end),
+      hook_review_summary: (if $r == null then "" else ($r.summary // "" | tostring) end)
+    }
+  | . as $f
+  | {markers: [],
+     context: ("Hook caller values: PR " + (if $f.hook_pr_number == "" then "none" else "#" + $f.hook_pr_number end)
+       + ", verify " + (if $f.hook_verify_result == "" then "none" else $f.hook_verify_result end)
+       + ", review " + (if $f.hook_review_verdict == "" then "none" else $f.hook_review_verdict end) + ".")}
+    + $f
+' <<< "${PRIOR_CONTEXTS}") || [ -z "$out" ]; then
+  # jq failed (unexpected input shape, jq missing or too old): keep the all-keys contract
+  # with empty strings so the hook still runs on its defaults, and say why on stderr.
+  echo "hook-context.sh: jq failed, passing empty hook values (jq error above)" >&2
+  out='{"markers":[],"context":"Hook caller values: unavailable (jq failed).","hook_pr_number":"","hook_pr_url":"","hook_head_sha":"","hook_verify_result":"","hook_verify_failures":"","hook_verify_runs":"","hook_review_verdict":"","hook_review_rounds":"","hook_review_blocking":"","hook_review_summary":""}'
+fi
+printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$out"
