@@ -95,6 +95,90 @@ assert_stderr_contains "$BASE"
 assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
 assert_eq "" "$(git status --porcelain)" "tree status"
 
+case_begin "--remake after a late change: empty 'release: X.Y.Z' commit on top"
+new_workspace
+run_bump 0.2.0
+echo late >> other.txt
+git commit -q -am "late change"
+late=$(git rev-parse HEAD)
+run_bump --remake 0.2.0
+assert_exit 0
+assert_eq "release: 0.2.0" "$(git log -1 --format=%s)" "subject"
+assert_eq "" "$(git diff-tree --no-commit-id --name-only -r HEAD)" "files"
+assert_eq "2" "$(git log --format=%s | grep -cxF 'release: 0.2.0')" "release commits"
+assert_eq "$late" "$(git rev-parse HEAD~1)" "parent"
+assert_eq "" "$(git status --porcelain)" "tree status"
+assert_stdout_contains "git push origin HEAD:release/0.2.0"
+
+case_begin "--remake when HEAD is already the release commit: exit 1"
+new_workspace
+run_bump 0.2.0
+head=$(git rev-parse HEAD)
+run_bump --remake 0.2.0
+assert_exit 1
+assert_stderr_contains "nothing to remake"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+
+case_begin "--remake with the versions not at X.Y.Z: exit 1"
+new_workspace
+head=$(git rev-parse HEAD)
+run_bump --remake 0.2.0
+assert_exit 1
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+
+case_begin "--remake with only pipeline/base.toml behind: exit 1, names it"
+new_workspace
+run_bump 0.2.0
+sed -i.bak 's/^version = "0.2.0"/version = "0.1.0"/' "$BASE" && rm -f "$BASE.bak"
+git commit -q -am "base back"
+head=$(git rev-parse HEAD)
+run_bump --remake 0.2.0
+assert_exit 1
+assert_stderr_contains "$BASE"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+
+case_begin "--remake with no earlier release commit: exit 1"
+new_workspace
+sed -i.bak 's/^version = "0.1.0"/version = "0.2.0"/' Cargo.toml "$BASE" && rm -f Cargo.toml.bak "$BASE.bak"
+sed -i.bak 's/"version": "0.1.0"/"version": "0.2.0"/' "$PLUGIN" && rm -f "$PLUGIN.bak"
+git commit -q -am "hand bump"
+head=$(git rev-parse HEAD)
+run_bump --remake 0.2.0
+assert_exit 1
+assert_stderr_contains "nothing to remake"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+
+case_begin "--remake with something staged: exit 1, names the file"
+new_workspace
+run_bump 0.2.0
+echo late >> other.txt
+git commit -q -am "late change"
+echo staged >> other.txt
+git add other.txt
+head=$(git rev-parse HEAD)
+run_bump --remake 0.2.0
+assert_exit 1
+assert_stderr_contains "other.txt"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+
+case_begin "--remake --no-commit leaves HEAD alone and prints the commit command"
+new_workspace
+run_bump 0.2.0
+echo late >> other.txt
+git commit -q -am "late change"
+head=$(git rev-parse HEAD)
+run_bump --remake --no-commit 0.2.0
+assert_exit 0
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_stdout_contains 'git commit --allow-empty -m "release: 0.2.0"'
+
+case_begin "plain bump at the current version: exit 1, points to --remake"
+new_workspace
+run_bump 0.2.0
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "--remake"
+
 case_begin "bad flag: exit 2"
 new_workspace
 run_bump --bogus 0.2.0
