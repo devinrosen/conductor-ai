@@ -5,7 +5,8 @@ set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
 # The stub gh serves files from $GH_STUB_DIR: reviews.json, issue_comments.json,
-# inline_comments.json (each one JSON array). Unknown calls fail loudly.
+# inline_comments.json (each one JSON array), and for comment delivery nodes.json (the GraphQL
+# issue comment nodes, printed one per line). Unknown calls fail loudly.
 write_stub() { # DIR
   mkdir -p "$1/bin"
   cat > "$1/bin/gh" <<'STUB'
@@ -13,6 +14,7 @@ write_stub() { # DIR
 d="${GH_STUB_DIR:?}"
 case "$1 $2" in
   "repo view") echo "o/r"; exit 0 ;;
+  "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
   "api --paginate")
     case "$3" in
       */reviews) f=reviews.json ;;
@@ -142,5 +144,33 @@ echo "[$(review 1 "$BOT" Bot NONE 2026-01-01T00:00:00Z "r $MARK")]" > "$stub/rev
 run_fetch 'PREVIOUS_NEEDS_CHECK={{previous_needs_check}}'
 assert_exit 0
 assert_no_markers
+
+# node DBID LOGIN AT BODY — a GraphQL issue comment node by a MEMBER.
+node() {
+  jq -nc --argjson db "$1" --arg login "$2" --arg at "$3" --arg body "$4" \
+    '{id: "IC_\($db)", databaseId: $db, isMinimized: false, createdAt: $at,
+      url: "https://example/c/\($db)", body: $body, authorAssociation: "MEMBER",
+      author: {login: $login, __typename: "User"}}'
+}
+# member_comment ID LOGIN AT BODY — the same comment in the REST shape.
+member_comment() {
+  jq -nc --argjson id "$1" --arg login "$2" --arg at "$3" --arg body "$4" \
+    '{id: $id, user: {login: $login, type: "User"}, author_association: "MEMBER", body: $body, created_at: $at,
+      html_url: "https://example/c/\($id)"}'
+}
+
+case_begin "comment delivery: the review comment sets the window, the reviewer's own replies count (#3626)"
+new_case
+echo '[]' > "$stub/reviews.json"
+echo "[$(node 20 alice 2026-01-01T00:00:00Z "review $MARK")]" > "$stub/nodes.json"
+echo "[$(member_comment 20 alice 2026-01-01T00:00:00Z "review $MARK"),
+      $(member_comment 21 alice 2026-01-02T00:00:00Z '[Pushback on Correctness — src/a.rs:3]: fine'),
+      $(member_comment 22 alice 2025-12-31T00:00:00Z 'too old')]" > "$stub/issue_comments.json"
+run_fetch REVIEW_DELIVERY=comment
+assert_exit 0
+assert_marker has_replies
+assert_jq '.replies | length == 1'
+assert_jq '.replies[0].id == 21'
+assert_jq '.replies[0].author == "alice"'
 
 finish

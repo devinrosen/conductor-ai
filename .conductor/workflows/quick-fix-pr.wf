@@ -170,6 +170,7 @@ workflow quick-fix-pr {
       call triage-reviews {
         as     = "developer"
         output = "triage-reviews"
+        with   = ["developer-context"]
       }
 
       if triage-reviews.has_to_address {

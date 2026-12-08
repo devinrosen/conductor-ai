@@ -11,6 +11,9 @@ source "$(dirname "$0")/lib.sh"
 #   drop_post     when present, `gh pr review` posts nothing
 #   releases      tag names `gh api .../releases` prints; releases_fail makes it fail
 #   posted        written: the review flag of each `gh pr review`
+#   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (default [])
+#   comment_body  written: the body of `gh pr comment`, which prints an #issuecomment-7001 URL
+#   order         written: "comment" per `gh pr comment`, "minimize ID" per minimizeComment
 # Any call it doesn't know fails loudly, so a test can't reach the network.
 write_stub() { # DIR
   mkdir -p "$1/bin"
@@ -31,6 +34,18 @@ case "$1 $2" in
     [ -f "$d/releases_fail" ] && { echo "gh: HTTP 404" >&2; exit 1; }
     cat "$d/releases"; exit 0 ;;
   "api --method") exit 0 ;;
+  "api graphql")
+    case "$*" in
+      *minimizeComment*)
+        for a in "$@"; do case "$a" in id=*) echo "minimize ${a#id=}" >> "$d/order" ;; esac; done
+        exit 0 ;;
+    esac
+    [ -f "$d/nodes.json" ] || echo '[]' > "$d/nodes.json"
+    jq -c '.[]' "$d/nodes.json"; exit 0 ;;
+  "pr comment")
+    while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$d/comment_body"; shift; done
+    echo comment >> "$d/order"
+    echo "https://github.com/o/r/pull/7#issuecomment-7001"; exit 0 ;;
   "label create") echo "$3" >> "$d/labels_created"; exit 0 ;;
   "issue list") echo '[]'; exit 0 ;;
   "issue create")
@@ -112,6 +127,39 @@ assert_exit 0
 assert_jq '.review_id == 5000'
 assert_jq '.review_url | endswith("pullrequestreview-5000")'
 assert_jq '.event == "REQUEST_CHANGES"'
+
+case_begin "review delivery: the body carries the reviewed commit marker (#3626)"
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in
+  *"<!-- conductor-review-commit: $(git rev-parse HEAD) -->"*) ;;
+  *) fail "no commit marker in the review body: $posted_body" ;;
+esac
+[ -f "$stub/comment_body" ] && fail "review delivery posted a PR comment"
+
+case_begin "comment delivery: posts a marked PR comment, then folds the earlier trusted ones (#3626)"
+new_case
+cnode() { # NODE_ID DBID MINIMIZED LOGIN ASSOC
+  jq -nc --arg id "$1" --argjson db "$2" --argjson min "$3" --arg login "$4" --arg assoc "$5" \
+    '{id: $id, databaseId: $db, isMinimized: $min, createdAt: "2020-01-01T00:00:00Z",
+      url: "https://github.com/o/r/pull/7#issuecomment-\($db)", body: "old <!-- conductor-review -->",
+      authorAssociation: $assoc, author: {login: $login, __typename: "User"}}'
+}
+echo "[$(cnode IC_0 10 true alice MEMBER), $(cnode IC_1 11 false alice MEMBER), $(cnode IC_9 19 false mallory NONE)]" > "$stub/nodes.json"
+echo alice > "$stub/user"
+echo alice > "$stub/author"
+run_script submit-review.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+  PR_NUMBER=7 BASE_BRANCH=main FILE_OFF_DIFF=false PRIOR_OUTPUT="$PRIOR" REVIEW_DELIVERY=comment
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+assert_jq '.review_id == 7001'
+assert_jq '.review_url | endswith("#issuecomment-7001")'
+[ -f "$stub/posted" ] && fail "comment delivery submitted a formal review: $(cat "$stub/posted")"
+assert_eq "comment
+minimize IC_1" "$(cat "$stub/order" 2>/dev/null)" "post first, then fold only the earlier trusted, unfolded comment"
+case "$(cat "$stub/comment_body" 2>/dev/null)" in
+  *"Changes Requested"*"<!-- conductor-review -->"*"<!-- conductor-review-commit: $(git rev-parse HEAD) -->"*"conductor-review-data:v1"*) ;;
+  *) fail "comment body lacks the heading or markers: $(cat "$stub/comment_body" 2>/dev/null)" ;;
+esac
 
 case_begin "plain-user poster: the posted review is recorded"
 new_case

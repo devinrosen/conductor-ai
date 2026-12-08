@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# lib-review-delivery.sh — how the conductor review reaches a PR, and reading it back (#3626).
+# Source this file: source "$(lib_path lib-review-delivery.sh)"
+#
+# A repo picks the delivery in .conductor/pipeline.toml:
+#
+#   [review]
+#   delivery = "comment"   # "review" (default): a formal PR review
+#                          # "comment": a PR issue comment carrying the conductor-review marker
+#
+# "comment" is for a repo whose reviews are posted under the PR author's own identity, where
+# GitHub refuses an approval or a change request. submit-review.sh then posts the review as an
+# issue comment and folds (minimizes as OUTDATED) the earlier conductor review comments instead
+# of dismissing formal reviews.
+#
+# review_delivery
+#   Prints "review" or "comment". REVIEW_DELIVERY in the environment wins; else `[review]
+#   delivery` from ./.conductor/pipeline.toml (the worktree, the step's cwd) when that file
+#   exists, else from ${CONDUCTOR_PIPELINE_REPO}/pipeline.toml; else "review". Any other value:
+#   a message on stderr and exit 1.
+#
+# conductor_reviews OWNER/REPO PR
+#   Prints a JSON array of the PR's conductor reviews in the REST review shape, whatever the
+#   delivery, so a reader's jq doesn't change:
+#     review:  the PR's reviews (GET .../pulls/PR/reviews), every one of them, as before.
+#     comment: only the PR's issue comments carrying <!-- conductor-review -->, each as
+#              {id, node_id, user: {login, type}, author_association, body, submitted_at,
+#               created_at, html_url, state, commit_id}: a minimized (folded) comment has
+#              state "DISMISSED", any other "COMMENTED"; commit_id comes from the body's
+#              <!-- conductor-review-commit: SHA --> marker ("" without one).
+#   The comments are read through GraphQL: the REST API doesn't say whether one is minimized.
+#   Exits non-zero when the lookup fails or the setting is invalid.
+#
+# conductor_review_by_id OWNER/REPO PR ID
+#   The one review (or review comment) with that id, in the same shape. Exits non-zero when
+#   it can't be fetched or (comment delivery) isn't a conductor review comment of the PR.
+#
+# minimize_review_comment NODE_ID
+#   Folds an issue comment (minimizeComment, classifier OUTDATED). Exits non-zero on failure.
+#
+# gh calls go through gh_retry when the caller has loaded lib-gh-retry.sh.
+# Bash 3.2 compatible.
+
+_review_delivery_gh() {
+  if declare -F gh_retry >/dev/null 2>&1; then
+    gh_retry gh "$@"
+  else
+    gh "$@"
+  fi
+}
+
+# _review_delivery_value FILE — prints "=VALUE" for `[review] delivery` in FILE, nothing when
+# the key is absent. A strict subset of TOML: comments, [table] headers, key = "str" / 'str'.
+_review_delivery_value() {
+  awk -v q="'" '
+    { line = $0; sub(/^[ \t]+/, "", line) }
+    line ~ /^#/ || line == "" { next }
+    line ~ /^\[/ {
+      t = line; sub(/^\[[ \t]*/, "", t); sub(/[ \t]*\].*$/, "", t); table = t; next
+    }
+    table == "review" && line ~ /^delivery[ \t]*=/ {
+      v = line; sub(/^delivery[ \t]*=[ \t]*/, "", v)
+      if (substr(v, 1, 1) == "\"") { v = substr(v, 2); sub(/".*$/, "", v) }
+      else if (substr(v, 1, 1) == q) { v = substr(v, 2); sub(q ".*$", "", v) }
+      else { sub(/[ \t]*(#.*)?$/, "", v) }
+      print "=" v; exit
+    }' "$1"
+}
+
+review_delivery() {
+  local value="" origin="REVIEW_DELIVERY" file="" found=""
+  if [ -n "${REVIEW_DELIVERY:-}" ]; then
+    value="${REVIEW_DELIVERY}"
+  else
+    if [ -f ".conductor/pipeline.toml" ]; then
+      file=".conductor/pipeline.toml"
+    elif [ -n "${CONDUCTOR_PIPELINE_REPO:-}" ] && [ -f "${CONDUCTOR_PIPELINE_REPO}/pipeline.toml" ]; then
+      file="${CONDUCTOR_PIPELINE_REPO}/pipeline.toml"
+    fi
+    if [ -n "${file}" ]; then
+      origin="${file}"
+      found=$(_review_delivery_value "${file}") || {
+        echo "review delivery: could not read ${file}" >&2
+        return 1
+      }
+    fi
+    if [ -n "${found}" ]; then
+      value="${found#=}"
+    else
+      value="review"
+    fi
+  fi
+  case "${value}" in
+    review|comment) printf '%s\n' "${value}" ;;
+    *)
+      echo "review delivery: ${origin}: [review] delivery must be \"review\" or \"comment\", got \"${value}\"" >&2
+      return 1 ;;
+  esac
+}
+
+# The PR's issue comments through GraphQL (paginated), one node per line.
+_review_comment_nodes() {
+  local owner="${1%%/*}" name="${1#*/}" pr="$2"
+  _review_delivery_gh api graphql --paginate \
+    -F owner="${owner}" -F name="${name}" -F pr="${pr}" \
+    -f query='
+      query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+        repository(owner: $owner, name: $name) {
+          pullRequest(number: $pr) {
+            comments(first: 100, after: $endCursor) {
+              nodes {
+                id
+                databaseId
+                isMinimized
+                createdAt
+                url
+                body
+                authorAssociation
+                author { login __typename }
+              }
+              pageInfo { hasNextPage endCursor }
+            }
+          }
+        }
+      }' \
+    --jq '.data.repository.pullRequest.comments.nodes[]'
+}
+
+# The jq that turns comment nodes (slurped; a page array is flattened) into review-shaped
+# conductor reviews.
+# shellcheck disable=SC2016  # jq source, not shell
+_REVIEW_COMMENT_JQ='
+  [.[] | if type == "array" then .[] else . end
+   | select((.body // "") | contains("<!-- conductor-review -->"))
+   | {id: .databaseId, node_id: .id,
+      user: {login: (.author.login // ""), type: (.author.__typename // "")},
+      author_association: (.authorAssociation // "NONE"),
+      body: (.body // ""),
+      submitted_at: .createdAt, created_at: .createdAt,
+      html_url: .url,
+      state: (if .isMinimized == true then "DISMISSED" else "COMMENTED" end),
+      commit_id: (((.body // "") | capture("<!-- conductor-review-commit: (?<c>[0-9a-fA-F]{7,40}) -->") | .c) // "")}]'
+
+conductor_reviews() {
+  local repo="$1" pr="$2" mode
+  mode=$(review_delivery) || return 1
+  if [ "${mode}" = "comment" ]; then
+    _review_comment_nodes "${repo}" "${pr}" | jq -s "${_REVIEW_COMMENT_JQ}"
+  else
+    # One review per line (--jq), or one array per page: flatten either.
+    _review_delivery_gh api --paginate "repos/${repo}/pulls/${pr}/reviews" --jq '.[]' \
+      | jq -s '[.[] | if type == "array" then .[] else . end]'
+  fi
+}
+
+conductor_review_by_id() {
+  local repo="$1" pr="$2" id="$3" mode all one
+  mode=$(review_delivery) || return 1
+  if [ "${mode}" = "comment" ]; then
+    all=$(conductor_reviews "${repo}" "${pr}") || return 1
+    one=$(printf '%s' "${all}" | jq -c --arg id "${id}" 'first(.[] | select((.id | tostring) == $id)) // empty') || return 1
+    if [ -z "${one}" ]; then
+      echo "no conductor review comment ${id} on PR #${pr}" >&2
+      return 1
+    fi
+    printf '%s\n' "${one}"
+  else
+    _review_delivery_gh api "repos/${repo}/pulls/${pr}/reviews/${id}"
+  fi
+}
+
+minimize_review_comment() {
+  gh api graphql -f id="$1" \
+    -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' \
+    >/dev/null
+}

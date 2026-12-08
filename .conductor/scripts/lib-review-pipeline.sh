@@ -7,9 +7,11 @@
 # files after the review it was given for, #3610), so the two can't drift.
 # pipeline.toml is on the list because its `base` pin picks the reviewers (#3596); submit-review.sh
 # adds a section on what changed in the base between the two pins.
+# lib-review-delivery.sh decides how the review is posted and read back, and lib-trusted-review.sh
+# whose reviews count (#3626).
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change)\.sh)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-trusted-review)\.sh)$'
 
 # review_pipeline_files: read file names on stdin, print the review-pipeline ones.
 review_pipeline_files() {

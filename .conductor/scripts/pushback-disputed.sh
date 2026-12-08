@@ -8,6 +8,12 @@
 # `gh` call only omits that part of the context.
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
+
 emit() {
   jq -cn --arg context "$1" '{markers: ["needs_human"], context: $context}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
@@ -26,7 +32,9 @@ OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || 
 REVIEWS='[]'
 COMMENTS='[]'
 if [ -n "${OWNER_REPO}" ]; then
-  REVIEWS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" --jq '.[]' 2>/dev/null | jq -s '.' 2>/dev/null) || REVIEWS='[]'
+  # Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
+  # Folded review comments stay in the list, so the one before the re-review is still there.
+  REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null) || REVIEWS='[]'
   COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.' 2>/dev/null) || COMMENTS='[]'
 fi
 

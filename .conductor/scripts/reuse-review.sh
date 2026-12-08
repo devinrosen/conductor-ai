@@ -20,6 +20,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 fail() { echo "reuse-review: $*" >&2; exit 1; }
 
@@ -31,7 +33,8 @@ fi
 [[ "${REVIEW_ID:-}" =~ ^[0-9]+$ ]] || fail "no valid review id '${REVIEW_ID:-}'"
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
-REVIEW=$(gh_retry gh api "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}") || fail "could not fetch review ${REVIEW_ID}"
+# A formal review, or a review comment under `[review] delivery = "comment"` (#3626).
+REVIEW=$(conductor_review_by_id "${OWNER_REPO}" "${PR_NUMBER}" "${REVIEW_ID}") || fail "could not fetch review ${REVIEW_ID}"
 
 [ "$(echo "${REVIEW}" | jq -r '.state // ""')" != "DISMISSED" ] || fail "review ${REVIEW_ID} was dismissed"
 echo "${REVIEW}" | jq -e --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq) trusted_author(\$bots)" >/dev/null \

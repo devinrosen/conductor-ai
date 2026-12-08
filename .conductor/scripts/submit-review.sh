@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # submit-review.sh — dismiss stale conductor review, file off-diff issues, submit formal review
+# (or, with `[review] delivery = "comment"` in .conductor/pipeline.toml, post the review as a
+# marked PR issue comment and fold the earlier ones; see lib-review-delivery.sh, #3626)
 # Called as a script step after review-aggregator. Env vars: PRIOR_OUTPUT, PR_NUMBER, DRY_RUN,
 # FILE_OFF_DIFF ("false" lists off-diff findings in the review body instead of filing issues),
 # BASE_BRANCH (the PR's base from resolve-pr-base, falling back to `gh pr view`; used by the off-diff
@@ -12,6 +14,8 @@
 # holding the final verdict, findings and scope. review-scope.sh and reuse-review.sh
 # read it back so iterate-pr can triage this review instead of re-reviewing the
 # same commit (#3307). It is left out when the body would near GitHub's size cap.
+# The body also carries <!-- conductor-review-commit: SHA --> (the PR head it reviewed), which is
+# where the readers take a review comment's commit from (a formal review has commit_id).
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -23,6 +27,10 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-review-pipeline.sh)"
 # shellcheck source=lib-pin-change.sh
 source "$(lib_path lib-pin-change.sh)"
+# shellcheck source=lib-trusted-review.sh
+source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -38,6 +46,12 @@ fi
 
 if ! [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
   echo "PR_NUMBER is not a valid number: '${PR_NUMBER}' — aborting."
+  exit 1
+fi
+
+# How the review is posted: a formal PR review or a marked issue comment (#3626).
+if ! DELIVERY=$(review_delivery); then
+  echo "Could not read the review delivery setting — aborting." >&2
   exit 1
 fi
 
@@ -126,6 +140,7 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   echo "TICKET_SOURCE_ID: ${TICKET_SOURCE_ID:-<not set>}"
   echo "CONDUCTOR_REPO:   ${CONDUCTOR_REPO:-<not set>}"
   echo "file_off_diff:    ${FILE_OFF_DIFF_ENABLED}"
+  echo "delivery:         ${DELIVERY}"
   echo "reviewed_by:"
   echo "${PRIOR_OUTPUT}" | jq -r '.reviewed_by // ""'
   echo "blocking_findings:"
@@ -140,9 +155,22 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Dismiss any existing conductor review on this PR
+# 3. Dismiss any existing conductor review on this PR (comment delivery: list the earlier
+#    review comments, folded after the new one is posted in step 6a)
 # ---------------------------------------------------------------------------
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner)
+
+EARLIER_COMMENT_IDS=""
+if [ "${DELIVERY}" = "comment" ]; then
+  # Only trusted, not yet folded conductor comments: anyone can post the marker, and folding
+  # someone else's comment isn't this step's business.
+  if EARLIER_JSON=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
+    EARLIER_COMMENT_IDS=$(printf '%s' "${EARLIER_JSON}" | jq -r --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
+      .[] | select(.state != "DISMISSED") | select(trusted_author($bots)) | .node_id // empty' 2>/dev/null || true)
+  else
+    echo "Warning: could not list conductor review comments on PR #${PR_NUMBER}; earlier ones are not folded" >&2
+  fi
+fi
 
 # Only APPROVED and CHANGES_REQUESTED reviews can be dismissed. GitHub rejects
 # DISMISSED ones ("Can not dismiss a dismissed pull request review") and
@@ -150,7 +178,10 @@ OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner)
 # A failed listing or dismissal doesn't stop the new review from being posted,
 # but it's reported: a stale CHANGES_REQUESTED review left on the PR can block
 # the merge. gh_retry writes gh's error to stderr.
-if ! REVIEW_IDS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" \
+REVIEW_IDS=""
+if [ "${DELIVERY}" = "comment" ]; then
+  :
+elif ! REVIEW_IDS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" \
   --jq '.[] | select((.body | contains("<!-- conductor-review -->"))
                      and (.state == "APPROVED" or .state == "CHANGES_REQUESTED")) | .id'); then
   echo "Warning: could not list conductor reviews on PR #${PR_NUMBER}; stale reviews were not dismissed" >&2
@@ -479,6 +510,22 @@ if [ -n "${UNFILED_OFF_DIFF}" ]; then
 ${UNFILED_OFF_DIFF}"
 fi
 
+# The commit this review covers: the PR head, which is what GitHub records as a formal
+# review's commit_id. A review comment has no commit_id, so the readers take it from this
+# marker (lib-review-delivery.sh, #3626). Carried in both deliveries, so switching works.
+REVIEWED_SHA=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
+if ! [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  REVIEWED_SHA=$(git rev-parse HEAD 2>/dev/null || true)
+fi
+if [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  REVIEW_BODY="${REVIEW_BODY}
+
+<!-- conductor-review-commit: ${REVIEWED_SHA} -->"
+else
+  REVIEWED_SHA=""
+  echo "Warning: could not resolve the PR head commit; the review carries no commit marker." >&2
+fi
+
 # Machine-readable payload for review reuse (#3307). Built from the final,
 # post-adjustment findings so it matches what this review says. base64 keeps a
 # "-->" inside a message from closing the comment. Never fails the step.
@@ -512,51 +559,73 @@ trap 'rm -f "${REVIEW_BODY_FILE}"' EXIT
 echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
 
 # ---------------------------------------------------------------------------
-# 6. Submit formal review
+# 6. Submit formal review (comment delivery: post a marked issue comment)
 # ---------------------------------------------------------------------------
-
-# GitHub disallows REQUEST_CHANGES on your own PR — detect and fall back to COMMENT.
-# Retried: a lookup lost to a network blip would send REQUEST_CHANGES on an own PR.
-# gh_retry's retry notes and the final gh error go to the step log (stderr).
-PR_AUTHOR=$(gh_retry gh pr view "${PR_NUMBER}" --json author -q .author.login || true)
-CURRENT_USER=$(gh_retry gh api user -q .login || true)
-if [ -z "${PR_AUTHOR}" ]; then
-  echo "Warning: could not resolve the PR author; assuming this is not your own PR." >&2
-elif [ -z "${CURRENT_USER}" ]; then
-  # Expected under the conductor-ai-reviewer App token (#3331): the App never
-  # authors the PR, so REQUEST_CHANGES is the right event.
-  echo "gh api user is unavailable (a GitHub App token?); treating this as not your own PR."
-fi
-IS_OWN_PR="false"
-if [ -n "${PR_AUTHOR}" ] && [ -n "${CURRENT_USER}" ] && [ "${PR_AUTHOR}" = "${CURRENT_USER}" ]; then
-  IS_OWN_PR="true"
-fi
-
-# Posting the review is retried on transient gh failures (#3239): one network
-# blip here used to fail the whole run after every reviewer had finished.
-if [ "${OVERALL_APPROVED}" = "true" ] && [ "${WITHHOLD_APPROVAL}" = "true" ]; then
-  echo "Approval withheld (review pipeline changed or unchecked) — submitting a COMMENT review so a person must approve (#3293)…"
+POSTED_OUT=""
+if [ "${DELIVERY}" = "comment" ]; then
+  # A comment carries no approval, so the own-PR and withheld-approval cases don't arise:
+  # the verdict lives in the heading and the data payload.
+  echo "Posting the review as a PR comment on PR #${PR_NUMBER} (review delivery: comment)…"
   EVENT="COMMENT"
-  gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
-elif [ "${OVERALL_APPROVED}" = "true" ]; then
-  echo "Submitting APPROVE review for PR #${PR_NUMBER}…"
-  EVENT="APPROVE"
-  gh_retry gh pr review "${PR_NUMBER}" --approve --body-file "${REVIEW_BODY_FILE}"
-elif [ "${IS_OWN_PR}" = "true" ]; then
-  echo "PR author matches current user — submitting COMMENT review (GitHub disallows REQUEST_CHANGES on own PRs)…"
-  EVENT="COMMENT"
-  gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+  POSTED_OUT=$(gh_retry gh pr comment "${PR_NUMBER}" --body-file "${REVIEW_BODY_FILE}")
+  echo "Review submitted successfully."
+
+  # 6a. Fold the earlier conductor review comments, after the post, so a failed post never
+  # leaves the PR without a review. A failed fold is only a warning.
+  if [ -n "${EARLIER_COMMENT_IDS}" ]; then
+    while IFS= read -r node_id; do
+      [ -z "${node_id}" ] && continue
+      echo "Folding earlier conductor review comment ${node_id}…"
+      if ! min_err=$(minimize_review_comment "${node_id}" 2>&1); then
+        echo "Warning: could not fold earlier conductor review comment ${node_id}: ${min_err}" >&2
+      fi
+    done <<< "${EARLIER_COMMENT_IDS}"
+  fi
 else
-  echo "Submitting REQUEST CHANGES review for PR #${PR_NUMBER}…"
-  EVENT="REQUEST_CHANGES"
-  gh_retry gh pr review "${PR_NUMBER}" --request-changes --body-file "${REVIEW_BODY_FILE}"
-fi
+  # GitHub disallows REQUEST_CHANGES on your own PR — detect and fall back to COMMENT.
+  # Retried: a lookup lost to a network blip would send REQUEST_CHANGES on an own PR.
+  # gh_retry's retry notes and the final gh error go to the step log (stderr).
+  PR_AUTHOR=$(gh_retry gh pr view "${PR_NUMBER}" --json author -q .author.login || true)
+  CURRENT_USER=$(gh_retry gh api user -q .login || true)
+  if [ -z "${PR_AUTHOR}" ]; then
+    echo "Warning: could not resolve the PR author; assuming this is not your own PR." >&2
+  elif [ -z "${CURRENT_USER}" ]; then
+    # Expected under the conductor-ai-reviewer App token (#3331): the App never
+    # authors the PR, so REQUEST_CHANGES is the right event.
+    echo "gh api user is unavailable (a GitHub App token?); treating this as not your own PR."
+  fi
+  IS_OWN_PR="false"
+  if [ -n "${PR_AUTHOR}" ] && [ -n "${CURRENT_USER}" ] && [ "${PR_AUTHOR}" = "${CURRENT_USER}" ]; then
+    IS_OWN_PR="true"
+  fi
 
-echo "Review submitted successfully."
+  # Posting the review is retried on transient gh failures (#3239): one network
+  # blip here used to fail the whole run after every reviewer had finished.
+  if [ "${OVERALL_APPROVED}" = "true" ] && [ "${WITHHOLD_APPROVAL}" = "true" ]; then
+    echo "Approval withheld (review pipeline changed or unchecked) — submitting a COMMENT review so a person must approve (#3293)…"
+    EVENT="COMMENT"
+    gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+  elif [ "${OVERALL_APPROVED}" = "true" ]; then
+    echo "Submitting APPROVE review for PR #${PR_NUMBER}…"
+    EVENT="APPROVE"
+    gh_retry gh pr review "${PR_NUMBER}" --approve --body-file "${REVIEW_BODY_FILE}"
+  elif [ "${IS_OWN_PR}" = "true" ]; then
+    echo "PR author matches current user — submitting COMMENT review (GitHub disallows REQUEST_CHANGES on own PRs)…"
+    EVENT="COMMENT"
+    gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+  else
+    echo "Submitting REQUEST CHANGES review for PR #${PR_NUMBER}…"
+    EVENT="REQUEST_CHANGES"
+    gh_retry gh pr review "${PR_NUMBER}" --request-changes --body-file "${REVIEW_BODY_FILE}"
+  fi
+
+  echo "Review submitted successfully."
+fi
 
 # ---------------------------------------------------------------------------
 # 7. Record the posted review (#3092)
 #
+# Comment delivery takes the URL `gh pr comment` prints (#3626). Review delivery:
 # `gh pr review` prints no URL, so look up the review just posted: the newest
 # conductor review submitted since this step started, preferring one by the
 # current gh user, else by a bot. Pipeline reviews are posted by the
@@ -568,7 +637,26 @@ echo "Review submitted successfully."
 # ---------------------------------------------------------------------------
 REVIEW_ID=""
 REVIEW_URL=""
-if REVIEWS_JSON=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews"); then
+if [ "${DELIVERY}" = "comment" ]; then
+  # `gh pr comment` prints the comment's URL. Without one, look for the newest marker comment
+  # carrying this review's commit marker, posted since this step started.
+  REVIEW_URL=$(printf '%s\n' "${POSTED_OUT}" | grep -oE 'https://[^[:space:]]+#issuecomment-[0-9]+' | tail -n 1 || true)
+  if [ -n "${REVIEW_URL}" ]; then
+    REVIEW_ID="${REVIEW_URL##*#issuecomment-}"
+  elif LOOKUP_JSON=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
+    LOOKUP=$(printf '%s' "${LOOKUP_JSON}" | jq -r --arg commit "${REVIEWED_SHA}" \
+      --argjson since "$((STEP_STARTED_EPOCH - POSTED_REVIEW_CLOCK_SKEW))" '
+      [.[] | select(($commit == "" or .commit_id == $commit)
+                    and (.submitted_at != null)
+                    and ((.submitted_at | fromdateiso8601? // 0) >= $since))]
+      | sort_by(.submitted_at, .id) | last // empty
+      | "\(.id)\t\(.html_url)"' 2>/dev/null || true)
+    if [ -n "${LOOKUP}" ]; then
+      REVIEW_ID="${LOOKUP%%$'\t'*}"
+      REVIEW_URL="${LOOKUP#*$'\t'}"
+    fi
+  fi
+elif REVIEWS_JSON=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews"); then
   # --paginate emits one JSON array per page; slurp and flatten them.
   LOOKUP=$(printf '%s' "${REVIEWS_JSON}" | jq -rs --arg user "${CURRENT_USER}" \
     --argjson since "$((STEP_STARTED_EPOCH - POSTED_REVIEW_CLOCK_SKEW))" '

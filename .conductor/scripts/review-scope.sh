@@ -23,6 +23,9 @@
 #   readable conductor-review-data payload (see submit-review.sh). The scope
 #   fields then carry that review's own scope, for a pushback-only re-review.
 #   FORCE_REVIEW=true, or any failed check, gives a full review instead.
+# The reviews are formal PR reviews or, with `[review] delivery = "comment"`, marked review
+# comments (lib-review-delivery.sh, #3626): a folded comment counts as DISMISSED, its commit
+# comes from its conductor-review-commit marker and reuse_review_id is the comment's id.
 # - full: no earlier conductor review, its commit is no longer in HEAD's
 #   history (rebase, force-push), or anything here fails. The first review of a
 #   PR always covers the whole PR, whatever the commit layout.
@@ -33,6 +36,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 emit() {
   # $1 = scope, $2 = since, $3 = context, $4 = reused review id (optional)
@@ -53,7 +58,7 @@ fi
 
 OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
 if [ -z "${OWNER_REPO}" ] \
-  || ! REVIEWS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" --jq '.[]' 2>/dev/null | jq -s '.'); then
+  || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null); then
   emit full "" "Could not read earlier reviews; reviewing the full PR."
   exit 0
 fi

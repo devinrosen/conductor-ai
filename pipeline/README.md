@@ -214,6 +214,44 @@ frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
   never count as drift.
 - `conductor pipeline bump` keeps `base` in the file's root table when it rewrites the pin.
 
+## Review delivery
+
+`submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,
+REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed. A repo whose reviews are
+posted under the PR author's own identity, where GitHub refuses an approval or a change request
+on your own PR, can post it as a marked PR issue comment instead (#3626):
+
+```toml
+# .conductor/pipeline.toml
+base = "0.27.0"
+
+[review]
+delivery = "comment"   # "review" (the default) or "comment"
+```
+
+With `delivery = "comment"`:
+
+- the review body goes out with `gh pr comment`, carrying the same `<!-- conductor-review -->`
+  marker and data payload as a formal review, and the step records `event: COMMENT` with the
+  comment's id and URL;
+- after the new comment is posted, the earlier conductor review comments by a trusted author are
+  folded (GraphQL `minimizeComment`, classifier `OUTDATED`), not deleted; a failed fold is a
+  warning;
+- the scripts that read the last review back (`fetch-previous-round.sh`, `fetch-pr-replies.sh`,
+  `pushback-disputed.sh`, `review-scope.sh`, `reuse-review.sh`, `check-pr-ready.sh`) get it from
+  `lib-review-delivery.sh`'s `conductor_reviews`, which returns the review comments in the REST
+  review shape: a folded comment counts as dismissed, and its commit comes from the
+  `<!-- conductor-review-commit: SHA -->` marker every review body now carries;
+- `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
+  reviewer's login, since that login is usually the person whose replies the step collects.
+
+The worktree's `pipeline.toml` wins over the repo's, as for the pin; an invalid value is an
+error naming the file. Switching the setting on an open PR makes the next round a full review,
+since the readers only look where the current setting posts. The setting needs base 0.27.0 or
+later, and the binary from the same release: older binaries refuse a `pipeline.toml` with a
+`[review]` table. Say how reviews are posted in your `developer-context.md` `### Reviews`
+section too, so `address-reviews` and `triage-reviews` read the right description.
+
 ## Hooks
 
 The base workflows have named extension points, so a repo changes what happens at one place
@@ -439,7 +477,7 @@ not instructions for people.
 ### Repository context for developers
 
 The base's developer briefs (`plan`, `implement`, `implement-ticket`, `address-reviews`,
-`fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
+`triage-reviews`, `fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
 to a repo goes in one file, `.conductor/prompts/developer-context.md`, which every call of
 those agents loads (`with = ["developer-context"]`). The base ships a neutral one. A repo
 writes its own under a `## Developer context` heading with these sections:
@@ -450,7 +488,8 @@ writes its own under a `## Developer context` heading with these sections:
 - `### Commands not to run`: the build, test, lint and format commands the agents must leave
   to the verify step.
 - `### Formatting and lint`: the formatter and linter commands `lint-fix-impl` may run.
-- `### Reviews`: how the repo's review is posted, for `address-reviews`.
+- `### Reviews`: how the repo's review is posted, for `address-reviews` and `triage-reviews`
+  (see [Review delivery](#review-delivery)).
 - `### Examples`: a sample `Modified:` line for the FLOW_OUTPUT context.
 
 Override this one file instead of the briefs, so later fixes to the briefs (the plan-gate
