@@ -90,6 +90,11 @@ pub struct SmokeTicket {
     pub same_repo_github: bool,
 }
 
+/// A GitHub issue of the repo, the only kind `#N` and a Closes line can name.
+fn is_repo_github_issue(t: &crate::tickets::Ticket, repo_id: &str) -> bool {
+    t.repo_id == repo_id && t.source_type == "github"
+}
+
 impl SmokeTicket {
     fn from_ticket(t: &crate::tickets::Ticket, repo_id: &str, given: bool) -> Self {
         Self {
@@ -98,7 +103,7 @@ impl SmokeTicket {
             source_type: t.source_type.clone(),
             title: t.title.clone(),
             given,
-            same_repo_github: t.repo_id == repo_id && t.source_type == "github",
+            same_repo_github: is_repo_github_issue(t, repo_id),
         }
     }
 
@@ -810,8 +815,13 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
 
     body.push_str("## Smokes\n\n");
     if let Some(t) = report.smoke_ticket.as_ref().filter(|t| !t.given) {
-        let title: String = t.title.chars().take(120).collect();
-        let fence = if title.contains('`') { "``" } else { "`" };
+        let title: String = t
+            .title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        let fence = "`".repeat(longest_backtick_run(&title) + 1);
         body.push_str(&format!(
             "Smoked with ticket {} ({fence} {title} {fence}), the repo's most recent known \
              ticket; a dry run changes nothing.\n\n",
@@ -1310,7 +1320,7 @@ pub fn run_bump(
     };
     let ticket_number = given
         .as_ref()
-        .filter(|t| t.repo_id == repo.id && t.source_type == "github")
+        .filter(|t| is_repo_github_issue(t, &repo.id))
         .map(|t| t.source_id.clone());
     let smoke_ticket = resolve_smoke_ticket(conn, &repo.id, given.as_ref())?;
 
