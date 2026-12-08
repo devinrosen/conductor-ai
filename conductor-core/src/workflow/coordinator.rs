@@ -2282,6 +2282,7 @@ mod tests {
                 None,
                 None,
             )),
+            None,
         ));
         let result = engine.run(&def, &mut state).unwrap();
         let steps = persistence.get_steps(&result.workflow_run_id).unwrap();
