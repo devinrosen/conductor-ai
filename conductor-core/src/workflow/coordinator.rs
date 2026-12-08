@@ -819,6 +819,7 @@ fn build_rk_engine_components(
     runtime_override: Option<String>,
     fresh_children: super::runkon_bridge::FreshChildren,
     smoke: Option<&super::SmokeStop>,
+    late: Option<Arc<crate::pipeline::LateBase>>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
         super::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(Arc::clone(
@@ -843,13 +844,71 @@ fn build_rk_engine_components(
             triggered_by_hook,
         )
         .with_fresh_children(fresh_children)
-        .with_smoke(smoke.cloned()),
+        .with_smoke(smoke.cloned())
+        .with_late_base(late),
     );
     RkEngineComponents {
         persistence,
         action_registry,
         child_runner,
     }
+}
+
+/// The per-run values of a `WorktreeRunContext`.
+struct RunContextIds {
+    working_dir: String,
+    repo_path: String,
+    worktree_id: Option<String>,
+    ticket_id: Option<String>,
+    repo_id: Option<String>,
+    run_id: String,
+    workflow_name: String,
+    parent_run_id: Option<String>,
+    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// The late-base state of a run that recorded no base: it adopts the first pin its worktree
+/// gains (#3618). `None` for a run that started with a base.
+fn new_late_base(
+    pipeline: &crate::pipeline::RunPipeline,
+    working_dir: &str,
+    repo_path: &str,
+    db: &std::path::Path,
+    run_id: &str,
+) -> Option<Arc<crate::pipeline::LateBase>> {
+    pipeline.base.is_none().then(|| {
+        Arc::new(crate::pipeline::LateBase::new(
+            working_dir,
+            repo_path,
+            db,
+            run_id,
+        ))
+    })
+}
+
+/// The run context of a start or resume: the pipeline's fallback roots, plus the run's
+/// late-base state when it has one.
+fn build_run_context(
+    pipeline: &crate::pipeline::RunPipeline,
+    late: Option<Arc<crate::pipeline::LateBase>>,
+    ids: RunContextIds,
+) -> Arc<dyn runkon_flow::traits::run_context::RunContext> {
+    let mut ctx = super::run_context::WorktreeRunContext::new(
+        ids.working_dir,
+        ids.repo_path,
+        ids.worktree_id,
+        ids.ticket_id,
+        ids.repo_id,
+        ids.run_id,
+        ids.workflow_name,
+        ids.parent_run_id,
+        ids.shutdown,
+    )
+    .with_fallback_roots(pipeline.fallback.clone());
+    if let Some(late) = late {
+        ctx = ctx.with_late_base(late);
+    }
+    Arc::new(ctx)
 }
 
 /// Build a schema resolver closure for the given workflow name.
@@ -862,7 +921,8 @@ fn make_schema_resolver(
     workflow_name: String,
     working_dir: String,
     repo_path: String,
-    fallback: runkon_flow::lookup::FallbackRoots,
+    run_ctx: Arc<dyn runkon_flow::traits::run_context::RunContext>,
+    late: Option<Arc<crate::pipeline::LateBase>>,
 ) -> Arc<
     dyn Fn(&str) -> runkon_flow::engine_error::Result<runkon_flow::output_schema::OutputSchema>
         + Send
@@ -875,9 +935,16 @@ fn make_schema_resolver(
             &repo_path,
             &schema_ref,
             Some(&workflow_name),
-            &fallback,
+            // Per lookup, so a base the run adopts after it started is searched (#3618).
+            run_ctx.fallback_roots(),
         )
-        .map_err(|e| runkon_flow::engine_error::EngineError::Workflow(e.to_string()))
+        .map_err(|e| {
+            let message = match &late {
+                Some(late) => late.annotate_miss(e),
+                None => e.to_string(),
+            };
+            runkon_flow::engine_error::EngineError::Workflow(message)
+        })
     })
 }
 
@@ -1161,6 +1228,13 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     // Reuse the snapshot JSON already computed during setup to avoid a second serialization.
     let rk_def = deserialize_workflow_snapshot(&snapshot_json)?;
 
+    let late = new_late_base(
+        &pipeline,
+        &params.working_dir,
+        &params.repo_path,
+        &db,
+        &wf_run_id,
+    );
     let RkEngineComponents {
         persistence,
         action_registry,
@@ -1174,6 +1248,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         params.runtime.clone(),
         super::runkon_bridge::FreshChildren::None,
         params.smoke.as_ref(),
+        late.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -1189,11 +1264,28 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         Some(repo_owner.clone()),
     );
 
+    let run_ctx = build_run_context(
+        &pipeline,
+        late.clone(),
+        RunContextIds {
+            working_dir: params.working_dir.clone(),
+            repo_path: params.repo_path.clone(),
+            worktree_id: params.worktree_id.clone(),
+            ticket_id: params.ticket_id.clone(),
+            repo_id: effective_repo_id_owned,
+            run_id: wf_run_id.clone(),
+            workflow_name: workflow.name.clone(),
+            parent_run_id: parent_run_id_opt(&parent_run_id),
+            shutdown: params.exec_config.shutdown.clone(),
+        },
+    );
+
     let schema_resolver = make_schema_resolver(
         workflow.name.clone(),
         params.working_dir.clone(),
         params.repo_path.clone(),
-        pipeline.fallback.clone(),
+        run_ctx.clone(),
+        late,
     );
 
     let mut rk_exec_config = params.exec_config.clone();
@@ -1215,20 +1307,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         script_env_provider,
         workflow_run_id: wf_run_id.clone(),
         workflow_name: workflow.name.clone(),
-        run_ctx: std::sync::Arc::new(
-            super::run_context::WorktreeRunContext::new(
-                params.working_dir.clone(),
-                params.repo_path.clone(),
-                params.worktree_id.clone(),
-                params.ticket_id.clone(),
-                effective_repo_id_owned,
-                wf_run_id.clone(),
-                workflow.name.clone(),
-                parent_run_id_opt(&parent_run_id),
-                params.exec_config.shutdown.clone(),
-            )
-            .with_fallback_roots(pipeline.fallback.clone()),
-        ) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+        run_ctx,
         extra_plugin_dirs: params.extra_plugin_dirs.clone(),
         model: params.model.clone(),
         exec_config: rk_exec_config,
@@ -1829,6 +1908,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         crate::workflow::set_workflow_run_inputs(&guard, &wf_run.id, &resume_inputs)?;
     }
 
+    let late = new_late_base(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
         persistence,
         action_registry,
@@ -1842,6 +1922,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         input.runtime.map(String::from),
         fresh_children,
         None,
+        late.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -1857,11 +1938,28 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         Some(repo_owner.clone()),
     );
 
+    let run_ctx = build_run_context(
+        &pipeline,
+        late.clone(),
+        RunContextIds {
+            working_dir: worktree_path.clone(),
+            repo_path: repo_path.clone(),
+            worktree_id: wf_run.worktree_id.clone(),
+            ticket_id: wf_run.ticket_id.clone(),
+            repo_id: wf_run.repo_id.clone(),
+            run_id: wf_run.id.clone(),
+            workflow_name: wf_run.workflow_name.clone(),
+            parent_run_id: parent_run_id_opt(&wf_run.parent_run_id),
+            shutdown: input.shutdown.clone(),
+        },
+    );
+
     let schema_resolver = make_schema_resolver(
         wf_run.workflow_name.clone(),
         worktree_path.clone(),
         repo_path.clone(),
-        pipeline.fallback.clone(),
+        run_ctx.clone(),
+        late,
     );
 
     let event_sinks: Arc<[Arc<dyn runkon_flow::EventSink>]> = Arc::from(input.event_sinks.clone());
@@ -1872,20 +1970,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         script_env_provider,
         workflow_run_id: wf_run.id.clone(),
         workflow_name: wf_run.workflow_name.clone(),
-        run_ctx: std::sync::Arc::new(
-            super::run_context::WorktreeRunContext::new(
-                worktree_path.clone(),
-                repo_path,
-                wf_run.worktree_id.clone(),
-                wf_run.ticket_id.clone(),
-                wf_run.repo_id.clone(),
-                wf_run.id.clone(),
-                wf_run.workflow_name.clone(),
-                parent_run_id_opt(&wf_run.parent_run_id),
-                input.shutdown.clone(),
-            )
-            .with_fallback_roots(pipeline.fallback.clone()),
-        ) as std::sync::Arc<dyn runkon_flow::traits::run_context::RunContext>,
+        run_ctx,
         extra_plugin_dirs: vec![],
         model: input.model.map(String::from),
         exec_config: runkon_flow::types::WorkflowExecConfig {
@@ -2185,8 +2270,19 @@ mod tests {
         state.schema_resolver = Some(make_schema_resolver(
             "w".to_string(),
             ws_path.clone(),
-            ws_path,
-            runkon_flow::lookup::FallbackRoots::default(),
+            ws_path.clone(),
+            Arc::new(crate::workflow::run_context::WorktreeRunContext::new(
+                ws_path.clone(),
+                ws_path,
+                None,
+                None,
+                None,
+                "r",
+                "w",
+                None,
+                None,
+            )),
+            None,
         ));
         let result = engine.run(&def, &mut state).unwrap();
         let steps = persistence.get_steps(&result.workflow_run_id).unwrap();

@@ -329,3 +329,151 @@ fn listing_reads_the_base_from_the_cache_and_never_downloads() {
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert_eq!(names, ["mine"]);
 }
+
+/// An executable script in the temp workspace root (outside `.conductor/`).
+fn write_tool(e: &Env, name: &str, body: &str) -> std::path::PathBuf {
+    let path = e.ws.path().join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n{body}\n{}",
+            OK_SCRIPT.trim_start_matches("#!/bin/sh\n")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// The shape of #3618: the repo has no pin, its implement step adds the first pin and deletes
+/// the repo's `review-pr.wf`, and a later `call workflow` needs the base's copy.
+#[test]
+fn a_run_that_adds_the_first_pin_finds_a_deleted_override_in_the_base() {
+    let version = "7.1.1";
+    install_fixture_base(
+        &base_cache_root(),
+        version,
+        &[
+            (
+                "workflows/review-pr.wf",
+                &wf(
+                    "review-pr",
+                    " script rv { run = \".conductor/scripts/base-only.sh\" }",
+                ),
+            ),
+            ("scripts/base-only.sh", OK_SCRIPT),
+        ],
+    );
+    let e = env(version);
+    std::fs::remove_file(e.ws.path().join(".conductor/pipeline.toml")).unwrap();
+    write_repo_file(
+        &e.ws,
+        "workflows/iterate-pr.wf",
+        &wf("iterate-pr", " call workflow review-pr"),
+    );
+    write_repo_file(
+        &e.ws,
+        "workflows/review-pr.wf",
+        &wf(
+            "review-pr",
+            " script rv { run = \".conductor/scripts/repo-only.sh\" }",
+        ),
+    );
+    write_repo_file(&e.ws, "scripts/repo-only.sh", OK_SCRIPT);
+
+    let ws = e.ws.path().display().to_string();
+    let implement = write_tool(
+        &e,
+        "implement.sh",
+        &format!(
+            "printf 'base = \"{version}\"\\n' > '{ws}/.conductor/pipeline.toml'\n\
+             rm '{ws}/.conductor/workflows/review-pr.wf'"
+        ),
+    );
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "ticket-to-pr",
+            &format!(
+                " script implement {{ run = \"{}\" }}\n \
+                 script from-base {{ run = \".conductor/scripts/base-only.sh\" }}\n \
+                 call workflow iterate-pr",
+                implement.display()
+            ),
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
+        .expect("the run finds review-pr in the base it adopted");
+    assert!(result.all_succeeded);
+
+    for name in ["ticket-to-pr", "iterate-pr", "review-pr"] {
+        let rec = recorded(&e, name).unwrap_or_else(|| panic!("{name} recorded no base"));
+        assert_eq!(rec.base_version, version, "{name}");
+    }
+}
+
+#[test]
+fn a_run_that_started_without_a_pin_and_never_gets_one_records_nothing() {
+    let e = env("7.1.2");
+    std::fs::remove_file(e.ws.path().join(".conductor/pipeline.toml")).unwrap();
+    write_repo_file(&e.ws, "scripts/plain.sh", OK_SCRIPT);
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "plain",
+            " script s { run = \".conductor/scripts/plain.sh\" }",
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def)).unwrap();
+    assert!(result.all_succeeded);
+    assert!(recorded(&e, "plain").is_none());
+}
+
+/// A run that started with a base never adopts a rewritten pin: the file only the second
+/// base has stays unfindable.
+#[test]
+fn a_run_that_started_with_a_base_does_not_adopt_a_rewritten_pin() {
+    let (v1, v2) = ("7.1.3", "7.1.4");
+    install_fixture_base(&base_cache_root(), v1, &[("scripts/one.sh", OK_SCRIPT)]);
+    install_fixture_base(
+        &base_cache_root(),
+        v2,
+        &[
+            (
+                "workflows/only-v2.wf",
+                &wf(
+                    "only-v2",
+                    " script s { run = \".conductor/scripts/one.sh\" }",
+                ),
+            ),
+            ("scripts/one.sh", OK_SCRIPT),
+        ],
+    );
+    let e = env(v1);
+    let ws = e.ws.path().display().to_string();
+    let rewrite = write_tool(
+        &e,
+        "rewrite.sh",
+        &format!("printf 'base = \"{v2}\"\\n' > '{ws}/.conductor/pipeline.toml'"),
+    );
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "keeps-base",
+            &format!(
+                " script rewrite {{ run = \"{}\" }}\n call workflow only-v2",
+                rewrite.display()
+            ),
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def));
+    let failed = result.map(|r| !r.all_succeeded).unwrap_or(true);
+    assert!(
+        failed,
+        "the run must not find a workflow only the new pin has"
+    );
+    assert_eq!(recorded(&e, "keeps-base").unwrap().base_version, v1);
+}

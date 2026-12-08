@@ -19,6 +19,8 @@ pub(crate) struct WorktreeRunContext {
     /// when it has its own `.conductor/`. The `REPO_PATH` variable stays the registered repo.
     lookup_repo: PathBuf,
     fallback: FallbackRoots,
+    /// Set for a run that started without a base: adopts the first pin that appears (#3618).
+    late: Option<Arc<crate::pipeline::LateBase>>,
     injected: HashMap<&'static str, String>,
     run_id: String,
     workflow_name: String,
@@ -58,6 +60,7 @@ impl WorktreeRunContext {
             working_dir,
             lookup_repo,
             fallback: FallbackRoots::default(),
+            late: None,
             injected,
             run_id: run_id.into(),
             workflow_name: workflow_name.into(),
@@ -70,6 +73,13 @@ impl WorktreeRunContext {
     /// the worktree and repo for agents, snippets, scripts and `call workflow` children.
     pub(crate) fn with_fallback_roots(mut self, fallback: FallbackRoots) -> Self {
         self.fallback = fallback;
+        self
+    }
+
+    /// For a run that started without a base: the first lookup after its worktree gains a
+    /// pin adopts that base and records it on the run (#3618).
+    pub(crate) fn with_late_base(mut self, late: Arc<crate::pipeline::LateBase>) -> Self {
+        self.late = Some(late);
         self
     }
 }
@@ -107,8 +117,18 @@ impl RunContext for WorktreeRunContext {
         &self.lookup_repo
     }
 
+    /// Lazy by necessity: the engine looks agents, prompts and scripts up through this getter
+    /// and its trait has no adopt step, so for a run without a base it adopts the worktree's
+    /// first pin here. The child runner does not depend on that: it adopts explicitly through
+    /// its own `LateBase` handle before it resolves a child.
     fn fallback_roots(&self) -> &FallbackRoots {
-        &self.fallback
+        if !self.fallback.is_empty() {
+            return &self.fallback;
+        }
+        match &self.late {
+            Some(late) => late.adopt_if_pinned().unwrap_or(&self.fallback),
+            None => &self.fallback,
+        }
     }
 }
 
@@ -324,5 +344,64 @@ mod worktree_layer_tests {
         assert!(roots
             .iter()
             .any(|p| p == &base.path().canonicalize().unwrap() || p == base.path()));
+    }
+}
+
+#[cfg(test)]
+mod late_base_tests {
+    use super::*;
+    use crate::pipeline::LateBase;
+
+    fn bare_ws(pin: Option<&str>) -> tempfile::TempDir {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".conductor")).unwrap();
+        if let Some(v) = pin {
+            std::fs::write(
+                ws.path().join(".conductor/pipeline.toml"),
+                format!("base = \"{v}\"\n"),
+            )
+            .unwrap();
+        }
+        ws
+    }
+
+    #[test]
+    fn no_pin_means_no_roots_even_with_a_late_base() {
+        let ws = bare_ws(None);
+        let w = ws.path().to_str().unwrap();
+        let ctx = WorktreeRunContext::new(w, w, None, None, None, "r", "wf", None, None)
+            .with_late_base(Arc::new(LateBase::new(ws.path(), ws.path(), "/no/db", "r")));
+        assert!(ctx.fallback_roots().is_empty());
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_adopted_leaves_its_cause_for_the_miss_error() {
+        let ws = bare_ws(Some("not a version!"));
+        let w = ws.path().to_str().unwrap();
+        let run_id = "r-late-base-error";
+        let late = Arc::new(LateBase::new(ws.path(), ws.path(), "/no/db", run_id));
+        let ctx = WorktreeRunContext::new(w, w, None, None, None, run_id, "wf", None, None)
+            .with_late_base(Arc::clone(&late));
+        assert!(ctx.fallback_roots().is_empty());
+        let cause = late.last_error().expect("a recorded cause");
+        assert!(cause.contains("pin"), "{cause}");
+        assert!(late
+            .annotate_miss("not found")
+            .ends_with(&format!("({cause})")));
+        // The pin is removed: the stale cause no longer applies.
+        std::fs::remove_file(crate::pipeline::pin_path(ws.path())).unwrap();
+        assert!(ctx.fallback_roots().is_empty());
+        assert_eq!(late.last_error(), None);
+        assert_eq!(late.annotate_miss("not found"), "not found");
+    }
+
+    #[test]
+    fn a_context_with_a_base_ignores_the_pin() {
+        let ws = bare_ws(Some("7.1.6"));
+        let base = tempfile::tempdir().unwrap();
+        let w = ws.path().to_str().unwrap();
+        let ctx = WorktreeRunContext::new(w, w, None, None, None, "r", "wf", None, None)
+            .with_fallback_roots(FallbackRoots::new([base.path()]).unwrap());
+        assert!(!ctx.fallback_roots().is_empty());
     }
 }
