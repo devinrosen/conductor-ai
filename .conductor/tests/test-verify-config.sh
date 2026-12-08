@@ -112,6 +112,61 @@ case_begin "vc_crate_of: nothing matches without a root package"
 lc 'crates = ["alpha"]' 'vc_load && vc_resolve_crates; echo "[$(vc_crate_of docs/x.md)] [$(vc_crate_of crates/alpha/x.rs)]"'
 assert_eq "[] [alpha]" "$STDOUT" "crate_of"
 
+# --- multi-line arrays (#3670) ----------------------------------------------------------
+
+case_begin "a multi-line array: one element per line, no trailing comma"
+lc 'crates = [
+  "beta",
+  "alpha"
+]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; vc_resolve_crates; printf "%s\n" "$VC_CRATES" | tr "\t" ":"'
+assert_eq "beta:crates/beta
+alpha:crates/alpha" "$STDOUT" "crates"
+
+case_begin "a multi-line array: a trailing comma, comments and blank lines between elements"
+lc '[features]
+alpha = [   # comment after the bracket
+  # a comment line
+  "f1",   # comment after an element
+
+  "f2", "f3",
+]
+beta = ["g"]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; echo "alpha=$(vc_features alpha) beta=$(vc_features beta)"'
+assert_eq "alpha=--features f1,f2,f3 beta=--features g" "$STDOUT" "features"
+
+case_begin "a multi-line array: the [commands] lint shape from conductor-mobile-ios#289"
+lc '[commands]
+lint = [
+  "swift package plugin --allow-writing-to-package-directory swiftformat . --lint",
+  "swift package plugin --allow-writing-to-package-directory swiftlint lint || true",
+]
+fix = ["swiftformat ."]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; printf "%s\n" "$VC_CMD_LINT"; echo "fix=$VC_CMD_FIX"'
+assert_eq "swift package plugin --allow-writing-to-package-directory swiftformat . --lint
+swift package plugin --allow-writing-to-package-directory swiftlint lint || true
+fix=swiftformat ." "$STDOUT" "lint commands"
+
+case_begin "a multi-line array: elements on the opening line and a comma on the next line"
+lc 'crates = ["alpha",
+  "beta"
+  , "root"]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; printf "%s\n" "$_VC_CFG_CRATES" | paste -sd, -'
+assert_eq "alpha,beta,root" "$STDOUT" "crates"
+
+case_begin "a multi-line empty array sets the key; keys and tables after it are still read"
+lc '[review]
+code_names = [
+]
+code_extensions = [
+  "swift",
+]
+detect_diff = "full"
+
+[smoke_inputs]
+x = ["k=v"]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; echo "names=$VC_REVIEW_CODE_NAMES_SET[$VC_REVIEW_CODE_NAMES] ext=$VC_REVIEW_CODE_EXTENSIONS diff=$VC_REVIEW_DETECT_DIFF x=$(vc_smoke_inputs x)"'
+assert_eq "names=1[] ext=swift diff=full x=k=v" "$STDOUT" "review"
+
+case_begin "a multi-line array with CRLF line endings"
+lc "$(printf 'crates = [\r\n  "alpha",\r\n  "beta",\r\n]\r\ntemplates = "tpl"\r')" 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; echo "$(printf "%s\n" "$_VC_CFG_CRATES" | paste -sd, -) tpl=$VC_TEMPLATES"'
+assert_eq "alpha,beta tpl=tpl" "$STDOUT" "crlf"
+
 # --- rejections: each must name the file and line, never be misread ---------------------
 
 reject() { # NAME CONFIG EXPECTED_SUBSTRING
@@ -129,12 +184,47 @@ reject "an unknown table" '[verify]
 x = "y"' ".conductor/verify.toml:1: unknown table [verify]"
 reject "an unknown key in a table" '[prebuild]
 cmd = "x"' ".conductor/verify.toml:2: unknown key"
-reject "a multi-line array" 'crates = [
+reject "an unclosed multi-line array" 'templates = "tpl"
+crates = [
   "a",
-  "b",
-]' ".conductor/verify.toml:1: multi-line arrays are not supported"
-reject "a multi-line array after the first element" 'crates = ["a",
-  "b"]' "multi-line arrays are not supported"
+  "b",' ".conductor/verify.toml:2: unterminated array: missing ]"
+reject "an unclosed array followed by a table" 'crates = [
+  "a",
+[prebuild]
+command = "x"' ".conductor/verify.toml:3: nested arrays are not supported"
+reject "a missing comma between lines" 'crates = [
+  "a"
+  "b"
+]' ".conductor/verify.toml:3: expected , or ] in the array"
+reject "a nested array on a continuation line" 'crates = [
+  ["a"],
+]' ".conductor/verify.toml:2: nested arrays are not supported"
+reject "an inline table on a continuation line" 'crates = [
+  { a = "b" },
+]' ".conductor/verify.toml:2: inline tables are not supported"
+reject "an unquoted element on a continuation line" 'crates = [
+  a,
+]' ".conductor/verify.toml:2: array elements must be quoted strings"
+reject "a double comma across lines" 'crates = [
+  "a",
+  ,
+]' ".conductor/verify.toml:3: expected a quoted string before \`,\`"
+reject "a leading comma" 'crates = [, "a"]' "expected a quoted string before \`,\`"
+reject "a double comma" 'crates = ["a",, "b"]' "expected a quoted string before \`,\`"
+reject "text after a multi-line array" 'crates = [
+  "a",
+] extra' ".conductor/verify.toml:3: unexpected text after the array"
+reject "a multi-line array for a string key" 'templates = [
+  "a",
+]' ".conductor/verify.toml:1: \`templates\` must be a string"
+reject "an unterminated string in a multi-line array" 'crates = [
+  "a,
+]' ".conductor/verify.toml:2: unterminated or unsupported string"
+reject "a bad smoke input inside a multi-line array" '[smoke_inputs]
+x = [
+  "k=v",
+  "novalue",
+]' ".conductor/verify.toml:4: smoke_inputs entries must be k=v"
 reject "an unquoted value" 'templates = tpl' ".conductor/verify.toml:1: the value of \`templates\` must be a quoted string"
 reject "an inline table" 'crates = { a = 1 }' "must be a quoted string or an array"
 reject "an array where a string belongs" 'templates = ["a"]' "\`templates\` must be a string"

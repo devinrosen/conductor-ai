@@ -482,14 +482,15 @@ A repo that isn't built with cargo declares its commands instead (#3625):
 [commands]                      # present (even empty) = command mode: no cargo anywhere
 build = "xcodebuild build -scheme App -destination 'generic/platform=iOS Simulator'"
 test = ["xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 16'"]
-lint = ["swift package plugin --allow-writing-to-package-directory swiftformat . --lint",
-        "swift package plugin --allow-writing-to-package-directory swiftlint lint || true"]
+lint = [
+  "swift package plugin --allow-writing-to-package-directory swiftformat . --lint",
+  "swift package plugin --allow-writing-to-package-directory swiftlint lint || true",
+]
 fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]
 ```
 
-(Each array stays on one line in a real file; it is wrapped here to fit.) With a `[commands]`
-table the repo needs no `Cargo.toml`, and each command runs with `bash -c` from the repo root,
-so a report-only check is written `… || true`. Every key is optional:
+With a `[commands]` table the repo needs no `Cargo.toml`, and each command runs with `bash -c`
+from the repo root, so a report-only check is written `… || true`. Every key is optional:
 
 - **verify** runs the commands when a changed file is outside `.conductor/` and isn't Markdown
   (a failed diff runs them too): `build` first as check `build`, then each `test` command as
@@ -563,9 +564,10 @@ runs `conductor workflow validate`. Neither change runs smokes; those follow cha
 `.wft` files.
 
 The file is a strict TOML subset parsed in awk, because the scripts run on macOS's bash 3.2
-with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line,
-and the five tables above, with bare or quoted keys. A multi-line array, an inline table, a
-dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
+with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line
+or across lines (one or more strings per line, with `#` comments and a trailing comma allowed,
+#3670), and the five tables above, with bare or quoted keys. A nested array, an unclosed array
+(named at the line it opens on), an inline table, a dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
 and line; it is never ignored. A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
 leaving verify to report it), makes validate-workflows report one blocking finding,
