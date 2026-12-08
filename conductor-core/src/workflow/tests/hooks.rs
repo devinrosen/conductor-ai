@@ -308,3 +308,108 @@ fn a_dry_run_smoke_runs_a_filled_hook() {
         .iter()
         .any(|(n, _)| n == "mine"));
 }
+
+/// The context of step `step` in the run of workflow `workflow`.
+fn context_of(e: &Env, workflow: &str, step: &str) -> Option<String> {
+    let conn = crate::db::open_database(&e.db_path).unwrap();
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM workflow_runs WHERE workflow_name = ?1",
+            [workflow],
+            |r| r.get(0),
+        )
+        .unwrap();
+    crate::workflow::get_workflow_steps(&conn, &id)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.step_name == step)
+        .and_then(|s| s.context_out)
+}
+
+/// A hook-after-iterate that declares two caller values (#3620) with `default = ""` and
+/// prints them as `<verify_result>/<review_verdict>`.
+fn hook_reading_caller_values(e: &Env) {
+    write_repo_file(
+        e,
+        "workflows/hook-after-iterate.wf",
+        &wf(
+            "hook-after-iterate",
+            r#" inputs {
+   verify_result default = ""
+   review_verdict default = ""
+ }
+ script read-values {
+   run = ".conductor/scripts/read-values.sh"
+   env = {
+     V = "{{verify_result}}"
+     R = "{{review_verdict}}"
+   }
+ }"#,
+        ),
+    );
+    write_repo_file(
+        e,
+        "scripts/read-values.sh",
+        "#!/bin/sh\necho '<<<FLOW_OUTPUT>>>'\n\
+         printf '{\"markers\": [], \"context\": \"%s/%s\"}\\n' \"$V\" \"$R\"\n\
+         echo '<<<END_FLOW_OUTPUT>>>'\n",
+    );
+}
+
+#[test]
+fn a_hook_reads_caller_values_passed_as_inputs() {
+    let version = "7.1.9";
+    install_fixture_base(&base_cache_root(), version, &[]);
+    let e = env(version);
+    hook_reading_caller_values(&e);
+    // Stands in for hook-context.sh: exports hook_* strings the call passes on.
+    write_repo_file(
+        &e,
+        "scripts/caller-values.sh",
+        "#!/bin/sh\necho '<<<FLOW_OUTPUT>>>'\n\
+         echo '{\"markers\": [], \"context\": \"values\", \"hook_verify_result\": \"passed\", \
+         \"hook_review_verdict\": \"approved\"}'\n\
+         echo '<<<END_FLOW_OUTPUT>>>'\n",
+    );
+    let def = parent(
+        r#" script caller-values { run = ".conductor/scripts/caller-values.sh" }
+ call workflow hook-after-iterate {
+   optional = true
+   inputs {
+     verify_result  = "{{hook_verify_result}}"
+     review_verdict = "{{hook_review_verdict}}"
+   }
+ }"#,
+    );
+
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
+        .expect("the run completes");
+    assert!(result.all_succeeded);
+    let steps = steps_of(&e, "hook-after-iterate");
+    assert_eq!(
+        status_of(&steps, "read-values"),
+        Some(WorkflowStepStatus::Completed),
+        "{steps:?}"
+    );
+    assert_eq!(
+        context_of(&e, "hook-after-iterate", "read-values").as_deref(),
+        Some("passed/approved")
+    );
+}
+
+#[test]
+fn a_hook_called_without_inputs_runs_on_its_defaults() {
+    let version = "7.1.10";
+    install_fixture_base(&base_cache_root(), version, &[]);
+    let e = env(version);
+    hook_reading_caller_values(&e);
+    let def = parent(" call workflow hook-after-iterate { optional = true }");
+
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
+        .expect("the run completes");
+    assert!(result.all_succeeded);
+    assert_eq!(
+        context_of(&e, "hook-after-iterate", "read-values").as_deref(),
+        Some("/")
+    );
+}

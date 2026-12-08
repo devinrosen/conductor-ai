@@ -174,11 +174,11 @@ validate` lists an unfilled hook as info.
 
 | Hook | Where it runs | Inputs |
 |---|---|---|
-| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | none (host variables such as `{{feature_base_branch}}` are available) |
-| `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | none |
-| `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | none |
-| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | none (`{{pr_number}}` is a host variable, and `pr_url` is not, so a hook derives the URL from it, for example with `gh pr view`) |
-| `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | none |
+| `hook-before-push` | `ticket-to-pr`, `iterate-pr` and `quick-fix-pr`'s first push, after `lint-fix` and `fmt-fix`, just before the push | the [caller values](#caller-values) (host variables such as `{{feature_base_branch}}` are available too) |
+| `hook-before-push-review` | `quick-fix-pr`'s second push (the review-fix block); its own name because two same-named calls in one workflow collide | the [caller values](#caller-values) |
+| `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
+| `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number` and `pr_url` |
+| `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
 
@@ -222,7 +222,48 @@ markers are visible to `if <step>.<marker>`. `conductor workflow validate` check
 
 Hooks need a base that contains them (0.24.0 or later) and a conductor that implements
 runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
-an unfilled one.
+an unfilled one. The caller values need base 0.26.1 or later; on an older base a hook that
+declares them sees its defaults.
+
+### Caller values
+
+A hook is a child workflow: it starts with no prior contexts, so it can't see the caller's
+steps (#3620). Before each non-review hook call (`hook-before-push`, `hook-before-push-review`,
+`hook-after-pr-opened`, `hook-after-iterate`, `hook-after-pr`), a script step named
+`hook-context` (`hook-context.sh`) reads the calling workflow's `prior_contexts`, the PR and
+HEAD, and the call passes the same fixed set of values as inputs:
+
+| Input | Value | Empty when |
+|---|---|---|
+| `pr_number` | the PR number | no PR yet (`hook-before-push` in `ticket-to-pr` and `quick-fix-pr`) |
+| `pr_url` | the PR URL | no PR yet, or `gh` couldn't resolve it |
+| `head_sha` | `git rev-parse HEAD` at the hook point | not in a git worktree |
+| `verify_result` | `passed` or `failed`, from the last `verify` step with structured output (`passed`) | no verify in this workflow's contexts |
+| `verify_failures` | that verify's `failure_count` (or its number of failing `checks`) | same |
+| `verify_runs` | the number of `verify` runs (1 = passed first time, 2–3 = the fix loop ran) | same |
+| `review_verdict` | `approved` or `changes_requested`, from the last `review-aggregator` (`overall_approved`) | no review yet |
+| `review_rounds` | the number of `review-aggregator` results, reused reviews included | same |
+| `review_blocking` | that aggregator's number of `blocking_findings` | same |
+| `review_summary` | that aggregator's one-line `summary` | same |
+
+- Every value is always passed, as a string, and `""` when it isn't known; a hook never gets a
+  literal `{{name}}` in a real run. A hook declares the ones it reads with `default = ""`, so a
+  hand run of the hook works, and ignores the rest (undeclared inputs are accepted).
+- A hook reads them like any input: `{{verify_result}}` in a script's `env`, or in an agent's
+  prompt.
+- The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
+  ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
+  `ticket-to-pr`'s verify is in the parent run. In `ticket-to-pr`'s `hook-after-pr` the review
+  values include `iterate-pr`'s reviews, because a child's contexts reach its parent.
+- `review_summary` is the aggregator's one-line summary, not the findings; those stay in the PR
+  review. To pass more (the `blocking_findings`, `reviewed_by` of the `review-aggregator`
+  structured output), a repo overrides `hook-context.sh` (layered resolution) to export more
+  `hook_*` fields, and the calling workflow to pass them: the base calls pass only the ten above.
+- Dry-run smokes skip script steps, so in a smoke `hook-context` exports nothing and a filled
+  hook receives the literal `{{hook_*}}` text. That is harmless, since the smoke also skips the
+  hook's scripts and stops at its first agent step, but don't expect clean values in a smoke.
+- `hook-before-review` and `hook-reviewers` keep their own inputs (above): they run inside
+  `review-pr`, which can't see its caller's verify.
 
 ### Scripts and libraries in overrides
 
