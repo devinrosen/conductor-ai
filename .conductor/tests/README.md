@@ -65,7 +65,7 @@ Command mode (`[commands]` in verify.toml, #3625) has cases in `test-verify-conf
 cargo-only key conflicts), `test-verify.sh` (stub `cmd-ok`/`cmd-fail` commands that log to `$CARGO_STUB_DIR/cmds`),
 `test-analyze-lint.sh` (`lint-ok`/`lint-fail`, logging to `calls`) and `test-fmt-fix.sh` (`fixer`/`fixer-fail` and a
 `cargo` stub that logs any call, on the `PATH` of those cases only, so they need no crate). Each asserts that no cargo
-ran.
+ran. `test-precheck-tests.sh` covers the precheck's command-mode skip (and that no `[commands]`, no verify.toml and a config error take the cargo path) with a `cargo` stub that logs its calls.
 
 `test-smoke-workflows.sh` covers `smoke-workflows.sh` (changed-file and caller detection (transitive) with
 `SMOKE_DETECT_ONLY=1`; result classification with a stub `conductor` set through `SMOKE_CONDUCTOR`, driven by
