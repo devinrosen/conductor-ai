@@ -16,7 +16,7 @@ pub use base::{
 };
 pub use bump::{
     bump_in_worktree, run_bump, BumpDeps, BumpOptions, BumpReport, CheckResults, CheckStatus,
-    ReleaseInfo, SmokeOutcome, ValidateOutcome, SMOKE_WORKFLOWS,
+    ReleaseInfo, SmokeOutcome, SmokeTicket, ValidateOutcome, NO_TICKETS_NOTE, SMOKE_WORKFLOWS,
 };
 pub use models::{
     active_model_overrides, agent_model_override, model_override_warnings, model_overrides,

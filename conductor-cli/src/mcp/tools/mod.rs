@@ -925,14 +925,16 @@ fn all_tools() -> Vec<Tool> {
              and opens a PR listing the deleted files, the overrides kept, the checks and `## Smokes`, \
              and the release notes of every version skipped. Returns the same JSON as \
              `conductor pipeline bump --json`. It takes a minute or more (downloads, validate, five \
-             smokes, push). Smokes of ticket-to-pr and quick-fix-pr are skipped without `ticket`.",
+             smokes, push). Without `ticket`, the smokes of ticket-to-pr and quick-fix-pr use the repo's most recent \
+             known ticket (open first), without linking or closing it; they are skipped only when \
+             conductor knows no ticket of the repo.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 ("version", "string", "Base version to move to, X.Y.Z (newer than the repo's pin)", true),
                 (
                     "ticket",
                     "string",
-                    "Conductor ticket ID: links the worktree (the smokes find their ticket) and adds the issue number to the PR title and a Closes line",
+                    "Conductor ticket ID: links the worktree (the smokes use it) and adds the issue number to the PR title and a Closes line; without it the smokes use the repo's most recent known ticket",
                     false,
                 ),
                 (

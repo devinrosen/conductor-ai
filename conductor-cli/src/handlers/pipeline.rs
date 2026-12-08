@@ -67,7 +67,7 @@ pub fn handle_bump_command(
         None => registered_repo_of_cwd(conn, config)?,
     };
     let exe = std::env::current_exe().context("cannot find the conductor executable")?;
-    let checker = |worktree: &Path| run_checks(&exe, worktree);
+    let checker = |worktree: &Path, ticket: Option<&str>| run_checks(&exe, worktree, ticket);
     let deps = pipeline::BumpDeps {
         download: &pipeline::http_download,
         cache_root: pipeline::base_cache_root(),
@@ -127,10 +127,12 @@ fn tail_of(text: &str) -> String {
 /// Run `workflow validate --all` and the dry-run smokes against `worktree` as subprocesses
 /// of this binary: `validate` prints directly and exits the process, so its behaviour (layer
 /// resolution, branch databases, JSON) stays exactly the existing command's. The smokes are
-/// skipped when the static validation failed.
+/// skipped when the static validation failed. `smoke_ticket`, when set, goes to every smoke
+/// as `--input ticket_id=<id>`; a workflow without that input ignores it.
 fn run_checks(
     exe: &Path,
     worktree: &Path,
+    smoke_ticket: Option<&str>,
 ) -> conductor_core::error::Result<pipeline::CheckResults> {
     let wt = worktree.display().to_string();
     let spawn = |args: &[&str]| -> conductor_core::error::Result<std::process::Output> {
@@ -162,7 +164,12 @@ fn run_checks(
     let mut smokes = Vec::new();
     if validate.passed {
         for name in pipeline::SMOKE_WORKFLOWS {
-            let out = spawn(&["workflow", "validate", name, "--dry-run", "--json"])?;
+            let ticket_input = smoke_ticket.map(|id| format!("ticket_id={id}"));
+            let mut args = vec!["workflow", "validate", name, "--dry-run", "--json"];
+            if let Some(input) = &ticket_input {
+                args.extend(["--input", input.as_str()]);
+            }
+            let out = spawn(&args)?;
             smokes.push(parse_smoke_output(
                 name,
                 &String::from_utf8_lossy(&out.stdout),
@@ -214,6 +221,7 @@ pub fn parse_smoke_output(
             )),
             missing_inputs: Vec::new(),
             warnings: Vec::new(),
+            note: None,
         },
     }
 }
@@ -300,6 +308,13 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
             v.detail
         ));
     }
+    if let Some(t) = r.smoke_ticket.as_ref().filter(|t| !t.given) {
+        out.push_str(&format!(
+            "\nsmokes used ticket {} ({}), the repo's most recent known ticket\n",
+            t.label(),
+            t.title
+        ));
+    }
     for s in &r.smokes {
         let status = match s.status {
             pipeline::CheckStatus::Pass => "pass",
@@ -308,7 +323,10 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
         };
         let detail = match (&s.run_id, &s.error, s.missing_inputs.is_empty()) {
             (Some(id), _, _) => format!(", run {id}"),
-            (None, _, false) => format!(", needs {}", s.missing_inputs.join(", ")),
+            (None, _, false) => match &s.note {
+                Some(note) => format!(", needs {} ({note})", s.missing_inputs.join(", ")),
+                None => format!(", needs {}", s.missing_inputs.join(", ")),
+            },
             (None, Some(e), true) => format!(", {e}"),
             _ => String::new(),
         };
@@ -623,6 +641,7 @@ mod tests {
                     true,
                 ),
             ],
+            smoke_ticket: None,
             release_notes: vec![],
             release_notes_error: None,
             old_base_error: None,
@@ -727,7 +746,35 @@ mod tests {
             text.contains("smoke ticket-to-pr: skip, needs ticket_id"),
             "{text}"
         );
+        assert!(!text.contains("smokes used ticket"), "{text}");
         assert!(text.contains("PR: https://github.com/o/r/pull/1"), "{text}");
+    }
+
+    #[test]
+    fn bump_text_names_the_fallback_ticket_and_the_no_tickets_note() {
+        let mut r = bump_report();
+        r.smokes[1].note = Some(pipeline::NO_TICKETS_NOTE.to_string());
+        let text = render_bump_text(&r);
+        assert!(
+            text.contains("smoke ticket-to-pr: skip, needs ticket_id (the repo has no tickets"),
+            "{text}"
+        );
+
+        r.smoke_ticket = Some(pipeline::SmokeTicket {
+            id: "01TICKET".into(),
+            source_id: "42".into(),
+            source_type: "github".into(),
+            title: "Some issue".into(),
+            given: false,
+            same_repo_github: true,
+        });
+        let text = render_bump_text(&r);
+        assert!(
+            text.contains(
+                "smokes used ticket #42 (Some issue), the repo's most recent known ticket"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
