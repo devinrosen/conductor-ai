@@ -105,9 +105,9 @@ new_case() {
   echo bob > "$stub/author"
 }
 
-run_submit() {
+run_submit() { # [ENV=VAL...]
   run_script submit-review.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
-    PR_NUMBER=7 BASE_BRANCH=main FILE_OFF_DIFF=false PRIOR_OUTPUT="$PRIOR"
+    PR_NUMBER=7 BASE_BRANCH=main FILE_OFF_DIFF=false PRIOR_OUTPUT="$PRIOR" "$@"
 }
 
 # review ID LOGIN TYPE SUBMITTED_AT [BODY] — a review object.
@@ -264,6 +264,47 @@ run_submit
 PRIOR="$OLD_PRIOR"
 assert_exit 0
 assert_eq "--comment" "$(tail -1 "$stub/posted")" "posted as a comment, not an approval"
+
+# --- REVIEW_NOTICE / REVIEW_NOTICE_WITHHOLD from review-pr's pipeline-notice step (#3641) ---
+GIVEN_NOTICE='> [!WARNING]
+> **Given notice** from the pipeline-notice step.
+
+- `given/file.md`'
+last_body() { jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json"; }
+
+case_begin "given notice and withhold=true: the body has it verbatim and a clean diff is a COMMENT (#3641)"
+new_case
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+run_submit REVIEW_NOTICE="$GIVEN_NOTICE" REVIEW_NOTICE_WITHHOLD=true
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_eq "--comment" "$(tail -1 "$stub/posted")" "posted as a comment, not an approval"
+case "$(last_body)" in *"$GIVEN_NOTICE"*) ;; *) fail "given notice not in the body: $(last_body)" ;; esac
+case "$(last_body)" in *"changes the review pipeline that reviewed it"*) fail "recomputed the notice" ;; esac
+
+case_begin "given empty notice and withhold=false win over a review-file change: approved, no notice (#3641)"
+new_case
+commit_file "$repo" .conductor/agents/review-correctness.md change "review agent"
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+run_submit REVIEW_NOTICE= REVIEW_NOTICE_WITHHOLD=false
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_eq "--approve" "$(tail -1 "$stub/posted")" "approved with the given flag"
+case "$(last_body)" in *"[!WARNING]"*) fail "notice added despite the given values: $(last_body)" ;; esac
+
+case_begin "placeholder withhold flag (an older review-pr.wf): submit-review computes the notice itself (#3641)"
+new_case
+commit_file "$repo" .conductor/agents/review-correctness.md change "review agent"
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+run_submit REVIEW_NOTICE='{{pipeline_notice}}' REVIEW_NOTICE_WITHHOLD='{{pipeline_notice_withhold}}'
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+assert_eq "--comment" "$(tail -1 "$stub/posted")" "posted as a comment, not an approval"
+case "$(last_body)" in *"changes the review pipeline that reviewed it"*) ;; *) fail "fallback notice missing: $(last_body)" ;; esac
+case "$(last_body)" in *"{{pipeline_notice}}"*) fail "placeholder leaked into the body" ;; esac
 
 case_begin "off-diff labels are allowlisted: an injected label is never created or applied (#3539)"
 new_case

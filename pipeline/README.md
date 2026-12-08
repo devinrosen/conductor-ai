@@ -259,6 +259,26 @@ later, and the binary from the same release: older binaries refuse a `pipeline.t
 `[review]` table. Say how reviews are posted in your `developer-context.md` `### Reviews`
 section too, so `address-reviews` and `triage-reviews` read the right description.
 
+### The self-review notice in an overriding `submit-review.sh`
+
+A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list, including
+`pipeline.toml`) was reviewed by its own changes, so its review carries a warning, plus the
+pin-change section on a pin bump ([below](#moving-to-a-new-base-version)), and must not
+approve. review-pr's `pipeline-notice` step (`review-notice.sh`, with the logic in
+`lib-review-notice.sh`) computes both early in the run and passes them to `submit-review` as
+two env vars (#3641):
+
+- `REVIEW_NOTICE`: markdown starting with a `> [!WARNING]` block, or empty;
+- `REVIEW_NOTICE_WITHHOLD`: `"true"` when the review must not approve (the pipeline changed, or
+  the check couldn't run), else `"false"`.
+
+A repo's own `submit-review.sh` (posting a comment, say) keeps the notice by appending
+`REVIEW_NOTICE` to its body and posting a comment instead of an approval while
+`REVIEW_NOTICE_WITHHOLD` is `"true"`; it needs nothing else from the base. Keep the notice's
+wording: `check-pr-ready.sh` matches it in a posted review. The base `submit-review.sh` computes
+both itself when the flag isn't `"true"` or `"false"`, for a repo that overrides `review-pr.wf`
+without passing them.
+
 ## Hooks
 
 The base workflows have named extension points, so a repo changes what happens at one place
@@ -606,7 +626,7 @@ developer agents. A repo overrides either without touching the other. The `(revi
 5. **Any failed validate or smoke stops here.** Nothing is committed or pushed, the failure is printed with the worktree path, and the command exits 1. Fix the worktree and run the command again.
 6. Otherwise it commits `.conductor/` only (`chore(pipeline): move to pipeline base X.Y.Z`, with `(#N)` for a `--ticket` that is a GitHub issue of the repo), pushes and opens the PR. The body has `## Summary`, `## Deleted`, `## Deleted: unchanged copies of <old>` (with a note to restore one that something outside conductor runs), `## Referenced outside conductor` (the `.github/` hits), `## Overrides kept` (the marked ones first, each with the base's diff in a collapsed block; when the body would pass GitHub's size limit after the release notes became links, the diffs are left out with a pointer to `pipeline drift --since <old>`), `## Checks`, `## Smokes` (with the run IDs), `## Base release notes` (one block per version skipped, with `#N` pointed at conductor-ai, closing keywords and `@mentions` defused so the PR neither closes nor notifies anyone; text meant only for the release PR is dropped: a `<!-- release-pr-only -->` section, the `> **Merge with` blockquote, the `🤖 Generated with` line and the session link) and a `Closes #N` line for the ticket. A release note that can't be fetched becomes a link, not a failure.
 
-**Review of a bump PR.** A PR that changes `.conductor/pipeline.toml` changes the reviewers that review it, so review-pr posts a COMMENT, not an approval, and a person signs off. The review's self-review notice adds a "Pipeline base pin changed: X → Y" section (`lib-pin-change.sh`): the two versions, a link to each conductor-ai release in between, and the base's review files (review agents, review schemas, `review-pr.wf` and the review scripts) that were added, removed or modified between the two versions. It fetches both with `conductor pipeline fetch` and compares the cached trees, so it works with any installed conductor from 0.24.0. When a fetch or the release list fails, the section says so and the approval is still withheld.
+**Review of a bump PR.** A PR that changes `.conductor/pipeline.toml` changes the reviewers that review it, so review-pr posts a COMMENT, not an approval, and a person signs off. The review's self-review notice (review-pr's `pipeline-notice` step, `lib-review-notice.sh`) adds a "Pipeline base pin changed: X → Y" section (`lib-pin-change.sh`): the two versions, a link to each conductor-ai release in between, and the base's review files (review agents, review schemas, `review-pr.wf` and the review scripts) that were added, removed or modified between the two versions. It fetches both with `conductor pipeline fetch` and compares the cached trees, so it works with any installed conductor from 0.24.0. When a fetch or the release list fails, the section says so and the approval is still withheld. A repo with its own `submit-review.sh` gets the notice too when the override appends `REVIEW_NOTICE` ([above](#the-self-review-notice-in-an-overriding-submit-reviewsh)).
 
 `--dry-run` prints what would be deleted and kept (both lists and the `.github/` warning), against the repo's main checkout, without a worktree, the checks or a PR. The first move to a base from a fork of the base's files still needs the manual steps under [Migrating a repo](#migrating-a-repo) (verify.toml, developer context, hooks); the bump covers the pin, the identical copies and the checks.
 
@@ -636,7 +656,9 @@ pin-only PR first, or restart `iterate-pr` on the PR when a run fails with `Work
    convention, conventions file or review description with a `developer-context.md` (above).
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a
    script, agent, schema or workflow the repo really changes (its own `verify.wf` ([above](#replaceable-workflows)), its own
-   aggregator or `submit-review.sh`). A kept override shadows the base file of the same name.
+   aggregator or `submit-review.sh`). A kept override shadows the base file of the same name. A
+   kept `submit-review.sh` must append `REVIEW_NOTICE` to its body and not approve while
+   `REVIEW_NOTICE_WITHHOLD` is `"true"` ([above](#the-self-review-notice-in-an-overriding-submit-reviewsh)).
 5. Repo-only scripts, agents and detect steps the hooks use stay in the repo. Delete library
    copies (`lib-diff-range.sh`, `lib-branch-home.sh`, ...) kept only because an override
    sources them, and have the override load them with `lib_path` ([above](#scripts-and-libraries-in-overrides)).
