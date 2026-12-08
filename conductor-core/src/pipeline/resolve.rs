@@ -7,9 +7,14 @@
 //! and the base's SHA-256 on its row, and rebuilds the same roots for child runs and
 //! resumes from that record ([`RunPipeline::from_recorded`]). Nothing re-reads
 //! `pipeline.toml` after the start, so editing it mid-run changes nothing for the run.
+//!
+//! One exception: a run that started with no base (a repo's first-pin PR) may adopt the
+//! base its worktree pins later, once ([`LateBase`], #3618). It records that base on its row,
+//! and from then on behaves like any run that started with one.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
@@ -261,6 +266,152 @@ impl RunPipeline {
     /// The base checksum, for recording.
     pub fn base_sha256(&self) -> Option<&str> {
         self.base.as_ref().map(|b| b.sha256.as_str())
+    }
+}
+
+/// The state of a run that started without a base and may adopt one (#3618).
+///
+/// On a repo's first-pin PR the run starts with no pin, then its implement step adds
+/// `pipeline.toml` and deletes repo overrides the base now provides. The first lookup after
+/// the pin appears ([`adopt_if_pinned`](Self::adopt_if_pinned)) resolves it (fetching if
+/// needed), records it on the run's row, and serves its roots from then on. The base layer is
+/// searched last, so adopting it only turns a miss into a hit. A run that started with a base
+/// never has a `LateBase`, so it never re-reads the pin.
+pub struct LateBase {
+    working_dir: PathBuf,
+    repo_path: PathBuf,
+    db_path: PathBuf,
+    run_id: String,
+    adopted: OnceLock<FallbackRoots>,
+    /// Serialises adoption; holds the last pinned version that failed to resolve, so a broken
+    /// pin or failed download warns once per version, not on every lookup.
+    failed: Mutex<Option<String>>,
+    /// Why the last adoption attempt failed; cleared when it succeeds or the pin is gone.
+    /// Appended to lookup-miss errors through [`annotate_miss`](Self::annotate_miss).
+    last_error: Mutex<Option<String>>,
+}
+
+impl LateBase {
+    pub fn new(
+        working_dir: impl Into<PathBuf>,
+        repo_path: impl Into<PathBuf>,
+        db_path: impl Into<PathBuf>,
+        run_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            working_dir: working_dir.into(),
+            repo_path: repo_path.into(),
+            db_path: db_path.into(),
+            run_id: run_id.into(),
+            adopted: OnceLock::new(),
+            failed: Mutex::new(None),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    fn set_error(&self, error: Option<String>) {
+        *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    }
+
+    /// Why the pin added after the run started could not be adopted, if it failed.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `message` with the adoption failure appended, for a lookup miss the failed adoption
+    /// caused. `message` unchanged when there is none.
+    pub fn annotate_miss(&self, message: impl std::fmt::Display) -> String {
+        match self.last_error() {
+            Some(cause) => format!("{message} ({cause})"),
+            None => message.to_string(),
+        }
+    }
+
+    /// The adopted roots, without any I/O.
+    pub fn roots(&self) -> Option<&FallbackRoots> {
+        self.adopted.get()
+    }
+
+    /// The adopted roots, adopting the worktree's pin first if one has appeared. `None` while
+    /// nothing is pinned or the pin can't be resolved or recorded.
+    pub fn adopt_if_pinned(&self) -> Option<&FallbackRoots> {
+        if let Some(r) = self.adopted.get() {
+            return Some(r);
+        }
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = self.adopted.get() {
+            return Some(r);
+        }
+        let version = match RunPipeline::pinned_version(&self.working_dir, &self.repo_path) {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                // The pin is gone (or never was): an earlier failure no longer applies.
+                self.set_error(None);
+                *failed = None;
+                return None;
+            }
+            Err(e) => {
+                let key = format!("invalid: {e}");
+                if failed.as_deref() != Some(key.as_str()) {
+                    tracing::warn!(run_id = %self.run_id, "ignoring the pipeline pin: {e}");
+                    self.set_error(Some(format!(
+                        "the pipeline pin added after the run started is invalid: {e}"
+                    )));
+                    *failed = Some(key);
+                }
+                return None;
+            }
+        };
+        if failed.as_deref() == Some(version.as_str()) {
+            return None;
+        }
+        match self.resolve_and_record() {
+            Ok(pipeline) => {
+                tracing::info!(
+                    run_id = %self.run_id,
+                    "adopted pipeline base {version} that the worktree pinned after the run started"
+                );
+                self.set_error(None);
+                Some(self.adopted.get_or_init(|| pipeline.fallback))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    run_id = %self.run_id,
+                    "could not adopt pipeline base {version} pinned after the run started: {e}"
+                );
+                self.set_error(Some(format!(
+                    "pipeline base {version}, pinned after the run started, could not be adopted: {e}"
+                )));
+                *failed = Some(version);
+                None
+            }
+        }
+    }
+
+    fn resolve_and_record(&self) -> Result<RunPipeline> {
+        let resolved = RunPipeline::resolve(
+            &self.working_dir,
+            &self.repo_path,
+            FetchPolicy::FetchIfMissing,
+        )?;
+        // A fresh connection, never the run's shared one (which a caller may hold).
+        let conn = crate::db::open_database(&self.db_path)?;
+        if crate::workflow::record_late_workflow_run_pipeline(&conn, &self.run_id, &resolved)? {
+            return Ok(resolved);
+        }
+        // The row already has a base (a concurrent adopter, or a resume): it is the source
+        // of truth, so adopt what it recorded.
+        let recorded = crate::workflow::get_workflow_run_pipeline(&conn, &self.run_id)?;
+        drop(conn);
+        RunPipeline::from_recorded_row(
+            recorded.as_ref(),
+            &self.working_dir,
+            &self.repo_path,
+            FetchPolicy::FetchIfMissing,
+        )
     }
 }
 

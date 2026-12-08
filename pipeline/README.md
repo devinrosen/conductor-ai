@@ -151,6 +151,12 @@ behaves as before.
   roots from the row and never re-reads `pipeline.toml`, so editing the pin mid-run changes
   nothing for the run. A resume fetches the same version again if the cache was deleted and
   refuses a cached base whose checksum differs from the recorded one.
+- **First pin.** A run that started with no base (a repo's first-pin PR) adopts the base its
+  worktree pins the first time a lookup runs after the pin appears, fetching it if needed.
+  It records the base on its row, and from then on behaves like any run with a base:
+  children and resumes use the record. So the run that implements the adoption PR can add
+  the pin, delete a repo override and then `call workflow` the base's copy (#3618). A run
+  that started with a base never re-reads the pin.
 - **Scripts from the base** run with the worktree as their working directory. A script finds
   its sibling libraries and scripts with `lib_path` (next section), not `$(dirname "$0")`.
 - **Not frozen.** The worktree and repo layers are still read live at each step, so an edit
@@ -384,6 +390,11 @@ developer agents. A repo overrides either without touching the other. The `(revi
 ### Migrating a repo
 
 A repo that carries a fork of the base's workflows moves to the base like this:
+
+The adoption PR can add the pin and delete overrides in one PR: the run that implements it
+picks up the base after the implement step (#3618). On conductor 0.26.0 or older, land a
+pin-only PR first, or restart `iterate-pr` on the PR when a run fails with `Workflow
+'review-pr' not found`.
 
 1. Pin a base that has the hooks: `base = "0.24.0"` (or later) in `.conductor/pipeline.toml`,
    then `conductor pipeline fetch`.

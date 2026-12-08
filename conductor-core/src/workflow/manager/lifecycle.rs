@@ -162,6 +162,28 @@ pub fn set_workflow_run_pipeline(
     Ok(())
 }
 
+/// Record a base a run adopted after it started (#3618), only if the row has none yet.
+/// Returns whether it wrote the row.
+pub fn record_late_workflow_run_pipeline(
+    conn: &Connection,
+    run_id: &str,
+    pipeline: &crate::pipeline::RunPipeline,
+) -> Result<bool> {
+    let (Some(version), Some(sha)) = (pipeline.base_version(), pipeline.base_sha256()) else {
+        return Ok(false);
+    };
+    let overrides = serde_json::to_string(&pipeline.overrides).map_err(|e| {
+        ConductorError::Workflow(format!("Failed to serialize pipeline overrides: {e}"))
+    })?;
+    let n = conn.execute(
+        "UPDATE workflow_runs SET pipeline_base_version = :version, \
+         pipeline_base_sha256 = :sha, pipeline_overrides = :overrides \
+         WHERE id = :id AND pipeline_base_version IS NULL",
+        named_params![":version": version, ":sha": sha, ":overrides": overrides, ":id": run_id],
+    )?;
+    Ok(n > 0)
+}
+
 /// The pipeline base recorded on a run; `None` for a run without one.
 pub fn get_workflow_run_pipeline(
     conn: &Connection,
