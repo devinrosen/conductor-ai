@@ -893,14 +893,21 @@ fn all_tools() -> Vec<Tool> {
              version's tag. Returns the same JSON as \
              `conductor pipeline drift --json`: unchanged copies, overrides (lines added and \
              removed), missing and repo-only files, and `drift` (true when there are overrides \
-             or missing files). The first use of a pinned base downloads it, and the first use of a \
-             git ref without a registered conductor-ai checkout clones conductor-ai, both over \
-             the network.",
+             or missing files). With `since` (a released base version), overrides whose base \
+             copy changed between that version and the reference are marked `base_changed`, \
+             carry the base's diff in `base_diff` and are listed first. The first use of a \
+             pinned or `since` base downloads it, and the first use of a git ref without a \
+             registered conductor-ai checkout clones conductor-ai, both over the network.",
             schema(&[
                 ("repo", "Repo slug (e.g. my-repo)", true),
                 (
                     "base",
                     "conductor-ai git ref to compare with (default: the repo's pinned base, else the installed version's tag, vX.Y.Z)",
+                    false,
+                ),
+                (
+                    "since",
+                    "Released base version X.Y.Z: mark overrides whose base copy changed since it, with the base's diff",
                     false,
                 ),
             ]),

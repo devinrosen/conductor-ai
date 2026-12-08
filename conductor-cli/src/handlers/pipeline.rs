@@ -9,10 +9,15 @@ use crate::commands::PipelineCommands;
 /// Run a `pipeline` subcommand and return the process exit code.
 pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
     match command {
-        PipelineCommands::Drift { repo, base, json } => {
+        PipelineCommands::Drift {
+            repo,
+            base,
+            since,
+            json,
+        } => {
             let config = conductor_core::config::load_config()?;
             let conn = open_db_or_warn();
-            handle_drift(conn.as_ref(), &config, repo, base, json)
+            handle_drift(conn.as_ref(), &config, repo, base, since, json)
         }
         PipelineCommands::Fetch {
             version,
@@ -264,16 +269,24 @@ pub fn render_bump_text(r: &pipeline::BumpReport) -> String {
     ));
     for k in &r.plan.kept {
         let size = k.file.size_label();
+        let changed = if k.file.base_changed {
+            format!("  (base changed since {from})")
+        } else {
+            String::new()
+        };
         let stale = if k.stale_copy_of_from {
             "  (kept with --keep-stale: unchanged copy of the old base)"
         } else {
             ""
         };
-        out.push_str(&format!("  {}  {size}{stale}\n", k.file.path));
+        out.push_str(&format!("  {}  {size}{changed}{stale}\n", k.file.path));
+        if k.file.base_changed {
+            out.push_str(&indented_base_diff(&k.file));
+        }
     }
     if let Some(e) = &r.old_base_error {
         out.push_str(&format!(
-            "\nCould not fetch the old base ({e}): unchanged copies of it can't be identified, so any are kept among the overrides above.\n"
+            "\nCould not fetch the old base ({e}): unchanged copies of it can't be identified, so any are kept among the overrides above, and overrides whose base copy changed since the old pin can't be marked.\n"
         ));
     }
     out.push_str(&format!(
@@ -340,10 +353,12 @@ pub fn handle_drift(
     config: &conductor_core::config::Config,
     repo: Option<String>,
     base: Option<String>,
+    since: Option<String>,
     json: bool,
 ) -> Result<i32> {
     let repo_root = resolve_repo_root(conn, config, &repo)?;
-    let report = pipeline::drift_for_repo(conn, config, &repo_root, base.as_deref())?;
+    let report =
+        pipeline::drift_for_repo(conn, config, &repo_root, base.as_deref(), since.as_deref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -453,6 +468,14 @@ fn git_toplevel(dir: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// A base-changed override's base diff, each line indented four spaces; `binary` without one.
+fn indented_base_diff(o: &pipeline::Override) -> String {
+    match &o.base_diff {
+        Some(d) => d.lines().map(|l| format!("    {l}\n")).collect(),
+        None => "    (binary file changed; no diff)\n".to_string(),
+    }
+}
+
 pub fn render_drift_text(r: &DriftReport) -> String {
     let short = &r.base_commit[..r.base_commit.len().min(7)];
     let mut out = match r.base_source {
@@ -467,13 +490,28 @@ pub fn render_drift_text(r: &DriftReport) -> String {
             r.base_source.as_str()
         ),
     };
+    if let Some(since) = &r.since {
+        out.push_str(&format!(
+            "Overrides whose base copy changed since {since} are marked and listed first\n"
+        ));
+    }
     if !r.overrides.is_empty() {
         out.push_str(&format!("\nOverrides ({}):\n", r.overrides.len()));
         for o in &r.overrides {
+            let changed = match (&r.since, o.base_changed) {
+                (Some(since), true) => format!("  (base changed since {since})"),
+                _ => String::new(),
+            };
             if o.binary {
-                out.push_str(&format!("  {}  (binary)\n", o.path));
+                out.push_str(&format!("  {}  (binary){changed}\n", o.path));
             } else {
-                out.push_str(&format!("  {}  +{} -{}\n", o.path, o.added, o.removed));
+                out.push_str(&format!(
+                    "  {}  +{} -{}{changed}\n",
+                    o.path, o.added, o.removed
+                ));
+            }
+            if o.base_changed {
+                out.push_str(&indented_base_diff(o));
             }
         }
     }
@@ -561,6 +599,7 @@ mod tests {
                         added: 3,
                         removed: 1,
                         binary: false,
+                        ..Default::default()
                     },
                     stale_copy_of_from: true,
                 }],
@@ -692,6 +731,35 @@ mod tests {
     }
 
     #[test]
+    fn bump_text_marks_base_changed_overrides_with_the_diff() {
+        let mut r = bump_report();
+        r.plan.kept.insert(
+            0,
+            pipeline::bump::KeptOverride {
+                file: Override {
+                    path: "scripts/x.sh".into(),
+                    added: 1,
+                    removed: 1,
+                    binary: false,
+                    base_changed: true,
+                    base_diff: Some("@@ -1 +1 @@\n-v1\n+v2\n".into()),
+                },
+                stale_copy_of_from: false,
+            },
+        );
+        let text = render_bump_text(&r);
+        assert!(
+            text.contains(
+                "  scripts/x.sh  +1 -1  (base changed since 0.25.0)\n    @@ -1 +1 @@\n    -v1\n    +v2\n  scripts/b.sh  +3 -1  (kept"
+            ),
+            "{text}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["plan"]["kept"][0]["base_changed"], true);
+        assert!(json["plan"]["kept"][1].get("base_changed").is_none());
+    }
+
+    #[test]
     fn bump_text_lists_github_scan_errors_only_when_there_are_some() {
         let mut r = bump_report();
         assert!(!render_bump_text(&r).contains("not fully scanned"));
@@ -738,6 +806,7 @@ mod tests {
             repo_only: vec!["prompts/x.md".into()],
             drift: false,
             model_overrides: vec![],
+            since: None,
         };
         r.drift = r.has_drift();
         r
@@ -752,6 +821,7 @@ mod tests {
             added: 12,
             removed: 3,
             binary: false,
+            ..Default::default()
         };
         assert_eq!(exit_code(&report(vec![o], vec![])), 2);
     }
@@ -763,6 +833,7 @@ mod tests {
             added: 12,
             removed: 3,
             binary: false,
+            ..Default::default()
         };
         let text = render_drift_text(&report(vec![o], vec!["agents/a.md".into()]));
         assert!(
@@ -809,6 +880,43 @@ mod tests {
         );
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["model_overrides"][0]["source"], "pipeline.toml");
+    }
+
+    #[test]
+    fn drift_text_marks_base_changed_overrides_when_since_is_given() {
+        let changed = Override {
+            path: "scripts/x.sh".into(),
+            added: 1,
+            removed: 1,
+            base_changed: true,
+            base_diff: Some("@@ -1 +1 @@\n-v1\n+v2\n".into()),
+            ..Default::default()
+        };
+        let same = Override {
+            path: "scripts/y.sh".into(),
+            added: 2,
+            ..Default::default()
+        };
+        let mut r = report(vec![changed, same], vec![]);
+        r.since = Some("0.25.0".into());
+        let text = render_drift_text(&r);
+        assert!(
+            text.contains("Overrides whose base copy changed since 0.25.0 are marked"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  scripts/x.sh  +1 -1  (base changed since 0.25.0)\n    @@ -1 +1 @@\n    -v1\n    +v2\n  scripts/y.sh  +2 -0\n"
+            ),
+            "{text}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["since"], "0.25.0");
+        assert_eq!(json["overrides"][0]["base_changed"], true);
+
+        // Without --since there is no header line.
+        r.since = None;
+        assert!(!render_drift_text(&r).contains("are marked"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub(super) fn tool_pipeline_drift(
         &conductor.config,
         std::path::Path::new(&repo.local_path),
         get_arg(args, "base"),
+        get_arg(args, "since"),
     ) {
         Ok(r) => r,
         Err(e) => return tool_err(e),
