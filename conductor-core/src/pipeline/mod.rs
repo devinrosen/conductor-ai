@@ -25,8 +25,8 @@ pub use models::{
 };
 pub use pin::{
     compare_versions, parse_pipeline_toml, pin_path, read_model_overrides, read_pin,
-    read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, PipelineToml,
-    ReviewConfig, ReviewDelivery,
+    read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, PipelineToml, ReviewConfig,
+    ReviewDelivery,
 };
 pub use resolve::{
     cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, repo_layer_is_worktree,
