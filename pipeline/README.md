@@ -553,6 +553,11 @@ below. A child sees only the inputs it is passed and the host variables
 - **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
   step's markers are those of the child's **last completed** step, so that step must emit
   `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).
+  The base's `push-rebased.sh` and `push.sh` (iterate-pr, quick-fix-pr) refuse to push the base
+  branch, a detached HEAD or a branch other than `worktree_branch`, and push with
+  `--force-with-lease=<branch>:<sha>` on the commit the worktree last saw (no tracking ref: the
+  branch must not exist on origin yet), through `lib-push-guard.sh`, so a repo needs no `push.sh`
+  override for that (#3630).
   `resolve-conflicts` runs with no `as`.
 - **`qualify-ticket`.** No marker is read. Its `human_review` gate blocks the parent, and it
   fails after 3 rounds of open questions.
