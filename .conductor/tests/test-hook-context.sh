@@ -159,4 +159,16 @@ run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
 assert_exit 0
 assert_jq '.hook_verify_result == "failed" and .hook_review_verdict == "changes_requested"'
 
+case_begin "jq fails: exit 0, all ten hook_* keys empty, and a stderr message"
+new_stub
+mkdir -p "$stub/bin"
+printf '#!/usr/bin/env bash\necho "jq: shim failure" >&2\nexit 1\n' > "$stub/bin/jq"
+chmod +x "$stub/bin/jq"
+# The test's own assertions need the real jq, so the shim is on PATH for the script only.
+run_script hook-context.sh PATH="$stub/bin:$STUB_ROOT/bin:$PATH" GH_STUB_DIR="$stub" 'PRIOR_CONTEXTS=[]' PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_stderr_contains "jq failed"
+assert_all_strings
+assert_jq '([.hook_pr_number,.hook_pr_url,.hook_head_sha,.hook_verify_result,.hook_verify_failures,.hook_verify_runs,.hook_review_verdict,.hook_review_rounds,.hook_review_blocking,.hook_review_summary] | length == 10 and all(. == ""))'
+
 finish
