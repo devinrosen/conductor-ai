@@ -512,36 +512,49 @@ fn a_models_override_sets_the_model_while_the_brief_stays_the_bases() {
     assert!(agent.prompt.contains("base brief"), "{}", agent.prompt);
     assert_eq!(agent.model.as_deref(), Some("base-model"));
 
-    let conn = std::sync::Mutex::new(crate::db::open_database(&e.db_path).unwrap());
-    let model = |config: &Config, run_model: Option<&str>| {
-        crate::workflow::runkon_bridge::step_model(
-            config,
-            &conn,
-            Some("r1"),
-            e.ws.path(),
-            e.ws.path(),
-            "implement",
-            run_model,
-        )
-        .unwrap()
+    let conn = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::db::open_database(&e.db_path).unwrap(),
+    ));
+    let ctx = crate::workflow::run_context::WorktreeRunContext::new(
+        e.ws.path(),
+        ws,
+        None,
+        None,
+        Some("r1".into()),
+        "run-1",
+        "wf",
+        None,
+        None,
+    );
+    let step = |config: &Config, agent: &str, run_model: Option<&str>| {
+        let adapter = crate::workflow::runkon_bridge::RkActionExecutorAdapter::new(
+            config.clone(),
+            conn.clone(),
+            e.db_path.clone(),
+            None,
+        );
+        let params = runkon_flow::traits::action_executor::ActionParams {
+            name: agent.into(),
+            inputs: Default::default(),
+            retries_remaining: 0,
+            retry_error: None,
+            snippets: vec![],
+            dry_run: false,
+            gate_feedback: None,
+            extensions: Default::default(),
+            model: run_model.map(str::to_string),
+            as_identity: None,
+            plugin_dirs: vec![],
+        };
+        adapter.step_model(&ctx, &params)
     };
+    let model =
+        |config: &Config, run_model: Option<&str>| step(config, "implement", run_model).unwrap();
     let config = Config::default();
 
     // The override applies; other agents keep their brief's model.
     assert_eq!(model(&config, None).as_deref(), Some("override-model"));
-    assert_eq!(
-        crate::workflow::runkon_bridge::step_model(
-            &config,
-            &conn,
-            Some("r1"),
-            e.ws.path(),
-            e.ws.path(),
-            "plan",
-            None,
-        )
-        .unwrap(),
-        None
-    );
+    assert_eq!(step(&config, "plan", None).unwrap(), None);
     // A run-level model wins.
     assert_eq!(
         model(&config, Some("run-model")).as_deref(),
@@ -577,16 +590,6 @@ fn a_models_override_sets_the_model_while_the_brief_stays_the_bases() {
         format!("base = \"{version}\"\n[models]\nimplement = \"\"\n"),
     )
     .unwrap();
-    let err = crate::workflow::runkon_bridge::step_model(
-        &config,
-        &conn,
-        Some("r1"),
-        e.ws.path(),
-        e.ws.path(),
-        "implement",
-        None,
-    )
-    .unwrap_err()
-    .to_string();
+    let err = step(&config, "implement", None).unwrap_err().to_string();
     assert!(err.contains("pipeline.toml"), "{err}");
 }

@@ -19,12 +19,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::pin::{read_model_overrides, PIN_FILE};
 use super::resolve::repo_layer_is_worktree;
 use crate::config::Config;
 use crate::error::Result;
+use crate::repo::RepoManager;
 
 /// Which table an override comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,15 +111,6 @@ pub fn agent_model_override<'a>(
     find(repo).map(|m| (m, OverrideSource::PipelineToml))
 }
 
-/// The model to pass to the runtime: the run-level model wins over the override. `None` leaves
-/// the brief's frontmatter (then the runtime's default) to decide, as without an override.
-pub fn effective_step_model(
-    run_model: Option<&str>,
-    override_model: Option<&str>,
-) -> Option<String> {
-    run_model.or(override_model).map(str::to_string)
-}
-
 /// The model an agent step runs on and, when an override decided it, where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepModel {
@@ -127,28 +120,48 @@ pub struct StepModel {
     pub source: Option<OverrideSource>,
 }
 
-/// Resolve the model of agent step `agent` in `working_dir`. `user` is the user's
-/// `[repos.<slug>.models]` table, if the repo is known. With a run-level model the tables are
-/// not read; otherwise an invalid `pipeline.toml` is an error.
+/// Resolve the model of agent step `agent` in `working_dir` from the tables. `user` is the
+/// user's `[repos.<slug>.models]` table, if the repo is known. The run-level model (which
+/// beats both tables) is the caller's to apply before calling this; an invalid `pipeline.toml`
+/// is an error.
 pub fn resolve_step_model(
-    run_model: Option<&str>,
     user: Option<&BTreeMap<String, String>>,
     working_dir: &Path,
     repo_path: &Path,
     agent: &str,
 ) -> Result<StepModel> {
-    if let Some(model) = run_model {
-        return Ok(StepModel {
-            model: Some(model.to_string()),
-            source: None,
-        });
-    }
     let repo = model_overrides(working_dir, repo_path)?;
     let over = agent_model_override(agent, user, &repo);
     Ok(StepModel {
-        model: effective_step_model(None, over.map(|(m, _)| m)),
+        model: over.map(|(m, _)| m.to_string()),
         source: over.map(|(_, s)| s),
     })
+}
+
+/// The slug of the registered repo whose checkout contains `path`, for the user's
+/// `[repos.<slug>.models]` lookup. `None` when no registered repo matches.
+pub fn repo_slug_for_path(
+    conn: &Connection,
+    config: &Config,
+    path: &Path,
+) -> Result<Option<String>> {
+    Ok(RepoManager::new(conn, config)
+        .find_by_path(path)?
+        .map(|r| r.slug))
+}
+
+/// The slug of repo `repo_id`, looked up only when the user has per-repo settings at all.
+pub fn repo_slug_for_id(
+    conn: &Connection,
+    config: &Config,
+    repo_id: &str,
+) -> Result<Option<String>> {
+    if repo_id.is_empty() || config.repos.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        RepoManager::new(conn, config).get_by_id(repo_id)?.slug,
+    ))
 }
 
 /// The user's `[repos.<slug>.models]` table, when it has entries.
@@ -200,6 +213,24 @@ pub fn active_model_overrides(
 /// layer (worktree, repo, pinned base), so validating one workflow doesn't flag an agent only
 /// another calls. Never an error for an unknown key; an invalid `pipeline.toml` is.
 pub fn model_override_warnings(
+    conn: Option<&Connection>,
+    config: &Config,
+    wt_path: &str,
+    repo_path: &str,
+) -> Result<Vec<String>> {
+    // The user's table is checked when the database finds the repo.
+    let slug = conn.and_then(|conn| {
+        repo_slug_for_path(conn, config, Path::new(repo_path))
+            .ok()
+            .flatten()
+    });
+    let user = slug
+        .as_deref()
+        .and_then(|slug| user_model_overrides(config, Some(slug)).map(|m| (slug, m)));
+    warnings_for(wt_path, repo_path, user)
+}
+
+fn warnings_for(
     wt_path: &str,
     repo_path: &str,
     user: Option<(&str, &BTreeMap<String, String>)>,
@@ -251,17 +282,6 @@ mod tests {
     }
 
     #[test]
-    fn run_level_model_beats_both_tables() {
-        let repo = table(&[("implement", "repo-model")]);
-        let user = table(&[("implement", "user-model")]);
-        let over = agent_model_override("implement", Some(&user), &repo).map(|(m, _)| m);
-        assert_eq!(
-            effective_step_model(Some("run-model"), over).as_deref(),
-            Some("run-model")
-        );
-    }
-
-    #[test]
     fn config_toml_beats_pipeline_toml() {
         let repo = table(&[("implement", "repo-model")]);
         let user = table(&[("implement", "user-model")]);
@@ -283,11 +303,6 @@ mod tests {
         let repo = table(&[("plan", "m")]);
         assert_eq!(agent_model_override("implement", None, &repo), None);
         assert_eq!(agent_model_override("implement", None, &empty), None);
-        assert_eq!(effective_step_model(None, None), None);
-        assert_eq!(
-            effective_step_model(None, Some("override")).as_deref(),
-            Some("override")
-        );
     }
 
     #[test]
@@ -331,7 +346,7 @@ mod tests {
     #[test]
     fn no_tables_resolve_to_no_model() {
         let repo = tempfile::tempdir().unwrap();
-        let step = resolve_step_model(None, None, repo.path(), repo.path(), "implement").unwrap();
+        let step = resolve_step_model(None, repo.path(), repo.path(), "implement").unwrap();
         assert_eq!(
             step,
             StepModel {
@@ -379,13 +394,13 @@ mod tests {
             "[models]\nimplement = \"m\"\nnosuch = \"m\"\n",
         );
         let path = repo.path().to_str().unwrap();
-        let warnings = model_override_warnings(path, path, None).unwrap();
+        let warnings = warnings_for(path, path, None).unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("nosuch"), "{warnings:?}");
         assert!(warnings[0].contains("pipeline.toml"), "{warnings:?}");
 
         let user = table(&[("implemnt", "m")]);
-        let warnings = model_override_warnings(path, path, Some(("r", &user))).unwrap();
+        let warnings = warnings_for(path, path, Some(("r", &user))).unwrap();
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
             warnings[1].contains("[repos.r.models] implemnt"),

@@ -675,21 +675,11 @@ fn print_model_override_warnings(
     repo_path: &str,
     json: bool,
 ) {
-    let slug = conn.and_then(|conn| {
-        RepoManager::new(conn, config)
-            .find_by_path(std::path::Path::new(repo_path))
-            .ok()
-            .flatten()
-            .map(|r| r.slug)
-    });
-    let user = slug.as_deref().and_then(|slug| {
-        conductor_core::pipeline::user_model_overrides(config, Some(slug)).map(|m| (slug, m))
-    });
-    let warnings = match conductor_core::pipeline::model_override_warnings(wt_path, repo_path, user)
-    {
-        Ok(w) => w,
-        Err(e) => vec![format!("could not check the [models] overrides: {e}")],
-    };
+    let warnings =
+        match conductor_core::pipeline::model_override_warnings(conn, config, wt_path, repo_path) {
+            Ok(w) => w,
+            Err(e) => vec![format!("could not check the [models] overrides: {e}")],
+        };
     if warnings.is_empty() {
         return;
     }

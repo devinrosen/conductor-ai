@@ -19,9 +19,9 @@ pub use bump::{
     ReleaseInfo, SmokeOutcome, ValidateOutcome, SMOKE_WORKFLOWS,
 };
 pub use models::{
-    active_model_overrides, agent_model_override, effective_step_model, model_override_warnings,
-    model_overrides, resolve_step_model, user_model_overrides, ModelOverride, OverrideSource,
-    StepModel,
+    active_model_overrides, agent_model_override, model_override_warnings, model_overrides,
+    repo_slug_for_id, repo_slug_for_path, resolve_step_model, user_model_overrides, ModelOverride,
+    OverrideSource, StepModel,
 };
 pub use pin::{
     compare_versions, parse_pipeline_toml, pin_path, read_model_overrides, read_pin,
@@ -534,9 +534,7 @@ fn repo_model_overrides(
 ) -> Result<Vec<ModelOverride>> {
     let repo = read_model_overrides(repo_root)?.unwrap_or_default();
     let slug = match conn {
-        Some(conn) => crate::repo::RepoManager::new(conn, config)
-            .find_by_path(repo_root)?
-            .map(|r| r.slug),
+        Some(conn) => repo_slug_for_path(conn, config, repo_root)?,
         None => None,
     };
     Ok(active_model_overrides(

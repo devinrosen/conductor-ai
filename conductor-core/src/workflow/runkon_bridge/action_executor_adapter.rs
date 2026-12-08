@@ -63,51 +63,56 @@ pub(super) fn derive_runtime_from_model(
     None
 }
 
-/// The model agent step `agent` runs on (#3646): the run-level model, else the user's
-/// `[repos.<slug>.models]` entry (the slug found from `repo_id`), else the `[models]` entry of
-/// `.conductor/pipeline.toml` (worktree, else repo, read live). `None` leaves the brief's
-/// `model:` frontmatter to decide. An invalid `pipeline.toml` fails the step.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn step_model(
-    config: &crate::config::Config,
-    conn: &Mutex<rusqlite::Connection>,
-    repo_id: Option<&str>,
-    working_dir: &std::path::Path,
-    repo_path: &std::path::Path,
-    agent: &str,
-    run_model: Option<&str>,
-) -> Result<Option<String>, EngineError> {
-    if let Some(model) = run_model {
-        return Ok(Some(model.to_string()));
-    }
-    // Look the slug up only when the user has per-repo settings at all.
-    let slug = match repo_id.filter(|id| !id.is_empty() && !config.repos.is_empty()) {
-        Some(id) => {
-            let conn = conn.lock().map_err(bridge_lock_err)?;
-            crate::repo::RepoManager::new(&conn, config)
-                .get_by_id(id)
-                .map(|r| r.slug)
-                .map_err(|e| {
-                    tracing::warn!(
-                        "step '{agent}': cannot look up repo {id} for model overrides: {e}"
-                    );
-                })
-                .ok()
+impl RkActionExecutorAdapter {
+    /// The model agent step `params.name` runs on (#3646): the run-level model
+    /// (`params.model`), else the user's `[repos.<slug>.models]` entry (the slug found from the
+    /// context's repo id), else the `[models]` entry of `.conductor/pipeline.toml` (worktree,
+    /// else repo, read live). `None` leaves the brief's `model:` frontmatter to decide. An
+    /// invalid `pipeline.toml` fails the step.
+    pub(crate) fn step_model(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+    ) -> Result<Option<String>, EngineError> {
+        let agent = &params.name;
+        if let Some(model) = params.model.as_deref() {
+            return Ok(Some(model.to_string()));
         }
-        None => None,
-    };
-    let user = crate::pipeline::user_model_overrides(config, slug.as_deref());
-    let step = crate::pipeline::resolve_step_model(None, user, working_dir, repo_path, agent)
+        let slug = match ctx.get(crate::workflow::engine_keys::REPO_ID) {
+            Some(id) => {
+                let conn = self.conn.lock().map_err(bridge_lock_err)?;
+                crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            "step '{agent}': cannot look up repo {id} for model overrides: {e}"
+                        );
+                    })
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        let user = crate::pipeline::user_model_overrides(&self.config, slug.as_deref());
+        let repo_path = ctx
+            .get(crate::workflow::engine_keys::REPO_PATH)
+            .unwrap_or_default();
+        let step = crate::pipeline::resolve_step_model(
+            user,
+            ctx.working_dir(),
+            std::path::Path::new(&repo_path),
+            agent,
+        )
         .map_err(|e| {
             EngineError::Workflow(format!("step '{agent}': cannot read model overrides: {e}"))
         })?;
-    if let (Some(model), Some(source)) = (step.model.as_deref(), step.source) {
-        tracing::info!(
-            "step '{agent}': model {model} from the [models] override in {}",
-            source.as_str()
-        );
+        if let (Some(model), Some(source)) = (step.model.as_deref(), step.source) {
+            tracing::info!(
+                "step '{agent}': model {model} from the [models] override in {}",
+                source.as_str()
+            );
+        }
+        Ok(step.model)
     }
-    Ok(step.model)
 }
 
 impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAdapter {
@@ -129,18 +134,7 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
         //
         // The step's model is decided once, before the row is created, so
         // `agent_runs.model` holds it from the start.
-        let model = step_model(
-            &self.config,
-            &self.conn,
-            ctx.get(crate::workflow::engine_keys::REPO_ID).as_deref(),
-            ctx.working_dir(),
-            std::path::Path::new(
-                &ctx.get(crate::workflow::engine_keys::REPO_PATH)
-                    .unwrap_or_default(),
-            ),
-            &params.name,
-            params.model.as_deref(),
-        )?;
+        let model = self.step_model(ctx, params)?;
         let child_run_id = {
             let conn = self.conn.lock().map_err(bridge_lock_err)?;
             let agent_mgr = crate::agent::AgentManager::new(&conn);
@@ -200,7 +194,7 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
 
 impl RkActionExecutorAdapter {
     /// Run one agent attempt against the pre-created `child_run_id` agent run. `model` is the
-    /// step's model from [`step_model`], used in place of `params.model`.
+    /// step's model from [`RkActionExecutorAdapter::step_model`], used in place of `params.model`.
     fn run_attempt(
         &self,
         ctx: &dyn runkon_flow::traits::run_context::RunContext,
@@ -450,7 +444,7 @@ struct ResumeRequestParts<'a> {
     agent_def: &'a runkon_runtimes::agent_def::AgentDef,
     prompt: &'a str,
     working_dir: &'a std::path::Path,
-    /// The step's model (see [`step_model`]), not `params.model`.
+    /// The step's model (see [`RkActionExecutorAdapter::step_model`]), not `params.model`.
     model: Option<&'a str>,
     params: &'a runkon_flow::traits::action_executor::ActionParams,
     session_id: &'a str,
