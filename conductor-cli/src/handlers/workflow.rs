@@ -685,11 +685,11 @@ fn print_model_override_warnings(
     let user = slug.as_deref().and_then(|slug| {
         conductor_core::pipeline::user_model_overrides(config, Some(slug)).map(|m| (slug, m))
     });
-    let warnings =
-        match conductor_core::pipeline::model_override_warnings(wt_path, repo_path, user) {
-            Ok(w) => w,
-            Err(e) => vec![format!("could not check the [models] overrides: {e}")],
-        };
+    let warnings = match conductor_core::pipeline::model_override_warnings(wt_path, repo_path, user)
+    {
+        Ok(w) => w,
+        Err(e) => vec![format!("could not check the [models] overrides: {e}")],
+    };
     if warnings.is_empty() {
         return;
     }

@@ -558,7 +558,10 @@ fn a_models_override_sets_the_model_while_the_brief_stays_the_bases() {
         },
     );
     assert_eq!(model(&user, None).as_deref(), Some("user-model"));
-    assert_eq!(model(&user, Some("run-model")).as_deref(), Some("run-model"));
+    assert_eq!(
+        model(&user, Some("run-model")).as_deref(),
+        Some("run-model")
+    );
 
     // Without the table, nothing changes: the brief's model decides.
     std::fs::write(

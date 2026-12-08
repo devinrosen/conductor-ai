@@ -352,7 +352,10 @@ mod tests {
         let dir = repo_with(None);
         assert_eq!(read_model_overrides(dir.path()).unwrap(), None);
         let dir = repo_with(Some("base = \"0.24.0\"\n"));
-        assert_eq!(read_model_overrides(dir.path()).unwrap(), Some(BTreeMap::new()));
+        assert_eq!(
+            read_model_overrides(dir.path()).unwrap(),
+            Some(BTreeMap::new())
+        );
     }
 
     #[test]

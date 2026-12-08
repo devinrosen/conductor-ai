@@ -111,7 +111,10 @@ pub fn agent_model_override<'a>(
 
 /// The model to pass to the runtime: the run-level model wins over the override. `None` leaves
 /// the brief's frontmatter (then the runtime's default) to decide, as without an override.
-pub fn effective_step_model(run_model: Option<&str>, override_model: Option<&str>) -> Option<String> {
+pub fn effective_step_model(
+    run_model: Option<&str>,
+    override_model: Option<&str>,
+) -> Option<String> {
     run_model.or(override_model).map(str::to_string)
 }
 

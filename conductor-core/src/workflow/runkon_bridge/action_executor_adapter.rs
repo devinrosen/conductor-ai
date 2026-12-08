@@ -88,17 +88,19 @@ pub(crate) fn step_model(
                 .get_by_id(id)
                 .map(|r| r.slug)
                 .map_err(|e| {
-                    tracing::warn!("step '{agent}': cannot look up repo {id} for model overrides: {e}");
+                    tracing::warn!(
+                        "step '{agent}': cannot look up repo {id} for model overrides: {e}"
+                    );
                 })
                 .ok()
         }
         None => None,
     };
     let user = crate::pipeline::user_model_overrides(config, slug.as_deref());
-    let step =
-        crate::pipeline::resolve_step_model(None, user, working_dir, repo_path, agent).map_err(
-            |e| EngineError::Workflow(format!("step '{agent}': cannot read model overrides: {e}")),
-        )?;
+    let step = crate::pipeline::resolve_step_model(None, user, working_dir, repo_path, agent)
+        .map_err(|e| {
+            EngineError::Workflow(format!("step '{agent}': cannot read model overrides: {e}"))
+        })?;
     if let (Some(model), Some(source)) = (step.model.as_deref(), step.source) {
         tracing::info!(
             "step '{agent}': model {model} from the [models] override in {}",
