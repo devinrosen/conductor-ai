@@ -1,5 +1,6 @@
 //! `.conductor/pipeline.toml`: the pipeline base version a repo pins.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -13,6 +14,20 @@ pub const PIN_FILE: &str = ".conductor/pipeline.toml";
 #[serde(deny_unknown_fields)]
 struct PipelineConfig {
     base: Option<String>,
+    /// Per-agent model overrides: agent name → model (#3646). The keys are agent names, so
+    /// any key is allowed inside the table.
+    #[serde(default)]
+    models: BTreeMap<String, String>,
+}
+
+/// The parsed content of a `pipeline.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineToml {
+    /// The pinned base version. `None` only in a file whose sole content is a non-empty
+    /// `[models]` table (a repo not on the base may still override its own briefs' models).
+    pub base: Option<String>,
+    /// `[models]`: agent name → model.
+    pub models: BTreeMap<String, String>,
 }
 
 /// Where a repo's pin file lives.
@@ -43,27 +58,67 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
     ConductorError::InvalidInput(format!("failed to {action} {}: {e}", path.display()))
 }
 
-/// Parse the text of a pin file. `origin` names it in errors.
-pub(super) fn parse_pin(text: &str, origin: &str) -> Result<String> {
+/// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
+/// unless the file has a non-empty `[models]` table.
+pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
-    let base = config
-        .base
-        .ok_or_else(|| ConductorError::InvalidInput(format!("{origin} has no `base` version")))?;
-    validate_version(&base).map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
-    Ok(base)
+    for (agent, model) in &config.models {
+        if agent.trim().is_empty() {
+            return Err(ConductorError::InvalidInput(format!(
+                "{origin}: `[models]` has an empty agent name"
+            )));
+        }
+        if model.is_empty() || model.chars().any(char::is_whitespace) {
+            return Err(ConductorError::InvalidInput(format!(
+                "{origin}: `[models] {agent}` must be a model name with no whitespace, got \"{model}\""
+            )));
+        }
+    }
+    match &config.base {
+        Some(base) => validate_version(base)
+            .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
+        None if config.models.is_empty() => {
+            return Err(ConductorError::InvalidInput(format!(
+                "{origin} has no `base` version"
+            )))
+        }
+        None => {}
+    }
+    Ok(PipelineToml {
+        base: config.base,
+        models: config.models,
+    })
 }
 
-/// Read the pinned base version from `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when
-/// the file doesn't exist; an error naming the file when it is malformed.
-pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
+/// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
+/// has only a `[models]` table.
+pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
+    parse_pipeline_toml(text, origin).map(|p| p.base)
+}
+
+/// Read `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when the file doesn't exist; an
+/// error naming the file when it is malformed.
+pub fn read_pipeline_toml(repo_root: &Path) -> Result<Option<PipelineToml>> {
     let path = pin_path(repo_root);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_err("read", &path, e)),
     };
-    parse_pin(&text, &path.display().to_string()).map(Some)
+    parse_pipeline_toml(&text, &path.display().to_string()).map(Some)
+}
+
+/// The `[models]` table of `<repo_root>/.conductor/pipeline.toml`: `Ok(None)` when the file
+/// doesn't exist, the (possibly empty) table when it does.
+pub fn read_model_overrides(repo_root: &Path) -> Result<Option<BTreeMap<String, String>>> {
+    Ok(read_pipeline_toml(repo_root)?.map(|p| p.models))
+}
+
+/// Read the pinned base version from `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when
+/// the file doesn't exist; an error naming the file when it is malformed.
+pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
+    Ok(read_pipeline_toml(repo_root)?.and_then(|p| p.base))
 }
 
 /// The version pinned at git ref `git_ref` of the repo at `repo_root`. `Ok(None)` when the
@@ -87,24 +142,39 @@ pub fn read_pin_at_ref(repo_root: &Path, git_ref: &str) -> Result<Option<String>
         return Ok(None);
     }
     let out = crate::git::check_output(crate::git::git_in(repo_root).args(["show", &spec]))?;
-    parse_pin(&String::from_utf8_lossy(&out.stdout), &spec).map(Some)
+    parse_pin(&String::from_utf8_lossy(&out.stdout), &spec)
 }
 
 /// `text` (the current pin file, if any) with its `base` set to `version`. The `base = ...`
-/// line is replaced in place so comments and other lines survive; without one, a line is
-/// added.
+/// line of the root table is replaced in place so comments and other lines survive; without
+/// one, a line is added at the end of the root table (before the first `[table]` header, so it
+/// never lands inside `[models]`).
 pub fn rewrite_pin(text: Option<&str>, version: &str) -> String {
     let line = format!("base = \"{version}\"");
     let Some(text) = text else {
         return format!("{line}\n");
     };
     let mut replaced = false;
-    let mut out = String::with_capacity(text.len() + line.len());
+    let mut in_root = true;
+    let mut out = String::with_capacity(text.len() + line.len() + 1);
     for l in text.split_inclusive('\n') {
         let key = l.trim_start();
-        let is_base = key.starts_with("base")
-            && key["base".len()..].trim_start().starts_with('=')
-            && !replaced;
+        if in_root && key.starts_with('[') {
+            in_root = false;
+            if !replaced {
+                // Add the missing `base` at the end of the root table.
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&line);
+                out.push('\n');
+                replaced = true;
+            }
+        }
+        let is_base = in_root
+            && !replaced
+            && key.starts_with("base")
+            && key["base".len()..].trim_start().starts_with('=');
         if is_base {
             out.push_str(&line);
             if l.ends_with('\n') {
@@ -213,6 +283,79 @@ mod tests {
             "# only a comment\nbase = \"0.25.1\"\n"
         );
         assert_eq!(rewrite_pin(None, "0.25.1"), "base = \"0.25.1\"\n");
+    }
+
+    #[test]
+    fn rewrite_keeps_base_in_the_root_table_with_models() {
+        // Replace: only the root table's `base` line changes, not a `[models]` key starting
+        // with `base`.
+        let text = "base = \"0.24.0\"\n\n[models]\nbaseline = \"m\"\nbase = \"x\"\n";
+        assert_eq!(
+            rewrite_pin(Some(text), "0.25.1"),
+            "base = \"0.25.1\"\n\n[models]\nbaseline = \"m\"\nbase = \"x\"\n"
+        );
+        // Append: a missing `base` goes before the first table header.
+        let text = "# models only\n[models]\nimplement = \"claude-opus-5-5\"\n";
+        let out = rewrite_pin(Some(text), "0.25.1");
+        assert_eq!(
+            out,
+            "# models only\nbase = \"0.25.1\"\n[models]\nimplement = \"claude-opus-5-5\"\n"
+        );
+        let parsed = parse_pipeline_toml(&out, "t").unwrap();
+        assert_eq!(parsed.base.as_deref(), Some("0.25.1"));
+        assert_eq!(parsed.models["implement"], "claude-opus-5-5");
+        // `[models]` first, `base` nowhere: same.
+        assert_eq!(
+            rewrite_pin(Some("[models]\nplan = \"m\""), "0.25.1"),
+            "base = \"0.25.1\"\n[models]\nplan = \"m\""
+        );
+    }
+
+    #[test]
+    fn models_table_parses() {
+        let dir = repo_with(Some(
+            "base = \"0.24.0\"\n\n[models]\nimplement = \"claude-opus-5-5\"\n",
+        ));
+        assert_eq!(read_pin(dir.path()).unwrap().as_deref(), Some("0.24.0"));
+        let models = read_model_overrides(dir.path()).unwrap().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models["implement"], "claude-opus-5-5");
+    }
+
+    #[test]
+    fn models_only_file_has_no_pin() {
+        let dir = repo_with(Some("[models]\nplan = \"m\"\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        assert_eq!(
+            read_model_overrides(dir.path()).unwrap().unwrap()["plan"],
+            "m"
+        );
+        // An empty `[models]` table doesn't excuse a missing `base`.
+        let msg = err_of("[models]\n");
+        assert!(msg.contains("no `base` version"), "{msg}");
+    }
+
+    #[test]
+    fn bad_model_entries_are_refused_and_named() {
+        let msg = err_of("base = \"0.24.0\"\n[models]\nimplement = \"\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("implement"), "{msg}");
+        let msg = err_of("base = \"0.24.0\"\n[models]\nimplement = \"a b\"\n");
+        assert!(msg.contains("implement"), "{msg}");
+        let msg = err_of("base = \"0.24.0\"\n[models]\n\"\" = \"m\"\n");
+        assert!(msg.contains("empty agent name"), "{msg}");
+        assert!(err_of("base = \"0.24.0\"\n[models]\nimplement = 1\n").contains("pipeline.toml"));
+    }
+
+    #[test]
+    fn no_file_means_no_model_overrides() {
+        let dir = repo_with(None);
+        assert_eq!(read_model_overrides(dir.path()).unwrap(), None);
+        let dir = repo_with(Some("base = \"0.24.0\"\n"));
+        assert_eq!(
+            read_model_overrides(dir.path()).unwrap(),
+            Some(BTreeMap::new())
+        );
     }
 
     #[test]

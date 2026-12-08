@@ -18,7 +18,7 @@ pub(crate) struct RkActionExecutorAdapter {
     /// Workflow-run-level runtime override. When `Some`, this is the runtime
     /// the host (e.g. the model picker) explicitly chose; the executor uses
     /// it instead of `agent_def.runtime`. When `None`, the adapter falls
-    /// back to deriving a runtime from `params.model`.
+    /// back to deriving a runtime from the step's model.
     runtime_override: Option<String>,
 }
 
@@ -63,6 +63,59 @@ pub(super) fn derive_runtime_from_model(
     None
 }
 
+impl RkActionExecutorAdapter {
+    /// The model agent step `params.name` runs on (#3646): the run-level model
+    /// (`params.model`), else the user's `[repos.<slug>.models]` entry (the slug found from the
+    /// context's repo id), else the `[models]` entry of `.conductor/pipeline.toml` (worktree,
+    /// else repo, read live). `None` leaves the brief's `model:` frontmatter to decide. An
+    /// invalid `pipeline.toml` fails the step.
+    pub(crate) fn step_model(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+    ) -> Result<Option<String>, EngineError> {
+        let agent = &params.name;
+        if let Some(model) = params.model.as_deref() {
+            return Ok(Some(model.to_string()));
+        }
+        let slug = match ctx.get(crate::workflow::engine_keys::REPO_ID) {
+            // The user's per-repo tables are the only reason to look the slug up: with none
+            // configured, don't touch the connection.
+            Some(id) if !id.is_empty() && !self.config.repos.is_empty() => {
+                let conn = self.conn.lock().map_err(bridge_lock_err)?;
+                crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            "step '{agent}': cannot look up repo {id} for model overrides: {e}"
+                        );
+                    })
+                    .ok()
+            }
+            _ => None,
+        };
+        let user = crate::pipeline::user_model_overrides(&self.config, slug.as_deref());
+        let repo_path = ctx
+            .get(crate::workflow::engine_keys::REPO_PATH)
+            .unwrap_or_default();
+        let step = crate::pipeline::resolve_step_model(
+            user,
+            ctx.working_dir(),
+            std::path::Path::new(&repo_path),
+            agent,
+        )
+        .map_err(|e| {
+            EngineError::Workflow(format!("step '{agent}': cannot read model overrides: {e}"))
+        })?;
+        if let (Some(model), Some(source)) = (step.model.as_deref(), step.source) {
+            tracing::info!(
+                "step '{agent}': model {model} from the [models] override in {}",
+                source.as_str()
+            );
+        }
+        Ok(step.model)
+    }
+}
+
 impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAdapter {
     fn name(&self) -> &str {
         "__rk_claude_agent__"
@@ -79,6 +132,10 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
         // row) is written here — before execution starts — so the TUI can show live
         // agent output while the step is in flight. The engine also sets child_run_id
         // post-execution via ActionOutput, which is a no-op thanks to COALESCE.
+        //
+        // The step's model is decided once, before the row is created, so
+        // `agent_runs.model` holds it from the start.
+        let model = self.step_model(ctx, params)?;
         let child_run_id = {
             let conn = self.conn.lock().map_err(bridge_lock_err)?;
             let agent_mgr = crate::agent::AgentManager::new(&conn);
@@ -87,7 +144,7 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
                     ctx.get(crate::workflow::engine_keys::WORKTREE_ID)
                         .as_deref(),
                     &format!("Workflow step: {}", params.name),
-                    params.model.as_deref(),
+                    model.as_deref(),
                     ctx.parent_run_id().unwrap_or(""),
                     params.as_identity.as_deref(),
                 )
@@ -117,7 +174,7 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
             child_run.id
         };
 
-        let result = self.run_attempt(ctx, info, params, child_run_id.clone());
+        let result = self.run_attempt(ctx, info, params, model, child_run_id.clone());
 
         // Add this attempt's usage onto the step row on every exit path: a failed
         // attempt still cost tokens. Runs after `persist_corrected_run_metrics`
@@ -137,12 +194,14 @@ impl runkon_flow::traits::action_executor::ActionExecutor for RkActionExecutorAd
 }
 
 impl RkActionExecutorAdapter {
-    /// Run one agent attempt against the pre-created `child_run_id` agent run.
+    /// Run one agent attempt against the pre-created `child_run_id` agent run. `model` is the
+    /// step's model from [`RkActionExecutorAdapter::step_model`], used in place of `params.model`.
     fn run_attempt(
         &self,
         ctx: &dyn runkon_flow::traits::run_context::RunContext,
         info: &runkon_flow::traits::action_executor::StepInfo,
         params: &runkon_flow::traits::action_executor::ActionParams,
+        model: Option<String>,
         child_run_id: String,
     ) -> Result<runkon_flow::traits::action_executor::ActionOutput, EngineError> {
         // Build per-step RuntimeOptions — max_turns is step-level so the resolver is fresh per call.
@@ -187,7 +246,7 @@ impl RkActionExecutorAdapter {
         let runtime_override = self
             .runtime_override
             .clone()
-            .or_else(|| derive_runtime_from_model(params.model.as_deref(), &self.config.runtimes));
+            .or_else(|| derive_runtime_from_model(model.as_deref(), &self.config.runtimes));
 
         // `create_child_run` hardcodes `runtime = "claude"` at row creation
         // (it has no way to know the eventual resolution). Patch the row now
@@ -244,7 +303,7 @@ impl RkActionExecutorAdapter {
                 .unwrap_or_default(),
             step_timeout: info.step_timeout,
             shutdown: ctx.shutdown().cloned(),
-            model: params.model.clone(),
+            model: model.clone(),
             bot_name: params.as_identity.clone(),
             plugin_dirs: params.plugin_dirs.clone(),
             workflow_name: ctx.workflow_name().to_string(),
@@ -331,6 +390,7 @@ impl RkActionExecutorAdapter {
                         agent_def: &agent_def,
                         prompt,
                         working_dir: &working_dir,
+                        model: model.as_deref(),
                         params,
                         session_id,
                         host: &resume_host,
@@ -385,6 +445,8 @@ struct ResumeRequestParts<'a> {
     agent_def: &'a runkon_runtimes::agent_def::AgentDef,
     prompt: &'a str,
     working_dir: &'a std::path::Path,
+    /// The step's model (see [`RkActionExecutorAdapter::step_model`]), not `params.model`.
+    model: Option<&'a str>,
     params: &'a runkon_flow::traits::action_executor::ActionParams,
     session_id: &'a str,
     host: &'a Arc<crate::runtime::adapter::SqliteHostAdapter>,
@@ -408,7 +470,7 @@ fn build_resume_request(p: ResumeRequestParts<'_>) -> runkon_runtimes::RuntimeRe
         agent_def: p.agent_def.clone(),
         prompt: p.prompt.to_string(),
         working_dir: p.working_dir.to_path_buf(),
-        model: p.params.model.clone(),
+        model: p.model.map(str::to_string),
         extra_cli_args,
         plugin_dirs: p.params.plugin_dirs.clone(),
         resume_session_id: Some(p.session_id.to_string()),

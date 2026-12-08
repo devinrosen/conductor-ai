@@ -163,6 +163,57 @@ behaves as before.
   to `.conductor/` that a step makes (an `implement` step editing a script) affects later
   steps. Only the base layer is fixed for the run. Freezing the rest is what #3145 keeps.
 
+## Per-agent model overrides
+
+A repo can change the model one agent runs on without overriding its brief (#3646), so the
+brief stays the base's and doesn't drift:
+
+```toml
+# .conductor/pipeline.toml
+base = "0.27.0"
+
+[models]
+implement = "claude-opus-5-5"
+```
+
+For a local experiment that shouldn't be committed, set the same table per repo in
+`~/.conductor/config.toml`:
+
+```toml
+[repos.conductor-ai.models]
+implement = "claude-opus-5-5"
+```
+
+A key is the agent's name as the workflow calls it (`call implement`); a path call
+(`call ".conductor/agents/plan.md"`) also matches its file stem (`plan`). A `pipeline.toml` with
+only a `[models]` table (no `base`) is allowed, for a repo that isn't on the base. An empty
+model, or one with whitespace, is an error naming the file.
+
+The model an agent step runs on is, highest first:
+
+1. the run-level model: `--model` on `workflow run` or resume, the TUI model picker, MCP `model`;
+2. `[repos.<slug>.models]` in `~/.conductor/config.toml` (the local experiment beats the
+   committed choice);
+3. `[models]` in `.conductor/pipeline.toml`: the worktree's file if it exists, else the repo's
+   (the same rule as the pin);
+4. the brief's `model:` frontmatter (the brief resolves worktree, then repo, then base, as
+   always);
+5. the runtime's default model.
+
+The TUI model picker pre-fills a run-level model from the worktree, repo or global
+`defaults.model`; accepting one beats every per-agent override, as it beats every brief's
+frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
+
+- **Read live.** Unlike the pin, the tables aren't recorded at the run's start: each agent step
+  reads them, so a `[models]` change in a PR's worktree applies to that PR's own run.
+- **Recorded.** `agent_runs.model` holds the model the step ran on.
+- **Checked.** `conductor workflow validate` warns (never fails) on a key that names no agent
+  the repo's workflows call, in any layer, required or `optional`.
+- **Listed.** `conductor pipeline drift` lists the active overrides under `Model overrides` (and
+  `model_overrides` in `--json`), with the table each comes from. They are intended, so they
+  never count as drift.
+- `conductor pipeline bump` keeps `base` in the file's root table when it rewrites the pin.
+
 ## Hooks
 
 The base workflows have named extension points, so a repo changes what happens at one place
