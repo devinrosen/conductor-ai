@@ -2138,7 +2138,11 @@ mod tests {
         git_fixture(&other, &["commit", "-q", "-am", "move the pin"]);
         git_fixture(&other, &["push", "-q", "origin", "main"]);
         let stale = read_pin_at_ref(&f.wt, "origin/main").unwrap();
-        assert_eq!(stale.as_deref(), Some("0.25.0"), "the tracking ref is behind");
+        assert_eq!(
+            stale.as_deref(),
+            Some("0.25.0"),
+            "the tracking ref is behind"
+        );
         other
     }
 
