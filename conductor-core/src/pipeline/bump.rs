@@ -65,6 +65,56 @@ pub struct SmokeOutcome {
     pub missing_inputs: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// An explanation the bump adds, for example why a ticket smoke has no ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Why a smoke needing `ticket_id` was skipped when the bump had no ticket to give it.
+pub const NO_TICKETS_NOTE: &str =
+    "the repo has no tickets conductor knows; sync its tickets or pass --ticket";
+
+/// The ticket the smokes ran with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmokeTicket {
+    /// Conductor's ticket ID (ULID).
+    pub id: String,
+    pub source_id: String,
+    pub source_type: String,
+    pub title: String,
+    /// The ticket came from `--ticket`; otherwise it is the repo's most recent known ticket,
+    /// used only by the smokes (no worktree link, no Closes).
+    pub given: bool,
+    /// A GitHub issue of the bumped repo, so `#<source_id>` names it there.
+    #[serde(default)]
+    pub same_repo_github: bool,
+}
+
+/// A GitHub issue of the repo, the only kind `#N` and a Closes line can name.
+fn is_repo_github_issue(t: &crate::tickets::Ticket, repo_id: &str) -> bool {
+    t.repo_id == repo_id && t.source_type == "github"
+}
+
+impl SmokeTicket {
+    fn from_ticket(t: &crate::tickets::Ticket, repo_id: &str, given: bool) -> Self {
+        Self {
+            id: t.id.clone(),
+            source_id: t.source_id.clone(),
+            source_type: t.source_type.clone(),
+            title: t.title.clone(),
+            given,
+            same_repo_github: is_repo_github_issue(t, repo_id),
+        }
+    }
+
+    /// `#N` for a GitHub issue of the bumped repo, else the source type and ID.
+    pub fn label(&self) -> String {
+        if self.same_repo_github {
+            format!("#{}", self.source_id)
+        } else {
+            format!("{} {}", self.source_type, self.source_id)
+        }
+    }
 }
 
 /// The static validation of every workflow (`conductor workflow validate --all`).
@@ -182,6 +232,9 @@ pub struct BumpReport {
     pub plan: BumpPlan,
     pub validate: Option<ValidateOutcome>,
     pub smokes: Vec<SmokeOutcome>,
+    /// The ticket the smokes ran with, if any.
+    #[serde(default)]
+    pub smoke_ticket: Option<SmokeTicket>,
     pub release_notes: Vec<ReleaseNote>,
     /// Why the release notes are missing, when the lookup failed.
     pub release_notes_error: Option<String>,
@@ -223,8 +276,9 @@ pub struct BumpDeps<'a> {
     pub release_url: String,
     /// Every release of conductor-ai.
     pub release_lister: &'a dyn Fn() -> Result<Vec<ReleaseInfo>>,
-    /// Runs validate and the smokes against a worktree.
-    pub checker: &'a dyn Fn(&Path) -> Result<CheckResults>,
+    /// Runs validate and the smokes against a worktree. The second argument is a ticket ID
+    /// to give every smoke as `--input ticket_id=<id>` (`None`: pass nothing).
+    pub checker: &'a dyn Fn(&Path, Option<&str>) -> Result<CheckResults>,
     /// Pushes the branch and opens the PR; returns its URL.
     pub publisher: &'a dyn Fn(&PublishRequest) -> Result<String>,
 }
@@ -650,7 +704,10 @@ fn smoke_line(s: &SmokeOutcome) -> String {
             } else {
                 s.error.clone().unwrap_or_else(|| "no detail".to_string())
             };
-            format!("- `{}`: skipped, {why}", s.workflow)
+            match &s.note {
+                Some(note) => format!("- `{}`: skipped, {why}; {note}", s.workflow),
+                None => format!("- `{}`: skipped, {why}", s.workflow),
+            }
         }
     }
 }
@@ -757,6 +814,20 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     }
 
     body.push_str("## Smokes\n\n");
+    if let Some(t) = report.smoke_ticket.as_ref().filter(|t| !t.given) {
+        let title: String = t
+            .title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        let fence = "`".repeat(longest_backtick_run(&title) + 1);
+        body.push_str(&format!(
+            "Smoked with ticket {} ({fence} {title} {fence}), the repo's most recent known \
+             ticket; a dry run changes nothing.\n\n",
+            t.label()
+        ));
+    }
     if report.smokes.is_empty() {
         body.push_str("None run.\n\n");
     } else {
@@ -979,6 +1050,9 @@ pub struct WorktreeBump<'a> {
     pub to: &'a str,
     /// The target repo's GitHub issue number to close and name in the subject.
     pub ticket_number: Option<&'a str>,
+    /// The ticket the smokes run with: the `--ticket` one, else the repo's most recent known
+    /// ticket (see [`resolve_smoke_ticket`]). `None` when the repo has none.
+    pub smoke_ticket: Option<&'a SmokeTicket>,
     /// Keep unchanged copies of the old base instead of deleting them.
     pub keep_stale: bool,
 }
@@ -1094,7 +1168,17 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
 
     let (release_notes, release_notes_error) = release_notes_for(deps, ctx.from, ctx.to);
 
-    let checks = (deps.checker)(wt)?;
+    // A `--ticket` ticket reaches the smokes through the worktree link; only the fallback
+    // ticket, which isn't linked, is passed as an input.
+    let smoke_input = ctx.smoke_ticket.filter(|t| !t.given).map(|t| t.id.as_str());
+    let mut checks = (deps.checker)(wt, smoke_input)?;
+    if ctx.smoke_ticket.is_none() {
+        for s in &mut checks.smokes {
+            if s.status == CheckStatus::Skip && s.missing_inputs.iter().any(|i| i == "ticket_id") {
+                s.note = Some(NO_TICKETS_NOTE.to_string());
+            }
+        }
+    }
     let stopped = checks.failure();
     let mut report = BumpReport {
         repo: ctx.repo.to_string(),
@@ -1107,6 +1191,7 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
         plan,
         validate: Some(checks.validate),
         smokes: checks.smokes,
+        smoke_ticket: ctx.smoke_ticket.cloned(),
         release_notes,
         release_notes_error,
         old_base_error,
@@ -1229,13 +1314,15 @@ pub fn run_bump(
 
     // The ticket decides the PR subject and its Closes line, but only a GitHub issue of
     // this repo can be closed by number.
-    let ticket_number = match &opts.ticket {
-        Some(id) => {
-            let t = crate::tickets::TicketSyncer::new(conn).get_by_id(id)?;
-            (t.repo_id == repo.id && t.source_type == "github").then_some(t.source_id)
-        }
+    let given = match &opts.ticket {
+        Some(id) => Some(crate::tickets::TicketSyncer::new(conn).get_by_id(id)?),
         None => None,
     };
+    let ticket_number = given
+        .as_ref()
+        .filter(|t| is_repo_github_issue(t, &repo.id))
+        .map(|t| t.source_id.clone());
+    let smoke_ticket = resolve_smoke_ticket(conn, &repo.id, given.as_ref())?;
 
     let from = pin_before(&main_checkout, &base_branch)?;
     if let Some(f) = &from {
@@ -1274,6 +1361,7 @@ pub fn run_bump(
             plan,
             validate: None,
             smokes: Vec::new(),
+            smoke_ticket,
             release_notes,
             release_notes_error,
             old_base_error,
@@ -1315,10 +1403,27 @@ pub fn run_bump(
             from: from.as_deref(),
             to: &opts.version,
             ticket_number: ticket_number.as_deref(),
+            smoke_ticket: smoke_ticket.as_ref(),
             keep_stale: opts.keep_stale,
         },
         deps,
     )
+}
+
+/// The ticket the smokes of `ticket-to-pr` and `quick-fix-pr` run with: the `--ticket` one
+/// when given, else the repo's most recent known ticket (open first), which only the smokes
+/// use. `None` when the repo has no tickets.
+pub fn resolve_smoke_ticket(
+    conn: &Connection,
+    repo_id: &str,
+    given: Option<&crate::tickets::Ticket>,
+) -> Result<Option<SmokeTicket>> {
+    if let Some(t) = given {
+        return Ok(Some(SmokeTicket::from_ticket(t, repo_id, true)));
+    }
+    Ok(crate::tickets::TicketSyncer::new(conn)
+        .smoke_ticket_for_repo(repo_id)?
+        .map(|t| SmokeTicket::from_ticket(&t, repo_id, false)))
 }
 
 /// The pin on the base branch: `origin/<base>` when it exists, else the checkout's file.
@@ -1380,6 +1485,7 @@ mod tests {
             error: None,
             missing_inputs: vec![],
             warnings: vec![],
+            note: None,
         }
     }
 
@@ -1750,8 +1856,10 @@ mod tests {
                     error: None,
                     missing_inputs: vec!["ticket_id".into()],
                     warnings: vec![],
+                    note: None,
                 },
             ],
+            smoke_ticket: None,
             release_notes: vec![ReleaseNote {
                 version: "0.26.0".into(),
                 body: Some("Fixes #99 by @bob\n".into()),
@@ -2133,12 +2241,27 @@ mod tests {
     struct Calls {
         published: RefCell<Vec<PublishRequest>>,
         checks: Cell<usize>,
+        /// The ticket ID each checker call got.
+        smoke_tickets: RefCell<Vec<Option<String>>>,
     }
 
     fn run(f: &Fixture, results: CheckResults, calls: &Calls) -> Result<BumpReport> {
+        run_with_ticket(f, results, calls, None)
+    }
+
+    fn run_with_ticket(
+        f: &Fixture,
+        results: CheckResults,
+        calls: &Calls,
+        smoke_ticket: Option<&SmokeTicket>,
+    ) -> Result<BumpReport> {
         let lister = || Ok(vec![rel("v0.26.0", "Closes #5")]);
-        let checker = |_: &Path| {
+        let checker = |_: &Path, ticket: Option<&str>| {
             calls.checks.set(calls.checks.get() + 1);
+            calls
+                .smoke_tickets
+                .borrow_mut()
+                .push(ticket.map(str::to_string));
             Ok(results.clone())
         };
         let publisher = |req: &PublishRequest| {
@@ -2164,6 +2287,7 @@ mod tests {
                 from: Some("0.25.0"),
                 to: "0.26.0",
                 ticket_number: Some("7"),
+                smoke_ticket,
                 keep_stale: false,
             },
             &deps,
@@ -2174,7 +2298,214 @@ mod tests {
         Calls {
             published: RefCell::new(vec![]),
             checks: Cell::new(0),
+            smoke_tickets: RefCell::new(vec![]),
         }
+    }
+
+    fn fallback_ticket() -> SmokeTicket {
+        SmokeTicket {
+            id: "01TICKET".into(),
+            source_id: "42".into(),
+            source_type: "github".into(),
+            title: "Some open issue".into(),
+            given: false,
+            same_repo_github: true,
+        }
+    }
+
+    fn ticket_skip() -> SmokeOutcome {
+        SmokeOutcome {
+            workflow: "ticket-to-pr".into(),
+            status: CheckStatus::Skip,
+            run_id: None,
+            error: None,
+            missing_inputs: vec!["ticket_id".into()],
+            warnings: vec![],
+            note: None,
+        }
+    }
+
+    #[test]
+    fn the_fallback_ticket_reaches_the_checker_and_the_body_names_it() {
+        let f = fixture();
+        let c = calls();
+        let t = fallback_ticket();
+        let report = run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        assert_eq!(
+            *c.smoke_tickets.borrow(),
+            vec![Some("01TICKET".to_string())]
+        );
+        assert_eq!(report.smoke_ticket, Some(t));
+        let published = c.published.borrow();
+        let body = &published[0].body;
+        assert!(
+            body.contains("Smoked with ticket #42 (` Some open issue `)"),
+            "{body}"
+        );
+        // The fallback ticket is never closed; the Closes line stays the --ticket one.
+        assert!(!body.contains("Closes #42"), "{body}");
+    }
+
+    /// The `Smoked with ticket` line of the PR body a fallback ticket titled `title` produces.
+    fn smoked_line_for_title(title: &str) -> String {
+        let f = fixture();
+        let c = calls();
+        let t = SmokeTicket {
+            title: title.into(),
+            ..fallback_ticket()
+        };
+        run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        let published = c.published.borrow();
+        let body = published[0].body.clone();
+        body.lines()
+            .find(|l| l.starts_with("Smoked with ticket"))
+            .unwrap_or_else(|| panic!("no Smoked line in {body}"))
+            .to_string()
+    }
+
+    #[test]
+    fn a_title_with_backticks_is_fenced_longer_than_its_longest_run() {
+        for title in ["a `` b", "a ``` b", "`lead", "trail`", "``` ``"] {
+            let line = smoked_line_for_title(title);
+            let fence = "`".repeat(longest_backtick_run(title) + 1);
+            let expected = format!("({fence} {title} {fence})");
+            assert!(line.contains(&expected), "{title:?}: {line}");
+            // Nothing outside the span's own fences is as long as the fence.
+            assert!(
+                longest_backtick_run(&line.replace(&expected, "")) < fence.len(),
+                "{title:?}: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_loses_newlines_and_control_characters() {
+        let line = smoked_line_for_title("one\ntwo\r\n@someone\t\u{7}three\u{1b}[0m");
+        assert!(
+            line.contains("(` onetwo@someonethree[0m `)"),
+            "single line without controls: {line}"
+        );
+        assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
+    }
+
+    #[test]
+    fn is_repo_github_issue_needs_the_same_repo_and_a_github_source() {
+        let ticket = |repo_id: &str, source_type: &str| crate::tickets::Ticket {
+            id: "01T".into(),
+            repo_id: repo_id.into(),
+            source_type: source_type.into(),
+            source_id: "1".into(),
+            title: "t".into(),
+            body: String::new(),
+            state: "open".into(),
+            labels: String::new(),
+            assignee: None,
+            priority: None,
+            url: String::new(),
+            synced_at: String::new(),
+            raw_json: String::new(),
+            workflow: None,
+            agent_map: None,
+        };
+        assert!(is_repo_github_issue(&ticket("r1", "github"), "r1"));
+        assert!(!is_repo_github_issue(&ticket("r2", "github"), "r1"));
+        assert!(!is_repo_github_issue(&ticket("r1", "jira"), "r1"));
+    }
+
+    #[test]
+    fn a_given_ticket_is_not_passed_to_the_checker_or_named_as_a_fallback() {
+        let f = fixture();
+        let c = calls();
+        let t = SmokeTicket {
+            given: true,
+            ..fallback_ticket()
+        };
+        run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
+        assert_eq!(*c.smoke_tickets.borrow(), vec![None]);
+        assert!(!c.published.borrow()[0].body.contains("Smoked with ticket"));
+    }
+
+    #[test]
+    fn without_any_ticket_a_ticket_skip_says_the_repo_has_none() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.smokes[0] = ticket_skip();
+        let c = calls();
+        let report = run_with_ticket(&f, results, &c, None).unwrap();
+        assert_eq!(*c.smoke_tickets.borrow(), vec![None]);
+        assert_eq!(report.smokes[0].note.as_deref(), Some(NO_TICKETS_NOTE));
+        // Other smokes get no note.
+        assert_eq!(report.smokes[1].note, None);
+        let published = c.published.borrow();
+        let body = &published[0].body;
+        assert!(
+            body.contains(
+                "- `ticket-to-pr`: skipped, required input without a value: ticket_id; \
+                 the repo has no tickets conductor knows"
+            ),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn with_a_ticket_a_ticket_skip_gets_no_note() {
+        let f = fixture();
+        let mut results = all_pass();
+        results.smokes[0] = ticket_skip();
+        let c = calls();
+        let t = fallback_ticket();
+        let report = run_with_ticket(&f, results, &c, Some(&t)).unwrap();
+        assert_eq!(report.smokes[0].note, None);
+    }
+
+    fn ticket_row(conn: &Connection, repo_id: &str, source_id: &str, state: &str, ts: &str) {
+        let mut input = crate::test_helpers::make_ticket(source_id, &format!("Issue {source_id}"));
+        input.state = state.to_string();
+        crate::tickets::TicketSyncer::new(conn)
+            .upsert_tickets(repo_id, &[input])
+            .unwrap();
+        conn.execute(
+            "UPDATE tickets SET synced_at = ?1 WHERE repo_id = ?2 AND source_id = ?3",
+            rusqlite::params![ts, repo_id, source_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_smoke_ticket_without_tickets_is_none() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        assert_eq!(resolve_smoke_ticket(&conn, "r1", None).unwrap(), None);
+    }
+
+    #[test]
+    fn resolve_smoke_ticket_falls_back_to_the_most_recent_open_ticket() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        ticket_row(&conn, "r1", "1", "open", "2026-01-01T00:00:00Z");
+        ticket_row(&conn, "r1", "2", "open", "2026-02-01T00:00:00Z");
+        ticket_row(&conn, "r1", "3", "closed", "2026-03-01T00:00:00Z");
+        let t = resolve_smoke_ticket(&conn, "r1", None).unwrap().unwrap();
+        assert_eq!(t.source_id, "2");
+        assert!(!t.given);
+        assert!(t.same_repo_github);
+        assert_eq!(t.label(), "#2");
+    }
+
+    #[test]
+    fn resolve_smoke_ticket_prefers_the_given_ticket() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+        ticket_row(&conn, "r1", "1", "open", "2026-01-01T00:00:00Z");
+        ticket_row(&conn, "r1", "2", "closed", "2020-01-01T00:00:00Z");
+        let given = crate::tickets::TicketSyncer::new(&conn)
+            .get_by_source_id("r1", "2")
+            .unwrap();
+        let t = resolve_smoke_ticket(&conn, "r1", Some(&given))
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.id, given.id);
+        assert!(t.given);
     }
 
     fn commit_count(wt: &Path) -> usize {
@@ -2278,6 +2609,7 @@ mod tests {
             error: None,
             missing_inputs: vec!["ticket_id".into()],
             warnings: vec![],
+            note: None,
         };
         let c = calls();
         let report = run(&f, results, &c).unwrap();
@@ -2375,7 +2707,9 @@ mod tests {
         let conn = crate::test_helpers::create_test_conn();
         crate::test_helpers::insert_test_repo(&conn, "r1", "alpha", &f.wt.display().to_string());
         let lister = || Ok(vec![rel("v0.26.0", "notes")]);
-        let checker = |_: &Path| -> Result<CheckResults> { panic!("no checks in these tests") };
+        let checker = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            panic!("no checks in these tests")
+        };
         let publisher = |_: &PublishRequest| -> Result<String> { panic!("no PR in these tests") };
         let deps = BumpDeps {
             download: &no_download,
