@@ -20,12 +20,30 @@ workflow lint-fix {
   //
   // The re-analysis has its own step name: a condition reads the latest
   // result stored under a name, and a repeated name is ambiguous on resume.
-  // lint-fix-impl reads {{prior_context}}, which is analyze-lint on the first
-  // iteration and reanalyze-lint after that.
+  // lint-fix-impl reads {{prior_context}}: lint-fix-snapshot passes the latest
+  // analyze-lint / reanalyze-lint context through verbatim, so the agent still
+  // sees the lint failure.
+  //
+  // lint-fix-snapshot fingerprints the worktree (HEAD, uncommitted changes,
+  // untracked files) before each fix; when lint still fails afterwards,
+  // lint-fix-progress compares, and fails the step at the first round that
+  // changed nothing, with lint-fix-impl's explanation and the lint failure,
+  // rather than retrying the same tree until max_iterations (#3667). The check
+  // runs after reanalyze-lint, so a no-op round whose re-lint passes ends the
+  // loop normally. max_iterations still bounds rounds that change the tree
+  // without converging. Resume after a stop with --from-step workflow:lint-fix.
   if analyze-lint.has_lint_errors {
     do {
       max_iterations = 3
       on_max_iter    = fail
+
+      script lint-fix-snapshot {
+        run = ".conductor/scripts/lint-fix-progress.sh"
+        env = {
+          LINT_FIX_MODE  = "snapshot"
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+        }
+      }
 
       call lint-fix-impl {
         with = ["developer-context"]
@@ -34,6 +52,16 @@ workflow lint-fix {
       script reanalyze-lint {
         run = ".conductor/scripts/analyze-lint.sh"
         env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
+      }
+
+      if reanalyze-lint.has_lint_errors {
+        script lint-fix-progress {
+          run = ".conductor/scripts/lint-fix-progress.sh"
+          env = {
+            LINT_FIX_MODE  = "check"
+            PRIOR_CONTEXTS = "{{prior_contexts}}"
+          }
+        }
       }
     } while reanalyze-lint.has_lint_errors
   }

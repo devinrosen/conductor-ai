@@ -701,7 +701,11 @@ below. A child sees only the inputs it is passed and the host variables
   commit conventional-commit subjects. `precheck-tests` stays in the callers. Resume after a
   stop with `--from-step workflow:verify`, which restarts the child fresh.
 - **`lint-fix`.** No marker is read. It fails after `max_iterations` (3) rounds of
-  `lint-fix-impl`, which runs with no `as` (the run's default identity).
+  `lint-fix-impl`, which runs with no `as` (the run's default identity). It fails earlier,
+  at the first round where `lint-fix-impl` leaves the worktree unchanged (HEAD, uncommitted
+  changes and untracked files, compared by `lint-fix-progress.sh`) while lint still fails,
+  with the agent's explanation and the lint failure in the step error (#3667). Resume after
+  a stop with `--from-step workflow:lint-fix`.
 - **`rebase-worktree`.** Callers read `rebase-worktree.pulled_new_commits`. A `call workflow`
   step's markers are those of the child's **last completed** step, so that step must emit
   `pulled_new_commits` when it pushed (the base's `push-rebased.sh`, `as = "developer"`).
