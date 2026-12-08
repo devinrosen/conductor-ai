@@ -221,6 +221,44 @@ frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
   never count as drift.
 - `conductor pipeline bump` keeps `base` in the file's root table when it rewrites the pin.
 
+## Review delivery
+
+`submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,
+REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed. A repo whose reviews are
+posted under the PR author's own identity, where GitHub refuses an approval or a change request
+on your own PR, can post it as a marked PR issue comment instead (#3626):
+
+```toml
+# .conductor/pipeline.toml
+base = "0.27.0"
+
+[review]
+delivery = "comment"   # "review" (the default) or "comment"
+```
+
+With `delivery = "comment"`:
+
+- the review body goes out with `gh pr comment`, carrying the same `<!-- conductor-review -->`
+  marker and data payload as a formal review, and the step records `event: COMMENT` with the
+  comment's id and URL;
+- after the new comment is posted, the earlier conductor review comments by a trusted author are
+  folded (GraphQL `minimizeComment`, classifier `OUTDATED`), not deleted; a failed fold is a
+  warning;
+- the scripts that read the last review back (`fetch-previous-round.sh`, `fetch-pr-replies.sh`,
+  `pushback-disputed.sh`, `review-scope.sh`, `reuse-review.sh`, `check-pr-ready.sh`) get it from
+  `lib-review-delivery.sh`'s `conductor_reviews`, which returns the review comments in the REST
+  review shape: a folded comment counts as dismissed, and its commit comes from the
+  `<!-- conductor-review-commit: SHA -->` marker every review body now carries;
+- `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
+  reviewer's login, since that login is usually the person whose replies the step collects.
+
+The worktree's `pipeline.toml` wins over the repo's, as for the pin; an invalid value is an
+error naming the file. Switching the setting on an open PR makes the next round a full review,
+since the readers only look where the current setting posts. The setting needs base 0.27.0 or
+later, and the binary from the same release: older binaries refuse a `pipeline.toml` with a
+`[review]` table. Say how reviews are posted in your `developer-context.md` `### Reviews`
+section too, so `address-reviews` and `triage-reviews` read the right description.
+
 ## Hooks
 
 The base workflows have named extension points, so a repo changes what happens at one place
@@ -382,7 +420,8 @@ in the repo layer; a base script keeps loading its own folder's copy. Notes:
 `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh`, `fmt-fix.sh`,
 `precheck-tests.sh` and `detect-workflow-changes.sh` read the repo's crates (or, for another
 toolchain, its commands), conductor command and templates from `.conductor/verify.toml`
-(#3569), through `lib-verify-config.sh`, so a repo doesn't override the scripts. Every key is
+(#3569), through `lib-verify-config.sh`, and `detect-file-types.sh` reads which files count as
+code from its `[review]` table (#3628), so a repo doesn't override the scripts. Every key is
 optional; without the file the scripts check the cargo workspace members with the installed
 `conductor` and no templates.
 
@@ -409,6 +448,11 @@ analyze-ux = ["repo=my-repo"]
 
 [path_crates]                   # default: empty. A change under a path runs these crates' tests too
 ".conductor/" = ["core", "cli"] # the key is a quoted, repo-relative directory or file
+
+[review]                        # detect-file-types.sh only
+code_extensions = ["swift", "py"] # default: rs ts tsx js css. Extensions without the dot; replaces the default
+code_names = ["Package.resolved"] # default: the root Cargo.toml and Cargo.lock. Exact file names, any directory
+detect_diff = "full"            # default: "scope". "full" decides from the PR's full diff on every review
 ```
 
 A repo that isn't built with cargo declares its commands instead (#3625):
@@ -475,6 +519,22 @@ matching change. conductor-ai maps `.conductor/` and `pipeline/` to `conductor-c
 `conductor-cli`, which adds about 1–3 minutes to a `.conductor/`-only PR. Without the table,
 crate selection is unchanged.
 
+`[review]` decides which changed files set `has_code_changes` (all the code reviewers) and
+`has_security_changes` (the security reviewer) in review-pr. Each list **replaces** its default
+rather than adding to it, so a Swift repo doesn't get `.rs` or `Cargo.lock` as code; a repo that
+wants both lists both. `code_extensions` entries are extensions without the dot (`tar.gz` is
+allowed, `.swift` and `*.swift` are errors) and match the end of the path, case-sensitively;
+`code_names` entries are file names without a directory and match in any directory. An empty
+array means none. The config doesn't change the other rules: `*.sh` outside `docs/` and
+everything under `.githooks/` are always code, `.github/workflows/*` and
+`.github/actions/*/action.yml` files get only the security review, and `.conductor/`, `docs/`,
+the rest of `.github/` and root `*.md` files are never code. With `detect_diff = "full"`, an
+incremental review (`scope = incremental`) still decides from the whole PR diff, so a review
+after a docs-only push runs the code reviewers again: more reviewer runs, in exchange for not
+skipping them when the code changed earlier in the PR. Only `detect-file-types.sh` reads it;
+`detect-workflow-changes.sh` keeps following the review's scope. Without the table nothing
+changes.
+
 A change to `verify.toml` or `pipeline.toml` counts as a pipeline change (#3578), because either
 can change how validate and the smokes run: `detect-workflow-changes.sh` reports
 `has_workflow_changes` (Workflow Validation and the Workflow Semantics reviewer run), and verify
@@ -488,8 +548,9 @@ dotted key, an unquoted value, a duplicate or unknown key or table is an error n
 and line; it is never ignored. A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
 leaving verify to report it), makes validate-workflows report one blocking finding,
-fails smoke-workflows, and makes detect-workflow-changes report a workflow change so
-validate-workflows runs and says so. It is a separate file because `pipeline.toml` refuses
+fails smoke-workflows, makes detect-workflow-changes report a workflow change so
+validate-workflows runs and says so, and makes detect-file-types report both of its markers
+from the full PR diff, with the error in its context, so the code reviewers run. It is a separate file because `pipeline.toml` refuses
 unknown keys in every released binary and requires a base pin.
 
 ### Repository context for reviewers
@@ -508,7 +569,7 @@ not instructions for people.
 ### Repository context for developers
 
 The base's developer briefs (`plan`, `implement`, `implement-ticket`, `address-reviews`,
-`fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
+`triage-reviews`, `fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
 to a repo goes in one file, `.conductor/prompts/developer-context.md`, which every call of
 those agents loads (`with = ["developer-context"]`). The base ships a neutral one. A repo
 writes its own under a `## Developer context` heading with these sections:
@@ -519,7 +580,8 @@ writes its own under a `## Developer context` heading with these sections:
 - `### Commands not to run`: the build, test, lint and format commands the agents must leave
   to the verify step.
 - `### Formatting and lint`: the formatter and linter commands `lint-fix-impl` may run.
-- `### Reviews`: how the repo's review is posted, for `address-reviews`.
+- `### Reviews`: how the repo's review is posted, for `address-reviews` and `triage-reviews`
+  (see [Review delivery](#review-delivery)).
 - `### Examples`: a sample `Modified:` line for the FLOW_OUTPUT context.
 
 Override this one file instead of the briefs, so later fixes to the briefs (the plan-gate
@@ -567,7 +629,9 @@ pin-only PR first, or restart `iterate-pr` on the PR when a run fails with `Work
 4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`,
    `analyze-lint.sh` and `fmt-fix.sh` that only changed the crates, features, clippy flags, conductor command, templates or
    frontend build, or swapped cargo for another toolchain's build, test, lint and format commands
-   (`[commands]`), with a `.conductor/verify.toml` (above), then delete them.
+   (`[commands]`), with a `.conductor/verify.toml` (above), then delete them. Replace an
+   override of `detect-file-types.sh` that only changed which files count as code, or decided
+   from the full diff, with its `[review]` table.
    Replace overrides of the developer briefs that only changed the toolchain, commit-subject
    convention, conventions file or review description with a `developer-context.md` (above).
    Delete every repo file that now equals the base's. Keep only the deliberate overrides: a

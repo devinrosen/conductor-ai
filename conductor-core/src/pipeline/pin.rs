@@ -18,16 +18,41 @@ struct PipelineConfig {
     /// any key is allowed inside the table.
     #[serde(default)]
     models: BTreeMap<String, String>,
+    /// `[review]`: how the review swarm's verdict reaches the PR (#3626).
+    review: Option<ReviewConfig>,
+}
+
+/// `[review]` in `pipeline.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewConfig {
+    /// How `submit-review.sh` posts the review.
+    #[serde(default)]
+    pub delivery: ReviewDelivery,
+}
+
+/// `[review] delivery`: a formal PR review (the default) or a marked PR issue comment, for a
+/// repo whose reviews are posted under the PR author's own identity, where GitHub refuses an
+/// approval or a change request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewDelivery {
+    #[default]
+    Review,
+    Comment,
 }
 
 /// The parsed content of a `pipeline.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineToml {
-    /// The pinned base version. `None` only in a file whose sole content is a non-empty
-    /// `[models]` table (a repo not on the base may still override its own briefs' models).
+    /// The pinned base version. `None` only in a file whose content is a non-empty
+    /// `[models]` table and/or a `[review]` table (a repo not on the base may still override
+    /// its own briefs' models or set its review delivery).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
+    /// `[review]`, when the file has one.
+    pub review: Option<ReviewConfig>,
 }
 
 /// Where a repo's pin file lives.
@@ -59,7 +84,7 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 }
 
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
-/// unless the file has a non-empty `[models]` table.
+/// unless the file has a non-empty `[models]` table or a `[review]` table.
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
@@ -78,7 +103,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
-        None if config.models.is_empty() => {
+        None if config.models.is_empty() && config.review.is_none() => {
             return Err(ConductorError::InvalidInput(format!(
                 "{origin} has no `base` version"
             )))
@@ -88,11 +113,12 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     Ok(PipelineToml {
         base: config.base,
         models: config.models,
+        review: config.review,
     })
 }
 
 /// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
-/// has only a `[models]` table.
+/// has only a `[models]` and/or `[review]` table.
 pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
     parse_pipeline_toml(text, origin).map(|p| p.base)
 }
@@ -356,6 +382,44 @@ mod tests {
             read_model_overrides(dir.path()).unwrap(),
             Some(BTreeMap::new())
         );
+    }
+
+    fn delivery_of(text: &str) -> Option<ReviewDelivery> {
+        parse_pipeline_toml(text, "t")
+            .unwrap()
+            .review
+            .map(|r| r.delivery)
+    }
+
+    #[test]
+    fn review_delivery_parses() {
+        assert_eq!(
+            delivery_of("base = \"0.27.0\"\n[review]\ndelivery = \"comment\"\n"),
+            Some(ReviewDelivery::Comment)
+        );
+        assert_eq!(
+            delivery_of("base = \"0.27.0\"\n[review]\ndelivery = \"review\"\n"),
+            Some(ReviewDelivery::Review)
+        );
+        assert_eq!(delivery_of("base = \"0.27.0\"\n"), None);
+    }
+
+    #[test]
+    fn bad_review_delivery_is_refused_and_named() {
+        let msg = err_of("base = \"0.27.0\"\n[review]\ndelivery = \"comments\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("comments"), "{msg}");
+        let msg = err_of("base = \"0.27.0\"\n[review]\ndelivry = \"comment\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("delivry"), "{msg}");
+    }
+
+    #[test]
+    fn review_only_file_has_no_pin() {
+        let dir = repo_with(Some("[review]\ndelivery = \"comment\"\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let review = read_pipeline_toml(dir.path()).unwrap().unwrap().review;
+        assert_eq!(review.map(|r| r.delivery), Some(ReviewDelivery::Comment));
     }
 
     #[test]

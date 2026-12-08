@@ -6,6 +6,7 @@ source "$(dirname "$0")/lib.sh"
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   pr.json       what `gh pr view` prints (merged: state/mergeCommit are overridden once `gh pr merge` ran)
 #   reviews.json  one JSON array: the PR's reviews
+#   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (printed one per line)
 #   checks.json   what `gh pr checks` prints (checks.rc: its exit code, checks.err: its stderr)
 #   checks.seq/   instead of checks.json: numbered files (N, N.rc, N.err: its stderr), one consumed per call, the last repeating
 #   checks.calls  written: one line per `gh pr checks`
@@ -72,6 +73,7 @@ case "$1 $2" in
     cat "$d/checks.json"
     [ -f "$d/checks.err" ] && cat "$d/checks.err" >&2
     exit "$(cat "$d/checks.rc" 2>/dev/null || echo 0)" ;;
+  "api graphql") jq -c '.[]' "$d/nodes.json"; exit 0 ;;
   "api --paginate")
     case "$*" in
       *issues/*/comments*) cat "$d/comments.json" 2>/dev/null || echo '[]' ;;
@@ -175,6 +177,25 @@ assert_jq '.linked_issues == "1 2"'
 assert_jq '.pr_title == "fix: a thing"'
 assert_jq '.required_checks == "Clippy,Test,Docs"'
 assert_jq '.rereview_since == ""'
+
+case_begin "comment delivery: an All Clear review comment on the head is ready; a folded one is not (#3626)"
+new_case
+echo '[]' > "$stub/reviews.json"
+cnode() { # MINIMIZED
+  jq -nc --argjson min "$1" --arg body "$(review_body true)
+<!-- conductor-review-commit: $head -->" \
+    '[{id: "IC_1", databaseId: 1, isMinimized: $min, createdAt: "2026-01-02T00:00:00Z",
+       url: "https://example/c/1", body: $body, authorAssociation: "MEMBER",
+       author: {login: "alice", __typename: "User"}}]'
+}
+cnode false > "$stub/nodes.json"
+run_ready REVIEW_DELIVERY=comment
+assert_exit 0
+assert_marker pr_ready
+cnode true > "$stub/nodes.json"
+run_ready REVIEW_DELIVERY=comment
+assert_exit 1
+assert_stderr_contains "no conductor review"
 
 case_begin "no Closes line: falls back to TICKET_SOURCE_ID"
 new_case

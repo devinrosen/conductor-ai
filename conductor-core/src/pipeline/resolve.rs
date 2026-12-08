@@ -716,13 +716,13 @@ mod tests {
 
         // Only pipeline.toml: everything resolves from the base, nothing drifts.
         let bare = repo(Some("9.9.9"), &[]);
-        let report = super::super::drift_against_base(bare.path(), &fetched).unwrap();
+        let (report, _) = super::super::drift_against_base(bare.path(), &fetched).unwrap();
         assert!(!report.drift, "{report:?}");
         assert_eq!(report.missing, ["scripts/b.sh", "workflows/a.wf"]);
 
         // A repo file that differs from the base's is an override, and drift.
         let mine = repo(Some("9.9.9"), &[("scripts/b.sh", "mine\n")]);
-        let report = super::super::drift_against_base(mine.path(), &fetched).unwrap();
+        let (report, _) = super::super::drift_against_base(mine.path(), &fetched).unwrap();
         assert!(report.drift, "{report:?}");
         assert_eq!(report.overrides.len(), 1);
         assert_eq!(report.overrides[0].path, "scripts/b.sh");

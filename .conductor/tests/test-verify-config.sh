@@ -301,6 +301,61 @@ reject "a duplicate path_crates table" '[path_crates]
 "a/" = ["alpha"]
 [path_crates]' "duplicate table"
 
+# --- [review] (#3628) ---------------------------------------------------------------------
+
+case_begin "review: the three keys parse"
+lc '[review]
+code_extensions = ["swift", "py", "tar.gz"]
+code_names = ["Package.resolved", "Makefile"]
+detect_diff = "full"' 'vc_load; echo "rc=$?"
+echo "ext=$(printf "%s" "$VC_REVIEW_CODE_EXTENSIONS" | paste -sd, -) set=$VC_REVIEW_CODE_EXTENSIONS_SET"
+echo "names=$(printf "%s" "$VC_REVIEW_CODE_NAMES" | paste -sd, -) set=$VC_REVIEW_CODE_NAMES_SET"
+echo "diff=$VC_REVIEW_DETECT_DIFF"'
+assert_eq "rc=0
+ext=swift,py,tar.gz set=1
+names=Package.resolved,Makefile set=1
+diff=full" "$STDOUT" "review"
+
+case_begin "review: no table leaves the defaults"
+lc NONE 'vc_load; echo "[$VC_REVIEW_CODE_EXTENSIONS] $VC_REVIEW_CODE_EXTENSIONS_SET [$VC_REVIEW_CODE_NAMES] $VC_REVIEW_CODE_NAMES_SET $VC_REVIEW_DETECT_DIFF"'
+assert_eq "[] 0 [] 0 scope" "$STDOUT" "no file"
+lc 'templates = "tpl"' 'vc_load; echo "[$VC_REVIEW_CODE_EXTENSIONS] $VC_REVIEW_CODE_EXTENSIONS_SET [$VC_REVIEW_CODE_NAMES] $VC_REVIEW_CODE_NAMES_SET $VC_REVIEW_DETECT_DIFF"'
+assert_eq "[] 0 [] 0 scope" "$STDOUT" "no table"
+
+case_begin "review: an empty array sets the flag with no entries"
+lc '[review]
+code_extensions = []
+code_names = []' 'vc_load; echo "rc=$? [$VC_REVIEW_CODE_EXTENSIONS] $VC_REVIEW_CODE_EXTENSIONS_SET [$VC_REVIEW_CODE_NAMES] $VC_REVIEW_CODE_NAMES_SET"'
+assert_eq "rc=0 [] 1 [] 1" "$STDOUT" "empty"
+
+case_begin "review: detect_diff = scope is accepted"
+lc '[review]
+detect_diff = "scope"' 'vc_load; echo "rc=$? $VC_REVIEW_DETECT_DIFF"'
+assert_eq "rc=0 scope" "$STDOUT" "scope"
+
+reject "an unknown key in [review]" '[review]
+code_ext = ["swift"]' ".conductor/verify.toml:2: unknown key \`code_ext\` in [review]"
+reject "a code extension with a leading dot" '[review]
+code_extensions = [".swift"]' "code_extensions entries are extensions without the dot"
+reject "a glob code extension" '[review]
+code_extensions = ["*.swift"]' "code_extensions entries are extensions without the dot"
+reject "an empty code extension" '[review]
+code_extensions = [""]' "code_extensions entries are extensions without the dot"
+reject "a code name with a directory" '[review]
+code_names = ["a/b"]' "code_names entries are file names"
+reject "a glob code name" '[review]
+code_names = ["Package.*"]' "code_names entries are file names"
+reject "an empty code name" '[review]
+code_names = [""]' "code_names entries are file names"
+reject "an unknown detect_diff" '[review]
+detect_diff = "partial"' "detect_diff must be"
+reject "a string code_extensions" '[review]
+code_extensions = "swift"' "\`code_extensions\` must be an array"
+reject "an array detect_diff" '[review]
+detect_diff = ["full"]' "\`detect_diff\` must be a string"
+reject "a duplicate [review] table" '[review]
+[review]' "duplicate table"
+
 # --- [commands] (#3625) ----------------------------------------------------------------
 
 CMDS='conductor = "my-conductor"
