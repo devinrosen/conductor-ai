@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
 # post-verification.sh — posts verify-and-merge's report on the PR (#3407), and stops
-# the run when verification failed.
+# the run when verification failed or was incomplete.
 # Env vars: PRIOR_OUTPUT (verify-acceptance's structured output), PR_NUMBER, HEAD_SHA
 # (from check-pr-ready), DRY_RUN (print the comment instead of posting it).
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
 # changed exits 1 without posting, so nothing the agent altered can be merged.
 # TRUSTED_REVIEW_BOTS: bot logins whose earlier report counts as already posted.
+#
+# Verdicts: pass (verified), fail, and incomplete (#3659): not verified, no criterion `fail`,
+# no check `fail`, and at least one check `incomplete` (cut short, for example by the agent's
+# command timeout). Incomplete still stops the run and never merges, but its report and stop
+# reason say that nothing failed, so a resume or a hand merge is safe.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -41,16 +46,25 @@ echo "${PRIOR_OUTPUT}" | jq -e '.verified == true and ([.criteria[] | select(.st
 [ -z "$(git status --porcelain)" ] || fail "verify-acceptance left changes in the worktree; nothing was merged"
 
 VERIFIED=$(echo "${PRIOR_OUTPUT}" | jq -r '.verified')
+# One verdict drives the heading, the Verdict cell, the duplicate check and the stop reason.
+VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r '
+  def lc: tostring | ascii_downcase;
+  if .verified then "pass"
+  elif ([.criteria[] | select((.status // "") | lc == "fail")] | length) == 0
+       and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "fail")] | length) == 0
+       and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "incomplete")] | length) > 0
+  then "incomplete"
+  else "fail" end')
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
-echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" '
+echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" '
   def cell: tostring | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
   "<!-- conductor-verification -->",
-  "## verify-and-merge — \(if .verified then "Verified" else "Verification failed" end)",
+  "## verify-and-merge — \({pass: "Verified", incomplete: "Verification incomplete"}[$verdict] // "Verification failed")",
   "",
-  "Head: `\($sha[0:7])`. Verdict: `\(if .verified then "pass" else "fail" end)`. Issues: \((.issues // []) | map("#\(.)") | join(", ") | if . == "" then "none" else . end).",
+  "Head: `\($sha[0:7])`. Verdict: `\($verdict)`. Issues: \((.issues // []) | map("#\(.)") | join(", ") | if . == "" then "none" else . end).",
   "",
   (.summary // ""),
   "",
@@ -72,8 +86,7 @@ if [ "${DRY_RUN:-}" = "true" ]; then
   cat "${BODY_FILE}"
 else
   # A resume or re-run must not post a second report for the same head and verdict;
-  # a pass after an earlier fail at the same head still posts.
-  VERDICT=pass; [ "${VERIFIED}" = "true" ] || VERDICT=fail
+  # a pass or fail after an earlier fail or incomplete at the same head still posts.
   OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
   # Only a report from a trusted author counts (the same rule as check-pr-ready's review
   # check): anyone else's look-alike comment must not suppress the real report.
@@ -89,6 +102,10 @@ else
   fi
 fi
 
+if [ "${VERDICT}" = "incomplete" ]; then
+  # The brief starts such a summary with "verification incomplete:"; don't say it twice.
+  refuse "verification incomplete: $(echo "${PRIOR_OUTPUT}" | jq -r '(.summary // "see the report") | tostring | sub("^verification incomplete:\\s*"; ""; "i")'); nothing failed, so a resume or a hand merge is safe once the cut-short check passes; PR #${PR_NUMBER} left open"
+fi
 if [ "${VERIFIED}" != "true" ]; then
   refuse "verification failed: $(echo "${PRIOR_OUTPUT}" | jq -r '.summary // "see the report"'); PR #${PR_NUMBER} left open"
 fi
