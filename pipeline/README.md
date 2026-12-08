@@ -221,6 +221,44 @@ frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
   never count as drift.
 - `conductor pipeline bump` keeps `base` in the file's root table when it rewrites the pin.
 
+## Review delivery
+
+`submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,
+REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed. A repo whose reviews are
+posted under the PR author's own identity, where GitHub refuses an approval or a change request
+on your own PR, can post it as a marked PR issue comment instead (#3626):
+
+```toml
+# .conductor/pipeline.toml
+base = "0.27.0"
+
+[review]
+delivery = "comment"   # "review" (the default) or "comment"
+```
+
+With `delivery = "comment"`:
+
+- the review body goes out with `gh pr comment`, carrying the same `<!-- conductor-review -->`
+  marker and data payload as a formal review, and the step records `event: COMMENT` with the
+  comment's id and URL;
+- after the new comment is posted, the earlier conductor review comments by a trusted author are
+  folded (GraphQL `minimizeComment`, classifier `OUTDATED`), not deleted; a failed fold is a
+  warning;
+- the scripts that read the last review back (`fetch-previous-round.sh`, `fetch-pr-replies.sh`,
+  `pushback-disputed.sh`, `review-scope.sh`, `reuse-review.sh`, `check-pr-ready.sh`) get it from
+  `lib-review-delivery.sh`'s `conductor_reviews`, which returns the review comments in the REST
+  review shape: a folded comment counts as dismissed, and its commit comes from the
+  `<!-- conductor-review-commit: SHA -->` marker every review body now carries;
+- `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
+  reviewer's login, since that login is usually the person whose replies the step collects.
+
+The worktree's `pipeline.toml` wins over the repo's, as for the pin; an invalid value is an
+error naming the file. Switching the setting on an open PR makes the next round a full review,
+since the readers only look where the current setting posts. The setting needs base 0.27.0 or
+later, and the binary from the same release: older binaries refuse a `pipeline.toml` with a
+`[review]` table. Say how reviews are posted in your `developer-context.md` `### Reviews`
+section too, so `address-reviews` and `triage-reviews` read the right description.
+
 ## Hooks
 
 The base workflows have named extension points, so a repo changes what happens at one place
@@ -364,12 +402,13 @@ in the repo layer; a base script keeps loading its own folder's copy. Notes:
 
 ### Repo configuration: `.conductor/verify.toml`
 
-`verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh` and
-`detect-workflow-changes.sh` read the repo's crates, conductor command and templates from
-`.conductor/verify.toml` (#3569), through `lib-verify-config.sh`, and `detect-file-types.sh`
-reads which files count as code from its `[review]` table (#3628), so a repo doesn't override
-the scripts. Every key is optional; without the file the scripts check the cargo workspace
-members with the installed `conductor` and no templates.
+`verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`, `analyze-lint.sh`, `fmt-fix.sh`,
+`precheck-tests.sh` and `detect-workflow-changes.sh` read the repo's crates (or, for another
+toolchain, its commands), conductor command and templates from `.conductor/verify.toml`
+(#3569), through `lib-verify-config.sh`, and `detect-file-types.sh` reads which files count as
+code from its `[review]` table (#3628), so a repo doesn't override the scripts. Every key is
+optional; without the file the scripts check the cargo workspace members with the installed
+`conductor` and no templates.
 
 ```toml
 conductor = "cargo run -q --bin conductor --"   # default: conductor (word-split, no shell)
@@ -400,6 +439,43 @@ code_extensions = ["swift", "py"] # default: rs ts tsx js css. Extensions withou
 code_names = ["Package.resolved"] # default: the root Cargo.toml and Cargo.lock. Exact file names, any directory
 detect_diff = "full"            # default: "scope". "full" decides from the PR's full diff on every review
 ```
+
+A repo that isn't built with cargo declares its commands instead (#3625):
+
+```toml
+[commands]                      # present (even empty) = command mode: no cargo anywhere
+build = "xcodebuild build -scheme App -destination 'generic/platform=iOS Simulator'"
+test = ["xcodebuild test -scheme App -destination 'platform=iOS Simulator,name=iPhone 16'"]
+lint = ["swift package plugin --allow-writing-to-package-directory swiftformat . --lint",
+        "swift package plugin --allow-writing-to-package-directory swiftlint lint || true"]
+fix = ["swift package plugin --allow-writing-to-package-directory swiftformat ."]
+```
+
+(Each array stays on one line in a real file; it is wrapped here to fit.) With a `[commands]`
+table the repo needs no `Cargo.toml`, and each command runs with `bash -c` from the repo root,
+so a report-only check is written `… || true`. Every key is optional:
+
+- **verify** runs the commands when a changed file is outside `.conductor/` and isn't Markdown
+  (a failed diff runs them too): `build` first as check `build`, then each `test` command as
+  `test: <command>` (skipped when the build failed), then each `lint` command as
+  `lint: <command>` (run even after a failed build). Check names are cut to 60 characters and
+  numbered when two would match. A failure reports `Command:` with the full command and its
+  first error-like lines (or the log's tail), and its failure signature entry is the check name.
+  There is no flaky-test rerun and no `cargo fmt` check. `conductor workflow validate`, the
+  smokes, the pipeline script tests and the schema tripwire run as in cargo mode, except that
+  validate and the smokes don't wait on the build, which is the repo's app and not conductor.
+- **analyze-lint** runs each `lint` command instead of clippy and `cargo fmt --check`, plus
+  the `.wf` validation; without `lint` it only validates workflows.
+- **fmt-fix** runs each `fix` command in order and commits the tracked files they changed as
+  `style: format`; a failing command follows `FMT_FIX_ALLOW_FAILURE` as a rustfmt failure does.
+  Without `fix` it formats nothing. The uncommitted-changes check and the lockfile commit are
+  unchanged.
+- **precheck-tests** skips itself.
+
+`crates`, `clippy_args`, `[prebuild]`, `[features]` and `[path_crates]` are cargo-only:
+combining one with `[commands]` is an error naming the key. `conductor`, `templates` and
+`[smoke_inputs]` apply in both modes. A repo with no `[commands]` keeps the cargo behaviour
+above exactly; there is no mode that adds commands on top of cargo.
 
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
 flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy
@@ -455,7 +531,8 @@ with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"
 and the five tables above, with bare or quoted keys. A multi-line array, an inline table, a
 dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
 and line; it is never ignored. A config error fails verify (a `verify config` check), makes
-analyze-lint emit `has_lint_errors`, makes validate-workflows report one blocking finding,
+analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
+leaving verify to report it), makes validate-workflows report one blocking finding,
 fails smoke-workflows, makes detect-workflow-changes report a workflow change so
 validate-workflows runs and says so, and makes detect-file-types report both of its markers
 from the full PR diff, with the error in its context, so the code reviewers run. It is a separate file because `pipeline.toml` refuses
@@ -477,7 +554,7 @@ not instructions for people.
 ### Repository context for developers
 
 The base's developer briefs (`plan`, `implement`, `implement-ticket`, `address-reviews`,
-`fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
+`triage-reviews`, `fix-verify`, `fix-precheck`, `complete-plan`, `lint-fix-impl`) are generic. What is specific
 to a repo goes in one file, `.conductor/prompts/developer-context.md`, which every call of
 those agents loads (`with = ["developer-context"]`). The base ships a neutral one. A repo
 writes its own under a `## Developer context` heading with these sections:
@@ -488,7 +565,8 @@ writes its own under a `## Developer context` heading with these sections:
 - `### Commands not to run`: the build, test, lint and format commands the agents must leave
   to the verify step.
 - `### Formatting and lint`: the formatter and linter commands `lint-fix-impl` may run.
-- `### Reviews`: how the repo's review is posted, for `address-reviews`.
+- `### Reviews`: how the repo's review is posted, for `address-reviews` and `triage-reviews`
+  (see [Review delivery](#review-delivery)).
 - `### Examples`: a sample `Modified:` line for the FLOW_OUTPUT context.
 
 Override this one file instead of the briefs, so later fixes to the briefs (the plan-gate
@@ -533,9 +611,10 @@ pin-only PR first, or restart `iterate-pr` on the PR when a run fails with `Work
 3. For each differing workflow, work out why it differs. A step added at a hook point
    (before the push, after the PR opens, after the review settles, before the reviewers, a reviewer) moves into `hook-before-push` (or `hook-before-push-review`),
    `hook-after-pr-opened`, `hook-after-pr`, `hook-after-iterate`, `hook-before-review` or `hook-reviewers`. Delete the repo copy of the workflow.
-4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh` and
-   `analyze-lint.sh` that only changed the crates, features, clippy flags, conductor command, templates or
-   frontend build with a `.conductor/verify.toml` (above), then delete them. Replace an
+4. Replace overrides of `verify.sh`, `validate-workflows.sh`, `smoke-workflows.sh`,
+   `analyze-lint.sh` and `fmt-fix.sh` that only changed the crates, features, clippy flags, conductor command, templates or
+   frontend build, or swapped cargo for another toolchain's build, test, lint and format commands
+   (`[commands]`), with a `.conductor/verify.toml` (above), then delete them. Replace an
    override of `detect-file-types.sh` that only changed which files count as code, or decided
    from the full diff, with its `[review]` table.
    Replace overrides of the developer briefs that only changed the toolchain, commit-subject
@@ -603,8 +682,9 @@ aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven lo
 
 Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
 `conductor-core/src/db/migrations.rs` (a no-op elsewhere), `fmt-fix.sh` lists
-`conductor-web/frontend/bun.lock` (harmless when absent), and `verify.sh` and `analyze-lint.sh`
-need a `Cargo.toml` (a repo without one still overrides them).
+`conductor-web/frontend/bun.lock` (harmless when absent). A repo without a `Cargo.toml` sets
+`[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
+`fmt-fix.sh` (#3625).
 
 The hook points are the ones above (replacing `verify.wf` covers the verify stage). Others a repo might want, such as after the review
 (`hook-after-review`), are not defined until a real fork needs one. The

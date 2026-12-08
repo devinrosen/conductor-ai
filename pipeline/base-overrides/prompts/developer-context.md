@@ -20,7 +20,7 @@ A repo lists the formatter and linter commands the lint-fix agent may run. Until
 
 ### Reviews
 
-A repo says how its review is posted (a body-only PR review, inline threads, a marked PR comment). Until then: findings reach you through workflow context, not through GitHub's review-comment API.
+A repo says how its review is posted (a body-only PR review, inline threads, a marked PR comment). A repo that sets `[review] delivery = "comment"` in `.conductor/pipeline.toml` gets its review as a marked PR issue comment, with earlier ones folded; otherwise it is a formal PR review. Until a repo says more: findings reach you through workflow context, not through GitHub's review-comment API.
 
 ### Examples
 

@@ -13,8 +13,17 @@
 # context, which implement reads as its prior context. verify still runs the
 # full checks afterwards; this only saves a verify cycle on mechanical breakage.
 #
+# A command-mode repo (.conductor/verify.toml has a [commands] table, #3625) runs no
+# cargo, so the precheck skips itself there. A config error doesn't fail it: verify
+# reports that.
+#
 # Env: FEATURE_BASE_BRANCH (default main).
 set -uo pipefail
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-verify-config.sh
+source "$(lib_path lib-verify-config.sh)" || exit 1
 
 base="${FEATURE_BASE_BRANCH:-main}"
 max_context=6000
@@ -24,6 +33,11 @@ emit() {
   jq -cn --argjson markers "$1" --arg ctx "$2" '{markers: $markers, context: $ctx}'
   echo "<<<END_FLOW_OUTPUT>>>"
 }
+
+if vc_load && vc_command_mode; then
+  emit '[]' "PASS: command-mode repo (verify.toml [commands]); precheck skipped."
+  exit 0
+fi
 
 # Changed files against the merge base. Only a successful diff can skip the
 # checks: if the base or the diff fails, run them anyway, since skipping would

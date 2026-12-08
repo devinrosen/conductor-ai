@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lib-verify-config.sh — per-repo configuration for verify.sh, validate-workflows.sh,
-# smoke-workflows.sh, analyze-lint.sh, detect-workflow-changes.sh (#3569) and
-# detect-file-types.sh (#3628).
+# smoke-workflows.sh, analyze-lint.sh, fmt-fix.sh, precheck-tests.sh,
+# detect-workflow-changes.sh (#3569) and detect-file-types.sh (#3628).
 # Source it; it defines functions and VC_* variables and runs nothing.
 #
 # The config file is `.conductor/verify.toml` (relative to the current directory, the
@@ -40,6 +40,15 @@
 #                                  # matches that path or anything under it. Each crate must be
 #                                  # a checked crate (see `crates`)
 #
+#   [commands]                     # present (even empty) = command mode (#3625): verify,
+#   build = "make"                 # analyze-lint and fmt-fix run these instead of cargo and
+#   test = ["make test"]           # the repo needs no Cargo.toml. Each runs with bash -c from
+#   lint = ["swiftlint || true"]   # the repo root. build (string) runs first in verify, a
+#   fix = ["swiftformat ."]        # failure skips test; test and lint (arrays) are verify's
+#                                  # checks, lint also analyze-lint's; fix (array) is what
+#                                  # fmt-fix runs. Every key is optional. crates, clippy_args,
+#                                  # [prebuild], [features] and [path_crates] are cargo-only:
+#                                  # combining one with [commands] is an error
 #   [review]                       # detect-file-types.sh only (#3628)
 #   code_extensions = ["swift"]    # extensions without the dot that count as code; replaces
 #                                  # the default rs ts tsx js css. An empty array: none
@@ -51,7 +60,7 @@
 # The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
 # python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
 # escapes, or 'literal' strings), `key = ["a", "b"]` (a single-line array of strings), and
-# the five tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
+# the tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
 # (an unknown key or table, a multi-line array, an unquoted value, a duplicate key) is an
 # error naming the file and line: vc_load returns 1 with VC_ERROR set, and each script
 # reports it as a failure instead of silently using a default.
@@ -70,7 +79,12 @@
 #   VC_REVIEW_CODE_EXTENSIONS, VC_REVIEW_CODE_NAMES  newline lists; each has a _SET flag
 #                         (1 when the key is present, an empty array included)
 #   VC_REVIEW_DETECT_DIFF `full` or `scope` (the default)
-# vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo) then sets
+#   VC_COMMAND_MODE       1 when [commands] is present, else 0; vc_command_mode tests it
+#   VC_CMD_BUILD          the build command, may be empty
+#   VC_CMD_TEST, VC_CMD_LINT, VC_CMD_FIX  newline lists of commands; vc_cmd_checks KIND
+#                         prints `label<TAB>command` lines with unique check labels
+# vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo; a no-op setting
+# VC_CRATES empty in command mode) then sets
 #   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a
 #                         root package), in `crates` order or cargo's order
 # vc_crate_of PATH prints the crate a changed file belongs to (longest dir prefix).
@@ -80,8 +94,9 @@ _VC_TAB=$'\t'
 
 # _vc_parse FILE — print one record per value, fields separated by US:
 #   V US table US key US element     (an empty array prints `E US table US key`)
+#   T US table                       (a table header, before its keys)
 #   ERR US line US message           (and stop)
-# table is `top`, `prebuild`, `features`, `smoke_inputs`, `path_crates` or `review`.
+# table is `top`, `prebuild`, `features`, `smoke_inputs`, `path_crates`, `review` or `commands`.
 _vc_parse() {
   awk '
     function err(msg) { printf "ERR\037%d\037%s\n", NR, msg; bad = 1 }
@@ -120,6 +135,11 @@ _vc_parse() {
         if (key == "code_extensions" || key == "code_names") return "array"
         return ""
       }
+      if (tbl == "commands") {
+        if (key == "build") return "string"
+        if (key == "test" || key == "lint" || key == "fix") return "array"
+        return ""
+      }
       return "array"   # features, smoke_inputs and path_crates: any key, array of strings
     }
     BEGIN { table = "top" }
@@ -130,9 +150,10 @@ _vc_parse() {
       if (substr(line, 1, 1) == "[") {
         if (line !~ /^\[[A-Za-z_]+\][ \t]*(#.*)?$/) { err("malformed table header (arrays of tables and dotted tables are not supported)"); next }
         t = line; sub(/^\[/, "", t); sub(/\].*$/, "", t)
-        if (t != "prebuild" && t != "features" && t != "smoke_inputs" && t != "path_crates" && t != "review") { err("unknown table [" t "]"); next }
+        if (t != "prebuild" && t != "features" && t != "smoke_inputs" && t != "path_crates" && t != "review" && t != "commands") { err("unknown table [" t "]"); next }
         if (t in seen_table) { err("duplicate table [" t "]"); next }
         seen_table[t] = 1; table = t
+        printf "T\037%s\n", t
         next
       }
       if (pstr(line)) { key = PS_VAL; rest = PS_REST }
@@ -183,6 +204,7 @@ _vc_parse() {
         if (table == "review" && key == "code_names" && (v == "" || v ~ /[\/*?[]/)) { err("code_names entries are file names without a directory or glob characters, got `" v "`"); next }
         if (table == "review" && key == "detect_diff" && v != "full" && v != "scope") { err("detect_diff must be \"full\" or \"scope\", got `" v "`"); next }
         if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err("feature names may use letters, digits and _ / : . - only, got `" v "`"); next }
+        if (table == "commands" && trim(v) == "") { err("[commands] `" key "` must not hold an empty command"); next }
       }
       if (table == "path_crates" && (key == "" || key == "/" || substr(key, 1, 1) == "/")) { err("path_crates keys are paths relative to the repo root, not empty or absolute"); next }
       if (nelem == 0) printf "E\037%s\037%s\n", table, key
@@ -212,6 +234,11 @@ vc_load() {
   VC_REVIEW_CODE_NAMES_SET=0
   VC_REVIEW_DETECT_DIFF="scope"
   VC_CRATES=""
+  VC_COMMAND_MODE=0
+  VC_CMD_BUILD=""
+  VC_CMD_TEST=""
+  VC_CMD_LINT=""
+  VC_CMD_FIX=""
   _VC_CFG_CRATES=""
   _VC_CFG_CRATES_SET=0
 
@@ -219,7 +246,7 @@ vc_load() {
   [ -f "${file}" ] || return 0
   VC_CONFIG_FILE="${file}"
 
-  local parsed rec kind a b c d nl=$'\n' have_prebuild=0 conductor_str=""
+  local parsed rec kind a b c d nl=$'\n' have_prebuild=0 conductor_str="" cargo_only=""
   if ! parsed=$(_vc_parse "${file}" 2>&1); then
     VC_ERROR="${file}: could not read the file: ${parsed}"
     return 1
@@ -231,15 +258,25 @@ vc_load() {
         VC_ERROR="${file}:${a}: ${b}"
         return 1
         ;;
-      E)
-        # an empty array: the key is set, with no elements
-        [ "${a}:${b}" = "top:crates" ] && _VC_CFG_CRATES_SET=1
-        [ "${a}" = "prebuild" ] && have_prebuild=1
-        [ "${a}:${b}" = "review:code_extensions" ] && VC_REVIEW_CODE_EXTENSIONS_SET=1
-        [ "${a}:${b}" = "review:code_names" ] && VC_REVIEW_CODE_NAMES_SET=1
+      T)
+        # a table header; [commands] selects command mode even with no keys
+        case "${a}" in
+          commands) VC_COMMAND_MODE=1 ;;
+          prebuild|features|path_crates) [ -n "${cargo_only}" ] || cargo_only="[${a}]" ;;
+        esac
         ;;
-      V)
-        # a = table, b = key, c = element
+      E|V)
+        # E: an empty array (the key is set, with no elements); V: a = table, b = key, c = element
+        case "${a}:${b}" in
+          top:crates|top:clippy_args) [ -n "${cargo_only}" ] || cargo_only="${b}" ;;
+        esac
+        if [ "${kind}" = E ]; then
+          [ "${a}:${b}" = "top:crates" ] && _VC_CFG_CRATES_SET=1
+          [ "${a}" = "prebuild" ] && have_prebuild=1
+          [ "${a}:${b}" = "review:code_extensions" ] && VC_REVIEW_CODE_EXTENSIONS_SET=1
+          [ "${a}:${b}" = "review:code_names" ] && VC_REVIEW_CODE_NAMES_SET=1
+          continue
+        fi
         case "${a}:${b}" in
           top:conductor) conductor_str="${c}" ;;
           top:templates) VC_TEMPLATES="${c}" ;;
@@ -255,6 +292,10 @@ vc_load() {
           review:code_names) VC_REVIEW_CODE_NAMES_SET=1; VC_REVIEW_CODE_NAMES="${VC_REVIEW_CODE_NAMES:+${VC_REVIEW_CODE_NAMES}${nl}}${c}" ;;
           review:detect_diff) VC_REVIEW_DETECT_DIFF="${c}" ;;
           path_crates:*) VC_PATH_CRATES="${VC_PATH_CRATES:+${VC_PATH_CRATES}${nl}}${b%/}${_VC_TAB}${c}" ;;
+          commands:build) VC_CMD_BUILD="${c}" ;;
+          commands:test) VC_CMD_TEST="${VC_CMD_TEST:+${VC_CMD_TEST}${nl}}${c}" ;;
+          commands:lint) VC_CMD_LINT="${VC_CMD_LINT:+${VC_CMD_LINT}${nl}}${c}" ;;
+          commands:fix) VC_CMD_FIX="${VC_CMD_FIX:+${VC_CMD_FIX}${nl}}${c}" ;;
         esac
         ;;
     esac
@@ -267,6 +308,10 @@ vc_load() {
     return 1
   fi
   VC_TEMPLATES="${VC_TEMPLATES%/}"
+  if [ "${VC_COMMAND_MODE}" -eq 1 ] && [ -n "${cargo_only}" ]; then
+    VC_ERROR="${file}: [commands] replaces cargo; remove \`${cargo_only}\`"
+    return 1
+  fi
   if [ "${have_prebuild}" -eq 1 ] && { [ -z "${VC_PREBUILD_COMMAND}" ] || [ -z "${VC_PREBUILD_CREATES}" ]; }; then
     VC_ERROR="${file}: [prebuild] needs both command and creates"
     return 1
@@ -282,6 +327,8 @@ vc_load() {
 # dir is its name, with a warning. Call after a successful vc_load.
 vc_resolve_crates() {
   VC_CRATES=""
+  # Command mode (#3625): no cargo, no crates.
+  [ "${VC_COMMAND_MODE:-0}" -ne 1 ] || return 0
   local meta members="" metadata_ok=1 nl=$'\n' name dir line found errf err=""
   errf=$(mktemp "${TMPDIR:-/tmp}/vc-meta-err.XXXXXX") || errf=/dev/null
   # stdout only goes to jq: cargo warnings on stderr must not corrupt the JSON.
@@ -349,6 +396,45 @@ _vc_check_path_crates() {
     fi
   done <<< "${VC_PATH_CRATES}"
   return 0
+}
+
+# vc_command_mode — succeeds when the config has a [commands] table (#3625).
+vc_command_mode() {
+  [ "${VC_COMMAND_MODE:-0}" -eq 1 ]
+}
+
+# vc_cmd_label KIND CMD — the check name `KIND: CMD`, CMD cut to 60 characters with `…`.
+vc_cmd_label() {
+  local cmd="$2"
+  [ "${#cmd}" -le 60 ] || cmd="${cmd:0:59}…"
+  printf '%s: %s' "$1" "${cmd}"
+}
+
+# vc_cmd_checks KIND — for KIND test, lint or fix, print one `label<TAB>command` line per
+# configured command, in order. A label that repeats an earlier one (two commands that
+# cut to the same 60 characters) gets ` (2)`, ` (3)`… so every label is unique.
+vc_cmd_checks() {
+  local list cmd base label n used=""
+  case "$1" in
+    test) list="${VC_CMD_TEST}" ;;
+    lint) list="${VC_CMD_LINT}" ;;
+    fix) list="${VC_CMD_FIX}" ;;
+    *) return 1 ;;
+  esac
+  [ -n "${list}" ] || return 0
+  while IFS= read -r cmd; do
+    [ -n "${cmd}" ] || continue
+    base=$(vc_cmd_label "$1" "${cmd}")
+    label="${base}"
+    n=2
+    while printf '%s\n' "${used}" | grep -qxF -- "${label}"; do
+      label="${base} (${n})"
+      n=$((n + 1))
+    done
+    used="${used}
+${label}"
+    printf '%s\t%s\n' "${label}" "${cmd}"
+  done <<< "${list}"
 }
 
 # vc_templates_regex — VC_TEMPLATES escaped for use as a regex prefix (empty when unset).

@@ -356,6 +356,87 @@ detect_diff = ["full"]' "\`detect_diff\` must be a string"
 reject "a duplicate [review] table" '[review]
 [review]' "duplicate table"
 
+# --- [commands] (#3625) ----------------------------------------------------------------
+
+CMDS='conductor = "my-conductor"
+templates = "tpl"
+
+[commands]
+build = "make build"
+test = ["make test", '"'"'echo "a b"'"'"']
+lint = ["swiftlint lint || true"]
+fix = ["swiftformat ."]
+
+[smoke_inputs]
+x = ["k=v"]'
+
+case_begin "commands: the table parses into command mode and the VC_CMD_* variables"
+lc "$CMDS" 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; vc_command_mode && echo "mode=on"
+echo "build=$VC_CMD_BUILD"; echo "test=$(printf "%s" "$VC_CMD_TEST" | paste -sd"|" -)"
+echo "lint=$VC_CMD_LINT"; echo "fix=$VC_CMD_FIX"; echo "cmd=${VC_CONDUCTOR[*]} tpl=$VC_TEMPLATES"
+vc_cmd_checks test | tr "\t" ">"'
+assert_exit 0
+assert_eq 'mode=on
+build=make build
+test=make test|echo "a b"
+lint=swiftlint lint || true
+fix=swiftformat .
+cmd=my-conductor tpl=tpl
+test: make test>make test
+test: echo "a b">echo "a b"' "$STDOUT" "parsed commands"
+
+case_begin "commands: an empty [commands] table is command mode with no commands"
+lc '[commands]' 'vc_load; echo "rc=$? mode=$VC_COMMAND_MODE build=[$VC_CMD_BUILD] test=[$VC_CMD_TEST] lint=[$VC_CMD_LINT] fix=[$VC_CMD_FIX] checks=[$(vc_cmd_checks lint)]"'
+assert_eq "rc=0 mode=1 build=[] test=[] lint=[] fix=[] checks=[]" "$STDOUT" "empty table"
+
+case_begin "commands: without the table it is cargo mode"
+lc 'crates = ["alpha"]' 'vc_load; vc_command_mode || echo "rc=$? mode=$VC_COMMAND_MODE"'
+assert_eq "rc=1 mode=0" "$STDOUT" "cargo mode"
+
+case_begin "commands: vc_resolve_crates runs no cargo and sets no crates"
+lc '[commands]
+test = ["true"]' 'touch "$CARGO_STUB_DIR/metadata_fail"; vc_load; vc_resolve_crates; echo "rc=$? crates=[$VC_CRATES]"'
+assert_eq "rc=0 crates=[]" "$STDOUT" "no cargo metadata"
+
+case_begin "commands: long labels are cut to 60 characters and duplicates numbered"
+long="xcodebuild test -scheme App -destination platform=iOS-Simulator,name=iPhone-16 -only-testing:A"
+lc "[commands]
+test = [\"$long\", \"${long}B\", \"make\", \"make\"]" 'vc_load; vc_cmd_checks test | cut -f1'
+expected_base="test: $(printf '%s' "$long" | cut -c1-59)…"
+assert_eq "$expected_base
+$expected_base (2)
+test: make
+test: make (2)" "$STDOUT" "labels"
+
+reject "an unknown key in [commands]" '[commands]
+check = ["x"]' ".conductor/verify.toml:2: unknown key \`check\` in [commands]"
+reject "build given as an array" '[commands]
+build = ["make"]' "\`build\` must be a string"
+reject "test given as a string" '[commands]
+test = "make test"' "\`test\` must be an array"
+reject "an empty command" '[commands]
+lint = ["swiftlint", "  "]' "[commands] \`lint\` must not hold an empty command"
+reject "an empty build" '[commands]
+build = ""' "[commands] \`build\` must not hold an empty command"
+reject "crates with [commands]" 'crates = ["alpha"]
+[commands]' "[commands] replaces cargo; remove \`crates\`"
+reject "an empty crates with [commands]" 'crates = []
+[commands]' "remove \`crates\`"
+reject "clippy_args with [commands]" 'clippy_args = ["-q"]
+[commands]' "remove \`clippy_args\`"
+reject "[features] with [commands]" '[commands]
+[features]
+alpha = ["x"]' "remove \`[features]\`"
+reject "[path_crates] with [commands]" '[path_crates]
+"docs/" = ["alpha"]
+[commands]' "remove \`[path_crates]\`"
+reject "[prebuild] with [commands]" '[commands]
+[prebuild]
+command = "make"
+creates = "out"' "remove \`[prebuild]\`"
+reject "a duplicate [commands] table" '[commands]
+[commands]' "duplicate table"
+
 # --- the pre-build ---------------------------------------------------------------------
 
 PRE='[prebuild]

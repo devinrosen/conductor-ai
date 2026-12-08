@@ -66,6 +66,8 @@ source "$(lib_path lib-git-retry.sh)"
 source "$(lib_path lib-pr-checks.sh)"
 # shellcheck source=lib-review-pipeline.sh
 source "$(lib_path lib-review-pipeline.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
 # line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
@@ -183,7 +185,8 @@ LOCAL_HEAD=$(git rev-parse HEAD)
 [ "${LOCAL_HEAD}" = "${PR_HEAD}" ] || refuse "local branch (${LOCAL_HEAD:0:7}) is not the PR head (${PR_HEAD:0:7}); pull or push first"
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"
-REVIEWS=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" | jq -s 'add // []') \
+# Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
+REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}") \
   || fail "could not list the reviews of PR #${PR_NUMBER}"
 # Trusted: an OWNER/MEMBER/COLLABORATOR author, or a Bot listed in TRUSTED_REVIEW_BOTS
 # (the rule lives in lib-trusted-review.sh).

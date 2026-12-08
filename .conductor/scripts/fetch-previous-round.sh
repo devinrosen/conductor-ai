@@ -32,6 +32,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 MAX_FINDINGS=30
 MAX_MESSAGE_CHARS=600
@@ -64,7 +66,8 @@ if [ -z "${OWNER_REPO}" ]; then
   emit "Could not resolve the repository." "Unavailable: could not resolve the repository."
   exit 0
 fi
-if ! REVIEWS=$(gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" --jq '.[]' 2>/dev/null | jq -s '.'); then
+# Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
+if ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
   emit "Could not fetch reviews for PR #${PR_NUMBER}." "Unavailable: could not fetch the PR's reviews."
   exit 0
 fi
