@@ -2,16 +2,17 @@
 # lib-review-pipeline.sh — the single definition of "review pipeline files": the briefs,
 # schemas, workflow and scripts that produce a conductor review. A PR that changes them was
 # reviewed by its own changes.
-# Sourced by submit-review.sh (withholds the approval and adds the self-review notice,
-# #3293/#3297) and by check-pr-ready.sh (a sign_off doesn't cover commits that touch these
+# Sourced through lib-review-notice.sh, which review-notice.sh (review-pr's pipeline-notice step)
+# and submit-review.sh's fallback use to withhold the approval and add the self-review notice
+# (#3293/#3297/#3641), and by check-pr-ready.sh (a sign_off doesn't cover commits that touch these
 # files after the review it was given for, #3610), so the two can't drift.
-# pipeline.toml is on the list because its `base` pin picks the reviewers (#3596); submit-review.sh
+# pipeline.toml is on the list because its `base` pin picks the reviewers (#3596); lib-review-notice.sh
 # adds a section on what changed in the base between the two pins.
 # lib-review-delivery.sh decides how the review is posted and read back, and lib-trusted-review.sh
 # whose reviews count (#3626).
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-trusted-review)\.sh)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-trusted-review|review-notice|lib-review-notice)\.sh)$'
 
 # review_pipeline_files: read file names on stdin, print the review-pipeline ones.
 review_pipeline_files() {
