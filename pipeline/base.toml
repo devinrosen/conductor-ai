@@ -4,7 +4,7 @@
 # The base is every tracked file under .conductor/{workflows,scripts,agents,prompts,
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
-version = "0.26.1"
+version = "0.27.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
