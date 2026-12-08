@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # push-and-pr.sh with real git against a local bare origin and a stub gh (#3586): a PR
-# created from a built body or --fill always gets --title, the ticket link, an existing PR.
+# created from a built body or --fill always gets --title, the ticket link, an existing PR,
+# and whether the step created the PR (#3629: the pr_created marker and field).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -112,7 +113,9 @@ case_begin "a built body creates the PR with --body-file and the oldest commit's
 new_case
 run_pap "PRIOR_CONTEXTS=$CTX"
 assert_exit 0
-assert_no_markers
+assert_marker pr_created
+assert_jq '.markers == ["pr_created"] and .pr_created == "true"'
+assert_context_contains "PR created at"
 has_arg --body-file || fail "pr create has no --body-file"
 has_arg --fill && fail "pr create has --fill with a built body"
 assert_eq "$OLDEST" "$(arg_after --title)" "--title"
@@ -169,7 +172,10 @@ assert_exit 0
 has_call "pr view --json url" || fail "gh pr view --json url was not called"
 has_call "pr edit" && fail "gh pr edit was called"
 assert_context_contains "$URL"
+assert_context_contains "already open"
 assert_jq ".pr_url == \"$URL\" and .pr_number == \"7\""
+assert_no_marker pr_created
+assert_jq '.pr_created == "false"'
 
 case_begin "another pr create failure fails the step with gh's error"
 new_case
@@ -184,6 +190,8 @@ git -C "$work" reset -q --hard origin/main
 run_pap "PRIOR_CONTEXTS=$CTX"
 assert_exit 0
 assert_marker no_changes
+assert_no_marker pr_created
+assert_jq '.pr_created == "false"'
 [ ! -s "$stub/calls" ] || fail "gh was called: $(cat "$stub/calls")"
 
 finish
