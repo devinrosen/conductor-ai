@@ -173,14 +173,15 @@ behaves as before.
 ## Per-agent model overrides
 
 A repo can change the model one agent runs on without overriding its brief (#3646), so the
-brief stays the base's and doesn't drift:
+brief stays the base's and doesn't drift. From 0.27.0 the base runs `implement` on
+`claude-opus-5-5`; this moves it back to Sonnet:
 
 ```toml
 # .conductor/pipeline.toml
 base = "0.27.0"
 
 [models]
-implement = "claude-opus-5-5"
+implement = "claude-sonnet-5-5"
 ```
 
 For a local experiment that shouldn't be committed, set the same table per repo in
@@ -188,7 +189,7 @@ For a local experiment that shouldn't be committed, set the same table per repo 
 
 ```toml
 [repos.conductor-ai.models]
-implement = "claude-opus-5-5"
+implement = "claude-sonnet-5-5"
 ```
 
 A key is the agent's name as the workflow calls it (`call implement`); a path call
