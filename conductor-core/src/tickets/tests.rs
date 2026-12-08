@@ -150,6 +150,64 @@ fn test_latest_synced_at_scoped_to_repo() {
     assert!(ts.is_none());
 }
 
+fn set_synced_at(conn: &Connection, source_id: &str, ts: &str) {
+    conn.execute(
+        "UPDATE tickets SET synced_at = :ts WHERE source_id = :source_id",
+        rusqlite::named_params! { ":ts": ts, ":source_id": source_id },
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_smoke_ticket_for_repo_none_without_tickets() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    assert!(syncer.smoke_ticket_for_repo("r1").unwrap().is_none());
+}
+
+#[test]
+fn test_smoke_ticket_for_repo_prefers_open_over_newer_closed() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    let mut closed = make_ticket("2", "Closed");
+    closed.state = "closed".to_string();
+    syncer
+        .upsert_tickets("r1", &[make_ticket("1", "Open"), closed])
+        .unwrap();
+    set_synced_at(&conn, "1", "2020-01-01T00:00:00Z");
+    set_synced_at(&conn, "2", "2026-01-01T00:00:00Z");
+
+    let t = syncer.smoke_ticket_for_repo("r1").unwrap().unwrap();
+    assert_eq!(t.source_id, "1");
+}
+
+#[test]
+fn test_smoke_ticket_for_repo_newest_open_wins() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets(
+            "r1",
+            &[make_ticket("1", "Older"), make_ticket("2", "Newer")],
+        )
+        .unwrap();
+    set_synced_at(&conn, "1", "2026-01-02T00:00:00Z");
+    set_synced_at(&conn, "2", "2020-01-01T00:00:00Z");
+
+    let t = syncer.smoke_ticket_for_repo("r1").unwrap().unwrap();
+    assert_eq!(t.source_id, "1");
+}
+
+#[test]
+fn test_smoke_ticket_for_repo_ignores_other_repos() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets("r1", &[make_ticket("1", "Issue 1")])
+        .unwrap();
+    assert!(syncer.smoke_ticket_for_repo("other-repo").unwrap().is_none());
+}
+
 #[test]
 fn test_sync_and_close_tickets_returns_counts_and_marks_worktrees() {
     let conn = setup_db();
