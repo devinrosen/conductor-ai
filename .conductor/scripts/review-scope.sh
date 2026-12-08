@@ -58,7 +58,7 @@ fi
 
 OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
 if [ -z "${OWNER_REPO}" ] \
-  || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null); then
+  || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
   emit full "" "Could not read earlier reviews; reviewing the full PR."
   exit 0
 fi

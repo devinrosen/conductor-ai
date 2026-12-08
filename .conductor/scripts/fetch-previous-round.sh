@@ -67,7 +67,7 @@ if [ -z "${OWNER_REPO}" ]; then
   exit 0
 fi
 # Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
-if ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null); then
+if ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
   emit "Could not fetch reviews for PR #${PR_NUMBER}." "Unavailable: could not fetch the PR's reviews."
   exit 0
 fi

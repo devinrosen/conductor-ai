@@ -34,7 +34,7 @@ COMMENTS='[]'
 if [ -n "${OWNER_REPO}" ]; then
   # Formal reviews or review comments, whichever the repo's review delivery uses (#3626).
   # Folded review comments stay in the list, so the one before the re-review is still there.
-  REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null) || REVIEWS='[]'
+  REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}") || REVIEWS='[]'
   COMMENTS=$(gh api --paginate "repos/${OWNER_REPO}/issues/${PR_NUMBER}/comments" --jq '.[]' 2>/dev/null | jq -s '.' 2>/dev/null) || COMMENTS='[]'
 fi
 

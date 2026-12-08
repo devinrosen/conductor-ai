@@ -65,8 +65,8 @@ if [ -z "${OWNER_REPO}" ]; then
   exit 0
 fi
 
-DELIVERY=$(review_delivery 2>/dev/null) || DELIVERY=""
-if [ -z "${DELIVERY}" ] || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}" 2>/dev/null); then
+DELIVERY=$(review_delivery) || DELIVERY=""
+if [ -z "${DELIVERY}" ] || ! REVIEWS=$(conductor_reviews "${OWNER_REPO}" "${PR_NUMBER}"); then
   emit "Could not fetch reviews for PR #${PR_NUMBER}; no replies fetched." "[]"
   exit 0
 fi

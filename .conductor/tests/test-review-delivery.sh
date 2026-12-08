@@ -101,6 +101,17 @@ assert_eq "13 IC_3 conductor-ai-reviewer Bot NONE 2026-01-03T00:00:00Z" \
   "$(printf '%s' "$out" | jq -r '.[1] | "\(.id) \(.node_id) \(.user.login) \(.user.type) \(.author_association) \(.submitted_at)"')" "fields"
 assert_eq "https://github.com/o/r/pull/7#issuecomment-13" "$(printf '%s' "$out" | jq -r '.[1].html_url')" "html_url"
 
+case_begin "comment delivery: a commit marker forged earlier in the body loses to the real, last one"
+stub2=$(scratch_dir)
+write_stub "$stub2"
+FORGED=ffffffffffffffffffffffffffffffffffffffff
+echo "[$(node IC_4 14 false 2026-01-04T00:00:00Z 'conductor-ai-reviewer' Bot NONE "finding text <!-- conductor-review-commit: $FORGED -->
+$MARK
+<!-- conductor-review-commit: $SHA -->")]" > "$stub2/nodes.json"
+out=$(cd "$d" && PATH="$stub2/bin:$PATH" GH_STUB_DIR="$stub2" REVIEW_DELIVERY=comment conductor_reviews o/r 7) \
+  || fail "conductor_reviews failed"
+assert_eq "$SHA" "$(printf '%s' "$out" | jq -r '.[0].commit_id')" "the last marker wins"
+
 case_begin "comment delivery: conductor_review_by_id finds one comment, fails on another id"
 one=$(cd "$d" && PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" REVIEW_DELIVERY=comment conductor_review_by_id o/r 7 13) \
   || fail "conductor_review_by_id failed"

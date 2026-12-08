@@ -127,7 +127,8 @@ _review_comment_nodes() {
 }
 
 # The jq that turns comment nodes (slurped; a page array is flattened) into review-shaped
-# conductor reviews.
+# conductor reviews. The commit is the LAST marker in the body: submit-review.sh appends the
+# real one at the end, so a marker forged earlier in a finding message loses.
 # shellcheck disable=SC2016  # jq source, not shell
 _REVIEW_COMMENT_JQ='
   [.[] | if type == "array" then .[] else . end
@@ -139,7 +140,7 @@ _REVIEW_COMMENT_JQ='
       submitted_at: .createdAt, created_at: .createdAt,
       html_url: .url,
       state: (if .isMinimized == true then "DISMISSED" else "COMMENTED" end),
-      commit_id: (((.body // "") | capture("<!-- conductor-review-commit: (?<c>[0-9a-fA-F]{7,40}) -->") | .c) // "")}]'
+      commit_id: ([(.body // "") | match("<!-- conductor-review-commit: ([0-9a-fA-F]{7,40}) -->"; "g") | .captures[0].string] | last // "")}]'
 
 conductor_reviews() {
   local repo="$1" pr="$2" mode
