@@ -112,7 +112,33 @@ workflow iterate-pr {
         }
 
         // Extension point: a repo's hook-before-push workflow runs here, just before the push.
-        call workflow hook-before-push { optional = true }
+        // hook-context exports the caller values (hook_*) that each non-review hook call passes
+        // as plain inputs, "" when unknown (#3620; pipeline/README.md, Hooks). It is deliberately
+        // named the same before every hook: each run re-exports every field, so the latest wins,
+        // and resume matches repeated names by occurrence.
+        script hook-context {
+          run = ".conductor/scripts/hook-context.sh"
+          env = {
+            PRIOR_CONTEXTS = "{{prior_contexts}}"
+            PR_NUMBER      = "{{pr_number}}"
+            PR_URL         = "{{pr_url}}"
+          }
+        }
+        call workflow hook-before-push {
+          optional = true
+          inputs {
+            pr_number       = "{{hook_pr_number}}"
+            pr_url          = "{{hook_pr_url}}"
+            head_sha        = "{{hook_head_sha}}"
+            verify_result   = "{{hook_verify_result}}"
+            verify_failures = "{{hook_verify_failures}}"
+            verify_runs     = "{{hook_verify_runs}}"
+            review_verdict  = "{{hook_review_verdict}}"
+            review_rounds   = "{{hook_review_rounds}}"
+            review_blocking = "{{hook_review_blocking}}"
+            review_summary  = "{{hook_review_summary}}"
+          }
+        }
       }
 
       // Pushback-only cycle (#3100): nothing is committed, so the loop below
@@ -167,5 +193,28 @@ workflow iterate-pr {
   // Extension point: a repo's hook-after-iterate workflow runs once the review loop has
   // settled and the last push is done. Anything it commits it must push itself, and that
   // is not reviewed. Skipped when absent.
-  call workflow hook-after-iterate { optional = true }
+  // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
+  script hook-context {
+    run = ".conductor/scripts/hook-context.sh"
+    env = {
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+      PR_NUMBER      = "{{pr_number}}"
+      PR_URL         = "{{pr_url}}"
+    }
+  }
+  call workflow hook-after-iterate {
+    optional = true
+    inputs {
+      pr_number       = "{{hook_pr_number}}"
+      pr_url          = "{{hook_pr_url}}"
+      head_sha        = "{{hook_head_sha}}"
+      verify_result   = "{{hook_verify_result}}"
+      verify_failures = "{{hook_verify_failures}}"
+      verify_runs     = "{{hook_verify_runs}}"
+      review_verdict  = "{{hook_review_verdict}}"
+      review_rounds   = "{{hook_review_rounds}}"
+      review_blocking = "{{hook_review_blocking}}"
+      review_summary  = "{{hook_review_summary}}"
+    }
+  }
 }

@@ -103,7 +103,33 @@ workflow ticket-to-pr {
 
   // Extension point: a repo's hook-before-push workflow runs here, just before the push
   // (conductor-ai regenerates its schema diagram). Skipped when no layer has one.
-  call workflow hook-before-push { optional = true }
+  // hook-context exports the caller values (hook_*) that each non-review hook call passes
+  // as plain inputs, "" when unknown (#3620; pipeline/README.md, Hooks). It is deliberately
+  // named the same before every hook: each run re-exports every field, so the latest wins,
+  // and resume matches repeated names by occurrence.
+  script hook-context {
+    run = ".conductor/scripts/hook-context.sh"
+    env = {
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+      PR_NUMBER      = "{{pr_number}}"
+      PR_URL         = "{{pr_url}}"
+    }
+  }
+  call workflow hook-before-push {
+    optional = true
+    inputs {
+      pr_number       = "{{hook_pr_number}}"
+      pr_url          = "{{hook_pr_url}}"
+      head_sha        = "{{hook_head_sha}}"
+      verify_result   = "{{hook_verify_result}}"
+      verify_failures = "{{hook_verify_failures}}"
+      verify_runs     = "{{hook_verify_runs}}"
+      review_verdict  = "{{hook_review_verdict}}"
+      review_rounds   = "{{hook_review_rounds}}"
+      review_blocking = "{{hook_review_blocking}}"
+      review_summary  = "{{hook_review_summary}}"
+    }
+  }
   script push-and-pr {
     run = ".conductor/scripts/push-and-pr.sh"
     as  = "developer"
@@ -122,7 +148,30 @@ workflow ticket-to-pr {
     // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
     // before any review (post the PR link to a tracker, screenshots). hook-after-pr runs at
     // the end, after review and any merge. Skipped when absent.
-    call workflow hook-after-pr-opened { optional = true }
+    // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
+    script hook-context {
+      run = ".conductor/scripts/hook-context.sh"
+      env = {
+        PRIOR_CONTEXTS = "{{prior_contexts}}"
+        PR_NUMBER      = "{{pr_number}}"
+        PR_URL         = "{{pr_url}}"
+      }
+    }
+    call workflow hook-after-pr-opened {
+      optional = true
+      inputs {
+        pr_number       = "{{hook_pr_number}}"
+        pr_url          = "{{hook_pr_url}}"
+        head_sha        = "{{hook_head_sha}}"
+        verify_result   = "{{hook_verify_result}}"
+        verify_failures = "{{hook_verify_failures}}"
+        verify_runs     = "{{hook_verify_runs}}"
+        review_verdict  = "{{hook_review_verdict}}"
+        review_rounds   = "{{hook_review_rounds}}"
+        review_blocking = "{{hook_review_blocking}}"
+        review_summary  = "{{hook_review_summary}}"
+      }
+    }
 
     call workflow iterate-pr {
       inputs {
@@ -167,6 +216,29 @@ workflow ticket-to-pr {
 
     // Extension point: a repo's hook-after-pr workflow runs once the PR is open and
     // iterated (and merged, when auto_merge is set). Skipped when no layer has one.
-    call workflow hook-after-pr { optional = true }
+    // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
+    script hook-context {
+      run = ".conductor/scripts/hook-context.sh"
+      env = {
+        PRIOR_CONTEXTS = "{{prior_contexts}}"
+        PR_NUMBER      = "{{pr_number}}"
+        PR_URL         = "{{pr_url}}"
+      }
+    }
+    call workflow hook-after-pr {
+      optional = true
+      inputs {
+        pr_number       = "{{hook_pr_number}}"
+        pr_url          = "{{hook_pr_url}}"
+        head_sha        = "{{hook_head_sha}}"
+        verify_result   = "{{hook_verify_result}}"
+        verify_failures = "{{hook_verify_failures}}"
+        verify_runs     = "{{hook_verify_runs}}"
+        review_verdict  = "{{hook_review_verdict}}"
+        review_rounds   = "{{hook_review_rounds}}"
+        review_blocking = "{{hook_review_blocking}}"
+        review_summary  = "{{hook_review_summary}}"
+      }
+    }
   }
 }

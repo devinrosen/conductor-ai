@@ -143,7 +143,12 @@ if [ "$created" -eq 1 ] && [ -n "$ticket_id" ]; then
   fi
 fi
 
+# pr_url and pr_number let hook-context.sh pass the PR to the hooks after the push (#3620):
+# ticket-to-pr starts before the PR exists, so {{pr_number}} isn't an input there.
+pr_number=$(printf '%s' "$pr_url" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p')
+
 echo "<<<FLOW_OUTPUT>>>"
 jq -cn --arg ctx "PR is open at $pr_url$link_warning" --arg pd "$plan_decisions" \
-  '{markers: [], context: $ctx, plan_decisions: $pd}'
+  --arg url "$pr_url" --arg num "$pr_number" \
+  '{markers: [], context: $ctx, plan_decisions: $pd, pr_url: $url, pr_number: $num}'
 echo "<<<END_FLOW_OUTPUT>>>"
