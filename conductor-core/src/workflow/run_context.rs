@@ -117,9 +117,10 @@ impl RunContext for WorktreeRunContext {
         &self.lookup_repo
     }
 
-    /// Lazy by necessity: the engine's trait has no separate adopt step, so for a run without
-    /// a base this reads the worktree's pin and, on the first pin, fetches and records it.
-    /// Callers that need the recorded row current (`child_pipeline`) call this first.
+    /// Lazy by necessity: the engine looks agents, prompts and scripts up through this getter
+    /// and its trait has no adopt step, so for a run without a base it adopts the worktree's
+    /// first pin here. The child runner does not depend on that: it adopts explicitly through
+    /// its own `LateBase` handle before it resolves a child.
     fn fallback_roots(&self) -> &FallbackRoots {
         if !self.fallback.is_empty() {
             return &self.fallback;
@@ -378,16 +379,18 @@ mod late_base_tests {
         let ws = bare_ws(Some("not a version!"));
         let w = ws.path().to_str().unwrap();
         let run_id = "r-late-base-error";
+        let late = Arc::new(LateBase::new(ws.path(), ws.path(), "/no/db", run_id));
         let ctx = WorktreeRunContext::new(w, w, None, None, None, run_id, "wf", None, None)
-            .with_late_base(Arc::new(LateBase::new(
-                ws.path(),
-                ws.path(),
-                "/no/db",
-                run_id,
-            )));
+            .with_late_base(Arc::clone(&late));
         assert!(ctx.fallback_roots().is_empty());
-        let cause = crate::pipeline::late_base_error(run_id).expect("a recorded cause");
+        let cause = late.last_error().expect("a recorded cause");
         assert!(cause.contains("pin"), "{cause}");
+        assert!(late.annotate_miss("not found").ends_with(&format!("({cause})")));
+        // The pin is removed: the stale cause no longer applies.
+        std::fs::remove_file(crate::pipeline::pin_path(ws.path())).unwrap();
+        assert!(ctx.fallback_roots().is_empty());
+        assert_eq!(late.last_error(), None);
+        assert_eq!(late.annotate_miss("not found"), "not found");
     }
 
     #[test]

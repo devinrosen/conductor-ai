@@ -236,6 +236,9 @@ pub(crate) struct ConductorChildWorkflowRunner {
     /// Smoke mode of the parent run, copied into every child's params so a
     /// child stops at its own first agent or gate step.
     smoke: Option<crate::workflow::SmokeStop>,
+    /// Set when the parent run started without a base: the runner adopts the first pin
+    /// explicitly before it resolves a child, and names a failed adoption in a miss (#3618).
+    late: Option<Arc<crate::pipeline::LateBase>>,
 }
 
 impl ConductorChildWorkflowRunner {
@@ -254,6 +257,29 @@ impl ConductorChildWorkflowRunner {
             triggered_by_hook,
             fresh_children: FreshChildren::None,
             smoke: None,
+            late: None,
+        }
+    }
+
+    /// The parent run's late-base state, if it started without a base.
+    pub(crate) fn with_late_base(mut self, late: Option<Arc<crate::pipeline::LateBase>>) -> Self {
+        self.late = late;
+        self
+    }
+
+    /// Adopt the worktree's pin now if the run has none, so the recorded row and the parent's
+    /// roots are current before a child resolves, whatever ran before.
+    fn ensure_base(&self) {
+        if let Some(late) = &self.late {
+            let _ = late.adopt_if_pinned();
+        }
+    }
+
+    /// `message` plus the reason a late pin couldn't be adopted, for a lookup miss.
+    fn annotate_miss(&self, message: String) -> String {
+        match &self.late {
+            Some(late) => late.annotate_miss(message),
+            None => message,
         }
     }
 
@@ -334,8 +360,7 @@ impl ConductorChildWorkflowRunner {
     /// because the parent's base is the wrong one for it.
     ///
     /// A parent that started without a base records one when it adopts its worktree's first
-    /// pin (#3618). Adoption happens lazily in `fallback_roots()` (the engine's trait offers
-    /// no other hook), so this reads it first, which makes the row current whatever ran before.
+    /// pin (#3618); `ensure_base` does that before the row is read.
     fn child_pipeline(
         &self,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
@@ -344,8 +369,7 @@ impl ConductorChildWorkflowRunner {
     ) -> Result<crate::pipeline::RunPipeline, EngineError> {
         use crate::pipeline::{FetchPolicy, RunPipeline};
         let wrap = |e: crate::error::ConductorError| EngineError::Workflow(e.to_string());
-        // Adopt a late pin now, so the row read below holds it (#3618).
-        let _ = parent_ctx.run_ctx.fallback_roots();
+        self.ensure_base();
         let (wd, repo) = effective_paths(&target.working_dir, &target.repo_path);
         let (wd, repo) = (std::path::Path::new(wd), std::path::Path::new(repo));
         if target.retargeted && target.repo_path != parent_repo_path {
@@ -400,6 +424,7 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
         workflow_name: &str,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
     ) -> runkon_flow::engine_error::Result<bool> {
+        self.ensure_base();
         match load_parent_layered(parent_ctx, workflow_name) {
             Ok(_) => Ok(true),
             Err(runkon_flow::dsl::WorkflowLoadError::NotFound(_)) => Ok(false),
@@ -421,14 +446,11 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             .run_ctx
             .get(crate::workflow::engine_keys::REPO_PATH)
             .unwrap_or_default();
+        self.ensure_base();
         let core_def = load_parent_layered(parent_ctx, workflow_name).map_err(|e| {
-            let cause = crate::pipeline::late_base_error(parent_ctx.run_ctx.run_id())
-                .map(|c| format!(" ({c})"))
-                .unwrap_or_default();
-            EngineError::Workflow(format!(
-                "failed to load sub-workflow '{}': {e}{cause}",
-                workflow_name
-            ))
+            EngineError::Workflow(self.annotate_miss(format!(
+                "failed to load sub-workflow '{workflow_name}': {e}"
+            )))
         })?;
 
         validate_child_ticket_input(workflow_name, &params.inputs)

@@ -21,7 +21,7 @@ pub use pin::{
     compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
 };
 pub use resolve::{
-    cached_fallback_roots, late_base_error, lookup_repo_root, lookup_repo_root_str,
+    cached_fallback_roots, lookup_repo_root, lookup_repo_root_str,
     repo_layer_is_worktree, worktree_layers, FetchPolicy, LateBase, ResolvedBase, RunPipeline,
 };
 
