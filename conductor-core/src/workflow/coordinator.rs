@@ -2207,7 +2207,7 @@ mod tests {
             "w".to_string(),
             ws_path.clone(),
             ws_path.clone(),
-            Arc::new(super::run_context::WorktreeRunContext::new(
+            Arc::new(crate::workflow::run_context::WorktreeRunContext::new(
                 ws_path.clone(),
                 ws_path,
                 None,
