@@ -260,7 +260,7 @@ echo web-started >> "$CALLS"
 printf '[{"kind":"web","pid":%s,"exe":"%s","git_sha":"new","started_at":"","cwd":null,"disk_git_sha":null,"stale":false,"reason":null}]\n' "$$" "$0" > "$PROCESSES_FILE"
 STUBEOF
   chmod +x "$CARGO_HOME/bin/conductor-web"
-  WEB_PID=$(sh -c 'sleep 300 >/dev/null 2>&1 </dev/null & echo $!')
+  WEB_PID=$(bash -c 'exec -a "$1" sleep 300 >/dev/null 2>&1 </dev/null & echo $!' _ "$CARGO_HOME/bin/conductor-web")
 }
 
 # write_stale_web EXE — register $WEB_PID as a stale web server running EXE.
