@@ -477,3 +477,119 @@ fn a_run_that_started_with_a_base_does_not_adopt_a_rewritten_pin() {
     );
     assert_eq!(recorded(&e, "keeps-base").unwrap().base_version, v1);
 }
+
+/// #3646: `[models] implement = ...` in the repo's `pipeline.toml` changes the model the step
+/// runs on while the brief still resolves from the base; the user's `config.toml` table beats
+/// it, and a run-level model beats both.
+#[test]
+fn a_models_override_sets_the_model_while_the_brief_stays_the_bases() {
+    let version = "7.2.1";
+    install_fixture_base(
+        &base_cache_root(),
+        version,
+        &[(
+            "agents/implement.md",
+            "---\nrole: actor\nmodel: base-model\n---\n\nbase brief\n",
+        )],
+    );
+    let e = env(version);
+    std::fs::write(
+        e.ws.path().join(".conductor/pipeline.toml"),
+        format!("base = \"{version}\"\n\n[models]\nimplement = \"override-model\"\n"),
+    )
+    .unwrap();
+    let ws = e.ws.path().to_str().unwrap();
+
+    // The brief is the base's, frontmatter model and all.
+    let agent = crate::agent_config::load_agent(
+        ws,
+        ws,
+        &crate::agent_config::AgentSpec::Name("implement".into()),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(agent.prompt.contains("base brief"), "{}", agent.prompt);
+    assert_eq!(agent.model.as_deref(), Some("base-model"));
+
+    let conn = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::db::open_database(&e.db_path).unwrap(),
+    ));
+    let ctx = crate::workflow::run_context::WorktreeRunContext::new(
+        e.ws.path(),
+        ws,
+        None,
+        None,
+        Some("r1".into()),
+        "run-1",
+        "wf",
+        None,
+        None,
+    );
+    let step = |config: &Config, agent: &str, run_model: Option<&str>| {
+        let adapter = crate::workflow::runkon_bridge::RkActionExecutorAdapter::new(
+            config.clone(),
+            conn.clone(),
+            e.db_path.clone(),
+            None,
+        );
+        let params = runkon_flow::traits::action_executor::ActionParams {
+            name: agent.into(),
+            inputs: Default::default(),
+            retries_remaining: 0,
+            retry_error: None,
+            snippets: vec![],
+            dry_run: false,
+            gate_feedback: None,
+            extensions: Default::default(),
+            model: run_model.map(str::to_string),
+            as_identity: None,
+            plugin_dirs: vec![],
+        };
+        adapter.step_model(&ctx, &params)
+    };
+    let model =
+        |config: &Config, run_model: Option<&str>| step(config, "implement", run_model).unwrap();
+    let config = Config::default();
+
+    // The override applies; other agents keep their brief's model.
+    assert_eq!(model(&config, None).as_deref(), Some("override-model"));
+    assert_eq!(step(&config, "plan", None).unwrap(), None);
+    // A run-level model wins.
+    assert_eq!(
+        model(&config, Some("run-model")).as_deref(),
+        Some("run-model")
+    );
+
+    // The user's [repos.<slug>.models] beats pipeline.toml (repo r1 is `test-repo`).
+    let mut user = Config::default();
+    user.repos.insert(
+        "test-repo".into(),
+        crate::config::RepoUserSettings {
+            models: [("implement".to_string(), "user-model".to_string())].into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(model(&user, None).as_deref(), Some("user-model"));
+    assert_eq!(
+        model(&user, Some("run-model")).as_deref(),
+        Some("run-model")
+    );
+
+    // Without the table, nothing changes: the brief's model decides.
+    std::fs::write(
+        e.ws.path().join(".conductor/pipeline.toml"),
+        format!("base = \"{version}\"\n"),
+    )
+    .unwrap();
+    assert_eq!(model(&config, None), None);
+
+    // An invalid table fails the step, naming the file.
+    std::fs::write(
+        e.ws.path().join(".conductor/pipeline.toml"),
+        format!("base = \"{version}\"\n[models]\nimplement = \"\"\n"),
+    )
+    .unwrap();
+    let err = step(&config, "implement", None).unwrap_err().to_string();
+    assert!(err.contains("pipeline.toml"), "{err}");
+}

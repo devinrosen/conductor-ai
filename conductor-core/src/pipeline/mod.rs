@@ -6,6 +6,7 @@
 
 pub mod base;
 pub mod bump;
+pub mod models;
 pub mod pin;
 pub mod resolve;
 
@@ -17,8 +18,14 @@ pub use bump::{
     bump_in_worktree, run_bump, BumpDeps, BumpOptions, BumpReport, CheckResults, CheckStatus,
     ReleaseInfo, SmokeOutcome, ValidateOutcome, SMOKE_WORKFLOWS,
 };
+pub use models::{
+    active_model_overrides, agent_model_override, model_override_warnings, model_overrides,
+    repo_slug_for_id, repo_slug_for_path, resolve_step_model, user_model_overrides, ModelOverride,
+    OverrideSource, StepModel,
+};
 pub use pin::{
-    compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
+    compare_versions, parse_pipeline_toml, pin_path, read_model_overrides, read_pin,
+    read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, PipelineToml,
 };
 pub use resolve::{
     cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, repo_layer_is_worktree,
@@ -117,6 +124,10 @@ pub struct DriftReport {
     pub missing: Vec<String>,
     pub repo_only: Vec<String>,
     pub drift: bool,
+    /// Active per-agent model overrides (#3646). Listed for information: an override is
+    /// intended, so it never counts as drift.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_overrides: Vec<ModelOverride>,
 }
 
 impl DriftReport {
@@ -147,6 +158,7 @@ impl DriftReport {
             missing,
             repo_only,
             drift: false,
+            model_overrides: Vec::new(),
         };
         report.drift = report.has_drift();
         report
@@ -508,6 +520,37 @@ pub fn drift_for_repo_with(
     base: Option<&str>,
     download: base::Downloader<'_>,
 ) -> Result<DriftReport> {
+    let mut report = drift_files_for_repo(conn, config, repo_root, base, download)?;
+    report.model_overrides = repo_model_overrides(conn, config, repo_root)?;
+    Ok(report)
+}
+
+/// The active model overrides of the repo at `repo_root`: its `pipeline.toml` `[models]` and,
+/// when `conn` finds the registered repo, the user's `[repos.<slug>.models]`.
+fn repo_model_overrides(
+    conn: Option<&Connection>,
+    config: &Config,
+    repo_root: &Path,
+) -> Result<Vec<ModelOverride>> {
+    let repo = read_model_overrides(repo_root)?.unwrap_or_default();
+    let slug = match conn {
+        Some(conn) => repo_slug_for_path(conn, config, repo_root)?,
+        None => None,
+    };
+    Ok(active_model_overrides(
+        &repo,
+        user_model_overrides(config, slug.as_deref()),
+    ))
+}
+
+/// [`drift_for_repo_with`] without the model overrides.
+fn drift_files_for_repo(
+    conn: Option<&Connection>,
+    config: &Config,
+    repo_root: &Path,
+    base: Option<&str>,
+    download: base::Downloader<'_>,
+) -> Result<DriftReport> {
     if base.is_none() {
         // An invalid pipeline.toml is an error, never a silent fallback.
         if let Some(fetched) = ensure_base(
@@ -825,6 +868,36 @@ mod tests {
         assert_eq!(report.repo_only, ["scripts/mine.sh"]);
         assert_eq!(report.overrides.len(), 1);
         assert!(report.drift);
+    }
+
+    #[test]
+    fn drift_lists_model_overrides_without_counting_them() {
+        let version = "8.6.46";
+        resolve::install_fixture_base(
+            &base_cache_root(),
+            version,
+            &[("agents/implement.md", "---\nmodel: base-model\n---\nbase\n")],
+        );
+        let repo = tempfile::tempdir().unwrap();
+        write_fixture(
+            repo.path(),
+            ".conductor/pipeline.toml",
+            format!("base = \"{version}\"\n\n[models]\nimplement = \"claude-opus-5-5\"\n"),
+        );
+        let never = |_: &str| -> Result<Vec<u8>> { panic!("network used") };
+        let report =
+            drift_for_repo_with(None, &Config::default(), repo.path(), None, &never).unwrap();
+        assert_eq!(report.base_source, BaseSource::Pinned);
+        assert!(!report.drift, "{report:?}");
+        assert_eq!(
+            report.model_overrides,
+            [ModelOverride {
+                agent: "implement".into(),
+                model: "claude-opus-5-5".into(),
+                source: OverrideSource::PipelineToml,
+                shadows: None,
+            }]
+        );
     }
 
     #[test]

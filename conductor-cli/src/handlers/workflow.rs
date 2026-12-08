@@ -566,6 +566,12 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
         println!("\n{}/{total} workflow(s) passed.", total - failed);
     }
 
+    // `[models]` keys that name no agent the repo's workflows call (#3646). A warning, never
+    // a failure.
+    if !templates_only {
+        print_model_override_warnings(conn, config, &wt_path, &repo_path, json);
+    }
+
     // Smoke-start each workflow that passed the static checks.
     let mut smoke_failed = 0;
     if dry_run {
@@ -656,6 +662,37 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Print the warnings of [`conductor_core::pipeline::model_override_warnings`] for the repo
+/// at `repo_path`: to stdout under a `[models]` line, or to stderr with `--json` (stdout holds
+/// one JSON report per line there). The user's `[repos.<slug>.models]` table is checked when
+/// the database finds the repo.
+fn print_model_override_warnings(
+    conn: Option<&Connection>,
+    config: &Config,
+    wt_path: &str,
+    repo_path: &str,
+    json: bool,
+) {
+    let warnings =
+        match conductor_core::pipeline::model_override_warnings(conn, config, wt_path, repo_path) {
+            Ok(w) => w,
+            Err(e) => vec![format!("could not check the [models] overrides: {e}")],
+        };
+    if warnings.is_empty() {
+        return;
+    }
+    if json {
+        for w in &warnings {
+            eprintln!("warning: {w}");
+        }
+    } else {
+        println!("\n[models]");
+        for w in &warnings {
+            println!("      ~ warning: {w}");
+        }
+    }
 }
 
 /// Static `workflow validate` (no `--dry-run`), dispatched from `main()` before

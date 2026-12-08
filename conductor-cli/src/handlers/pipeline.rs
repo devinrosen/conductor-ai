@@ -477,6 +477,25 @@ pub fn render_drift_text(r: &DriftReport) -> String {
             }
         }
     }
+    if !r.model_overrides.is_empty() {
+        out.push_str(&format!(
+            "\nModel overrides ({}) (not drift; a [models] table sets the agent's model):\n",
+            r.model_overrides.len()
+        ));
+        for m in &r.model_overrides {
+            let shadows = m
+                .shadows
+                .as_deref()
+                .map(|s| format!(", over {s} in pipeline.toml"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  {} → {} ({}{shadows})\n",
+                m.agent,
+                m.model,
+                m.source.as_str()
+            ));
+        }
+    }
     let pinned = r.base_source == pipeline::BaseSource::Pinned;
     let sections: [(&str, &Vec<String>, &str); 3] = [
         if pinned {
@@ -718,6 +737,7 @@ mod tests {
             missing,
             repo_only: vec!["prompts/x.md".into()],
             drift: false,
+            model_overrides: vec![],
         };
         r.drift = r.has_drift();
         r
@@ -757,6 +777,38 @@ mod tests {
             text.contains("1 unchanged, 1 overrides, 1 missing, 1 repo-only"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn text_lists_model_overrides_without_drift() {
+        let mut r = report(vec![], vec![]);
+        r.model_overrides = vec![
+            pipeline::ModelOverride {
+                agent: "implement".into(),
+                model: "claude-opus-5-5".into(),
+                source: pipeline::OverrideSource::PipelineToml,
+                shadows: None,
+            },
+            pipeline::ModelOverride {
+                agent: "plan".into(),
+                model: "m2".into(),
+                source: pipeline::OverrideSource::UserConfig,
+                shadows: Some("m1".into()),
+            },
+        ];
+        assert_eq!(exit_code(&r), 0);
+        let text = render_drift_text(&r);
+        assert!(text.contains("Model overrides (2)"), "{text}");
+        assert!(
+            text.contains("implement → claude-opus-5-5 (pipeline.toml)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("plan → m2 (config.toml, over m1 in pipeline.toml)"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["model_overrides"][0]["source"], "pipeline.toml");
     }
 
     #[test]
