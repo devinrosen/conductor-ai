@@ -18,7 +18,10 @@ use super::base::{fetch_base, Downloader, FetchedBase};
 use super::pin::{
     compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
 };
-use super::{drift_against_base, read_repo_tree, FileTree, Override, BASE_OWNER, BASE_REPO};
+use super::{
+    drift_against_base, mark_base_changes, read_repo_tree, FileTree, Override, BASE_OWNER,
+    BASE_REPO,
+};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::git::{check_output, git_in};
@@ -250,18 +253,32 @@ fn is_stale_copy(old_tree: Option<&FileTree>, path: &str, content: &[u8]) -> boo
 
 /// Decide what a bump to `new` deletes and keeps in the repo at `repo_root`. `old` is the
 /// base the repo is moving from, used to find stale copies: they are deleted unless
-/// `keep_stale`, and kept (marked) with it.
+/// `keep_stale`, and kept (marked) with it. With `old`, each kept override whose base copy
+/// changed between `old` and `new` is marked `base_changed` with the base's diff, and the
+/// marked ones are listed first; without it nothing is marked.
 pub fn plan_bump(
     repo_root: &Path,
     new: &FetchedBase,
     old: Option<&FetchedBase>,
     keep_stale: bool,
 ) -> Result<BumpPlan> {
-    let report = drift_against_base(repo_root, new)?;
+    let mut report = drift_against_base(repo_root, new)?;
     let old_tree = match old {
         Some(o) => Some(read_repo_tree(&o.path)?),
         None => None,
     };
+    if let (Some(o), Some(old_tree)) = (old, &old_tree) {
+        if !report.overrides.is_empty() {
+            let new_tree = read_repo_tree(&new.path)?;
+            mark_base_changes(
+                &mut report.overrides,
+                old_tree,
+                &new_tree,
+                &o.version,
+                &new.version,
+            );
+        }
+    }
     let repo_tree = if old_tree.is_some() && !report.overrides.is_empty() {
         Some(read_repo_tree(repo_root)?)
     } else {
@@ -284,6 +301,9 @@ pub fn plan_bump(
         }
     }
     deleted_stale.sort();
+    kept.sort_by(|a: &KeptOverride, b: &KeptOverride| {
+        (!a.file.base_changed, &a.file.path).cmp(&(!b.file.base_changed, &b.file.path))
+    });
     Ok(BumpPlan {
         deleted: report.unchanged,
         deleted_stale,
@@ -647,7 +667,7 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
     body.push_str("## Summary\n\n");
     body.push_str(&format!(
         "Moves the pipeline base from {from_text} to `{to}` (`conductor pipeline bump`): \
-         {} repo file(s) identical to the new base deleted, {}{} override(s) kept.\n\n",
+         {} repo file(s) identical to the new base deleted, {}{} override(s) kept{}.\n\n",
         report.plan.deleted.len(),
         if report.plan.deleted_stale.is_empty() {
             String::new()
@@ -657,7 +677,11 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
                 report.plan.deleted_stale.len()
             )
         },
-        report.plan.kept.len()
+        report.plan.kept.len(),
+        match (base_changed_count(report), report.from.as_deref()) {
+            (0, _) | (_, None) => String::new(),
+            (n, Some(f)) => format!(", {n} of them changed in the base since `{f}`"),
+        }
     ));
 
     body.push_str("## Deleted\n\n");
@@ -715,30 +739,8 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
         body.push('\n');
     }
 
-    body.push_str("## Overrides kept\n\n");
-    if report.plan.kept.is_empty() {
-        body.push_str("None.\n\n");
-    } else {
-        body.push_str(
-            "Listed for a person to judge (some may now be configuration); the bump doesn't \
-             delete them.\n\n",
-        );
-        for k in &report.plan.kept {
-            let size = k.file.size_label();
-            let stale = if k.stale_copy_of_from {
-                " — kept with --keep-stale: unchanged copy of the old base, and the new base changed this file"
-            } else {
-                ""
-            };
-            body.push_str(&format!("- `.conductor/{}` ({size}){stale}\n", k.file.path));
-        }
-        body.push('\n');
-    }
-    if let Some(e) = &report.old_base_error {
-        body.push_str(&format!(
-            "Could not fetch the old base ({e}): unchanged copies of it can't be identified, so any are kept among the overrides above.\n\n"
-        ));
-    }
+    // The overrides section goes between `head` and what `body` collects from here on.
+    let head = std::mem::take(&mut body);
 
     body.push_str("## Checks\n\n");
     match &report.validate {
@@ -765,15 +767,127 @@ pub fn render_pr_body(report: &BumpReport, closes: Option<&str>) -> String {
         body.push('\n');
     }
 
-    let notes = render_notes(report, false);
-    let mut with_notes = format!("{body}{notes}");
-    if with_notes.chars().count() > MAX_BODY_CHARS {
-        with_notes = format!("{body}{}", render_notes(report, true));
+    // Too long: the release notes' text gives way to links first, then the base diffs.
+    let assemble = |with_diffs: bool, links_only: bool| {
+        format!(
+            "{head}{}{body}{}",
+            render_overrides(report, with_diffs),
+            render_notes(report, links_only)
+        )
+    };
+    let mut out = assemble(true, false);
+    if out.chars().count() > MAX_BODY_CHARS {
+        out = assemble(true, true);
+    }
+    if out.chars().count() > MAX_BODY_CHARS {
+        out = assemble(false, true);
     }
     if let Some(n) = closes {
-        with_notes.push_str(&format!("Closes #{n}\n"));
+        out.push_str(&format!("Closes #{n}\n"));
     }
-    with_notes
+    out
+}
+
+/// How many kept overrides are marked base changed.
+fn base_changed_count(report: &BumpReport) -> usize {
+    report
+        .plan
+        .kept
+        .iter()
+        .filter(|k| k.file.base_changed)
+        .count()
+}
+
+/// The `## Overrides kept` section, and the note when the old base couldn't be fetched.
+/// Without `with_diffs` the base diffs are left out, with a pointer to `pipeline drift
+/// --since`.
+fn render_overrides(report: &BumpReport, with_diffs: bool) -> String {
+    let mut out = String::from("## Overrides kept\n\n");
+    let from = report.from.as_deref().unwrap_or("the old base");
+    let to = &report.to;
+    if report.plan.kept.is_empty() {
+        out.push_str("None.\n\n");
+    } else {
+        out.push_str(
+            "Listed for a person to judge (some may now be configuration); the bump doesn't \
+             delete them.\n\n",
+        );
+        let marked = base_changed_count(report);
+        if marked > 0 {
+            out.push_str(&format!(
+                "{marked} override(s) marked **base changed since your pin**: the base changed \
+                 its own copy between `{from}` and `{to}`, so the override may be missing that \
+                 change. Re-check each against the base diff under it before merging.\n\n"
+            ));
+            if !with_diffs {
+                out.push_str(&format!(
+                    "Base diffs omitted for size; run `conductor pipeline drift --since {from}` \
+                     in the PR's branch to see them.\n\n"
+                ));
+            }
+        }
+        for k in &report.plan.kept {
+            let size = k.file.size_label();
+            let changed = if k.file.base_changed {
+                format!(" — **base changed since your pin** (`{from}` → `{to}`)")
+            } else {
+                String::new()
+            };
+            let stale = if k.stale_copy_of_from {
+                " — kept with --keep-stale: unchanged copy of the old base, and the new base changed this file"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- `.conductor/{}` ({size}){changed}{stale}\n",
+                k.file.path
+            ));
+            if k.file.base_changed && with_diffs {
+                out.push_str(&render_base_diff(k.file.base_diff.as_deref(), from, to));
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(e) = &report.old_base_error {
+        out.push_str(&format!(
+            "Could not fetch the old base ({e}): unchanged copies of it can't be identified, so \
+             any are kept among the overrides above, and the bump can't tell whether the base \
+             changed an override's file since the old pin, so none is marked.\n\n"
+        ));
+    }
+    out
+}
+
+/// A collapsed block under a list item holding one override's base diff, in a `diff` fence
+/// longer than any backtick run in the diff.
+fn render_base_diff(diff: Option<&str>, from: &str, to: &str) -> String {
+    let mut out = format!("\n  <details><summary>Base diff {from} → {to}</summary>\n\n");
+    match diff {
+        Some(d) => {
+            let fence = "`".repeat(longest_backtick_run(d).max(2) + 1);
+            out.push_str(&format!("  {fence}diff\n"));
+            for line in d.lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
+            out.push_str(&format!("  {fence}\n"));
+        }
+        None => out.push_str("  Binary file; no diff.\n"),
+    }
+    out.push_str("\n  </details>\n\n");
+    out
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let (mut longest, mut run) = (0, 0);
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
 }
 
 fn render_notes(report: &BumpReport, links_only: bool) -> String {
@@ -1382,6 +1496,81 @@ mod tests {
     }
 
     #[test]
+    fn overrides_whose_base_copy_changed_are_marked_and_listed_first() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(
+            cache.path(),
+            "0.25.0",
+            &[("scripts/x.sh", "v1\n"), ("scripts/y.sh", "same\n")],
+        );
+        let new = fetched(
+            cache.path(),
+            "0.26.0",
+            &[
+                ("scripts/x.sh", "v2\n"),
+                ("scripts/y.sh", "same\n"),
+                ("scripts/z.sh", "added\n"),
+            ],
+        );
+        let repo = repo_with(&[
+            ("scripts/x.sh", "mine x\n"),
+            ("scripts/y.sh", "mine y\n"),
+            ("scripts/z.sh", "mine z\n"),
+        ]);
+        let plan = plan_bump(repo.path(), &new, Some(&old), false).unwrap();
+        let order: Vec<(&str, bool)> = plan
+            .kept
+            .iter()
+            .map(|k| (k.file.path.as_str(), k.file.base_changed))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("scripts/x.sh", true),
+                ("scripts/z.sh", true),
+                ("scripts/y.sh", false),
+            ]
+        );
+        let x = plan.kept[0].file.base_diff.as_deref().unwrap();
+        assert!(x.contains("--- base 0.25.0/scripts/x.sh"), "{x}");
+        assert!(x.contains("+++ base 0.26.0/scripts/x.sh"), "{x}");
+        assert!(x.contains("-v1\n+v2\n"), "{x}");
+        let z = plan.kept[1].file.base_diff.as_deref().unwrap();
+        assert!(z.starts_with("# new in the base since 0.25.0\n"), "{z}");
+        assert!(z.contains("+added\n"), "{z}");
+        assert_eq!(plan.kept[2].file.base_diff, None);
+
+        // The plan JSON carries the marker flat on each kept override.
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["kept"][0]["base_changed"], true);
+        assert!(json["kept"][0]["base_diff"].is_string());
+        assert!(json["kept"][2].get("base_changed").is_none(), "{json}");
+
+        // Without the old base nothing is marked, and the order is by path.
+        let plan = plan_bump(repo.path(), &new, None, false).unwrap();
+        let paths: Vec<&str> = plan.kept.iter().map(|k| k.file.path.as_str()).collect();
+        assert_eq!(paths, ["scripts/x.sh", "scripts/y.sh", "scripts/z.sh"]);
+        assert!(plan.kept.iter().all(|k| !k.file.base_changed && k.file.base_diff.is_none()));
+    }
+
+    #[test]
+    fn a_stale_copy_kept_with_keep_stale_is_also_base_changed() {
+        let cache = tempfile::tempdir().unwrap();
+        let old = fetched(cache.path(), "0.25.0", &[("scripts/b.sh", "old b\n")]);
+        let new = fetched(cache.path(), "0.26.0", &[("scripts/b.sh", "new b\n")]);
+        let repo = repo_with(&[("scripts/b.sh", "old b\n")]);
+        let plan = plan_bump(repo.path(), &new, Some(&old), true).unwrap();
+        assert!(plan.kept[0].stale_copy_of_from);
+        assert!(plan.kept[0].file.base_changed);
+        assert!(plan.kept[0]
+            .file
+            .base_diff
+            .as_deref()
+            .unwrap()
+            .contains("-old b\n+new b\n"));
+    }
+
+    #[test]
     fn github_scan_reports_file_line_and_text_of_each_hit() {
         let dir = tempfile::tempdir().unwrap();
         write_fixture(
@@ -1539,6 +1728,7 @@ mod tests {
                         added: 3,
                         removed: 1,
                         binary: false,
+                        ..Default::default()
                     },
                     stale_copy_of_from: true,
                 }],
@@ -1664,6 +1854,115 @@ mod tests {
         let body = render_pr_body(&r, None);
         assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
         assert!(body.contains("releases/tag/v0.26.19"));
+    }
+
+    /// `report()` with a base-changed override ahead of the unmarked one.
+    fn report_with_base_change(diff: Option<&str>) -> BumpReport {
+        let mut r = report();
+        r.plan.kept.insert(
+            0,
+            KeptOverride {
+                file: Override {
+                    path: "scripts/x.sh".into(),
+                    added: 1,
+                    removed: 1,
+                    binary: diff.is_none(),
+                    base_changed: true,
+                    base_diff: diff.map(str::to_string),
+                },
+                stale_copy_of_from: false,
+            },
+        );
+        r.plan.kept[1].stale_copy_of_from = false;
+        r
+    }
+
+    #[test]
+    fn body_marks_base_changed_overrides_first_with_the_base_diff() {
+        let diff = "--- base 0.25.0/scripts/x.sh\n+++ base 0.26.0/scripts/x.sh\n@@ -1 +1 @@\n-v1\n+v2\n";
+        let body = render_pr_body(&report_with_base_change(Some(diff)), None);
+        assert!(
+            body.contains("2 override(s) kept, 1 of them changed in the base since `0.25.0`."),
+            "{body}"
+        );
+        assert!(
+            body.contains("1 override(s) marked **base changed since your pin**"),
+            "{body}"
+        );
+        let marked = body
+            .find("- `.conductor/scripts/x.sh` (+1 -1) — **base changed since your pin** (`0.25.0` → `0.26.0`)\n")
+            .unwrap_or_else(|| panic!("{body}"));
+        let unmarked = body
+            .find("- `.conductor/scripts/b.sh` (+3 -1)\n")
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(marked < unmarked, "{body}");
+        let details = body
+            .find("  <details><summary>Base diff 0.25.0 → 0.26.0</summary>\n\n  ```diff\n  --- base 0.25.0/scripts/x.sh\n")
+            .unwrap_or_else(|| panic!("{body}"));
+        assert!(marked < details && details < unmarked, "{body}");
+        assert!(body.contains("  -v1\n  +v2\n  ```\n\n  </details>\n"), "{body}");
+        // Only the marked override has a diff block.
+        assert_eq!(body.matches("<summary>Base diff").count(), 1);
+    }
+
+    #[test]
+    fn a_base_diff_with_backticks_gets_a_longer_fence() {
+        let diff = "@@ -1 +1 @@\n-echo `a`\n+echo ```b```\n";
+        let body = render_pr_body(&report_with_base_change(Some(diff)), None);
+        assert!(body.contains("  ````diff\n"), "{body}");
+        assert!(body.contains("\n  ````\n"), "{body}");
+        assert_eq!(longest_backtick_run(diff), 3);
+        assert_eq!(longest_backtick_run("none"), 0);
+    }
+
+    #[test]
+    fn a_binary_base_change_says_there_is_no_diff() {
+        let body = render_pr_body(&report_with_base_change(None), None);
+        assert!(body.contains("**base changed since your pin**"), "{body}");
+        assert!(body.contains("  Binary file; no diff.\n"), "{body}");
+    }
+
+    #[test]
+    fn without_marks_the_body_has_no_marker_or_count() {
+        let body = render_pr_body(&report(), None);
+        assert!(!body.contains("base changed since your pin"), "{body}");
+        assert!(!body.contains("of them changed in the base"), "{body}");
+        assert!(!body.contains("<summary>Base diff"), "{body}");
+    }
+
+    #[test]
+    fn an_unfetched_old_base_says_overrides_are_not_marked() {
+        let mut r = report();
+        r.old_base_error = Some("base 0.25.0: 404".into());
+        let body = render_pr_body(&r, None);
+        assert!(
+            body.contains("can't tell whether the base changed an override's file since the old pin, so none is marked"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn a_huge_body_drops_the_base_diffs_after_the_notes() {
+        let diff: String = (0..80).map(|i| format!("+{}\n", "x".repeat(48 + i % 2))).collect();
+        let mut r = report_with_base_change(Some(diff.as_str()));
+        let template = r.plan.kept[0].clone();
+        r.plan.kept = (0..30)
+            .map(|i| {
+                let mut k = template.clone();
+                k.file.path = format!("scripts/x{i:02}.sh");
+                k
+            })
+            .collect();
+        let body = render_pr_body(&r, None);
+        assert!(body.chars().count() < MAX_BODY_CHARS, "{}", body.len());
+        assert!(!body.contains("<summary>Base diff"), "{body}");
+        assert!(
+            body.contains("Base diffs omitted for size; run `conductor pipeline drift --since 0.25.0`"),
+            "{body}"
+        );
+        assert!(body.contains("**base changed since your pin**"));
+        // The release notes went to links first.
+        assert!(!body.contains("ref devinrosen/conductor-ai#99"), "{body}");
     }
 
     #[test]

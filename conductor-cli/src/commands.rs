@@ -1078,6 +1078,11 @@ pub enum PipelineCommands {
         /// installed version's tag, vX.Y.Z)
         #[arg(long)]
         base: Option<String>,
+        /// Released base version X.Y.Z to compare the base's own copies with: overrides
+        /// whose base copy changed since then are marked and listed first, with the base's
+        /// diff (fetched like a pin)
+        #[arg(long)]
+        since: Option<String>,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -1107,7 +1112,9 @@ pub enum PipelineCommands {
     /// every repo file identical to it, and every unchanged copy of the old base (listed
     /// separately; --keep-stale keeps those as overrides marked stale). A deleted path
     /// named under .github/ is reported as a warning. Overrides that remain are listed with
-    /// their line counts and never deleted. It then
+    /// their line counts and never deleted; those whose base copy changed between the old
+    /// pin and the new one are marked "base changed since your pin" and listed first, with
+    /// the base's diff. It then
     /// runs `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr,
     /// review-pr, quick-fix-pr and verify-and-merge. Any failure stops before the commit,
     /// push and PR, leaving the changes in the worktree. Otherwise it commits .conductor/,
