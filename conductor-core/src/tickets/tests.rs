@@ -205,7 +205,10 @@ fn test_smoke_ticket_for_repo_ignores_other_repos() {
     syncer
         .upsert_tickets("r1", &[make_ticket("1", "Issue 1")])
         .unwrap();
-    assert!(syncer.smoke_ticket_for_repo("other-repo").unwrap().is_none());
+    assert!(syncer
+        .smoke_ticket_for_repo("other-repo")
+        .unwrap()
+        .is_none());
 }
 
 #[test]

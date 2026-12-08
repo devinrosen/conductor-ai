@@ -709,11 +709,7 @@ impl<'a> TicketSyncer<'a> {
         );
         Ok(self
             .conn
-            .query_row(
-                &sql,
-                named_params! { ":repo_id": repo_id },
-                map_ticket_row,
-            )
+            .query_row(&sql, named_params! { ":repo_id": repo_id }, map_ticket_row)
             .optional()?)
     }
 

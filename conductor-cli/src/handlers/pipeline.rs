@@ -770,7 +770,9 @@ mod tests {
         });
         let text = render_bump_text(&r);
         assert!(
-            text.contains("smokes used ticket #42 (Some issue), the repo's most recent known ticket"),
+            text.contains(
+                "smokes used ticket #42 (Some issue), the repo's most recent known ticket"
+            ),
             "{text}"
         );
     }

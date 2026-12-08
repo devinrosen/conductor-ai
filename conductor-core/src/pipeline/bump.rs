@@ -1160,15 +1160,11 @@ pub fn bump_in_worktree(ctx: &WorktreeBump<'_>, deps: &BumpDeps<'_>) -> Result<B
 
     // A `--ticket` ticket reaches the smokes through the worktree link; only the fallback
     // ticket, which isn't linked, is passed as an input.
-    let smoke_input = ctx
-        .smoke_ticket
-        .filter(|t| !t.given)
-        .map(|t| t.id.as_str());
+    let smoke_input = ctx.smoke_ticket.filter(|t| !t.given).map(|t| t.id.as_str());
     let mut checks = (deps.checker)(wt, smoke_input)?;
     if ctx.smoke_ticket.is_none() {
         for s in &mut checks.smokes {
-            if s.status == CheckStatus::Skip && s.missing_inputs.iter().any(|i| i == "ticket_id")
-            {
+            if s.status == CheckStatus::Skip && s.missing_inputs.iter().any(|i| i == "ticket_id") {
                 s.note = Some(NO_TICKETS_NOTE.to_string());
             }
         }
@@ -2325,7 +2321,10 @@ mod tests {
         let c = calls();
         let t = fallback_ticket();
         let report = run_with_ticket(&f, all_pass(), &c, Some(&t)).unwrap();
-        assert_eq!(*c.smoke_tickets.borrow(), vec![Some("01TICKET".to_string())]);
+        assert_eq!(
+            *c.smoke_tickets.borrow(),
+            vec![Some("01TICKET".to_string())]
+        );
         assert_eq!(report.smoke_ticket, Some(t));
         let published = c.published.borrow();
         let body = &published[0].body;
