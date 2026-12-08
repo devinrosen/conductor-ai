@@ -8,7 +8,11 @@ workflow review-pr {
   }
 
   inputs {
-    scope default = "full"
+    // "auto" (the default, so a review started by hand) reviews the commits since the last
+    // conductor review, or the whole PR when there is none, after a rebase or force-push,
+    // or when HEAD hasn't moved. "full" reviews the whole PR; "incremental" reviews the
+    // commits since `since`. The resolve-scope step resolves it (#3627).
+    scope default = "auto"
     since default = ""
     // "false" lists off-diff findings in the review body without filing issues (#3090).
     file_off_diff default = "true"
@@ -24,6 +28,19 @@ workflow review-pr {
   script resolve-pr-base {
     run     = ".conductor/scripts/resolve-pr-base.sh"
     retries = 1
+  }
+  // Resolve the scope input (auto, full or incremental + since) to full or incremental.
+  // The script exports `scope` and `since`, which overwrite the inputs, so every later
+  // step, hook and the shared review-diff-scope prompt see the resolved value (#3627).
+  // An unknown scope fails here. Never name this step review-*: aggregate-reviews.sh
+  // counts every review-* step as a reviewer.
+  script resolve-scope {
+    run = ".conductor/scripts/review-scope.sh"
+    env = {
+      PR_NUMBER = "{{pr_number}}"
+      SCOPE     = "{{scope}}"
+      SINCE     = "{{since}}"
+    }
   }
   // The previous conductor review's findings, exported as {{previous_round}}
   // for the shared review-diff-scope prompt, so an incremental round doesn't

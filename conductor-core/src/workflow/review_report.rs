@@ -20,6 +20,9 @@ const REVIEW_WORKFLOW: &str = "review-pr";
 const AGGREGATOR_STEP: &str = "review-aggregator";
 const SUBMIT_STEP: &str = "submit-review";
 const VALIDATE_STEP: &str = "validate-workflows";
+/// The step that resolves the `scope` input (`auto` by default) to `full` or
+/// `incremental` (#3627).
+const RESOLVE_SCOPE_STEP: &str = "resolve-scope";
 /// The parallel block's output name that marks the reviewer fan-out.
 const REVIEWERS_OUTPUT: &str = "review-findings";
 /// Steps that start with `review-` but are not reviewers (snapshot fallback only).
@@ -331,8 +334,29 @@ pub fn load_review_report(conn: &Connection, run_id: &str) -> Result<ReviewRepor
         })
     };
     let pr_number = input_str("pr_number").and_then(|s| s.parse::<u64>().ok());
-    let since = input_str("since").filter(|s| !s.is_empty());
-    let scope = if input_str("scope").as_deref() == Some("incremental") && since.is_some() {
+
+    let steps = latest_steps(conn, run_id)?;
+
+    // The resolve-scope step's output when it ran, so an `auto` run reports what it
+    // actually reviewed; otherwise the inputs (older runs, dry runs).
+    let resolved = steps
+        .get(RESOLVE_SCOPE_STEP)
+        .and_then(|s| s.output.as_ref())
+        .and_then(|o| {
+            let field = |a: &str, b: &str| {
+                o.get(a)
+                    .or_else(|| o.get(b))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            };
+            field("scope", "review_scope").map(|scope| (scope, field("since", "review_since")))
+        });
+    let (scope_kind, since) = match resolved {
+        Some((scope, since)) => (Some(scope), since),
+        None => (input_str("scope"), input_str("since")),
+    };
+    let since = since.filter(|s| !s.is_empty());
+    let scope = if scope_kind.as_deref() == Some("incremental") && since.is_some() {
         ReviewScope {
             kind: "incremental".into(),
             since,
@@ -343,8 +367,6 @@ pub fn load_review_report(conn: &Connection, run_id: &str) -> Result<ReviewRepor
             since: None,
         }
     };
-
-    let steps = latest_steps(conn, run_id)?;
 
     let names = match snapshot_reviewers(snapshot.as_deref()) {
         Some(mut names) => {
@@ -745,6 +767,39 @@ mod tests {
         full_fixture(&conn, r#"{"scope":"incremental","since":""}"#);
         let r = load_review_report(&conn, "R").unwrap();
         assert_eq!(r.scope.kind, "full");
+    }
+
+    #[test]
+    fn auto_scope_reports_the_resolved_scope() {
+        let conn = db();
+        full_fixture(&conn, r#"{"pr_number":"7","scope":"auto","since":""}"#);
+        step(
+            &conn,
+            "R",
+            "resolve-scope",
+            "completed",
+            0,
+            Some(
+                r#"{"markers":[],"context":"c","review_scope":"incremental","review_since":"abc","reuse_review_id":"","scope":"incremental","since":"abc"}"#,
+            ),
+        );
+        let r = load_review_report(&conn, "R").unwrap();
+        assert_eq!(r.scope.kind, "incremental");
+        assert_eq!(r.scope.since.as_deref(), Some("abc"));
+        assert!(
+            !r.reviewers.iter().any(|x| x.name == "resolve-scope"),
+            "{:?}",
+            r.reviewers
+        );
+    }
+
+    #[test]
+    fn auto_scope_without_resolve_step_is_full() {
+        let conn = db();
+        full_fixture(&conn, r#"{"pr_number":"7","scope":"auto","since":""}"#);
+        let r = load_review_report(&conn, "R").unwrap();
+        assert_eq!(r.scope.kind, "full");
+        assert_eq!(r.scope.since, None);
     }
 
     #[test]
