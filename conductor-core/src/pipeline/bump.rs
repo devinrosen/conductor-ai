@@ -2133,7 +2133,7 @@ mod tests {
         write_fixture(
             &other,
             ".conductor/pipeline.toml",
-            &format!("# pin\nbase = \"{pin}\"\n"),
+            format!("# pin\nbase = \"{pin}\"\n"),
         );
         git_fixture(&other, &["commit", "-q", "-am", "move the pin"]);
         git_fixture(&other, &["push", "-q", "origin", "main"]);
