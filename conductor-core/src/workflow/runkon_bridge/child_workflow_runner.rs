@@ -332,6 +332,10 @@ impl ConductorChildWorkflowRunner {
     /// run's row, so every child of a run uses the parent's base whatever `pipeline.toml`
     /// says now. A child retargeted to another repo resolves that repo's own pin instead,
     /// because the parent's base is the wrong one for it.
+    ///
+    /// A parent that started without a base records one when it adopts its worktree's first
+    /// pin (#3618). That happens inside `fallback_roots()`, which `load_parent_layered` reads
+    /// before this runs, so keep that order: the load adopts and records, this reads the row.
     fn child_pipeline(
         &self,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,
@@ -415,6 +419,8 @@ impl runkon_flow::engine::ChildWorkflowRunner for ConductorChildWorkflowRunner {
             .run_ctx
             .get(crate::workflow::engine_keys::REPO_PATH)
             .unwrap_or_default();
+        // Load before `child_pipeline` below: the load may adopt the parent's first pin and
+        // record it on the parent's row, which `child_pipeline` then reads (#3618).
         let core_def = load_parent_layered(parent_ctx, workflow_name).map_err(|e| {
             EngineError::Workflow(format!(
                 "failed to load sub-workflow '{}': {e}",

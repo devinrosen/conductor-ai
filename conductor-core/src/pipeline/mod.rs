@@ -22,7 +22,7 @@ pub use pin::{
 };
 pub use resolve::{
     cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, repo_layer_is_worktree,
-    worktree_layers, FetchPolicy, ResolvedBase, RunPipeline,
+    worktree_layers, FetchPolicy, LateBase, ResolvedBase, RunPipeline,
 };
 
 use std::collections::BTreeMap;

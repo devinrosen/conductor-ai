@@ -89,7 +89,8 @@ pub use manager::gate_plan::{
 };
 pub use manager::lifecycle::{
     cancel_run, create_workflow_run, create_workflow_run_with_targets, fail_workflow_run,
-    get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics, set_dismissed,
+    get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics, record_late_workflow_run_pipeline,
+    set_dismissed,
     set_waiting_blocked_on, set_workflow_run_default_bot_name, set_workflow_run_inputs,
     set_workflow_run_iteration, set_workflow_run_pipeline, update_workflow_status,
     RecordedPipeline,
