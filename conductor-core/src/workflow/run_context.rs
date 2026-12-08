@@ -385,7 +385,9 @@ mod late_base_tests {
         assert!(ctx.fallback_roots().is_empty());
         let cause = late.last_error().expect("a recorded cause");
         assert!(cause.contains("pin"), "{cause}");
-        assert!(late.annotate_miss("not found").ends_with(&format!("({cause})")));
+        assert!(late
+            .annotate_miss("not found")
+            .ends_with(&format!("({cause})")));
         // The pin is removed: the stale cause no longer applies.
         std::fs::remove_file(crate::pipeline::pin_path(ws.path())).unwrap();
         assert!(ctx.fallback_roots().is_empty());

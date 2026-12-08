@@ -876,10 +876,14 @@ fn new_late_base(
     db: &std::path::Path,
     run_id: &str,
 ) -> Option<Arc<crate::pipeline::LateBase>> {
-    pipeline
-        .base
-        .is_none()
-        .then(|| Arc::new(crate::pipeline::LateBase::new(working_dir, repo_path, db, run_id)))
+    pipeline.base.is_none().then(|| {
+        Arc::new(crate::pipeline::LateBase::new(
+            working_dir,
+            repo_path,
+            db,
+            run_id,
+        ))
+    })
 }
 
 /// The run context of a start or resume: the pipeline's fallback roots, plus the run's
