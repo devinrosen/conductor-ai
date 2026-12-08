@@ -311,6 +311,21 @@ a name derived from its step name (`review-db-migrations` is "DB Migrations", wo
 letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
 name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
 
+**review-pr's scope.** `review-pr`'s `scope` input takes `auto` (the default), `full` or
+`incremental` (with a commit in `since`). `auto`, which a review started by hand gets, reviews the
+commits since the last conductor review, or the whole PR when there is none, after a rebase or
+force-push, or when HEAD hasn't moved since it; `incremental` with no `since` is chosen the same
+way, and any other value fails the run. `iterate-pr`, `quick-fix-pr` and `verify-and-merge` pass an
+explicit scope, which passes through unchanged. The `resolve-scope` step, right after
+`resolve-pr-base`, runs `review-scope.sh` with `SCOPE` and `SINCE` and exports `scope` and
+`since`, which overwrite the inputs, so the detect scripts, both review hooks, `submit-review` and
+the shared reviewer prompt receive `full` or `incremental`, never `auto` (#3627). A repo's own
+`review-scope.sh` must keep this contract: when `SCOPE` is set, honour `SCOPE`/`SINCE` and emit
+`scope` and `since` (as well as `review_scope`/`review_since`/`reuse_review_id`, which
+`iterate-pr` and `quick-fix-pr` read when they call it without `SCOPE`). An override without it
+leaves `scope` as `auto`, which the scripts treat as a full review but the reviewers' prompt shows
+as `auto`.
+
 **Making the verdict depend on `hook-before-review`.** No engine change is needed: a child's step
 contexts reach `review-pr`'s `prior_contexts`, so a step the hook names `review-<name>` (a script
 or an agent) that emits the `review-findings` shape (`approved`, `summary`, `findings`,
