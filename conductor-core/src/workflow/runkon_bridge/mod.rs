@@ -18,6 +18,8 @@ mod script_env;
 mod turn_completion;
 
 pub(super) use action_executor_adapter::RkActionExecutorAdapter;
+#[cfg(test)]
+pub(super) use action_executor_adapter::step_model;
 pub(super) use child_workflow_runner::{ConductorChildWorkflowRunner, FreshChildren};
 pub(super) use item_providers::{
     RkReposItemProvider, RkTicketsItemProvider, RkWorkflowRunsItemProvider, RkWorktreesItemProvider,

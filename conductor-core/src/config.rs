@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -436,6 +436,9 @@ pub struct Config {
 /// ```toml
 /// [repos.aperture-live-ios]
 /// trust_hooks = true
+///
+/// [repos.conductor-ai.models]
+/// implement = "claude-opus-5-5"
 /// ```
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RepoUserSettings {
@@ -443,6 +446,11 @@ pub struct RepoUserSettings {
     /// `.conductor/config.toml`. Off unless set here.
     #[serde(default)]
     pub trust_hooks: bool,
+    /// `[repos.<slug>.models]`: per-agent model overrides (agent name → model) for local
+    /// experiments that shouldn't be committed. They win over the repo's
+    /// `.conductor/pipeline.toml` `[models]`; a run-level model wins over both (#3646).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
 }
 
 /// `[queue]`: the milestone queue runner (#3495).
@@ -1940,6 +1948,30 @@ url = "https://example.com/hook"
         save_config_to(&Config::default(), &path).unwrap();
         let reread = load_config_from(&path).unwrap();
         assert!(reread.repos["aperture"].trust_hooks);
+    }
+
+    #[test]
+    fn test_repos_models_parses_and_survives_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[repos.conductor-ai.models]\nimplement = \"claude-opus-5-5\"\n",
+        )
+        .unwrap();
+        let config = load_config_from(&path).unwrap();
+        assert_eq!(
+            config.repos["conductor-ai"].models["implement"],
+            "claude-opus-5-5"
+        );
+        assert!(!config.repos["conductor-ai"].trust_hooks);
+
+        save_config_to(&config, &path).unwrap();
+        let reread = load_config_from(&path).unwrap();
+        assert_eq!(
+            reread.repos["conductor-ai"].models["implement"],
+            "claude-opus-5-5"
+        );
     }
 
     #[test]

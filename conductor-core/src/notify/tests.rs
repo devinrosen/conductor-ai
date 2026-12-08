@@ -1607,6 +1607,7 @@ mod repo_hooks_tests {
                 self.slug.clone(),
                 RepoUserSettings {
                     trust_hooks: trusted,
+                    ..Default::default()
                 },
             );
             let hooks = NotifyHooks {
@@ -1852,7 +1853,13 @@ mod repo_hooks_tests {
         open_test_db(tmp.path());
         let store: Arc<dyn DedupStore> = Arc::new(SqliteDedupStore::new(tmp.path().to_path_buf()));
         let mut repos = HashMap::new();
-        repos.insert(fx.slug.clone(), RepoUserSettings { trust_hooks: true });
+        repos.insert(
+            fx.slug.clone(),
+            RepoUserSettings {
+                trust_hooks: true,
+                ..Default::default()
+            },
+        );
         let hooks = NotifyHooks {
             user: &[],
             repos: Some(&repos),
