@@ -4,6 +4,8 @@
 # FILE_OFF_DIFF ("false" lists off-diff findings in the review body instead of filing issues),
 # BASE_BRANCH (the PR's base from resolve-pr-base, falling back to `gh pr view`; used by the off-diff
 # filter and to detect a PR that changes the review pipeline itself, #3293),
+# A PR that moves the `base` pin of .conductor/pipeline.toml also gets a section on what changed in
+# the base between the two versions (lib-pin-change.sh, #3596).
 # SCOPE / SINCE (the scope review-pr ran with; "full" and "" when unset).
 #
 # The review body ends with a hidden payload, <!-- conductor-review-data:v1 BASE64 -->,
@@ -19,6 +21,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-review-pipeline.sh
 source "$(lib_path lib-review-pipeline.sh)"
+# shellcheck source=lib-pin-change.sh
+source "$(lib_path lib-pin-change.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -387,6 +391,29 @@ if [ -n "${SELF_REVIEW_FILES}" ]; then
 > **This PR changes the review pipeline that reviewed it.** These files were read from the PR's own branch, so the changed reviewers produced this review. Check the changes to them by hand. This review is posted as a comment, not an approval, so it can't satisfy an approval gate on its own.
 
 ${SELF_REVIEW_LIST}"
+  if printf '%s\n' "${SELF_REVIEW_FILES}" | grep -qx '\.conductor/pipeline\.toml'; then
+    PIN_SECTION=""
+    PIN_FAIL=""
+    if ! PIN_MB=$(git merge-base "origin/${BASE_BRANCH}" HEAD 2>&1); then
+      PIN_FAIL="git merge-base failed: $(printf '%s' "${PIN_MB}" | head -c 200 | tr '\n' ' ')"
+    elif ! PIN_SECTION=$(pin_change_section "${PIN_MB}" HEAD); then
+      PIN_FAIL="the pin could not be read at the merge base or at HEAD"
+      PIN_SECTION=""
+    fi
+    if [ -n "${PIN_FAIL}" ]; then
+      echo "Warning: couldn't compute what changed in the base pin (${PIN_FAIL})." >&2
+      PIN_SECTION="### Pipeline base pin
+
+Couldn't compute what changed in the base (${PIN_FAIL}); check \`pipeline.toml\` by hand."
+    fi
+    if [ -n "${PIN_SECTION}" ]; then
+      REVIEW_BODY="${REVIEW_BODY}
+
+> A changed \`pipeline.toml\` pin means the reviewers came from the new base; what changed in it is below.
+
+${PIN_SECTION}"
+    fi
+  fi
 elif [ -n "${SELF_REVIEW_UNCHECKED}" ]; then
   WITHHOLD_APPROVAL="true"
   echo "Warning: couldn't check whether this PR changes the review pipeline (${SELF_REVIEW_UNCHECKED}); withholding approval." >&2

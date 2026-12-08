@@ -5,9 +5,11 @@
 # Sourced by submit-review.sh (withholds the approval and adds the self-review notice,
 # #3293/#3297) and by check-pr-ready.sh (a sign_off doesn't cover commits that touch these
 # files after the review it was given for, #3610), so the two can't drift.
+# pipeline.toml is on the list because its `base` pin picks the reviewers (#3596); submit-review.sh
+# adds a section on what changed in the base between the two pins.
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline)\.sh)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change)\.sh)$'
 
 # review_pipeline_files: read file names on stdin, print the review-pipeline ones.
 review_pipeline_files() {
