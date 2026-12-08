@@ -59,10 +59,12 @@
 #
 # The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
 # python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
-# escapes, or 'literal' strings), `key = ["a", "b"]` (a single-line array of strings), and
-# the tables above. Table keys may be bare ([A-Za-z0-9_-]) or quoted. Anything else
-# (an unknown key or table, a multi-line array, an unquoted value, a duplicate key) is an
-# error naming the file and line: vc_load returns 1 with VC_ERROR set, and each script
+# escapes, or 'literal' strings), `key = ["a", "b"]` (an array of strings, on one line or
+# across lines with one or more elements per line, `#` comments and a trailing comma
+# allowed), and the tables above. Strings stay on one line. Table keys may be bare
+# ([A-Za-z0-9_-]) or quoted. Anything else (an unknown key or table, a nested array or
+# inline table, an unquoted value, a duplicate key, an unclosed array) is an error naming
+# the file and line (an unclosed array names the line it opens on): vc_load returns 1 with VC_ERROR set, and each script
 # reports it as a failure instead of silently using a default.
 #
 # After vc_load:
@@ -99,7 +101,8 @@ _VC_TAB=$'\t'
 # table is `top`, `prebuild`, `features`, `smoke_inputs`, `path_crates`, `review` or `commands`.
 _vc_parse() {
   awk '
-    function err(msg) { printf "ERR\037%d\037%s\n", NR, msg; bad = 1 }
+    function err(msg) { err_at(NR, msg) }
+    function err_at(ln, msg) { printf "ERR\037%d\037%s\n", ln, msg; bad = 1 }
     function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
     # pstr(s): parse a quoted string at the start of s into PS_VAL, the rest into PS_REST.
     function pstr(s,   q, i, c, out, n) {
@@ -142,10 +145,65 @@ _vc_parse() {
       }
       return "array"   # features, smoke_inputs and path_crates: any key, array of strings
     }
-    BEGIN { table = "top" }
+    # arr_scan(s): read array elements from s, the text after `[` or a continuation line
+    # of an open array. Returns 1 when `]` closes the array (the text after it in ARR_REST),
+    # 0 when the line ends (or a # comment starts) with the array still open, -1 on an
+    # error. arr_need_sep is 1 after an element until its comma.
+    function arr_scan(s,   c) {
+      while (1) {
+        s = trim(s)
+        c = substr(s, 1, 1)
+        if (s == "" || c == "#") return 0
+        if (c == "]") { ARR_REST = substr(s, 2); return 1 }
+        if (c == ",") {
+          if (!arr_need_sep) { err("expected a quoted string before `,` in the array"); return -1 }
+          arr_need_sep = 0; s = substr(s, 2); continue
+        }
+        if (c == "[") { err("nested arrays are not supported"); return -1 }
+        if (c == "{") { err("inline tables are not supported"); return -1 }
+        if (arr_need_sep) { err("expected , or ] in the array"); return -1 }
+        if (c == "\"" || c == "\047") {
+          if (!pstr(s)) { err("unterminated or unsupported string (only \\\" and \\\\ escapes)"); return -1 }
+        } else { err("array elements must be quoted strings"); return -1 }
+        elem[++nelem] = PS_VAL; elem_line[nelem] = NR; arr_need_sep = 1
+        s = PS_REST
+      }
+    }
+    # emit(): check the value of table/key (elem[1..nelem]) and print its records. An
+    # error names the line of the element at fault. Returns 0 on an error.
+    function emit(   i, v) {
+      for (i = 1; i <= nelem; i++) {
+        v = elem[i]
+        if (index(v, "\t") || index(v, "\037")) { err_at(elem_line[i], "a value contains a tab or control character"); return 0 }
+        if (table == "top" && key == "clippy_args" && v == "--") { err_at(elem_line[i], "clippy_args takes cargo flags; lint flags after `--` are not supported"); return 0 }
+        if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err_at(elem_line[i], "smoke_inputs entries must be k=v, got `" v "`"); return 0 }
+        if (table == "path_crates" && v !~ /^[A-Za-z0-9_-]+$/) { err_at(elem_line[i], "path_crates entries are crate names (letters, digits, _ and - only), got `" v "`"); return 0 }
+        if (table == "review" && key == "code_extensions" && v !~ /^[A-Za-z0-9_+-]+(\.[A-Za-z0-9_+-]+)*$/) { err_at(elem_line[i], "code_extensions entries are extensions without the dot (letters, digits and _ + - .), got `" v "`"); return 0 }
+        if (table == "review" && key == "code_names" && (v == "" || v ~ /[\/*?[]/)) { err_at(elem_line[i], "code_names entries are file names without a directory or glob characters, got `" v "`"); return 0 }
+        if (table == "review" && key == "detect_diff" && v != "full" && v != "scope") { err_at(elem_line[i], "detect_diff must be \"full\" or \"scope\", got `" v "`"); return 0 }
+        if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err_at(elem_line[i], "feature names may use letters, digits and _ / : . - only, got `" v "`"); return 0 }
+        if (table == "commands" && trim(v) == "") { err_at(elem_line[i], "[commands] `" key "` must not hold an empty command"); return 0 }
+      }
+      if (table == "path_crates" && (key == "" || key == "/" || substr(key, 1, 1) == "/")) { err_at(key_line, "path_crates keys are paths relative to the repo root, not empty or absolute"); return 0 }
+      if (nelem == 0) printf "E\037%s\037%s\n", table, key
+      for (i = 1; i <= nelem; i++) printf "V\037%s\037%s\037%s\n", table, key, elem[i]
+      return 1
+    }
+    BEGIN { table = "top"; in_arr = 0 }
     {
       if (bad) next
-      line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
+      line = $0; sub(/\r$/, "", line)
+      # A continuation line of an open array comes before the comment skip and the table
+      # header check: a `]` line closes the array, a `[` line is a nested array.
+      if (in_arr) {
+        r = arr_scan(line)
+        if (r <= 0) next
+        in_arr = 0
+        if (!blank_or_comment(ARR_REST)) { err("unexpected text after the array"); next }
+        emit()
+        next
+      }
+      sub(/^[ \t]+/, "", line)
       if (line == "" || substr(line, 1, 1) == "#") next
       if (substr(line, 1, 1) == "[") {
         if (line !~ /^\[[A-Za-z_]+\][ \t]*(#.*)?$/) { err("malformed table header (arrays of tables and dotted tables are not supported)"); next }
@@ -166,50 +224,28 @@ _vc_parse() {
       if (k == "") { err("unknown key `" key "`" (table == "top" ? "" : " in [" table "]")); next }
       if ((table SUBSEP key) in seen) { err("duplicate key `" key "`"); next }
       seen[table SUBSEP key] = 1
+      key_line = NR
       nelem = 0
       first = substr(rest, 1, 1)
       if (first == "\"" || first == "\047") {
         if (k != "string") { err("`" key "` must be an array of strings, like [\"a\", \"b\"]"); next }
         if (!pstr(rest)) { err("unterminated or unsupported string (only \\\" and \\\\ escapes)"); next }
         if (!blank_or_comment(PS_REST)) { err("unexpected text after the string"); next }
-        elem[++nelem] = PS_VAL
+        elem[++nelem] = PS_VAL; elem_line[nelem] = NR
       } else if (first == "[") {
         if (k != "array") { err("`" key "` must be a string"); next }
-        rest = substr(rest, 2)
-        closed = 0
-        while (1) {
-          rest = trim(rest)
-          if (substr(rest, 1, 1) == "]") { rest = substr(rest, 2); closed = 1; break }
-          if (!pstr(rest)) { err(rest == "" || substr(rest, 1, 1) == "#" ? "multi-line arrays are not supported; keep the array on one line" : "array elements must be quoted strings"); break }
-          elem[++nelem] = PS_VAL
-          rest = trim(PS_REST)
-          if (substr(rest, 1, 1) == ",") { rest = substr(rest, 2); continue }
-          if (substr(rest, 1, 1) == "]") { rest = substr(rest, 2); closed = 1; break }
-          err(rest == "" ? "multi-line arrays are not supported; keep the array on one line" : "expected , or ] in the array")
-          break
-        }
-        if (!closed) next
-        if (!blank_or_comment(rest)) { err("unexpected text after the array"); next }
+        arr_need_sep = 0; arr_line = NR
+        r = arr_scan(substr(rest, 2))
+        if (r < 0) next
+        if (r == 0) { in_arr = 1; next }
+        if (!blank_or_comment(ARR_REST)) { err("unexpected text after the array"); next }
       } else {
         err("the value of `" key "` must be a quoted string or an array of quoted strings")
         next
       }
-      for (i = 1; i <= nelem; i++) {
-        v = elem[i]
-        if (index(v, "\t") || index(v, "\037")) { err("a value contains a tab or control character"); next }
-        if (table == "top" && key == "clippy_args" && v == "--") { err("clippy_args takes cargo flags; lint flags after `--` are not supported"); next }
-        if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err("smoke_inputs entries must be k=v, got `" v "`"); next }
-        if (table == "path_crates" && v !~ /^[A-Za-z0-9_-]+$/) { err("path_crates entries are crate names (letters, digits, _ and - only), got `" v "`"); next }
-        if (table == "review" && key == "code_extensions" && v !~ /^[A-Za-z0-9_+-]+(\.[A-Za-z0-9_+-]+)*$/) { err("code_extensions entries are extensions without the dot (letters, digits and _ + - .), got `" v "`"); next }
-        if (table == "review" && key == "code_names" && (v == "" || v ~ /[\/*?[]/)) { err("code_names entries are file names without a directory or glob characters, got `" v "`"); next }
-        if (table == "review" && key == "detect_diff" && v != "full" && v != "scope") { err("detect_diff must be \"full\" or \"scope\", got `" v "`"); next }
-        if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err("feature names may use letters, digits and _ / : . - only, got `" v "`"); next }
-        if (table == "commands" && trim(v) == "") { err("[commands] `" key "` must not hold an empty command"); next }
-      }
-      if (table == "path_crates" && (key == "" || key == "/" || substr(key, 1, 1) == "/")) { err("path_crates keys are paths relative to the repo root, not empty or absolute"); next }
-      if (nelem == 0) printf "E\037%s\037%s\n", table, key
-      for (i = 1; i <= nelem; i++) printf "V\037%s\037%s\037%s\n", table, key, elem[i]
+      emit()
     }
+    END { if (in_arr && !bad) err_at(arr_line, "unterminated array: missing ]") }
   ' "$1"
 }
 
