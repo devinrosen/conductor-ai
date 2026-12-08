@@ -18,7 +18,7 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 
 | Step | What it does |
 | --- | --- |
-| `check-pr-ready` | Refuses unless the PR can be verified and merged (below). Emits `pr_ready` (or `base_merged`, `needs_rereview` or `checks_pending`, below) with `pr_number`, `pr_title`, `base_branch`, `head_sha`, `rereview_since` (empty unless `needs_rereview`), `linked_issues` and `required_checks`. |
+| `check-pr-ready` | Refuses unless the PR can be verified and merged (below). Emits `pr_ready` (or `base_merged`, `needs_rereview` or `checks_pending`, below) with `pr_number`, `pr_title`, `base_branch`, `head_sha`, `rereview_since` (empty unless `needs_rereview`), `linked_issues` and `required_checks`. When gh reports no required checks, it reads them again up to `EMPTY_CHECKS_POLLS` times (default 8), `EMPTY_CHECKS_INTERVAL` seconds apart (default 15), about 2 minutes, because right after a push GitHub hasn't registered them yet (#3642). Checks that appear are handled as usual; a repo with none continues after the window with a warning. The recheck steps set `EMPTY_CHECKS_POLLS=0`, because `wait-for-pr-checks` has already waited before each. |
 | `iterate-pr` | Only after a base merge (this run's or an earlier one's): re-reviews the new head and fixes what it finds. |
 | `wait-for-pr-checks` | Only after a base merge (this run's or an earlier one's): polls the required checks on the new head until they pass, one fails, or 45 minutes pass. |
 | `review-pr` | Only on `needs_rereview`: an incremental review (`scope=incremental`, `since=<last reviewed commit>`) of the commits since the last review. No triage or fixing. |
@@ -33,7 +33,7 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 | `refresh-summary` | Only on `summary_stale`: an agent (Sonnet) checks the Summary against `origin/<base>...HEAD` and the commits since the PR opened, and returns "still accurate" or a rewrite in the same style. It edits nothing. |
 | `update-pr-summary` | Only on `summary_stale`: writes the rewrite into the PR body and sets the head marker. A failed edit stops the run before the merge. |
 | `human_review` | Only with `confirm`: a gate before the merge. |
-| `squash-merge` | Squash-merges with subject `<title> (#PR)` and a body of the PR's Summary (minus HTML comments and sentences naming a local path: a `/Users/` or `/home/` directory, a `.git/worktrees/` path or a `PLAN.md` path), a `Closes #N` line per linked issue and the commits' `Co-Authored-By` and `Claude-Session` trailers, deduplicated. Pins the head with `--match-head-commit`, then closes any linked issue the merge left open (a merge into a release branch does not close them by itself). |
+| `squash-merge` | Squash-merges with subject `<title> (#PR)` and a body of the PR's Summary (minus HTML comments and sentences naming a local path: a `/Users/` or `/home/` directory, a `.git/worktrees/` path or a `PLAN.md` path), a `Closes #N` line per linked issue and the commits' `Co-Authored-By` and `Claude-Session` trailers, deduplicated. Pins the head with `--match-head-commit`. Just before the merge it reads the head's required checks again and refuses when one is failing or still running, so checks that registered late are never merged untested; an empty list merges (#3642). After the merge it closes any linked issue the merge left open (a merge into a release branch does not close them by itself). |
 
 ## The Summary
 
@@ -62,6 +62,7 @@ Each refusal is one line, which becomes the step error:
 - no conductor review by a trusted author (OWNER, MEMBER, COLLABORATOR, or a bot login listed in `TRUSTED_REVIEW_BOTS`, which conductor-ai sets to `conductor-ai-reviewer[bot]`; not dismissed; the rule lives in `lib-trusted-review.sh`), or the latest one predates the head commit (with `auto_rereview=false`, or when it is not an ancestor of the head: a rebased or force-pushed branch), or it is not All Clear
 - the review was posted as a comment because the PR changes the review pipeline, and nobody approved it (approve the PR, run with `confirm=true`, or with `sign_off=true`). The refusal reads `review pipeline changed; a person must approve, or re-run with confirm=true`; the queue runner parks an item for sign-off on the phrase `a person must approve`, and `test-verify-and-merge.sh` fails if the script stops saying it
 - a required check failing, or still running with `wait_for_checks=false` (or at a recheck)
+- at `squash-merge`, a required check on the head failing (`required check failing on <sha>: <names>`) or still running (`required checks not green on <sha>: <names>; resume after CI passes`): checks that registered after `check-pr-ready` read them. Resume the run once CI passes
 - merge conflicts
 - the branch does not contain its base, with `auto_rereview=false`: the base is merged in and pushed, then the run stops so the new head gets reviewed (`iterate-pr`), and you re-run verify-and-merge. With the default, see below; the same refusal applies if the base moves again during the re-review
 

@@ -7,7 +7,8 @@ source "$(dirname "$0")/lib.sh"
 #   pr.json       what `gh pr view` prints (merged: state/mergeCommit are overridden once `gh pr merge` ran)
 #   reviews.json  one JSON array: the PR's reviews
 #   checks.json   what `gh pr checks` prints (checks.rc: its exit code, checks.err: its stderr)
-#   checks.seq/   instead of checks.json: numbered files (N, N.rc), one consumed per call, the last repeating
+#   checks.seq/   instead of checks.json: numbered files (N, N.rc, N.err: its stderr), one consumed per call, the last repeating
+#   checks.calls  written: one line per `gh pr checks`
 #   issues/N      the state of issue N (OPEN unless the file says CLOSED)
 #   comments.json existing PR comments (default [])
 #   comment       written: the body of `gh pr comment`
@@ -57,11 +58,13 @@ case "$1 $2" in
     fi
     exit 0 ;;
   "pr checks")
+    echo "$*" >> "$d/checks.calls"
     if [ -d "$d/checks.seq" ]; then
       n=$(cat "$d/checks.n" 2>/dev/null || echo 0)
-      last=$(ls "$d/checks.seq" | grep -v '\.rc$' | sort -n | tail -1)
+      last=$(ls "$d/checks.seq" | grep -vE '\.(rc|err)$' | sort -n | tail -1)
       [ "$n" -gt "$last" ] && n=$last
       cat "$d/checks.seq/$n"
+      [ -f "$d/checks.seq/$n.err" ] && cat "$d/checks.seq/$n.err" >&2
       rc=$(cat "$d/checks.seq/$n.rc" 2>/dev/null || echo 0)
       echo $((n + 1)) > "$d/checks.n"
       exit "$rc"
@@ -159,7 +162,7 @@ assert_no_stop_marker() {
 }
 
 run_ready() {
-  run_script check-pr-ready.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 CONFIRM=false SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=true "$@"
+  run_script check-pr-ready.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 CONFIRM=false SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=true EMPTY_CHECKS_INTERVAL=0 "$@"
 }
 
 case_begin "ready: emits pr_ready and the same-repo linked issues"
@@ -378,12 +381,49 @@ run_ready
 assert_exit 1
 assert_stderr_contains "could not read required checks"
 
-case_begin "no required checks reported by gh: continues"
+case_begin "no required checks ever reported by gh: continues after the window (#3642)"
 new_case
 : > "$stub/checks.json"
 echo 1 > "$stub/checks.rc"
 echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
-run_ready
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_marker pr_ready
+assert_stderr_contains "waiting up to"
+assert_stderr_contains "no required checks reported for PR #7; continuing."
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_jq '.required_checks == ""'
+
+case_begin "no required checks, dry run: read once, no wait"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
+run_ready DRY_RUN=true EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+case "$STDERR" in *"waiting up to"*) fail "a dry run waited for checks: $STDERR" ;; esac
+
+case_begin "no required checks, EMPTY_CHECKS_POLLS=0: read once, no wait"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
+run_ready EMPTY_CHECKS_POLLS=0
+assert_exit 0
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_stderr_contains "no required checks reported for PR #7; continuing."
+
+case_begin "an invalid empty-checks knob fails, with no stop marker"
+new_case
+run_ready EMPTY_CHECKS_POLLS=soon
+assert_exit 1
+assert_stderr_contains "EMPTY_CHECKS_POLLS must be a whole number"
+assert_no_stop_marker
+run_ready EMPTY_CHECKS_INTERVAL=1.5
+assert_exit 1
+assert_stderr_contains "EMPTY_CHECKS_INTERVAL must be a whole number"
+run_ready EMPTY_CHECKS_POLLS="{{empty_checks_polls}}"
 assert_exit 0
 
 case_begin "a conflicting PR is refused"
@@ -775,6 +815,45 @@ run_wait() { # [ENV=VAL...]
 # seq N JSON [RC] — checks.seq/N
 seq() { mkdir -p "$stub/checks.seq"; echo "$2" > "$stub/checks.seq/$1"; [ -n "${3:-}" ] && echo "$3" > "$stub/checks.seq/$1.rc"; return 0; }
 ALL_PASS='[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"}]'
+# no_checks_seq N — checks.seq/N is gh's "no required checks" answer (no JSON, exit 1).
+no_checks_seq() { seq "$1" "" 1; echo "no required checks reported on the 'x' branch" > "$stub/checks.seq/$1.err"; }
+
+case_begin "ready: no checks at first, then they appear and pass: waits and reads them (#3642)"
+new_case
+no_checks_seq 0
+no_checks_seq 1
+seq 2 "$ALL_PASS"
+run_ready EMPTY_CHECKS_POLLS=8
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.required_checks == "Clippy,Test"'
+assert_stderr_contains "waiting up to"
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+case "$STDERR" in *"continuing."*) fail "warned about no checks after they appeared: $STDERR" ;; esac
+
+case_begin "ready: no checks at first, then pending: checks_pending, or refused with WAIT_FOR_CHECKS=false"
+new_case
+no_checks_seq 0
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
+run_ready EMPTY_CHECKS_POLLS=8
+assert_exit 0
+assert_marker checks_pending
+assert_jq '.required_checks == "Clippy,Test"'
+rm -f "$stub/checks.n"
+run_ready EMPTY_CHECKS_POLLS=8 WAIT_FOR_CHECKS=false
+assert_exit 1
+assert_stderr_contains "required checks still running: Test"
+assert_stop_marker
+
+case_begin "ready: no checks at first, then failing: refused"
+new_case
+no_checks_seq 0
+seq 1 '[{"name":"Clippy","bucket":"fail"},{"name":"Test","bucket":"pass"}]' 1
+run_ready EMPTY_CHECKS_POLLS=8
+assert_exit 1
+assert_stderr_contains "required check failing: Clippy"
+assert_stop_marker
+
 
 case_begin "wait: pending, then pass: checks_green"
 new_case
@@ -1115,6 +1194,7 @@ assert_exit 0
 assert_marker merged
 assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
 assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_eq "no" "$([ -f "$stub/checks.calls" ] && echo yes || echo no)" "checks read on resume"
 assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
 
 case_begin "squash-merge: a PR merged at another head is refused"
@@ -1130,6 +1210,51 @@ run_merge DRY_RUN=true
 assert_exit 0
 assert_stdout_contains "Subject: fix: a thing (#7)"
 assert_stdout_contains "Closes #1"
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: a required check still pending on the head is refused (#3642)"
+new_case
+echo '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' > "$stub/checks.json"
+echo 8 > "$stub/checks.rc"
+run_merge
+assert_exit 1
+assert_stderr_contains "required checks not green on ${head:0:7}: Test; resume after CI passes"
+assert_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: a failing required check is refused"
+new_case
+echo '[{"name":"Clippy","bucket":"fail"},{"name":"Test","bucket":"pass"}]' > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+run_merge
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Clippy"
+assert_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: no required checks reported: merges"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_eq "yes" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: unreadable checks fail, with no stop marker"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "HTTP 401: bad credentials" > "$stub/checks.err"
+run_merge
+assert_exit 1
+assert_stderr_contains "could not read required checks"
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
 
 # --- check-summary.sh / update-pr-summary.sh (#3471) ---

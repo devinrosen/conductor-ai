@@ -11,7 +11,12 @@
 # when required checks are still running, #3480),
 # TRUSTED_REVIEW_BOTS (comma-separated bot logins whose reviews are trusted, e.g. the
 # repo's conductor reviewer GitHub App; GitHub reports such a bot as author_association
-# NONE, so without this its reviews never count).
+# NONE, so without this its reviews never count),
+# EMPTY_CHECKS_POLLS (default 8) and EMPTY_CHECKS_INTERVAL (default 15 s): when gh reports
+# no required checks, how many more times to read them, and how long to sleep before each
+# read, before treating the list as empty (#3642). Right after a push GitHub hasn't
+# registered the checks yet. The recheck steps set EMPTY_CHECKS_POLLS=0, since
+# wait-for-pr-checks has already waited before them. A dry run doesn't poll.
 #
 # Checks, in order: an open non-draft PR; not a release/* -> default branch PR; the
 # repo's verify recipe exists; the local HEAD is the PR head; the latest trusted,
@@ -125,6 +130,17 @@ case "${WAIT_FOR_CHECKS}" in true | false) ;; *) fail "WAIT_FOR_CHECKS must be t
 case "${SIGNED_OFF}" in true | false) ;; *) fail "SIGNED_OFF must be true or false, got '${SIGNED_OFF}' (the workflow's sign_off input has no value)" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
 DRY_RUN="${DRY_RUN:-}"
+# number_or_default NAME DEFAULT: unset, empty or an unresolved {{…}} takes the default;
+# anything else must be a whole number.
+number_or_default() {
+  local v="${!1:-}"
+  [[ "${v}" == *"{{"* ]] && v=""
+  [ -n "${v}" ] || v="$2"
+  [[ "${v}" =~ ^[0-9]+$ ]] || fail "$1 must be a whole number, got '${v}'"
+  printf -v "$1" '%s' "${v}"
+}
+number_or_default EMPTY_CHECKS_POLLS 8
+number_or_default EMPTY_CHECKS_INTERVAL 15
 # ticket_source_id is injected only when the run has a ticket; it isn't a declared input.
 [[ "${TICKET_SOURCE_ID:-}" == *"{{"* ]] && TICKET_SOURCE_ID=""
 
@@ -231,6 +247,18 @@ fi
 
 # 5. Required checks (read by lib-pr-checks.sh: gh's JSON counts whatever its exit code).
 read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
+# No checks yet may mean GitHub hasn't registered them for a fresh push (#3642): read again
+# for a short window before treating the list as empty.
+if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POLLS}" -gt 0 ] && ! is_true "${DRY_RUN}"; then
+  echo "Note: no required checks reported yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
+  polls=0
+  while [ "${polls}" -lt "${EMPTY_CHECKS_POLLS}" ]; do
+    sleep "${EMPTY_CHECKS_INTERVAL}"
+    read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
+    polls=$((polls + 1))
+    [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] || break
+  done
+fi
 REQUIRED_NAMES=$(printf '%s' "${CHECKS}" | jq -r '[.[].name] | join(",")')
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
   echo "Warning: no required checks reported for PR #${PR_NUMBER}; continuing." >&2
