@@ -67,6 +67,20 @@ workflow review-pr {
       TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot],conductor-ai-coder[bot]"
     }
   }
+  // The self-review notice: when the PR changes the review pipeline (or the check can't run),
+  // a warning, with the pipeline.toml pin-change section on a pin bump, and a flag that the
+  // review must not approve. Exported as {{pipeline_notice}} and {{pipeline_notice_withhold}}
+  // and passed to submit-review, so a repo's own submit-review.sh gets them too (#3641).
+  // Never fails the review. Keep it out of the slot right before submit-review, which reads
+  // {{prior_output}} (the aggregator's), and never name it review-*: aggregate-reviews.sh
+  // counts every review-* step as a reviewer.
+  script pipeline-notice {
+    run = ".conductor/scripts/review-notice.sh"
+    env = {
+      BASE_BRANCH = "{{base_branch}}"
+      PR_NUMBER   = "{{pr_number}}"
+    }
+  }
   // The detect steps decide which conditional reviewers run. An incremental
   // review (scope + since) decides from the commits since the last review,
   // not the whole PR (#3252).
@@ -170,19 +184,24 @@ workflow review-pr {
       PRIOR_CONTEXTS = "{{prior_contexts}}"
     }
   }
+  // REVIEW_NOTICE / REVIEW_NOTICE_WITHHOLD come from pipeline-notice. A repo's own
+  // submit-review.sh must put REVIEW_NOTICE in the review body and must not approve while
+  // REVIEW_NOTICE_WITHHOLD is "true" (#3641).
   script submit-review {
     run = ".conductor/scripts/submit-review.sh"
     as  = "reviewer"
     env = {
-      PRIOR_OUTPUT     = "{{prior_output}}"
-      PR_NUMBER        = "{{pr_number}}"
-      BASE_BRANCH      = "{{base_branch}}"
-      SCOPE            = "{{scope}}"
-      SINCE            = "{{since}}"
-      DRY_RUN          = "{{dry_run}}"
-      FILE_OFF_DIFF    = "{{file_off_diff}}"
-      TICKET_SOURCE_ID = "{{ticket_source_id}}"
-      CONDUCTOR_REPO   = "{{repo_name}}"
+      PRIOR_OUTPUT           = "{{prior_output}}"
+      PR_NUMBER              = "{{pr_number}}"
+      BASE_BRANCH            = "{{base_branch}}"
+      SCOPE                  = "{{scope}}"
+      SINCE                  = "{{since}}"
+      DRY_RUN                = "{{dry_run}}"
+      FILE_OFF_DIFF          = "{{file_off_diff}}"
+      TICKET_SOURCE_ID       = "{{ticket_source_id}}"
+      CONDUCTOR_REPO         = "{{repo_name}}"
+      REVIEW_NOTICE          = "{{pipeline_notice}}"
+      REVIEW_NOTICE_WITHHOLD = "{{pipeline_notice_withhold}}"
     }
   }
 }
