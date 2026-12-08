@@ -23,7 +23,15 @@ What `verify-acceptance` runs to check a reviewed PR against its issue. CI alrea
 
 ## Pipeline changes
 
-- A change under `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**`: run `.conductor/tests/run.sh`.
+- A change under `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**`: run the full `.conductor/tests/run.sh`. It takes more than 10 minutes on a developer machine, so never run it as one foreground call. Start it detached:
+  ```
+  log=$(mktemp "${TMPDIR:-/tmp}/run-sh.XXXXXX"); nohup bash .conductor/tests/run.sh > "$log" 2>&1 & echo "pid=$! log=$log"
+  ```
+  then repeat this poll (each call returns within about 9 minutes), with the PID and log it printed, until the run ends:
+  ```
+  for i in $(seq 1 50); do grep -qE '^passed: [0-9]+, failed: [0-9]+$' "$log" && break; kill -0 <pid> 2>/dev/null || break; sleep 10; done; grep -E '^(== |FAIL  |passed: )' "$log" | tail -n 20
+  ```
+  It passes when the log ends with `passed: N, failed: 0`; record that line as the excerpt. A `passed:` line with failures, or a process that exited without a `passed:` line, is a `fail`. If it has not finished after 45 minutes, kill it and record `incomplete`.
 - A changed `.conductor/workflows/*.wf` or `conductor-core/templates/*.wft`: run `target/debug/conductor workflow validate --dry-run <name>` for each changed workflow from this worktree (`--input k=v` for required inputs). For a changed child workflow, smoke it and the workflows that call it, directly or through others, up to the top-level ones. Put each run ID in `run_ids`.
 
 ## Tests
