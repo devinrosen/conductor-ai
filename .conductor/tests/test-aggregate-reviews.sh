@@ -588,4 +588,70 @@ assert_jq '.carried_reviewers == [] and (has("carried_from") | not) and .summary
 agg "$( { select_entry '[]'; echo "$APPROVE_ALL"; } | arr)"
 assert_jq '.carried_reviewers == [] and .reviewed_by == "Architecture, Security" and (has("carried_from") | not)'
 
+
+# --- [review] warnings_block (#3722) ----------------------------------------
+# agg_nb CONTEXTS [ENV=VAL...] — aggregate with warnings_block = false from the environment.
+agg_nb() { local c="$1"; shift; run_script aggregate-reviews.sh "PRIOR_CONTEXTS=$c" REVIEW_WARNINGS_BLOCK=false "$@"; }
+WARN_ONLY=$( { rev review-architecture false "[$(finding src/a.rs 10 warning)]"; rev review-security true '[]'; } | arr)
+
+case_begin "warnings_block = false: a review with only warnings approves and lists them"
+agg_nb "$WARN_ONLY"
+assert_exit 0; assert_marker approved
+assert_no_marker has_blocking_findings; assert_no_marker has_warnings; assert_no_marker has_review_issues
+assert_jq '.overall_approved == true and .blocking_findings == []'
+assert_jq '(.nonblocking_warnings | length) == 1 and .nonblocking_warnings[0].reviewer == "Architecture"'
+assert_jq '.nonblocking_warnings[0] | .file == "src/a.rs" and .line == 10 and .severity == "warning" and (.labels | length) > 0'
+assert_jq '.summary | contains("1 warning(s) listed as not blocking")'
+assert_jq '[.. | objects | has("_always_block")] | any | not'
+
+case_begin "warnings_block default: the same warning blocks as before"
+agg "$WARN_ONLY"
+assert_exit 0; assert_marker has_blocking_findings; assert_marker has_warnings; assert_no_marker approved
+assert_jq '.overall_approved == false and (.blocking_findings | length) == 1 and .nonblocking_warnings == []'
+
+case_begin "warnings_block = false: a critical still blocks, the warning is listed apart"
+agg_nb "$( { rev review-architecture false "[$(finding src/a.rs 10 critical)]"; rev review-security false "[$(finding src/b.rs 5 warning)]"; } | arr)"
+assert_exit 0; assert_marker has_blocking_findings; assert_no_marker has_warnings; assert_no_marker approved
+assert_jq '.overall_approved == false and (.blocking_findings | map(.severity)) == ["critical"]'
+assert_jq '(.nonblocking_warnings | map(.file)) == ["src/b.rs"] and .nonblocking_warnings[0].reviewer == "Security"'
+assert_jq '.summary | contains("1 warning(s) not blocking")'
+
+case_begin "warnings_block = false: a warning merged with a critical blocks as critical"
+agg_nb "$( { rev review-architecture false "[$(finding $A 100 warning 'use check_inputs')]"; rev review-dry-abstraction false "[$(finding $A 103 critical 'use check_inputs')]"; } | arr)"
+assert_exit 0; assert_marker has_blocking_findings; assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 1 and .blocking_findings[0].severity == "critical" and .nonblocking_warnings == []'
+
+case_begin "warnings_block = false: a warning several reviewers raise stays one non-blocking warning"
+agg_nb "$( { rev review-architecture false "[$(finding $A 100 warning 'Add check_inputs() in core')]"; rev review-dry-abstraction false "[$(finding $A 104 warning 'Use check_inputs instead')]"; } | arr)"
+assert_exit 0; assert_marker approved
+assert_jq '.blocking_findings == [] and (.nonblocking_warnings | length) == 1'
+assert_jq '.nonblocking_warnings[0].also_raised_by == ["DRY Abstraction"]'
+
+case_begin "warnings_block = false: an unreadable reviewer or one listing no finding still blocks"
+agg_nb "$( { jq -cn '{step: "review-architecture", iteration: 0, context: "not json", markers: [], structured_output: null}'; rev review-security true '[]'; } | arr)"
+assert_exit 0; assert_marker has_blocking_findings; assert_no_marker approved
+assert_jq '.nonblocking_warnings == [] and (.blocking_findings[0].message | contains("no parseable output"))'
+agg_nb "$( { rev review-architecture false '[]'; rev review-security true '[]'; } | arr)"
+assert_exit 0; assert_marker has_blocking_findings; assert_no_marker approved
+assert_jq '.nonblocking_warnings == [] and (.blocking_findings[0].message | contains("did not approve but listed no finding"))'
+assert_jq '[.. | objects | has("_always_block")] | any | not'
+
+case_begin "warnings_block = false is read from the worktree's .conductor/pipeline.toml"
+wb_dir=$(scratch_dir)
+mkdir -p "$wb_dir/.conductor"
+printf '[review]\nwarnings_block = false   # warnings are follow-ups\n' > "$wb_dir/.conductor/pipeline.toml"
+wb_prev=$PWD
+cd "$wb_dir" || die "cd failed"
+agg "$WARN_ONLY"
+assert_exit 0; assert_marker approved
+assert_jq '(.nonblocking_warnings | length) == 1'
+
+case_begin "an invalid warnings_block warns and keeps warnings blocking"
+printf '[review]\nwarnings_block = maybe\n' > "$wb_dir/.conductor/pipeline.toml"
+agg "$WARN_ONLY"
+assert_exit 0; assert_marker has_blocking_findings; assert_no_marker approved
+assert_stderr_contains "warnings_block must be true or false"
+assert_jq '.nonblocking_warnings == []'
+cd "$wb_prev" || die "cd failed"
+
 finish

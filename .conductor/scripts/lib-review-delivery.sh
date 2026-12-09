@@ -25,6 +25,7 @@
 #   review_delivery, else DEFAULT. An unreadable file or a value other than true/false (bare
 #   or quoted) is a warning on stderr and gives DEFAULT: a section setting never fails a step.
 #   Keys submit-review.sh reads: skipped_reviewers, since_last_review, coverage.
+#   aggregate-reviews.sh reads warnings_block (#3722).
 #
 # conductor_reviews OWNER/REPO PR
 #   Prints a JSON array of the PR's conductor reviews in the REST review shape, whatever the

@@ -65,6 +65,22 @@ fields:
       severity: enum(critical, warning)
       message: string
       decision: number
+  nonblocking_warnings?:
+    type: array
+    desc: "Warning findings that don't block because `[review] warnings_block = false` (#3722); empty by default"
+    items:
+      reviewer: string
+      file: string
+      line: number
+      severity: enum(warning)
+      message: string
+      also_raised_by?:
+        type: array
+        items: string
+      carried_from?: string
+      labels:
+        type: array
+        items: string
 
 markers:
   has_review_issues: "overall_approved == false"
