@@ -81,7 +81,7 @@ conductor workflow run my-repo fix-typo quick-fix-pr --input ticket_id=PROJ-124
 conductor workflow run my-repo fix-login-bug ticket-to-pr --dry-run
 ```
 
-**Choosing a workflow.** Use `quick-fix-pr` for changes to a few files with clear acceptance criteria, prompt and workflow edits, and small bugs. It has no plan step and runs one review plus at most one re-review, then hands off to a human if the PR still has blocking findings. Use `ticket-to-pr` (the default) for anything that needs a plan.
+**Choosing a workflow.** Use `quick-fix-pr` for changes to a few files with clear acceptance criteria, prompt and workflow edits, and small bugs. It has no plan step and runs one review plus at most one re-review, then hands off to a human if the PR still has blocking findings. Use `ticket-to-pr` (the default) for anything that needs a plan. When its plan finds the ticket already fixed on the base branch, `ticket-to-pr` stops after the plan, comments the evidence on the issue and ends `completed` with "No change needed"; closing the issue is up to you.
 
 ### Validate a workflow before running
 

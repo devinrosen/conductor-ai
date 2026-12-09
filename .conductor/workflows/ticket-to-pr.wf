@@ -26,132 +26,106 @@ workflow ticket-to-pr {
     with = ["developer-context"]
   }
 
-  // A plan that needs the user's call stops here instead of implementing a
-  // default nobody chose (#3128). The answer reaches implement as gate_feedback.
-  if plan.needs_decision {
-    script show-plan-decisions {
-      run = ".conductor/scripts/show-plan-decisions.sh"
-      env = { PRIOR_OUTPUT = "{{prior_output}}" }
-    }
-    gate human_review {
-      prompt     = "The plan has decisions for you; the questions and the plan's defaults are in the show-plan-decisions step. PLAN.md is in the worktree's git directory, not the worktree (path: {{plan_path}}). Approve with your answers as feedback (approving without feedback keeps the defaults; the answer is recorded in the PR's ## Decisions section), or reject to stop the run."
-      timeout    = "72h"
-      on_timeout = fail
+  // A plan that finds every acceptance item already met on the base branch sets
+  // already_fixed (#3682). report-already-fixed comments its evidence on the issue and is
+  // the run's last step, so the run ends completed with "No change needed"; nothing below
+  // runs. Closing the issue stays with a person. Step names inside the unless block are
+  // unchanged, so resume's occurrence matching is unaffected.
+  if plan.already_fixed {
+    script report-already-fixed {
+      run = ".conductor/scripts/report-already-fixed.sh"
+      env = {
+        PRIOR_OUTPUT        = "{{prior_output}}"
+        TICKET_SOURCE_TYPE  = "{{ticket_source_type}}"
+        TICKET_SOURCE_ID    = "{{ticket_source_id}}"
+        FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+        WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
+      }
     }
   }
 
-  call implement {
-    with = ["developer-context"]
-    retries = 2
-    as      = "developer"
-  }
+  unless plan.already_fixed {
+    // A plan that needs the user's call stops here instead of implementing a
+    // default nobody chose (#3128). The answer reaches implement as gate_feedback.
+    if plan.needs_decision {
+      script show-plan-decisions {
+        run = ".conductor/scripts/show-plan-decisions.sh"
+        env = { PRIOR_OUTPUT = "{{prior_output}}" }
+      }
+      gate human_review {
+        prompt     = "The plan has decisions for you; the questions and the plan's defaults are in the show-plan-decisions step. PLAN.md is in the worktree's git directory, not the worktree (path: {{plan_path}}). Approve with your answers as feedback (approving without feedback keeps the defaults; the answer is recorded in the PR's ## Decisions section), or reject to stop the run."
+        timeout    = "72h"
+        on_timeout = fail
+      }
+    }
 
-  // implement can drop part of the plan without saying so, and verify checks
-  // only that what was written builds and passes (#3128). check-plan compares
-  // the plan's tasks and tests with the diff; anything missing goes to a
-  // dedicated agent before verify, so its work is verified too.
-  call check-plan { output = "plan-check" }
-  if check-plan.plan_incomplete {
-    call complete-plan {
+    call implement {
       with = ["developer-context"]
-      retries = 1
+      retries = 2
       as      = "developer"
     }
-  }
 
-  script fmt-fix-pre-verify {
-    run = ".conductor/scripts/fmt-fix.sh"
-    env = {
-      FMT_FIX_ALLOW_FAILURE = "1"
+    // implement can drop part of the plan without saying so, and verify checks
+    // only that what was written builds and passes (#3128). check-plan compares
+    // the plan's tasks and tests with the diff; anything missing goes to a
+    // dedicated agent before verify, so its work is verified too.
+    call check-plan { output = "plan-check" }
+    if check-plan.plan_incomplete {
+      call complete-plan {
+        with = ["developer-context"]
+        retries = 1
+        as      = "developer"
+      }
     }
-  }
 
-  // Mechanical breakage (another module's test literals, a crate verify
-  // doesn't test, pending insta snapshots) goes to fix-precheck with the
-  // compiler output or snapshot diffs before verify runs (#3238).
-  script precheck-tests {
-    run = ".conductor/scripts/precheck-tests.sh"
-    env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
-  }
-
-  // A dedicated agent with its own step name: a third implement call would
-  // make resume's occurrence matching and prior_contexts lookups ambiguous.
-  if precheck-tests.has_precheck_failures {
-    call fix-precheck {
-      with = ["developer-context"]
-      retries = 1
-      as      = "developer"
-    }
-    script fmt-fix-post-precheck {
+    script fmt-fix-pre-verify {
       run = ".conductor/scripts/fmt-fix.sh"
       env = {
         FMT_FIX_ALLOW_FAILURE = "1"
       }
     }
-  }
 
-  // verify.wf runs the checks and the fix attempts, and fails the run on unfixed
-  // failures (#3216). A repo replaces it by shipping its own verify.wf.
-  call workflow verify
-
-  call workflow lint-fix
-
-  script fmt-fix {
-    run = ".conductor/scripts/fmt-fix.sh"
-  }
-
-
-  // Extension point: a repo's hook-before-push workflow runs here, just before the push
-  // (conductor-ai regenerates its schema diagram). Skipped when no layer has one.
-  // hook-context exports the caller values (hook_*) that each non-review hook call passes
-  // as plain inputs, "" when unknown (#3620; pipeline/README.md, Hooks). It is deliberately
-  // named the same before every hook: each run re-exports every field, so the latest wins,
-  // and resume matches repeated names by occurrence.
-  script hook-context {
-    run = ".conductor/scripts/hook-context.sh"
-    env = {
-      PRIOR_CONTEXTS = "{{prior_contexts}}"
-      PR_NUMBER      = "{{pr_number}}"
-      PR_URL         = "{{pr_url}}"
+    // Mechanical breakage (another module's test literals, a crate verify
+    // doesn't test, pending insta snapshots) goes to fix-precheck with the
+    // compiler output or snapshot diffs before verify runs (#3238).
+    script precheck-tests {
+      run = ".conductor/scripts/precheck-tests.sh"
+      env = { FEATURE_BASE_BRANCH = "{{feature_base_branch}}" }
     }
-  }
-  call workflow hook-before-push {
-    optional = true
-    inputs {
-      pr_number       = "{{hook_pr_number}}"
-      pr_url          = "{{hook_pr_url}}"
-      head_sha        = "{{hook_head_sha}}"
-      verify_result   = "{{hook_verify_result}}"
-      verify_failures = "{{hook_verify_failures}}"
-      verify_runs     = "{{hook_verify_runs}}"
-      review_verdict  = "{{hook_review_verdict}}"
-      review_rounds   = "{{hook_review_rounds}}"
-      review_blocking = "{{hook_review_blocking}}"
-      review_summary  = "{{hook_review_summary}}"
-      pr_created      = "{{hook_pr_created}}"
-    }
-  }
-  script push-and-pr {
-    run = ".conductor/scripts/push-and-pr.sh"
-    as  = "developer"
-    env = {
-      FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
-      WORKTREE_BRANCH     = "{{worktree_branch}}"
-      TICKET_SOURCE_ID    = "{{ticket_source_id}}"
-      PRIOR_CONTEXTS      = "{{prior_contexts}}"
-      PLAN_GATE_FEEDBACK  = "{{human_review.feedback}}"
-    }
-  }
 
-  // push-and-pr exports plan_decisions, the PR body's ## Decisions text, and iterate-pr
-  // passes it to review-pr so the reviewers see what the user decided at the plan gate (#3484).
-  // It also sets the pr_created marker when it opened a new PR (#3629); hook-context passes
-  // that on as the pr_created caller value ("true"/"false").
-  unless push-and-pr.no_changes {
-    // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
-    // before any review (post the PR link to a tracker, screenshots). hook-after-pr runs at
-    // the end, after review and any merge. Skipped when absent.
-    // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
+    // A dedicated agent with its own step name: a third implement call would
+    // make resume's occurrence matching and prior_contexts lookups ambiguous.
+    if precheck-tests.has_precheck_failures {
+      call fix-precheck {
+        with = ["developer-context"]
+        retries = 1
+        as      = "developer"
+      }
+      script fmt-fix-post-precheck {
+        run = ".conductor/scripts/fmt-fix.sh"
+        env = {
+          FMT_FIX_ALLOW_FAILURE = "1"
+        }
+      }
+    }
+
+    // verify.wf runs the checks and the fix attempts, and fails the run on unfixed
+    // failures (#3216). A repo replaces it by shipping its own verify.wf.
+    call workflow verify
+
+    call workflow lint-fix
+
+    script fmt-fix {
+      run = ".conductor/scripts/fmt-fix.sh"
+    }
+
+
+    // Extension point: a repo's hook-before-push workflow runs here, just before the push
+    // (conductor-ai regenerates its schema diagram). Skipped when no layer has one.
+    // hook-context exports the caller values (hook_*) that each non-review hook call passes
+    // as plain inputs, "" when unknown (#3620; pipeline/README.md, Hooks). It is deliberately
+    // named the same before every hook: each run re-exports every field, so the latest wins,
+    // and resume matches repeated names by occurrence.
     script hook-context {
       run = ".conductor/scripts/hook-context.sh"
       env = {
@@ -160,7 +134,7 @@ workflow ticket-to-pr {
         PR_URL         = "{{pr_url}}"
       }
     }
-    call workflow hook-after-pr-opened {
+    call workflow hook-before-push {
       optional = true
       inputs {
         pr_number       = "{{hook_pr_number}}"
@@ -176,73 +150,119 @@ workflow ticket-to-pr {
         pr_created      = "{{hook_pr_created}}"
       }
     }
-
-    call workflow iterate-pr {
-      inputs {
-        plan_decisions = "{{plan_decisions}}"
+    script push-and-pr {
+      run = ".conductor/scripts/push-and-pr.sh"
+      as  = "developer"
+      env = {
+        FEATURE_BASE_BRANCH = "{{feature_base_branch}}"
+        WORKTREE_BRANCH     = "{{worktree_branch}}"
+        TICKET_SOURCE_ID    = "{{ticket_source_id}}"
+        PRIOR_CONTEXTS      = "{{prior_contexts}}"
+        PLAN_GATE_FEEDBACK  = "{{human_review.feedback}}"
       }
     }
 
-    if auto_merge {
-      gate pr_checks {
-        timeout    = "2h"
-        on_timeout = fail
+    // push-and-pr exports plan_decisions, the PR body's ## Decisions text, and iterate-pr
+    // passes it to review-pr so the reviewers see what the user decided at the plan gate (#3484).
+    // It also sets the pr_created marker when it opened a new PR (#3629); hook-context passes
+    // that on as the pr_created caller value ("true"/"false").
+    unless push-and-pr.no_changes {
+      // Extension point: a repo's hook-after-pr-opened workflow runs as soon as the PR is open,
+      // before any review (post the PR link to a tracker, screenshots). hook-after-pr runs at
+      // the end, after review and any merge. Skipped when absent.
+      // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
+      script hook-context {
+        run = ".conductor/scripts/hook-context.sh"
+        env = {
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+          PR_NUMBER      = "{{pr_number}}"
+          PR_URL         = "{{pr_url}}"
+        }
       }
-
-      gate pr_approval {
-        as            = "reviewer"
-        min_approvals = 1
-        timeout       = "72h"
-        on_timeout    = fail
-      }
-
-      call workflow rebase-worktree
-
-      if rebase-worktree.pulled_new_commits {
-        call workflow iterate-pr {
-          inputs {
-            plan_decisions = "{{plan_decisions}}"
-          }
+      call workflow hook-after-pr-opened {
+        optional = true
+        inputs {
+          pr_number       = "{{hook_pr_number}}"
+          pr_url          = "{{hook_pr_url}}"
+          head_sha        = "{{hook_head_sha}}"
+          verify_result   = "{{hook_verify_result}}"
+          verify_failures = "{{hook_verify_failures}}"
+          verify_runs     = "{{hook_verify_runs}}"
+          review_verdict  = "{{hook_review_verdict}}"
+          review_rounds   = "{{hook_review_rounds}}"
+          review_blocking = "{{hook_review_blocking}}"
+          review_summary  = "{{hook_review_summary}}"
+          pr_created      = "{{hook_pr_created}}"
         }
       }
 
-      gate pr_checks {
-        timeout    = "2h"
-        on_timeout = fail
+      call workflow iterate-pr {
+        inputs {
+          plan_decisions = "{{plan_decisions}}"
+        }
       }
 
-      script merge-and-close {
-        run = ".conductor/scripts/merge-and-close.sh"
-        as  = "merger"
-        env = { TICKET_NUMBER = "{{ticket_source_id}}" }
-      }
-    }
+      if auto_merge {
+        gate pr_checks {
+          timeout    = "2h"
+          on_timeout = fail
+        }
 
-    // Extension point: a repo's hook-after-pr workflow runs once the PR is open and
-    // iterated (and merged, when auto_merge is set). Skipped when no layer has one.
-    // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
-    script hook-context {
-      run = ".conductor/scripts/hook-context.sh"
-      env = {
-        PRIOR_CONTEXTS = "{{prior_contexts}}"
-        PR_NUMBER      = "{{pr_number}}"
-        PR_URL         = "{{pr_url}}"
+        gate pr_approval {
+          as            = "reviewer"
+          min_approvals = 1
+          timeout       = "72h"
+          on_timeout    = fail
+        }
+
+        call workflow rebase-worktree
+
+        if rebase-worktree.pulled_new_commits {
+          call workflow iterate-pr {
+            inputs {
+              plan_decisions = "{{plan_decisions}}"
+            }
+          }
+        }
+
+        gate pr_checks {
+          timeout    = "2h"
+          on_timeout = fail
+        }
+
+        script merge-and-close {
+          run = ".conductor/scripts/merge-and-close.sh"
+          as  = "merger"
+          env = { TICKET_NUMBER = "{{ticket_source_id}}" }
+        }
       }
-    }
-    call workflow hook-after-pr {
-      optional = true
-      inputs {
-        pr_number       = "{{hook_pr_number}}"
-        pr_url          = "{{hook_pr_url}}"
-        head_sha        = "{{hook_head_sha}}"
-        verify_result   = "{{hook_verify_result}}"
-        verify_failures = "{{hook_verify_failures}}"
-        verify_runs     = "{{hook_verify_runs}}"
-        review_verdict  = "{{hook_review_verdict}}"
-        review_rounds   = "{{hook_review_rounds}}"
-        review_blocking = "{{hook_review_blocking}}"
-        review_summary  = "{{hook_review_summary}}"
-        pr_created      = "{{hook_pr_created}}"
+
+      // Extension point: a repo's hook-after-pr workflow runs once the PR is open and
+      // iterated (and merged, when auto_merge is set). Skipped when no layer has one.
+      // The hook receives the caller values hook-context exports (pipeline/README.md, Hooks).
+      script hook-context {
+        run = ".conductor/scripts/hook-context.sh"
+        env = {
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+          PR_NUMBER      = "{{pr_number}}"
+          PR_URL         = "{{pr_url}}"
+        }
+      }
+      call workflow hook-after-pr {
+        optional = true
+        inputs {
+          pr_number       = "{{hook_pr_number}}"
+          pr_url          = "{{hook_pr_url}}"
+          head_sha        = "{{hook_head_sha}}"
+          verify_result   = "{{hook_verify_result}}"
+          verify_failures = "{{hook_verify_failures}}"
+          verify_runs     = "{{hook_verify_runs}}"
+          review_verdict  = "{{hook_review_verdict}}"
+          review_rounds   = "{{hook_review_rounds}}"
+          review_blocking = "{{hook_review_blocking}}"
+          review_summary  = "{{hook_review_summary}}"
+          pr_created      = "{{hook_pr_created}}"
+        }
       }
     }
   }

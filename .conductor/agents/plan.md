@@ -40,3 +40,18 @@ Resolve the absolute path with `git rev-parse --absolute-git-dir` (the file is `
 Do **not** include build, test, lint or format commands (the Developer context's *Commands not to run* lists this repo's) in `PLAN.md` (no "definition of done", no "verification" section, no "finally run X" trailing notes). Verification runs automatically as a separate `verify` step after `implement` commits. Including such commands in the plan causes the implement agent to dutifully execute them, which fills its context with build output and defeats the implement → verify split.
 
 If verification approach matters for the plan (e.g. "this change requires running the full E2E suite, not just unit tests"), describe it as a note for verify to consider, not as a command for implement to run.
+
+## Already fixed
+
+Before planning, check whether the base branch (the worktree's HEAD, branched from the run's base branch) already meets the ticket. An issue can be filed for something a later commit already fixed, for example a review finding the same PR addressed afterwards.
+
+Only when **every** acceptance item is already met:
+
+- set `already_fixed` to the evidence: for each acceptance item, where the code already meets it (`file:line`) and how. It is posted on the issue as written, so make it self-contained markdown (a bullet per item) with no local paths;
+- set `fixed_by` to the commit that made the change, found with `git log` or `git blame` (short SHA, plus its subject or PR number when you know it);
+- leave `tasks` and `decisions` empty, and say in `summary` that the ticket is already fixed and by what;
+- still write a short `PLAN.md` holding the same evidence.
+
+The run then skips implement and everything after it, comments the evidence on the issue and ends with "No change needed". Closing the issue stays with a person.
+
+When only part of the ticket is done, don't set `already_fixed`: plan the remaining work as usual and note in the plan what is already in place.
