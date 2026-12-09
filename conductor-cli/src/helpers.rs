@@ -12,6 +12,54 @@ pub(crate) fn looks_like_ulid(s: &str) -> bool {
     s.len() == 26 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// A PR number from a bare number (`"123"`), a GitHub PR URL or `owner/repo#N`.
+/// The CLI's `--pr` and MCP's `pr` argument both parse through here.
+fn parse_pr_number(s: &str) -> Option<i64> {
+    s.trim()
+        .parse::<i64>()
+        .ok()
+        .or_else(|| conductor_core::github::parse_pr_number_from_url(s))
+        .or_else(|| {
+            conductor_core::workflow_ephemeral::parse_pr_ref(s)
+                .ok()
+                .and_then(|p| i64::try_from(p.number).ok())
+        })
+}
+
+/// `parse_pr_number` with the one error message both surfaces show for a bad value.
+pub(crate) fn parse_pr_arg(s: &str) -> Result<i64, String> {
+    parse_pr_number(s).ok_or_else(|| {
+        format!(
+            "Invalid PR value '{s}': expected a PR number (e.g. \"123\"), \
+             URL (e.g. \"https://github.com/owner/repo/pull/123\") or owner/repo#N"
+        )
+    })
+}
+
+/// The registered worktree of PR `pr_number` in `repo`: the PR's head branch
+/// (from `gh`) looked up among the repo's worktrees. `workflow run <repo> --pr N`
+/// and MCP's `conductor_run_workflow` both resolve a PR here, so they agree.
+/// `create_hint` names how to create the missing worktree in the error.
+pub(crate) fn resolve_pr_worktree(
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+    repo: &conductor_core::repo::Repo,
+    pr_number: i64,
+    create_hint: &str,
+) -> anyhow::Result<conductor_core::worktree::Worktree> {
+    let branch = conductor_core::github::get_pr_head_branch(&repo.remote_url, pr_number)?;
+    match conductor_core::worktree::WorktreeManager::new(conn, config)
+        .get_by_branch(&repo.id, &branch)
+    {
+        Ok(wt) => Ok(wt),
+        Err(ConductorError::WorktreeNotFound { .. }) => Err(anyhow::anyhow!(
+            "PR #{pr_number} (branch: {branch}) has no local worktree. \
+             Create one with {create_hint} first."
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) fn check_prerequisites() {
     let mut missing = Vec::new();
     if Command::new("gh").arg("--version").output().is_err() {
@@ -234,8 +282,27 @@ pub(crate) fn sync_repo(
 #[cfg(test)]
 mod tests {
     use super::{
-        join_prompt_writer, read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
+        join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file, truncate_str,
+        write_prompt_to_stdin,
     };
+
+    #[test]
+    fn parse_pr_arg_accepts_number_url_and_owner_repo_ref() {
+        assert_eq!(parse_pr_arg("123"), Ok(123));
+        assert_eq!(parse_pr_arg(" 123 "), Ok(123));
+        assert_eq!(
+            parse_pr_arg("https://github.com/owner/repo/pull/77"),
+            Ok(77)
+        );
+        assert_eq!(parse_pr_arg("owner/repo#45"), Ok(45));
+    }
+
+    #[test]
+    fn parse_pr_arg_rejects_invalid_value_with_one_message() {
+        let err = parse_pr_arg("abc").unwrap_err();
+        assert!(err.contains("'abc'"), "{err}");
+        assert!(err.contains("owner/repo#N"), "{err}");
+    }
 
     #[cfg(unix)]
     #[test]

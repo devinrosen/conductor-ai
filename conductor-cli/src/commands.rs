@@ -389,7 +389,7 @@ pub enum WorkflowCommands {
     },
     /// Run a workflow
     #[command(
-        after_help = "Examples:\n  conductor workflow run ticket-to-pr my-repo my-worktree\n  conductor workflow run ticket-to-pr my-repo my-worktree --input key=value\n  conductor workflow run draft-release-notes --pr https://github.com/org/repo/pull/42\n  conductor workflow run publish-docs --pr org/repo#42 --input force=true\n  conductor workflow run draft-release-notes --repo my-repo\n  conductor workflow run workflow-postmortem --workflow-run 01ABC123\n  conductor workflow run ticket-to-pr --ticket 01KKFYDVE7F0X5KPR9Q7CX6SJ3"
+        after_help = "Examples:\n  conductor workflow run ticket-to-pr my-repo my-worktree\n  conductor workflow run ticket-to-pr my-repo my-worktree --input key=value\n  conductor workflow run draft-release-notes --pr https://github.com/org/repo/pull/42\n  conductor workflow run publish-docs --pr org/repo#42 --input force=true\n  conductor workflow run draft-release-notes --repo my-repo\n  conductor workflow run workflow-postmortem --workflow-run 01ABC123\n  conductor workflow run ticket-to-pr --ticket 01KKFYDVE7F0X5KPR9Q7CX6SJ3\n  conductor workflow run review-pr my-repo --pr 42 --background\n  conductor workflow run ticket-to-pr my-repo my-worktree --wait --json\n\n--wait prints the run ID on its first line (`run_id: <id>`, or `{\"run_id\":\"<id>\"}` with\n--json), then waits like `conductor workflow wait <id>` and exits with its code: 0 completed,\n1 failed or cancelled, 2 timeout, 3 stalled, 4 waiting at a gate. A usage admission refusal\nexits 71 before any run exists; any other failure before the run ID line exits 1.\nInterrupting --wait leaves the run going."
     )]
     Run {
         /// Workflow name (must match a .conductor/workflows/<name>.wf file)
@@ -400,8 +400,10 @@ pub enum WorkflowCommands {
         /// Worktree slug, branch or path (required unless --pr, --repo, --workflow-run, or --ticket is used)
         #[arg(required_unless_present_any = &["pr", "repo_flag", "workflow_run", "ticket"])]
         worktree: Option<String>,
-        /// Run the workflow against a GitHub PR URL or reference (e.g. https://github.com/owner/repo/pull/123)
-        #[arg(long, conflicts_with_all = &["repo", "worktree", "repo_flag", "workflow_run", "ticket"])]
+        /// Run the workflow against a GitHub PR URL or `owner/repo#N` (e.g.
+        /// https://github.com/owner/repo/pull/123); with a registered repo given first, also a
+        /// bare number, which runs on the PR's linked worktree
+        #[arg(long, conflicts_with_all = &["worktree", "repo_flag", "workflow_run", "ticket"])]
         pr: Option<String>,
         /// Run a repo-targeted workflow without a worktree (conflicts with positional repo/worktree and --pr)
         #[arg(long = "repo", conflicts_with_all = &["repo", "worktree", "pr", "workflow_run", "ticket"])]
@@ -430,6 +432,24 @@ pub enum WorkflowCommands {
         /// Run the workflow in the background: print the run ID and exit immediately
         #[arg(long)]
         background: bool,
+        /// Start the run in the background, print its ID, then wait on it like
+        /// `conductor workflow wait` (same output and exit codes; 71 when usage admission refuses)
+        #[arg(long, conflicts_with = "background")]
+        wait: bool,
+        /// With --wait: give up after this many seconds (default: wait until finished or stalled)
+        #[arg(long, requires = "wait")]
+        timeout: Option<u64>,
+        /// With --wait: report a stall when a non-terminal run shows no lease or step activity
+        /// for this many seconds (default: 2x the engine lease TTL)
+        #[arg(long, requires = "wait")]
+        stall_after: Option<u64>,
+        /// With --wait: keep waiting while a gate waits for a person, instead of returning with
+        /// exit code 4
+        #[arg(long, requires = "wait")]
+        through_gates: bool,
+        /// With --wait: print the run ID line and the summary as JSON
+        #[arg(long, requires = "wait")]
+        json: bool,
         /// Internal: set on the process `--background` starts; the fd to write the run ID to
         #[arg(long, hide = true, conflicts_with = "background")]
         background_notify_fd: Option<i32>,
