@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# review-stop.sh — stop iterate-pr at the human_review gate on a repeated finding or at the
+# review-stop.sh — stop iterate-pr at the human_approval gate on a repeated finding or at the
 # round cap (#3721).
 #
 # Runs as iterate-pr's `review-stop` step, after each cycle's review (a reused review or

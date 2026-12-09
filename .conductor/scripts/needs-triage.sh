@@ -5,7 +5,7 @@
 # review-aggregator has blocking findings, or the latest fetch-change-requests
 # found change request candidates. Emits the needs_triage marker when either holds.
 #
-# Review stop (#3721): when this cycle's review-stop step stopped at the human_review gate
+# Review stop (#3721): when this cycle's review-stop step stopped at the human_approval gate
 # (the latest review-stop entry carries stop_for_review), the gate's feedback decides:
 #   - approved without feedback: no triage, so nothing is pushed and the loop ends;
 #   - approved with feedback: triage runs, and the feedback is exported as
@@ -16,7 +16,7 @@
 #
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array.
-#   GATE_FEEDBACK   the human_review gate's feedback ({{human_review.feedback}}); a
+#   GATE_FEEDBACK   the human_approval gate's feedback ({{human_approval.feedback}}); a
 #                   placeholder the engine left literal counts as empty.
 set -uo pipefail
 

@@ -64,7 +64,7 @@ This feedback is authoritative and overrides the hard rules above:
 
 - Classify each blocking finding as the feedback says. A finding it dismisses or accepts as is becomes `pushback`, and its pushback comment cites the gate feedback as the evidence. This is the one case where a Security finding may be pushed back on, and where the pushback-count check in 2b does not apply.
 - A finding it asks you to fix becomes `address`. A finding it doesn't mention is triaged as usual.
-- Anything it asks for beyond the findings becomes one `address` entry with `source: "change-request"`, `reviewer: "Gate feedback (human_review)"`, `author: "human_review"`, `message` set to the feedback verbatim, `file` `""`, `line` 0, a one-line `reason`, and no `comment_id`.
+- Anything it asks for beyond the findings becomes one `address` entry with `source: "change-request"`, `reviewer: "Gate feedback (human_approval)"`, `author: "human_approval"`, `message` set to the feedback verbatim, `file` `""`, `line` 0, a one-line `reason`, and no `comment_id`.
 {{/if}}
 
 ### Halting on missing data

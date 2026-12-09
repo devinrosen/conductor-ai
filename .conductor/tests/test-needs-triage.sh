@@ -57,7 +57,7 @@ assert_marker needs_triage
 assert_jq '.review_gate_feedback == ""'
 
 case_begin "a literal placeholder counts as no feedback"
-run_needs "$( { fcr_entry 0; agg_entry true; stop_entry true; } | arr)" '{{human_review.feedback}}'
+run_needs "$( { fcr_entry 0; agg_entry true; stop_entry true; } | arr)" '{{human_approval.feedback}}'
 assert_no_markers
 assert_jq '.review_gate_feedback == ""'
 

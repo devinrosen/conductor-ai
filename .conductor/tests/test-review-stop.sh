@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# review-stop.sh: iterate-pr stops at the human_review gate on a repeated finding or at the
+# review-stop.sh: iterate-pr stops at the human_approval gate on a repeated finding or at the
 # round cap (#3721).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"

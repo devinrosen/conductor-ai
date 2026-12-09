@@ -441,7 +441,7 @@ The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`.
 
 **Review stop (#3721).** After each cycle's review and before triage, `iterate-pr`'s
 `review-stop` step (`review-stop.sh`, pure: it reads only the run's contexts) stops at the
-`human_review` gate instead of starting another round in two cases. **A repeat:** a blocking
+`human_approval` gate (the pushback gate keeps `human_review`, so their names and feedback stay apart) instead of starting another round in two cases. **A repeat:** a blocking
 finding matches one that an earlier round's triage pushed back on, asked to clarify or addressed:
 the same reviewer (its `reviewer` or `also_raised_by`), the same file, and a line within 10 of the
 earlier one (or either line is 0), or any line when the aggregator carried it (`carried_from`).
