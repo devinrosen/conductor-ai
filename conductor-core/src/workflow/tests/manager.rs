@@ -5045,15 +5045,15 @@ fn test_reap_finalization_orphan_mid_body_flagged_for_resume() {
 const SLEPT_LEASE: &str = "datetime('now', '-570 seconds')";
 
 fn just_woke() -> crate::workflow::manager::lease::ExpiredLeases {
-    crate::workflow::manager::lease::ExpiredLeases::for_awake(Some(
-        std::time::Duration::from_secs(1),
-    ))
+    crate::workflow::manager::lease::ExpiredLeases::for_awake(Some(std::time::Duration::from_secs(
+        1,
+    )))
 }
 
 fn long_awake() -> crate::workflow::manager::lease::ExpiredLeases {
-    crate::workflow::manager::lease::ExpiredLeases::for_awake(Some(
-        std::time::Duration::from_secs(60),
-    ))
+    crate::workflow::manager::lease::ExpiredLeases::for_awake(Some(std::time::Duration::from_secs(
+        60,
+    )))
 }
 
 #[test]
@@ -5072,7 +5072,10 @@ fn test_reap_orphaned_workflow_runs_defers_stale_lease_right_after_wake() {
     set_lease(&conn, run_id, SLEPT_LEASE);
 
     let reaped = reap_orphaned_workflow_runs_gated(&conn, just_woke()).unwrap();
-    assert_eq!(reaped, 0, "a lease stale only from sleep must not be reaped");
+    assert_eq!(
+        reaped, 0,
+        "a lease stale only from sleep must not be reaped"
+    );
     assert_eq!(get_run_status(&conn, run_id), "waiting");
     assert_eq!(get_step_status(&conn, &step_id), "waiting");
 
@@ -5133,7 +5136,11 @@ fn test_claim_expired_lease_runs_claims_null_lease_right_after_wake() {
     insert_running_root_run(&conn, "never-leased");
 
     let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), just_woke()).unwrap();
-    assert_eq!(claimed.len(), 1, "a run that never held a lease stays eligible");
+    assert_eq!(
+        claimed.len(),
+        1,
+        "a run that never held a lease stays eligible"
+    );
 }
 
 #[test]
@@ -5151,7 +5158,10 @@ fn test_reap_finalization_defers_stale_lease_right_after_wake() {
     set_lease(&conn, "woke-final", SLEPT_LEASE);
 
     let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
-    assert_eq!(reaped, 0, "a lease stale only from sleep must not be flagged");
+    assert_eq!(
+        reaped, 0,
+        "a lease stale only from sleep must not be flagged"
+    );
     assert_eq!(get_run_status(&conn, "woke-final"), "running");
 
     let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
@@ -5199,7 +5209,10 @@ fn test_reap_stale_defers_stale_lease_right_after_wake() {
     set_lease(&conn, "woke-stale", SLEPT_LEASE);
 
     let reaped = reap_stale_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
-    assert!(reaped.is_empty(), "a lease stale only from sleep must not be reaped");
+    assert!(
+        reaped.is_empty(),
+        "a lease stale only from sleep must not be reaped"
+    );
     assert_eq!(get_run_status(&conn, "woke-stale"), "running");
 
     let reaped = reap_stale_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
@@ -5224,6 +5237,9 @@ fn test_reap_stale_skips_run_with_fresh_lease() {
     set_lease(&conn, "live-stale", "datetime('now', '+30 seconds')");
 
     let reaped = reap_stale_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
-    assert!(reaped.is_empty(), "a run whose engine holds its lease is alive");
+    assert!(
+        reaped.is_empty(),
+        "a run whose engine holds its lease is alive"
+    );
     assert_eq!(get_run_status(&conn, "live-stale"), "running");
 }

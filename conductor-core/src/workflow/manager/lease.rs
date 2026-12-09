@@ -92,7 +92,8 @@ impl ExpiredLeases {
 
     /// [`Self::sql`] with `lease_until` qualified by the table alias `alias`.
     pub(crate) fn sql_for(self, alias: &str) -> String {
-        self.sql().replace("lease_until", &format!("{alias}.lease_until"))
+        self.sql()
+            .replace("lease_until", &format!("{alias}.lease_until"))
     }
 }
 
@@ -133,7 +134,9 @@ mod tests {
     #[test]
     fn deferred_sql_matches_only_null_leases() {
         assert_eq!(ExpiredLeases::Deferred.sql(), "(lease_until IS NULL)");
-        assert!(ExpiredLeases::Trusted.sql().contains("datetime(lease_until)"));
+        assert!(ExpiredLeases::Trusted
+            .sql()
+            .contains("datetime(lease_until)"));
     }
 
     #[test]
@@ -143,6 +146,9 @@ mod tests {
             s,
             "(wr.lease_until IS NULL OR datetime(wr.lease_until) <= datetime('now'))"
         );
-        assert_eq!(ExpiredLeases::Deferred.sql_for("wr"), "(wr.lease_until IS NULL)");
+        assert_eq!(
+            ExpiredLeases::Deferred.sql_for("wr"),
+            "(wr.lease_until IS NULL)"
+        );
     }
 }

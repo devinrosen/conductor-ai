@@ -883,7 +883,10 @@ mod tests {
         let reaped = mgr
             .reap_workflow_runs_with_dead_parent_gated(just_woke)
             .unwrap();
-        assert_eq!(reaped, 0, "a lease stale only from sleep must not be reaped");
+        assert_eq!(
+            reaped, 0,
+            "a lease stale only from sleep must not be reaped"
+        );
         assert_eq!(wf_run_status(&conn, &wf_run_id), "running");
 
         // The engine's refresh thread renews the lease.
@@ -893,7 +896,9 @@ mod tests {
         )
         .unwrap();
         let awake = ExpiredLeases::for_awake(Some(Duration::from_secs(60)));
-        let reaped = mgr.reap_workflow_runs_with_dead_parent_gated(awake).unwrap();
+        let reaped = mgr
+            .reap_workflow_runs_with_dead_parent_gated(awake)
+            .unwrap();
         assert_eq!(reaped, 0, "a renewed lease must not be reaped");
         assert_eq!(wf_run_status(&conn, &wf_run_id), "running");
     }
@@ -915,7 +920,9 @@ mod tests {
         .unwrap();
 
         let awake = ExpiredLeases::for_awake(Some(Duration::from_secs(60)));
-        let reaped = mgr.reap_workflow_runs_with_dead_parent_gated(awake).unwrap();
+        let reaped = mgr
+            .reap_workflow_runs_with_dead_parent_gated(awake)
+            .unwrap();
         assert_eq!(reaped, 1);
         assert_eq!(wf_run_status(&conn, &wf_run_id), "failed");
     }
