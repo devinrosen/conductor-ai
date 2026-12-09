@@ -85,14 +85,15 @@ skip_line="==> cargo-target is in use by a cargo build; skipping prune"
 
 # Take the lock, then re-run this script under it. perl holds the flock and waits for the
 # child (system, not exec: exec would close the lock's fd), so the lock covers the whole
-# deletion. Exit 75 means a cargo build holds the lock.
+# deletion. Exit 75 means a cargo build holds the lock; 76 means the lock file can't be opened
+# (perl has already said why), which skips the prune with a non-zero exit.
 if [ "$locked_run" -eq 0 ]; then
   args=(--locked-run --days "$days" --target-dir "$target_dir")
   [ "$dry_run" -eq 0 ] || args+=(--dry-run)
   if command -v perl >/dev/null 2>&1; then
     perl -MFcntl=:flock -e '
       my $lock = shift;
-      open(my $fh, ">>", $lock) or exit 0;
+      open(my $fh, ">>", $lock) or do { print STDERR "warning: cannot open $lock: $!; skipping prune\n"; exit 76 };
       flock($fh, LOCK_EX | LOCK_NB) or exit 75;
       my $rc = system(@ARGV);
       exit($rc == -1 ? 1 : ($rc & 127) ? 1 : $rc >> 8);
@@ -136,11 +137,18 @@ hash_of() {
 }
 
 # Every hashed top-level entry.
-find "${dirs[@]}" -mindepth 1 -maxdepth 1 -print | hash_of | sort -u > "$work/entries"
+scan_failed() {
+  echo "error: could not scan $shown_dir ($1); skipping prune, nothing was deleted" >&2
+  exit 1
+}
+find "${dirs[@]}" -mindepth 1 -maxdepth 1 -print | hash_of | sort -u > "$work/entries" ||
+  scan_failed "listing entries"
 # Hashes with any path changed in the last N days, at any depth.
-find "${dirs[@]}" -mindepth 1 -mtime -"$days" -print | hash_of | cut -f1 | sort -u > "$work/recent"
+find "${dirs[@]}" -mindepth 1 -mtime -"$days" -print | hash_of | cut -f1 | sort -u > "$work/recent" ||
+  scan_failed "finding recently used builds"
 # Entries whose hash isn't recent.
-awk -F'\t' 'NR == FNR { r[$1] = 1; next } !($1 in r) { print $2 }' "$work/recent" "$work/entries" > "$work/doomed"
+awk -F'\t' 'NR == FNR { r[$1] = 1; next } !($1 in r) { print $2 }' "$work/recent" "$work/entries" > "$work/doomed" ||
+  scan_failed "choosing entries to delete"
 
 count=$(wc -l < "$work/doomed" | tr -d ' ')
 if [ "$count" -eq 0 ]; then
@@ -172,7 +180,18 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-if ! tr '\n' '\0' < "$work/doomed" | xargs -0 rm -rf; then
-  echo "warning: some cargo-target entries could not be removed" >&2
+if ! tr '\n' '\0' < "$work/doomed" | xargs -0 rm -rf 2> "$work/rm.err"; then
+  remaining=0
+  while IFS= read -r entry; do
+    if [ -e "$entry" ]; then
+      remaining=$((remaining + 1))
+      [ "$remaining" -gt 5 ] || echo "warning: could not remove $shown_dir/$entry" >&2
+    fi
+  done < "$work/doomed"
+  [ -s "$work/rm.err" ] && head -n 5 "$work/rm.err" >&2
+  echo "warning: $remaining of $count cargo-target entries could not be removed from $shown_dir" >&2
+  count=$((count - remaining))
+  echo "==> Pruned only $count build artifacts older than $days days from $shown_dir (freed up to $freed): $names"
+  exit 1
 fi
 echo "==> Pruned $count build artifacts older than $days days from $shown_dir (freed $freed): $names"
