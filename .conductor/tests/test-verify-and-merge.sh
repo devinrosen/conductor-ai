@@ -1229,6 +1229,8 @@ case_begin "squash-merge: the worktree is removed after the merge and the issues
 new_case
 echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
 echo "$repo" > "$stub/rm_on_merge"
+# The stubs after the merge start in the deleted cwd, so bash's getcwd fallback scans its
+# parent; that is TEST_TMP now, small, not the shared temp dir with every leftover (#3687).
 run_merge CLOSE_POLL_LIMIT=12
 scratch_cwd=$(scratch_dir)
 cd "$scratch_cwd" || die "cd failed"

@@ -28,7 +28,7 @@ new_workspace() {
 
 run_bump() {
   local errf
-  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(bash "$BUMP" "$@" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")
