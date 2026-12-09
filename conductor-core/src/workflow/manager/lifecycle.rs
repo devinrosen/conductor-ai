@@ -162,12 +162,16 @@ pub fn set_workflow_run_pipeline(
     Ok(())
 }
 
-/// Record a base a run adopted after it started (#3618), only if the row has none yet.
-/// Returns whether it wrote the row.
-pub fn record_late_workflow_run_pipeline(
+/// Record a base a run moved to after it started: the first pin of a run that had none
+/// (#3618, `expected = None`) or a newer pin its worktree set (#3663, `expected` = the base
+/// the run used until now). Writes only while the row still records `expected`, so a
+/// concurrent follower (a child in the same worktree) is never overwritten blindly. Returns
+/// whether it wrote the row.
+pub fn record_followed_workflow_run_pipeline(
     conn: &Connection,
     run_id: &str,
     pipeline: &crate::pipeline::RunPipeline,
+    expected: Option<&str>,
 ) -> Result<bool> {
     let (Some(version), Some(sha)) = (pipeline.base_version(), pipeline.base_sha256()) else {
         return Ok(false);
@@ -178,8 +182,14 @@ pub fn record_late_workflow_run_pipeline(
     let n = conn.execute(
         "UPDATE workflow_runs SET pipeline_base_version = :version, \
          pipeline_base_sha256 = :sha, pipeline_overrides = :overrides \
-         WHERE id = :id AND pipeline_base_version IS NULL",
-        named_params![":version": version, ":sha": sha, ":overrides": overrides, ":id": run_id],
+         WHERE id = :id AND pipeline_base_version IS :expected",
+        named_params![
+            ":version": version,
+            ":sha": sha,
+            ":overrides": overrides,
+            ":id": run_id,
+            ":expected": expected,
+        ],
     )?;
     Ok(n > 0)
 }
