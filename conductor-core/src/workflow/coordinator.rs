@@ -302,10 +302,12 @@ fn resolve_run_ticket(
             from_input: false,
         }));
     }
-    Ok(resolve_ticket_input(conn, repo, inputs, lenient)?.map(|ticket| RunTicket {
-        ticket,
-        from_input: true,
-    }))
+    Ok(
+        resolve_ticket_input(conn, repo, inputs, lenient)?.map(|ticket| RunTicket {
+            ticket,
+            from_input: true,
+        }),
+    )
 }
 
 /// Resolve a non-empty `ticket_id` input in `repo` (a ticket ULID, an issue number, `#N`
