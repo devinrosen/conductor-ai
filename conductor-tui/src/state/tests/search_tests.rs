@@ -249,10 +249,10 @@ fn repo_worktrees_search_filters_and_clamps() {
     assert_eq!(state.detail_worktrees.len(), 3);
     state.detail_wt_index = 2;
 
-    state.search_mut(SearchPane::RepoWorktrees).query = "FEAT".to_string();
+    state.search_mut(SearchPane::RepoWorktrees).query = "FIX-C".to_string();
     state.on_search_changed(SearchPane::RepoWorktrees);
     assert_eq!(state.detail_worktrees.len(), 1);
-    assert_eq!(state.detail_worktrees[0].slug, "feat-b");
+    assert_eq!(state.detail_worktrees[0].slug, "fix-c");
     assert_eq!(state.detail_wt_tree_positions.len(), 1);
     assert_eq!(state.detail_wt_index, 0);
 }

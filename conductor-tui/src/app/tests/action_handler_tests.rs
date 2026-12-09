@@ -1203,6 +1203,7 @@ fn selected_pr_url_with_pr() {
         review_decision: None,
         ci_status: "success".into(),
     }];
+    app.state.rebuild_filtered_prs();
     app.state.detail_pr_index = 0;
     assert_eq!(
         app.selected_pr_url(),
