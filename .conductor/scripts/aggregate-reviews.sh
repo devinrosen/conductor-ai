@@ -12,7 +12,8 @@
 #   adds in its hook-reviewers workflow counts without editing this script. The `reviewers`
 #   table (lib-reviewers.sh) only gives known reviewers a display name and labels; an unknown one gets a
 #   name derived from its step name and the `enhancement` label. A reviewer blocks
-#   when it has the has_review_issues marker or any critical/warning finding.
+#   when it has the has_review_issues marker or any critical/warning finding (warnings
+#   only under the default `[review] warnings_block`, see below).
 #   A reviewer whose output can't be parsed or has no boolean `approved` (the
 #   review-findings schema), or that doesn't approve but lists
 #   no finding, gets a blocking finding saying so: malformed output is never
@@ -55,9 +56,16 @@
 #   synthetic findings never merge.
 # - Off-diff findings are deduplicated by (file, line), keeping the higher
 #   severity, and labelled by reviewer (plus `bug` for critical).
+# - `[review] warnings_block` (lib-review-delivery.sh's review_setting, default true, #3722):
+#   with false, after the merge above, every blocking finding of warning severity moves to
+#   nonblocking_warnings, labelled by its reviewer, and doesn't block: the review approves
+#   when only warnings remain. A merged group with a critical member is critical and still
+#   blocks; a warning several reviewers raised stays a warning. The synthetic findings for a
+#   reviewer that returned no parseable output or did not approve but listed no finding always
+#   block. With true (or an invalid value), nonblocking_warnings is [] and nothing changes.
 #
 # Emits the review-aggregator schema fields (reviewed_by, blocking_findings,
-# answered_findings, decided_findings, off_diff_findings, overall_approved, summary) and, since a
+# answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, overall_approved, summary) and, since a
 # script step can't derive schema markers, the markers themselves: approved,
 # has_review_issues, has_blocking_findings, has_warnings.
 set -euo pipefail
@@ -67,6 +75,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-reviewers.sh
 source "$(lib_path lib-reviewers.sh)"
+# shellcheck source=lib-review-delivery.sh
+source "$(lib_path lib-review-delivery.sh)"
 
 emit_error() {
   # Fails closed: an aggregation error must not read as approval.
@@ -77,7 +87,8 @@ emit_error() {
     reviewed_by: "",
     blocking_findings: [{reviewer: "Aggregator", file: "", line: 0, severity: "warning",
       message: ("The review could not be aggregated: " + $msg)}],
-    answered_findings: [], decided_findings: [], off_diff_findings: [], overall_approved: false,
+    answered_findings: [], decided_findings: [], off_diff_findings: [], nonblocking_warnings: [],
+    overall_approved: false,
     summary: ("Review aggregation failed: " + $msg)
   }' | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
   exit 1
@@ -88,7 +99,10 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
   emit_error "PRIOR_CONTEXTS is empty or not a JSON array"
 fi
 
-if ! result=$(jq -c "$(reviewers_jq)"'
+# Whether warning findings block (#3722). An invalid value warns and keeps the default (true).
+WARNINGS_BLOCK=$(review_setting warnings_block true)
+
+if ! result=$(jq -c --argjson warnings_block "${WARNINGS_BLOCK}" "$(reviewers_jq)"'
   def sev_rank: if . == "critical" then 2 elif . == "warning" then 1 else 0 end;
   # Code identifiers in a suggestion: tokens with _, :: or a camelCase boundary, plus the last
   # segment of a :: path. English words are dropped.
@@ -161,7 +175,7 @@ if ! result=$(jq -c "$(reviewers_jq)"'
   # Findings that block, per reviewer.
   | [ $revs[] | . as $v
       | if $v.out == null then
-          [{reviewer: $v.name, file: "", line: 0, severity: "warning",
+          [{reviewer: $v.name, file: "", line: 0, severity: "warning", _always_block: true,
             message: ("The " + $v.name + " reviewer returned no parseable output, so its review could not be read. Re-run the review.")}]
         else
           ( [ ($v.out.findings // [])[]? | objects
@@ -172,7 +186,7 @@ if ! result=$(jq -c "$(reviewers_jq)"'
                  _symbols: ((.suggestion // "") | tostring | code_symbols),
                  message: ((.message // "") + (if (.suggestion // "") != "" then " Suggested fix: " + .suggestion else "" end))} ] ) as $f
           | if ($f | length) == 0 and ($v.marker_blocks or ($v.out.approved == false)) then
-              [{reviewer: $v.name, file: "", line: 0, severity: "warning",
+              [{reviewer: $v.name, file: "", line: 0, severity: "warning", _always_block: true,
                 message: ("The " + $v.name + " reviewer did not approve but listed no finding: " + (($v.out.summary // "") | tostring))}]
             else $f end
         end
@@ -271,8 +285,18 @@ if ! result=$(jq -c "$(reviewers_jq)"'
       | . + {message: (if (.message | startswith("Still open from the previous review")) then .message
                        else "Still open from the previous review (\(.carried_from)): neither fixed nor answered. " + .message end)} ] as $open
   | [ $prev_classified[] | select(.state == "answered") | del(.state) ] as $prev_answered
-  | ([ $marked[] | select(.answered | not) | del(.answered) ] + $open | merge_findings) as $blocking
-  | ([ $marked[] | select(.answered) | del(.answered, ._symbols) ] + $prev_answered) as $answered
+  | ([ $marked[] | select(.answered | not) | del(.answered) ] + $open | merge_findings) as $blocking_merged
+  # [review] warnings_block = false (#3722): warnings stop blocking, after the merge, so a group
+  # with a critical member is critical and blocks. Synthetic findings (_always_block) still block.
+  | (if $warnings_block then $blocking_merged
+     else [ $blocking_merged[] | select(.severity == "critical" or ._always_block == true) ] end
+     | map(del(._always_block))) as $blocking
+  | (if $warnings_block then []
+     else [ $blocking_merged[] | select(.severity != "critical" and ._always_block != true)
+            | del(._always_block) | . as $w
+            | . + {labels: (([ $revs[] | select(.name == $w.reviewer) | .labels ] | first) // ["enhancement"])} ]
+     end) as $nonblocking
+  | ([ $marked[] | select(.answered) | del(.answered, ._symbols, ._always_block) ] + $prev_answered) as $answered
   | ([ $prev_classified[] | select(.state == "fixed" or .state == "answered") ] | length) as $prev_settled
 
   # Off-diff findings: dedupe by (file, line), keep the higher severity.
@@ -296,10 +320,14 @@ if ! result=$(jq -c "$(reviewers_jq)"'
       answered_findings: $answered,
       decided_findings: $decided,
       off_diff_findings: $off_diff,
+      nonblocking_warnings: $nonblocking,
       overall_approved: $approved,
       summary: ((
         if ($revs | length) == 0 then "No reviewer output found."
-        elif $approved then "All reviewers approved."
+        elif $approved then
+          (if ($nonblocking | length) > 0
+           then "No blocking findings; \($nonblocking | length) warning(s) listed as not blocking ([review] warnings_block = false)."
+           else "All reviewers approved." end)
           + (if ($answered | length) > 0 then " \($answered | length) finding(s) were already answered on the PR." else "" end)
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
           + (if $prev_settled > 0 then " \($prev_settled) finding(s) from the previous review were fixed or answered." else "" end)
@@ -307,6 +335,7 @@ if ! result=$(jq -c "$(reviewers_jq)"'
           + (if ($answered | length) > 0 then " \($answered | length) already answered." else "" end)
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
           + (if ($open | length) > 0 then " \($open | length) finding(s) from the previous review are still open." else "" end)
+          + (if ($nonblocking | length) > 0 then " \($nonblocking | length) warning(s) not blocking." else "" end)
         end)
         + (if ($carried | length) > 0
            then " \($carried | length) reviewer(s) carried from the previous review (\(($sel.carried_head // "") | tostring | .[0:8]))."

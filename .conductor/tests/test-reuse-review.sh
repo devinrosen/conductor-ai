@@ -30,10 +30,11 @@ STUB
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
 
-# review_body — a conductor review body with the data payload submit-review writes.
+# review_body — a conductor review body with the data payload submit-review writes
+# (REVIEW_PAYLOAD_JSON, when set, replaces the default payload).
 review_body() {
   local payload
-  payload=$(jq -nc '{v: 1, overall_approved: true, blocking_findings: [], summary: "s", scope: "full", since: ""}')
+  payload=${REVIEW_PAYLOAD_JSON:-$(jq -nc '{v: 1, overall_approved: true, blocking_findings: [], summary: "s", scope: "full", since: ""}')}
   printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$payload")"
 }
 
@@ -104,6 +105,20 @@ new_case alice User MEMBER
 run_reuse
 assert_exit 0
 assert_marker approved
+
+case_begin "reuse-review: the payload's non-blocking warnings pass through (#3722)"
+REVIEW_PAYLOAD_JSON=$(jq -nc '{v: 1, overall_approved: true, blocking_findings: [], summary: "s", scope: "full", since: "",
+  nonblocking_warnings: [{reviewer: "Architecture", file: "a.rs", line: 3, severity: "warning", message: "m", labels: ["refactor"]}]}')
+new_case alice User MEMBER
+REVIEW_PAYLOAD_JSON=""
+run_reuse
+assert_exit 0
+assert_marker approved
+assert_jq '(.nonblocking_warnings | length) == 1 and .nonblocking_warnings[0].file == "a.rs"'
+new_case alice User MEMBER
+run_reuse
+assert_exit 0
+assert_jq '.nonblocking_warnings == []'
 
 case_begin "review-scope: a listed bot's review on HEAD is reused"
 new_case "$BOT" Bot NONE

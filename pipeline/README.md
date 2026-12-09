@@ -268,6 +268,41 @@ later, and the binary from the same release: older binaries refuse a `pipeline.t
 `[review]` table. Say how reviews are posted in your `developer-context.md` `### Reviews`
 section too, so `address-reviews` and `triage-reviews` read the right description.
 
+### Warnings that don't block
+
+`aggregate-reviews.sh` blocks the review on any critical or warning finding. A repo that would
+rather take warnings as follow-ups than spend a review round on each can turn that off (#3722):
+
+```toml
+# .conductor/pipeline.toml
+[review]
+warnings_block = false   # true (the default): warnings block, as before
+```
+
+With `warnings_block = false`:
+
+- after duplicate findings are merged, every finding of warning severity moves from
+  `blocking_findings` to a new `nonblocking_warnings` list, so the review approves (or reads All
+  Clear) when only warnings remain, and the iterate loops, which follow `has_blocking_findings`,
+  stop;
+- `submit-review.sh` lists them in a "Warnings (not blocking)" section and carries them in the
+  review data payload; unless `FILE_OFF_DIFF` is `false`, each is also filed as a follow-up issue
+  labelled `conductor-review-warning` (plus its reviewer's labels), titled from the message's first
+  sentence and deduplicated like off-diff findings, on the `(file:line)` title suffix, so a warning
+  whose line moves between rounds can be filed again; with `FILE_OFF_DIFF=false` they are listed
+  only;
+- `check-pr-ready.sh` accepts the review like any All Clear review.
+
+What still blocks: every critical finding, a merged group with a critical member, and the
+aggregator's own findings for a reviewer whose output couldn't be read or that didn't approve but
+listed no finding. A warning that several reviewers raise stays one warning, and doesn't block.
+
+The value must be a bare TOML bool. The scripts take `REVIEW_WARNINGS_BLOCK` from the environment
+first, then the worktree's `pipeline.toml`, then the repo's; any other value is a warning on
+stderr and keeps warnings blocking, and `pipeline drift` and `workflow validate` refuse it. The
+setting needs base 0.27.4 or later and the binary from the same release: older binaries refuse the
+unknown `[review]` key.
+
 ### The self-review notice in an overriding `submit-review.sh`
 
 A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list, including

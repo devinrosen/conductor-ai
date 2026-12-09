@@ -14,6 +14,9 @@ source "$(dirname "$0")/lib.sh"
 #   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (default [])
 #   comment_body  written: the body of `gh pr comment`, which prints an #issuecomment-7001 URL
 #   order         written: "comment" per `gh pr comment`, "minimize ID" per minimizeComment
+#   issues.json   the open issues `gh issue list` prints (default [])
+#   titles        written: the --title of each `gh issue create`
+#   labels_applied written: the --label values of each `gh issue create`
 # Any call it doesn't know fails loudly, so a test can't reach the network.
 write_stub() { # DIR
   mkdir -p "$1/bin"
@@ -47,9 +50,13 @@ case "$1 $2" in
     echo comment >> "$d/order"
     echo "https://github.com/o/r/pull/7#issuecomment-7001"; exit 0 ;;
   "label create") echo "$3" >> "$d/labels_created"; exit 0 ;;
-  "issue list") echo '[]'; exit 0 ;;
+  "issue list") if [ -f "$d/issues.json" ]; then cat "$d/issues.json"; else echo '[]'; fi; exit 0 ;;
   "issue create")
-    while [ $# -gt 0 ]; do [ "$1" = "--label" ] && echo "$2" >> "$d/labels_applied"; shift; done
+    while [ $# -gt 0 ]; do
+      [ "$1" = "--label" ] && echo "$2" >> "$d/labels_applied"
+      [ "$1" = "--title" ] && echo "$2" >> "$d/titles"
+      shift
+    done
     echo "https://github.com/o/r/issues/900"; exit 0 ;;
   "issue view") exit 0 ;;
   "issue edit") exit 0 ;;
@@ -705,5 +712,77 @@ run_submit DRY_RUN=true PRIOR_OUTPUT='{"overall_approved":true,"reviewed_by":"Pe
 assert_exit 0
 assert_stdout_contains 'carried_reviewers:'
 assert_stdout_contains '["Architecture"]'
+
+
+# --- non-blocking warnings, [review] warnings_block = false (#3722) ----------
+NB_WARN='{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Architecture","message":"The helper is duplicated. It also lacks a test. Suggested fix: reuse it.","labels":["refactor"],"also_raised_by":["DRY Abstraction"]}'
+NB_APPROVED=$(jq -nc --argjson w "$NB_WARN" '{overall_approved: true, reviewed_by: "Architecture, DRY Abstraction", summary: "s",
+  blocking_findings: [], off_diff_findings: [], nonblocking_warnings: [$w]}')
+
+case_begin "non-blocking warnings only, FILE_OFF_DIFF=false: approved, listed, not filed, in the payload"
+new_case
+run_submit PRIOR_OUTPUT="$NB_APPROVED" REVIEW_SKIPPED_REVIEWERS=false
+assert_exit 0
+assert_eq "--approve" "$(tail -1 "$stub/posted")" "approved with only non-blocking warnings"
+body=$(last_body)
+case "$body" in *"## Conductor Review Swarm — All Clear"*) ;; *) fail "no All Clear heading: $body" ;; esac
+case "$body" in *"### Warnings (not blocking) (1)"*"- **warning** \`src/a.txt:1\` (Architecture) — The helper is duplicated."*"(also raised by DRY Abstraction)"*) ;; *) fail "no warnings section: $body" ;; esac
+case "$body" in *"### Blocking findings"*) fail "a blocking section for non-blocking warnings: $body" ;; esac
+[ -f "$stub/titles" ] && fail "an issue was filed with FILE_OFF_DIFF=false: $(cat "$stub/titles")"
+assert_stdout_contains "listing 1 non-blocking warning(s)"
+payload=$(printf '%s' "$body" | sed -n 's/.*conductor-review-data:v1 \([A-Za-z0-9+\/=]*\) -->.*/\1/p' | base64 -d 2>/dev/null)
+assert_eq "true" "$(printf '%s' "$payload" | jq '.overall_approved' 2>/dev/null)" "approved in the payload"
+assert_eq '["src/a.txt"]' "$(printf '%s' "$payload" | jq -c '[.nonblocking_warnings[].file]' 2>/dev/null)" "warnings in the payload"
+
+case_begin "non-blocking warnings with FILE_OFF_DIFF on: filed with the warning label, linked, deduplicated"
+new_case
+run_submit PRIOR_OUTPUT="$NB_APPROVED" REVIEW_SKIPPED_REVIEWERS=false FILE_OFF_DIFF=true
+assert_exit 0
+assert_eq "--approve" "$(tail -1 "$stub/posted")" "approved"
+assert_eq "The helper is duplicated. (src/a.txt:1)" "$(cat "$stub/titles" 2>/dev/null)" "title from the message's first sentence"
+for l in conductor-review-warning refactor; do
+  grep -qx "$l" "$stub/labels_applied" 2>/dev/null || fail "label $l not applied: $(cat "$stub/labels_applied" 2>/dev/null)"
+done
+grep -qx conductor-off-diff "$stub/labels_applied" && fail "a warning was labelled conductor-off-diff"
+case "$(last_body)" in *"### Warnings (not blocking) (1)"*"Filed as follow-up issues:"*"[#900 — The helper is duplicated.](https://github.com/o/r/issues/900)"*) ;; *) fail "filed issue not linked: $(last_body)" ;; esac
+new_case
+echo '[{"title":"Old warning (src/a.txt:1)","url":"https://github.com/o/r/issues/12"}]' > "$stub/issues.json"
+run_submit PRIOR_OUTPUT="$NB_APPROVED" REVIEW_SKIPPED_REVIEWERS=false FILE_OFF_DIFF=true
+assert_exit 0
+[ -f "$stub/titles" ] && fail "an already-tracked warning was filed again: $(cat "$stub/titles")"
+assert_stdout_contains "Skipping already-tracked non-blocking warning finding: src/a.txt:1"
+
+case_begin "a critical with non-blocking warnings: changes requested, both sections"
+new_case
+run_submit PRIOR_OUTPUT="$(jq -nc --argjson w "$NB_WARN" '{overall_approved: false, reviewed_by: "Correctness, Architecture", summary: "s",
+  blocking_findings: [{file: "src/a.txt", line: 1, severity: "critical", reviewer: "Correctness", message: "crit"}],
+  off_diff_findings: [], nonblocking_warnings: [$w]}')"
+assert_exit 0
+assert_jq '.event == "REQUEST_CHANGES"'
+case "$(last_body)" in *"### Blocking findings (1)"*"crit"*"### Warnings (not blocking) (1)"*) ;; *) fail "missing a section: $(last_body)" ;; esac
+
+case_begin "no nonblocking_warnings key (the default): no warnings section, as before"
+new_case
+run_submit PRIOR_OUTPUT='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}' FILE_OFF_DIFF=true
+assert_exit 0
+assert_jq '.event == "APPROVE"'
+case "$(last_body)" in *"Warnings (not blocking)"*) fail "warnings section without warnings: $(last_body)" ;; esac
+[ -f "$stub/titles" ] && fail "an issue was filed: $(cat "$stub/titles")"
+
+case_begin "a non-blocking warning on a file outside the diff is dropped, never filed"
+new_case
+run_submit PRIOR_OUTPUT="$(jq -nc '{overall_approved: true, reviewed_by: "Architecture", summary: "s", blocking_findings: [], off_diff_findings: [],
+  nonblocking_warnings: [{file: "src/nope.txt", line: 2, severity: "warning", reviewer: "Architecture", message: "m.", labels: []}]}')" \
+  REVIEW_SKIPPED_REVIEWERS=false FILE_OFF_DIFF=true
+assert_exit 0
+[ -f "$stub/titles" ] && fail "a warning outside the diff was filed: $(cat "$stub/titles")"
+case "$(last_body)" in *"Warnings (not blocking)"*) fail "a warning outside the diff was listed: $(last_body)" ;; esac
+
+case_begin "dry run prints the non-blocking warnings"
+new_case
+run_submit DRY_RUN=true PRIOR_OUTPUT="$NB_APPROVED"
+assert_exit 0
+assert_stdout_contains 'nonblocking_warnings:'
+assert_stdout_contains 'The helper is duplicated'
 
 finish
