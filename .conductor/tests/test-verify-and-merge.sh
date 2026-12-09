@@ -1070,7 +1070,7 @@ assert_exit 1
 assert_stderr_contains "verification incomplete: .conductor/tests/run.sh timed out; nothing failed, so a resume or a hand merge is safe"
 assert_stderr_contains "PR #7 left open"
 assert_stop_marker
-assert_eq "no" "$(printf '%s' "$STDERR" | grep -q 'verification failed' && echo yes || echo no)" "says verification failed"
+assert_eq "no" "$(grep -q 'verification failed' <<< "$STDERR" && echo yes || echo no)" "says verification failed"
 assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 assert_eq "yes" "$(grep -q '^## verify-and-merge — Verification incomplete$' "$stub/comment" && echo yes || echo no)" "incomplete heading"
 assert_eq "yes" "$(grep -q 'Verdict: `incomplete`' "$stub/comment" && echo yes || echo no)" "incomplete verdict in the comment"
@@ -1360,7 +1360,7 @@ pr_marker "$head"
 run_summary
 assert_exit 0
 assert_marker summary_current
-assert_eq "no" "$(echo "$STDOUT" | grep -q summary_stale && echo yes || echo no)" "stale marker"
+assert_eq "no" "$(grep -q summary_stale <<< "$STDOUT" && echo yes || echo no)" "stale marker"
 
 case_begin "check-summary: a commit after the marker: stale, the context lists it"
 new_case

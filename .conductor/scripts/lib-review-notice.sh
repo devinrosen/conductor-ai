@@ -42,7 +42,7 @@ review_notice() {
 > **This PR changes the review pipeline that reviewed it.** These files were read from the PR's own branch, so the changed reviewers produced this review. Check the changes to them by hand. This review is posted as a comment, not an approval, so it can't satisfy an approval gate on its own.
 
 ${list}"
-    if printf '%s\n' "${files}" | grep -qx '\.conductor/pipeline\.toml'; then
+    if grep -qx '\.conductor/pipeline\.toml' <<< "${files}"; then
       pin_section=""
       pin_fail=""
       if ! pin_mb=$(git merge-base "origin/${base}" HEAD 2>&1); then

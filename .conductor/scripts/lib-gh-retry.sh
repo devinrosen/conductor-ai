@@ -19,8 +19,8 @@ GH_RETRY_DELAYS="${GH_RETRY_DELAYS:-2 5 10}"
 
 # gh_is_transient_error STDERR_TEXT
 gh_is_transient_error() {
-  printf '%s' "$1" | grep -qiE \
-    'HTTP 5[0-9][0-9]|HTTP 429|rate limit|timed? ?out|timeout|connection (reset|refused)|could not resolve host|no such host|TLS handshake|unexpected EOF|i/o timeout|error connecting to|network is unreachable|temporary failure|server error|bad gateway|service unavailable|something went wrong while executing your query'
+  grep -qiE \
+    'HTTP 5[0-9][0-9]|HTTP 429|rate limit|timed? ?out|timeout|connection (reset|refused)|could not resolve host|no such host|TLS handshake|unexpected EOF|i/o timeout|error connecting to|network is unreachable|temporary failure|server error|bad gateway|service unavailable|something went wrong while executing your query' <<< "$1"
 }
 
 gh_retry() {

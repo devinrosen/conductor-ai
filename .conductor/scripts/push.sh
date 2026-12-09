@@ -27,7 +27,7 @@ echo "Pushed branch: $PUSH_BRANCH"
 
 # After a retry, "Everything up-to-date" can mean an earlier attempt pushed the
 # commits before its connection dropped, so only a first-attempt no-op counts.
-if [ "${attempts:-1}" -le 1 ] && echo "$push_output" | grep -q "Everything up-to-date"; then
+if [ "${attempts:-1}" -le 1 ] && grep -q "Everything up-to-date" <<< "$push_output"; then
   output='{"markers": []}'
 else
   output='{"markers": ["pushed_new_commits"]}'

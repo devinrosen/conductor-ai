@@ -77,7 +77,7 @@ findings=$(awk '
     (template:*) file="${VC_TEMPLATES}/${name#template:}.wft" ;;
     (*)          file=".conductor/workflows/${name}.wf" ;;
   esac
-  if ! printf '%s\n' "${pr_files}" | grep -qxF "${file}"; then
+  if ! grep -qxF "${file}" <<< "${pr_files}"; then
     msg="${msg} (in ${file})"
     file="${fallback_file:-${file}}"
   fi

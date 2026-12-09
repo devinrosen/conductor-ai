@@ -88,7 +88,7 @@ while :; do
     for n in ${REQUIRED_CHECKS}; do
       n="${n# }"; n="${n% }"
       [ -n "${n}" ] || continue
-      if ! printf '%s\n' "${PASSED}" | grep -qxF -- "${n}"; then
+      if ! grep -qxF -- "${n}" <<< "${PASSED}"; then
         case ", ${WAITING}, " in *", ${n}, "*) ;; *) WAITING="${WAITING:+${WAITING}, }${n}" ;; esac
       fi
     done
