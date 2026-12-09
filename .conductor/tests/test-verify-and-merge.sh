@@ -309,6 +309,15 @@ run_ready
 assert_exit 1
 assert_stderr_contains "is incomplete"
 
+case_begin "a review approved with non-blocking warnings ([review] warnings_block = false) is ready (#3722)"
+new_case
+NB_PAYLOAD=$(jq -nc '{v: 1, overall_approved: true, incomplete: false, blocking_findings: [], summary: "s",
+  nonblocking_warnings: [{reviewer: "Architecture", file: "a.rs", line: 3, severity: "warning", message: "m", labels: ["refactor"]}]}')
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(printf '## Conductor Review Swarm — All Clear\n\n### Warnings (not blocking) (1)\n- **warning** a.rs:3 (Architecture) — m\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$NB_PAYLOAD")")")]" > "$stub/reviews.json"
+run_ready
+assert_exit 0
+assert_marker pr_ready
+
 case_begin "no payload: the All Clear heading counts"
 new_case
 echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — All Clear\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"

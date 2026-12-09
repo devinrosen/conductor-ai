@@ -18,17 +18,38 @@ struct PipelineConfig {
     /// any key is allowed inside the table.
     #[serde(default)]
     models: BTreeMap<String, String>,
-    /// `[review]`: how the review swarm's verdict reaches the PR (#3626).
+    /// `[review]`: how the review swarm's verdict reaches the PR (#3626) and whether warning
+    /// findings block it (#3722).
     review: Option<ReviewConfig>,
 }
 
 /// `[review]` in `pipeline.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewConfig {
     /// How `submit-review.sh` posts the review.
     #[serde(default)]
     pub delivery: ReviewDelivery,
+    /// `[review] warnings_block`: whether warning findings block approval (#3722). `true`, the
+    /// default, keeps them blocking; with `false`, `aggregate-reviews.sh` lists them as not
+    /// blocking and only critical findings stop the review from approving. A TOML bool only.
+    #[serde(default = "default_true")]
+    pub warnings_block: bool,
+}
+
+/// Written by hand: a derived `Default` would set `warnings_block` to `false`, and a
+/// default-constructed config must never turn off blocking.
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            delivery: ReviewDelivery::default(),
+            warnings_block: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// `[review] delivery`: a formal PR review (the default) or a marked PR issue comment, for a
@@ -47,7 +68,7 @@ pub enum ReviewDelivery {
 pub struct PipelineToml {
     /// The pinned base version. `None` only in a file whose content is a non-empty
     /// `[models]` table and/or a `[review]` table (a repo not on the base may still override
-    /// its own briefs' models or set its review delivery).
+    /// its own briefs' models or set its review settings).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
@@ -420,6 +441,45 @@ mod tests {
         assert_eq!(read_pin(dir.path()).unwrap(), None);
         let review = read_pipeline_toml(dir.path()).unwrap().unwrap().review;
         assert_eq!(review.map(|r| r.delivery), Some(ReviewDelivery::Comment));
+    }
+
+    fn warnings_block_of(text: &str) -> Option<bool> {
+        parse_pipeline_toml(text, "t")
+            .unwrap()
+            .review
+            .map(|r| r.warnings_block)
+    }
+
+    #[test]
+    fn review_warnings_block_parses_and_defaults_to_true() {
+        assert_eq!(
+            warnings_block_of("base = \"0.27.4\"\n[review]\nwarnings_block = false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            warnings_block_of("base = \"0.27.4\"\n[review]\nwarnings_block = true\n"),
+            Some(true)
+        );
+        assert_eq!(
+            warnings_block_of("base = \"0.27.4\"\n[review]\ndelivery = \"comment\"\n"),
+            Some(true)
+        );
+        assert!(ReviewConfig::default().warnings_block);
+    }
+
+    #[test]
+    fn bad_review_warnings_block_is_refused_and_named() {
+        let msg = err_of("base = \"0.27.4\"\n[review]\nwarnings_block = \"nope\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("warnings_block"), "{msg}");
+    }
+
+    #[test]
+    fn review_only_file_with_warnings_block_has_no_pin() {
+        let dir = repo_with(Some("[review]\nwarnings_block = false\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let review = read_pipeline_toml(dir.path()).unwrap().unwrap().review;
+        assert_eq!(review.map(|r| r.warnings_block), Some(false));
     }
 
     #[test]

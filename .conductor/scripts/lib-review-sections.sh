@@ -55,6 +55,9 @@
 #                 10 lines, as the aggregator matches) or it was carried over
 #     Answered    in answered_findings (the aggregator applied the trusted-author rules)
 #     Decided     in decided_findings: it disputes a decision made at the plan gate
+#     Still open, not blocking
+#                 in nonblocking_warnings (same match as Still open): a warning that no longer
+#                 blocks under `[review] warnings_block = false` (#3722)
 #     Fixed       a commit since the review changed the finding's own line
 #     Resolved    no longer reported; says whether a commit changed other lines of the file,
 #                 none touched it, or the lookup failed
@@ -235,6 +238,8 @@ since_review_entry() {
       and (($x.reviewer | reviewer_key) == ($f.reviewer | reviewer_key));
     if any((.blocking_findings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))
       then "open"
+    elif any((.nonblocking_warnings // [])[]; (.file // "") == $f.file and same_reviewer(.) and near(.))
+      then "warning"
     else ([(.answered_findings // [])[] | select(exact(.))] | first) as $a
       | ([(.decided_findings // [])[] | select(exact(.))] | first) as $d
       | if $a != null then "answered\t\(($a.answered_by // "") | tostring)"
@@ -249,6 +254,9 @@ since_review_entry() {
   case "${state}" in
     open)
       echo "- **Still open:** ${f_label}"
+      return 0 ;;
+    warning)
+      echo "- **Still open, not blocking (warning):** ${f_label}"
       return 0 ;;
     answered*)
       local who="${state#answered}"
