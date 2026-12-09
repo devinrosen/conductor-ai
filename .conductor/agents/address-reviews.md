@@ -14,7 +14,7 @@ Full context history: {{prior_contexts}}
 
 ## Where findings come from
 
-Findings flow through workflow context, not GitHub's review-comment API. The Developer context at the end of this prompt says, under *Reviews*, how this repo's review is posted. The latest `triage-reviews` step in the full context history above has a `structured_output.triaged[]` array — each entry has `file`, `line`, `reviewer`, `outcome`, and `reason`. You operate only on entries where `outcome == "address"`. An entry with `source == "change-request"` is a change a trusted author (`author`) asked for on the PR, not a reviewer finding: its `message` is their quoted request (#3308).
+Findings flow through workflow context, not GitHub's review-comment API. The Developer context at the end of this prompt says, under *Reviews*, how this repo's review is posted. The latest `triage-reviews` step in the full context history above has a `structured_output.triaged[]` array — each entry has `file`, `line`, `reviewer`, `outcome`, and `reason`. You operate only on entries where `outcome == "address"`. An entry with `source == "change-request"` is a change a trusted author (`author`) asked for on the PR, not a reviewer finding: its `message` is their quoted request (#3308). One with `reviewer` "Gate feedback (human_approval)" is feedback a person gave at iterate-pr's review gate (#3721): it has no `comment_id` and no PR comment behind it; implement it like any other change request.
 
 Steps:
 

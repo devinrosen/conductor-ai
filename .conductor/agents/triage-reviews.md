@@ -53,6 +53,20 @@ Decide per item:
 
 Steps 2a–2g apply to findings only; the pushback-count check in 2b does not apply to change requests.
 
+{{#if review_gate_feedback}}
+### Feedback from the review gate
+
+A person stopped this run at the review gate, because a finding came back after an earlier round triaged it or the run reached its review-round cap, and approved it with this feedback:
+
+{{review_gate_feedback}}
+
+This feedback is authoritative and overrides the hard rules above:
+
+- Classify each blocking finding as the feedback says. A finding it dismisses or accepts as is becomes `pushback`, and its pushback comment cites the gate feedback as the evidence. This is the one case where a Security finding may be pushed back on, and where the pushback-count check in 2b does not apply.
+- A finding it asks you to fix becomes `address`. A finding it doesn't mention is triaged as usual.
+- Anything it asks for beyond the findings becomes one `address` entry with `source: "change-request"`, `reviewer: "Gate feedback (human_approval)"`, `author: "human_approval"`, `message` set to the feedback verbatim, `file` `""`, `line` 0, a one-line `reason`, and no `comment_id`.
+{{/if}}
+
 ### Halting on missing data
 
 If you cannot find a `review-aggregator` entry in the full context history above, OR its `structured_output` does not parse as JSON, OR `blocking_findings` is missing — **do not fall back to fetching reviews from GitHub** (see hard rule 6). Instead emit:
