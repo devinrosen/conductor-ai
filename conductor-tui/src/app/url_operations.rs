@@ -103,7 +103,7 @@ impl App {
 
     pub(super) fn selected_pr_url(&self) -> Option<String> {
         self.state
-            .detail_prs
+            .filtered_detail_prs
             .get(self.state.detail_pr_index)
             .map(|pr| pr.url.clone())
     }

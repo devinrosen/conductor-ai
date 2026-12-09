@@ -2,12 +2,12 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::Action;
 use crate::state::{
-    AppState, ColumnFocus, Modal, RepoDetailFocus, View, WorkflowRunDetailFocus,
+    AppState, ColumnFocus, Modal, RepoDetailFocus, SearchPane, View, WorkflowRunDetailFocus,
     WorktreeDetailFocus,
 };
 
 /// Map a key event to an action based on the current app state.
-/// Priority: Modal > Filter > Normal keybindings.
+/// Priority: Modal > Filter / search bar > Normal keybindings.
 pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
     // Ctrl+C always quits
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -82,8 +82,14 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
             };
         }
         Modal::EventDetail { .. } => {
+            if state.search(SearchPane::EventDetail).editing {
+                return map_search_bar_key(key);
+            }
             return match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => Action::DismissModal,
+                KeyCode::Char('/') => Action::OpenSearch,
+                KeyCode::Char('n') => Action::SearchNext,
+                KeyCode::Char('N') => Action::SearchPrev,
                 KeyCode::Char('j') | KeyCode::Down => Action::MoveDown,
                 KeyCode::Char('k') | KeyCode::Up => Action::MoveUp,
                 KeyCode::Char('h') | KeyCode::Left => Action::ScrollLeft,
@@ -314,7 +320,7 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         Modal::None => {}
     }
 
-    // Filter mode
+    // Label filter mode
     if state.any_filter_active() {
         return match key.code {
             KeyCode::Esc => Action::ExitFilter,
@@ -323,6 +329,13 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
             KeyCode::Char(c) => Action::FilterChar(c),
             _ => Action::None,
         };
+    }
+
+    // Search bar open — it owns every key (before prompt input, Ctrl+d/u,
+    // workflow-column and column-switching bindings) so typed letters never
+    // trigger commands.
+    if state.editing_search_pane().is_some() {
+        return map_search_bar_key(key);
     }
 
     // Prompt-input capture — must precede Ctrl+d/Ctrl+u and global character
@@ -357,6 +370,25 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
             }
             return textarea_fallback;
         }
+    }
+
+    // `/` opens the focused pane's search; panes without one ignore it (#3658).
+    // `n` / `N` jump between matches in the find panes (agent logs).
+    match key.code {
+        KeyCode::Char('/') => {
+            return if state.focused_search_pane().is_some() {
+                Action::OpenSearch
+            } else {
+                Action::None
+            };
+        }
+        KeyCode::Char('n') if state.focused_search_pane().is_some_and(SearchPane::is_find) => {
+            return Action::SearchNext;
+        }
+        KeyCode::Char('N') if state.focused_search_pane().is_some_and(SearchPane::is_find) => {
+            return Action::SearchPrev;
+        }
+        _ => {}
     }
 
     // Ctrl+d / Ctrl+u for half-page scroll (must precede normal match to avoid
@@ -405,26 +437,6 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
             }
             KeyCode::Char('D') if state.workflows_focus == crate::state::WorkflowsFocus::Runs => {
                 return Action::DeleteWorkflowRun;
-            }
-            // / key: open inline workflow name filter when Runs pane is focused.
-            KeyCode::Char('/')
-                if state.workflows_focus == crate::state::WorkflowsFocus::Runs
-                    && state.column_focus == crate::state::ColumnFocus::Workflow =>
-            {
-                return Action::OpenWorkflowFilter;
-            }
-            // Filter-bar input handling when filter is active.
-            KeyCode::Esc if state.workflows_focus == crate::state::WorkflowsFocus::Filter => {
-                return Action::ClearWorkflowFilter;
-            }
-            KeyCode::Enter if state.workflows_focus == crate::state::WorkflowsFocus::Filter => {
-                return Action::ConfirmWorkflowFilter;
-            }
-            KeyCode::Backspace if state.workflows_focus == crate::state::WorkflowsFocus::Filter => {
-                return Action::WorkflowFilterBackspace;
-            }
-            KeyCode::Char(c) if state.workflows_focus == crate::state::WorkflowsFocus::Filter => {
-                return Action::WorkflowFilterInput(c);
             }
             // Right / l: enter or exit the step tree pane when viewing defs.
             KeyCode::Right | KeyCode::Char('l')
@@ -702,7 +714,7 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         // Space toggles expand/collapse for foreach steps (Steps focus only)
         if state.workflow_run_detail_focus == WorkflowRunDetailFocus::Steps {
             if let KeyCode::Char(' ') = key.code {
-                if let Some(step) = state.data.workflow_steps.get(state.workflow_step_index) {
+                if let Some(step) = state.selected_workflow_step() {
                     if step.role == conductor_core::workflow::STEP_ROLE_FOREACH {
                         return Action::ToggleForeachStepExpand;
                     }
@@ -808,7 +820,6 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
     match key.code {
         KeyCode::Char('q') => Action::Quit,
         KeyCode::Char('?') => Action::ShowHelp,
-        KeyCode::Char('/') => Action::EnterFilter,
         KeyCode::Esc => Action::Back,
         KeyCode::Tab => Action::NextPanel,
         KeyCode::BackTab => Action::PrevPanel,
@@ -845,6 +856,20 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         KeyCode::Char('o') => Action::OpenTicketUrl,
         KeyCode::Char('C') => Action::OpenSession,
 
+        _ => Action::None,
+    }
+}
+
+/// Key router while a search bar is open: typed characters go to the query,
+/// Enter keeps it, Esc clears it, everything else is ignored.
+fn map_search_bar_key(key: KeyEvent) -> Action {
+    match key.code {
+        KeyCode::Esc => Action::SearchCancel,
+        KeyCode::Enter => Action::SearchConfirm,
+        KeyCode::Backspace => Action::SearchBackspace,
+        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::SearchInput(c)
+        }
         _ => Action::None,
     }
 }
@@ -1893,9 +1918,9 @@ mod tests {
     }
 
     #[test]
-    fn active_filter_takes_h_l_as_typed_chars() {
+    fn active_label_filter_takes_h_l_as_typed_chars() {
         let mut state = AppState::new();
-        state.filter.active = true;
+        state.label_filter.active = true;
         assert!(matches!(
             map_key(key(KeyCode::Char('h')), &state),
             Action::FilterChar('h')
@@ -1907,17 +1932,187 @@ mod tests {
     }
 
     #[test]
-    fn workflow_filter_bar_takes_h_l_as_typed_chars() {
+    fn open_search_bar_takes_every_letter_as_typed_chars() {
         let mut state = AppState::new();
         state.column_focus = crate::state::ColumnFocus::Workflow;
-        state.workflows_focus = crate::state::WorkflowsFocus::Filter;
+        state.workflows_focus = crate::state::WorkflowsFocus::Runs;
+        state.search_mut(SearchPane::WorkflowRuns).open();
+        for c in ['h', 'l', 'q', 'n', 'N', '/', 'r', 'j'] {
+            assert!(
+                matches!(map_key(key(KeyCode::Char(c)), &state), Action::SearchInput(x) if x == c),
+                "{c} should be typed into the search"
+            );
+        }
         assert!(matches!(
-            map_key(key(KeyCode::Char('h')), &state),
-            Action::WorkflowFilterInput('h')
+            map_key(key(KeyCode::Enter), &state),
+            Action::SearchConfirm
         ));
         assert!(matches!(
-            map_key(key(KeyCode::Char('l')), &state),
-            Action::WorkflowFilterInput('l')
+            map_key(key(KeyCode::Esc), &state),
+            Action::SearchCancel
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Backspace), &state),
+            Action::SearchBackspace
+        ));
+        assert!(matches!(
+            map_key(
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                &state
+            ),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn open_search_bar_wins_over_prompt_input_focus() {
+        let mut state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
+        state.search_mut(SearchPane::Dashboard).open();
+        assert!(matches!(
+            map_key(key(KeyCode::Char('x')), &state),
+            Action::SearchInput('x')
+        ));
+    }
+
+    /// (description, state set-up, expected pane) for every searchable pane.
+    fn searchable_pane_states() -> Vec<(&'static str, AppState, SearchPane)> {
+        let mut cases = vec![("dashboard", AppState::new(), SearchPane::Dashboard)];
+
+        for (focus, pane) in [
+            (RepoDetailFocus::Worktrees, SearchPane::RepoWorktrees),
+            (RepoDetailFocus::Tickets, SearchPane::RepoTickets),
+            (RepoDetailFocus::Prs, SearchPane::RepoPrs),
+            (RepoDetailFocus::RepoAgent, SearchPane::RepoAgentLog),
+        ] {
+            let mut state = AppState::new();
+            state.view = View::RepoDetail;
+            state.repo_detail_focus = focus;
+            cases.push(("repo detail", state, pane));
+        }
+
+        cases.push((
+            "worktree log",
+            worktree_detail_state_with_focus(WorktreeDetailFocus::LogPanel),
+            SearchPane::AgentLog,
+        ));
+
+        for (focus, pane) in [
+            (crate::state::WorkflowsFocus::Defs, SearchPane::WorkflowDefs),
+            (crate::state::WorkflowsFocus::Runs, SearchPane::WorkflowRuns),
+        ] {
+            let mut state = AppState::new();
+            state.column_focus = ColumnFocus::Workflow;
+            state.workflows_focus = focus;
+            cases.push(("workflow column", state, pane));
+        }
+
+        for (focus, pane) in [
+            (WorkflowRunDetailFocus::Steps, SearchPane::RunSteps),
+            (
+                WorkflowRunDetailFocus::AgentActivity,
+                SearchPane::StepAgentLog,
+            ),
+        ] {
+            let mut state = AppState::new();
+            state.view = View::WorkflowRunDetail;
+            state.workflow_run_detail_focus = focus;
+            cases.push(("run detail", state, pane));
+        }
+
+        let mut state = AppState::new();
+        state.modal = Modal::EventDetail {
+            title: String::new(),
+            body: "line".to_string(),
+            line_count: 1,
+            scroll_offset: 0,
+            horizontal_offset: 0,
+        };
+        cases.push(("event detail", state, SearchPane::EventDetail));
+
+        cases
+    }
+
+    #[test]
+    fn slash_opens_the_focused_panes_search_in_every_searchable_pane() {
+        for (desc, state, pane) in searchable_pane_states() {
+            assert!(
+                matches!(map_key(key(KeyCode::Char('/')), &state), Action::OpenSearch),
+                "{desc}: / should open the search"
+            );
+            assert_eq!(state.focused_search_pane(), Some(pane), "{desc}");
+        }
+    }
+
+    #[test]
+    fn slash_does_nothing_in_panes_without_search() {
+        let mut info = AppState::new();
+        info.view = View::RepoDetail;
+        info.repo_detail_focus = RepoDetailFocus::Info;
+
+        let mut gates = AppState::new();
+        gates.column_focus = ColumnFocus::Workflow;
+        gates.workflows_focus = crate::state::WorkflowsFocus::Gates;
+
+        let mut settings = AppState::new();
+        settings.view = View::Settings;
+
+        let wt_info = worktree_detail_state_with_focus(WorktreeDetailFocus::InfoPanel);
+
+        for (desc, state) in [
+            ("repo info", info),
+            ("gates", gates),
+            ("settings", settings),
+            ("worktree info", wt_info),
+        ] {
+            assert!(
+                matches!(map_key(key(KeyCode::Char('/')), &state), Action::None),
+                "{desc}: / should do nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn slash_is_typed_into_the_prompt_input() {
+        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
+        assert!(matches!(
+            map_key(key(KeyCode::Char('/')), &state),
+            Action::PromptTextAreaInput(_)
+        ));
+    }
+
+    #[test]
+    fn n_and_shift_n_jump_between_matches_only_in_find_panes() {
+        for (desc, state, pane) in searchable_pane_states() {
+            let next = map_key(key(KeyCode::Char('n')), &state);
+            let prev = map_key(key(KeyCode::Char('N')), &state);
+            if pane.is_find() {
+                assert!(matches!(next, Action::SearchNext), "{desc}: n");
+                assert!(matches!(prev, Action::SearchPrev), "{desc}: N");
+            } else {
+                assert!(!matches!(next, Action::SearchNext), "{desc}: n");
+                assert!(!matches!(prev, Action::SearchPrev), "{desc}: N");
+            }
+        }
+    }
+
+    #[test]
+    fn event_detail_search_bar_takes_typed_chars() {
+        let mut state = AppState::new();
+        state.modal = Modal::EventDetail {
+            title: String::new(),
+            body: String::new(),
+            line_count: 0,
+            scroll_offset: 0,
+            horizontal_offset: 0,
+        };
+        state.search_mut(SearchPane::EventDetail).open();
+        assert!(matches!(
+            map_key(key(KeyCode::Char('q')), &state),
+            Action::SearchInput('q')
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &state),
+            Action::SearchCancel
         ));
     }
 

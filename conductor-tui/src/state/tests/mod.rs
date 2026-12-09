@@ -5,6 +5,7 @@ use conductor_core::workflow::{ConductorWorkflowRun, WorkflowRun, WorkflowRunSta
 mod dashboard_tests;
 mod enum_tests;
 mod filter_tests;
+mod search_tests;
 mod tree_tests;
 mod visual_row_tests;
 mod workflow_hidden_tests;

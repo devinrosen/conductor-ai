@@ -44,19 +44,27 @@ fn rebuild_filtered_tickets_shows_closed_when_toggled() {
 }
 
 #[test]
-fn rebuild_filtered_tickets_applies_text_filter() {
+fn rebuild_filtered_tickets_applies_tickets_pane_search() {
     let mut state = AppState::new();
-    state.data.tickets = vec![
+    state.detail_tickets = vec![
         make_ticket("1", "open"),
         make_ticket("2", "open"),
         make_ticket("3", "open"),
     ];
     state.show_closed_tickets = true;
-    state.filter.active = true;
-    state.filter.text = "Ticket 2".to_lowercase();
+    state.search_mut(SearchPane::RepoTickets).query = "TICKET 2".to_string();
     state.rebuild_filtered_tickets();
-    assert_eq!(state.filtered_tickets.len(), 1);
-    assert_eq!(state.filtered_tickets[0].id, "2");
+    assert_eq!(state.filtered_detail_tickets.len(), 1);
+    assert_eq!(state.filtered_detail_tickets[0].id, "2");
+}
+
+#[test]
+fn tickets_pane_search_does_not_filter_the_global_ticket_list() {
+    let mut state = AppState::new();
+    state.data.tickets = vec![make_ticket("1", "open"), make_ticket("2", "open")];
+    state.search_mut(SearchPane::RepoTickets).query = "ticket 2".to_string();
+    state.rebuild_filtered_tickets();
+    assert_eq!(state.filtered_tickets.len(), 2);
 }
 
 #[test]

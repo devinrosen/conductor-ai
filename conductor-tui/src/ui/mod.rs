@@ -177,6 +177,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
             *line_count,
             *scroll_offset,
             *horizontal_offset,
+            state.search(crate::state::SearchPane::EventDetail),
             &state.theme,
         ),
         Modal::GithubDiscoverOrgs {

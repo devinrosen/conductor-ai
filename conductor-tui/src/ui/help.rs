@@ -54,7 +54,16 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &crate::theme::Theme) {
         help_line("S", "Open settings", theme),
         help_line("A", "Toggle closed tickets", theme),
         help_line("w", "Open workflow picker", theme),
-        help_line("/", "Filter/search", theme),
+        help_line(
+            "/",
+            "Search the focused pane (Enter keep, Esc clear)",
+            theme,
+        ),
+        help_line(
+            "n / N",
+            "Next / previous match (agent log, event detail)",
+            theme,
+        ),
         help_line("T", "Open theme picker", theme),
         help_line("L", "Filter tickets by label (repo detail)", theme),
         Line::from(""),

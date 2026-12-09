@@ -855,7 +855,7 @@ fn global_mode_name_filter_includes_matching_run() {
         make_wf_run_with_label("r2", Some("repo-b/feat-2"), None),
     ];
     // r1's workflow_name is "test-workflow" (default); filter on substring
-    state.workflow_name_filter = Some("test-workflow".into());
+    state.search_mut(SearchPane::WorkflowRuns).query = "test-workflow".into();
     state.rebuild_workflow_run_rows();
     let rows = state.visible_workflow_run_rows();
     // Both runs match "test-workflow" so both groups appear
@@ -880,7 +880,7 @@ fn global_mode_name_filter_excludes_non_matching_run() {
         make_wf_run_with_label("r1", Some("repo-a/feat-1"), None),
         make_wf_run_with_label("r2", Some("repo-a/feat-2"), None),
     ];
-    state.workflow_name_filter = Some("nonexistent-workflow".into());
+    state.search_mut(SearchPane::WorkflowRuns).query = "nonexistent-workflow".into();
     state.rebuild_workflow_run_rows();
     let rows = state.visible_workflow_run_rows();
     assert!(
@@ -895,7 +895,7 @@ fn global_mode_name_filter_is_case_insensitive() {
     let mut run = make_wf_run_with_label("r1", Some("repo-a/feat-1"), None);
     run.run.workflow_name = "deploy-prod".into();
     state.data.workflow_runs = vec![run];
-    state.workflow_name_filter = Some("DEPLOY".into());
+    state.search_mut(SearchPane::WorkflowRuns).query = "DEPLOY".into();
     state.rebuild_workflow_run_rows();
     let rows = state.visible_workflow_run_rows();
     assert!(
@@ -912,7 +912,6 @@ fn global_mode_name_filter_none_shows_all() {
         make_wf_run_with_label("r1", Some("repo-a/feat-1"), None),
         make_wf_run_with_label("r2", Some("repo-b/feat-2"), None),
     ];
-    state.workflow_name_filter = None;
     state.rebuild_workflow_run_rows();
     let rows = state.visible_workflow_run_rows();
     let run_ids: Vec<_> = rows
@@ -937,7 +936,7 @@ fn global_mode_name_filter_excludes_whole_target_group() {
     let mut r2 = make_wf_run_with_label("r2", Some("repo-a/feat-2"), None);
     r2.run.workflow_name = "run-tests".into();
     state.data.workflow_runs = vec![r1, r2];
-    state.workflow_name_filter = Some("deploy".into());
+    state.search_mut(SearchPane::WorkflowRuns).query = "deploy".into();
     state.rebuild_workflow_run_rows();
     let rows = state.visible_workflow_run_rows();
     // r1 matches; r2 does not — the TargetHeader for feat-2 should be absent
