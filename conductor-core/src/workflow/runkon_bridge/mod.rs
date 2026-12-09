@@ -93,7 +93,9 @@ pub(crate) fn find_agent_exists(
         std::path::Path::new(repo_path),
     );
     // Both roots are a `&str` input or the same path, so they are always valid UTF-8.
-    let utf8 = |p: &std::path::Path| p.to_str().ok_or_else(|| format!("non-UTF-8 path {p:?}"));
+    fn utf8(p: &std::path::Path) -> Result<&str, String> {
+        p.to_str().ok_or_else(|| format!("non-UTF-8 path {p:?}"))
+    }
     runkon_flow_executors::find_agent(
         utf8(wt)?,
         utf8(repo)?,
