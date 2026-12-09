@@ -223,12 +223,13 @@ fn a_recorded_pipeline_rebuilds_the_same_version_after_the_pin_moves() {
     assert_eq!(rebuilt.base_sha256(), Some(sha1.as_str()));
 }
 
-/// The #3145 slice this ticket covers: a step that rewrites `pipeline.toml` partway through a
-/// run changes neither the base the child workflow resolves from nor the version it records.
+/// The #3145 slice: a step that lowers `pipeline.toml`'s pin partway through a run changes
+/// neither the base the child workflow resolves from nor the version it records. A run only
+/// follows a *newer* pin (#3663).
 #[test]
-fn a_step_editing_the_pin_mid_run_changes_nothing_for_the_rest_of_the_run() {
-    let (v1, v2) = ("7.0.5", "7.0.6");
-    // The first base has the leaf workflow and script; the second has neither.
+fn a_step_lowering_the_pin_mid_run_changes_nothing_for_the_rest_of_the_run() {
+    let (v1, v2) = ("7.0.6", "7.0.5");
+    // The run's base has the leaf workflow and script; the older one has neither.
     install_fixture_base(
         &base_cache_root(),
         v1,
@@ -431,51 +432,148 @@ fn a_run_that_started_without_a_pin_and_never_gets_one_records_nothing() {
     assert!(recorded(&e, "plain").is_none());
 }
 
-/// A run that started with a base never adopts a rewritten pin: the file only the second
-/// base has stays unfindable.
-#[test]
-fn a_run_that_started_with_a_base_does_not_adopt_a_rewritten_pin() {
-    let (v1, v2) = ("7.1.3", "7.1.4");
-    install_fixture_base(&base_cache_root(), v1, &[("scripts/one.sh", OK_SCRIPT)]);
+/// Two bases for the #3663 tests: in the older one `check.sh` fails, in the newer one it
+/// succeeds when `CONDUCTOR_PIPELINE_BASE` names the newer base, and only the newer one has
+/// `only-v2.wf`. Returns the newer base's SHA-256.
+fn install_old_and_new_base(old: &str, new: &str) -> String {
     install_fixture_base(
         &base_cache_root(),
-        v2,
+        old,
+        &[("scripts/check.sh", "#!/bin/sh\necho 'old base' >&2\nexit 1\n")],
+    );
+    let check = format!(
+        "#!/bin/sh\ncase \"$CONDUCTOR_PIPELINE_BASE\" in */{new}/*) ;; *) exit 1 ;; esac\n{}",
+        OK_SCRIPT.trim_start_matches("#!/bin/sh\n")
+    );
+    install_fixture_base(
+        &base_cache_root(),
+        new,
         &[
             (
                 "workflows/only-v2.wf",
                 &wf(
                     "only-v2",
-                    " script s { run = \".conductor/scripts/one.sh\" }",
+                    " script s { run = \".conductor/scripts/check.sh\" }",
                 ),
             ),
-            ("scripts/one.sh", OK_SCRIPT),
+            ("scripts/check.sh", &check),
         ],
-    );
+    )
+}
+
+/// The shape of #3663: the run starts on one base, its implement step moves the worktree's
+/// pin to a newer one, and the later steps (a base script, its `CONDUCTOR_PIPELINE_BASE` and
+/// a child workflow) resolve from the newer base, which the run records.
+#[test]
+fn a_run_follows_a_newer_pin_its_worktree_sets() {
+    let (v1, v2) = ("7.3.1", "7.3.2");
+    let sha2 = install_old_and_new_base(v1, v2);
     let e = env(v1);
     let ws = e.ws.path().display().to_string();
-    let rewrite = write_tool(
+    let implement = write_tool(
         &e,
-        "rewrite.sh",
+        "implement.sh",
         &format!("printf 'base = \"{v2}\"\\n' > '{ws}/.conductor/pipeline.toml'"),
     );
     let def = runkon_flow::dsl::parse_workflow_str(
         &wf(
-            "keeps-base",
+            "bump-pin",
             &format!(
-                " script rewrite {{ run = \"{}\" }}\n call workflow only-v2",
-                rewrite.display()
+                " script implement {{ run = \"{}\" }}\n \
+                 script check {{ run = \".conductor/scripts/check.sh\" }}\n \
+                 call workflow only-v2",
+                implement.display()
             ),
         ),
         "<test>",
     )
     .unwrap();
-    let result = crate::workflow::execute_workflow_standalone(&params(&e, def));
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
+        .expect("the run follows the newer pin");
+    assert!(result.all_succeeded);
+
+    for name in ["bump-pin", "only-v2"] {
+        let rec = recorded(&e, name).unwrap_or_else(|| panic!("{name} recorded no base"));
+        assert_eq!(rec.base_version, v2, "{name}");
+        assert_eq!(rec.base_sha256, sha2, "{name}");
+    }
+}
+
+/// A pin lowered by the run's own worktree is ignored: the run keeps its base, finds the file
+/// only that base has, and records nothing new.
+#[test]
+fn a_run_ignores_an_older_pin() {
+    let (v1, v2) = ("7.3.3", "7.3.4");
+    let sha2 = install_old_and_new_base(v1, v2);
+    let e = env(v2);
+    let ws = e.ws.path().display().to_string();
+    let lower = write_tool(
+        &e,
+        "lower.sh",
+        &format!("printf 'base = \"{v1}\"\\n' > '{ws}/.conductor/pipeline.toml'"),
+    );
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "lower-pin",
+            &format!(
+                " script lower {{ run = \"{}\" }}\n \
+                 script check {{ run = \".conductor/scripts/check.sh\" }}\n \
+                 call workflow only-v2",
+                lower.display()
+            ),
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let result = crate::workflow::execute_workflow_standalone(&params(&e, def))
+        .expect("the run keeps its base");
+    assert!(result.all_succeeded);
+    let rec = recorded(&e, "lower-pin").unwrap();
+    assert_eq!(rec.base_version, v2);
+    assert_eq!(rec.base_sha256, sha2);
+}
+
+/// Only the worktree's own pin moves a run: a newer pin in the registered checkout (a pull on
+/// main, another branch) leaves the run on its base, so a workflow only the newer base has
+/// stays unfindable.
+#[test]
+fn a_run_ignores_a_newer_pin_in_the_registered_checkout() {
+    let (v1, v2) = ("7.3.5", "7.3.6");
+    install_old_and_new_base(v1, v2);
+    let e = env(v1);
+    let checkout = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(checkout.path().join(".conductor")).unwrap();
+    set_pin(&checkout, v1);
+    let bump = write_tool(
+        &e,
+        "bump-checkout.sh",
+        &format!(
+            "printf 'base = \"{v2}\"\\n' > '{}/.conductor/pipeline.toml'",
+            checkout.path().display()
+        ),
+    );
+    let def = runkon_flow::dsl::parse_workflow_str(
+        &wf(
+            "checkout-pin",
+            &format!(
+                " script bump {{ run = \"{}\" }}\n call workflow only-v2",
+                bump.display()
+            ),
+        ),
+        "<test>",
+    )
+    .unwrap();
+    let mut p = params(&e, def);
+    p.repo_path = checkout.path().display().to_string();
+    let result = crate::workflow::execute_workflow_standalone(&p);
     let failed = result.map(|r| !r.all_succeeded).unwrap_or(true);
     assert!(
         failed,
-        "the run must not find a workflow only the new pin has"
+        "the run must not follow a pin outside its worktree"
     );
-    assert_eq!(recorded(&e, "keeps-base").unwrap().base_version, v1);
+    let pin = std::fs::read_to_string(checkout.path().join(".conductor/pipeline.toml")).unwrap();
+    assert!(pin.contains(v2), "the step really did move the checkout's pin: {pin}");
+    assert_eq!(recorded(&e, "checkout-pin").unwrap().base_version, v1);
 }
 
 /// #3646: `[models] implement = ...` in the repo's `pipeline.toml` changes the model the step

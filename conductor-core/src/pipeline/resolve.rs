@@ -5,12 +5,13 @@
 //! base's cache dir (`~/.conductor/pipeline-base/<version>/`, laid out like a repo root).
 //! The run resolves the base once at start ([`RunPipeline::resolve`]), records the version
 //! and the base's SHA-256 on its row, and rebuilds the same roots for child runs and
-//! resumes from that record ([`RunPipeline::from_recorded`]). Nothing re-reads
-//! `pipeline.toml` after the start, so editing it mid-run changes nothing for the run.
+//! resumes from that record ([`RunPipeline::from_recorded`]).
 //!
-//! One exception: a run that started with no base (a repo's first-pin PR) may adopt the
-//! base its worktree pins later, once ([`LateBase`], #3618). It records that base on its row,
-//! and from then on behaves like any run that started with one.
+//! A run follows its own worktree's pin forward ([`PinFollower`]): a run that started with
+//! no base (a repo's first-pin PR) adopts the base its worktree pins later (#3618), and a run
+//! with a base moves to a newer one its worktree pins (a pin-bump PR, #3663). It records the
+//! new base on its row, so child runs and resumes rebuild from it. An older pin, or a pin
+//! change in the registered checkout, changes nothing for a run that has a base.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use super::base::{
     base_cache_root, cached_base, default_release_url, fetch_base, http_download, Downloader,
     FetchedBase,
 };
-use super::pin::read_pin;
+use super::pin::{compare_versions, read_pin};
 use super::read_repo_tree;
 use crate::error::{ConductorError, Result};
 
@@ -158,12 +159,51 @@ impl RunPipeline {
         download: Downloader<'_>,
     ) -> Result<Self> {
         match Self::pinned_version(working_dir, repo_path)? {
-            Some(version) => {
-                let base = locate(&version, policy, cache_root, release_url, download)?;
-                Self::build(base, working_dir, repo_path)
-            }
+            Some(version) => Self::resolve_version_in(
+                &version,
+                working_dir,
+                repo_path,
+                policy,
+                cache_root,
+                release_url,
+                download,
+            ),
             None => Ok(Self::none()),
         }
+    }
+
+    /// Resolve an exact base `version` for `working_dir` (the real cache, release URL and
+    /// downloader), whatever the pin says. A [`PinFollower`] uses it for the pin it read.
+    pub fn resolve_version(
+        version: &str,
+        working_dir: &Path,
+        repo_path: &Path,
+        policy: FetchPolicy,
+    ) -> Result<Self> {
+        Self::resolve_version_in(
+            version,
+            working_dir,
+            repo_path,
+            policy,
+            &base_cache_root(),
+            &default_release_url(),
+            &http_download,
+        )
+    }
+
+    /// [`resolve_version`](Self::resolve_version) with an explicit cache root, release URL
+    /// and downloader.
+    pub fn resolve_version_in(
+        version: &str,
+        working_dir: &Path,
+        repo_path: &Path,
+        policy: FetchPolicy,
+        cache_root: &Path,
+        release_url: &str,
+        download: Downloader<'_>,
+    ) -> Result<Self> {
+        let base = locate(version, policy, cache_root, release_url, download)?;
+        Self::build(base, working_dir, repo_path)
     }
 
     /// Rebuild the pipeline a run recorded, for a child run or a resume. `version = None` (a
@@ -269,42 +309,73 @@ impl RunPipeline {
     }
 }
 
-/// The state of a run that started without a base and may adopt one (#3618).
+/// One base a [`PinFollower`] moved to, linked to the next one it moved to after it.
 ///
-/// On a repo's first-pin PR the run starts with no pin, then its implement step adds
-/// `pipeline.toml` and deletes repo overrides the base now provides. The first lookup after
-/// the pin appears ([`adopt_if_pinned`](Self::adopt_if_pinned)) resolves it (fetching if
-/// needed), records it on the run's row, and serves its roots from then on. The base layer is
-/// searched last, so adopting it only turns a miss into a hit. A run that started with a base
-/// never has a `LateBase`, so it never re-reads the pin.
-pub struct LateBase {
+/// The chain is append-only and lives as long as the follower, so a reference to an earlier
+/// node's roots (handed out by [`RunContext::fallback_roots`], which returns a reference)
+/// stays valid after a later switch.
+///
+/// [`RunContext::fallback_roots`]: runkon_flow::traits::run_context::RunContext::fallback_roots
+struct Adopted {
+    version: String,
+    roots: FallbackRoots,
+    next: OnceLock<Box<Adopted>>,
+}
+
+/// A run's handle on its worktree's pin, so the run can move to a base pinned after it
+/// started (#3618, #3663).
+///
+/// - **First pin** (#3618): on a repo's first-pin PR the run starts with no pin, then its
+///   implement step adds `pipeline.toml` and deletes repo overrides the base now provides.
+///   The first lookup after the pin appears resolves it (worktree pin, else the repo's, as at
+///   a start), records it on the run's row, and serves its roots from then on.
+/// - **Newer pin** (#3663): a run that has a base re-reads its worktree's own
+///   `pipeline.toml` (never the registered checkout's, so a pull on main or another branch's
+///   pin never moves it). When that pin names a version newer than the run's current base,
+///   the run fetches it if needed, records it on its row and logs
+///   `pipeline base X → Y (pinned by this branch)`. A pin that is the same, older, removed or
+///   invalid leaves the run on its current base; an older one is logged once.
+///
+/// Each lookup asks [`follow_pin`](Self::follow_pin), so the switch takes effect at the next
+/// lookup after the pin changes. A parallel step rewriting the pin can make two lookups of one
+/// step straddle the switch.
+pub struct PinFollower {
     working_dir: PathBuf,
     repo_path: PathBuf,
     db_path: PathBuf,
     run_id: String,
-    adopted: OnceLock<FallbackRoots>,
-    /// Serialises adoption; holds the last pinned version that failed to resolve, so a broken
+    /// The base the run started (or resumed) with; `None` for a run without one.
+    start_version: Option<String>,
+    /// The bases moved to since, oldest first; the tail is the current one.
+    head: OnceLock<Box<Adopted>>,
+    /// Serialises switches; holds the last pinned version that failed to resolve, so a broken
     /// pin or failed download warns once per version, not on every lookup.
     failed: Mutex<Option<String>>,
-    /// Why the last adoption attempt failed; cleared when it succeeds or the pin is gone.
-    /// Appended to lookup-miss errors through [`annotate_miss`](Self::annotate_miss).
+    /// The last older pin logged as ignored, so it is logged once per version.
+    ignored: Mutex<Option<String>>,
+    /// Why the last switch failed; cleared when one succeeds, or for a run without a base,
+    /// when the pin is gone. Appended to lookup-miss errors through
+    /// [`annotate_miss`](Self::annotate_miss).
     last_error: Mutex<Option<String>>,
 }
 
-impl LateBase {
+impl PinFollower {
     pub fn new(
         working_dir: impl Into<PathBuf>,
         repo_path: impl Into<PathBuf>,
         db_path: impl Into<PathBuf>,
         run_id: impl Into<String>,
+        start_version: Option<String>,
     ) -> Self {
         Self {
             working_dir: working_dir.into(),
             repo_path: repo_path.into(),
             db_path: db_path.into(),
             run_id: run_id.into(),
-            adopted: OnceLock::new(),
+            start_version,
+            head: OnceLock::new(),
             failed: Mutex::new(None),
+            ignored: Mutex::new(None),
             last_error: Mutex::new(None),
         }
     }
@@ -313,7 +384,7 @@ impl LateBase {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
     }
 
-    /// Why the pin added after the run started could not be adopted, if it failed.
+    /// Why the base pinned after the run started could not be adopted, if it failed.
     pub fn last_error(&self) -> Option<String> {
         self.last_error
             .lock()
@@ -330,88 +401,194 @@ impl LateBase {
         }
     }
 
-    /// The adopted roots, without any I/O.
-    pub fn roots(&self) -> Option<&FallbackRoots> {
-        self.adopted.get()
+    fn tail(&self) -> Option<&Adopted> {
+        let mut node: &Adopted = &**self.head.get()?;
+        while let Some(next) = node.next.get() {
+            node = &**next;
+        }
+        Some(node)
     }
 
-    /// The adopted roots, adopting the worktree's pin first if one has appeared. `None` while
-    /// nothing is pinned or the pin can't be resolved or recorded.
-    pub fn adopt_if_pinned(&self) -> Option<&FallbackRoots> {
-        if let Some(r) = self.adopted.get() {
-            return Some(r);
+    /// The base version the run uses now: the last one it moved to, else its start base.
+    pub fn current_version(&self) -> Option<&str> {
+        match self.tail() {
+            Some(t) => Some(t.version.as_str()),
+            None => self.start_version.as_deref(),
         }
-        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = self.adopted.get() {
-            return Some(r);
-        }
-        let version = match RunPipeline::pinned_version(&self.working_dir, &self.repo_path) {
+    }
+
+    /// The roots of the base moved to last, without any I/O. `None` while the run still
+    /// uses the base it started with (or none).
+    pub fn roots(&self) -> Option<&FallbackRoots> {
+        self.tail().map(|t| &t.roots)
+    }
+
+    /// Append a base to the chain. Called under the `failed` lock.
+    fn append(&self, version: String, roots: FallbackRoots) -> &FallbackRoots {
+        let node = Box::new(Adopted {
+            version,
+            roots,
+            next: OnceLock::new(),
+        });
+        let added = match self.tail() {
+            Some(t) => t.next.get_or_init(|| node),
+            None => self.head.get_or_init(|| node),
+        };
+        &added.roots
+    }
+
+    /// The roots of the base the run moved to, moving to the worktree's pin first when it
+    /// names a base the run should follow. `None` while the run still uses the base it
+    /// started with (or, without one, while nothing is pinned or the pin can't be adopted).
+    pub fn follow_pin(&self) -> Option<&FallbackRoots> {
+        let current = self.current_version().map(str::to_owned);
+        let has_base = current.is_some();
+        let pin = if has_base {
+            // Only the worktree's own pin moves a run that has a base.
+            if self.working_dir.as_os_str().is_empty() {
+                return self.roots();
+            }
+            read_pin(&self.working_dir)
+        } else {
+            RunPipeline::pinned_version(&self.working_dir, &self.repo_path)
+        };
+        let version = match pin {
             Ok(Some(v)) => v,
             Ok(None) => {
-                // The pin is gone (or never was): an earlier failure no longer applies.
-                self.set_error(None);
-                *failed = None;
-                return None;
+                if !has_base {
+                    // The pin is gone (or never was): an earlier failure no longer applies.
+                    let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+                    self.set_error(None);
+                    *failed = None;
+                }
+                return self.roots();
             }
             Err(e) => {
+                let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
                 let key = format!("invalid: {e}");
                 if failed.as_deref() != Some(key.as_str()) {
                     tracing::warn!(run_id = %self.run_id, "ignoring the pipeline pin: {e}");
                     self.set_error(Some(format!(
-                        "the pipeline pin added after the run started is invalid: {e}"
+                        "the pipeline pin changed after the run started is invalid: {e}"
                     )));
                     *failed = Some(key);
                 }
-                return None;
+                return self.roots();
             }
         };
-        if failed.as_deref() == Some(version.as_str()) {
-            return None;
+        if let Some(cur) = &current {
+            if !self.is_newer(&version, cur) {
+                return self.roots();
+            }
         }
-        match self.resolve_and_record() {
+
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        // Another lookup may have moved the run while this one waited for the lock.
+        let current = self.current_version().map(str::to_owned);
+        if let Some(cur) = &current {
+            if compare_versions(&version, cur) != std::cmp::Ordering::Greater {
+                return self.roots();
+            }
+        }
+        if failed.as_deref() == Some(version.as_str()) {
+            return self.roots();
+        }
+        match self.resolve_and_record(&version, current.as_deref()) {
             Ok(pipeline) => {
-                tracing::info!(
-                    run_id = %self.run_id,
-                    "adopted pipeline base {version} that the worktree pinned after the run started"
-                );
+                let Some(adopted) = pipeline.base_version().map(str::to_owned) else {
+                    return self.roots();
+                };
+                match &current {
+                    Some(old) => tracing::info!(
+                        run_id = %self.run_id,
+                        "pipeline base {old} → {adopted} (pinned by this branch)"
+                    ),
+                    None => tracing::info!(
+                        run_id = %self.run_id,
+                        "adopted pipeline base {adopted} that the worktree pinned after the run started"
+                    ),
+                }
                 self.set_error(None);
-                Some(self.adopted.get_or_init(|| pipeline.fallback))
+                *failed = None;
+                Some(self.append(adopted, pipeline.fallback))
             }
             Err(e) => {
-                tracing::warn!(
-                    run_id = %self.run_id,
-                    "could not adopt pipeline base {version} pinned after the run started: {e}"
-                );
-                self.set_error(Some(format!(
-                    "pipeline base {version}, pinned after the run started, could not be adopted: {e}"
-                )));
+                let what = match &current {
+                    Some(old) => {
+                        format!("pipeline base {version}, pinned by this branch over {old},")
+                    }
+                    None => format!("pipeline base {version}, pinned after the run started,"),
+                };
+                tracing::warn!(run_id = %self.run_id, "{what} could not be adopted: {e}");
+                self.set_error(Some(format!("{what} could not be adopted: {e}")));
                 *failed = Some(version);
-                None
+                self.roots()
             }
         }
     }
 
-    fn resolve_and_record(&self) -> Result<RunPipeline> {
-        let resolved = RunPipeline::resolve(
+    /// Whether `pin` is newer than `current`; logs an older pin once per version.
+    fn is_newer(&self, pin: &str, current: &str) -> bool {
+        match compare_versions(pin, current) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Equal => false,
+            std::cmp::Ordering::Less => {
+                let mut ignored = self.ignored.lock().unwrap_or_else(|e| e.into_inner());
+                if ignored.as_deref() != Some(pin) {
+                    tracing::info!(
+                        run_id = %self.run_id,
+                        "the worktree pins pipeline base {pin}, older than the run's base \
+                         {current}; keeping {current}"
+                    );
+                    *ignored = Some(pin.to_string());
+                }
+                false
+            }
+        }
+    }
+
+    /// Resolve `version`, record it on the run's row while the row still records `expected`,
+    /// and return it. When the row has already moved (a child or another lookup in the same
+    /// worktree recorded first), adopt what it records if that is at least `version`.
+    fn resolve_and_record(&self, version: &str, expected: Option<&str>) -> Result<RunPipeline> {
+        let resolved = RunPipeline::resolve_version(
+            version,
             &self.working_dir,
             &self.repo_path,
             FetchPolicy::FetchIfMissing,
         )?;
         // A fresh connection, never the run's shared one (which a caller may hold).
         let conn = crate::db::open_database(&self.db_path)?;
-        if crate::workflow::record_late_workflow_run_pipeline(&conn, &self.run_id, &resolved)? {
+        if crate::workflow::record_followed_workflow_run_pipeline(
+            &conn,
+            &self.run_id,
+            &resolved,
+            expected,
+        )? {
             return Ok(resolved);
         }
-        // The row already has a base (a concurrent adopter, or a resume): it is the source
-        // of truth, so adopt what it recorded.
+        // The row moved under us: it is the source of truth when it is at least as new.
         let recorded = crate::workflow::get_workflow_run_pipeline(&conn, &self.run_id)?;
         drop(conn);
-        RunPipeline::from_recorded_row(
-            recorded.as_ref(),
-            &self.working_dir,
-            &self.repo_path,
-            FetchPolicy::FetchIfMissing,
-        )
+        // A first pin (#3618) adopts whatever the row recorded, as before.
+        match recorded.as_ref().map(|r| r.base_version.as_str()) {
+            Some(v)
+                if expected.is_none()
+                    || compare_versions(v, version) != std::cmp::Ordering::Less =>
+            {
+                RunPipeline::from_recorded_row(
+                    recorded.as_ref(),
+                    &self.working_dir,
+                    &self.repo_path,
+                    FetchPolicy::FetchIfMissing,
+                )
+            }
+            other => Err(ConductorError::Workflow(format!(
+                "the run's row records pipeline base {} where {} was expected; left unchanged",
+                other.unwrap_or("none"),
+                expected.unwrap_or("none"),
+            ))),
+        }
     }
 }
 
@@ -727,6 +904,67 @@ mod tests {
         assert_eq!(report.overrides.len(), 1);
         assert_eq!(report.overrides[0].path, "scripts/b.sh");
         assert_eq!(report.missing, ["workflows/a.wf"]);
+    }
+}
+
+#[cfg(test)]
+mod pin_follower_tests {
+    use super::*;
+
+    fn ws_pinned(pin: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".conductor")).unwrap();
+        std::fs::write(
+            dir.path().join(".conductor/pipeline.toml"),
+            format!("base = \"{pin}\"\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn successive_switches_keep_earlier_roots_valid() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let f = PinFollower::new("", "", "/no/db", "r", Some("1.0.0".to_string()));
+        assert_eq!(f.current_version(), Some("1.0.0"));
+        assert!(f.roots().is_none());
+
+        let (ra, rb) = (
+            FallbackRoots::new([a.path()]).unwrap(),
+            FallbackRoots::new([b.path()]).unwrap(),
+        );
+        let first = f.append("1.1.0".to_string(), ra.clone());
+        assert_eq!(f.current_version(), Some("1.1.0"));
+        let second = f.append("1.2.0".to_string(), rb.clone());
+        // The reference handed out before the second switch still reads the first base.
+        assert_eq!(first, &ra);
+        assert_eq!(second, &rb);
+        assert_eq!(f.current_version(), Some("1.2.0"));
+        assert_eq!(f.roots(), Some(&rb));
+    }
+
+    #[test]
+    fn a_same_or_older_pin_keeps_the_start_base_without_touching_the_database() {
+        for pin in ["2.0.0", "1.9.9"] {
+            let ws = ws_pinned(pin);
+            let f = PinFollower::new(ws.path(), ws.path(), "/no/db", "r", Some("2.0.0".into()));
+            assert!(f.follow_pin().is_none(), "{pin}");
+            assert_eq!(f.current_version(), Some("2.0.0"));
+            assert_eq!(f.last_error(), None);
+        }
+    }
+
+    #[test]
+    fn an_invalid_pin_keeps_the_base_and_names_the_cause_once() {
+        let ws = ws_pinned("not a version!");
+        let f = PinFollower::new(ws.path(), ws.path(), "/no/db", "r", Some("2.0.0".into()));
+        assert!(f.follow_pin().is_none());
+        assert_eq!(f.current_version(), Some("2.0.0"));
+        let cause = f.last_error().expect("a recorded cause");
+        assert!(cause.contains("pin"), "{cause}");
+        // Memoised: a second lookup keeps the base and the same cause.
+        assert!(f.follow_pin().is_none());
+        assert_eq!(f.last_error().as_deref(), Some(cause.as_str()));
     }
 }
 
