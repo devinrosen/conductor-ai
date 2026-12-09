@@ -551,4 +551,41 @@ carry "$(prev_entry $PH true "[$(pfinding Aggregator '' 0 warning false)]")"
 assert_exit 0
 assert_marker approved
 
+# --- carried reviewers (#3720) ----------------------------------------------
+# select_entry CARRIED_JSON — review-pr's select-reviewers entry in a disputed-only re-review.
+select_entry() {
+  jq -cn --argjson c "$1" '{step: "select-reviewers", iteration: 0, context: "", markers: ["subset"],
+    structured_output: ({markers: ["subset"], context: "", selected_reviewers: "review-performance",
+      carried_reviewers: $c, carried_review_id: "55", carried_head: "abcdef12"} | tojson)}'
+}
+
+case_begin "carried + fresh: reviewed_by names every reviewer, approved when the fresh one approves"
+agg "$( { select_entry '["Architecture","DRY Abstraction"]'; rev review-performance true '[]'; } | arr)"
+assert_exit 0; assert_marker approved
+assert_jq '.reviewed_by == "Performance, Architecture, DRY Abstraction"'
+assert_jq '.carried_reviewers == ["Architecture","DRY Abstraction"]'
+assert_jq '.carried_from == {review_id: "55", head: "abcdef12"}'
+assert_jq '.summary | contains("2 reviewer(s) carried from the previous review (abcdef12)")'
+
+case_begin "carried + fresh: still blocks when the fresh reviewer still blocks"
+agg "$( { select_entry '["Architecture"]'; rev review-performance false "[$(finding src/a.rs 10 warning)]"; } | arr)"
+assert_exit 0; assert_marker has_blocking_findings; assert_no_marker approved
+assert_jq '.reviewed_by == "Performance, Architecture" and (.blocking_findings | map(.reviewer)) == ["Performance"]'
+
+case_begin "a reviewer that ran wins over a carried entry of the same name"
+agg "$( { select_entry '["Architecture","Performance"]'; rev review-performance false "[$(finding src/a.rs 10 warning)]"; } | arr)"
+assert_exit 0; assert_marker has_blocking_findings
+assert_jq '.reviewed_by == "Performance, Architecture" and .carried_reviewers == ["Architecture"]'
+
+case_begin "a carried hook reviewer keeps its name; an unmapped name is dropped"
+agg "$( { select_entry '["DB Migrations","Aggregator"]'; rev review-performance true '[]'; } | arr)"
+assert_exit 0; assert_marker approved
+assert_jq '.reviewed_by == "Performance, DB Migrations" and .carried_reviewers == ["DB Migrations"]'
+
+case_begin "no select-reviewers entry, or a full-mode one: nothing carried, output as before"
+agg "$(echo "$APPROVE_ALL" | arr)"
+assert_jq '.carried_reviewers == [] and (has("carried_from") | not) and .summary == "All reviewers approved."'
+agg "$( { select_entry '[]'; echo "$APPROVE_ALL"; } | arr)"
+assert_jq '.carried_reviewers == [] and .reviewed_by == "Architecture, Security" and (has("carried_from") | not)'
+
 finish

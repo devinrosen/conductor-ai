@@ -45,6 +45,16 @@ fields:
       reply: string
       answered_by_person?: boolean
       carried_from?: string
+  carried_reviewers?:
+    type: array
+    desc: "Reviewers whose approval is carried from the disputed review, not re-run (select-reviewers, #3720); reviewed_by still names them"
+    items: string
+  carried_from?:
+    type: object
+    desc: "The review the carried reviewers come from; present only when carried_reviewers is not empty"
+    fields:
+      review_id: string
+      head: string
   decided_findings?:
     type: array
     desc: "Findings that only dispute a decision the user made at the plan gate; shown but not blocking"

@@ -10,13 +10,19 @@
 # - Reviewer entries are found by convention (#3544): every step named review-* except
 #   review-reply-check and review-aggregator, plus validate-workflows. So a reviewer a repo
 #   adds in its hook-reviewers workflow counts without editing this script. The `reviewers`
-#   table below only gives known reviewers a display name and labels; an unknown one gets a
+#   table (lib-reviewers.sh) only gives known reviewers a display name and labels; an unknown one gets a
 #   name derived from its step name and the `enhancement` label. A reviewer blocks
 #   when it has the has_review_issues marker or any critical/warning finding.
 #   A reviewer whose output can't be parsed or has no boolean `approved` (the
 #   review-findings schema), or that doesn't approve but lists
 #   no finding, gets a blocking finding saying so: malformed output is never
 #   read as approval.
+# - A disputed-only re-review (#3720) runs some reviewers and carries the others from the
+#   review being disputed: the last select-reviewers entry's carried_reviewers. Each carried
+#   name that no reviewer of this round reports under is added as an approval with no
+#   findings (select-reviewers never carries a reviewer that still blocked), so reviewed_by
+#   still names every reviewer. Output carried_reviewers (the names actually carried, [] when
+#   none) and, when any, carried_from {review_id, head}.
 # - review-reply-check (a small agent that runs only when the PR has replies
 #   since the last review) lists findings a reply already answered. Those move
 #   to answered_findings, except: answers from anyone but a repo owner, member or
@@ -56,6 +62,12 @@
 # has_review_issues, has_blocking_findings, has_warnings.
 set -euo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-reviewers.sh
+source "$(lib_path lib-reviewers.sh)"
+
 emit_error() {
   # Fails closed: an aggregation error must not read as approval.
   echo "ERROR: $1" >&2
@@ -76,34 +88,7 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
   emit_error "PRIOR_CONTEXTS is empty or not a JSON array"
 fi
 
-if ! result=$(jq -c '
-  # Known step name -> display name and off-diff labels. Reviewers not listed here are still
-  # aggregated, with a derived name and the enhancement label (see reviewer_info). A new label
-  # must also go into OFF_DIFF_LABEL_ALLOWLIST in submit-review.sh, or it is dropped when filing.
-  def reviewers: {
-    "review-architecture":       {name: "Architecture",       labels: ["refactor"]},
-    "review-dry-abstraction":    {name: "DRY Abstraction",    labels: ["refactor"]},
-    "review-security":           {name: "Security",           labels: ["security"]},
-    "review-performance":        {name: "Performance",        labels: ["enhancement"]},
-    "review-error-handling":     {name: "Error Handling",     labels: ["bug"]},
-    "review-test-coverage":      {name: "Test Coverage",      labels: ["enhancement"]},
-    "review-db-migrations":      {name: "DB Migrations",      labels: ["bug"]},
-    "review-workflow-semantics": {name: "Workflow Semantics", labels: ["bug"]},
-    "review-doc-accuracy":       {name: "Doc Accuracy",       labels: ["documentation"]},
-    "validate-workflows":        {name: "Workflow Validation", labels: ["bug"]}
-  };
-  # review-* steps that are not reviewers. This list is mirrored in
-  # conductor-core/src/workflow/reviewer_convention.rs; change both together.
-  def is_reviewer_step:
-    (. == "validate-workflows")
-    or (startswith("review-") and (. | IN("review-reply-check", "review-aggregator") | not));
-  # "review-db-migrations" -> "DB Migrations": words of 2 or fewer letters are upper-cased.
-  def derived_name:
-    ltrimstr("review-") | split("-") | map(select(. != ""))
-    | map(if length <= 2 then ascii_upcase else (.[0:1] | ascii_upcase) + .[1:] end)
-    | join(" ");
-  def reviewer_info:
-    reviewers[.] // {name: derived_name, labels: ["enhancement"]};
+if ! result=$(jq -c "$(reviewers_jq)"'
   def sev_rank: if . == "critical" then 2 elif . == "warning" then 1 else 0 end;
   # Code identifiers in a suggestion: tokens with _, :: or a camelCase boundary, plus the last
   # segment of a :: path. English words are dropped.
@@ -158,7 +143,20 @@ if ! result=$(jq -c '
       | {
           step: $e.step, name: $r.name, labels: $r.labels, out: $out,
           marker_blocks: (($e.markers // []) | index("has_review_issues") != null)
-        } ] as $revs
+        } ] as $fresh
+  # Reviewers carried from the disputed review (select-reviewers, #3720): approvals with no
+  # findings, added only when no reviewer of that name ran this round (a fresh result wins).
+  | ([ $all[] | select(.step == "select-reviewers") ] | last // null
+     | if . == null then {} else (parsed // {}) end) as $sel
+  | [ ($sel.carried_reviewers // [])[]? | strings | select(. != "") ] as $carried_names
+  | [ $carried_names | unique[] as $n
+      | select(any($fresh[]; .name == $n) | not)
+      | ($n | reviewer_step) as $st
+      | select($st != "")
+      | {step: $st, name: $n, labels: ($st | reviewer_info).labels,
+         out: {approved: true, findings: [], off_diff_findings: []},
+         marker_blocks: false, carried: true} ] as $carried
+  | ($fresh + $carried) as $revs
 
   # Findings that block, per reviewer.
   | [ $revs[] | . as $v
@@ -293,12 +291,13 @@ if ! result=$(jq -c '
         + (if ($blocking | length) > 0 then ["has_blocking_findings"] else [] end)
         + (if any($blocking[]; .severity == "warning") then ["has_warnings"] else [] end)),
       reviewed_by: ([ $revs[].name ] | join(", ")),
+      carried_reviewers: [ $carried[].name ],
       blocking_findings: $blocking,
       answered_findings: $answered,
       decided_findings: $decided,
       off_diff_findings: $off_diff,
       overall_approved: $approved,
-      summary: (
+      summary: ((
         if ($revs | length) == 0 then "No reviewer output found."
         elif $approved then "All reviewers approved."
           + (if ($answered | length) > 0 then " \($answered | length) finding(s) were already answered on the PR." else "" end)
@@ -309,7 +308,14 @@ if ! result=$(jq -c '
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
           + (if ($open | length) > 0 then " \($open | length) finding(s) from the previous review are still open." else "" end)
         end)
+        + (if ($carried | length) > 0
+           then " \($carried | length) reviewer(s) carried from the previous review (\(($sel.carried_head // "") | tostring | .[0:8]))."
+           else "" end))
     }
+  + (if ($carried | length) > 0
+     then {carried_from: {review_id: (($sel.carried_review_id // "") | tostring),
+                          head: (($sel.carried_head // "") | tostring)}}
+     else {} end)
   | .context = .summary
 ' <<< "${PRIOR_CONTEXTS}"); then
   emit_error "jq failed to aggregate the reviewer outputs"

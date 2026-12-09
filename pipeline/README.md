@@ -384,10 +384,10 @@ validate` lists an unfilled hook as info.
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
 | `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
-| `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies` | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions` |
+| `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies`; skipped in a disputed-only re-review that selects none of its reviewers | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions`, `only_reviewers` |
 
 To replace a whole stage instead of adding steps around it, see [Replaceable workflows](#replaceable-workflows). To fill a hook, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
-is passed and the host variables, so `hook-reviewers` declares all five inputs (and `hook-before-review` its three) with
+is passed and the host variables, so `hook-reviewers` declares all six inputs (and `hook-before-review` its three) with
 `default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
 those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
@@ -418,6 +418,26 @@ the review closed instead of being dropped. A reviewer the aggregator's table do
 a name derived from its step name (`review-db-migrations` is "DB Migrations", words of two
 letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
 name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
+
+**Disputed-only re-review (#3720).** After a pushback-only cycle (triage pushed back on every
+remaining finding, nothing to address), `iterate-pr` and `quick-fix-pr` re-run `review-pr` so the
+aggregator sees the replies. Their `disputed-reviewers` step passes it `only_reviewers`: the step
+names of every reviewer with a blocking finding in the review being disputed (with
+`also_raised_by`) and every reviewer triage pushed back on or asked to clarify. `review-pr`'s
+`select-reviewers` step then checks that the latest conductor review can be carried: not
+dismissed, from a trusted author, readable, not Incomplete, and on HEAD (carried results count
+only on the commit they reviewed; a pushback-only cycle pushes nothing). If so, only the selected
+reviewers run, plus any reviewer still blocking in that review, and the aggregator adds the others
+as carried approvals, so `reviewed_by` still names every reviewer and the posted review marks the
+carried ones "(carried)" with a "Carried from the previous review" line. If any check fails, or
+`only_reviewers` is empty, the full review runs as before. `hook-reviewers` receives the selection
+as `only_reviewers` ("" for a full review) and is skipped when every selected reviewer is a base
+one. A repo hook honours it by running `select-reviewers.sh` in hook mode (no `CARRY`;
+`ONLY_REVIEWERS = "{{only_reviewers}}"`, `PRIOR_CONTEXTS`, and `REVIEWERS` listing its reviewer
+steps as `step` or `step:detect-step.marker`) under a name other than `select-reviewers`, and
+gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.wf` does. A hook
+that ignores the input still runs all its reviewers; their fresh results win over carried ones.
+The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`.
 
 **review-pr's scope.** `review-pr`'s `scope` input takes `auto` (the default), `full` or
 `incremental` (with a commit in `since`). `auto`, which a review started by hand gets, reviews the

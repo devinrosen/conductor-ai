@@ -271,6 +271,8 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   echo "delivery:         ${DELIVERY}"
   echo "reviewed_by:"
   echo "${PRIOR_OUTPUT}" | jq -r '.reviewed_by // ""'
+  echo "carried_reviewers:"
+  echo "${PRIOR_OUTPUT}" | jq -c '.carried_reviewers // []'
   echo "blocking_findings:"
   echo "${PRIOR_OUTPUT}" | jq '.blocking_findings // []'
   echo "answered_findings:"
@@ -526,12 +528,27 @@ else
   HEADING="## Conductor Review Swarm — Changes Requested"
 fi
 
-# Build compact reviewed-by line
-REVIEWED_BY=$(echo "${PRIOR_OUTPUT}" | jq -r '.reviewed_by // ""')
+# Build compact reviewed-by line. A disputed-only re-review (#3720) marks the reviewers the
+# aggregator carried from the previous review; the payload below keeps the plain list.
+REVIEWED_BY=$(echo "${PRIOR_OUTPUT}" | jq -r '
+  [ (.carried_reviewers // [])[]? | strings ] as $c
+  | (.reviewed_by // "") | tostring
+  | if ($c | length) == 0 then .
+    else split(", ") | map(. as $n | if ($c | index($n)) != null then $n + " (carried)" else $n end)
+         | join(", ") end')
+CARRIED_LINE=$(echo "${PRIOR_OUTPUT}" | jq -r '
+  [ (.carried_reviewers // [])[]? | strings ] as $c
+  | if ($c | length) == 0 then ""
+    else "**Carried from the previous review** (\((.carried_from.head // "") | tostring | .[0:8]), same commit, not re-run): \($c | join(", "))"
+    end')
 
 REVIEW_BODY="${HEADING}
 
 **Reviewed by:** ${REVIEWED_BY}"
+if [ -n "${CARRIED_LINE}" ]; then
+  REVIEW_BODY="${REVIEW_BODY}
+${CARRIED_LINE}"
+fi
 
 # What this review covered (#3665, aperture#581): the whole PR, or the commits since the
 # last review, with the commit and file counts.
