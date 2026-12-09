@@ -80,7 +80,7 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
 - **One at a time.** The runner starts the first `approved` item in queue order only when no
   item is `merging`, so each merge sees the base the previous one left. The lane is outside
   `max_concurrent`: a merge neither counts toward it nor waits for a free slot. A merge run
-  waiting at a gate (an `iterate-pr` pushback after a base merge, say) keeps the lane.
+  waiting at a gate (an `iterate-pr` pushback or review stop after a base merge, say) keeps the lane.
 - **Admission.** The merge launch goes through the same usage admission check as a start (the
   workflow runs agents). A refusal holds launches until the window resets, and the item stays
   `approved`.
