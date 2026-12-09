@@ -506,10 +506,14 @@ fn show_confirm_quit_with_running_agents_includes_count() {
 fn delete_worktree_no_bg_tx_no_crash() {
     let mut app = make_app();
     assert!(app.bg_tx.is_none());
-    app.execute_confirm_action(crate::state::ConfirmAction::DeleteWorktree {
-        repo_slug: "test".into(),
-        wt_slug: "test-wt".into(),
-    });
+    app.execute_confirm_action(crate::state::ConfirmAction::DeleteWorktree(
+        crate::state::WorktreeDeleteTarget {
+            repo_slug: "test".into(),
+            wt_slug: "test-wt".into(),
+            wt_id: "w1".into(),
+            repo_id: "r1".into(),
+        },
+    ));
     // No crash, modal should show error (bg_tx is None → user gets feedback)
     assert!(matches!(app.state.modal, Modal::Error { .. }));
 }
@@ -703,27 +707,84 @@ fn pr_create_complete_err_shows_error() {
     assert!(matches!(app.state.modal, Modal::Error { .. }));
 }
 
-#[test]
-fn worktree_delete_complete_ok_navigates_to_dashboard() {
-    let mut app = make_app();
-    app.state.view = View::WorktreeDetail;
-    app.state.selected_worktree_id = Some("w1".into());
-    app.update(Action::WorktreeDeleteComplete {
+fn delete_target(wt_id: &str, repo_id: &str) -> crate::state::WorktreeDeleteTarget {
+    crate::state::WorktreeDeleteTarget {
+        repo_slug: "my-repo".into(),
         wt_slug: "feat-x".into(),
+        wt_id: wt_id.into(),
+        repo_id: repo_id.into(),
+    }
+}
+
+fn worktree_delete_ok(wt_id: &str, repo_id: &str) -> Action {
+    Action::WorktreeDeleteComplete {
+        target: delete_target(wt_id, repo_id),
         result: Ok("Merged".into()),
-    });
+    }
+}
+
+#[test]
+fn worktree_delete_complete_from_repo_detail_returns_to_repo_detail() {
+    let mut app = make_app();
+    conductor_core::test_helpers::insert_test_repo(&app.conn, "r1", "my-repo", "/tmp/my-repo");
+    app.state.view = View::WorktreeDetail;
+    app.state.previous_view = Some(View::RepoDetail);
+    app.state.selected_repo_id = Some("r1".into());
+    app.state.selected_worktree_id = Some("w1".into());
+    app.update(worktree_delete_ok("w1", "r1"));
     assert!(matches!(app.state.modal, Modal::None));
-    assert_eq!(app.state.view, View::Dashboard);
+    assert_eq!(app.state.view, View::RepoDetail);
+    assert_eq!(app.state.selected_repo_id.as_deref(), Some("r1"));
     assert!(app.state.selected_worktree_id.is_none());
     let msg = app.state.status_message.as_deref().unwrap();
     assert!(msg.contains("feat-x") && msg.contains("Merged"));
 }
 
 #[test]
+fn worktree_delete_complete_from_dashboard_opened_detail_goes_to_repo_detail() {
+    let mut app = make_app();
+    conductor_core::test_helpers::insert_test_repo(&app.conn, "r1", "my-repo", "/tmp/my-repo");
+    app.state.view = View::WorktreeDetail;
+    app.state.previous_view = Some(View::Dashboard);
+    app.state.selected_repo_id = Some("r1".into());
+    app.state.selected_worktree_id = Some("w1".into());
+    app.update(worktree_delete_ok("w1", "r1"));
+    assert_eq!(app.state.view, View::RepoDetail);
+    assert_eq!(app.state.selected_repo_id.as_deref(), Some("r1"));
+    assert!(app.state.selected_worktree_id.is_none());
+}
+
+#[test]
+fn worktree_delete_complete_missing_repo_falls_back_to_dashboard() {
+    let mut app = make_app();
+    app.state.view = View::WorktreeDetail;
+    app.state.previous_view = Some(View::Dashboard);
+    app.state.selected_repo_id = Some("r1".into());
+    app.state.selected_worktree_id = Some("w1".into());
+    app.update(worktree_delete_ok("w1", "r1"));
+    assert_eq!(app.state.view, View::Dashboard);
+    assert!(app.state.selected_repo_id.is_none());
+    assert!(app.state.selected_worktree_id.is_none());
+}
+
+#[test]
+fn worktree_delete_complete_other_view_keeps_view_and_selection() {
+    let mut app = make_app();
+    conductor_core::test_helpers::insert_test_repo(&app.conn, "r1", "my-repo", "/tmp/my-repo");
+    app.state.view = View::RepoDetail;
+    app.state.selected_repo_id = Some("r1".into());
+    app.state.selected_worktree_id = Some("w2".into());
+    app.update(worktree_delete_ok("w1", "r1"));
+    assert_eq!(app.state.view, View::RepoDetail);
+    assert_eq!(app.state.selected_repo_id.as_deref(), Some("r1"));
+    assert_eq!(app.state.selected_worktree_id.as_deref(), Some("w2"));
+}
+
+#[test]
 fn worktree_delete_complete_err_shows_error() {
     let mut app = make_app();
     app.update(Action::WorktreeDeleteComplete {
-        wt_slug: "feat-x".into(),
+        target: delete_target("w1", "r1"),
         result: Err("worktree busy".into()),
     });
     assert!(matches!(app.state.modal, Modal::Error { .. }));

@@ -5,6 +5,7 @@ use conductor_core::repo::{derive_local_path, RepoManager};
 use crate::action::Action;
 use crate::state::{
     ConfirmAction, FormAction, FormField, FormFieldType, InputAction, Modal, RepoDetailFocus, View,
+    WorktreeDeleteTarget,
 };
 
 use super::helpers::derive_worktree_slug;
@@ -383,16 +384,14 @@ impl App {
 
     pub(super) fn show_delete_worktree_modal(
         &mut self,
-        repo_slug: &str,
-        wt_slug: &str,
+        target: &WorktreeDeleteTarget,
         issue_closed: bool,
         pr_merged: bool,
         has_ticket: bool,
     ) {
-        let on_confirm = ConfirmAction::DeleteWorktree {
-            repo_slug: repo_slug.to_string(),
-            wt_slug: wt_slug.to_string(),
-        };
+        let repo_slug = &target.repo_slug;
+        let wt_slug = &target.wt_slug;
+        let on_confirm = ConfirmAction::DeleteWorktree(target.clone());
 
         if issue_closed && pr_merged {
             // Work is done — simple confirm
@@ -418,10 +417,54 @@ impl App {
             self.state.modal = Modal::ConfirmByName {
                 title: "Delete Worktree".to_string(),
                 message: format!("{reason} This removes the git worktree and branch."),
-                expected: wt_slug.to_string(),
+                expected: wt_slug.clone(),
                 value: String::new(),
                 on_confirm,
             };
+        }
+    }
+
+    /// Restores the view after a successful worktree delete.
+    ///
+    /// A delete started on the worktree's own detail view returns to that
+    /// worktree's repo detail view: the one the user left when they came from
+    /// it, otherwise a freshly built one (or the Dashboard if the repo is
+    /// gone). From any other view the view and the repo selection stay put.
+    pub(super) fn finish_worktree_delete(&mut self, wt_id: &str, repo_id: &str) {
+        let on_deleted_detail = self.state.view == View::WorktreeDetail
+            && self.state.selected_worktree_id.as_deref() == Some(wt_id);
+
+        if !on_deleted_detail {
+            if self.state.selected_worktree_id.as_deref() == Some(wt_id) {
+                self.state.selected_worktree_id = None;
+                self.sync_selection_arcs();
+            }
+            self.refresh_data();
+            return;
+        }
+
+        self.state.selected_worktree_id = None;
+        let previous = self.state.previous_view.take();
+        if previous == Some(View::RepoDetail)
+            && self.state.selected_repo_id.as_deref() == Some(repo_id)
+        {
+            // The repo detail state is still the one the user left;
+            // refresh_data rebuilds its worktree list and clamps indices.
+            self.state.view = View::RepoDetail;
+            self.sync_selection_arcs();
+            self.refresh_data();
+            return;
+        }
+
+        self.sync_selection_arcs();
+        self.refresh_data();
+        match self.state.data.repos.iter().position(|r| r.id == repo_id) {
+            Some(repo_idx) => self.navigate_to_repo_detail(repo_idx),
+            None => {
+                self.state.view = View::Dashboard;
+                self.state.selected_repo_id = None;
+                self.sync_selection_arcs();
+            }
         }
     }
 
@@ -451,6 +494,13 @@ impl App {
                             .is_some_and(|t| t.state == "closed");
                         let has_ticket = wt.ticket_id.is_some();
 
+                        let target = WorktreeDeleteTarget {
+                            repo_slug: repo_slug.clone(),
+                            wt_slug: wt.slug.clone(),
+                            wt_id: wt.id.clone(),
+                            repo_id: wt.repo_id.clone(),
+                        };
+
                         if issue_closed {
                             // Issue is closed — check PR status in background
                             let remote_url = self
@@ -462,16 +512,13 @@ impl App {
                                 .map(|r| r.remote_url.clone())
                                 .unwrap_or_default();
                             let branch = wt.branch.clone();
-                            let slug = wt.slug.clone();
-                            let rs = repo_slug.clone();
                             if let Some(ref tx) = self.bg_tx {
                                 let tx = tx.clone();
                                 std::thread::spawn(move || {
                                     let pr_merged =
                                         conductor_core::github::has_merged_pr(&remote_url, &branch);
                                     let _ = tx.send(Action::DeleteWorktreeReady {
-                                        repo_slug: rs,
-                                        wt_slug: slug,
+                                        target,
                                         issue_closed: true,
                                         pr_merged,
                                         has_ticket: true,
@@ -482,8 +529,7 @@ impl App {
                         } else {
                             // Issue is open or no ticket — no network call needed
                             self.show_delete_worktree_modal(
-                                &repo_slug,
-                                &wt.slug.clone(),
+                                &target,
                                 issue_closed,
                                 false,
                                 has_ticket,

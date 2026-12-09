@@ -477,6 +477,16 @@ impl WorkflowPickerTarget {
     }
 }
 
+/// Identity of a worktree being deleted, carried from the delete prompt through
+/// the background delete and back to the main thread.
+#[derive(Debug, Clone)]
+pub struct WorktreeDeleteTarget {
+    pub repo_slug: String,
+    pub wt_slug: String,
+    pub wt_id: String,
+    pub repo_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
     /// Carry creation params through the clone-warning confirm flow.
@@ -490,10 +500,7 @@ pub enum ConfirmAction {
         /// Set after the user confirms they want to proceed despite uncommitted changes.
         force_dirty: bool,
     },
-    DeleteWorktree {
-        repo_slug: String,
-        wt_slug: String,
-    },
+    DeleteWorktree(WorktreeDeleteTarget),
     UnregisterRepo {
         repo_slug: String,
     },
