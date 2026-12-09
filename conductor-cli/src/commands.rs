@@ -198,8 +198,12 @@ pub enum DevCommands {
         #[arg(long)]
         path: Option<std::path::PathBuf>,
     },
-    /// List registered conductor processes (MCP servers, TUI, web, foreground workflows) and flag stale ones
-    Processes,
+    /// List registered conductor processes (MCP servers, TUI, web, foreground workflows) and flag stale ones (--json for a machine-readable list)
+    Processes {
+        /// Print a JSON array instead of the table (`[]` when none are registered)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
