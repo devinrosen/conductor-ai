@@ -1970,7 +1970,10 @@ fn search_next_and_prev_jump_between_step_agent_matches() {
     app.state.view = View::WorkflowRunDetail;
     app.state.workflow_run_detail_focus = crate::state::WorkflowRunDetailFocus::AgentActivity;
     let mut events = Vec::new();
-    for (i, summary) in ["alpha", "needle one", "beta", "needle two"].iter().enumerate() {
+    for (i, summary) in ["alpha", "needle one", "beta", "needle two"]
+        .iter()
+        .enumerate()
+    {
         let mut ev = crate::state::tests::make_event(&format!("e{i}"), "run");
         ev.summary = summary.to_string();
         events.push(ev);
@@ -1981,7 +1984,10 @@ fn search_next_and_prev_jump_between_step_agent_matches() {
     for c in "NEEDLE".chars() {
         app.update(Action::SearchInput(c));
     }
-    assert_eq!(app.state.step_agent_event_index, 1, "typing jumps to first match");
+    assert_eq!(
+        app.state.step_agent_event_index, 1,
+        "typing jumps to first match"
+    );
     app.update(Action::SearchConfirm);
     app.update(Action::SearchNext);
     assert_eq!(app.state.step_agent_event_index, 3);

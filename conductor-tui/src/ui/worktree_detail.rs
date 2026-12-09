@@ -6,8 +6,8 @@ use ratatui::Frame;
 
 use conductor_core::worktree::WorktreeStatus;
 
-use super::helpers::shorten_paths;
 use super::common::{highlight_matches, render_search_bar, search_title_suffix, split_search_bar};
+use super::helpers::shorten_paths;
 use crate::state::{AppState, ColumnFocus, SearchPane, VisualRow, WorktreeDetailFocus};
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {

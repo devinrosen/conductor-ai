@@ -388,9 +388,7 @@ impl AppState {
         let event_detail_open = matches!(self.modal, Modal::EventDetail { .. });
         self.searches
             .iter()
-            .find(|(pane, s)| {
-                s.editing && (**pane != SearchPane::EventDetail || event_detail_open)
-            })
+            .find(|(pane, s)| s.editing && (**pane != SearchPane::EventDetail || event_detail_open))
             .map(|(pane, _)| *pane)
     }
 
@@ -465,17 +463,13 @@ impl AppState {
                     &self.repo_agent_list_state
                 };
                 let from = list_state.borrow().selected().unwrap_or(0);
-                let found = super::next_match(
-                    rows.len(),
-                    from,
-                    forward,
-                    include_current,
-                    &query,
-                    |i| match rows.get(i)? {
-                        super::VisualRow::Event(ev) => Some(event_text(ev)),
-                        super::VisualRow::RunSeparator(..) => None,
-                    },
-                );
+                let found =
+                    super::next_match(rows.len(), from, forward, include_current, &query, |i| {
+                        match rows.get(i)? {
+                            super::VisualRow::Event(ev) => Some(event_text(ev)),
+                            super::VisualRow::RunSeparator(..) => None,
+                        }
+                    });
                 if let Some(idx) = found {
                     list_state.borrow_mut().select(Some(idx));
                     return true;

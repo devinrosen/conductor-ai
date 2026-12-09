@@ -2008,7 +2008,10 @@ mod tests {
 
         for (focus, pane) in [
             (WorkflowRunDetailFocus::Steps, SearchPane::RunSteps),
-            (WorkflowRunDetailFocus::AgentActivity, SearchPane::StepAgentLog),
+            (
+                WorkflowRunDetailFocus::AgentActivity,
+                SearchPane::StepAgentLog,
+            ),
         ] {
             let mut state = AppState::new();
             state.view = View::WorkflowRunDetail;

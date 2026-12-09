@@ -6,8 +6,8 @@ use ratatui::Frame;
 
 use conductor_core::github::GithubPr;
 
-use super::helpers::{shorten_paths, visual_idx_with_headers};
 use super::common::{highlight_matches, render_search_bar, search_title_suffix, split_search_bar};
+use super::helpers::{shorten_paths, visual_idx_with_headers};
 use crate::state::{AppState, ColumnFocus, RepoDetailFocus, SearchPane, TreePosition, VisualRow};
 
 fn pr_group_key(pr: &GithubPr) -> &'static str {

@@ -865,8 +865,8 @@ pub(crate) fn get_def_step_node_at(
 }
 
 pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
-    let focused =
-        state.column_focus == ColumnFocus::Workflow && state.workflows_focus == WorkflowsFocus::Runs;
+    let focused = state.column_focus == ColumnFocus::Workflow
+        && state.workflows_focus == WorkflowsFocus::Runs;
     let border_color = if focused {
         state.theme.border_focused
     } else {

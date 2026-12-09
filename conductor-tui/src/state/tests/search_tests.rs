@@ -56,7 +56,10 @@ fn matches_is_case_insensitive_substring() {
 
 #[test]
 fn match_ranges_finds_every_case_insensitive_match() {
-    assert_eq!(match_ranges("Needle and NEEDLE", "needle"), vec![0..6, 11..17]);
+    assert_eq!(
+        match_ranges("Needle and NEEDLE", "needle"),
+        vec![0..6, 11..17]
+    );
     assert!(match_ranges("haystack", "needle").is_empty());
     assert!(match_ranges("haystack", "").is_empty());
 }
