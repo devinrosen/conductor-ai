@@ -821,7 +821,7 @@ impl App {
         }
     }
 
-    fn navigate_to_repo_detail(&mut self, repo_idx: usize) {
+    pub(super) fn navigate_to_repo_detail(&mut self, repo_idx: usize) {
         if let Some(repo) = self.state.data.repos.get(repo_idx).cloned() {
             let repo_id = repo.id.clone();
             let remote_url = repo.remote_url.clone();

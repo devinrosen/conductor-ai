@@ -385,6 +385,8 @@ impl App {
         &mut self,
         repo_slug: &str,
         wt_slug: &str,
+        wt_id: &str,
+        repo_id: &str,
         issue_closed: bool,
         pr_merged: bool,
         has_ticket: bool,
@@ -392,6 +394,8 @@ impl App {
         let on_confirm = ConfirmAction::DeleteWorktree {
             repo_slug: repo_slug.to_string(),
             wt_slug: wt_slug.to_string(),
+            wt_id: wt_id.to_string(),
+            repo_id: repo_id.to_string(),
         };
 
         if issue_closed && pr_merged {
@@ -422,6 +426,50 @@ impl App {
                 value: String::new(),
                 on_confirm,
             };
+        }
+    }
+
+    /// Restores the view after a successful worktree delete.
+    ///
+    /// A delete started on the worktree's own detail view returns to that
+    /// worktree's repo detail view: the one the user left when they came from
+    /// it, otherwise a freshly built one (or the Dashboard if the repo is
+    /// gone). From any other view the view and the repo selection stay put.
+    pub(super) fn finish_worktree_delete(&mut self, wt_id: &str, repo_id: &str) {
+        let on_deleted_detail = self.state.view == View::WorktreeDetail
+            && self.state.selected_worktree_id.as_deref() == Some(wt_id);
+
+        if !on_deleted_detail {
+            if self.state.selected_worktree_id.as_deref() == Some(wt_id) {
+                self.state.selected_worktree_id = None;
+                self.sync_selection_arcs();
+            }
+            self.refresh_data();
+            return;
+        }
+
+        self.state.selected_worktree_id = None;
+        let previous = self.state.previous_view.take();
+        if previous == Some(View::RepoDetail)
+            && self.state.selected_repo_id.as_deref() == Some(repo_id)
+        {
+            // The repo detail state is still the one the user left;
+            // refresh_data rebuilds its worktree list and clamps indices.
+            self.state.view = View::RepoDetail;
+            self.sync_selection_arcs();
+            self.refresh_data();
+            return;
+        }
+
+        self.sync_selection_arcs();
+        self.refresh_data();
+        match self.state.data.repos.iter().position(|r| r.id == repo_id) {
+            Some(repo_idx) => self.navigate_to_repo_detail(repo_idx),
+            None => {
+                self.state.view = View::Dashboard;
+                self.state.selected_repo_id = None;
+                self.sync_selection_arcs();
+            }
         }
     }
 
@@ -464,6 +512,8 @@ impl App {
                             let branch = wt.branch.clone();
                             let slug = wt.slug.clone();
                             let rs = repo_slug.clone();
+                            let wid = wt.id.clone();
+                            let rid = wt.repo_id.clone();
                             if let Some(ref tx) = self.bg_tx {
                                 let tx = tx.clone();
                                 std::thread::spawn(move || {
@@ -472,6 +522,8 @@ impl App {
                                     let _ = tx.send(Action::DeleteWorktreeReady {
                                         repo_slug: rs,
                                         wt_slug: slug,
+                                        wt_id: wid,
+                                        repo_id: rid,
                                         issue_closed: true,
                                         pr_merged,
                                         has_ticket: true,
@@ -481,9 +533,14 @@ impl App {
                             }
                         } else {
                             // Issue is open or no ticket — no network call needed
+                            let wt_slug = wt.slug.clone();
+                            let wt_id = wt.id.clone();
+                            let wt_repo_id = wt.repo_id.clone();
                             self.show_delete_worktree_modal(
                                 &repo_slug,
-                                &wt.slug.clone(),
+                                &wt_slug,
+                                &wt_id,
+                                &wt_repo_id,
                                 issue_closed,
                                 false,
                                 has_ticket,

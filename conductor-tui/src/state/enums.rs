@@ -493,6 +493,8 @@ pub enum ConfirmAction {
     DeleteWorktree {
         repo_slug: String,
         wt_slug: String,
+        wt_id: String,
+        repo_id: String,
     },
     UnregisterRepo {
         repo_slug: String,

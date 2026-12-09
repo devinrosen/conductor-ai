@@ -172,6 +172,8 @@ fn snap_modal_confirm() {
         on_confirm: ConfirmAction::DeleteWorktree {
             repo_slug: "my-app".into(),
             wt_slug: "feat-123-add-login".into(),
+            wt_id: "w1".into(),
+            repo_id: "r1".into(),
         },
     };
     insta::assert_snapshot!(render_to_string(&state));

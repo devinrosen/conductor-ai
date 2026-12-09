@@ -37,7 +37,12 @@ impl App {
                     },
                 );
             }
-            ConfirmAction::DeleteWorktree { repo_slug, wt_slug } => {
+            ConfirmAction::DeleteWorktree {
+                repo_slug,
+                wt_slug,
+                wt_id,
+                repo_id,
+            } => {
                 let Some(bg_tx) = self.require_bg_tx() else {
                     return;
                 };
@@ -55,6 +60,8 @@ impl App {
                     })();
                     let _ = bg_tx.send(Action::WorktreeDeleteComplete {
                         wt_slug,
+                        wt_id,
+                        repo_id,
                         result: result.map_err(|e| e.to_string()),
                     });
                 });
