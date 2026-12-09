@@ -20,6 +20,21 @@
 # hook_review_rounds, hook_review_blocking, hook_review_summary, hook_pr_created (#3629:
 # "true" when the last push-and-pr step created the PR (its pr_created marker), "false"
 # when it found the PR already open or had no changes, "" when no push-and-pr ran).
+#
+# Reviews in a called iterate-pr (#3681): the engine passes a child workflow's own steps up
+# to its parent, one level only, followed by the call's summary entry (step = the workflow
+# name, no structured output). review-pr's review-aggregator is two levels below
+# ticket-to-pr, so ticket-to-pr never sees it. iterate-pr's final hook-context, one level
+# down, already holds that call's review values, so for each `iterate-pr` summary entry the
+# script takes the last hook-context with structured output since the previous `iterate-pr`
+# entry, when its hook_review_verdict is non-empty. The verdict, blocking count and summary
+# come from whichever is later in prior_contexts, the last direct review-aggregator or the
+# last such nested result; the rounds are the direct aggregators plus every nested
+# hook_review_rounds, so the two iterate-pr calls of auto_merge add up. Without an
+# `iterate-pr` entry (inside iterate-pr or quick-fix-pr themselves) hook-context entries are
+# ignored, so in-loop values are never counted twice. Known edge: a repo's
+# hook-after-iterate containing its own step named hook-context would be picked instead of
+# iterate-pr's final one.
 set -uo pipefail
 
 unset_if_placeholder() {
@@ -62,10 +77,40 @@ if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_
   # appends shares the name verify and has none.
   def with_output($name):
     [ .[] | objects | select(.step == $name) | (.structured_output // empty) | json_obj ];
+  def so: (.structured_output // empty) | json_obj;
+  def str: if . == null then "" else tostring end;
   with_output("verify") as $verifies
-  | with_output("review-aggregator") as $reviews
+  | [ to_entries[] | select(.value | type == "object") ] as $entries
+  # Direct reviews: review-aggregator entries with structured output, by index.
+  | [ $entries[] | select(.value.step == "review-aggregator") | {idx: .key, o: (.value | so)} ]
+    as $direct
+  # Nested reviews (#3681): the last hook-context with output before each iterate-pr entry.
+  | (reduce $entries[] as $x ({last: null, out: []};
+       if $x.value.step == "hook-context" then
+         ([ $x.value | so ] | first) as $o
+         | if $o == null then . else .last = {idx: $x.key, o: $o} end
+       elif $x.value.step == "iterate-pr" then
+         (if .last != null and ((.last.o.hook_review_verdict | str) != "")
+          then .out += [.last] else . end)
+         | .last = null
+       else . end)
+     | .out) as $nested
+  | ([ $direct[]
+       | {idx,
+          verdict: (if .o.overall_approved == true then "approved"
+                    elif .o.overall_approved == false then "changes_requested"
+                    else "" end),
+          blocking: ((.o.blocking_findings // []) | length | tostring),
+          summary: (.o.summary // "" | tostring)} ]
+     + [ $nested[]
+       | {idx,
+          verdict: (.o.hook_review_verdict | str),
+          blocking: (.o.hook_review_blocking | str),
+          summary: (.o.hook_review_summary | str)} ]
+     | sort_by(.idx) | last) as $r
+  | (($direct | length)
+     + ([ $nested[] | (.o.hook_review_rounds | tonumber? // 0) ] | add // 0)) as $rounds
   | ($verifies | last) as $v
-  | ($reviews | last) as $r
   | ([ .[] | objects | select(.step == "push-and-pr") ] | last) as $push
   | {
       hook_pr_number: $pr_number,
@@ -81,15 +126,10 @@ if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_
          elif ($v.failure_count | type) == "number" then ($v.failure_count | tostring)
          else ([ ($v.checks // [])[] | select(.status == "fail") ] | length | tostring) end),
       hook_verify_runs: (if ($verifies | length) == 0 then "" else ($verifies | length | tostring) end),
-      hook_review_verdict:
-        (if $r == null then ""
-         elif $r.overall_approved == true then "approved"
-         elif $r.overall_approved == false then "changes_requested"
-         else "" end),
-      hook_review_rounds: (if ($reviews | length) == 0 then "" else ($reviews | length | tostring) end),
-      hook_review_blocking:
-        (if $r == null then "" else (($r.blocking_findings // []) | length | tostring) end),
-      hook_review_summary: (if $r == null then "" else ($r.summary // "" | tostring) end),
+      hook_review_verdict: (if $r == null then "" else $r.verdict end),
+      hook_review_rounds: (if $r == null and $rounds == 0 then "" else ($rounds | tostring) end),
+      hook_review_blocking: (if $r == null then "" else $r.blocking end),
+      hook_review_summary: (if $r == null then "" else $r.summary end),
       hook_pr_created:
         (if $push == null then ""
          elif ($push.markers | if type == "array" then any(.[]; . == "pr_created") else false end)
