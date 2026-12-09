@@ -81,6 +81,7 @@ jobs:
               - '.conductor/tests/**'
               - 'pipeline/**'
               - 'scripts/release/**'
+              - 'scripts/prune-cargo-target.sh'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
 

@@ -66,8 +66,23 @@ Cost is small — the cross-worktree cache more than pays for the lost
 intra-worktree incremental speedup.
 
 The first worktree pays full compile cost; subsequent worktrees pull unchanged
-crates from cache. `target/` still grows per-worktree (linker output) and is
-cleaned up automatically when conductor deletes the worktree.
+crates from cache. A worktree's own `target/` still grows per-worktree (linker
+output) and is cleaned up automatically when conductor deletes the worktree;
+the shared `~/.conductor/cargo-target` below is not.
+
+### Shared target-dir prune
+
+`build.sh`, `restart.sh`, `install-cli.sh`, `install-web.sh` and `trace.sh`
+share `CARGO_TARGET_DIR=~/.conductor/cargo-target`. Before it builds,
+`build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-target.sh`, which
+deletes `debug/` build units (a crate build's `deps`, `build`, `.fingerprint`
+and `incremental` entries, grouped by cargo's hash) untouched for 14 days and
+prints how many it removed and the space freed. It never touches `release/`
+or the top-level binaries, and it skips while a cargo build holds
+`debug/.cargo-lock` (without perl, while any cargo process runs). A failed
+prune never fails the build. `CONDUCTOR_CARGO_PRUNE_DAYS=N` sets the age, and
+`CONDUCTOR_CARGO_PRUNE_DAYS=0` turns the prune off. Run it by hand with
+`--dry-run`, `--days N` or `--target-dir DIR` (#3685).
 
 ## Architecture
 
@@ -134,7 +149,7 @@ GitHub Actions runs on PRs to `main` (`.github/workflows/ci.yml`):
 - **Format** — `cargo fmt --all --check`
 - **Clippy** — `cargo clippy --workspace --all-targets -- -D warnings`
 - **Test** — `cargo test --workspace`
-- **Pipeline Scripts** — `.conductor/tests/run.sh`, fixture tests for `.conductor/scripts/*`; also covers `scripts/release/bump.sh` and `package-base.sh`, and runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`); runs when `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**` or `scripts/release/**` or `.github/actions/**` changes and reports success when skipped; it also runs the `fetch-pipeline-base` action against release 0.25.1 as a smoke
+- **Pipeline Scripts** — `.conductor/tests/run.sh`, fixture tests for `.conductor/scripts/*`; also covers `scripts/release/bump.sh` and `package-base.sh`, and runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`); runs when `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh` or `.github/actions/**` changes and reports success when skipped; it also runs the `fetch-pipeline-base` action against release 0.25.1 as a smoke
 
 Branch ruleset on `main`: PRs required, linear history (squash/rebase only), `Clippy`, `Test` and `Validate Workflows` must pass. Branch ruleset on `release/**`: `Clippy`, `Test` and `Validate Workflows` must pass to merge a PR, no deletion or force push; repo admins may bypass, because the branch's creation and its `release:` bump commit are pushed directly. `Validate Workflows` runs `conductor workflow validate --all --templates` and reports success when its path filter skips it. Tag ruleset: `v*` tags cannot be deleted or overwritten.
 
