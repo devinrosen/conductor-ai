@@ -359,8 +359,7 @@ pub enum Action {
 
     // Background result for worktree delete readiness check
     DeleteWorktreeReady {
-        repo_slug: String,
-        wt_slug: String,
+        target: crate::state::WorktreeDeleteTarget,
         issue_closed: bool,
         pr_merged: bool,
         has_ticket: bool,
@@ -380,7 +379,7 @@ pub enum Action {
         result: Result<String, String>,
     },
     WorktreeDeleteComplete {
-        wt_slug: String,
+        target: crate::state::WorktreeDeleteTarget,
         result: Result<String, String>,
     },
     RepoUnregisterComplete {
