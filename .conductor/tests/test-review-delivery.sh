@@ -5,7 +5,7 @@ set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 source "$SCRIPTS/lib-review-delivery.sh"
 
-unset REVIEW_DELIVERY CONDUCTOR_PIPELINE_REPO
+unset REVIEW_DELIVERY CONDUCTOR_PIPELINE_REPO REVIEW_SKIPPED_REVIEWERS REVIEW_SINCE_LAST_REVIEW REVIEW_COVERAGE
 
 # The stub gh: `api graphql` prints $GH_STUB_DIR/nodes.json's nodes one per line (what the
 # library's --jq selects); `api --paginate .../reviews` prints reviews.json one per line.
@@ -130,5 +130,35 @@ echo '[{"id":1,"body":"x","state":"APPROVED","commit_id":"abc"},{"id":2,"body":"
 out=$(cd "$d" && PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" conductor_reviews o/r 7) || fail "conductor_reviews failed"
 assert_eq "2" "$(printf '%s' "$out" | jq 'length')" "every review"
 assert_eq "abc" "$(printf '%s' "$out" | jq -r '.[0].commit_id')" "commit_id kept"
+
+# --- review_setting: the boolean [review] section settings (#3665) ---
+# setting_in DIR KEY DEFAULT — review_setting's output with DIR as the cwd; stderr to $d/err.
+setting_in() {
+  (cd "$1" && review_setting "$2" "$3" 2>"$1/err")
+}
+
+case_begin "review_setting: the default without a file or key; bare and quoted booleans"
+d=$(scratch_dir)
+assert_eq "true" "$(setting_in "$d" coverage true)" "no file"
+mkdir -p "$d/.conductor"
+printf '%s\n' '[review]' 'delivery = "comment"' > "$d/.conductor/pipeline.toml"
+assert_eq "true" "$(setting_in "$d" coverage true)" "no key"
+printf '%s\n' '[models]' 'coverage = false' '[review]' 'coverage = false   # off' 'since_last_review = "false"' "skipped_reviewers = 'true'" > "$d/.conductor/pipeline.toml"
+assert_eq "false" "$(setting_in "$d" coverage true)" "bare false, other tables ignored"
+assert_eq "false" "$(setting_in "$d" since_last_review true)" "quoted false"
+assert_eq "true" "$(setting_in "$d" skipped_reviewers false)" "single-quoted true"
+assert_eq "comment" "$(cd "$d" && review_delivery 2>/dev/null || echo ERR)" "delivery unaffected"
+
+case_begin "review_setting: an invalid value warns and keeps the default; the env wins; the repo's file is the fallback"
+d=$(scratch_dir)
+mkdir -p "$d/.conductor"
+printf '%s\n' '[review]' 'coverage = "maybe"' > "$d/.conductor/pipeline.toml"
+assert_eq "true" "$(setting_in "$d" coverage true)" "invalid value"
+case "$(cat "$d/err")" in *"[review] coverage must be true or false, got \"maybe\""*) ;; *) fail "no warning: $(cat "$d/err")" ;; esac
+assert_eq "false" "$(REVIEW_COVERAGE=false setting_in "$d" coverage true)" "env override"
+e=$(scratch_dir)
+repo=$(scratch_dir)
+printf '%s\n' '[review]' 'since_last_review = false' > "$repo/pipeline.toml"
+assert_eq "false" "$(CONDUCTOR_PIPELINE_REPO="$repo" setting_in "$e" since_last_review true)" "repo fallback"
 
 finish

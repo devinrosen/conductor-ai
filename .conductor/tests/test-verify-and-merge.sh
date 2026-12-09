@@ -301,6 +301,14 @@ run_ready
 assert_exit 1
 assert_stderr_contains "not All Clear"
 
+case_begin "an incomplete review (incomplete: true in its payload) is refused (#3665)"
+new_case
+INCOMPLETE_PAYLOAD=$(jq -nc '{v: 1, overall_approved: true, incomplete: true, blocking_findings: [], summary: "s"}')
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(printf '## Conductor Review Swarm — Incomplete\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$INCOMPLETE_PAYLOAD")")")]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "is incomplete"
+
 case_begin "no payload: the All Clear heading counts"
 new_case
 echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — All Clear\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"

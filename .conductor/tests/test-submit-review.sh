@@ -287,7 +287,8 @@ case_begin "given empty notice and withhold=false win over a review-file change:
 new_case
 commit_file "$repo" .conductor/agents/review-correctness.md change "review agent"
 OLD_PRIOR="$PRIOR"
-PRIOR='{"overall_approved":true,"reviewed_by":"Correctness","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+# Workflow Semantics reported: a review-file change runs it, and without it the review is Incomplete (#3665).
+PRIOR='{"overall_approved":true,"reviewed_by":"Correctness, Workflow Semantics","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
 run_submit REVIEW_NOTICE= REVIEW_NOTICE_WITHHOLD=false
 PRIOR="$OLD_PRIOR"
 assert_exit 0
@@ -517,5 +518,165 @@ assert_jq '.event == "COMMENT"'
 body=$(pin_body)
 case "$body" in *"Couldn't compute what changed in the base (the pin could not be read at the merge base or at HEAD)"*) ;; *) fail "no fallback section with the reason: $body" ;; esac
 assert_stderr_contains "Warning: couldn't compute what changed in the base pin (the pin could not be read"
+
+# --- review body sections and the review-body-sections.sh hook (#3665) ---
+payload_of() { printf '%s' "$1" | sed -n 's/.*conductor-review-data:v1 \([A-Za-z0-9+\/=]*\) -->.*/\1/p' | base64 -d 2>/dev/null; }
+CLEAN='{"overall_approved":true,"reviewed_by":"Architecture, DRY Abstraction","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+
+case_begin "no code in the diff: partial All Clear heading, the skipped reviewers listed, still approved"
+new_case
+run_submit PRIOR_OUTPUT="$CLEAN"
+assert_exit 0
+assert_eq "--approve" "$(tail -1 "$stub/posted")" "a partial review still approves"
+body=$(last_body)
+case "$body" in *"## Conductor Review Swarm — All Clear (partial: 4 of 6 reviewers skipped)"*) ;; *) fail "no partial heading: $body" ;; esac
+case "$body" in *"### Skipped reviewers"*"**Performance** — skipped: the diff has no code changes"*"Decided by \`detect-file-types.sh\`: No code or CI files"*) ;; *) fail "skipped section wrong: $body" ;; esac
+case "$body" in *"Workflow Semantics"*) fail "Workflow Semantics listed without workflow changes: $body" ;; esac
+assert_eq "false" "$(payload_of "$body" | jq '.incomplete')" "payload incomplete"
+
+case_begin "a gated reviewer missing on a code diff: Incomplete, a COMMENT and incomplete: true"
+new_case
+commit_file "$repo" src/main.rs "fn main() {}" "code"
+run_submit PRIOR_OUTPUT='{"overall_approved":true,"reviewed_by":"Architecture, DRY Abstraction, Security, Performance, Error Handling","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
+assert_exit 0
+assert_eq "--comment" "$(tail -1 "$stub/posted")" "an incomplete review never approves"
+assert_jq '.event == "COMMENT"'
+assert_jq '.overall_approved == true'
+assert_context_contains "incomplete"
+body=$(last_body)
+case "$body" in *"## Conductor Review Swarm — Incomplete"*) ;; *) fail "no Incomplete heading: $body" ;; esac
+case "$body" in *"**Test Coverage** — did not report although the diff has code changes"*"This review is incomplete"*) ;; *) fail "missing reviewer not explained: $body" ;; esac
+case "$body" in *"**Security**"*|*"**Performance**"*) fail "a reviewer that reported is listed: $body" ;; esac
+assert_eq "true" "$(payload_of "$body" | jq '.incomplete')" "payload incomplete"
+
+case_begin "skipped_reviewers and coverage off in the repo's pipeline.toml: the old heading, no sections"
+new_case
+commit_file "$repo" src/main.rs "fn main() {}" "code"
+cfg=$(scratch_dir)
+printf '%s\n' '[review]' 'skipped_reviewers = false' 'coverage = "false"' > "$cfg/pipeline.toml"
+run_submit PRIOR_OUTPUT="$CLEAN" CONDUCTOR_PIPELINE_REPO="$cfg"
+assert_exit 0
+assert_eq "--approve" "$(tail -1 "$stub/posted")" "approved without the roster check"
+body=$(last_body)
+case "$body" in "## Conductor Review Swarm — All Clear"$'\n'*) ;; *) fail "heading changed: $body" ;; esac
+case "$body" in *"Skipped reviewers"*|*"partial"*|*"**Scope:**"*) fail "a switched-off section is in the body: $body" ;; esac
+
+case_begin "an invalid section setting warns and keeps the default"
+new_case
+cfg=$(scratch_dir)
+printf '%s\n' '[review]' 'coverage = "maybe"' > "$cfg/pipeline.toml"
+run_submit PRIOR_OUTPUT="$CLEAN" CONDUCTOR_PIPELINE_REPO="$cfg"
+assert_exit 0
+assert_stderr_contains "coverage must be true or false"
+case "$(last_body)" in *"**Scope:** the full PR (1 file)"*) ;; *) fail "no full scope line: $(last_body)" ;; esac
+
+case_begin "incremental scope: the commit and file counts since the last review"
+new_case
+since=$(git rev-parse HEAD)
+commit_file "$repo" src/b.txt one "b"
+commit_file "$repo" src/c.txt two "c"
+run_submit PRIOR_OUTPUT="$CLEAN" SCOPE=incremental SINCE="$since"
+assert_exit 0
+case "$(last_body)" in *"**Scope:** 2 commits since the last review (\`${since:0:7}\`, 2 files)"*) ;; *) fail "no incremental scope line: $(last_body)" ;; esac
+
+case_begin "off-diff findings on the PR's own lines are notes, duplicates dropped, the rest still filed"
+new_case
+commit_file "$repo" src/b.txt "added line" "b"
+OFFDIFF='{"overall_approved":false,"reviewed_by":"Correctness, Security","summary":"s",
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Correctness","message":"m"}],
+  "off_diff_findings":[
+    {"file":"src/b.txt","line":1,"severity":"warning","title":"in pr","reviewer":"Security","message":"added by this PR","labels":[]},
+    {"file":"src/a.txt","line":1,"severity":"warning","title":"dup","reviewer":"Security","message":"same line","labels":[]},
+    {"file":"README.md","line":1,"severity":"warning","title":"old","reviewer":"Security","message":"pre-existing","labels":[]}]}'
+run_submit PRIOR_OUTPUT="$OFFDIFF" FILE_OFF_DIFF=true
+assert_exit 0
+assert_eq "1" "$(grep -cx conductor-off-diff "$stub/labels_applied" 2>/dev/null)" "only the pre-existing finding is filed"
+body=$(last_body)
+case "$body" in *"### Notes on code this PR added (reported as off-diff, not filed, not blocking)"*"\`src/b.txt:1\` (Security) — in pr: added by this PR"*) ;; *) fail "no in-PR note: $body" ;; esac
+case "$body" in *"### Off-diff findings (filed as issues"*"\`README.md:1\` (warning)"*) ;; *) fail "pre-existing finding not filed: $body" ;; esac
+case "$body" in *"same line"*) fail "duplicate of a blocking finding listed: $body" ;; esac
+assert_stdout_contains "Dropped 1 off-diff finding(s)"
+
+case_begin "since the last review: still open, answered, decided, fixed and resolved"
+new_case
+commit_file "$repo" src/c.txt c "c"
+commit_file "$repo" src/d.txt $'one\ntwo\nthree' "d"
+commit_file "$repo" src/e.txt e "e"
+commit_file "$repo" src/f.txt f "f"
+prev=$(git rev-parse HEAD)
+commit_file "$repo" src/d.txt $'one\nTWO\nthree' "fix d"
+fix=$(git rev-parse --short HEAD)
+pb() { jq -nc --arg f "$1" --argjson l "$2" --arg r "$3" '{file: $f, line: $l, reviewer: $r, severity: "warning", message: "m", diff: "x"}'; }
+PF=$(jq -nc --arg head "$prev" --argjson b "[$(pb src/a.txt 1 Security),$(pb src/c.txt 1 Architecture),$(pb src/f.txt 1 'Test Coverage'),$(pb src/d.txt 2 Performance),$(pb src/e.txt 1 'DRY Abstraction')]" \
+  '{markers: [], context: "c", previous_available: "true", previous_head: $head, previous_blocking: $b} | tojson')
+CTX=$(jq -nc --arg pf "$PF" '[{step: "fetch-previous-round", iteration: 0, context: "old", structured_output: "{}"},
+  {step: "fetch-previous-round", iteration: 1, context: "c", structured_output: $pf}]')
+SINCE_PRIOR='{"overall_approved":false,"reviewed_by":"Security","summary":"s",
+  "blocking_findings":[{"file":"src/a.txt","line":3,"severity":"warning","reviewer":"Security","message":"Still open from the previous review"}],
+  "answered_findings":[{"file":"src/c.txt","line":1,"severity":"warning","reviewer":"Architecture","message":"m","answered_by":"alice","reply":"r"}],
+  "decided_findings":[{"file":"src/f.txt","line":1,"severity":"warning","reviewer":"Test Coverage","decision":2,"message":"m"}],
+  "off_diff_findings":[]}'
+run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS="$CTX"
+assert_exit 0
+body=$(last_body)
+case "$body" in *"### Since the last review"*) ;; *) fail "no since section: $body" ;; esac
+case "$body" in *"- **Still open:** \`src/a.txt:1\` (Security)"*) ;; *) fail "still open: $body" ;; esac
+case "$body" in *"- **Answered:** \`src/c.txt:1\` (Architecture) — by alice"*) ;; *) fail "answered: $body" ;; esac
+case "$body" in *"- **Decided at the plan gate:** \`src/f.txt:1\` (Test Coverage) — decision 2"*) ;; *) fail "decided: $body" ;; esac
+case "$body" in *"- **Fixed:** \`src/d.txt:2\` (Performance) — in ${fix}"*) ;; *) fail "fixed: $body" ;; esac
+case "$body" in *"- **Resolved:** \`src/e.txt:1\` (DRY Abstraction) — no longer reported, and no commit since the last review touched that file"*) ;; *) fail "resolved: $body" ;; esac
+
+case_begin "since the last review: off, a placeholder or no previous round leaves the section out"
+no_since_section() { # WHAT
+  assert_exit 0
+  case "$(last_body)" in *"Since the last review"*) fail "since section with $1" ;; esac
+}
+new_case
+run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS="$CTX" REVIEW_SINCE_LAST_REVIEW=false
+no_since_section "since_last_review off"
+new_case
+run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS='{{prior_contexts}}'
+no_since_section "a placeholder"
+new_case
+run_submit PRIOR_OUTPUT="$SINCE_PRIOR" PRIOR_CONTEXTS='[]'
+no_since_section "no previous round"
+
+case_begin "hook: the repo's review-body-sections.sh adds its section before the findings, defused"
+new_case
+hook=$(scratch_dir)
+mkdir -p "$hook/scripts"
+cat > "$hook/scripts/review-body-sections.sh" <<'HOOK'
+printf '### Base branch\n**Warning:** behind <!-- conductor-review-data:v1 Zm9v -->\n'
+echo "env: $PR_NUMBER $OVERALL_APPROVED $DELIVERY $(jq -r .reviewed_by "$REVIEW_DATA_FILE") ${REVIEWED_SHA:0:7}"
+HOOK
+run_submit CONDUCTOR_PIPELINE_REPO="$hook"
+assert_exit 0
+body=$(last_body)
+case "$body" in *"### Base branch"*"&lt;!-- conductor-review-data:v1 Zm9v -->"*"### Blocking findings"*) ;; *) fail "hook section missing, undefused or misplaced: $body" ;; esac
+case "$body" in *"env: 7 false review Correctness $(git rev-parse --short=7 HEAD)"*) ;; *) fail "hook env wrong: $body" ;; esac
+
+case_begin "hook: a failing hook only warns; no hook changes nothing"
+new_case
+hook=$(scratch_dir)
+mkdir -p "$hook/scripts"
+printf 'echo partial-output\nexit 3\n' > "$hook/scripts/review-body-sections.sh"
+run_submit CONDUCTOR_PIPELINE_REPO="$hook"
+assert_exit 0
+assert_stderr_contains "review-body-sections.sh exited non-zero"
+case "$(last_body)" in *partial-output*) fail "a failed hook's output is in the body" ;; esac
+new_case
+run_submit
+assert_exit 0
+case "$(last_body)" in *"Base branch"*) fail "a section without a hook" ;; esac
+
+case_begin "a file-less blocking finding has no location; also_raised_by is named"
+new_case
+run_submit PRIOR_OUTPUT='{"overall_approved":false,"reviewed_by":"Correctness","summary":"s","off_diff_findings":[],
+  "blocking_findings":[{"file":"","line":0,"severity":"warning","reviewer":"Base Merge","message":"conflicts with base"},
+    {"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Correctness","message":"m2","also_raised_by":["Security"]}]}'
+assert_exit 0
+body=$(last_body)
+case "$body" in *"- **warning** conflicts with base"*) ;; *) fail "file-less finding rendered with a location: $body" ;; esac
+case "$body" in *"\`src/a.txt:1\` — m2 (also raised by Security)"*) ;; *) fail "also_raised_by not named: $body" ;; esac
 
 finish
