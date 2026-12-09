@@ -212,6 +212,110 @@ run_script detect-file-types.sh BASE_BRANCH=main SCOPE=incremental "SINCE=$SINCE
 assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
 assert_context_contains ".conductor/verify.toml:2"
 assert_context_contains "the PR diff against origin/main"
+
+# Deny-list mode (#3664): every changed file is code unless not_code_* excludes it.
+DENY='[review]
+code = "all-except"
+not_code_extensions = ["md"]
+not_code_globs = ["docs/**", "*.xcassets/**"]'
+
+case_begin "deny-list: a file with no configured extension is code"
+review_repo "$DENY" App/x.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains "App/x.swift"
+assert_context_contains "every file is code unless excluded"
+
+case_begin "deny-list: a CI file is code"
+review_repo "$DENY" .github/workflows/ci.yml
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+
+case_begin "deny-list: .md at the root and nested is not code"
+review_repo "$DENY" NOTES.md Sources/notes.md
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "deny-list: *.xcassets/** matches at any depth"
+review_repo "$DENY" App/Assets.xcassets/icon.imageset/Contents.json
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "deny-list: a deny beats the *.sh rule"
+review_repo "$DENY" docs/x.sh
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "deny-list: only the denied files drop out of a mixed diff"
+review_repo "$DENY" docs/x.md App/y.swift
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains "Found 1 code file(s)"
+assert_context_contains "App/y.swift"
+
+case_begin "deny-list: .conductor/ non-.sh files are skipped without include_conductor"
+review_repo "$DENY" .conductor/scripts/x.py .conductor/workflows/x.wf
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+review_repo "$DENY" .conductor/scripts/x.sh
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+
+case_begin "deny-list: include_conductor = true makes .conductor/ files code"
+review_repo "$DENY
+include_conductor = true" .conductor/scripts/x.py
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains ".conductor/scripts/x.py"
+review_repo "$DENY
+include_conductor = true" .conductor/workflows/x.wf
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+
+case_begin "listed mode: include_conductor = true classifies .conductor/ files by the allow-list"
+review_repo '[review]
+include_conductor = true
+code_extensions = ["py"]' .conductor/scripts/x.py
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes
+assert_context_contains ".conductor/scripts/x.py"
+review_repo '[review]
+include_conductor = true
+code_extensions = ["py"]' .conductor/workflows/x.wf
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "listed mode: without include_conductor a .conductor/ .py stays skipped"
+review_repo '[review]
+code_extensions = ["py"]' .conductor/scripts/x.py
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+# aperture-live-ios's config, which replaces its detect-file-types.sh override.
+APERTURE='[review]
+code = "all-except"
+include_conductor = true
+detect_diff = "full"
+not_code_extensions = ["md", "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "pdf", "mov", "mp4"]
+not_code_globs = ["docs/**", "*.xcassets/**"]'
+
+case_begin "deny-list: aperture's config gives no markers for images, docs and asset catalogs"
+review_repo "$APERTURE" docs/guide.md docs/shot.png App/Res/icon.svg App/Assets.xcassets/AppIcon.appiconset/Contents.json CHANGES.md
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_no_markers
+
+case_begin "deny-list: aperture's config makes a .wf change code"
+review_repo "$APERTURE" .conductor/workflows/ticket-to-pr.wf
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+
+case_begin "deny-list: a mode-mismatch config fails open"
+review_repo '[review]
+code = "all-except"
+code_extensions = ["swift"]' docs/x.md
+run_script detect-file-types.sh BASE_BRANCH=main
+assert_exit 0; assert_marker has_code_changes; assert_marker has_security_changes
+assert_context_contains "can't be combined with code = \"all-except\""
 cd "$repo" || die "cd failed"
 
 case_begin "unset BASE_BRANCH fails"

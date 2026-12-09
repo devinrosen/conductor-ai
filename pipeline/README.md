@@ -488,6 +488,10 @@ analyze-ux = ["repo=my-repo"]
 code_extensions = ["swift", "py"] # default: rs ts tsx js css. Extensions without the dot; replaces the default
 code_names = ["Package.resolved"] # default: the root Cargo.toml and Cargo.lock. Exact file names, any directory
 detect_diff = "full"            # default: "scope". "full" decides from the PR's full diff on every review
+include_conductor = true        # default: false. Classify .conductor/ files like any others, in either mode
+# code = "all-except"           # default: "listed" (the two lists above). Deny-list mode (base 0.27.2+):
+# not_code_extensions = ["md"]  #   every file is code unless these extensions or globs exclude it;
+# not_code_globs = ["docs/**"]  #   can't be combined with code_extensions or code_names
 ```
 
 A repo that isn't built with cargo declares its commands instead (#3625):
@@ -563,13 +567,45 @@ allowed, `.swift` and `*.swift` are errors) and match the end of the path, case-
 `code_names` entries are file names without a directory and match in any directory. An empty
 array means none. The config doesn't change the other rules: `*.sh` outside `docs/` and
 everything under `.githooks/` are always code, `.github/workflows/*` and
-`.github/actions/*/action.yml` files get only the security review, and `.conductor/`, `docs/`,
-the rest of `.github/` and root `*.md` files are never code. With `detect_diff = "full"`, an
+`.github/actions/*/action.yml` files get only the security review, and `.conductor/` (unless
+`include_conductor`), `docs/`, the rest of `.github/` and root `*.md` files are never code. With `detect_diff = "full"`, an
 incremental review (`scope = incremental`) still decides from the whole PR diff, so a review
 after a docs-only push runs the code reviewers again: more reviewer runs, in exchange for not
 skipping them when the code changed earlier in the PR. Only `detect-file-types.sh` reads it;
 `detect-workflow-changes.sh` keeps following the review's scope. Without the table nothing
 changes.
+
+`include_conductor = true` (a bare TOML bool) drops the `.conductor/` skip, so a change to
+`.conductor/scripts/x.py` or a `.wf` file is classified like any other file: by the lists in the
+default mode, by the deny lists in deny-list mode. Without it, only `*.sh` files under
+`.conductor/` count as code.
+
+`code = "all-except"` (#3664, base 0.27.2 or later; an older base rejects the keys as unknown)
+turns the classification around for a repo where almost every file is code. Every changed file
+is code unless it ends in `.<ext>` for an entry of `not_code_extensions` (extensions without the
+dot, as for `code_extensions`) or matches a `not_code_globs` pattern. A deny always wins, over
+the `*.sh` and `.githooks/` rules too. Everything else is code: CI files get all the code
+reviewers, not just the security review, and `docs/`, `.github/` and root `*.md` files are code
+unless a deny list says otherwise. A glob is a bash `[[ == ]]` pattern on the repo-relative path,
+matched case-sensitively, and its `*` also matches `/`: `*.md` matches at any depth, and `**`
+means the same as `*`. A glob must not be empty or start with `/`. `not_code_*` without
+`code = "all-except"`, or `code_extensions` / `code_names` with it, is a config error, which
+runs the code reviewers on the full diff and names the error. aperture-live-ios's config:
+
+```toml
+[review]
+code = "all-except"
+include_conductor = true
+detect_diff = "full"
+not_code_extensions = ["md", "png", "jpg", "jpeg", "gif", "heic", "webp", "svg", "pdf", "mov", "mp4"]
+not_code_globs = ["docs/**", "*.xcassets/**"]
+```
+
+The classifier reads `verify.toml` on every run, so an override that re-runs it (a
+`submit-review.sh` that lists the skipped reviewers, say) gets the same settings without a
+change. It must find it with `lib_path detect-file-types.sh`, not
+`$(dirname "${BASH_SOURCE[0]}")/detect-file-types.sh`, which no longer exists once the repo
+deletes its own copy.
 
 A change to `verify.toml` or `pipeline.toml` counts as a pipeline change (#3578), because either
 can change how validate and the smokes run: `detect-workflow-changes.sh` reports
