@@ -269,10 +269,15 @@ isolate_agents = false
 Whether a run is isolated is, highest first:
 
 1. `[repos.<slug>] isolate_agents` in `~/.conductor/config.toml`;
-2. `[agents] isolate` in `.conductor/pipeline.toml`: the worktree's file if it exists, else the
-   repo's (the same rule as `[models]`);
+2. `[agents] isolate` in the **registered checkout's** `.conductor/pipeline.toml`;
 3. on.
 
+- **The worktree's own file is not read.** Unlike `[models]`, a PR branch can't opt its own
+  agents out: review, triage and address-reviews agents run with permissions skipped and read
+  the PR's untrusted text, and with isolation off they would load the user's MCP servers and
+  plugins. The trade-off: a change to `[agents]` takes effect once it is on the registered
+  checkout (merged and pulled), not on the branch that makes it. Use `isolate_agents` in
+  `~/.conductor/config.toml` to turn it off at once.
 - **Read live** at each agent run, like `[models]`, and never recorded on the run.
 - **Fails closed.** A `pipeline.toml` that can't be parsed logs a warning and keeps isolation
   on. `isolate` takes a TOML bool only; any other key in `[agents]` is an error.

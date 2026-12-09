@@ -187,24 +187,19 @@ fn worktree_repo(
     RepoManager::new(conn, config).get_by_id(&wt.repo_id).ok()
 }
 
-/// Whether an agent run in `working_dir` is launched isolated from the user's Claude setup
-/// (#3729): the user's `[repos.<slug>] isolate_agents`, else `[agents] isolate` in the
-/// applicable `.conductor/pipeline.toml`, else on. A `pipeline.toml` that can't be read keeps
+/// Whether an agent run is launched isolated from the user's Claude setup (#3729): the user's
+/// `[repos.<slug>] isolate_agents`, else `[agents] isolate` in the registered checkout's
+/// `.conductor/pipeline.toml` (never the worktree's own file), else on. A `pipeline.toml` that can't be read keeps
 /// isolation on, with a warning: a broken file must not widen what agents load.
 fn agent_isolation(
     config: &Config,
     repo: Option<&conductor_core::repo::Repo>,
-    working_dir: &str,
 ) -> conductor_core::pipeline::AgentIsolation {
     let user = repo
         .and_then(|r| config.repos.get(&r.slug))
         .and_then(|s| s.isolate_agents);
     let repo_path = repo.map(|r| r.local_path.as_str()).unwrap_or("");
-    match conductor_core::pipeline::resolve_agent_isolation(
-        user,
-        std::path::Path::new(working_dir),
-        std::path::Path::new(repo_path),
-    ) {
+    match conductor_core::pipeline::resolve_agent_isolation(user, std::path::Path::new(repo_path)) {
         Ok(isolation) => isolation,
         Err(e) => {
             eprintln!("[conductor] Warning: {e}; keeping agent isolation on");
@@ -276,7 +271,7 @@ pub(crate) fn run_agent(
             .ok()
             .flatten()
     });
-    let isolation = agent_isolation(&config, settings_repo.as_ref(), worktree_path);
+    let isolation = agent_isolation(&config, settings_repo.as_ref());
     if isolation.enabled {
         eprintln!(
             "[conductor] Agent isolation: on (no MCP servers, user plugins, user settings or auto-memory)"

@@ -23,7 +23,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::pin::{read_model_overrides, PIN_FILE};
-use super::resolve::repo_layer_is_worktree;
+use super::resolve::layered_pipeline_setting;
 use crate::config::Config;
 use crate::error::Result;
 use crate::repo::RepoManager;
@@ -63,19 +63,7 @@ pub struct ModelOverride {
 /// file exists (it shadows the repo's file as a whole, even without a `[models]` table), else
 /// the repo's. Empty when neither file exists. An invalid file is an error naming it.
 pub fn model_overrides(working_dir: &Path, repo_path: &Path) -> Result<BTreeMap<String, String>> {
-    // An empty path means "none" here, not the current directory.
-    if !working_dir.as_os_str().is_empty() {
-        if let Some(models) = read_model_overrides(working_dir)? {
-            return Ok(models);
-        }
-    }
-    if repo_path != working_dir
-        && !repo_path.as_os_str().is_empty()
-        && !repo_layer_is_worktree(working_dir, repo_path)
-    {
-        return Ok(read_model_overrides(repo_path)?.unwrap_or_default());
-    }
-    Ok(BTreeMap::new())
+    Ok(layered_pipeline_setting(working_dir, repo_path, read_model_overrides)?.unwrap_or_default())
 }
 
 /// The names an agent reference answers to in a `[models]` table: its label (`implement`, or

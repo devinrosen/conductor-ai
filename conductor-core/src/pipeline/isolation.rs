@@ -10,15 +10,15 @@
 //! Isolation is on by default. Two settings turn it off, highest first:
 //!
 //! - `[repos.<slug>] isolate_agents` in `~/.conductor/config.toml` (the user's own);
-//! - `[agents] isolate` in `.conductor/pipeline.toml` (committed): the worktree's file if it
-//!   exists, else the repo's, the same rule as `[models]` ([`super::models::model_overrides`]).
+//! - `[agents] isolate` in the registered checkout's `.conductor/pipeline.toml`. The worktree's
+//!   own file is not read (a PR branch controls it; see [`pipeline_isolate`]).
 //!
 //! Like `[models]`, the settings are read live at each agent run, not recorded on the run.
 
 use std::path::Path;
 
 use super::pin::read_agents_config;
-use super::resolve::repo_layer_is_worktree;
+use super::resolve::layered_pipeline_setting;
 use crate::error::Result;
 
 /// The `claude` arguments an isolated agent run adds: no MCP servers (no `--mcp-config` is
@@ -70,42 +70,33 @@ impl Default for AgentIsolation {
     }
 }
 
-/// The `[agents] isolate` value that applies in `working_dir`: the worktree's `pipeline.toml`
-/// when the file exists (it shadows the repo's file as a whole, even without an `[agents]`
-/// table), else the repo's. `None` when no file applies or it has no `[agents]` table. An
-/// invalid file is an error naming it.
-fn pipeline_isolate(working_dir: &Path, repo_path: &Path) -> Result<Option<bool>> {
-    // An empty path means "none" here, not the current directory.
-    if !working_dir.as_os_str().is_empty() {
-        if let Some(agents) = read_agents_config(working_dir)? {
-            return Ok(agents.map(|a| a.isolate));
-        }
-    }
-    if repo_path != working_dir
-        && !repo_path.as_os_str().is_empty()
-        && !repo_layer_is_worktree(working_dir, repo_path)
-    {
-        return Ok(read_agents_config(repo_path)?.flatten().map(|a| a.isolate));
-    }
-    Ok(None)
+/// The `[agents] isolate` value in the registered checkout's `pipeline.toml`. `None` when
+/// there is no file or it has no `[agents]` table. An invalid file is an error naming it.
+///
+/// The worktree's own file is deliberately not read: a PR branch controls it, and an opt-out
+/// there would let a PR author load the user's MCP servers and plugins into agents that read
+/// the PR's untrusted text with permissions skipped. Passing an empty worktree path skips that
+/// layer, so the registered checkout's file applies.
+fn pipeline_isolate(repo_path: &Path) -> Result<Option<bool>> {
+    Ok(
+        layered_pipeline_setting(Path::new(""), repo_path, read_agents_config)?
+            .flatten()
+            .map(|a| a.isolate),
+    )
 }
 
-/// Resolve whether an agent run in `working_dir` is isolated. `user` is the user's
+/// Resolve whether an agent run is isolated. `user` is the user's
 /// `[repos.<slug>] isolate_agents`, if the repo is known and sets it; it wins over
 /// `pipeline.toml`. An invalid `pipeline.toml` is an error; the caller should keep isolation
 /// on ([`AgentIsolation::default`]) rather than widen what the agent loads.
-pub fn resolve_agent_isolation(
-    user: Option<bool>,
-    working_dir: &Path,
-    repo_path: &Path,
-) -> Result<AgentIsolation> {
+pub fn resolve_agent_isolation(user: Option<bool>, repo_path: &Path) -> Result<AgentIsolation> {
     if let Some(enabled) = user {
         return Ok(AgentIsolation {
             enabled,
             source: IsolationSource::UserConfig,
         });
     }
-    Ok(match pipeline_isolate(working_dir, repo_path)? {
+    Ok(match pipeline_isolate(repo_path)? {
         Some(enabled) => AgentIsolation {
             enabled,
             source: IsolationSource::PipelineToml,
@@ -138,13 +129,12 @@ mod tests {
     #[test]
     fn isolated_by_default_with_no_files() {
         let repo = dir_with(None);
-        let wt = tempfile::tempdir().unwrap();
         assert_eq!(
-            resolve_agent_isolation(None, wt.path(), repo.path()).unwrap(),
+            resolve_agent_isolation(None, repo.path()).unwrap(),
             on_by_default()
         );
         assert_eq!(
-            resolve_agent_isolation(None, Path::new(""), Path::new("")).unwrap(),
+            resolve_agent_isolation(None, Path::new("")).unwrap(),
             on_by_default()
         );
         assert_eq!(AgentIsolation::default(), on_by_default());
@@ -154,7 +144,7 @@ mod tests {
     fn a_file_without_agents_table_keeps_the_default() {
         let repo = dir_with(Some("base = \"0.27.5\"\n"));
         assert_eq!(
-            resolve_agent_isolation(None, repo.path(), repo.path()).unwrap(),
+            resolve_agent_isolation(None, repo.path()).unwrap(),
             on_by_default()
         );
     }
@@ -162,39 +152,33 @@ mod tests {
     #[test]
     fn pipeline_toml_turns_it_off() {
         let repo = dir_with(Some("[agents]\nisolate = false\n"));
-        let wt = tempfile::tempdir().unwrap();
-        let got = resolve_agent_isolation(None, wt.path(), repo.path()).unwrap();
+        let got = resolve_agent_isolation(None, repo.path()).unwrap();
         assert!(!got.enabled);
         assert_eq!(got.source, IsolationSource::PipelineToml);
     }
 
     #[test]
-    fn the_worktree_file_shadows_the_repos() {
-        let repo = dir_with(Some("[agents]\nisolate = false\n"));
-        // The worktree's file has no `[agents]` table: it still shadows the repo's file.
-        let wt = dir_with(Some("base = \"0.27.5\"\n"));
-        assert_eq!(
-            resolve_agent_isolation(None, wt.path(), repo.path()).unwrap(),
-            on_by_default()
+    fn only_the_registered_checkouts_file_counts() {
+        // `resolve_agent_isolation` takes no worktree path: a PR branch's own file can't be an
+        // input. The registered checkout's file decides.
+        let repo_off = dir_with(Some("[agents]\nisolate = false\n"));
+        assert!(
+            !resolve_agent_isolation(None, repo_off.path())
+                .unwrap()
+                .enabled
         );
-        // A worktree with its own `.conductor/` but no file: the repo layer is the worktree,
-        // so the registered checkout's file doesn't apply.
-        let wt_no_file = dir_with(None);
-        assert_eq!(
-            resolve_agent_isolation(None, wt_no_file.path(), repo.path()).unwrap(),
-            on_by_default()
-        );
-        let wt_off = dir_with(Some("[agents]\nisolate = false\n"));
         let repo_on = dir_with(Some("[agents]\nisolate = true\n"));
-        let got = resolve_agent_isolation(None, wt_off.path(), repo_on.path()).unwrap();
-        assert!(!got.enabled);
-        assert_eq!(got.source, IsolationSource::PipelineToml);
+        assert!(
+            resolve_agent_isolation(None, repo_on.path())
+                .unwrap()
+                .enabled
+        );
     }
 
     #[test]
     fn the_user_setting_beats_pipeline_toml_both_ways() {
         let off = dir_with(Some("[agents]\nisolate = false\n"));
-        let got = resolve_agent_isolation(Some(true), off.path(), off.path()).unwrap();
+        let got = resolve_agent_isolation(Some(true), off.path()).unwrap();
         assert_eq!(
             got,
             AgentIsolation {
@@ -203,7 +187,7 @@ mod tests {
             }
         );
         let on = dir_with(Some("[agents]\nisolate = true\n"));
-        let got = resolve_agent_isolation(Some(false), on.path(), on.path()).unwrap();
+        let got = resolve_agent_isolation(Some(false), on.path()).unwrap();
         assert_eq!(
             got,
             AgentIsolation {
@@ -216,12 +200,12 @@ mod tests {
     #[test]
     fn an_invalid_file_is_an_error() {
         let repo = dir_with(Some("[agents]\nisolate = \"no\"\n"));
-        let msg = resolve_agent_isolation(None, repo.path(), repo.path())
+        let msg = resolve_agent_isolation(None, repo.path())
             .unwrap_err()
             .to_string();
         assert!(msg.contains("pipeline.toml"), "{msg}");
         // The user setting decides without reading the file.
-        assert!(resolve_agent_isolation(Some(true), repo.path(), repo.path()).is_ok());
+        assert!(resolve_agent_isolation(Some(true), repo.path()).is_ok());
     }
 
     #[test]
