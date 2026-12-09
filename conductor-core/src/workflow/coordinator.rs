@@ -1138,7 +1138,9 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         // ticket resolution and variable injection below. repo_id is derived from
         // the worktree when not explicitly provided.
         let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
-            Some(wt_id) => Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?),
+            Some(wt_id) => {
+                Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?)
+            }
             None => None,
         };
         let effective_repo_id: Option<String> = params
@@ -3245,7 +3247,10 @@ mod tests {
         run_on_w1(linked.path(), None, false).expect("run on linked worktree");
         let linked_inputs = stored_inputs(linked.path()).expect("run row");
         assert_eq!(ticket_vars(&inputs), ticket_vars(&linked_inputs));
-        assert_eq!(run_ticket_column(linked.path()).as_deref(), Some(T3711_ULID));
+        assert_eq!(
+            run_ticket_column(linked.path()).as_deref(),
+            Some(T3711_ULID)
+        );
     }
 
     #[test]
@@ -3270,7 +3275,10 @@ mod tests {
         let err = run_on_w1(db.path(), Some("999"), false).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("ticket_id '999'"), "got: {msg}");
-        assert!(msg.contains("conductor tickets sync test-repo"), "got: {msg}");
+        assert!(
+            msg.contains("conductor tickets sync test-repo"),
+            "got: {msg}"
+        );
         let conn = crate::db::open_database(db.path()).unwrap();
         let count = |table: &str| -> i64 {
             conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
