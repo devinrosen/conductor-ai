@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use tracing::warn;
 
-use super::common::{render_search_bar, search_title_suffix, split_search_bar};
+use super::common::{reserve_search_bar, search_title_suffix};
 use crate::state::{AppState, ColumnFocus, DashboardRow, SearchPane};
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -118,7 +118,6 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
-    let (list_area, search_bar) = split_search_bar(area, state, SearchPane::Dashboard);
+    let list_area = reserve_search_bar(frame, area, state, SearchPane::Dashboard);
     frame.render_stateful_widget(list, list_area, &mut list_state);
-    render_search_bar(frame, search_bar, state, SearchPane::Dashboard);
 }

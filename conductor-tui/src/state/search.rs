@@ -87,6 +87,15 @@ impl SearchState {
         !self.query.trim().is_empty()
     }
 
+    /// `" (/query)"` for a title when a query is set, else empty.
+    pub fn title_suffix(&self) -> String {
+        if self.is_on() {
+            format!(" (/{})", self.query.trim())
+        } else {
+            String::new()
+        }
+    }
+
     /// The lowercased, trimmed query, or `None` when no search is on.
     pub fn query_lower(&self) -> Option<String> {
         let q = self.query.trim();
@@ -115,6 +124,9 @@ pub fn match_ranges(text: &str, query_lower: &str) -> Vec<Range<usize>> {
     if query_lower.is_empty() {
         return Vec::new();
     }
+    if text.is_ascii() && query_lower.is_ascii() {
+        return ascii_match_ranges(text, query_lower);
+    }
     let query: Vec<char> = query_lower.chars().collect();
     // Lowercase each char of `text` on its own, remembering where it came from,
     // so a match in the lowercased chars maps back onto `text`'s byte offsets.
@@ -139,6 +151,24 @@ pub fn match_ranges(text: &str, query_lower: &str) -> Vec<Range<usize>> {
                 ranges.push(start..end);
             }
             i += query.len();
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+/// `match_ranges` for ASCII text and query: lowercasing is length-preserving, so
+/// byte offsets in the lowercased text are offsets in `text`, with no per-char allocation.
+fn ascii_match_ranges(text: &str, query_lower: &str) -> Vec<Range<usize>> {
+    let hay = text.as_bytes();
+    let q = query_lower.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i + q.len() <= hay.len() {
+        if hay[i..i + q.len()].eq_ignore_ascii_case(q) {
+            ranges.push(i..i + q.len());
+            i += q.len();
         } else {
             i += 1;
         }

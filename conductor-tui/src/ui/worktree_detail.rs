@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use conductor_core::worktree::WorktreeStatus;
 
-use super::common::{highlight_matches, render_search_bar, search_title_suffix, split_search_bar};
+use super::common::{highlight_matches, reserve_search_bar, search_title_suffix};
 use super::helpers::shorten_paths;
 use crate::state::{AppState, ColumnFocus, SearchPane, VisualRow, WorktreeDetailFocus};
 
@@ -392,7 +392,7 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         state.theme.border_inactive
     };
-    let (area, search_bar) = split_search_bar(area, state, SearchPane::AgentLog);
+    let area = reserve_search_bar(frame, area, state, SearchPane::AgentLog);
     let find_query = state.search_query(SearchPane::AgentLog);
     let activity_block = Block::default()
         .borders(Borders::ALL)
@@ -409,7 +409,6 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
         ))
         .block(activity_block);
         frame.render_widget(empty, area);
-        render_search_bar(frame, search_bar, state, SearchPane::AgentLog);
         return;
     }
 
@@ -489,7 +488,6 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
     frame.render_stateful_widget(list, area, &mut state.agent_list_state.borrow_mut());
-    render_search_bar(frame, search_bar, state, SearchPane::AgentLog);
 }
 
 fn render_prompt_input(frame: &mut Frame, area: Rect, state: &AppState) {

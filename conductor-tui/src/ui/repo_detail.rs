@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use conductor_core::github::GithubPr;
 
-use super::common::{highlight_matches, render_search_bar, search_title_suffix, split_search_bar};
+use super::common::{highlight_matches, reserve_search_bar, search_title_suffix};
 use super::helpers::{shorten_paths, visual_idx_with_headers};
 use crate::state::{AppState, ColumnFocus, RepoDetailFocus, SearchPane, TreePosition, VisualRow};
 
@@ -238,9 +238,8 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     if wt_focused && !state.detail_worktrees.is_empty() {
         wt_state.select(Some(state.detail_wt_index));
     }
-    let (wt_area, wt_bar) = split_search_bar(layout[1], state, SearchPane::RepoWorktrees);
+    let wt_area = reserve_search_bar(frame, layout[1], state, SearchPane::RepoWorktrees);
     frame.render_stateful_widget(wt_list, wt_area, &mut wt_state);
-    render_search_bar(frame, wt_bar, state, SearchPane::RepoWorktrees);
 
     // Scoped tickets
     let ticket_focused = state.column_focus == ColumnFocus::Content
@@ -417,9 +416,8 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     if ticket_focused && !state.filtered_detail_tickets.is_empty() {
         ticket_state.select(Some(state.detail_ticket_index));
     }
-    let (ticket_area, ticket_bar) = split_search_bar(layout[3], state, SearchPane::RepoTickets);
+    let ticket_area = reserve_search_bar(frame, layout[3], state, SearchPane::RepoTickets);
     frame.render_stateful_widget(ticket_list, ticket_area, &mut ticket_state);
-    render_search_bar(frame, ticket_bar, state, SearchPane::RepoTickets);
 
     // PRs pane
     let pr_focused = state.column_focus == ColumnFocus::Content
@@ -526,9 +524,8 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         );
         pr_list_state.select(Some(visual_idx));
     }
-    let (pr_area, pr_bar) = split_search_bar(layout[2], state, SearchPane::RepoPrs);
+    let pr_area = reserve_search_bar(frame, layout[2], state, SearchPane::RepoPrs);
     frame.render_stateful_widget(pr_list, pr_area, &mut pr_list_state);
-    render_search_bar(frame, pr_bar, state, SearchPane::RepoPrs);
 
     // Repo Agent pane
     render_repo_agent_pane(frame, layout[4], state);
@@ -592,7 +589,7 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
         " Repo Agent{}{hints} ",
         search_title_suffix(state, SearchPane::RepoAgentLog)
     );
-    let (area, search_bar) = split_search_bar(area, state, SearchPane::RepoAgentLog);
+    let area = reserve_search_bar(frame, area, state, SearchPane::RepoAgentLog);
     let find_query = state.search_query(SearchPane::RepoAgentLog);
 
     let activity_block = Block::default()
@@ -608,14 +605,12 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
         ))
         .block(activity_block);
         frame.render_widget(empty, area);
-        render_search_bar(frame, search_bar, state, SearchPane::RepoAgentLog);
         return;
     };
 
     // Split into status line (top) + event list (bottom)
     let inner = activity_block.inner(area);
     frame.render_widget(activity_block, area);
-    render_search_bar(frame, search_bar, state, SearchPane::RepoAgentLog);
 
     if inner.height < 2 {
         return;

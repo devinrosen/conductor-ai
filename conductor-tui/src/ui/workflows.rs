@@ -13,8 +13,7 @@ use conductor_core::workflow::{
 };
 
 use super::common::{
-    gate_type_icon, highlight_matches, render_search_bar, search_title_suffix, split_search_bar,
-    truncate,
+    gate_type_icon, highlight_matches, reserve_search_bar, search_title_suffix, truncate,
 };
 use super::helpers::{format_condition, shorten_paths};
 use crate::state::AppState;
@@ -130,26 +129,35 @@ fn visible_defs_with_slug(state: &AppState) -> Vec<(&str, &WorkflowDef)> {
         .collect()
 }
 
-/// Number of header rows (repo-slug headers in global mode, plus named-group headers)
-/// emitted for the first `take` defs.
-fn def_header_count(defs: &[(&str, &WorkflowDef)], global_mode: bool, take: usize) -> usize {
-    let mut headers = 0usize;
+/// One row of the Definitions list: a header or a definition (by index into `defs`).
+enum DefRow<'a> {
+    RepoHeader(&'a str),
+    GroupHeader(&'a str),
+    Def(usize),
+}
+
+/// The rows of the Definitions list in drawing order: repo-slug headers in global
+/// mode, named-group headers, and the definitions. The list is drawn from these
+/// rows and the selected row index is found in them, so the two cannot disagree.
+fn def_rows<'a>(defs: &[(&'a str, &'a WorkflowDef)], global_mode: bool) -> Vec<DefRow<'a>> {
+    let mut rows = Vec::new();
     let mut prev_repo: Option<&str> = None;
     let mut prev_group: Option<&str> = None;
-    for (slug, def) in defs.iter().take(take) {
+    for (i, (slug, def)) in defs.iter().enumerate() {
         if global_mode && prev_repo != Some(*slug) {
-            headers += 1;
+            rows.push(DefRow::RepoHeader(slug));
             prev_repo = Some(slug);
             prev_group = None;
         }
         if let Some(g) = def.group.as_deref() {
             if Some(g) != prev_group {
-                headers += 1;
+                rows.push(DefRow::GroupHeader(g));
                 prev_group = Some(g);
             }
         }
+        rows.push(DefRow::Def(i));
     }
-    headers
+    rows
 }
 
 /// Returns the number of visible rows in the defs list (items + separator headers in global mode).
@@ -158,7 +166,7 @@ pub(super) fn render_defs_row_count(state: &AppState) -> usize {
     let global_mode = state.selected_worktree_id.is_none() && state.selected_repo_id.is_none();
     let defs = visible_defs_with_slug(state);
     let bar = usize::from(state.search(SearchPane::WorkflowDefs).editing);
-    defs.len() + def_header_count(&defs, global_mode, defs.len()) + bar
+    def_rows(&defs, global_mode).len() + bar
 }
 
 pub(super) fn render_defs(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -187,27 +195,25 @@ pub(super) fn render_defs(frame: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
-    let (area, bar) = split_search_bar(area, state, SearchPane::WorkflowDefs);
+    let area = reserve_search_bar(frame, area, state, SearchPane::WorkflowDefs);
     let context = workflow_context_label(state);
     let global_mode = state.selected_worktree_id.is_none() && state.selected_repo_id.is_none();
 
+    let rows = def_rows(&defs, global_mode);
     let mut items: Vec<ListItem> = Vec::new();
-    let mut prev_repo: Option<&str> = None;
-    let mut prev_group: Option<&str> = None;
-    for (repo_slug, def) in &defs {
-        if global_mode && prev_repo != Some(*repo_slug) {
-            let fill = format!("{:\u{2500}<30}", "");
-            items.push(ListItem::new(Line::from(vec![Span::styled(
-                format!("\u{2500} {repo_slug} {fill}"),
-                Style::default()
-                    .fg(state.theme.label_secondary)
-                    .add_modifier(Modifier::BOLD),
-            )])));
-            prev_repo = Some(repo_slug);
-            prev_group = None;
-        }
-        if let Some(g) = def.group.as_deref() {
-            if Some(g) != prev_group {
+    for row in &rows {
+        let (_, def) = match row {
+            DefRow::RepoHeader(repo_slug) => {
+                let fill = format!("{:\u{2500}<30}", "");
+                items.push(ListItem::new(Line::from(vec![Span::styled(
+                    format!("\u{2500} {repo_slug} {fill}"),
+                    Style::default()
+                        .fg(state.theme.label_secondary)
+                        .add_modifier(Modifier::BOLD),
+                )])));
+                continue;
+            }
+            DefRow::GroupHeader(g) => {
                 let label = if global_mode {
                     format!("  \u{2500} {g} ")
                 } else {
@@ -219,9 +225,10 @@ pub(super) fn render_defs(frame: &mut Frame, area: Rect, state: &AppState) {
                         .fg(state.theme.group_header)
                         .add_modifier(Modifier::BOLD),
                 )])));
-                prev_group = Some(g);
+                continue;
             }
-        }
+            DefRow::Def(i) => defs[*i],
+        };
         let node_count = def.body.len();
         let input_count = def.inputs.len();
         let mut spans = if global_mode {
@@ -261,7 +268,9 @@ pub(super) fn render_defs(frame: &mut Frame, area: Rect, state: &AppState) {
     // Visual index: logical index plus the header rows that precede it.
     let visual_idx = if !defs.is_empty() {
         let logical_idx = state.workflow_def_index.min(defs.len() - 1);
-        logical_idx + def_header_count(&defs, global_mode, logical_idx + 1)
+        rows.iter()
+            .position(|r| matches!(r, DefRow::Def(i) if *i == logical_idx))
+            .unwrap_or(0)
     } else {
         0
     };
@@ -305,7 +314,6 @@ pub(super) fn render_defs(frame: &mut Frame, area: Rect, state: &AppState) {
         list_state.select(Some(visual_idx));
     }
     frame.render_stateful_widget(list, area, &mut list_state);
-    render_search_bar(frame, bar, state, SearchPane::WorkflowDefs);
 }
 
 /// Render the step tree pane for the selected workflow definition.
@@ -874,7 +882,7 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
     };
 
     // While the search is being typed, its bar takes the pane's bottom line.
-    let (area, search_bar) = split_search_bar(area, state, SearchPane::WorkflowRuns);
+    let area = reserve_search_bar(frame, area, state, SearchPane::WorkflowRuns);
 
     let context = workflow_context_label(state);
     // In global mode (no worktree or repo selected), show target context on each run row.
@@ -1230,7 +1238,6 @@ pub(super) fn render_runs(frame: &mut Frame, area: Rect, state: &AppState) {
         list_state.select(Some(state.workflow_run_index));
     }
     frame.render_stateful_widget(list, area, &mut list_state);
-    render_search_bar(frame, search_bar, state, SearchPane::WorkflowRuns);
 }
 
 /// Render the workflow run detail view: info panel + split pane (steps | agent activity).
@@ -1653,7 +1660,7 @@ fn render_step_list(
     } else {
         state.theme.border_inactive
     };
-    let (area, search_bar) = split_search_bar(area, state, SearchPane::RunSteps);
+    let area = reserve_search_bar(frame, area, state, SearchPane::RunSteps);
     let visible_steps = state.visible_workflow_step_indices();
 
     // Root run row — shown at the top so the overall status is visible in context.
@@ -1852,7 +1859,6 @@ fn render_step_list(
         list_state.select(Some(selected + root_offset + visual_offset));
     }
     frame.render_stateful_widget(list, area, &mut list_state);
-    render_search_bar(frame, search_bar, state, SearchPane::RunSteps);
 }
 
 /// Render agent activity for the selected workflow step's child run.
@@ -1870,7 +1876,7 @@ fn render_step_agent_activity(
     };
     let events = &state.data.step_agent_events;
     let agent_run = &state.data.step_agent_run;
-    let (area, search_bar) = split_search_bar(area, state, SearchPane::StepAgentLog);
+    let area = reserve_search_bar(frame, area, state, SearchPane::StepAgentLog);
     let search_suffix = search_title_suffix(state, SearchPane::StepAgentLog);
     let find_query = state.search_query(SearchPane::StepAgentLog);
 
@@ -1917,7 +1923,6 @@ fn render_step_agent_activity(
         ))
         .block(activity_block);
         frame.render_widget(empty, area);
-        render_search_bar(frame, search_bar, state, SearchPane::StepAgentLog);
         return;
     }
 
@@ -1989,7 +1994,6 @@ fn render_step_agent_activity(
         let list = List::new(items).block(activity_block);
         frame.render_widget(list, area);
     }
-    render_search_bar(frame, search_bar, state, SearchPane::StepAgentLog);
 }
 
 fn event_kind_style(kind: &str, theme: &Theme) -> Style {

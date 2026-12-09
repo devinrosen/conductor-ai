@@ -1555,11 +1555,7 @@ pub fn render_event_detail(
     );
 
     let max_title_chars = (popup.width as usize).saturating_sub(7);
-    let search_suffix = if search.is_on() {
-        format!(" (/{})", search.query.trim())
-    } else {
-        String::new()
-    };
+    let search_suffix = search.title_suffix();
     let title_display = if title.chars().count() > (popup.width as usize).saturating_sub(4) {
         let truncated: String = title.chars().take(max_title_chars).collect();
         format!(" {truncated}...{search_suffix} ")
@@ -1585,12 +1581,7 @@ pub fn render_event_detail(
 
     // While the find query is being typed, the hint line shows the search bar.
     let hint_line = if search.editing {
-        let accent = Style::default().fg(theme.label_accent);
-        Line::from(vec![
-            Span::styled("/", accent),
-            Span::raw(search.query.clone()),
-            Span::styled("\u{2588}", accent),
-        ])
+        super::common::search_bar_line(search, theme)
     } else {
         Line::from(Span::styled(
             hint,
