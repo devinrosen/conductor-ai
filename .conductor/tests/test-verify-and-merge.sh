@@ -993,6 +993,19 @@ assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment post
 assert_eq "yes" "$(grep -q 'conductor-verification' "$stub/comment" && grep -q '01ABC' "$stub/comment" && echo yes || echo no)" "marker and run id in the comment"
 assert_eq "yes" "$(grep -q 'ran a\\|b line two' "$stub/comment" && echo yes || echo no)" "evidence on one line, pipe escaped"
 
+case_begin "post-verification: a check read from CI renders its https link"
+new_case
+run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"CI"}],"checks":[{"command":"ci-check-result.sh abc Pipeline","result":"pass","excerpt":"result=pass","link":"https://github.com/o/r/actions/runs/1/job/2"}],"summary":"ok"}'
+assert_exit 0
+assert_eq "yes" "$(grep -F '<a href="https://github.com/o/r/actions/runs/1/job/2">CI run</a></summary>' "$stub/comment" >/dev/null && echo yes || echo no)" "CI link in the summary"
+
+case_begin "post-verification: a link with a quote or a non-https scheme is not rendered"
+new_case
+run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"CI"}],"checks":[{"command":"a","result":"pass","excerpt":"x","link":"https://x\" onclick=\"y"},{"command":"b","result":"pass","excerpt":"y","link":"javascript:alert(1)"}],"summary":"ok"}'
+assert_exit 0
+assert_eq "no" "$(grep -F '<a href' "$stub/comment" >/dev/null && echo yes || echo no)" "no anchor rendered"
+assert_eq "yes" "$(grep -F '<code>b</code></summary>' "$stub/comment" >/dev/null && echo yes || echo no)" "the check itself still rendered"
+
 case_begin "post-verification: a report already posted for this head is not posted again"
 new_case
 echo "[{\"author_association\": \"MEMBER\", \"body\": \"<!-- conductor-verification -->\\n## x\\n\\nHead: \`${head:0:7}\`. Verdict: \`pass\`.\"}]" > "$stub/comments.json"

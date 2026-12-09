@@ -30,6 +30,9 @@ fields:
       excerpt:
         type: string
         desc: "A short excerpt of the output"
+      link?:
+        type: string
+        desc: "URL of the CI job when the result was read from CI, not run here"
   run_ids:
     type: array
     desc: "Run IDs of `workflow validate --dry-run` smokes; empty when none were needed"

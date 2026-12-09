@@ -61,6 +61,9 @@ trap 'rm -f "${BODY_FILE}"' EXIT
 # Evidence is agent text: keep table cells to one line and escape the separator.
 echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" '
   def cell: tostring | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
+  # A check read from CI links its job (#3684). The link is agent text, so only a plain
+  # https URL (no quotes, angle brackets or whitespace) is rendered; anything else is dropped.
+  def ci_link: if type == "string" and test("^https://[^\"<>\\s]+$") then " — <a href=\"\(.)\">CI run</a>" else "" end;
   "<!-- conductor-verification -->",
   "## verify-and-merge — \({pass: "Verified", incomplete: "Verification incomplete"}[$verdict] // "Verification failed")",
   "",
@@ -76,7 +79,7 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "",
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",
-     ((.checks)[] | "<details><summary>\(.result | ascii_upcase): <code>\(.command | cell)</code></summary>\n\n```\n\(.excerpt // "")\n```\n\n</details>")
+     ((.checks)[] | "<details><summary>\(.result | ascii_upcase): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "")\n```\n\n</details>")
    else empty end),
   (if ((.run_ids // []) | length) > 0 then "", "Dry-run smoke runs: " + ((.run_ids) | map("`\(.)`") | join(", ")) else empty end)
 ' > "${BODY_FILE}"
