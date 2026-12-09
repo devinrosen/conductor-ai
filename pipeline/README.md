@@ -689,6 +689,20 @@ with, so land config the newer base needs (a `verify.toml` table it adds) after 
 8. `conductor pipeline drift` now shows only the intended overrides plus the hook files. What
    it still shows that no hook covers is a gap in the hook points: list it in an issue.
 
+## Already-fixed tickets
+
+ticket-to-pr's plan can find that the base branch already meets every acceptance item, for
+example when an issue was filed from a review finding the same PR fixed later (#3682). It then
+sets the task-plan schema's `already_fixed` field to the evidence (file:line per acceptance item)
+and `fixed_by` to the commit, which raises the `already_fixed` marker. A partial fix gets a normal
+plan instead. On the marker ticket-to-pr runs one script step, `report-already-fixed`, and skips
+everything else: the decision gate, implement, verify, the hooks, `push-and-pr` and review. The
+script comments the evidence on the GitHub issue, with how to close it, and posts it once (a
+hidden `<!-- conductor:already-fixed -->` tag marks it, so a rerun doesn't post again); a failed
+post fails the step, and another ticket source gets no comment. The run ends `completed`, and its
+last step's context, which `conductor workflow wait` and the run's step list show, reads
+"No change needed: already fixed by <commit> on <base>". Closing the issue is left to a person.
+
 ## Replaceable workflows
 
 A base child workflow is replaced whole by shipping `.conductor/workflows/<name>.wf` in the
