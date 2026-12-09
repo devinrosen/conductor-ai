@@ -97,7 +97,7 @@ agg='{"blocking_findings":[{"file":"b.txt","line":12,"reviewer":"Security"},{"fi
   "decided_findings":[{"file":"b.txt","line":2,"reviewer":"Test Coverage","decision":3}]}'
 assert_eq "- **Still open:** \`b.txt:5\` (Security)" "$(since_review_entry "$(f b.txt 5 Security)" "$agg" "$prev")" "same reviewer within 10 lines"
 assert_eq "- **Still open:** \`a.txt:1\` (DRY Abstraction)" "$(since_review_entry "$(f a.txt 1 'DRY Abstraction')" "$agg" "$prev")" "merged into another reviewer's finding"
-assert_eq "- **Answered:** \`b.txt:1\` (Performance) — by alice" "$(since_review_entry "$(f b.txt 1 performance)" "$agg" "$prev")" "answered"
+assert_eq "- **Answered:** \`b.txt:1\` (performance) — by alice" "$(since_review_entry "$(f b.txt 1 performance)" "$agg" "$prev")" "answered"
 assert_eq "- **Decided at the plan gate:** \`b.txt:2\` (Test Coverage) — decision 3" "$(since_review_entry "$(f b.txt 2 'Test Coverage')" "$agg" "$prev")" "decided"
 assert_eq "- **Fixed:** \`a.txt:2\` (Error Handling) — in $edit" "$(since_review_entry "$(f a.txt 2 'Error Handling')" "$agg" "$prev")" "fixed"
 assert_eq "- **Resolved:** \`a.txt:3\` (Error Handling) — no longer reported; $edit changed the file, not that line" \

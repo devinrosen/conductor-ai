@@ -608,7 +608,7 @@ commit_file "$repo" src/d.txt $'one\nTWO\nthree' "fix d"
 fix=$(git rev-parse --short HEAD)
 pb() { jq -nc --arg f "$1" --argjson l "$2" --arg r "$3" '{file: $f, line: $l, reviewer: $r, severity: "warning", message: "m", diff: "x"}'; }
 PF=$(jq -nc --arg head "$prev" --argjson b "[$(pb src/a.txt 1 Security),$(pb src/c.txt 1 Architecture),$(pb src/f.txt 1 'Test Coverage'),$(pb src/d.txt 2 Performance),$(pb src/e.txt 1 'DRY Abstraction')]" \
-  '{markers: [], context: "c", previous_available: "true", previous_head: $head, previous_blocking: $b} | tojson')
+  '{markers: [], context: "c", previous_available: "true", previous_head: $head, previous_blocking: $b}')
 CTX=$(jq -nc --arg pf "$PF" '[{step: "fetch-previous-round", iteration: 0, context: "old", structured_output: "{}"},
   {step: "fetch-previous-round", iteration: 1, context: "c", structured_output: $pf}]')
 SINCE_PRIOR='{"overall_approved":false,"reviewed_by":"Security","summary":"s",

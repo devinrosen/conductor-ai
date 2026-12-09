@@ -630,7 +630,7 @@ fi
 # Its stdout goes here, before the findings; "<!--" is defused so it can't plant a conductor
 # marker, and output past HOOK_MAX_CHARS is cut. A failing hook is a warning, never a failure.
 HOOK_MAX_CHARS=20000
-if HOOK_SCRIPT=$(lib_path review-body-sections.sh 2>/dev/null); then
+if HOOK_SCRIPT=$(lib_path review-body-sections.sh 2>/dev/null); then # lib_path-optional
   REVIEW_DATA_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_data.XXXXXXXXXX")
   echo "${PRIOR_OUTPUT}" > "${REVIEW_DATA_FILE}"
   echo "Running the repo's review body sections hook: ${HOOK_SCRIPT}"
