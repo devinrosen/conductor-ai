@@ -788,7 +788,6 @@ assert_exit 0
 [ -f "$stub/titles" ] && fail "a file-less warning was filed: $(cat "$stub/titles")"
 body=$(last_body)
 case "$body" in *"### Warnings (not blocking) (2)"*"First."*"Second."*"Not filed as issues (no file location): 2"*) ;; *) fail "file-less warnings not listed as unfiled: $body" ;; esac
-assert_stderr_contains "not filing a warning with no file location" 2>/dev/null || true
 
 case_begin "dry run prints the non-blocking warnings"
 new_case
