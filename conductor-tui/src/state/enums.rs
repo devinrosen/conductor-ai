@@ -169,8 +169,6 @@ pub enum WorkflowsFocus {
     Defs,
     Gates,
     Runs,
-    /// Inline workflow-name filter bar is active (/ key).
-    Filter,
 }
 
 /// Whether a target header row represents a worktree or a PR.
@@ -193,7 +191,6 @@ impl WorkflowsFocus {
                     Self::Runs
                 }
             }
-            Self::Filter => Self::Runs,
         }
     }
 
@@ -209,7 +206,6 @@ impl WorkflowsFocus {
                 }
             }
             Self::Gates => Self::Defs,
-            Self::Filter => Self::Runs,
         }
     }
 }

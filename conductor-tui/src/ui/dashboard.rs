@@ -6,7 +6,8 @@ use ratatui::Frame;
 
 use tracing::warn;
 
-use crate::state::{AppState, ColumnFocus, DashboardRow};
+use super::common::{render_search_bar, search_title_suffix, split_search_bar};
+use crate::state::{AppState, ColumnFocus, DashboardRow, SearchPane};
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     super::workflow_column::render_with_workflow_column(frame, area, state, render_content);
@@ -91,7 +92,10 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         .iter()
         .filter(|w| w.is_active())
         .count();
-    let title = format!(" Repos & Worktrees ({active_count} active) ");
+    let title = format!(
+        " Repos & Worktrees ({active_count} active){} ",
+        search_title_suffix(state, SearchPane::Dashboard)
+    );
 
     let list = List::new(items)
         .block(
@@ -114,5 +118,7 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
-    frame.render_stateful_widget(list, area, &mut list_state);
+    let (list_area, search_bar) = split_search_bar(area, state, SearchPane::Dashboard);
+    frame.render_stateful_widget(list, list_area, &mut list_state);
+    render_search_bar(frame, search_bar, state, SearchPane::Dashboard);
 }

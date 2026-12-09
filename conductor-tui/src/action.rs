@@ -233,12 +233,27 @@ pub enum Action {
     HalfPageDown,
     HalfPageUp,
 
-    // Filter
-    EnterFilter,
+    // Label filter (`L` in the Tickets pane)
     EnterLabelFilter,
     FilterChar(char),
     FilterBackspace,
     ExitFilter,
+
+    // Per-pane `/` search (#3658)
+    /// Open the focused pane's search bar (`/`).
+    OpenSearch,
+    /// A character typed into the open search bar.
+    SearchInput(char),
+    /// Backspace in the open search bar.
+    SearchBackspace,
+    /// Keep the query and return to navigation (Enter).
+    SearchConfirm,
+    /// Clear the query and close the bar (Esc).
+    SearchCancel,
+    /// Jump to the next match in a find pane (`n`).
+    SearchNext,
+    /// Jump to the previous match in a find pane (`N`).
+    SearchPrev,
 
     // Modal
     ShowHelp,
@@ -558,18 +573,6 @@ pub enum Action {
     /// Toggle the selected boolean setting.
     #[allow(dead_code)]
     SettingsToggleBool,
-
-    // ── Workflow name filter actions ───────────────────────────────────────
-    /// Open the inline workflow name filter bar (/ key in Runs focus).
-    OpenWorkflowFilter,
-    /// A printable character typed into the workflow filter bar.
-    WorkflowFilterInput(char),
-    /// Backspace in the workflow filter bar.
-    WorkflowFilterBackspace,
-    /// Clear the active workflow name filter (Esc while filter is active).
-    ClearWorkflowFilter,
-    /// Confirm the typed filter and apply it (Enter in filter bar).
-    ConfirmWorkflowFilter,
 
     // Timer tick — also triggers workflow data refresh on workflow views
     Tick,

@@ -7,7 +7,8 @@ use ratatui::Frame;
 use conductor_core::worktree::WorktreeStatus;
 
 use super::helpers::shorten_paths;
-use crate::state::{AppState, ColumnFocus, VisualRow, WorktreeDetailFocus};
+use super::common::{highlight_matches, render_search_bar, search_title_suffix, split_search_bar};
+use crate::state::{AppState, ColumnFocus, SearchPane, VisualRow, WorktreeDetailFocus};
 
 pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
     super::workflow_column::render_with_workflow_column(frame, area, state, render_content);
@@ -391,10 +392,15 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         state.theme.border_inactive
     };
+    let (area, search_bar) = split_search_bar(area, state, SearchPane::AgentLog);
+    let find_query = state.search_query(SearchPane::AgentLog);
     let activity_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(log_border_color))
-        .title(" Agent Activity ");
+        .title(format!(
+            " Agent Activity{} ",
+            search_title_suffix(state, SearchPane::AgentLog)
+        ));
 
     if events.is_empty() {
         let empty = Paragraph::new(Span::styled(
@@ -403,6 +409,7 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
         ))
         .block(activity_block);
         frame.render_widget(empty, area);
+        render_search_bar(frame, search_bar, state, SearchPane::AgentLog);
         return;
     }
 
@@ -457,7 +464,12 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
                         style,
                     )
                 };
-                let mut spans = vec![Span::styled(display_text, effective_style)];
+                let mut spans = highlight_matches(
+                    display_text,
+                    find_query.as_deref(),
+                    effective_style,
+                    &state.theme,
+                );
                 if let Some(dur) = ev.duration_ms() {
                     if dur >= 100 {
                         let dur_s = dur as f64 / 1000.0;
@@ -477,6 +489,7 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
 
     frame.render_stateful_widget(list, area, &mut state.agent_list_state.borrow_mut());
+    render_search_bar(frame, search_bar, state, SearchPane::AgentLog);
 }
 
 fn render_prompt_input(frame: &mut Frame, area: Rect, state: &AppState) {

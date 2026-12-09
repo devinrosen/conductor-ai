@@ -1,7 +1,7 @@
 use super::super::helpers::advance_form_field;
 use super::super::App;
 use crate::action::Action;
-use crate::state::{FormField, Modal, View, WorkflowsFocus};
+use crate::state::{FormField, Modal, SearchPane, View, WorkflowsFocus};
 use crate::theme::Theme;
 use conductor_core::config::Config;
 
@@ -39,26 +39,58 @@ fn help_modal_opens_and_dismisses() {
 }
 
 #[test]
-fn filter_state_lifecycle() {
+fn label_filter_state_lifecycle() {
     let mut app = make_app();
 
-    // Enter filter mode
-    app.update(Action::EnterFilter);
-    assert!(app.state.filter.active);
-    assert!(app.state.filter.text.is_empty());
+    // Enter label filter mode
+    app.update(Action::EnterLabelFilter);
+    assert!(app.state.label_filter.active);
+    assert!(app.state.label_filter.text.is_empty());
 
     // Type two chars
     app.update(Action::FilterChar('f'));
     app.update(Action::FilterChar('o'));
-    assert_eq!(app.state.filter.text, "fo");
+    assert_eq!(app.state.label_filter.text, "fo");
 
     // Backspace removes one char
     app.update(Action::FilterBackspace);
-    assert_eq!(app.state.filter.text, "f");
+    assert_eq!(app.state.label_filter.text, "f");
 
     // Exit clears active flag (text is preserved until next Enter)
     app.update(Action::ExitFilter);
-    assert!(!app.state.filter.active);
+    assert!(!app.state.label_filter.active);
+}
+
+#[test]
+fn ticket_search_lifecycle() {
+    let mut app = make_app();
+    app.state.view = View::RepoDetail;
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Tickets;
+    app.state.detail_tickets = vec![
+        crate::state::tests::make_ticket("1", "open"),
+        crate::state::tests::make_ticket("2", "open"),
+    ];
+    app.state.rebuild_filtered_tickets();
+
+    app.update(Action::OpenSearch);
+    assert_eq!(
+        app.state.editing_search_pane(),
+        Some(SearchPane::RepoTickets)
+    );
+    for c in "ticket 2".chars() {
+        app.update(Action::SearchInput(c));
+    }
+    assert_eq!(app.state.filtered_detail_tickets.len(), 1);
+    assert_eq!(app.state.filtered_detail_tickets[0].id, "2");
+
+    // Enter keeps the filter.
+    app.update(Action::SearchConfirm);
+    assert_eq!(app.state.filtered_detail_tickets.len(), 1);
+
+    // Esc (after reopening) clears it.
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchCancel);
+    assert_eq!(app.state.filtered_detail_tickets.len(), 2);
 }
 
 #[test]
@@ -1765,81 +1797,230 @@ fn sync_selection_arcs_repo_no_clear_on_first_select() {
 // Workflow name filter action tests
 // ═══════════════════════════════════════════════════════════════════════
 
-#[test]
-fn open_workflow_filter_sets_focus_and_copies_current_filter() {
+/// App with the workflow column's Runs pane focused.
+fn make_app_runs_focused() -> App {
     let mut app = make_app();
-    app.state.workflow_name_filter = Some("release".to_string());
-    app.update(Action::OpenWorkflowFilter);
-    assert_eq!(app.state.workflows_focus, WorkflowsFocus::Filter);
-    assert_eq!(app.state.workflow_filter_input, "release");
+    app.state.column_focus = crate::state::ColumnFocus::Workflow;
+    app.state.workflows_focus = WorkflowsFocus::Runs;
+    app
 }
 
 #[test]
-fn open_workflow_filter_empty_when_no_filter_set() {
-    let mut app = make_app();
-    app.update(Action::OpenWorkflowFilter);
-    assert_eq!(app.state.workflows_focus, WorkflowsFocus::Filter);
-    assert_eq!(app.state.workflow_filter_input, "");
+fn open_search_in_runs_keeps_current_query() {
+    let mut app = make_app_runs_focused();
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "release".to_string();
+    app.update(Action::OpenSearch);
+    let search = app.state.search(SearchPane::WorkflowRuns);
+    assert!(search.editing);
+    assert_eq!(search.query, "release");
+    assert_eq!(
+        app.state.editing_search_pane(),
+        Some(SearchPane::WorkflowRuns)
+    );
 }
 
 #[test]
-fn workflow_filter_input_appends_char_when_in_filter_focus() {
-    let mut app = make_app();
-    app.update(Action::OpenWorkflowFilter);
-    app.update(Action::WorkflowFilterInput('f'));
-    app.update(Action::WorkflowFilterInput('o'));
-    app.update(Action::WorkflowFilterInput('o'));
-    assert_eq!(app.state.workflow_filter_input, "foo");
+fn open_search_in_runs_starts_empty_when_no_query() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::OpenSearch);
+    assert!(app.state.search(SearchPane::WorkflowRuns).editing);
+    assert_eq!(app.state.search(SearchPane::WorkflowRuns).query, "");
 }
 
 #[test]
-fn workflow_filter_input_ignored_outside_filter_focus() {
-    let mut app = make_app();
-    // Focus is on Runs by default
-    app.update(Action::WorkflowFilterInput('x'));
-    assert_eq!(app.state.workflow_filter_input, "");
+fn search_input_appends_chars_to_the_open_search() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchInput('f'));
+    app.update(Action::SearchInput('o'));
+    app.update(Action::SearchInput('o'));
+    assert_eq!(app.state.search(SearchPane::WorkflowRuns).query, "foo");
 }
 
 #[test]
-fn workflow_filter_backspace_removes_char() {
-    let mut app = make_app();
-    app.update(Action::OpenWorkflowFilter);
-    app.update(Action::WorkflowFilterInput('a'));
-    app.update(Action::WorkflowFilterInput('b'));
-    app.update(Action::WorkflowFilterBackspace);
-    assert_eq!(app.state.workflow_filter_input, "a");
+fn search_input_ignored_when_no_search_is_open() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::SearchInput('x'));
+    assert_eq!(app.state.search(SearchPane::WorkflowRuns).query, "");
 }
 
 #[test]
-fn confirm_workflow_filter_sets_filter_and_returns_to_runs() {
-    let mut app = make_app();
-    app.update(Action::OpenWorkflowFilter);
-    app.update(Action::WorkflowFilterInput('r'));
-    app.update(Action::WorkflowFilterInput('e'));
-    app.update(Action::ConfirmWorkflowFilter);
-    assert_eq!(app.state.workflow_name_filter, Some("re".to_string()));
-    assert_eq!(app.state.workflow_filter_input, "");
+fn search_backspace_removes_char() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchInput('a'));
+    app.update(Action::SearchInput('b'));
+    app.update(Action::SearchBackspace);
+    assert_eq!(app.state.search(SearchPane::WorkflowRuns).query, "a");
+}
+
+#[test]
+fn search_confirm_keeps_query_and_returns_to_navigation() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchInput('r'));
+    app.update(Action::SearchInput('e'));
+    app.update(Action::SearchConfirm);
+    let search = app.state.search(SearchPane::WorkflowRuns);
+    assert!(!search.editing);
+    assert_eq!(search.query, "re");
+    assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
+    assert_eq!(app.state.editing_search_pane(), None);
+}
+
+#[test]
+fn search_confirm_with_whitespace_only_clears_search() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchInput(' '));
+    app.update(Action::SearchConfirm);
+    assert!(!app.state.search(SearchPane::WorkflowRuns).is_on());
+    assert_eq!(app.state.search_query(SearchPane::WorkflowRuns), None);
+}
+
+#[test]
+fn search_cancel_clears_query() {
+    let mut app = make_app_runs_focused();
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "release".to_string();
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchCancel);
+    let search = app.state.search(SearchPane::WorkflowRuns);
+    assert!(!search.editing);
+    assert_eq!(search.query, "");
     assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
 }
 
 #[test]
-fn confirm_workflow_filter_with_whitespace_only_clears_filter() {
-    let mut app = make_app();
-    // No pre-existing filter; open filter (input = "") then confirm → filter stays None
-    app.update(Action::OpenWorkflowFilter);
-    app.update(Action::ConfirmWorkflowFilter);
-    assert!(app.state.workflow_name_filter.is_none());
+fn runs_search_filters_live_while_typing() {
+    let mut app = make_app_runs_focused();
+    app.state.selected_repo_id = Some("repo1".to_string());
+    app.state.data.workflow_runs = vec![
+        make_wf_run_named("r1", "process-release"),
+        make_wf_run_named("r2", "process-feature"),
+    ];
+    app.state.rebuild_workflow_run_rows();
+    app.state.workflow_run_index = 1;
+    app.update(Action::OpenSearch);
+    for c in "rel".chars() {
+        app.update(Action::SearchInput(c));
+    }
+    assert_eq!(app.state.visible_workflow_run_rows_len(), 1);
+    assert_eq!(app.state.workflow_run_index, 0, "selection clamped");
+    app.update(Action::SearchCancel);
+    assert_eq!(app.state.visible_workflow_run_rows_len(), 2);
 }
 
 #[test]
-fn clear_workflow_filter_resets_all_filter_state() {
+fn opening_a_search_confirms_another_one_still_being_typed() {
+    let mut app = make_app_runs_focused();
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchInput('x'));
+    app.state.workflows_focus = WorkflowsFocus::Defs;
+    app.update(Action::OpenSearch);
+    assert!(!app.state.search(SearchPane::WorkflowRuns).editing);
+    assert_eq!(app.state.search(SearchPane::WorkflowRuns).query, "x");
+    assert_eq!(
+        app.state.editing_search_pane(),
+        Some(SearchPane::WorkflowDefs)
+    );
+}
+
+#[test]
+fn search_queries_persist_per_pane_across_focus_switches() {
     let mut app = make_app();
-    app.state.workflow_name_filter = Some("release".to_string());
-    app.update(Action::OpenWorkflowFilter);
-    app.update(Action::ClearWorkflowFilter);
-    assert!(app.state.workflow_name_filter.is_none());
-    assert_eq!(app.state.workflow_filter_input, "");
-    assert_eq!(app.state.workflows_focus, WorkflowsFocus::Runs);
+    app.state.view = View::RepoDetail;
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Worktrees;
+    app.update(Action::OpenSearch);
+    for c in "fix".chars() {
+        app.update(Action::SearchInput(c));
+    }
+    app.update(Action::SearchConfirm);
+
+    // Switch to the PRs pane, search there, then to the workflow column and back.
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Prs;
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchInput('7'));
+    app.update(Action::SearchConfirm);
+    app.update(Action::FocusWorkflowColumn);
+    app.update(Action::FocusContentColumn);
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Worktrees;
+
+    assert_eq!(app.state.search(SearchPane::RepoWorktrees).query, "fix");
+    assert_eq!(app.state.search(SearchPane::RepoPrs).query, "7");
+
+    // Esc clears only the pane being searched.
+    app.update(Action::OpenSearch);
+    app.update(Action::SearchCancel);
+    assert_eq!(app.state.search(SearchPane::RepoWorktrees).query, "");
+    assert_eq!(app.state.search(SearchPane::RepoPrs).query, "7");
+}
+
+#[test]
+fn open_search_does_nothing_in_a_pane_without_search() {
+    let mut app = make_app();
+    app.state.view = View::RepoDetail;
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Info;
+    app.update(Action::OpenSearch);
+    assert_eq!(app.state.editing_search_pane(), None);
+}
+
+#[test]
+fn search_next_and_prev_jump_between_step_agent_matches() {
+    let mut app = make_app();
+    app.state.view = View::WorkflowRunDetail;
+    app.state.workflow_run_detail_focus = crate::state::WorkflowRunDetailFocus::AgentActivity;
+    let mut events = Vec::new();
+    for (i, summary) in ["alpha", "needle one", "beta", "needle two"].iter().enumerate() {
+        let mut ev = crate::state::tests::make_event(&format!("e{i}"), "run");
+        ev.summary = summary.to_string();
+        events.push(ev);
+    }
+    app.state.data.step_agent_events = events;
+
+    app.update(Action::OpenSearch);
+    for c in "NEEDLE".chars() {
+        app.update(Action::SearchInput(c));
+    }
+    assert_eq!(app.state.step_agent_event_index, 1, "typing jumps to first match");
+    app.update(Action::SearchConfirm);
+    app.update(Action::SearchNext);
+    assert_eq!(app.state.step_agent_event_index, 3);
+    app.update(Action::SearchNext);
+    assert_eq!(app.state.step_agent_event_index, 1, "n wraps around");
+    app.update(Action::SearchPrev);
+    assert_eq!(app.state.step_agent_event_index, 3, "N wraps around");
+}
+
+#[test]
+fn search_next_in_event_detail_scrolls_to_matching_line() {
+    let mut app = make_app();
+    app.state.modal = Modal::EventDetail {
+        title: "event".to_string(),
+        body: "first\nsecond match\nthird\nfourth match".to_string(),
+        line_count: 4,
+        scroll_offset: 0,
+        horizontal_offset: 0,
+    };
+    app.update(Action::OpenSearch);
+    for c in "match".chars() {
+        app.update(Action::SearchInput(c));
+    }
+    app.update(Action::SearchConfirm);
+    let offset = |app: &App| match app.state.modal {
+        Modal::EventDetail { scroll_offset, .. } => scroll_offset,
+        _ => panic!("event detail closed"),
+    };
+    assert_eq!(offset(&app), 1);
+    app.update(Action::SearchNext);
+    assert_eq!(offset(&app), 3);
+    app.update(Action::SearchNext);
+    assert_eq!(offset(&app), 1);
+
+    // Closing the modal closes its search bar but keeps the query.
+    app.update(Action::OpenSearch);
+    app.update(Action::DismissModal);
+    assert!(!app.state.search(SearchPane::EventDetail).editing);
+    assert_eq!(app.state.search(SearchPane::EventDetail).query, "match");
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1867,7 +2048,7 @@ fn workflow_name_filter_hides_non_matching_runs() {
         make_wf_run_named("r2", "process-feature"),
         make_wf_run_named("r3", "process-release"),
     ];
-    app.state.workflow_name_filter = Some("release".to_string());
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "release".to_string();
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();
@@ -1887,7 +2068,7 @@ fn workflow_name_filter_case_insensitive() {
         make_wf_run_named("r1", "Process-Release"),
         make_wf_run_named("r2", "process-feature"),
     ];
-    app.state.workflow_name_filter = Some("RELEASE".to_string());
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "RELEASE".to_string();
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();
@@ -1904,7 +2085,6 @@ fn no_workflow_name_filter_shows_all_runs() {
         make_wf_run_named("r1", "process-release"),
         make_wf_run_named("r2", "process-feature"),
     ];
-    app.state.workflow_name_filter = None;
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();
@@ -1925,7 +2105,7 @@ fn workflow_name_filter_global_mode_hides_non_matching_runs() {
     let mut r2 = make_wf_run_named("r2", "process-feature");
     r2.target_label = Some("my-repo/wt1".to_string());
     app.state.data.workflow_runs = vec![r1, r2];
-    app.state.workflow_name_filter = Some("release".to_string());
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "release".to_string();
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();
@@ -1959,7 +2139,6 @@ fn workflow_name_filter_global_mode_no_filter_shows_all() {
     let mut r2 = make_wf_run_named("r2", "process-feature");
     r2.target_label = Some("my-repo/wt1".to_string());
     app.state.data.workflow_runs = vec![r1, r2];
-    app.state.workflow_name_filter = None;
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();
@@ -1983,7 +2162,7 @@ fn workflow_name_filter_matching_parent_shows_child_even_when_child_name_differs
     let mut child = make_wf_run_named("c1", "process-feature");
     child.run.parent_workflow_run_id = Some("p1".to_string());
     app.state.data.workflow_runs = vec![parent, child];
-    app.state.workflow_name_filter = Some("release".to_string());
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "release".to_string();
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();
@@ -2016,7 +2195,7 @@ fn workflow_name_filter_filter_does_not_suppress_expanded_steps() {
         ],
     );
     app.state.expanded_step_run_ids.insert("r1".to_string());
-    app.state.workflow_name_filter = Some("release".to_string());
+    app.state.search_mut(SearchPane::WorkflowRuns).query = "release".to_string();
     app.state.rebuild_workflow_run_rows();
 
     let rows = app.state.visible_workflow_run_rows();

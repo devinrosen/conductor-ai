@@ -7,7 +7,8 @@ use ratatui::Frame;
 use conductor_core::github::GithubPr;
 
 use super::helpers::{shorten_paths, visual_idx_with_headers};
-use crate::state::{AppState, ColumnFocus, RepoDetailFocus, TreePosition, VisualRow};
+use super::common::{highlight_matches, render_search_bar, search_title_suffix, split_search_bar};
+use crate::state::{AppState, ColumnFocus, RepoDetailFocus, SearchPane, TreePosition, VisualRow};
 
 fn pr_group_key(pr: &GithubPr) -> &'static str {
     if pr.is_draft {
@@ -42,7 +43,8 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     };
 
     // Worktrees pane: sized to content, capped at 1/3 of available height.
-    let wt_height = (state.detail_worktrees.len() as u16 + 2)
+    let wt_search_bar_rows = u16::from(state.search(SearchPane::RepoWorktrees).editing);
+    let wt_height = (state.detail_worktrees.len() as u16 + 2 + wt_search_bar_rows)
         .max(3)
         .min(area.height / 3);
 
@@ -50,7 +52,7 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     let pr_visual_rows = {
         let mut count = 0u16;
         let mut prev_group = "";
-        for pr in &state.detail_prs {
+        for pr in &state.filtered_detail_prs {
             let g = pr_group_key(pr);
             if g != prev_group {
                 count += 1;
@@ -58,7 +60,7 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
             }
             count += 1;
         }
-        count
+        count + u16::from(state.search(SearchPane::RepoPrs).editing)
     };
     let pr_height = (pr_visual_rows + 2).max(3).min(area.height / 4);
 
@@ -214,12 +216,16 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         })
         .collect();
 
+    let wt_title = format!(
+        " Worktrees{} ",
+        search_title_suffix(state, SearchPane::RepoWorktrees)
+    );
     let wt_list = List::new(wt_items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(wt_border)
-                .title(" Worktrees "),
+                .title(wt_title),
         )
         .highlight_style(
             Style::default()
@@ -232,7 +238,9 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     if wt_focused && !state.detail_worktrees.is_empty() {
         wt_state.select(Some(state.detail_wt_index));
     }
-    frame.render_stateful_widget(wt_list, layout[1], &mut wt_state);
+    let (wt_area, wt_bar) = split_search_bar(layout[1], state, SearchPane::RepoWorktrees);
+    frame.render_stateful_widget(wt_list, wt_area, &mut wt_state);
+    render_search_bar(frame, wt_bar, state, SearchPane::RepoWorktrees);
 
     // Scoped tickets
     let ticket_focused = state.column_focus == ColumnFocus::Content
@@ -242,7 +250,7 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         Style::default().fg(state.theme.border_inactive)
     };
-    let detail_filter = state.detail_ticket_filter.as_query();
+    let detail_filter = state.search_query(SearchPane::RepoTickets);
 
     // Compute column widths from the same closed-ticket-filtered set that is
     // shown, but ignoring the text query so widths stay stable while typing.
@@ -385,10 +393,10 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         (None, false, Some(s)) => format!(" Tickets ({s}) "),
         (None, true, None) => " Tickets (hiding closed) ".to_string(),
         (None, true, Some(s)) => format!(" Tickets (hiding closed, {s}) "),
-        (Some(f), false, None) => format!(" Tickets (filter: {f}) "),
-        (Some(f), false, Some(s)) => format!(" Tickets (filter: {f}, {s}) "),
-        (Some(f), true, None) => format!(" Tickets (filter: {f}, hiding closed) "),
-        (Some(f), true, Some(s)) => format!(" Tickets (filter: {f}, hiding closed, {s}) "),
+        (Some(f), false, None) => format!(" Tickets (/{f}) "),
+        (Some(f), false, Some(s)) => format!(" Tickets (/{f}) ({s}) "),
+        (Some(f), true, None) => format!(" Tickets (/{f}) (hiding closed) "),
+        (Some(f), true, Some(s)) => format!(" Tickets (/{f}) (hiding closed, {s}) "),
     };
 
     let ticket_list = List::new(ticket_items)
@@ -409,7 +417,9 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     if ticket_focused && !state.filtered_detail_tickets.is_empty() {
         ticket_state.select(Some(state.detail_ticket_index));
     }
-    frame.render_stateful_widget(ticket_list, layout[3], &mut ticket_state);
+    let (ticket_area, ticket_bar) = split_search_bar(layout[3], state, SearchPane::RepoTickets);
+    frame.render_stateful_widget(ticket_list, ticket_area, &mut ticket_state);
+    render_search_bar(frame, ticket_bar, state, SearchPane::RepoTickets);
 
     // PRs pane
     let pr_focused = state.column_focus == ColumnFocus::Content
@@ -420,8 +430,10 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         Style::default().fg(state.theme.border_inactive)
     };
 
-    let pr_items: Vec<ListItem> = if state.detail_prs.is_empty() {
-        let placeholder = if state.pr_last_fetched_at.is_some() {
+    let pr_items: Vec<ListItem> = if state.filtered_detail_prs.is_empty() {
+        let placeholder = if !state.detail_prs.is_empty() {
+            "(no PRs match the search)"
+        } else if state.pr_last_fetched_at.is_some() {
             "(no open PRs)"
         } else {
             "(loading\u{2026})"
@@ -433,7 +445,7 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         let mut items: Vec<ListItem> = Vec::new();
         let mut prev_group = "";
-        for pr in &state.detail_prs {
+        for pr in &state.filtered_detail_prs {
             let group = pr_group_key(pr);
             if group != prev_group {
                 items.push(ListItem::new(Line::from(Span::styled(
@@ -482,10 +494,11 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         items
     };
 
-    let pr_title = if pr_focused && !state.detail_prs.is_empty() {
-        " PRs  r:run workflow "
+    let pr_search_suffix = search_title_suffix(state, SearchPane::RepoPrs);
+    let pr_title = if pr_focused && !state.filtered_detail_prs.is_empty() {
+        format!(" PRs{pr_search_suffix}  r:run workflow ")
     } else {
-        " PRs "
+        format!(" PRs{pr_search_suffix} ")
     };
 
     let pr_list = List::new(pr_items)
@@ -503,17 +516,19 @@ fn render_content(frame: &mut Frame, area: Rect, state: &AppState) {
         .highlight_symbol("");
 
     let mut pr_list_state = ListState::default();
-    if pr_focused && !state.detail_prs.is_empty() {
+    if pr_focused && !state.filtered_detail_prs.is_empty() {
         let visual_idx = visual_idx_with_headers(
-            &state.detail_prs,
+            &state.filtered_detail_prs,
             pr_group_key,
             state
                 .detail_pr_index
-                .min(state.detail_prs.len().saturating_sub(1)),
+                .min(state.filtered_detail_prs.len().saturating_sub(1)),
         );
         pr_list_state.select(Some(visual_idx));
     }
-    frame.render_stateful_widget(pr_list, layout[2], &mut pr_list_state);
+    let (pr_area, pr_bar) = split_search_bar(layout[2], state, SearchPane::RepoPrs);
+    frame.render_stateful_widget(pr_list, pr_area, &mut pr_list_state);
+    render_search_bar(frame, pr_bar, state, SearchPane::RepoPrs);
 
     // Repo Agent pane
     render_repo_agent_pane(frame, layout[4], state);
@@ -556,23 +571,29 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
         .and_then(|id| state.data.latest_repo_agent_runs.get(id));
 
     // Build title with action hints when focused
-    let title = if agent_focused {
+    let hints = if agent_focused {
         if let Some(run) = latest_run {
             use conductor_core::agent::AgentRunStatus;
             match run.status {
-                AgentRunStatus::Running if run.is_stoppable() => " Repo Agent  x=stop ",
+                AgentRunStatus::Running if run.is_stoppable() => "  x=stop",
                 AgentRunStatus::WaitingForFeedback if run.is_stoppable() => {
-                    " Repo Agent  f=respond F=dismiss x=stop "
+                    "  f=respond F=dismiss x=stop"
                 }
-                AgentRunStatus::WaitingForFeedback => " Repo Agent  f=respond F=dismiss ",
-                _ => " Repo Agent ",
+                AgentRunStatus::WaitingForFeedback => "  f=respond F=dismiss",
+                _ => "",
             }
         } else {
-            " Repo Agent "
+            ""
         }
     } else {
-        " Repo Agent "
+        ""
     };
+    let title = format!(
+        " Repo Agent{}{hints} ",
+        search_title_suffix(state, SearchPane::RepoAgentLog)
+    );
+    let (area, search_bar) = split_search_bar(area, state, SearchPane::RepoAgentLog);
+    let find_query = state.search_query(SearchPane::RepoAgentLog);
 
     let activity_block = Block::default()
         .borders(Borders::ALL)
@@ -587,12 +608,14 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
         ))
         .block(activity_block);
         frame.render_widget(empty, area);
+        render_search_bar(frame, search_bar, state, SearchPane::RepoAgentLog);
         return;
     };
 
     // Split into status line (top) + event list (bottom)
     let inner = activity_block.inner(area);
     frame.render_widget(activity_block, area);
+    render_search_bar(frame, search_bar, state, SearchPane::RepoAgentLog);
 
     if inner.height < 2 {
         return;
@@ -646,7 +669,8 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
             VisualRow::Event(ev) => {
                 let style = event_style(&ev.kind, &state.theme);
                 let display_text = shorten_paths(&ev.summary, repo_path, state.home_dir.as_deref());
-                let mut spans = vec![Span::styled(display_text, style)];
+                let mut spans =
+                    highlight_matches(display_text, find_query.as_deref(), style, &state.theme);
                 if let Some(dur) = ev.duration_ms() {
                     if dur >= 100 {
                         let dur_s = dur as f64 / 1000.0;

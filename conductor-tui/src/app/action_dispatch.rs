@@ -3,7 +3,7 @@ use std::time::Duration;
 use conductor_core::workflow::parse_workflow_str;
 
 use crate::action::Action;
-use crate::state::{model_picker_total, Modal, View, WorkflowDefFocus};
+use crate::state::{model_picker_total, Modal, SearchPane, View, WorkflowDefFocus};
 
 use super::helpers::{collapse_loop_iterations, max_scroll, workflow_parse_warning_message};
 use super::App;
@@ -142,20 +142,28 @@ impl App {
                 }
             }
 
-            // Filter
-            Action::EnterFilter => self.state.active_filter_mut().enter(),
+            // Label filter
             Action::EnterLabelFilter => {
                 self.state.label_filter.enter();
             }
             Action::FilterChar(c) => {
-                self.state.active_filter_mut().push(c);
+                self.state.label_filter.push(c);
                 self.state.rebuild_filtered_tickets();
             }
             Action::FilterBackspace => {
-                self.state.active_filter_mut().backspace();
+                self.state.label_filter.backspace();
                 self.state.rebuild_filtered_tickets();
             }
-            Action::ExitFilter => self.state.active_filter_mut().exit(),
+            Action::ExitFilter => self.state.label_filter.exit(),
+
+            // Per-pane `/` search (#3658)
+            Action::OpenSearch => self.handle_open_search(),
+            Action::SearchInput(c) => self.handle_search_edit(|s| s.push(c)),
+            Action::SearchBackspace => self.handle_search_edit(|s| s.backspace()),
+            Action::SearchConfirm => self.handle_search_edit(|s| s.confirm()),
+            Action::SearchCancel => self.handle_search_edit(|s| s.clear()),
+            Action::SearchNext => self.handle_search_step(true),
+            Action::SearchPrev => self.handle_search_step(false),
 
             // Modal
             Action::ShowHelp => {
@@ -171,6 +179,10 @@ impl App {
                 } = self.state.modal
                 {
                     self.state.theme = *original_theme;
+                }
+                // The event detail find bar closes with its modal; the query stays.
+                if let Some(search) = self.state.searches.get_mut(&SearchPane::EventDetail) {
+                    search.editing = false;
                 }
                 self.state.modal = Modal::None;
             }
@@ -808,10 +820,8 @@ impl App {
                 } else {
                     let has_steps = self
                         .state
-                        .data
-                        .workflow_defs
-                        .get(self.state.workflow_def_index)
-                        .map(|d| !d.body.is_empty())
+                        .selected_list_workflow_def()
+                        .map(|(_, d)| !d.body.is_empty())
                         .unwrap_or(false);
                     if has_steps {
                         self.state.workflow_def_focus = WorkflowDefFocus::Steps;
@@ -968,12 +978,7 @@ impl App {
             }
 
             Action::ToggleForeachStepExpand => {
-                if let Some(step) = self
-                    .state
-                    .data
-                    .workflow_steps
-                    .get(self.state.workflow_step_index)
-                {
+                if let Some(step) = self.state.selected_workflow_step() {
                     if step.role == conductor_core::workflow::STEP_ROLE_FOREACH {
                         let id = step.id.clone();
                         if !self.state.expanded_foreach_step_ids.remove(&id) {
@@ -998,6 +1003,7 @@ impl App {
                         }
                     });
                     self.state.detail_prs = prs;
+                    self.state.rebuild_filtered_prs();
                     self.state.detail_pr_index = 0;
                     self.state.pr_last_fetched_at = Some(std::time::Instant::now());
                 }
@@ -1431,42 +1437,73 @@ impl App {
                     nav.pan_y = nav.pan_y.saturating_add(4);
                 }
             }
-
-            // ── Workflow name filter actions ───────────────────────────────────
-            Action::OpenWorkflowFilter => {
-                self.state.workflows_focus = crate::state::WorkflowsFocus::Filter;
-                self.state.workflow_filter_input =
-                    self.state.workflow_name_filter.clone().unwrap_or_default();
-            }
-
-            Action::WorkflowFilterInput(c) => {
-                if self.state.workflows_focus == crate::state::WorkflowsFocus::Filter {
-                    self.state.workflow_filter_input.push(c);
-                }
-            }
-
-            Action::WorkflowFilterBackspace => {
-                if self.state.workflows_focus == crate::state::WorkflowsFocus::Filter {
-                    self.state.workflow_filter_input.pop();
-                }
-            }
-
-            Action::ClearWorkflowFilter => {
-                self.state.workflow_name_filter = None;
-                self.state.workflow_filter_input = String::new();
-                self.state.workflows_focus = crate::state::WorkflowsFocus::Runs;
-                self.state.rebuild_workflow_run_rows();
-            }
-
-            Action::ConfirmWorkflowFilter => {
-                let input = self.state.workflow_filter_input.trim().to_string();
-                self.state.workflow_name_filter = if input.is_empty() { None } else { Some(input) };
-                self.state.workflow_filter_input = String::new();
-                self.state.workflows_focus = crate::state::WorkflowsFocus::Runs;
-                self.state.rebuild_workflow_run_rows();
-            }
         }
         true
+    }
+
+    /// `/`: open the focused pane's search bar, keeping its query for editing.
+    /// Any other search still being typed is confirmed first, so at most one
+    /// bar is open.
+    fn handle_open_search(&mut self) {
+        let Some(pane) = self.state.focused_search_pane() else {
+            return;
+        };
+        let others: Vec<SearchPane> = self
+            .state
+            .searches
+            .iter()
+            .filter(|(p, s)| **p != pane && s.editing)
+            .map(|(p, _)| *p)
+            .collect();
+        for other in others {
+            self.state.search_mut(other).confirm();
+            self.after_search_changed(other);
+        }
+        self.state.search_mut(pane).open();
+    }
+
+    /// Apply `edit` to the search being typed, then refresh that pane.
+    fn handle_search_edit(&mut self, edit: impl FnOnce(&mut crate::state::SearchState)) {
+        let Some(pane) = self.state.editing_search_pane() else {
+            return;
+        };
+        let before = self.state.search(pane).query.clone();
+        edit(self.state.search_mut(pane));
+        let after_query = self.state.search(pane).query.trim().to_string();
+        if before.trim() != after_query {
+            self.after_search_changed(pane);
+        }
+    }
+
+    /// `n` / `N`: jump to the next / previous match in the focused find pane.
+    fn handle_search_step(&mut self, forward: bool) {
+        let Some(pane) = self.state.focused_search_pane().filter(|p| p.is_find()) else {
+            return;
+        };
+        if self.state.search_query(pane).is_none() {
+            self.state.status_message = Some("No search — press / to find".to_string());
+            return;
+        }
+        if !self.state.find_match(pane, forward, false) {
+            let query = self.state.search(pane).query.trim().to_string();
+            self.state.status_message = Some(format!("No match for /{query}"));
+        }
+    }
+
+    /// Rebuild `pane` after its query changed. When the Steps pane's selection moves to
+    /// another step, reset the step's agent activity the same way j/k do.
+    fn after_search_changed(&mut self, pane: SearchPane) {
+        let step_before = (pane == SearchPane::RunSteps)
+            .then(|| self.state.selected_workflow_step().map(|s| s.id.clone()))
+            .flatten();
+        self.state.on_search_changed(pane);
+        if pane == SearchPane::RunSteps {
+            let step_after = self.state.selected_workflow_step().map(|s| s.id.clone());
+            if step_after != step_before {
+                self.state.step_agent_event_index = 0;
+                self.poll_workflow_data_async();
+            }
+        }
     }
 
     /// Build and open the ticket dependency graph for the current repo.
