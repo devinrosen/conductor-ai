@@ -32,7 +32,11 @@ pub fn render(frame: &mut Frame, area: Rect, theme: &crate::theme::Theme) {
         help_line("Esc", "Back to previous view", theme),
         help_line("?", "Toggle this help", theme),
         help_line("q", "Quit", theme),
-        help_line("h / l  [ / ]  ← / →", "Focus content / workflow column", theme),
+        help_line(
+            "h / l  [ / ]  ← / →",
+            "Focus content / workflow column",
+            theme,
+        ),
         help_line("\\", "Toggle workflow column", theme),
         Line::from(""),
         Line::from(Span::styled(

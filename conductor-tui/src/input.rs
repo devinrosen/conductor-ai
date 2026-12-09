@@ -1820,7 +1820,10 @@ mod tests {
             map_key(key(KeyCode::Char('l')), &state),
             Action::ScrollRight
         ));
-        assert!(matches!(map_key(key(KeyCode::Left), &state), Action::ScrollLeft));
+        assert!(matches!(
+            map_key(key(KeyCode::Left), &state),
+            Action::ScrollLeft
+        ));
         assert!(matches!(
             map_key(key(KeyCode::Right), &state),
             Action::ScrollRight
