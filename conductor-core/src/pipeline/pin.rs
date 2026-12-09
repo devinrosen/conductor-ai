@@ -21,6 +21,27 @@ struct PipelineConfig {
     /// `[review]`: how the review swarm's verdict reaches the PR (#3626) and whether warning
     /// findings block it (#3722).
     review: Option<ReviewConfig>,
+    /// `[agents]`: how agent runs are launched (#3729).
+    agents: Option<AgentsConfig>,
+}
+
+/// `[agents]` in `pipeline.toml` (#3729).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// `[agents] isolate`: launch agent runs without the user's MCP servers, user plugins,
+    /// user settings and auto-memory. `true`, the default; `false` is the opt-out for a repo
+    /// whose agents need an MCP server or a user plugin. A TOML bool only.
+    #[serde(default = "default_true")]
+    pub isolate: bool,
+}
+
+/// Written by hand: a derived `Default` would set `isolate` to `false`, and a
+/// default-constructed config must never turn isolation off.
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self { isolate: true }
+    }
 }
 
 /// `[review]` in `pipeline.toml`.
@@ -67,13 +88,15 @@ pub enum ReviewDelivery {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineToml {
     /// The pinned base version. `None` only in a file whose content is a non-empty
-    /// `[models]` table and/or a `[review]` table (a repo not on the base may still override
-    /// its own briefs' models or set its review settings).
+    /// `[models]` table and/or a `[review]` or `[agents]` table (a repo not on the base may
+    /// still override its own briefs' models or set its review or agent settings).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
     /// `[review]`, when the file has one.
     pub review: Option<ReviewConfig>,
+    /// `[agents]`, when the file has one.
+    pub agents: Option<AgentsConfig>,
 }
 
 /// Where a repo's pin file lives.
@@ -105,7 +128,7 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 }
 
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
-/// unless the file has a non-empty `[models]` table or a `[review]` table.
+/// unless the file has a non-empty `[models]` table, a `[review]` table or an `[agents]` table.
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
@@ -124,7 +147,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
-        None if config.models.is_empty() && config.review.is_none() => {
+        None if config.models.is_empty() && config.review.is_none() && config.agents.is_none() => {
             return Err(ConductorError::InvalidInput(format!(
                 "{origin} has no `base` version"
             )))
@@ -135,11 +158,12 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         base: config.base,
         models: config.models,
         review: config.review,
+        agents: config.agents,
     })
 }
 
 /// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
-/// has only a `[models]` and/or `[review]` table.
+/// has only `[models]`, `[review]` and/or `[agents]` tables.
 pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
     parse_pipeline_toml(text, origin).map(|p| p.base)
 }
@@ -160,6 +184,12 @@ pub fn read_pipeline_toml(repo_root: &Path) -> Result<Option<PipelineToml>> {
 /// doesn't exist, the (possibly empty) table when it does.
 pub fn read_model_overrides(repo_root: &Path) -> Result<Option<BTreeMap<String, String>>> {
     Ok(read_pipeline_toml(repo_root)?.map(|p| p.models))
+}
+
+/// The `[agents]` table of `<repo_root>/.conductor/pipeline.toml`: `Ok(None)` when the file
+/// doesn't exist, `Ok(Some(None))` when it exists without the table.
+pub fn read_agents_config(repo_root: &Path) -> Result<Option<Option<AgentsConfig>>> {
+    Ok(read_pipeline_toml(repo_root)?.map(|p| p.agents))
 }
 
 /// Read the pinned base version from `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when
@@ -480,6 +510,46 @@ mod tests {
         assert_eq!(read_pin(dir.path()).unwrap(), None);
         let review = read_pipeline_toml(dir.path()).unwrap().unwrap().review;
         assert_eq!(review.map(|r| r.warnings_block), Some(false));
+    }
+
+    fn isolate_of(text: &str) -> Option<bool> {
+        parse_pipeline_toml(text, "t")
+            .unwrap()
+            .agents
+            .map(|a| a.isolate)
+    }
+
+    #[test]
+    fn agents_isolate_parses_and_defaults_to_true() {
+        assert_eq!(
+            isolate_of("base = \"0.27.5\"\n[agents]\nisolate = false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            isolate_of("base = \"0.27.5\"\n[agents]\nisolate = true\n"),
+            Some(true)
+        );
+        assert_eq!(isolate_of("base = \"0.27.5\"\n[agents]\n"), Some(true));
+        assert_eq!(isolate_of("base = \"0.27.5\"\n"), None);
+        assert!(AgentsConfig::default().isolate);
+    }
+
+    #[test]
+    fn agents_only_file_has_no_pin() {
+        let dir = repo_with(Some("[agents]\nisolate = false\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let agents = read_agents_config(dir.path()).unwrap().unwrap();
+        assert_eq!(agents.map(|a| a.isolate), Some(false));
+    }
+
+    #[test]
+    fn bad_agents_entries_are_refused_and_named() {
+        let msg = err_of("base = \"0.27.5\"\n[agents]\nisolate = \"no\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("isolate"), "{msg}");
+        let msg = err_of("base = \"0.27.5\"\n[agents]\nisolated = false\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("isolated"), "{msg}");
     }
 
     #[test]

@@ -230,6 +230,57 @@ frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
   never count as drift.
 - `conductor pipeline bump` keeps `base` in the file's root table when it rewrites the pin.
 
+## Agent isolation
+
+Every headless agent run, and the plan-generation call it makes before its first turn, is
+launched isolated from the personal Claude setup of whoever runs conductor (#3729), so a
+pipeline behaves the same on every machine and doesn't pay for tools no agent uses:
+
+- `--strict-mcp-config`: no MCP servers;
+- `--setting-sources project`: the project's settings, skills and CLAUDE.md stay; user
+  settings (`~/.claude/settings.json`, with its `env`, permission rules, hooks and any
+  `apiKeyHelper`), user plugins and the user CLAUDE.md are dropped;
+- `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`: no auto-memory.
+
+Every turn gets the same setup, feedback resumes included. `CLAUDE_CONFIG_DIR`, the step's
+model and the workflow's explicit `--plugin-dir` arguments still apply. Interactive sessions
+are not affected. The agent's stderr log says which applies (`[conductor] Agent isolation:
+on` or `off (...)`).
+
+Isolation is on by default. A repo whose agents need an MCP server or a user plugin turns it
+off in `.conductor/pipeline.toml`:
+
+```toml
+# .conductor/pipeline.toml
+base = "0.27.5"
+
+[agents]
+isolate = false
+```
+
+For a local override that shouldn't be committed (in either direction, for example to debug),
+set it per repo in `~/.conductor/config.toml`:
+
+```toml
+[repos.conductor-ai]
+isolate_agents = false
+```
+
+Whether a run is isolated is, highest first:
+
+1. `[repos.<slug>] isolate_agents` in `~/.conductor/config.toml`;
+2. `[agents] isolate` in `.conductor/pipeline.toml`: the worktree's file if it exists, else the
+   repo's (the same rule as `[models]`);
+3. on.
+
+- **Read live** at each agent run, like `[models]`, and never recorded on the run.
+- **Fails closed.** A `pipeline.toml` that can't be parsed logs a warning and keeps isolation
+  on. `isolate` takes a TOML bool only; any other key in `[agents]` is an error.
+- A `pipeline.toml` with only an `[agents]` table (no `base`) is allowed, for a repo that isn't
+  on the base.
+- A conductor older than 0.27.5 refuses a `pipeline.toml` with an `[agents]` table, as it
+  would any unknown table, so upgrade every installed binary before committing one.
+
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,

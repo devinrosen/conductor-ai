@@ -127,13 +127,28 @@ pub(crate) fn join_prompt_writer(writer: JoinHandle<io::Result<()>>) -> io::Resu
         .unwrap_or_else(|_| Err(io::Error::other("prompt writer thread panicked")))
 }
 
-/// Generate an implementation plan by asking Claude to produce a JSON step list.
+/// Launch `cmd` (a headless `claude`) isolated from the user's Claude setup when `enabled`:
+/// no MCP servers, project settings only (no user plugins, user settings or user CLAUDE.md)
+/// and no auto-memory (#3729). `CLAUDE_CONFIG_DIR`, `--model` and explicit `--plugin-dir`
+/// arguments are the caller's and still apply.
+pub(crate) fn apply_agent_isolation(cmd: &mut Command, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    use conductor_core::pipeline::{AGENT_ISOLATION_ARGS, AGENT_ISOLATION_ENV};
+    cmd.args(AGENT_ISOLATION_ARGS);
+    cmd.env(AGENT_ISOLATION_ENV.0, AGENT_ISOLATION_ENV.1);
+}
+
+/// Generate an implementation plan by asking Claude to produce a JSON step list. `isolate`
+/// launches it the way the agent run itself is ([`apply_agent_isolation`]).
 ///
 /// Returns `None` (non-fatal) if plan generation fails or produces no steps.
 pub(crate) fn generate_plan(
     worktree_path: &str,
     prompt: &str,
     config: &conductor_core::config::Config,
+    isolate: bool,
 ) -> Option<Vec<PlanStep>> {
     let plan_prompt = format!(
         "You are planning a software development task. \
@@ -154,6 +169,7 @@ pub(crate) fn generate_plan(
     if let Some(val) = config.general.agent_permission_mode.cli_flag_value() {
         cmd.arg(val);
     }
+    apply_agent_isolation(&mut cmd, isolate);
     let mut child = cmd
         .current_dir(worktree_path)
         .stdin(Stdio::piped())
@@ -276,9 +292,56 @@ pub(crate) fn sync_repo(
 #[cfg(test)]
 mod tests {
     use super::{
-        join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file, truncate_str,
-        write_prompt_to_stdin,
+        apply_agent_isolation, join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file,
+        truncate_str, write_prompt_to_stdin,
     };
+
+    fn args_of(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn env_of(cmd: &std::process::Command, key: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn apply_agent_isolation_adds_the_flags_and_env_when_enabled() {
+        let mut cmd = std::process::Command::new("claude");
+        cmd.arg("-p");
+        apply_agent_isolation(&mut cmd, true);
+        cmd.arg("--model").arg("m").arg("--plugin-dir").arg("/p");
+        assert_eq!(
+            args_of(&cmd),
+            [
+                "-p",
+                "--strict-mcp-config",
+                "--setting-sources",
+                "project",
+                "--model",
+                "m",
+                "--plugin-dir",
+                "/p"
+            ]
+        );
+        assert_eq!(
+            env_of(&cmd, "CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+            Some(Some("1".to_string()))
+        );
+    }
+
+    #[test]
+    fn apply_agent_isolation_changes_nothing_when_disabled() {
+        let mut cmd = std::process::Command::new("claude");
+        cmd.arg("-p");
+        apply_agent_isolation(&mut cmd, false);
+        assert_eq!(args_of(&cmd), ["-p"]);
+        assert_eq!(env_of(&cmd, "CLAUDE_CODE_DISABLE_AUTO_MEMORY"), None);
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
 
     #[test]
     fn parse_pr_arg_accepts_number_url_and_owner_repo_ref() {

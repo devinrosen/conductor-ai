@@ -6,6 +6,7 @@
 
 pub mod base;
 pub mod bump;
+pub mod isolation;
 pub mod models;
 pub mod pin;
 pub mod resolve;
@@ -18,15 +19,19 @@ pub use bump::{
     bump_in_worktree, run_bump, BumpDeps, BumpOptions, BumpReport, CheckResults, CheckStatus,
     ReleaseInfo, SmokeOutcome, SmokeTicket, ValidateOutcome, NO_TICKETS_NOTE, SMOKE_WORKFLOWS,
 };
+pub use isolation::{
+    resolve_agent_isolation, AgentIsolation, IsolationSource, AGENT_ISOLATION_ARGS,
+    AGENT_ISOLATION_ENV,
+};
 pub use models::{
     active_model_overrides, agent_model_override, model_override_warnings, model_overrides,
     repo_slug_for_id, repo_slug_for_path, resolve_step_model, user_model_overrides, ModelOverride,
     OverrideSource, StepModel,
 };
 pub use pin::{
-    compare_versions, parse_pipeline_toml, pin_path, read_model_overrides, read_pin,
-    read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, PipelineToml, ReviewConfig,
-    ReviewDelivery,
+    compare_versions, parse_pipeline_toml, pin_path, read_agents_config, read_model_overrides,
+    read_pin, read_pin_at_ref, read_pipeline_toml, rewrite_pin, validate_version, AgentsConfig,
+    PipelineToml, ReviewConfig, ReviewDelivery,
 };
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
