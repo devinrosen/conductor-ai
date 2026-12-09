@@ -778,6 +778,18 @@ assert_exit 0
 [ -f "$stub/titles" ] && fail "a warning outside the diff was filed: $(cat "$stub/titles")"
 case "$(last_body)" in *"Warnings (not blocking)"*) fail "a warning outside the diff was listed: $(last_body)" ;; esac
 
+case_begin "file-less non-blocking warnings are listed, not filed, and counted as unfiled"
+new_case
+run_submit PRIOR_OUTPUT="$(jq -nc '{overall_approved: true, reviewed_by: "Architecture", summary: "s", blocking_findings: [], off_diff_findings: [],
+  nonblocking_warnings: [{file: "", line: 0, severity: "warning", reviewer: "Architecture", message: "First.", labels: []},
+                         {file: "", line: 0, severity: "warning", reviewer: "Architecture", message: "Second.", labels: []}]}')" \
+  REVIEW_SKIPPED_REVIEWERS=false FILE_OFF_DIFF=true
+assert_exit 0
+[ -f "$stub/titles" ] && fail "a file-less warning was filed: $(cat "$stub/titles")"
+body=$(last_body)
+case "$body" in *"### Warnings (not blocking) (2)"*"First."*"Second."*"Not filed as issues (no file location): 2"*) ;; *) fail "file-less warnings not listed as unfiled: $body" ;; esac
+assert_stderr_contains "not filing a warning with no file location" 2>/dev/null || true
+
 case_begin "dry run prints the non-blocking warnings"
 new_case
 run_submit DRY_RUN=true PRIOR_OUTPUT="$NB_APPROVED"

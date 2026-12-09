@@ -509,6 +509,7 @@ ${MESSAGE}"
   return 0
 }
 
+UNFILED_NO_LOCATION=0
 if [ "${FILE_OFF_DIFF_ENABLED}" = "true" ] && { [ "${FINDING_COUNT}" -gt 0 ] || [ "${WARNING_COUNT}" -gt 0 ]; }; then
   # Fetch ALL open issues for dedup, matching on the "(file:line)" title suffix.
   # Deliberately not filtered by label: the reviewer identity can create issues
@@ -531,6 +532,13 @@ if [ "${FILE_OFF_DIFF_ENABLED}" = "true" ] && { [ "${FINDING_COUNT}" -gt 0 ] || 
   if [ "${WARNING_COUNT}" -gt 0 ]; then
     ensure_label conductor-review-warning "fbca04" "Warning from a conductor review, not blocking the PR"
     while IFS= read -r finding; do
+      # A warning with no file would share the "(:0)" dedup suffix with every other one, so only
+      # the first would be filed. Leave it listed in the section and say so (#3722).
+      if [ -z "$(echo "${finding}" | jq -r '.file // ""')" ]; then
+        echo "Warning: not filing a warning with no file location." >&2
+        UNFILED_NO_LOCATION=$((UNFILED_NO_LOCATION + 1))
+        continue
+      fi
       if file_review_issue conductor-review-warning "non-blocking warning" "${finding}"; then
         FILED_WARNINGS="${FILED_WARNINGS}${FILED_LINE}
 "
@@ -786,6 +794,11 @@ $(echo "${NONBLOCKING_WARNINGS}" | jq -r '.[]
 
 Filed as follow-up issues:
 ${FILED_WARNINGS}"
+  fi
+  if [ "${UNFILED_NO_LOCATION}" -gt 0 ]; then
+    WARNINGS_SECTION="${WARNINGS_SECTION}
+
+Not filed as issues (no file location): ${UNFILED_NO_LOCATION}"
   fi
   REVIEW_BODY="${REVIEW_BODY}
 ${WARNINGS_SECTION}"
