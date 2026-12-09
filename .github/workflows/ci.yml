@@ -198,7 +198,7 @@ jobs:
       - name: Ensure sqlite3
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: command -v sqlite3 || (sudo apt-get update -q && sudo apt-get install -y -q sqlite3)
-      - name: Run pipeline script tests
+      - name: Run pipeline script tests (parallel, -j = nproc)
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: .conductor/tests/run.sh
       - name: Fetch the released pipeline base (smoke of the action)
