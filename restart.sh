@@ -11,6 +11,7 @@ echo "==> Pulling latest changes..."
 cd "$REPO_ROOT"
 git pull
 
+# build.sh also prunes old debug/ builds from the shared target dir (#3685).
 echo "==> Building..."
 "$REPO_ROOT/build.sh"
 
