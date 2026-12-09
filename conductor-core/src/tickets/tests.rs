@@ -3406,3 +3406,71 @@ mod github_deps_upsert {
         assert_eq!(syncer.get_blocker_origins(&j2.id).unwrap().len(), 1);
     }
 }
+
+// --- resolve_in_repo tests ---
+
+fn ticket_ulid(conn: &Connection, repo_id: &str, source_id: &str) -> String {
+    conn.query_row(
+        "SELECT id FROM tickets WHERE repo_id = ?1 AND source_id = ?2",
+        rusqlite::params![repo_id, source_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn test_resolve_in_repo_by_issue_number_hash_and_ulid() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    let repo = make_repo();
+    syncer
+        .upsert_tickets("r1", &[make_ticket("42", "Issue 42")])
+        .unwrap();
+    let ulid = ticket_ulid(&conn, "r1", "42");
+
+    assert_eq!(syncer.resolve_in_repo(&repo, "42").unwrap().id, ulid);
+    assert_eq!(syncer.resolve_in_repo(&repo, "#42").unwrap().id, ulid);
+    assert_eq!(syncer.resolve_in_repo(&repo, &ulid).unwrap().id, ulid);
+}
+
+#[test]
+fn test_resolve_in_repo_by_jira_key() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    let repo = make_repo();
+    let mut jira = make_ticket("PROJ-42", "Jira issue");
+    jira.source_type = "jira".to_string();
+    syncer.upsert_tickets("r1", &[jira]).unwrap();
+
+    let t = syncer.resolve_in_repo(&repo, "PROJ-42").unwrap();
+    assert_eq!(t.source_id, "PROJ-42");
+}
+
+#[test]
+fn test_resolve_in_repo_rejects_ulid_of_other_repo() {
+    let conn = setup_db();
+    crate::test_helpers::insert_test_repo(&conn, "r2", "other-repo", "/tmp/other");
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets("r2", &[make_ticket("7", "Other repo issue")])
+        .unwrap();
+    let other_ulid = ticket_ulid(&conn, "r2", "7");
+
+    let err = syncer
+        .resolve_in_repo(&make_repo(), &other_ulid)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&format!("no ticket {other_ulid} in test-repo")), "{err}");
+}
+
+#[test]
+fn test_resolve_in_repo_unknown_suggests_sync() {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+    let err = syncer
+        .resolve_in_repo(&make_repo(), "999")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no ticket 999 in test-repo"), "{err}");
+    assert!(err.contains("conductor tickets sync test-repo"), "{err}");
+}

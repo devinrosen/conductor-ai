@@ -765,6 +765,13 @@ pub(crate) fn skip_for_live_run(
 /// Both operations are best-effort: failures are logged but not propagated because the
 /// worktree or branch may already be gone (e.g. manually removed).
 pub(super) fn remove_git_artifacts(repo_path: &str, worktree_path: &str, branch: &str) {
+    remove_worktree_dir(repo_path, worktree_path);
+    delete_local_branch(repo_path, branch);
+}
+
+/// Remove a git worktree directory (`git worktree remove --force`, with an fs fallback).
+/// Best-effort: failures are logged but not propagated.
+pub(super) fn remove_worktree_dir(repo_path: &str, worktree_path: &str) {
     if Path::new(worktree_path).exists() {
         match git_in(repo_path)
             .args(["worktree", "remove", worktree_path, "--force"])
@@ -790,8 +797,9 @@ pub(super) fn remove_git_artifacts(repo_path: &str, worktree_path: &str, branch:
         }
         // Fallback: if git worktree remove didn't delete the directory (e.g. git had
         // already deregistered this worktree externally via `git worktree prune`),
-        // force-remove it with fs. Safe here because remove_git_artifacts is only
-        // called for terminal-state worktrees (merged/abandoned).
+        // force-remove it with fs. Safe here because this is only called for
+        // terminal-state worktrees (merged/abandoned) and to roll back a worktree
+        // that `WorktreeManager::create` added a moment earlier.
         if Path::new(worktree_path).exists() {
             tracing::warn!(
                 worktree = worktree_path,
@@ -812,7 +820,11 @@ pub(super) fn remove_git_artifacts(repo_path: &str, worktree_path: &str, branch:
             "worktree path already gone, skipping git worktree remove"
         );
     }
+}
 
+/// Delete a local branch with `git branch -D` if it exists.
+/// Best-effort: failures are logged but not propagated.
+pub(super) fn delete_local_branch(repo_path: &str, branch: &str) {
     if branch_exists(repo_path, branch) {
         match git_in(repo_path)
             .args(["branch", "-D", "--", branch])

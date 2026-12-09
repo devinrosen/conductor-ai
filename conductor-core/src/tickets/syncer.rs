@@ -1341,6 +1341,36 @@ impl<'a> TicketSyncer<'a> {
         let ticket = self.get_by_source_id(&repo.id, ticket_id_str)?;
         Ok((ticket.source_type, ticket.source_id))
     }
+
+    /// Resolve a user-supplied ticket spec to a ticket of `repo`.
+    ///
+    /// Accepts a ticket ULID (only when the ticket belongs to `repo`), an issue number
+    /// (`42` or `#42`) or another source ID such as a Jira key (`PROJ-42`). The internal
+    /// ID is tried first, then the source ID. An unknown spec fails with
+    /// [`ConductorError::InvalidInput`] naming the spec and suggesting a ticket sync.
+    pub fn resolve_in_repo(&self, repo: &crate::repo::Repo, spec: &str) -> Result<Ticket> {
+        let spec = spec.trim();
+        match self.get_by_id(spec) {
+            Ok(t) if t.repo_id == repo.id => return Ok(t),
+            Ok(_) | Err(ConductorError::TicketNotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        let source_id = spec.trim_start_matches('#');
+        match self.get_by_source_id(&repo.id, source_id) {
+            Ok(t) => Ok(t),
+            Err(ConductorError::TicketNotFound { .. }) => {
+                Err(no_ticket_in_repo_error(spec, &repo.slug))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The error for a ticket spec that matches no ticket of the repo `repo_slug`.
+pub fn no_ticket_in_repo_error(spec: &str, repo_slug: &str) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "no ticket {spec} in {repo_slug}; run `conductor tickets sync {repo_slug}`"
+    ))
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ pub fn handle_worktree(
                 &name,
                 WorktreeCreateOptions {
                     from_branch: effective_from,
-                    ticket_id: ticket.clone(),
+                    ticket_id: ticket,
                     from_pr,
                     force_dirty,
                     pre_health,
@@ -90,7 +90,8 @@ pub fn handle_worktree(
             print_slug_and_path(&wt);
 
             if auto_agent {
-                if let Some(ref tid) = ticket {
+                // `wt.ticket_id` is the ULID core resolved from `--ticket`.
+                if let Some(ref tid) = wt.ticket_id {
                     let syncer = TicketSyncer::new(conn);
                     match syncer.get_by_id(tid) {
                         Ok(t) => {
@@ -218,24 +219,7 @@ pub fn handle_worktree(
                 }
             };
 
-            // Resolve ticket ID: ULID passthrough vs source-id lookup.
-            let resolved_ticket_id: Option<String> = match &ticket {
-                None => None,
-                Some(id) if crate::helpers::looks_like_ulid(id) => Some(id.clone()),
-                Some(source_id) => {
-                    let repo_obj = RepoManager::new(conn, config).get_by_slug(&repo)?;
-                    let syncer = TicketSyncer::new(conn);
-                    match syncer.get_by_source_id(&repo_obj.id, source_id) {
-                        Ok(t) => Some(t.id),
-                        Err(e) => {
-                            return Err(anyhow::anyhow!(
-                                "Could not resolve ticket ID '{source_id}': {e}"
-                            ))
-                        }
-                    }
-                }
-            };
-
+            // Core resolves the ticket (ULID, issue number or source ID) in this repo.
             let mgr = WorktreeManager::new(conn, config);
             let wt = mgr.adopt(
                 &repo,
@@ -243,7 +227,7 @@ pub fn handle_worktree(
                 WorktreeAdoptOptions {
                     branch,
                     base_branch,
-                    ticket_id: resolved_ticket_id,
+                    ticket_id: ticket,
                 },
             )?;
             println!(

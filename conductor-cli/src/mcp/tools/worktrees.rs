@@ -144,37 +144,17 @@ pub(super) fn tool_create_worktree(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::repo::RepoManager;
-    use conductor_core::tickets::TicketSyncer;
     use conductor_core::worktree::{WorktreeCreateOptions, WorktreeManager};
 
     let repo_slug = require_arg!(args, "repo");
     let name = require_arg!(args, "name");
-    let raw_ticket_id = get_arg(args, "ticket_id");
 
     let conn = &conductor.conn;
     let config = &conductor.config;
 
-    // Resolve ticket_id: if it looks like a ULID pass it through; otherwise treat
-    // it as an external source_id and look up the internal ULID.
-    let resolved_ticket_id: Option<String> = match raw_ticket_id {
-        None => None,
-        Some(id) if crate::helpers::looks_like_ulid(id) => Some(id.to_string()),
-        Some(source_id) => {
-            let repo_mgr = RepoManager::new(conn, config);
-            let repo = match repo_mgr.get_by_slug(repo_slug) {
-                Ok(r) => r,
-                Err(e) => return tool_err(e),
-            };
-            let syncer = TicketSyncer::new(conn);
-            match syncer.get_by_source_id(&repo.id, source_id) {
-                Ok(ticket) => Some(ticket.id),
-                Err(e) => {
-                    return tool_err(format!("Could not resolve ticket ID '{source_id}': {e}"))
-                }
-            }
-        }
-    };
+    // Core resolves ticket_id (ULID, issue number or source ID) in the repo before
+    // touching git, and rejects an unknown one.
+    let ticket_id = get_arg(args, "ticket_id").map(str::to_string);
 
     let from_branch = get_arg(args, "from_branch").map(str::to_string);
     let force = get_bool_arg(args, "force");
@@ -184,7 +164,7 @@ pub(super) fn tool_create_worktree(
         repo_slug,
         name,
         WorktreeCreateOptions {
-            ticket_id: resolved_ticket_id,
+            ticket_id,
             from_branch,
             force_dirty: force,
             ..Default::default()
@@ -273,36 +253,17 @@ pub(super) fn tool_adopt_worktree(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    use conductor_core::repo::RepoManager;
-    use conductor_core::tickets::TicketSyncer;
     use conductor_core::worktree::{WorktreeAdoptOptions, WorktreeManager};
 
     let repo_slug = require_arg!(args, "repo");
     let path_str = require_arg!(args, "path");
     let branch = get_arg(args, "branch").map(str::to_string);
     let base_branch = get_arg(args, "base_branch").map(str::to_string);
-    let raw_ticket_id = get_arg(args, "ticket_id");
+    // Core resolves ticket_id (ULID, issue number or source ID) in the repo.
+    let ticket_id = get_arg(args, "ticket_id").map(str::to_string);
 
     let conn = &conductor.conn;
     let config = &conductor.config;
-
-    // Resolve ticket_id: ULID passthrough or source_id lookup.
-    let resolved_ticket_id: Option<String> = match raw_ticket_id {
-        None => None,
-        Some(id) if crate::helpers::looks_like_ulid(id) => Some(id.to_string()),
-        Some(source_id) => {
-            let repo = match RepoManager::new(conn, config).get_by_slug(repo_slug) {
-                Ok(r) => r,
-                Err(e) => return tool_err(e),
-            };
-            match TicketSyncer::new(conn).get_by_source_id(&repo.id, source_id) {
-                Ok(t) => Some(t.id),
-                Err(e) => {
-                    return tool_err(format!("Could not resolve ticket ID '{source_id}': {e}"))
-                }
-            }
-        }
-    };
 
     let wt_mgr = WorktreeManager::new(conn, config);
     match wt_mgr.adopt(
@@ -311,7 +272,7 @@ pub(super) fn tool_adopt_worktree(
         WorktreeAdoptOptions {
             branch,
             base_branch,
-            ticket_id: resolved_ticket_id,
+            ticket_id,
         },
     ) {
         Ok(wt) => tool_ok(format!(
@@ -502,25 +463,6 @@ mod tests {
     }
 
     #[test]
-    fn test_looks_like_ulid() {
-        // Valid ULID: 26 uppercase alphanumeric chars
-        assert!(crate::helpers::looks_like_ulid(
-            "01HXYZABCDEFGHJKMNPQRSTVWX"
-        ));
-        assert!(crate::helpers::looks_like_ulid(
-            "01JRKBDR0B7W72V1EHNH78WKTF"
-        ));
-        // GitHub issue numbers should NOT look like ULIDs
-        assert!(!crate::helpers::looks_like_ulid("680"));
-        assert!(!crate::helpers::looks_like_ulid("42"));
-        // Too short / too long
-        assert!(!crate::helpers::looks_like_ulid("01HXYZ"));
-        assert!(!crate::helpers::looks_like_ulid(
-            "01HXYZABCDEFGHJKMNPQRSTVWXYZ"
-        ));
-    }
-
-    #[test]
     fn test_create_worktree_unknown_external_ticket_id_returns_error() {
         // Passing a numeric source_id that doesn't exist should return is_error=true
         // with a clear message mentioning the source_id.
@@ -553,6 +495,45 @@ mod tests {
         assert!(
             text.contains("999"),
             "error should mention the source_id, got: {text}"
+        );
+    }
+
+    #[test]
+    fn test_create_worktree_unknown_ulid_ticket_id_returns_error() {
+        // A 26-char ULID with no matching ticket in the repo is rejected before any
+        // git step, instead of failing the worktrees foreign key afterwards.
+        use conductor_core::config::Config;
+        use conductor_core::db::open_database;
+        use conductor_core::repo::RepoManager;
+
+        let (_f, conductor) = make_test_conductor();
+        let conn = open_database(_f.path()).expect("open db");
+        let config = Config::default();
+        RepoManager::new(&conn, &config)
+            .register(
+                "test-repo",
+                "/tmp/test-repo",
+                "https://github.com/x/y",
+                None,
+            )
+            .expect("register repo");
+
+        let mut args = serde_json::Map::new();
+        args.insert("repo".to_string(), Value::String("test-repo".to_string()));
+        args.insert("name".to_string(), Value::String("feat-test".to_string()));
+        args.insert(
+            "ticket_id".to_string(),
+            Value::String("01HXYZABCDEFGHJKMNPQRSTVWX".to_string()),
+        );
+        let result = tool_create_worktree(&conductor, &args);
+        assert_eq!(result.is_error, Some(true));
+        let text = result.content[0]
+            .as_text()
+            .map(|t| t.text.as_str())
+            .unwrap_or("");
+        assert!(
+            text.contains("no ticket 01HXYZABCDEFGHJKMNPQRSTVWX in test-repo"),
+            "got: {text}"
         );
     }
 
