@@ -494,6 +494,13 @@ impl App {
                             .is_some_and(|t| t.state == "closed");
                         let has_ticket = wt.ticket_id.is_some();
 
+                        let target = WorktreeDeleteTarget {
+                            repo_slug: repo_slug.clone(),
+                            wt_slug: wt.slug.clone(),
+                            wt_id: wt.id.clone(),
+                            repo_id: wt.repo_id.clone(),
+                        };
+
                         if issue_closed {
                             // Issue is closed — check PR status in background
                             let remote_url = self
@@ -505,12 +512,6 @@ impl App {
                                 .map(|r| r.remote_url.clone())
                                 .unwrap_or_default();
                             let branch = wt.branch.clone();
-                            let target = WorktreeDeleteTarget {
-                                repo_slug: repo_slug.clone(),
-                                wt_slug: wt.slug.clone(),
-                                wt_id: wt.id.clone(),
-                                repo_id: wt.repo_id.clone(),
-                            };
                             if let Some(ref tx) = self.bg_tx {
                                 let tx = tx.clone();
                                 std::thread::spawn(move || {
@@ -527,12 +528,6 @@ impl App {
                             }
                         } else {
                             // Issue is open or no ticket — no network call needed
-                            let target = WorktreeDeleteTarget {
-                                repo_slug: repo_slug.clone(),
-                                wt_slug: wt.slug.clone(),
-                                wt_id: wt.id.clone(),
-                                repo_id: wt.repo_id.clone(),
-                            };
                             self.show_delete_worktree_modal(
                                 &target,
                                 issue_closed,
