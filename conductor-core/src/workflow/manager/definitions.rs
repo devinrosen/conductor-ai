@@ -310,7 +310,11 @@ mod worktree_layer_tests {
         let base = tree_with(&[("foo.wf", WF)]);
         let fallback = FallbackRoots::new([base.path()]).unwrap();
         let layers = crate::pipeline::worktree_layers(wt.path(), checkout.path(), &fallback);
-        assert_eq!(layers.repo_path, wt.path(), "the worktree is the repo layer");
+        assert_eq!(
+            layers.repo_path,
+            wt.path(),
+            "the worktree is the repo layer"
+        );
         let def = load_layered(&layers, "foo").expect("resolves from the base, not the checkout");
         assert_eq!(def.name, "foo");
     }
