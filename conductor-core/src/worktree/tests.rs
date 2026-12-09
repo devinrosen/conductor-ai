@@ -3604,3 +3604,216 @@ fn test_delete_unmerged_worktree_fires_removed_with_reason_abandoned() {
         "{text}"
     );
 }
+
+// ---- ticket resolution and rollback in create() / adopt() (#3712) ----
+
+/// Register a repo with a real git remote and give it ticket #42.
+/// Returns (TempDir, local clone path, repo_id, ticket ULID).
+fn setup_repo_with_ticket(
+    conn: &Connection,
+    config: &Config,
+    slug: &str,
+) -> (TempDir, std::path::PathBuf, String, String) {
+    let (tmp, _remote, local) = setup_repo_and_register(conn, config, slug);
+    let repo = crate::repo::RepoManager::new(conn, config)
+        .get_by_slug(slug)
+        .unwrap();
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    syncer
+        .upsert_tickets(
+            &repo.id,
+            &[crate::test_helpers::make_ticket("42", "Issue 42")],
+        )
+        .unwrap();
+    let ticket_ulid = syncer.get_by_source_id(&repo.id, "42").unwrap().id;
+    (tmp, local, repo.id, ticket_ulid)
+}
+
+fn worktree_list(local: &Path) -> String {
+    let out = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(local)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn create_with_ticket(
+    mgr: &WorktreeManager,
+    slug: &str,
+    name: &str,
+    ticket: &str,
+) -> crate::error::Result<(Worktree, Vec<String>)> {
+    mgr.create(
+        slug,
+        name,
+        WorktreeCreateOptions {
+            ticket_id: Some(ticket.to_string()),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn test_create_links_ticket_by_issue_number_hash_or_ulid() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (_tmp, _local, _repo_id, ulid) = setup_repo_with_ticket(&conn, &config, "tkt-link");
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    for (name, spec) in [
+        ("fix-42-by-number", "42".to_string()),
+        ("fix-42-by-hash", "#42".to_string()),
+        ("fix-42-by-ulid", ulid.clone()),
+    ] {
+        let (wt, _) = create_with_ticket(&mgr, "tkt-link", name, &spec)
+            .unwrap_or_else(|e| panic!("create with ticket {spec} failed: {e}"));
+        assert_eq!(wt.ticket_id.as_deref(), Some(ulid.as_str()), "spec {spec}");
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT ticket_id FROM worktrees WHERE id = ?1",
+                [&wt.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(ulid.as_str()), "spec {spec}");
+    }
+}
+
+#[test]
+fn test_create_unknown_ticket_changes_nothing() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (tmp, local, _repo_id, _ulid) = setup_repo_with_ticket(&conn, &config, "tkt-unknown");
+    let mgr = WorktreeManager::new(&conn, &config);
+    let before = worktree_list(&local);
+
+    let err = create_with_ticket(&mgr, "tkt-unknown", "fix-999-nope", "999")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no ticket 999 in tkt-unknown"), "{err}");
+    assert!(err.contains("conductor tickets sync tkt-unknown"), "{err}");
+
+    assert!(!git_helpers::branch_exists(
+        local.to_str().unwrap(),
+        "fix/999-nope"
+    ));
+    assert!(!tmp
+        .path()
+        .join("workspaces/tkt-unknown/fix-999-nope")
+        .exists());
+    assert_eq!(worktree_list(&local), before);
+}
+
+#[test]
+fn test_create_rejects_ticket_ulid_of_another_repo() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (_tmp_a, _local_a, _repo_a, other_ulid) =
+        setup_repo_with_ticket(&conn, &config, "tkt-repo-a");
+    let (tmp_b, local_b, _repo_b, _ulid_b) = setup_repo_with_ticket(&conn, &config, "tkt-repo-b");
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    let err = create_with_ticket(&mgr, "tkt-repo-b", "fix-42-wrong-repo", &other_ulid)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no ticket"), "{err}");
+    assert!(!git_helpers::branch_exists(
+        local_b.to_str().unwrap(),
+        "fix/42-wrong-repo"
+    ));
+    assert!(!tmp_b
+        .path()
+        .join("workspaces/tkt-repo-b/fix-42-wrong-repo")
+        .exists());
+}
+
+#[test]
+fn test_create_rolls_back_git_state_when_insert_fails() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (tmp, local, _repo_id, ulid) = setup_repo_with_ticket(&conn, &config, "tkt-rollback");
+    let mgr = WorktreeManager::new(&conn, &config);
+    let wt_dir = tmp.path().join("workspaces/tkt-rollback/fix-42-rollback");
+
+    // Simulate a failure after the git steps: the worktrees INSERT aborts.
+    conn.execute_batch(
+        "CREATE TRIGGER fail_wt BEFORE INSERT ON worktrees \
+         BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
+    )
+    .unwrap();
+
+    let err = create_with_ticket(&mgr, "tkt-rollback", "fix-42-rollback", "42")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("simulated insert failure"), "{err}");
+
+    assert!(
+        !git_helpers::branch_exists(local.to_str().unwrap(), "fix/42-rollback"),
+        "branch should be deleted on rollback"
+    );
+    assert!(!wt_dir.exists(), "worktree directory should be removed");
+    assert!(
+        !worktree_list(&local).contains("fix-42-rollback"),
+        "git should no longer list the worktree"
+    );
+
+    // A retry starts clean.
+    conn.execute_batch("DROP TRIGGER fail_wt;").unwrap();
+    let (wt, _) = create_with_ticket(&mgr, "tkt-rollback", "fix-42-rollback", "42")
+        .expect("retry after rollback should succeed");
+    assert_eq!(wt.ticket_id.as_deref(), Some(ulid.as_str()));
+    assert!(wt_dir.exists());
+}
+
+#[test]
+fn test_adopt_links_ticket_by_issue_number() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (tmp, local, _repo_id, ulid) = setup_repo_with_ticket(&conn, &config, "tkt-adopt");
+    let wt_path = tmp.path().join("workspaces/tkt-adopt/fix-42-adopt");
+    git(
+        &[
+            "worktree",
+            "add",
+            wt_path.to_str().unwrap(),
+            "-b",
+            "fix/42-adopt",
+        ],
+        &local,
+    );
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    let err = mgr
+        .adopt(
+            "tkt-adopt",
+            &wt_path,
+            WorktreeAdoptOptions {
+                ticket_id: Some("999".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no ticket 999 in tkt-adopt"), "{err}");
+    let rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM worktrees WHERE slug = 'fix-42-adopt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0, "a failed adopt must not insert a row");
+
+    let wt = mgr
+        .adopt(
+            "tkt-adopt",
+            &wt_path,
+            WorktreeAdoptOptions {
+                ticket_id: Some("42".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(wt.ticket_id.as_deref(), Some(ulid.as_str()));
+}

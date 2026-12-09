@@ -773,7 +773,7 @@ pub enum SourceCommands {
 pub enum WorktreeCommands {
     /// Create a new worktree
     #[command(
-        after_help = "Examples:\n  conductor worktree create my-repo --ticket PROJ-42\n  conductor worktree create my-repo --from main\n  conductor worktree create my-repo --ticket PROJ-42 --auto-agent\n  conductor worktree create my-repo pr-42-fix --from-pr 42"
+        after_help = "Examples:\n  conductor worktree create my-repo fix-42-crash --ticket 42\n  conductor worktree create my-repo smart-playlists --from main\n  conductor worktree create my-repo feat-proj-42-export --ticket PROJ-42 --auto-agent\n  conductor worktree create my-repo pr-42-fix --from-pr 42"
     )]
     Create {
         /// Repo slug
@@ -786,7 +786,8 @@ pub enum WorktreeCommands {
         /// Checkout an existing PR branch by PR number
         #[arg(long, conflicts_with_all = &["from"])]
         from_pr: Option<u32>,
-        /// Link to a ticket ID
+        /// Link a ticket: issue number (42 or #42), Jira key or ticket ULID.
+        /// Resolved before any git change; run `conductor tickets sync` first for a new issue
         #[arg(long)]
         ticket: Option<String>,
         /// Auto-start an agent after creation (requires --ticket)
@@ -873,13 +874,13 @@ pub enum WorktreeCommands {
         /// Base branch to record (defaults to repo default branch)
         #[arg(long)]
         base_branch: Option<String>,
-        /// Link this worktree to a ticket ID (ULID or source ID)
+        /// Link a ticket: issue number (42 or #42), Jira key or ticket ULID
         #[arg(long)]
         ticket: Option<String>,
     },
     /// Create a stack of worktrees from a ticket dependency graph
     #[command(
-        after_help = "Examples:\n  conductor worktree create-stack my-repo --root-branch main --tickets 101,102,103\n  conductor worktree create-stack my-repo --root-branch release/0.6.0 --tickets t1ulid,t2ulid"
+        after_help = "Examples:\n  conductor worktree create-stack my-repo --root-branch main --tickets 101,102,103\n  conductor worktree create-stack my-repo --root-branch release/0.6.0 --tickets PROJ-1,PROJ-2"
     )]
     CreateStack {
         /// Repo slug
@@ -887,7 +888,7 @@ pub enum WorktreeCommands {
         /// Base branch for tickets with no in-set blockers
         #[arg(long)]
         root_branch: String,
-        /// Comma-separated ticket source IDs or ULIDs
+        /// Comma-separated issue numbers, Jira keys or ticket ULIDs
         #[arg(long, value_delimiter = ',')]
         tickets: Vec<String>,
     },

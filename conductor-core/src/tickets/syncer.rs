@@ -1341,6 +1341,45 @@ impl<'a> TicketSyncer<'a> {
         let ticket = self.get_by_source_id(&repo.id, ticket_id_str)?;
         Ok((ticket.source_type, ticket.source_id))
     }
+
+    /// Resolve a user-supplied ticket spec to a ticket of `repo`.
+    ///
+    /// Accepts a ticket ULID (only when the ticket belongs to `repo`), an issue number
+    /// (`42` or `#42`) or another source ID such as a Jira key (`PROJ-42`). The internal
+    /// ID is tried first, then the source ID. An unknown spec fails with
+    /// [`ConductorError::InvalidInput`] naming the spec and suggesting a ticket sync.
+    pub fn resolve_in_repo(&self, repo: &crate::repo::Repo, spec: &str) -> Result<Ticket> {
+        let mut tickets = self.resolve_specs_in_repo(repo, &[spec.to_string()])?;
+        Ok(tickets.remove(0))
+    }
+
+    /// Resolve several user-supplied ticket specs to tickets of `repo`, in order.
+    ///
+    /// The one place that normalises a spec (trim, leading `#` stripped) and maps an
+    /// unresolvable one to [`no_ticket_in_repo_error`]; [`Self::resolve_in_repo`] and
+    /// worktree stack creation both go through it.
+    pub fn resolve_specs_in_repo(
+        &self,
+        repo: &crate::repo::Repo,
+        specs: &[String],
+    ) -> Result<Vec<Ticket>> {
+        let normalised: Vec<String> = specs
+            .iter()
+            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .collect();
+        self.resolve_tickets_in_repo(&repo.id, &normalised)
+            .map_err(|e| match e {
+                ConductorError::TicketNotFound { id } => no_ticket_in_repo_error(&id, &repo.slug),
+                e => e,
+            })
+    }
+}
+
+/// The error for a ticket spec that matches no ticket of the repo `repo_slug`.
+pub fn no_ticket_in_repo_error(spec: &str, repo_slug: &str) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "no ticket {spec} in {repo_slug}; run `conductor tickets sync {repo_slug}`"
+    ))
 }
 
 #[cfg(test)]

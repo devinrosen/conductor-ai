@@ -230,7 +230,9 @@ pub struct WorktreeCreateOptions {
     /// Start the worktree from an existing branch name instead of creating a
     /// new one.  Ignored when `from_pr` is set.
     pub from_branch: Option<String>,
-    /// Associate the new worktree with this ticket ID.
+    /// Associate the new worktree with this ticket: a ticket ULID, issue number
+    /// (`42` / `#42`) or source ID (Jira key) of a ticket in this repo. Resolved
+    /// before any git change; an unknown ticket fails without creating anything.
     pub ticket_id: Option<String>,
     /// When `true`, skip the dirty-state check. Use only after the caller has
     /// explicitly confirmed the user wants to proceed with uncommitted changes.
@@ -250,7 +252,8 @@ pub struct WorktreeAdoptOptions {
     pub branch: Option<String>,
     /// Override the base branch (defaults to repo default branch).
     pub base_branch: Option<String>,
-    /// Associate the adopted worktree with this ticket ID.
+    /// Associate the adopted worktree with this ticket: a ticket ULID, issue number
+    /// (`42` / `#42`) or source ID (Jira key) of a ticket in this repo.
     pub ticket_id: Option<String>,
 }
 
@@ -353,6 +356,21 @@ impl<'a> WorktreeManager<'a> {
         }
     }
 
+    /// Resolve an optional user-supplied ticket spec (ticket ULID, issue number `42` /
+    /// `#42`, or source ID such as a Jira key) to the ULID of a ticket in `repo`.
+    fn resolve_ticket_spec(
+        &self,
+        repo: &crate::repo::Repo,
+        spec: Option<String>,
+    ) -> Result<Option<String>> {
+        spec.map(|s| {
+            TicketSyncer::new(self.conn)
+                .resolve_in_repo(repo, &s)
+                .map(|t| t.id)
+        })
+        .transpose()
+    }
+
     /// Create a new worktree, ensuring the base branch is up to date first.
     ///
     /// Returns the created worktree and a list of non-fatal warnings
@@ -384,6 +402,10 @@ impl<'a> WorktreeManager<'a> {
         } = opts;
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_slug(repo_slug)?;
+
+        // Resolve the ticket (ULID, issue number or source ID) before any git or
+        // filesystem change, so an unknown ticket leaves nothing behind.
+        let ticket_id = self.resolve_ticket_spec(&repo, ticket_id)?;
 
         // Determine branch name and worktree slug.
         // "bug-" slugs are preserved as-is but map to "fix/" in git.
@@ -419,12 +441,15 @@ impl<'a> WorktreeManager<'a> {
         // Ensure the per-repo workspace directory exists
         std::fs::create_dir_all(&repo.workspace_dir)?;
 
-        // (branch_name, base_branch_for_db, warnings)
-        let (branch, base_for_db, warnings) = if let Some(pr_number) = from_pr {
+        // (branch_name, base_branch_for_db, warnings, created_branch)
+        //
+        // `created_branch` is true only when this call ran `git branch`, so a rollback
+        // deletes a branch it made and never a PR branch that may predate the call.
+        let (branch, base_for_db, warnings, created_branch) = if let Some(pr_number) = from_pr {
             // --from-pr path: fetch the PR branch and record the PR's base branch
             // so that create_pr can target the correct base.
             let (pr_branch, pr_base) = fetch_pr_branch(&repo.local_path, pr_number)?;
-            (pr_branch, Some(pr_base), Vec::new())
+            (pr_branch, Some(pr_base), Vec::new(), false)
         } else {
             // Normal path: resolve base, ensure it's up to date, create a new branch.
             //
@@ -455,20 +480,44 @@ impl<'a> WorktreeManager<'a> {
                 &branch,
                 &update.start_point,
             ]))?;
-            (branch, Some(base), update.warnings)
+            (branch, Some(base), update.warnings, true)
         };
 
         // Create git worktree
-        check_output(git_in(&repo.local_path).args([
+        if let Err(e) = check_output(git_in(&repo.local_path).args([
             "worktree",
             "add",
             &wt_path.to_string_lossy(),
             &branch,
-        ]))?;
+        ])) {
+            if created_branch {
+                delete_local_branch(&repo.local_path, &branch);
+            }
+            return Err(e);
+        }
+
+        // From here on, any failure removes the worktree (and the branch this call
+        // created) before returning, so a retry starts clean.
+        let wt_path_str = wt_path.to_string_lossy().to_string();
+        let rollback = |branch: &str, e: &ConductorError| {
+            tracing::warn!(
+                worktree = %wt_path_str,
+                branch = %branch,
+                error = %e,
+                "worktree create failed after git worktree add; rolling back"
+            );
+            remove_worktree_dir(&repo.local_path, &wt_path_str);
+            if created_branch {
+                delete_local_branch(&repo.local_path, branch);
+            }
+        };
 
         // Set upstream tracking config so bare `git push` targets the correct remote branch.
         // This is the non-network equivalent of `git push -u origin <branch>`.
-        set_upstream_tracking(&wt_path, &branch)?;
+        if let Err(e) = set_upstream_tracking(&wt_path, &branch) {
+            rollback(&branch, &e);
+            return Err(e);
+        }
 
         // Detect and install deps
         install_deps(&wt_path);
@@ -481,7 +530,7 @@ impl<'a> WorktreeManager<'a> {
             repo_id: repo.id.clone(),
             slug: wt_slug,
             branch,
-            path: wt_path.to_string_lossy().to_string(),
+            path: wt_path_str.clone(),
             ticket_id,
             status: WorktreeStatus::Active,
             created_at: now,
@@ -490,7 +539,7 @@ impl<'a> WorktreeManager<'a> {
             base_branch: base_for_db.clone(),
         };
 
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT INTO worktrees (id, repo_id, slug, branch, path, ticket_id, status, created_at, base_branch)
              VALUES (:id, :repo_id, :slug, :branch, :path, :ticket_id, :status, :created_at, :base_branch)",
             named_params![
@@ -504,7 +553,12 @@ impl<'a> WorktreeManager<'a> {
                 ":created_at": worktree.created_at,
                 ":base_branch": worktree.base_branch,
             ],
-        )?;
+        );
+        if let Err(e) = inserted {
+            let e = ConductorError::from(e);
+            rollback(&worktree.branch, &e);
+            return Err(e);
+        }
 
         crate::notify::fire_worktree_created(
             self.conn,
@@ -558,6 +612,9 @@ impl<'a> WorktreeManager<'a> {
 
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_slug(repo_slug)?;
+
+        // Resolve the ticket (ULID, issue number or source ID) before touching git.
+        let ticket_id = self.resolve_ticket_spec(&repo, ticket_id)?;
 
         // Canonicalize the path (resolve symlinks, must exist on disk).
         let canonical_path = std::fs::canonicalize(path).map_err(|e| {
@@ -672,8 +729,9 @@ impl<'a> WorktreeManager<'a> {
         let repo = repo_mgr.get_by_slug(repo_slug)?;
 
         // Resolve all caller-supplied IDs in 2 DB queries (batch ULID + batch source_id).
+        // A leading `#` on an issue number (`#42`) is accepted.
         let syncer = TicketSyncer::new(self.conn);
-        let tickets = syncer.resolve_tickets_in_repo(&repo.id, ticket_ids)?;
+        let tickets = syncer.resolve_specs_in_repo(&repo, ticket_ids)?;
 
         // Build the set of internal ULIDs for intra-set edge filtering.
         let ulid_set: Vec<String> = tickets.iter().map(|t| t.id.clone()).collect();
@@ -2295,7 +2353,15 @@ mod tests {
 
         let result =
             mgr.create_from_dep_graph("test-repo", "main", &["nonexistent-ticket-id".to_string()]);
-        assert!(matches!(result, Err(ConductorError::TicketNotFound { .. })));
+        assert!(
+            matches!(
+                result,
+                Err(ConductorError::InvalidInput(ref msg))
+                    if msg.contains("no ticket nonexistent-ticket-id in test-repo")
+                        && msg.contains("conductor tickets sync test-repo")
+            ),
+            "expected a no-ticket error with a sync hint, got: {result:?}"
+        );
     }
 
     #[test]
@@ -2364,9 +2430,9 @@ mod tests {
 
         // Will fail at git execution, but the ticket lookup must succeed first.
         let result = mgr.create_from_dep_graph("test-repo", "main", &["101".to_string()]);
-        // Expect a git error (not a TicketNotFound), confirming lookup succeeded.
+        // Expect a git error (not a no-ticket error), confirming lookup succeeded.
         assert!(
-            !matches!(result, Err(ConductorError::TicketNotFound { .. })),
+            !matches!(result, Err(ConductorError::InvalidInput(ref m)) if m.contains("no ticket")),
             "source_id fallback should resolve ticket 101"
         );
     }
