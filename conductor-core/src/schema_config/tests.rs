@@ -539,6 +539,34 @@ fn test_check_schemas_path_ref_valid() {
 }
 
 #[test]
+fn test_check_schemas_path_ref_in_a_worktree_with_its_own_pipeline() {
+    // A worktree with its own `.conductor/` is the repo layer: validation finds a path-ref
+    // schema there, the same layer a run loads it from, even when the checkout lacks it.
+    use tempfile::TempDir;
+    let worktree = TempDir::new().unwrap();
+    let checkout = TempDir::new().unwrap();
+    fs::create_dir_all(worktree.path().join(".conductor")).unwrap();
+    let custom_dir = worktree.path().join("custom").join("schemas");
+    fs::create_dir_all(&custom_dir).unwrap();
+    fs::write(
+        custom_dir.join("review.yaml"),
+        "fields:\n  verdict: string\n",
+    )
+    .unwrap();
+
+    let (wt, repo) = (
+        worktree.path().to_str().unwrap(),
+        checkout.path().to_str().unwrap(),
+    );
+    let refs = ["custom/schemas/review.yaml".to_string()];
+    let fb = runkon_flow::lookup::FallbackRoots::default();
+    let issues = check_schemas_layered(wt, repo, &refs, None, &fb);
+    assert!(issues.is_empty(), "{issues:?}");
+    let schema = load_schema_layered(wt, repo, &SchemaRef::from_str_value(&refs[0]), None, &fb);
+    assert!(schema.is_ok(), "{schema:?}");
+}
+
+#[test]
 fn test_parse_scalar_array_string() {
     let yaml = "fields:\n  tags:\n    type: array\n    items: string\n";
     let schema = parse_schema_content(yaml, "test").unwrap();

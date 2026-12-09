@@ -217,28 +217,13 @@ fn parse_sections(body: &str) -> HashMap<String, String> {
 pub fn load_workflow_defs(worktree_path: &str, repo_path: &str) -> Result<Vec<WorkflowDef>> {
     let mut map: HashMap<String, WorkflowDef> = HashMap::new();
 
-    // A worktree with its own `.conductor/` is the repo layer: the checkout's copies are stale
-    // for its branch (#3568).
-    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
-
-    // Load repo defs first (lower priority).
-    if !repo_path.is_empty() {
-        let repo_dir = Path::new(repo_path).join(".conductor").join("workflows");
-        if repo_dir.is_dir() {
-            for def in scan_md_dir(&repo_dir)? {
-                map.insert(def.name.clone(), def);
-            }
-        }
-    }
-
-    // Load worktree defs second (higher priority — overwrite repo defs on name conflict).
-    // Guard: skip if worktree_path is empty or identical to repo_path (avoids double-counting).
-    if !worktree_path.is_empty() && worktree_path != repo_path {
-        let wt_dir = Path::new(worktree_path)
-            .join(".conductor")
-            .join("workflows");
-        if wt_dir.is_dir() {
-            for def in scan_md_dir(&wt_dir)? {
+    // Lowest priority first, so the worktree's defs overwrite the repo layer's on a name
+    // conflict. A worktree with its own `.conductor/` is the repo layer (#3568).
+    let roots = crate::pipeline::local_roots(Path::new(worktree_path), Path::new(repo_path));
+    for root in roots.iter().rev() {
+        let dir = root.join(".conductor").join("workflows");
+        if dir.is_dir() {
+            for def in scan_md_dir(&dir)? {
                 map.insert(def.name.clone(), def);
             }
         }

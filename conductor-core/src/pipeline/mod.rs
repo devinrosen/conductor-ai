@@ -29,7 +29,7 @@ pub use pin::{
     ReviewDelivery,
 };
 pub use resolve::{
-    cached_fallback_roots, lookup_repo_root, lookup_repo_root_str, repo_layer_is_worktree,
+    cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
 

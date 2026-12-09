@@ -462,10 +462,13 @@ fn validation_script_resolver(
     repo_path: &str,
     fallback: &FallbackRoots,
 ) -> impl Fn(&str) -> std::result::Result<std::path::PathBuf, String> {
-    let (wt, repo) = super::manager::definitions::effective_paths(wt_path, repo_path);
+    let (wt, repo) = crate::pipeline::lookup_paths(
+        std::path::Path::new(wt_path),
+        std::path::Path::new(repo_path),
+    );
     make_layered_script_resolver(
-        std::path::Path::new(wt),
-        std::path::Path::new(repo),
+        wt,
+        repo,
         fallback,
         std::path::Path::new(".conductor"),
         default_skills_dir().as_deref(),

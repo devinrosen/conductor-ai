@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
+use runkon_flow::lookup::FallbackRoots;
 use serde::Deserialize;
 
 use crate::error::{ConductorError, Result};
@@ -88,11 +88,9 @@ pub fn load_schema_layered(
         super::types::SchemaRef::Name(name) => {
             load_schema_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
-        super::types::SchemaRef::Path(rel_path) => load_schema_by_path_layered(
-            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
-            rel_path,
-            fallback,
-        ),
+        super::types::SchemaRef::Path(rel_path) => {
+            load_schema_by_path_layered(worktree_path, repo_path, rel_path, fallback)
+        }
     }
 }
 
@@ -170,11 +168,12 @@ fn load_schema_by_name(
 /// Resolve a schema from an explicit path relative to the repo root.
 #[cfg(test)]
 pub(crate) fn load_schema_by_path(repo_path: &str, rel_path: &str) -> Result<OutputSchema> {
-    load_schema_by_path_layered(repo_path, rel_path, &FallbackRoots::default())
+    load_schema_by_path_layered("", repo_path, rel_path, &FallbackRoots::default())
 }
 
 /// [`load_schema_by_path`] that also looks in the fallback roots when the repo has no such file.
 pub(crate) fn load_schema_by_path_layered(
+    worktree_path: &str,
     repo_path: &str,
     rel_path: &str,
     fallback: &FallbackRoots,
@@ -185,23 +184,28 @@ pub(crate) fn load_schema_by_path_layered(
         )));
     }
 
-    match resolve_schema_path(repo_path, rel_path, fallback)? {
+    match resolve_schema_path(worktree_path, repo_path, rel_path, fallback)? {
         Some(path) => parse_schema_file(&path),
-        None => Err(ConductorError::Schema(format!(
-            "Schema file not found: '{rel_path}' (resolved relative to repo root '{repo_path}')"
-        ))),
+        None => {
+            let (_, repo) =
+                crate::pipeline::lookup_paths(Path::new(worktree_path), Path::new(repo_path));
+            Err(ConductorError::Schema(format!(
+                "Schema file not found: '{rel_path}' (resolved relative to repo root '{}')",
+                repo.display()
+            )))
+        }
     }
 }
 
-/// Resolve an explicit schema path: the repo first, then the fallback roots. `None` when no
-/// layer has the file; `Err` for a path that escapes its root.
+/// Resolve an explicit schema path: the worktree's repo layer first, then the fallback roots.
+/// `None` when no layer has the file; `Err` for a path that escapes its root.
 pub(super) fn resolve_schema_path(
+    worktree_path: &str,
     repo_path: &str,
     rel_path: &str,
     fallback: &FallbackRoots,
 ) -> Result<Option<PathBuf>> {
-    let repo = Path::new(repo_path);
-    PipelineLayers::new(repo, repo, fallback)
+    crate::pipeline::worktree_layers(Path::new(worktree_path), Path::new(repo_path), fallback)
         .resolve_relative(rel_path, "Schema")
         .map(|hit| hit.map(|h| h.canonical))
         .map_err(ConductorError::Schema)

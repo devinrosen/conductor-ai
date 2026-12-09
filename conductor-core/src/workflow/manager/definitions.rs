@@ -10,17 +10,6 @@ use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 /// Subdirectory of each layer root that holds the `.wf` files.
 const WORKFLOWS_SUBDIR: &str = ".conductor/workflows";
 
-/// The worktree and repo paths to search, with an empty one standing for the other (the TUI
-/// lists a repo's workflows with no worktree), so an empty path never means "the current
-/// directory".
-pub(crate) fn effective_paths<'a>(wt: &'a str, repo: &'a str) -> (&'a str, &'a str) {
-    match (wt.is_empty(), repo.is_empty()) {
-        (true, _) => (repo, repo),
-        (_, true) => (wt, wt),
-        _ => (wt, crate::pipeline::lookup_repo_root_str(wt, repo)),
-    }
-}
-
 /// Load `name` through `layers`: the one layered workflow lookup, shared by listings, validation,
 /// runs and the optional-call existence check, so they can't disagree on where workflows live.
 pub(crate) fn load_layered(
@@ -43,10 +32,9 @@ fn make_workflow_loader(
     repo_path: &str,
     fallback: FallbackRoots,
 ) -> impl Fn(&str) -> std::result::Result<runkon_flow::dsl::WorkflowDef, WorkflowLoadError> {
-    let (wt, repo) = effective_paths(wt_path, repo_path);
-    let (wt, repo) = (PathBuf::from(wt), PathBuf::from(repo));
+    let (wt, repo) = (PathBuf::from(wt_path), PathBuf::from(repo_path));
     move |name: &str| {
-        let layers = PipelineLayers::new(&wt, &repo, &fallback);
+        let layers = crate::pipeline::worktree_layers(&wt, &repo, &fallback);
         load_layered(&layers, name)
     }
 }
@@ -79,9 +67,9 @@ pub fn list_defs(
     Vec<runkon_flow::dsl::WorkflowDef>,
     Vec<runkon_flow::dsl::WorkflowWarning>,
 )> {
-    let (wt, repo) = effective_paths(worktree_path, repo_path);
-    let fallback = crate::pipeline::cached_fallback_roots(Path::new(wt), Path::new(repo));
-    list_defs_layered(wt, repo, &fallback)
+    let fallback =
+        crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path));
+    list_defs_layered(worktree_path, repo_path, &fallback)
 }
 
 /// [`list_defs`] with the roots of an already resolved pipeline.
@@ -93,8 +81,7 @@ pub fn list_defs_with_pipeline(
     Vec<runkon_flow::dsl::WorkflowDef>,
     Vec<runkon_flow::dsl::WorkflowWarning>,
 )> {
-    let (wt, repo) = effective_paths(worktree_path, repo_path);
-    list_defs_layered(wt, repo, &pipeline.fallback)
+    list_defs_layered(worktree_path, repo_path, &pipeline.fallback)
 }
 
 fn list_defs_layered(
@@ -119,9 +106,9 @@ pub fn load_def_by_name(
     repo_path: &str,
     name: &str,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
-    let (wt, repo) = effective_paths(worktree_path, repo_path);
-    let fallback = crate::pipeline::cached_fallback_roots(Path::new(wt), Path::new(repo));
-    load_def_layered(wt, repo, name, &fallback)
+    let fallback =
+        crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path));
+    load_def_layered(worktree_path, repo_path, name, &fallback)
 }
 
 /// [`load_def_by_name`] for validation loaders: the error says whether the workflow exists in
@@ -132,10 +119,9 @@ pub fn load_def_for_validation(
     repo_path: &str,
     name: &str,
 ) -> std::result::Result<runkon_flow::dsl::WorkflowDef, WorkflowLoadError> {
-    let (wt, repo) = effective_paths(worktree_path, repo_path);
-    let fallback = crate::pipeline::cached_fallback_roots(Path::new(wt), Path::new(repo));
-    let layers = PipelineLayers::new(Path::new(wt), Path::new(repo), &fallback);
-    load_layered(&layers, name)
+    let (wt, repo) = (Path::new(worktree_path), Path::new(repo_path));
+    let fallback = crate::pipeline::cached_fallback_roots(wt, repo);
+    load_layered(&crate::pipeline::worktree_layers(wt, repo, &fallback), name)
 }
 
 /// Load the definition a run will execute, fetching the repo's pinned pipeline base first when
@@ -146,13 +132,12 @@ pub fn load_def_for_run(
     repo_path: &str,
     name: &str,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
-    let (wt, repo) = effective_paths(worktree_path, repo_path);
     let pipeline = RunPipeline::resolve(
-        Path::new(wt),
-        Path::new(repo),
+        Path::new(worktree_path),
+        Path::new(repo_path),
         crate::pipeline::FetchPolicy::FetchIfMissing,
     )?;
-    load_def_layered(wt, repo, name, &pipeline.fallback)
+    load_def_layered(worktree_path, repo_path, name, &pipeline.fallback)
 }
 
 /// [`load_def_by_name`] with the roots of an already resolved pipeline.
@@ -162,8 +147,7 @@ pub fn load_def_by_name_with_pipeline(
     name: &str,
     pipeline: &RunPipeline,
 ) -> Result<runkon_flow::dsl::WorkflowDef> {
-    let (wt, repo) = effective_paths(worktree_path, repo_path);
-    load_def_layered(wt, repo, name, &pipeline.fallback)
+    load_def_layered(worktree_path, repo_path, name, &pipeline.fallback)
 }
 
 fn load_def_layered(
@@ -325,19 +309,16 @@ mod worktree_layer_tests {
         let wt = tree_with(&[]);
         let base = tree_with(&[("foo.wf", WF)]);
         let fallback = FallbackRoots::new([base.path()]).unwrap();
-        let (w, r) = effective_paths(
-            wt.path().to_str().unwrap(),
-            checkout.path().to_str().unwrap(),
-        );
-        assert_eq!(r, w, "the worktree is the repo layer");
-        let layers = PipelineLayers::new(Path::new(w), Path::new(r), &fallback);
+        let layers = crate::pipeline::worktree_layers(wt.path(), checkout.path(), &fallback);
+        assert_eq!(layers.repo_path, wt.path(), "the worktree is the repo layer");
         let def = load_layered(&layers, "foo").expect("resolves from the base, not the checkout");
         assert_eq!(def.name, "foo");
     }
 
     #[test]
     fn an_empty_worktree_path_still_means_the_repo() {
-        assert_eq!(effective_paths("", "/r"), ("/r", "/r"));
-        assert_eq!(effective_paths("/w", ""), ("/w", "/w"));
+        let (r, w, empty) = (Path::new("/r"), Path::new("/w"), Path::new(""));
+        assert_eq!(crate::pipeline::lookup_paths(empty, r), (r, r));
+        assert_eq!(crate::pipeline::lookup_paths(w, empty), (w, w));
     }
 }

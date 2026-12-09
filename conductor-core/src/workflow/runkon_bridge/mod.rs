@@ -88,9 +88,21 @@ pub(crate) fn find_agent_exists(
     fallback: &runkon_flow::lookup::FallbackRoots,
     plugin_dirs: &[String],
 ) -> Result<bool, String> {
+    // `lookup_paths` returns one of its inputs, so map each back to the `&str` it came from.
+    let (wt, repo) = crate::pipeline::lookup_paths(
+        std::path::Path::new(wt_path),
+        std::path::Path::new(repo_path),
+    );
+    let as_str = |p: &std::path::Path| {
+        if p == std::path::Path::new(wt_path) {
+            wt_path
+        } else {
+            repo_path
+        }
+    };
     runkon_flow_executors::find_agent(
-        wt_path,
-        crate::pipeline::lookup_repo_root_str(wt_path, repo_path),
+        as_str(wt),
+        as_str(repo),
         name,
         workflow_name,
         &conductor_config_dir(),
