@@ -436,6 +436,7 @@ pub struct Config {
 /// ```toml
 /// [repos.aperture-live-ios]
 /// trust_hooks = true
+/// isolate_agents = false
 ///
 /// [repos.conductor-ai.models]
 /// implement = "claude-opus-5-5"
@@ -451,6 +452,12 @@ pub struct RepoUserSettings {
     /// `.conductor/pipeline.toml` `[models]`; a run-level model wins over both (#3646).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
+    /// Whether this repo's agent runs are launched isolated from the user's Claude setup (no
+    /// MCP servers, user plugins, user settings or auto-memory, #3729). Unset: the repo's
+    /// `.conductor/pipeline.toml` `[agents] isolate` decides, and isolation is on when that
+    /// is unset too. Set here, it wins over `pipeline.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolate_agents: Option<bool>,
 }
 
 /// `[queue]`: the milestone queue runner (#3495).
