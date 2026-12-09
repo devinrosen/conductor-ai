@@ -2275,7 +2275,13 @@ mod tests {
                 None,
                 None,
             )),
-            None,
+            Arc::new(crate::pipeline::PinFollower::new(
+                ws.path(),
+                ws.path(),
+                ws.path().join("unused.db"),
+                "r",
+                None,
+            )),
         ));
         let result = engine.run(&def, &mut state).unwrap();
         let steps = persistence.get_steps(&result.workflow_run_id).unwrap();
