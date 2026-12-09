@@ -439,6 +439,26 @@ gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.w
 that ignores the input still runs all its reviewers; their fresh results win over carried ones.
 The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`.
 
+**Review stop (#3721).** After each cycle's review and before triage, `iterate-pr`'s
+`review-stop` step (`review-stop.sh`, pure: it reads only the run's contexts) stops at the
+`human_approval` gate (the pushback gate keeps `human_review`, so their names and feedback stay apart) instead of starting another round in two cases. **A repeat:** a blocking
+finding matches one that an earlier round's triage pushed back on, asked to clarify or addressed:
+the same reviewer (its `reviewer` or `also_raised_by`), the same file, and a line within 10 of the
+earlier one (or either line is 0), or any line when the aggregator carried it (`carried_from`).
+Change requests don't count. **The round cap:** the `max_review_rounds` input (default `"3"`,
+counting the first review; every `review-aggregator` of the run counts, reused reviews and
+pushback re-reviews included, as `review_rounds` does) is reached and blocking findings remain.
+The gate prompt lists each repeated finding with the triage outcome and reason that came before
+it and the rounds it appeared in, and at the cap every open blocking finding. Approving without
+feedback skips triage, so nothing is pushed and the loop ends, as the pushback gate does.
+Approving with feedback sends it to triage (`needs-triage` exports it as `review_gate_feedback`),
+which treats it as authoritative: a finding it dismisses becomes pushback citing it, and anything
+else it asks for becomes an `address` entry, then the round goes on as usual; a later round past the
+cap or with a repeat stops at the gate again. Rejecting stops the run, as every rejected gate does.
+The do-while's `max_iterations = 10` stays only as a backstop. A findings set that changes every
+round and resolves within the cap never stops. Each `iterate-pr` call counts its own rounds, so
+`ticket-to-pr`'s second call on the `auto_merge` path starts again at 1.
+
 **review-pr's scope.** `review-pr`'s `scope` input takes `auto` (the default), `full` or
 `incremental` (with a commit in `since`). `auto`, which a review started by hand gets, reviews the
 commits since the last conductor review, or the whole PR when there is none, after a rebase or

@@ -13,9 +13,14 @@ workflow iterate-pr {
     // The plan-gate decisions from ticket-to-pr, passed on to review-pr (#3484). Empty when
     // run by hand: review-pr then reads the PR body's ## Decisions section.
     plan_decisions default = ""
+    // Review rounds before the loop stops at the human_approval gate while blocking findings
+    // remain, counting the first review (#3721). See review-stop below.
+    max_review_rounds default = "3"
   }
 
   do {
+    // A backstop only: review-stop's round cap (max_review_rounds) normally ends the loop
+    // at the human_approval gate well before this (#3721).
     max_iterations = 10
     on_max_iter    = fail
 
@@ -76,12 +81,41 @@ workflow iterate-pr {
       }
     }
 
+    // Review stop (#3721): before triage starts another round, stop at the human_approval
+    // gate when a blocking finding repeats one an earlier round triaged (pushed back on,
+    // clarified or addressed: same reviewer, same file, a near line or carried_from), or
+    // when this is review round max_review_rounds and blocking findings remain. The prompt
+    // lists the repeated findings, or the open ones at the cap. Approving without feedback
+    // skips triage (needs-triage), so nothing is pushed and the loop ends; approving with
+    // feedback sends it to triage as authoritative guidance for another round; rejecting
+    // stops the run, as every gate does. Never name this step review-*: aggregate-reviews.sh
+    // counts every review-* step as a reviewer. The gate is human_approval (the same resolver
+    // as human_review) so its name, and its {{human_approval.feedback}}, never collide with
+    // the pushback gate's human_review below.
+    script review-stop {
+      run = ".conductor/scripts/review-stop.sh"
+      env = {
+        PRIOR_CONTEXTS    = "{{prior_contexts}}"
+        MAX_REVIEW_ROUNDS = "{{max_review_rounds}}"
+      }
+    }
+
+    if review-stop.stop_for_review {
+      gate human_approval {
+        prompt     = "{{review_stop_prompt}}"
+        timeout    = "72h"
+        on_timeout = fail
+      }
+    }
+
     // Triage runs for blocking findings or trusted change requests. The DSL has no
-    // `or`, so this script computes it (#3308).
+    // `or`, so this script computes it (#3308). After a review stop it follows the gate:
+    // no triage without feedback, triage with the feedback otherwise (#3721).
     script needs-triage {
       run = ".conductor/scripts/needs-triage.sh"
       env = {
         PRIOR_CONTEXTS = "{{prior_contexts}}"
+        GATE_FEEDBACK  = "{{human_approval.feedback}}"
       }
     }
 
