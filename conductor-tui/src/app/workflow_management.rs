@@ -223,14 +223,12 @@ impl App {
     /// Get the child_run_id of the currently selected workflow step.
     pub(super) fn selected_step_child_run_id(&self) -> Option<String> {
         self.state
-            .data
-            .workflow_steps
-            .get(self.state.workflow_step_index)
+            .selected_workflow_step()
             .and_then(|s| s.child_run_id.clone())
     }
 
     pub(super) fn clamp_workflow_indices(&mut self) {
-        let def_len = self.state.data.workflow_defs.len();
+        let def_len = self.state.visible_workflow_def_indices().len();
         if def_len > 0 && self.state.workflow_def_index >= def_len {
             self.state.workflow_def_index = def_len - 1;
         }
@@ -238,7 +236,7 @@ impl App {
         if run_len > 0 && self.state.workflow_run_index >= run_len {
             self.state.workflow_run_index = run_len - 1;
         }
-        let step_len = self.state.data.workflow_steps.len();
+        let step_len = self.state.visible_workflow_step_indices().len();
         if step_len > 0 && self.state.workflow_step_index >= step_len {
             self.state.workflow_step_index = step_len - 1;
         }
@@ -282,7 +280,7 @@ impl App {
         {
             let pr = self
                 .state
-                .detail_prs
+                .filtered_detail_prs
                 .get(self.state.detail_pr_index)
                 .ok_or_else(|| "No PR selected".to_string())?;
             Ok(WorkflowPickerTarget::Pr {
@@ -765,13 +763,8 @@ impl App {
                 }
             }
         } else {
-            match self
-                .state
-                .data
-                .workflow_defs
-                .get(self.state.workflow_def_index)
-            {
-                Some(d) => d.clone(),
+            match self.state.selected_list_workflow_def() {
+                Some((_, d)) => d.clone(),
                 None => {
                     self.state.status_message = Some("No workflow definition selected".to_string());
                     return;
@@ -1368,7 +1361,11 @@ impl App {
     }
 
     pub(super) fn handle_run_pr_workflow(&mut self) {
-        let pr = match self.state.detail_prs.get(self.state.detail_pr_index) {
+        let pr = match self
+            .state
+            .filtered_detail_prs
+            .get(self.state.detail_pr_index)
+        {
             Some(pr) => pr.clone(),
             None => {
                 self.state.status_message = Some("No PR selected".to_string());
@@ -1763,10 +1760,8 @@ impl App {
     /// Return the currently selected workflow definition, if any.
     pub(super) fn selected_workflow_def(&self) -> Option<conductor_core::workflow::WorkflowDef> {
         self.state
-            .data
-            .workflow_defs
-            .get(self.state.workflow_def_index)
-            .cloned()
+            .selected_list_workflow_def()
+            .map(|(_, d)| d.clone())
     }
 
     /// Resolve a worktree to a `WorkflowPickerTarget::Worktree`, looking up the repo path from

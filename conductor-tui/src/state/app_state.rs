@@ -13,9 +13,9 @@ use super::workflow_rows::max_iteration_for_run;
 use super::{
     build_ticket_tree_indices_sorted_by, build_worktree_tree, build_worktree_tree_indices,
     parse_target_label, push_children, push_steps_for_run, ColumnFocus, DashboardRow, DataCache,
-    FilterState, Modal, RepoDetailFocus, RuntimeDetailState, RuntimeDisplayRow, SettingsCategory,
-    SettingsFocus, TargetType, TicketSort, TreePosition, View, WorkflowDefFocus,
-    WorkflowRunDetailFocus, WorkflowRunRow, WorkflowsFocus,
+    FilterState, Modal, RepoDetailFocus, RuntimeDetailState, RuntimeDisplayRow, SearchPane,
+    SearchState, SettingsCategory, SettingsFocus, TargetType, TicketSort, TreePosition, View,
+    WorkflowDefFocus, WorkflowRunDetailFocus, WorkflowRunRow, WorkflowsFocus, WorktreeDetailFocus,
 };
 use crate::theme::Theme;
 
@@ -49,6 +49,8 @@ pub struct AppState {
     pub detail_wt_tree_positions: Vec<TreePosition>,
     pub detail_tickets: Vec<Ticket>,
     pub detail_prs: Vec<GithubPr>,
+    /// `detail_prs` narrowed by the PRs pane's search; `detail_pr_index` indexes into this.
+    pub filtered_detail_prs: Vec<GithubPr>,
     pub detail_gates: Vec<PendingGateRow>,
     pub detail_wt_index: usize,
     pub detail_ticket_index: usize,
@@ -82,9 +84,10 @@ pub struct AppState {
     pub repo_detail_info_row: usize,
 
     // Filters
-    pub filter: FilterState,
-    pub detail_ticket_filter: FilterState,
+    /// The Tickets pane's label filter (`L`).
     pub label_filter: FilterState,
+    /// Per-pane `/` search state (#3658). A missing entry means no search.
+    pub searches: HashMap<SearchPane, SearchState>,
 
     /// Current sort order for the Tickets pane; session-only, resets on TUI restart.
     pub detail_ticket_sort: TicketSort,
@@ -178,12 +181,6 @@ pub struct AppState {
     /// Cleared whenever `workflow_def_index` changes.
     pub workflow_def_expanded_calls: HashSet<String>,
 
-    // ── Workflow name filter ──────────────────────────────────────────────────
-    /// Currently active filter string (None = no filter).
-    pub workflow_name_filter: Option<String>,
-    /// Text being typed in the filter bar.
-    pub workflow_filter_input: String,
-
     // ── Settings view ────────────────────────────────────────────────────────
     /// Which pane of the Settings view has keyboard focus.
     pub settings_focus: SettingsFocus,
@@ -243,6 +240,7 @@ impl AppState {
             detail_wt_tree_positions: Vec::new(),
             detail_tickets: Vec::new(),
             detail_prs: Vec::new(),
+            filtered_detail_prs: Vec::new(),
             detail_gates: Vec::new(),
             detail_wt_index: 0,
             detail_ticket_index: 0,
@@ -260,9 +258,8 @@ impl AppState {
             prompt_textarea: make_prompt_textarea(),
             repo_agent_prompt_textarea: make_prompt_textarea(),
             repo_detail_info_row: 0,
-            filter: FilterState::default(),
-            detail_ticket_filter: FilterState::default(),
             label_filter: FilterState::default(),
+            searches: HashMap::new(),
             detail_ticket_sort: TicketSort::default(),
             stale_process_count: 0,
             tui_is_stale: false,
@@ -302,8 +299,6 @@ impl AppState {
             workflow_def_focus: WorkflowDefFocus::List,
             workflow_def_step_index: 0,
             workflow_def_expanded_calls: HashSet::new(),
-            workflow_name_filter: None,
-            workflow_filter_input: String::new(),
             settings_focus: SettingsFocus::CategoryList,
             settings_category: SettingsCategory::General,
             settings_category_index: 0,
@@ -319,35 +314,295 @@ impl AppState {
         self.data.repo_agent_activity_len()
     }
 
-    /// Returns the filter that should receive input based on current view/focus.
-    pub fn active_filter_mut(&mut self) -> &mut FilterState {
-        if self.label_filter.active {
-            &mut self.label_filter
-        } else if self.view == View::RepoDetail
-            && self.repo_detail_focus == RepoDetailFocus::Tickets
-        {
-            &mut self.detail_ticket_filter
-        } else {
-            &mut self.filter
-        }
-    }
-
-    /// Returns the currently active filter (immutable), or None if no filter is active.
+    /// Returns the label filter while it is being typed, or None.
     pub fn active_filter(&self) -> Option<&FilterState> {
-        if self.label_filter.active {
-            Some(&self.label_filter)
-        } else if self.filter.active {
-            Some(&self.filter)
-        } else if self.detail_ticket_filter.active {
-            Some(&self.detail_ticket_filter)
-        } else {
-            None
+        self.label_filter.active.then_some(&self.label_filter)
+    }
+
+    /// Returns whether the label filter is being typed.
+    pub fn any_filter_active(&self) -> bool {
+        self.label_filter.active
+    }
+
+    // ── Per-pane `/` search (#3658) ──────────────────────────────────────────
+
+    /// The search state of `pane` (an empty one when the pane has never been searched).
+    pub fn search(&self, pane: SearchPane) -> &SearchState {
+        static EMPTY: SearchState = SearchState {
+            editing: false,
+            query: String::new(),
+        };
+        self.searches.get(&pane).unwrap_or(&EMPTY)
+    }
+
+    pub fn search_mut(&mut self, pane: SearchPane) -> &mut SearchState {
+        self.searches.entry(pane).or_default()
+    }
+
+    /// The lowercased query of `pane`, or None when it has no search on.
+    pub fn search_query(&self, pane: SearchPane) -> Option<String> {
+        self.search(pane).query_lower()
+    }
+
+    /// The searchable pane that has focus, or None when the focused pane has no search.
+    pub fn focused_search_pane(&self) -> Option<SearchPane> {
+        match self.modal {
+            Modal::EventDetail { .. } => return Some(SearchPane::EventDetail),
+            Modal::None => {}
+            _ => return None,
+        }
+        if self.column_focus == ColumnFocus::Workflow {
+            return match self.workflows_focus {
+                WorkflowsFocus::Defs if self.workflow_def_focus == WorkflowDefFocus::List => {
+                    Some(SearchPane::WorkflowDefs)
+                }
+                WorkflowsFocus::Runs => Some(SearchPane::WorkflowRuns),
+                _ => None,
+            };
+        }
+        match self.view {
+            View::Dashboard => Some(SearchPane::Dashboard),
+            View::RepoDetail => match self.repo_detail_focus {
+                RepoDetailFocus::Worktrees => Some(SearchPane::RepoWorktrees),
+                RepoDetailFocus::Tickets => Some(SearchPane::RepoTickets),
+                RepoDetailFocus::Prs => Some(SearchPane::RepoPrs),
+                RepoDetailFocus::RepoAgent => Some(SearchPane::RepoAgentLog),
+                RepoDetailFocus::Info | RepoDetailFocus::RepoAgentPromptInput => None,
+            },
+            View::WorktreeDetail => match self.worktree_detail_focus {
+                WorktreeDetailFocus::LogPanel => Some(SearchPane::AgentLog),
+                WorktreeDetailFocus::InfoPanel | WorktreeDetailFocus::PromptInput => None,
+            },
+            View::WorkflowRunDetail => match self.workflow_run_detail_focus {
+                WorkflowRunDetailFocus::Steps => Some(SearchPane::RunSteps),
+                WorkflowRunDetailFocus::AgentActivity => Some(SearchPane::StepAgentLog),
+                WorkflowRunDetailFocus::Info | WorkflowRunDetailFocus::Error => None,
+            },
+            View::WorkflowDefDetail | View::Settings => None,
         }
     }
 
-    /// Returns whether any filter is currently active.
-    pub fn any_filter_active(&self) -> bool {
-        self.filter.active || self.detail_ticket_filter.active || self.label_filter.active
+    /// The pane whose search bar is open (keys go to its query), if any.
+    /// The event detail search only counts while its modal is open.
+    pub fn editing_search_pane(&self) -> Option<SearchPane> {
+        let event_detail_open = matches!(self.modal, Modal::EventDetail { .. });
+        self.searches
+            .iter()
+            .find(|(pane, s)| s.editing && (**pane != SearchPane::EventDetail || event_detail_open))
+            .map(|(pane, _)| *pane)
+    }
+
+    /// Rebuild the list of `pane` after its query changed and keep its selection in
+    /// range; in a find pane, move the cursor to the first match at or after it.
+    pub fn on_search_changed(&mut self, pane: SearchPane) {
+        match pane {
+            SearchPane::Dashboard => {
+                let len = self.dashboard_rows().len();
+                clamp_index(&mut self.dashboard_index, len);
+            }
+            SearchPane::RepoWorktrees => {
+                if let Some(repo_id) = self.selected_repo_id.clone() {
+                    self.rebuild_detail_worktree_tree(&repo_id);
+                }
+                clamp_index(&mut self.detail_wt_index, self.detail_worktrees.len());
+            }
+            SearchPane::RepoTickets => {
+                self.rebuild_filtered_tickets();
+                clamp_index(
+                    &mut self.detail_ticket_index,
+                    self.filtered_detail_tickets.len(),
+                );
+            }
+            SearchPane::RepoPrs => {
+                self.rebuild_filtered_prs();
+                clamp_index(&mut self.detail_pr_index, self.filtered_detail_prs.len());
+            }
+            SearchPane::WorkflowDefs => {
+                let len = self.visible_workflow_def_indices().len();
+                clamp_index(&mut self.workflow_def_index, len);
+            }
+            SearchPane::WorkflowRuns => {
+                self.rebuild_workflow_run_rows();
+                let len = self.visible_workflow_run_rows_len();
+                clamp_index(&mut self.workflow_run_index, len);
+            }
+            SearchPane::RunSteps => {
+                let len = self.visible_workflow_step_indices().len();
+                clamp_index(&mut self.workflow_step_index, len);
+            }
+            SearchPane::AgentLog
+            | SearchPane::RepoAgentLog
+            | SearchPane::StepAgentLog
+            | SearchPane::EventDetail => {
+                self.find_match(pane, true, true);
+            }
+        }
+    }
+
+    /// Move the cursor of find pane `pane` to the next (`forward`) or previous match of
+    /// its query, wrapping around. `include_current` lets the current row count as a
+    /// match (used while typing). Returns false, leaving the cursor, when nothing matches.
+    pub fn find_match(&mut self, pane: SearchPane, forward: bool, include_current: bool) -> bool {
+        let Some(query) = self.search_query(pane) else {
+            return false;
+        };
+        /// Text a find matches against for one agent event.
+        fn event_text(ev: &conductor_core::agent::AgentRunEvent) -> String {
+            format!("{} {}", ev.kind, ev.summary)
+        }
+        match pane {
+            SearchPane::AgentLog | SearchPane::RepoAgentLog => {
+                let rows = if pane == SearchPane::AgentLog {
+                    self.data.visual_rows()
+                } else {
+                    self.data.repo_agent_visual_rows()
+                };
+                let list_state = if pane == SearchPane::AgentLog {
+                    &self.agent_list_state
+                } else {
+                    &self.repo_agent_list_state
+                };
+                let from = list_state.borrow().selected().unwrap_or(0);
+                let found =
+                    super::next_match(rows.len(), from, forward, include_current, &query, |i| {
+                        match rows.get(i)? {
+                            super::VisualRow::Event(ev) => Some(event_text(ev)),
+                            super::VisualRow::RunSeparator(..) => None,
+                        }
+                    });
+                if let Some(idx) = found {
+                    list_state.borrow_mut().select(Some(idx));
+                    return true;
+                }
+                false
+            }
+            SearchPane::StepAgentLog => {
+                let events = &self.data.step_agent_events;
+                let found = super::next_match(
+                    events.len(),
+                    self.step_agent_event_index,
+                    forward,
+                    include_current,
+                    &query,
+                    |i| events.get(i).map(event_text),
+                );
+                if let Some(idx) = found {
+                    self.step_agent_event_index = idx;
+                    return true;
+                }
+                false
+            }
+            SearchPane::EventDetail => {
+                let Modal::EventDetail {
+                    ref body,
+                    ref mut scroll_offset,
+                    ..
+                } = self.modal
+                else {
+                    return false;
+                };
+                let lines: Vec<&str> = body.lines().collect();
+                let found = super::next_match(
+                    lines.len(),
+                    *scroll_offset as usize,
+                    forward,
+                    include_current,
+                    &query,
+                    |i| lines.get(i).map(|l| l.to_string()),
+                );
+                if let Some(idx) = found {
+                    *scroll_offset = idx.min(u16::MAX as usize) as u16;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Rebuild `filtered_detail_prs` from `detail_prs` and the PRs pane's search.
+    /// Must be called whenever `detail_prs` or that search changes.
+    pub fn rebuild_filtered_prs(&mut self) {
+        let query = self.search_query(SearchPane::RepoPrs);
+        self.filtered_detail_prs = self
+            .detail_prs
+            .iter()
+            .filter(|pr| match query.as_deref() {
+                Some(q) => pr_matches_search(pr, q),
+                None => true,
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// Indices into `data.workflow_defs` of the definitions the Definitions pane shows,
+    /// in order. `workflow_def_index` indexes into this list.
+    pub fn visible_workflow_def_indices(&self) -> Vec<usize> {
+        let query = self.search_query(SearchPane::WorkflowDefs);
+        self.data
+            .workflow_defs
+            .iter()
+            .enumerate()
+            .filter(|(i, def)| match query.as_deref() {
+                Some(q) => super::any_matches(
+                    [
+                        def.name.as_str(),
+                        def.display_name(),
+                        def.group.as_deref().unwrap_or(""),
+                        self.data
+                            .workflow_def_slugs
+                            .get(*i)
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                    ],
+                    q,
+                ),
+                None => true,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The definition selected in the Definitions pane, with its index into
+    /// `data.workflow_defs`.
+    pub fn selected_list_workflow_def(
+        &self,
+    ) -> Option<(usize, &conductor_core::workflow::WorkflowDef)> {
+        let idx = *self
+            .visible_workflow_def_indices()
+            .get(self.workflow_def_index)?;
+        self.data.workflow_defs.get(idx).map(|d| (idx, d))
+    }
+
+    /// Indices into `data.workflow_steps` of the steps the Steps pane shows, in order.
+    /// `workflow_step_index` indexes into this list.
+    pub fn visible_workflow_step_indices(&self) -> Vec<usize> {
+        let query = self.search_query(SearchPane::RunSteps);
+        self.data
+            .workflow_steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| match query.as_deref() {
+                Some(q) => super::any_matches(
+                    [
+                        step.step_name.as_str(),
+                        step.role.as_str(),
+                        &step.status.to_string(),
+                    ],
+                    q,
+                ),
+                None => true,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The step selected in the Steps pane.
+    pub fn selected_workflow_step(&self) -> Option<&conductor_core::workflow::WorkflowRunStep> {
+        let idx = *self
+            .visible_workflow_step_indices()
+            .get(self.workflow_step_index)?;
+        self.data.workflow_steps.get(idx)
     }
 
     /// Returns the currently selected worktree, if any.
@@ -358,6 +613,7 @@ impl AppState {
     }
 
     /// Returns the PR in `detail_prs` whose head branch matches `branch`, if any.
+    /// Searches every PR, not only those the PRs pane's search shows.
     pub fn find_pr_for_worktree(&self, branch: &str) -> Option<&GithubPr> {
         self.detail_prs.iter().find(|pr| pr.head_ref_name == branch)
     }
@@ -365,12 +621,18 @@ impl AppState {
     /// Rebuild `detail_worktrees` and `detail_wt_tree_positions` from the current
     /// data cache for the given repo.  Must be called whenever the selected repo
     /// changes or the worktree list is refreshed.
+    /// The Worktrees pane's search narrows the list.
     pub fn rebuild_detail_worktree_tree(&mut self, repo_id: &str) {
+        let query = self.search_query(SearchPane::RepoWorktrees);
         let filtered_wts: Vec<_> = self
             .data
             .worktrees
             .iter()
             .filter(|wt| wt.repo_id == repo_id)
+            .filter(|wt| match query.as_deref() {
+                Some(q) => worktree_matches_search(wt, q),
+                None => true,
+            })
             .cloned()
             .collect();
         let repo_default = self
@@ -386,20 +648,15 @@ impl AppState {
     }
 
     /// Rebuild the pre-filtered ticket vecs from the current source data,
-    /// `show_closed_tickets`, and the active text/label filters.  Must be called
-    /// whenever any of those inputs change.
+    /// `show_closed_tickets`, the label filter and the Tickets pane's search.
+    /// Must be called whenever any of those inputs change.
     pub fn rebuild_filtered_tickets(&mut self) {
-        let filter_query = self.filter.as_query();
         let label_query = self.label_filter.as_query();
         self.filtered_tickets = self
             .data
             .tickets
             .iter()
             .filter(|t| self.show_closed_tickets || t.state != "closed")
-            .filter(|t| match filter_query.as_deref() {
-                Some(f) if !f.is_empty() => t.matches_filter(f),
-                _ => true,
-            })
             .filter(|t| match label_query.as_deref() {
                 Some(f) if !f.is_empty() => self
                     .data
@@ -419,7 +676,7 @@ impl AppState {
             sa.cmp(sb).then_with(|| a.source_id.cmp(&b.source_id))
         });
 
-        let detail_filter_query = self.detail_ticket_filter.as_query();
+        let detail_filter_query = self.search_query(SearchPane::RepoTickets);
 
         // Build DFS tree order for detail tickets; also get child→parent map for
         // ancestor promotion during text filter (reuse instead of rebuilding).
@@ -497,9 +754,12 @@ impl AppState {
         // When workflow column is focused, navigate within workflow panes.
         if self.column_focus == ColumnFocus::Workflow {
             return match self.workflows_focus {
-                WorkflowsFocus::Defs => (self.workflow_def_index, self.data.workflow_defs.len()),
+                WorkflowsFocus::Defs => (
+                    self.workflow_def_index,
+                    self.visible_workflow_def_indices().len(),
+                ),
                 WorkflowsFocus::Gates => (self.detail_gate_index, self.detail_gates.len()),
-                WorkflowsFocus::Runs | WorkflowsFocus::Filter => (
+                WorkflowsFocus::Runs => (
                     self.workflow_run_index,
                     self.visible_workflow_run_rows_len(),
                 ),
@@ -513,7 +773,7 @@ impl AppState {
                 RepoDetailFocus::Tickets => {
                     (self.detail_ticket_index, self.filtered_detail_tickets.len())
                 }
-                RepoDetailFocus::Prs => (self.detail_pr_index, self.detail_prs.len()),
+                RepoDetailFocus::Prs => (self.detail_pr_index, self.filtered_detail_prs.len()),
                 RepoDetailFocus::RepoAgent => {
                     let idx = self.repo_agent_list_state.borrow().selected().unwrap_or(0);
                     (idx, self.repo_agent_activity_len())
@@ -531,9 +791,10 @@ impl AppState {
                     super::workflow_run_info_row::COUNT,
                 ),
                 WorkflowRunDetailFocus::Error => (self.error_pane_scroll, 0),
-                WorkflowRunDetailFocus::Steps => {
-                    (self.workflow_step_index, self.data.workflow_steps.len())
-                }
+                WorkflowRunDetailFocus::Steps => (
+                    self.workflow_step_index,
+                    self.visible_workflow_step_indices().len(),
+                ),
                 WorkflowRunDetailFocus::AgentActivity => (
                     self.step_agent_event_index,
                     self.data.step_agent_events.len(),
@@ -551,7 +812,7 @@ impl AppState {
             match self.workflows_focus {
                 WorkflowsFocus::Defs => self.workflow_def_index = index,
                 WorkflowsFocus::Gates => self.detail_gate_index = index,
-                WorkflowsFocus::Runs | WorkflowsFocus::Filter => self.workflow_run_index = index,
+                WorkflowsFocus::Runs => self.workflow_run_index = index,
             }
             return;
         }
@@ -585,23 +846,19 @@ impl AppState {
         }
     }
 
-    fn workflow_name_filter_lower(&self) -> Option<String> {
-        self.workflow_name_filter.as_deref().map(str::to_lowercase)
-    }
-
     fn run_matches_name_filter(
         filter_lower: &Option<String>,
         run: &conductor_core::workflow::WorkflowRun,
     ) -> bool {
         match filter_lower {
             None => true,
-            Some(f) => run.workflow_name.to_lowercase().contains(f.as_str()),
+            Some(f) => super::matches(&run.workflow_name, f),
         }
     }
 
     /// Recomputes `cached_workflow_run_rows` from current state.
     /// Must be called after any mutation to workflow_runs, workflow_run_steps,
-    /// show_completed_workflow_runs, workflow_name_filter, collapsed_workflow_run_ids,
+    /// show_completed_workflow_runs, the Runs pane's search, collapsed_workflow_run_ids,
     /// expanded_step_run_ids, collapsed_repo_headers, or collapsed_target_headers.
     pub fn rebuild_workflow_run_rows(&mut self) {
         self.cached_workflow_run_rows = self.compute_workflow_run_rows();
@@ -645,7 +902,7 @@ impl AppState {
         let global_mode = self.selected_worktree_id.is_none() && self.selected_repo_id.is_none();
 
         // Precompute the lowercased filter once to avoid per-run allocations.
-        let name_filter_lower = self.workflow_name_filter_lower();
+        let name_filter_lower = self.search_query(SearchPane::WorkflowRuns);
 
         if !global_mode {
             // Non-global mode: flat list, optionally hiding completed/cancelled root runs.
@@ -1012,7 +1269,13 @@ impl AppState {
     /// Ordered list of rows for the unified dashboard panel.
     /// Each repo appears first, then its worktrees in `build_worktree_tree()` order
     /// with tree-drawing prefixes from `TreePosition::to_prefix()`.
+    ///
+    /// With a Dashboard search on, a repo shows when it or any of its worktrees
+    /// matches; a matching repo shows all its worktrees, otherwise only the
+    /// matching ones are listed.
     pub fn dashboard_rows(&self) -> Vec<DashboardRow> {
+        let query = self.search_query(SearchPane::Dashboard);
+
         // Build an index: repo_id → [(global_wt_idx, &Worktree)]
         let mut wts_by_repo: HashMap<&str, Vec<(usize, &conductor_core::worktree::Worktree)>> =
             HashMap::new();
@@ -1025,11 +1288,20 @@ impl AppState {
 
         let mut rows = Vec::new();
         for (repo_idx, repo) in self.data.repos.iter().enumerate() {
-            rows.push(DashboardRow::Repo(repo_idx));
-
             let repo_wts = wts_by_repo.get(repo.id.as_str());
             let empty_wts = Vec::new();
-            let repo_wts = repo_wts.unwrap_or(&empty_wts);
+            let mut repo_wts = repo_wts.unwrap_or(&empty_wts).clone();
+
+            if let Some(q) = query.as_deref() {
+                if !repo_matches_search(repo, q) {
+                    repo_wts.retain(|(_, wt)| worktree_matches_search(wt, q));
+                    if repo_wts.is_empty() {
+                        continue;
+                    }
+                }
+            }
+
+            rows.push(DashboardRow::Repo(repo_idx));
 
             if repo_wts.is_empty() {
                 continue;
@@ -1104,9 +1376,7 @@ impl AppState {
 
     /// Returns true if the currently selected workflow step has a child agent run.
     pub fn selected_step_has_agent(&self) -> bool {
-        self.data
-            .workflow_steps
-            .get(self.workflow_step_index)
+        self.selected_workflow_step()
             .map(|s| s.child_run_id.is_some())
             .unwrap_or(false)
     }
@@ -1133,6 +1403,39 @@ impl AppState {
             _ => {}
         }
     }
+}
+
+/// Clamp a selection index into a list of `len` rows (0 when the list is empty).
+fn clamp_index(idx: &mut usize, len: usize) {
+    if len == 0 {
+        *idx = 0;
+    } else if *idx >= len {
+        *idx = len - 1;
+    }
+}
+
+/// Whether a worktree matches a lowercased search query (slug, branch).
+pub fn worktree_matches_search(wt: &Worktree, query_lower: &str) -> bool {
+    super::any_matches([wt.slug.as_str(), wt.branch.as_str()], query_lower)
+}
+
+/// Whether a repo matches a lowercased search query (slug).
+pub fn repo_matches_search(repo: &Repo, query_lower: &str) -> bool {
+    super::matches(&repo.slug, query_lower)
+}
+
+/// Whether a PR matches a lowercased search query (`#number`, title, branch, author).
+pub fn pr_matches_search(pr: &GithubPr, query_lower: &str) -> bool {
+    let number = format!("#{}", pr.number);
+    super::any_matches(
+        [
+            number.as_str(),
+            pr.title.as_str(),
+            pr.head_ref_name.as_str(),
+            pr.author.as_str(),
+        ],
+        query_lower,
+    )
 }
 
 #[cfg(test)]

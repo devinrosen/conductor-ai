@@ -133,7 +133,7 @@ impl App {
             self.state.detail_ticket_index = dt_len - 1;
         }
 
-        let pr_len = self.state.detail_prs.len();
+        let pr_len = self.state.filtered_detail_prs.len();
         if pr_len > 0 && self.state.detail_pr_index >= pr_len {
             self.state.detail_pr_index = pr_len - 1;
         }
@@ -310,7 +310,7 @@ impl App {
             WorkflowsFocus::Gates => {
                 self.state.detail_gate_index = self.state.detail_gate_index.saturating_sub(1);
             }
-            WorkflowsFocus::Runs | WorkflowsFocus::Filter => {
+            WorkflowsFocus::Runs => {
                 self.state.workflow_run_index = self.state.workflow_run_index.saturating_sub(1);
             }
         }
@@ -322,10 +322,8 @@ impl App {
                 if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
                     let step_count = self
                         .state
-                        .data
-                        .workflow_defs
-                        .get(self.state.workflow_def_index)
-                        .map(|d| {
+                        .selected_list_workflow_def()
+                        .map(|(_, d)| {
                             crate::ui::workflows::build_def_step_lines(
                                 &d.body,
                                 0,
@@ -340,10 +338,8 @@ impl App {
                         .unwrap_or(0);
                     clamp_increment(&mut self.state.workflow_def_step_index, step_count);
                 } else {
-                    clamp_increment(
-                        &mut self.state.workflow_def_index,
-                        self.state.data.workflow_defs.len(),
-                    );
+                    let def_len = self.state.visible_workflow_def_indices().len();
+                    clamp_increment(&mut self.state.workflow_def_index, def_len);
                     self.state.workflow_def_step_index = 0;
                     self.state.workflow_def_expanded_calls.clear();
                 }
@@ -354,7 +350,7 @@ impl App {
                     self.state.detail_gates.len(),
                 );
             }
-            WorkflowsFocus::Runs | WorkflowsFocus::Filter => {
+            WorkflowsFocus::Runs => {
                 let visible_len = self.state.visible_workflow_run_rows_len();
                 clamp_increment(&mut self.state.workflow_run_index, visible_len);
             }
@@ -366,12 +362,7 @@ impl App {
             WorkflowsFocus::Defs => {
                 if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
                     // Enter on a step row: toggle expansion if it's a CallWorkflow node.
-                    if let Some(def) = self
-                        .state
-                        .data
-                        .workflow_defs
-                        .get(self.state.workflow_def_index)
-                    {
+                    if let Some((_, def)) = self.state.selected_list_workflow_def() {
                         let path = crate::ui::workflows::get_def_step_node_at(
                             &def.body,
                             &self.state.data.workflow_defs,
@@ -417,7 +408,7 @@ impl App {
                     }
                 }
             }
-            WorkflowsFocus::Runs | WorkflowsFocus::Filter => {
+            WorkflowsFocus::Runs => {
                 let visible = self.state.visible_workflow_run_rows();
                 if let Some(row) = visible.get(self.state.workflow_run_index) {
                     let Some(target_id) = row.run_id().map(|s| s.to_string()) else {
@@ -750,7 +741,10 @@ impl App {
                     self.update_selected_ticket_blocked_message();
                 }
                 RepoDetailFocus::Prs => {
-                    clamp_increment(&mut self.state.detail_pr_index, self.state.detail_prs.len());
+                    clamp_increment(
+                        &mut self.state.detail_pr_index,
+                        self.state.filtered_detail_prs.len(),
+                    );
                 }
                 RepoDetailFocus::RepoAgent => {
                     let len = self.state.data.repo_agent_activity_len();
@@ -778,10 +772,8 @@ impl App {
                 }
                 WorkflowRunDetailFocus::Steps => {
                     let old = self.state.workflow_step_index;
-                    clamp_increment(
-                        &mut self.state.workflow_step_index,
-                        self.state.data.workflow_steps.len(),
-                    );
+                    let step_len = self.state.visible_workflow_step_indices().len();
+                    clamp_increment(&mut self.state.workflow_step_index, step_len);
                     if self.state.workflow_step_index != old {
                         self.state.step_agent_event_index = 0;
                         self.poll_workflow_data_async();
@@ -839,6 +831,7 @@ impl App {
             self.state.detail_wt_index = 0;
             self.state.detail_ticket_index = 0;
             self.state.detail_prs = Vec::new();
+            self.state.rebuild_filtered_prs();
             self.state.detail_pr_index = 0;
             self.state.pr_last_fetched_at = None;
             if let Some(ref tx) = self.bg_tx {
@@ -918,6 +911,7 @@ impl App {
                             self.sync_selection_arcs();
                             self.state.previous_view = Some(View::Dashboard);
                             self.state.detail_prs = Vec::new();
+                            self.state.rebuild_filtered_prs();
                             self.state.pr_last_fetched_at = None;
                             self.state.view = View::WorktreeDetail;
                             *self.state.agent_list_state.borrow_mut() = ListState::default();
@@ -980,12 +974,7 @@ impl App {
             },
             View::WorkflowRunDetail => {
                 // Build modal title+body from cached data, then assign modal after borrows end
-                let modal = if let Some(step) = self
-                    .state
-                    .data
-                    .workflow_steps
-                    .get(self.state.workflow_step_index)
-                {
+                let modal = if let Some(step) = self.state.selected_workflow_step() {
                     // [workflow] steps: drill into the child workflow run instead of a modal.
                     if step.role == conductor_core::workflow::STEP_ROLE_WORKFLOW {
                         if let Some(ref child_id) = step.child_run_id.clone() {

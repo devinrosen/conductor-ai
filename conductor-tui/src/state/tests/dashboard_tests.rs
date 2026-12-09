@@ -212,3 +212,91 @@ fn dashboard_rows_multi_level_tree() {
         other => panic!("expected Worktree, got {other:?}"),
     }
 }
+
+// ── Dashboard `/` search (#3658) ────────────────────────────────────────────
+
+fn dashboard_search_state() -> AppState {
+    let mut state = AppState::new();
+    state.data.repos = vec![make_repo("r1", "repo-a"), make_repo("r2", "other")];
+    state.data.worktrees = vec![
+        make_worktree(
+            "fix-login",
+            "r1",
+            None,
+            conductor_core::worktree::WorktreeStatus::Active,
+        ),
+        make_worktree(
+            "feat-docs",
+            "r1",
+            None,
+            conductor_core::worktree::WorktreeStatus::Active,
+        ),
+        make_worktree(
+            "fix-crash",
+            "r2",
+            None,
+            conductor_core::worktree::WorktreeStatus::Active,
+        ),
+    ];
+    state
+}
+
+fn row_worktree_ids(state: &AppState) -> Vec<String> {
+    state
+        .dashboard_rows()
+        .iter()
+        .map(|row| match row {
+            DashboardRow::Repo(idx) => format!("repo:{}", state.data.repos[*idx].slug),
+            DashboardRow::Worktree { idx, .. } => state.data.worktrees[*idx].slug.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn dashboard_search_shows_matching_worktrees_under_their_repo() {
+    let mut state = dashboard_search_state();
+    state.search_mut(SearchPane::Dashboard).query = "FIX".to_string();
+    assert_eq!(
+        row_worktree_ids(&state),
+        vec!["repo:repo-a", "fix-login", "repo:other", "fix-crash"]
+    );
+}
+
+#[test]
+fn dashboard_search_matching_repo_shows_all_its_worktrees() {
+    let mut state = dashboard_search_state();
+    state.search_mut(SearchPane::Dashboard).query = "repo-a".to_string();
+    let mut rows = row_worktree_ids(&state);
+    assert_eq!(rows[0], "repo:repo-a");
+    rows[1..].sort();
+    assert_eq!(rows, vec!["repo:repo-a", "feat-docs", "fix-login"]);
+}
+
+#[test]
+fn dashboard_search_matches_branch() {
+    let mut state = dashboard_search_state();
+    state.search_mut(SearchPane::Dashboard).query = "feat/feat-docs".to_string();
+    assert_eq!(row_worktree_ids(&state), vec!["repo:repo-a", "feat-docs"]);
+}
+
+#[test]
+fn dashboard_search_without_match_shows_nothing_and_clamps_selection() {
+    let mut state = dashboard_search_state();
+    state.dashboard_index = 4;
+    state.search_mut(SearchPane::Dashboard).query = "zzz".to_string();
+    state.on_search_changed(SearchPane::Dashboard);
+    assert!(state.dashboard_rows().is_empty());
+    assert_eq!(state.dashboard_index, 0);
+}
+
+#[test]
+fn dashboard_search_last_matching_worktree_gets_last_sibling_prefix() {
+    let mut state = dashboard_search_state();
+    state.search_mut(SearchPane::Dashboard).query = "fix-login".to_string();
+    let rows = state.dashboard_rows();
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(
+        &rows[1],
+        DashboardRow::Worktree { prefix, .. } if prefix == "  └ "
+    ));
+}

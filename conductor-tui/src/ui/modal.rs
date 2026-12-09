@@ -1528,28 +1528,39 @@ pub fn render_event_detail(
     line_count: usize,
     scroll_offset: u16,
     horizontal_offset: u16,
+    search: &crate::state::SearchState,
     theme: &Theme,
 ) {
     let popup = centered_rect(85, 85, area);
     frame.render_widget(Clear, popup);
 
+    // Find (#3658): highlight every match of the event detail search.
+    let find_query = search.query_lower();
     let lines: Vec<Line> = body
         .lines()
-        .map(|l| Line::from(Span::raw(l.to_string())))
+        .map(|l| {
+            Line::from(super::common::highlight_matches(
+                l.to_string(),
+                find_query.as_deref(),
+                Style::default(),
+                theme,
+            ))
+        })
         .collect();
 
     let hint = format!(
-        " j/k=scroll  h/l=pan  g/G=top/bot  q/Esc=close  (line {}/{})",
+        " j/k=scroll  h/l=pan  g/G=top/bot  /=find  n/N=next/prev  q/Esc=close  (line {}/{})",
         scroll_offset + 1,
         line_count.max(1),
     );
 
     let max_title_chars = (popup.width as usize).saturating_sub(7);
+    let search_suffix = search.title_suffix();
     let title_display = if title.chars().count() > (popup.width as usize).saturating_sub(4) {
         let truncated: String = title.chars().take(max_title_chars).collect();
-        format!(" {truncated}... ")
+        format!(" {truncated}...{search_suffix} ")
     } else {
-        format!(" {title} ")
+        format!(" {title}{search_suffix} ")
     };
 
     let block = Block::default()
@@ -1568,11 +1579,16 @@ pub fn render_event_detail(
     let body_widget = Paragraph::new(lines).scroll((scroll_offset, horizontal_offset));
     frame.render_widget(body_widget, chunks[0]);
 
-    let hint_widget = Paragraph::new(Line::from(Span::styled(
-        hint,
-        Style::default().fg(theme.label_secondary),
-    )));
-    frame.render_widget(hint_widget, chunks[1]);
+    // While the find query is being typed, the hint line shows the search bar.
+    let hint_line = if search.editing {
+        super::common::search_bar_line(search, theme)
+    } else {
+        Line::from(Span::styled(
+            hint,
+            Style::default().fg(theme.label_secondary),
+        ))
+    };
+    frame.render_widget(Paragraph::new(hint_line), chunks[1]);
 }
 
 fn format_source_config_lines(source: &IssueSource) -> Vec<String> {

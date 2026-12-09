@@ -1,6 +1,6 @@
 ---
 source: conductor-tui/tests/tui_snapshots.rs
-assertion_line: 184
+assertion_line: 186
 expression: render_to_string(&state)
 ---
 "┌ Repos & Worktrees (0 active) ──────────────────────────────────────────────┐┌ All Workflow Runs (H: show history, V: ┐"
@@ -34,10 +34,10 @@ expression: render_to_string(&state)
 "│                       │  S                   Open settings                                   │                       │"
 "│                       │  A                   Toggle closed tickets                           │                       │"
 "│                       │  w                   Open workflow picker                            │                       │"
-"│                       │  /                   Filter/search                                   │                       │"
+"│                       │  /                   Search the focused pane (Enter keep, Esc clear) │                       │"
+"│                       │  n / N               Next / previous match (agent log, event detail) │                       │"
 "│                       │  T                   Open theme picker                               │                       │"
 "│                       │  L                   Filter tickets by label (repo detail)           │                       │"
-"│                       │                                                                      │                       │"
 "│                       └──────────────────────────────────────────────────────────────────────┘───────────────────────┘"
 "│                                                                            │┌ All Workflow Definitions ──────────────┐"
 "│                                                                            ││                                        │"

@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{ListItem, Paragraph};
 use ratatui::Frame;
 
-use crate::state::{AppState, View};
+use crate::state::{match_ranges, AppState, SearchPane, SearchState, View};
 use crate::theme::Theme;
 
 /// Parse a 6-digit hex color string (with or without `#`) into `Color::Rgb`.
@@ -528,6 +528,85 @@ pub fn truncate(s: &str, max: usize) -> String {
         let truncated: String = s.chars().take(max.saturating_sub(3)).collect();
         format!("{truncated}...")
     }
+}
+
+// ── Per-pane `/` search (#3658) ─────────────────────────────────────────────
+
+/// `" (/query)"` for a pane title when the pane's search has a query, else empty.
+pub fn search_title_suffix(state: &AppState, pane: SearchPane) -> String {
+    state.search(pane).title_suffix()
+}
+
+/// While `pane`'s search is being typed, take the bottom line of `area` for the
+/// search bar and draw it there. Returns the area left for the pane.
+pub fn reserve_search_bar(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    pane: SearchPane,
+) -> Rect {
+    let search = state.search(pane);
+    if !search.editing || area.height <= 1 {
+        return area;
+    }
+    let bar = Rect {
+        y: area.y + area.height - 1,
+        height: 1,
+        ..area
+    };
+    frame.render_widget(Paragraph::new(search_bar_line(search, &state.theme)), bar);
+    Rect {
+        height: area.height - 1,
+        ..area
+    }
+}
+
+/// The one-line search bar (`/query█`) for `search`.
+pub fn search_bar_line(search: &SearchState, theme: &Theme) -> Line<'static> {
+    let accent = Style::default().fg(theme.label_accent);
+    Line::from(vec![
+        Span::styled("/", accent),
+        Span::raw(search.query.clone()),
+        Span::styled("\u{2588}", accent),
+    ])
+}
+
+/// Style of a find match inside a highlighted row.
+pub fn search_match_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(Color::Black)
+        .bg(theme.label_warning)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Split `text` into spans with `base` style, marking every case-insensitive
+/// match of `query_lower` with the find-match style.
+pub fn highlight_matches(
+    text: String,
+    query_lower: Option<&str>,
+    base: Style,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let ranges = query_lower
+        .map(|q| match_ranges(&text, q))
+        .unwrap_or_default();
+    if ranges.is_empty() {
+        return vec![Span::styled(text, base)];
+    }
+    let hit = base.patch(search_match_style(theme));
+    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut pos = 0;
+    for r in ranges {
+        if r.start > pos {
+            spans.push(Span::styled(text[pos..r.start].to_string(), base));
+        }
+        spans.push(Span::styled(text[r.start..r.end].to_string(), hit));
+        pos = r.end;
+    }
+    if pos < text.len() {
+        spans.push(Span::styled(text[pos..].to_string(), base));
+    }
+    spans
 }
 
 #[cfg(test)]
