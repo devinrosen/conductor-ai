@@ -111,8 +111,10 @@ assert_stderr_contains "no 'release: 0.9.9' commit"
 # A fuller stub set: gh knows the release, its assets (GH_ASSETS) and a closed milestone;
 # claude reports the plugin at 0.9.9; conductor logs its arguments to $CALLS (and exits
 # CONDUCTOR_RC), except the read-only `dev processes --json` (prints $PROCESSES_FILE when it
-# exists, else $PROCESSES_JSON, default []) and `workflow active` (prints $ACTIVE_RUNS),
-# which log to $CALLS.probe. tmux always fails, so no case can reach a real tmux server.
+# exists, else $PROCESSES_JSON, default []), which logs to $CALLS.probe. ps answers
+# `-o tty= -p PID` with $FAKE_TTY (empty: no tty) and passes anything else to /bin/ps; tmux
+# answers `list-panes` with $TMUX_PANES and fails otherwise, so no case can reach a real tmux
+# server and the location text is the same everywhere.
 RSTUB=$(scratch_dir)
 cat > "$RSTUB/gh" <<'STUBEOF'
 #!/bin/sh
@@ -147,19 +149,27 @@ case "$*" in
       echo "${PROCESSES_JSON:-[]}"
     fi
     exit 0 ;;
-  "workflow active")
-    echo "conductor $*" >> "$CALLS.probe"
-    echo "${ACTIVE_RUNS:-No active workflow runs.}"
-    exit 0 ;;
 esac
 echo "conductor $*" >> "$CALLS"
 exit "${CONDUCTOR_RC:-0}"
 STUBEOF
 cat > "$RSTUB/tmux" <<'STUBEOF'
 #!/bin/sh
+if [ "$1" = list-panes ] && [ -n "${TMUX_PANES:-}" ]; then
+  printf '%s\n' "$TMUX_PANES"
+  exit 0
+fi
 exit 1
 STUBEOF
-chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux"
+cat > "$RSTUB/ps" <<'STUBEOF'
+#!/bin/sh
+if [ "$1 $2 $3" = "-o tty= -p" ]; then
+  printf '%s\n' "${FAKE_TTY:-}"
+  exit 0
+fi
+exec /bin/ps "$@"
+STUBEOF
+chmod +x "$RSTUB/gh" "$RSTUB/claude" "$RSTUB/conductor" "$RSTUB/tmux" "$RSTUB/ps"
 ASSETS="conductor-pipeline-base-0.9.9.tar.gz conductor-pipeline-base-0.9.9.tar.gz.sha256"
 
 # new_release_clone — new_clone plus install-cli.sh and install-web.sh stubs (the web one
@@ -230,7 +240,7 @@ assert_stdout_contains "would run: ./install-web.sh"
 assert_stdout_contains "no conductor-web is running"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 
-# --- conductor-web install and restart (#3668) ------------------------------------------
+# --- conductor-web install and stale-server notice (#3668, #3680) ------------------------------------------
 case_begin "a failed web install is left over; fetch and plugin still run, no process check"
 new_release_clone
 CALLS=$(scratch_dir)/calls
@@ -245,108 +255,103 @@ install-web
 conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
 if [ -e "$CALLS.probe" ]; then fail "checked processes after a failed install: $(cat "$CALLS.probe")"; fi
 
-# Stale-web fixtures: a real `sleep` stands in for the running server (started through sh so
-# it isn't this shell's child and is reaped when it dies); $CARGO_HOME/bin/conductor-web is
-# a stub that logs web-started and registers itself, non-stale, in $PROCESSES_FILE.
+# Stale-web fixtures: a real `sleep` stands in for the running server (started through bash
+# so it isn't this shell's child and is reaped when it dies), registered in $PROCESSES_FILE.
+# finish.sh must never signal it: every case checks it is still alive, then kills it.
 new_web_fixture() {
   local d
   d=$(scratch_dir)
-  export CARGO_HOME="$d/cargo" PROCESSES_FILE="$d/processes.json" FINISH_WEB_LOG="$d/logs/web.log"
-  export FINISH_WEB_WAIT=5
-  mkdir -p "$CARGO_HOME/bin"
-  cat > "$CARGO_HOME/bin/conductor-web" <<'STUBEOF'
-#!/bin/sh
-echo web-started >> "$CALLS"
-printf '[{"kind":"web","pid":%s,"exe":"%s","git_sha":"new","started_at":"","cwd":null,"disk_git_sha":null,"stale":false,"reason":null}]\n' "$$" "$0" > "$PROCESSES_FILE"
-STUBEOF
-  chmod +x "$CARGO_HOME/bin/conductor-web"
-  WEB_PID=$(bash -c 'exec -a "$1" sleep 300 >/dev/null 2>&1 </dev/null & echo $!' _ "$CARGO_HOME/bin/conductor-web")
+  export PROCESSES_FILE="$d/processes.json"
+  WEB_PID=$(bash -c 'sleep 300 >/dev/null 2>&1 </dev/null & echo $!')
 }
 
-# write_stale_web EXE — register $WEB_PID as a stale web server running EXE.
-write_stale_web() {
-  printf '[{"kind":"web","pid":%s,"exe":"%s","git_sha":"old","started_at":"","cwd":"%s","disk_git_sha":null,"stale":true,"reason":"binary rebuilt after process started"}]\n' \
-    "$WEB_PID" "$1" "$CARGO_HOME" > "$PROCESSES_FILE"
+# write_web STALE — register $WEB_PID as a web server, stale (true) or not (false).
+write_web() {
+  local reason=null
+  if [ "$1" = true ]; then reason='"binary rebuilt after process started"'; fi
+  printf '[{"kind":"web","pid":%s,"exe":"/usr/local/bin/conductor-web","git_sha":"old","started_at":"","cwd":null,"disk_git_sha":null,"stale":%s,"reason":%s}]\n' \
+    "$WEB_PID" "$1" "$reason" > "$PROCESSES_FILE"
 }
 
 end_web_fixture() {
+  alive "$WEB_PID" || fail "the web pid $WEB_PID was signalled"
   kill "$WEB_PID" 2>/dev/null
-  unset CARGO_HOME PROCESSES_FILE FINISH_WEB_LOG FINISH_WEB_WAIT WEB_PID
+  unset PROCESSES_FILE WEB_PID FAKE_TTY TMUX_PANES
 }
 
 alive() { kill -0 "$1" 2>/dev/null; }
 
-case_begin "a stale web without a tmux pane is stopped and relaunched detached"
+# Output from the "Remaining manual steps" line on, and from "Left over from this run" on.
+manual_section() { sed -n '/Remaining manual steps/,$p' <<<"$STDOUT"; }
+leftover_section() { sed -n '/Left over from this run/,$p' <<<"$STDOUT"; }
+
+case_begin "a stale web in a tmux pane is listed under the manual steps, exit 0"
 new_release_clone
 CALLS=$(scratch_dir)/calls
 export CALLS
 new_web_fixture
-write_stale_web "$CARGO_HOME/bin/conductor-web"
+write_web true
+export FAKE_TTY=ttys042 TMUX_PANES="/dev/ttys042 %7 work:3.1"
 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
 assert_exit 0
-assert_stdout_contains "conductor-web pid $WEB_PID"
-assert_stdout_contains "predates the install: binary rebuilt after process started"
-assert_stdout_contains "conductor-web restarted: pid"
-assert_stdout_contains "detached, log $FINISH_WEB_LOG"
-if alive "$WEB_PID"; then fail "the stale web pid $WEB_PID is still running"; fi
-grep -qx web-started "$CALLS" || fail "the installed web was not relaunched: $(cat "$CALLS")"
-grep -qx "conductor workflow active" "$CALLS.probe" || fail "active runs were not checked"
+assert_stdout_not_contains "Left over from this run"
+grep -qF "restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started" <<<"$(manual_section)" \
+  || fail "the stale web is not under the manual steps: $STDOUT"
+assert_eq "conductor dev processes --json" "$(cat "$CALLS.probe")" "probe calls"
 end_web_fixture
 
-case_begin "--no-restart-web: the stale web keeps running, with a restart hint left over"
+case_begin "a stale web with a tty and no tmux pane names the tty"
 new_release_clone
 CALLS=$(scratch_dir)/calls
 export CALLS
 new_web_fixture
-write_stale_web "$CARGO_HOME/bin/conductor-web"
-GH_ASSETS="$ASSETS" run_release_finish --no-restart-web 0.9.9
-assert_exit 1
-assert_stdout_contains "restart it: kill $WEB_PID, then run $CARGO_HOME/bin/conductor-web"
-assert_stdout_contains "Left over from this run"
-alive "$WEB_PID" || fail "the web pid $WEB_PID was stopped despite --no-restart-web"
-if grep -qx web-started "$CALLS"; then fail "a web was launched despite --no-restart-web"; fi
-end_web_fixture
-
-case_begin "active workflow runs hold the restart"
-new_release_clone
-CALLS=$(scratch_dir)/calls
-export CALLS
-new_web_fixture
-write_stale_web "$CARGO_HOME/bin/conductor-web"
-GH_ASSETS="$ASSETS" ACTIVE_RUNS="01RUN  ticket-to-pr  running" run_release_finish 0.9.9
-assert_exit 1
-assert_stdout_contains "runs are active"
-assert_stdout_contains "restart conductor-web pid $WEB_PID"
-assert_stdout_contains "once the active workflow runs finish"
-alive "$WEB_PID" || fail "the web pid $WEB_PID was stopped while runs were active"
-end_web_fixture
-
-case_begin "a stale web running another binary is reported, not restarted"
-new_release_clone
-CALLS=$(scratch_dir)/calls
-export CALLS
-new_web_fixture
-write_stale_web "/somewhere/target/release/conductor-web"
+write_web true
+export FAKE_TTY=ttys042
 GH_ASSETS="$ASSETS" run_release_finish 0.9.9
-assert_exit 1
-assert_stdout_contains "runs /somewhere/target/release/conductor-web, not the installed"
-assert_stdout_contains "conductor-web pid $WEB_PID"
-alive "$WEB_PID" || fail "the web pid $WEB_PID running another binary was stopped"
-if [ -e "$CALLS.probe" ] && grep -q "workflow active" "$CALLS.probe"; then
-  fail "checked active runs for a web it doesn't restart"
-fi
+assert_exit 0
+grep -qF "restart conductor-web pid $WEB_PID (tty ttys042): binary rebuilt after process started" <<<"$(manual_section)" \
+  || fail "the stale web is not under the manual steps with its tty: $STDOUT"
 end_web_fixture
 
-case_begin "--dry-run lists the web it would restart and stops nothing"
+case_begin "a stale web with no tty has no location; the notice leaves the exit code alone"
 new_release_clone
 CALLS=$(scratch_dir)/calls
 export CALLS
 new_web_fixture
-write_stale_web "$CARGO_HOME/bin/conductor-web"
+write_web true
+GH_ASSETS="$ASSETS" CONDUCTOR_RC=1 run_release_finish 0.9.9
+assert_exit 1
+grep -qF "restart conductor-web pid $WEB_PID: binary rebuilt after process started" <<<"$(manual_section)" \
+  || fail "the stale web is not under the manual steps: $STDOUT"
+if grep -qF "restart conductor-web" <<<"$(leftover_section)"; then
+  fail "the stale web was listed as left over: $STDOUT"
+fi
+assert_stdout_contains "fetch the pipeline base: conductor pipeline fetch 0.9.9"
+end_web_fixture
+
+case_begin "a web that isn't stale isn't listed"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web false
+export FAKE_TTY=ttys042 TMUX_PANES="/dev/ttys042 %7 work:3.1"
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "no running conductor-web predates the install"
+assert_stdout_not_contains "restart conductor-web"
+end_web_fixture
+
+case_begin "--dry-run lists the stale web it would report and runs nothing"
+new_release_clone
+CALLS=$(scratch_dir)/calls
+export CALLS
+new_web_fixture
+write_web true
+export FAKE_TTY=ttys042 TMUX_PANES="/dev/ttys042 %7 work:3.1"
 GH_ASSETS="$ASSETS" run_release_finish --dry-run 0.9.9
 assert_exit 0
-assert_stdout_contains "would restart conductor-web pid $WEB_PID detached"
-alive "$WEB_PID" || fail "the dry run stopped the web pid $WEB_PID"
+assert_stdout_contains "would report: restart conductor-web pid $WEB_PID (tmux pane work:3.1): binary rebuilt after process started"
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 end_web_fixture
 
