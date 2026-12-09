@@ -6,12 +6,6 @@ use conductor_core::agent::PlanStep;
 use conductor_core::error::ConductorError;
 use conductor_core::tickets::TicketInput;
 
-/// Returns `true` if `s` looks like a ULID: exactly 26 uppercase alphanumeric chars.
-/// Used to distinguish internal ULIDs (e.g. "01HXYZ...") from external source IDs (e.g. "680").
-pub(crate) fn looks_like_ulid(s: &str) -> bool {
-    s.len() == 26 && s.chars().all(|c| c.is_ascii_alphanumeric())
-}
-
 /// A PR number from a bare number (`"123"`), a GitHub PR URL or `owner/repo#N`.
 /// The CLI's `--pr` and MCP's `pr` argument both parse through here.
 fn parse_pr_number(s: &str) -> Option<i64> {

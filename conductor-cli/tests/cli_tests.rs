@@ -152,10 +152,100 @@ fn invalid_subcommand_nonzero() {
         .failure();
 }
 
-// Note: `worktree create` and `worktree delete` are not tested here because
-// they require a real git repository fixture (they call `git worktree add`
-// and `git branch` via subprocess). Those operations are integration-tested
-// manually or via dedicated repo fixtures in the future.
+/// Register repo `proj` from a local bare remote (cloned into
+/// `home/workspaces/proj/main`) and give it ticket #42. Returns the ticket's ULID.
+#[cfg(unix)]
+fn register_repo_with_ticket(home: &std::path::Path, src: &std::path::Path) -> String {
+    let bare = conductor_core::test_helpers::bare_remote_with_commit(src, "proj");
+    conductor_cmd(home)
+        .args(["repo", "register"])
+        .arg(&bare)
+        .assert()
+        .success();
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    let config = conductor_core::config::Config::default();
+    let repo = conductor_core::repo::RepoManager::new(&conn, &config)
+        .get_by_slug("proj")
+        .unwrap();
+    let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets(
+            &repo.id,
+            &[conductor_core::test_helpers::make_ticket("42", "Issue 42")],
+        )
+        .unwrap();
+    syncer.get_by_source_id(&repo.id, "42").unwrap().id
+}
+
+#[cfg(unix)]
+fn local_branch_exists(checkout: &std::path::Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// `worktree create --ticket <issue number>` links the ticket's ULID (#3712).
+#[cfg(unix)]
+#[test]
+fn worktree_create_links_ticket_by_issue_number() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let ulid = register_repo_with_ticket(home.path(), src.path());
+
+    conductor_cmd(home.path())
+        .args([
+            "worktree", "create", "proj", "fix-42-x", "--from", "main", "--ticket", "42",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created worktree: fix-42-x"));
+
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let linked: Option<String> = conn
+        .query_row(
+            "SELECT ticket_id FROM worktrees WHERE slug = 'fix-42-x'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked.as_deref(), Some(ulid.as_str()));
+    assert!(home.path().join("workspaces/proj/fix-42-x").exists());
+}
+
+/// An unknown `--ticket` fails before any git change: no branch, no directory (#3712).
+#[cfg(unix)]
+#[test]
+fn worktree_create_unknown_ticket_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    register_repo_with_ticket(home.path(), src.path());
+
+    conductor_cmd(home.path())
+        .args([
+            "worktree",
+            "create",
+            "proj",
+            "fix-999-x",
+            "--from",
+            "main",
+            "--ticket",
+            "999",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no ticket 999 in proj"))
+        .stderr(predicate::str::contains("conductor tickets sync proj"));
+
+    let checkout = home.path().join("workspaces/proj/main");
+    assert!(!local_branch_exists(&checkout, "fix/999-x"));
+    assert!(!home.path().join("workspaces/proj/fix-999-x").exists());
+}
 
 #[test]
 fn worktree_create_stack_rejects_empty_tickets() {

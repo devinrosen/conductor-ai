@@ -185,7 +185,7 @@ fn all_tools() -> Vec<Tool> {
                 ),
                 (
                     "ticket_id",
-                    "Ticket ID to link (optional) — accepts either the internal ULID or an external source ID (e.g. GitHub issue number '680')",
+                    "Ticket to link (optional): an issue number ('680' or '#680'), Jira key or ticket ULID of a ticket in this repo. An unknown ticket fails before any git change; sync tickets first for a new issue.",
                     false,
                 ),
                 (
@@ -221,7 +221,7 @@ fn all_tools() -> Vec<Tool> {
                 ),
                 (
                     "ticket_id",
-                    "Ticket ID to link (optional) — accepts internal ULID or external source ID",
+                    "Ticket to link (optional): an issue number ('680' or '#680'), Jira key or ticket ULID of a ticket in this repo. An unknown ticket fails before any git change; sync tickets first for a new issue.",
                     false,
                 ),
             ]),
