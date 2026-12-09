@@ -26,12 +26,12 @@ in_failed_step=false
 
 while IFS= read -r line; do
   # Detect step lines like "  Step 3: implement [✗]"
-  if echo "$line" | grep -qE '^\s*Step [0-9]+:.*\[✗\]'; then
+  if grep -qE '^\s*Step [0-9]+:.*\[✗\]' <<< "$line"; then
     # Extract step name (between ": " and " [")
     current_step=$(echo "$line" | sed -n 's/.*Step [0-9]*:[[:space:]]*\([^[]*\)\[.*/\1/p' | xargs)
     in_failed_step=true
     current_child_run=""
-  elif echo "$line" | grep -qE '^\s*Step [0-9]+:'; then
+  elif grep -qE '^\s*Step [0-9]+:' <<< "$line"; then
     # New non-failed step — reset
     in_failed_step=false
     current_step=""

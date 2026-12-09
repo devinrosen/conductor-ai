@@ -55,7 +55,7 @@ if [ -f Cargo.lock ]; then
     /^\[\[package\]\]/ { found = 0 }' Cargo.lock)
   # Cargo.lock comes from the PR branch: accept only a semver string, so it
   # can't redirect the registry glob or inject text into the reviewer prompt.
-  if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+  if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' <<< "$version"; then
     [ -z "$version" ] || echo "ignoring malformed runkon-flow version in Cargo.lock" >&2
     version=""
   fi

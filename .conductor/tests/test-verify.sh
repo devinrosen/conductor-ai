@@ -230,6 +230,21 @@ run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_eq "pass" "$(smoke_status)" "smokes status"
 assert_jq '.smokes[0].workflow == "x"'
 
+# #3692: a pipe into `grep -q` under pipefail read a match as no match when grep exited
+# before the writer was done (SIGPIPE, 141). The .wf change comes first in the change list and
+# ~270 KiB of untracked paths follow, far more than a pipe holds, so that form fails here on
+# every run.
+case_begin "a .wf change before a change list larger than a pipe buffer still validates and smokes"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
+mkdir -p "$repo/docs/pad"
+(cd "$repo/docs/pad" && awk 'BEGIN { for (i = 1; i <= 4000; i++) printf "padding-for-a-change-list-larger-than-a-pipe-buffer-%05d.md\n", i }' | xargs touch) \
+  || die "padding files not created"
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_eq "pass" "$(smoke_status)" "smokes status"
+assert_jq '.smokes[0].workflow == "x"'
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+
 case_begin "smokes are skipped when cargo build fails"
 new_repo "$PASSING"
 touch "$STUB_DIR/fail_build"
@@ -433,7 +448,7 @@ assert_exit 0
 assert_no_markers
 assert_eq "pass" "$(flaky_status)" "flaky status"
 assert_eq "5" "$(rerun_calls)" "rerun calls"
-rerun_call_list | grep -q 'new_test' || fail "rerun expression does not name new_test"
+rerun_call_list | grep 'new_test' >/dev/null || fail "rerun expression does not name new_test"
 [ "$(rerun_call_list | grep -c -- '--retries 0')" = "5" ] || fail "reruns must pass --retries 0"
 assert_jq '[.checks[] | select(.name == "flaky tests") | .summary][0] | contains("passed 5 reruns")'
 
@@ -479,8 +494,8 @@ fn second_test() {
 }" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_eq "pass" "$(flaky_status)" "flaky status"
-rerun_call_list | grep -q 'second_test' || fail "second_test not selected"
-rerun_call_list | grep -q 'first_test' && fail "first_test must not be selected"
+rerun_call_list | grep 'second_test' >/dev/null || fail "second_test not selected"
+rerun_call_list | grep 'first_test' >/dev/null && fail "first_test must not be selected"
 
 case_begin "flaky: #[tokio::test] with a following attribute is found"
 new_repo "$PASSING"
@@ -495,7 +510,8 @@ async fn async_test() {
 }" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_eq "pass" "$(flaky_status)" "flaky status"
-rerun_call_list | head -n 1 | grep -q 'async_test' || fail "async_test not selected"
+first=$(rerun_call_list | head -n 1)
+grep -q 'async_test' <<< "$first" || fail "async_test not selected"
 
 case_begin "flaky: a Rust change with no test changes records no check"
 new_repo "$PASSING"
@@ -770,7 +786,7 @@ run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_exit 0
 has_call "clippy -p beta --all-targets --all-features -- -D warnings" || fail "clippy_args missing: $(cat "$STUB_DIR/calls")"
 if has_call "clippy -p beta --all-targets -- -D warnings"; then fail "plain clippy also ran"; fi
-if grep -F -- nextest "$STUB_DIR/calls" | grep -qF -- --all-features; then fail "clippy_args leaked to nextest"; fi
+if grep -F -- nextest "$STUB_DIR/calls" | grep -F -- --all-features >/dev/null; then fail "clippy_args leaked to nextest"; fi
 unset REPO_CONFIG
 
 case_begin "no config: the crates come from cargo metadata and a root package takes the rest"
@@ -900,7 +916,7 @@ cmd_repo() {
 }
 cmds_run() { paste -sd, - < "$STUB_DIR/cmds" 2>/dev/null; }
 no_cargo_calls() {
-  if grep -v '^conductor ' "$STUB_DIR/calls" 2>/dev/null | grep -q .; then
+  if grep -v '^conductor ' "$STUB_DIR/calls" 2>/dev/null | grep . >/dev/null; then
     fail "cargo ran in command mode: $(cat "$STUB_DIR/calls")"
   fi
 }

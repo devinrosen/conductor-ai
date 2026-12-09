@@ -148,7 +148,7 @@ new_case
 run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=42
 assert_exit 0
 [ -f "$stub/edited" ] || fail "gh pr edit was not called"
-tail -n 1 "$stub/edited" | grep -qx "Closes #42" || fail "edited body does not end with Closes #42"
+tail -n 1 "$stub/edited" | grep -x "Closes #42" >/dev/null || fail "edited body does not end with Closes #42"
 grep -q "Plan summary text." "$stub/edited" || fail "edited body lost the plan summary"
 
 case_begin "a body that already links the ticket is not edited"

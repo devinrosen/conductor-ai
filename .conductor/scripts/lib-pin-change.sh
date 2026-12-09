@@ -21,7 +21,7 @@ pin_at() {
   raw=$(git show "$1:.conductor/pipeline.toml" 2>/dev/null \
     | sed -n 's/^[[:space:]]*base[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
   [ -z "$raw" ] && return 0
-  if printf '%s' "$raw" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  if grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$raw"; then
     printf '%s\n' "$raw"
   else
     printf 'PIN_UNPARSEABLE\n'

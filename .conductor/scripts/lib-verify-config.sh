@@ -425,7 +425,7 @@ _vc_check_path_crates() {
   names=$(vc_crate_names)
   while IFS="${_VC_TAB}" read -r path crate; do
     [ -n "${path}" ] || continue
-    if ! printf '%s\n' "${names}" | grep -qxF -- "${crate}"; then
+    if ! grep -qxF -- "${crate}" <<< "${names}"; then
       VC_ERROR="${VC_CONFIG_FILE}: [path_crates] \"${path}\" lists \`${crate}\`, which is not a checked crate (checked: $(printf '%s' "${names}" | paste -sd' ' -))"
       VC_CRATES=""
       return 1
@@ -463,7 +463,7 @@ vc_cmd_checks() {
     base=$(vc_cmd_label "$1" "${cmd}")
     label="${base}"
     n=2
-    while printf '%s\n' "${used}" | grep -qxF -- "${label}"; do
+    while grep -qxF -- "${label}" <<< "${used}"; do
       label="${base} (${n})"
       n=$((n + 1))
     done
@@ -537,7 +537,7 @@ vc_smoke_inputs() {
 # `creates` path is still missing.
 vc_prebuild_missing() {
   [ -n "${VC_PREBUILD_CREATES}" ] || return 1
-  printf '%s\n' "${VC_PREBUILD_CRATES}" | grep -qxF -- "$1" || return 1
+  grep -qxF -- "$1" <<< "${VC_PREBUILD_CRATES}" || return 1
   [ ! -e "${VC_PREBUILD_CREATES}" ]
 }
 

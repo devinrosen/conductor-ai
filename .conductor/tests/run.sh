@@ -38,13 +38,38 @@ fi
 # anything a file left in it, or a new pipeline-test* entry in the real temp dir, fails the
 # run: leaked scratch dirs once piled up by the quarter million (scratch_dir registered them
 # in a subshell), made the suite 6x slower and made bash's getcwd fallback, in a stub started
-# from a deleted cwd, scan them all.
+# from a deleted cwd, scan them all. A run stopped with INT or TERM (#3692) stops the running
+# test file, removes the run dir and exits 130 or 143: each test file runs in the background
+# and run.sh waits for it, because bash runs a trap only after a foreground child exits.
 ORIG_TMP=${TMPDIR:-/tmp}
 ORIG_TMP=${ORIG_TMP%/}
 tmp_before=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' 2>/dev/null | sort)
 RUN_TMP=$(mktemp -d "$ORIG_TMP/pipeline-test-run.XXXXXX") || { echo "error: mktemp failed" >&2; exit 2; }
 export TMPDIR="$RUN_TMP"
-trap 'cd /; chmod -R u+w "$RUN_TMP" 2>/dev/null; rm -rf "$RUN_TMP"' EXIT
+child=""
+cleanup_run_tmp() {
+  cd / || true
+  [ -d "$RUN_TMP" ] || return 0
+  chmod -R u+w "$RUN_TMP" 2>/dev/null
+  rm -rf "$RUN_TMP"
+}
+# on_signal STATUS — stop the running test file and the commands it started (TERM: a
+# background child of a non-interactive shell ignores INT), wait for it, clean up and exit
+# with STATUS.
+on_signal() {
+  trap '' INT TERM
+  if [ -n "$child" ]; then
+    pkill -TERM -P "$child" 2>/dev/null
+    kill -TERM "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+  fi
+  cleanup_run_tmp
+  trap - EXIT
+  exit "$1"
+}
+trap cleanup_run_tmp EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 # Scripts that read the conductor database (verify's schema tripwire,
 # lib-branch-home.sh) must never see the real ~/.conductor (#3469). An empty home
@@ -72,8 +97,11 @@ for f in "${files[@]}"; do
   echo "== $(basename "$f")"
   out=$(mktemp)
   # Each file runs in its own bash so state and cwd never leak between files.
-  bash "$f" >"$out" 2>&1
+  bash "$f" >"$out" 2>&1 &
+  child=$!
+  wait "$child"
   rc=$?
+  child=""
   cat "$out"
   p=$(grep -c '^PASS  ' "$out" || true)
   n=$(grep -c '^FAIL  ' "$out" || true)

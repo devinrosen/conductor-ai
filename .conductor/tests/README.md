@@ -38,7 +38,17 @@ the file runs, so `scratch_dir`, every `mktemp` and the scripts under test creat
 the file's EXIT trap removes it (#3687). Never write temp files to a hard-coded `/tmp`. `run.sh` runs
 the whole suite inside a run dir of its own (`pipeline-test-run.*`, which also holds `CONDUCTOR_HOME`)
 and fails with `temp leak: <path>` when a test file leaves anything there, or when a new
-`pipeline-test*` entry appears in the real temp dir, whether the tests passed or not.
+`pipeline-test*` entry appears in the real temp dir, whether the tests passed or not. A `run.sh` stopped
+with INT or TERM stops the running test file, removes its run dir and exits 130 or 143 (#3692,
+`test-run-repo.sh`).
+
+Never pipe into a grep that stops reading early (`-q`, `-l`, `-m`, `--quiet`, `--silent`,
+`--files-with-matches`, `--max-count`) in a script, library or test that runs under `set -o pipefail`
+(#3692). grep exits at its first match, the writer gets SIGPIPE and exits 141, and pipefail makes the
+pipeline fail, so an `if` reads a match as no match, at random. Read one variable with a here-string
+(`grep -q pat <<< "$v"`), or let grep read everything (`... | grep pat >/dev/null`). `test-script-lint.sh`
+fails on such a pipe in any `scripts/*.sh` or `tests/*.sh` file with a `set ... pipefail` line, and in
+every `lib*.sh` (a sourced library runs under its caller's options), naming the file and line.
 
 Beware bash 3.2: a `\"` inside a single-quoted jq program nested in `"$( )"` loses its backslash.
 Pass JSON strings with `jq --arg`.
