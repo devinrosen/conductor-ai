@@ -194,12 +194,9 @@ pub(super) fn tool_run_workflow(
 
     // Validate and parse pr number early, before any DB access.
     let pr_number: Option<i64> = if let Some(pr_str) = pr_arg {
-        if let Some(n) = crate::helpers::parse_pr_number(pr_str) {
-            Some(n)
-        } else {
-            return tool_err(format!(
-                "Invalid pr value '{pr_str}': expected a PR number (e.g. \"123\"), URL (e.g. \"https://github.com/owner/repo/pull/123\") or owner/repo#N"
-            ));
+        match crate::helpers::parse_pr_arg(pr_str) {
+            Ok(n) => Some(n),
+            Err(e) => return tool_err(e),
         }
     } else {
         None

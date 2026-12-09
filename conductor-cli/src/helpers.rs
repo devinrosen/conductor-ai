@@ -14,7 +14,7 @@ pub(crate) fn looks_like_ulid(s: &str) -> bool {
 
 /// A PR number from a bare number (`"123"`), a GitHub PR URL or `owner/repo#N`.
 /// The CLI's `--pr` and MCP's `pr` argument both parse through here.
-pub(crate) fn parse_pr_number(s: &str) -> Option<i64> {
+fn parse_pr_number(s: &str) -> Option<i64> {
     s.trim()
         .parse::<i64>()
         .ok()
@@ -24,6 +24,16 @@ pub(crate) fn parse_pr_number(s: &str) -> Option<i64> {
                 .ok()
                 .and_then(|p| i64::try_from(p.number).ok())
         })
+}
+
+/// `parse_pr_number` with the one error message both surfaces show for a bad value.
+pub(crate) fn parse_pr_arg(s: &str) -> Result<i64, String> {
+    parse_pr_number(s).ok_or_else(|| {
+        format!(
+            "Invalid PR value '{s}': expected a PR number (e.g. \"123\"), \
+             URL (e.g. \"https://github.com/owner/repo/pull/123\") or owner/repo#N"
+        )
+    })
 }
 
 /// The registered worktree of PR `pr_number` in `repo`: the PR's head branch
@@ -272,8 +282,23 @@ pub(crate) fn sync_repo(
 #[cfg(test)]
 mod tests {
     use super::{
-        join_prompt_writer, read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
+        join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
     };
+
+    #[test]
+    fn parse_pr_arg_accepts_number_url_and_owner_repo_ref() {
+        assert_eq!(parse_pr_arg("123"), Ok(123));
+        assert_eq!(parse_pr_arg(" 123 "), Ok(123));
+        assert_eq!(parse_pr_arg("https://github.com/owner/repo/pull/77"), Ok(77));
+        assert_eq!(parse_pr_arg("owner/repo#45"), Ok(45));
+    }
+
+    #[test]
+    fn parse_pr_arg_rejects_invalid_value_with_one_message() {
+        let err = parse_pr_arg("abc").unwrap_err();
+        assert!(err.contains("'abc'"), "{err}");
+        assert!(err.contains("owner/repo#N"), "{err}");
+    }
 
     #[cfg(unix)]
     #[test]
