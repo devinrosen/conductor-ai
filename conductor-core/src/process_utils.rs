@@ -126,6 +126,67 @@ pub fn pid_was_recycled(_pid: u32, _recorded_started_at: &str) -> bool {
     false
 }
 
+/// Reads a `struct timeval` sysctl by name. `None` on any error, a short read or a
+/// zero time (the kernel reports `kern.waketime` as zero when the machine has never
+/// slept).
+#[cfg(target_os = "macos")]
+fn sysctl_timeval(name: &std::ffi::CStr) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, SystemTime};
+
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut size: libc::size_t = std::mem::size_of::<libc::timeval>();
+    // SAFETY: `tv` is a valid, writable `timeval` and `size` holds its exact size;
+    // the kernel writes at most `size` bytes and reports how many it wrote.
+    let ret = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut tv as *mut libc::timeval as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 {
+        tracing::warn!(
+            sysctl = %name.to_string_lossy(),
+            error = %std::io::Error::last_os_error(),
+            "sysctlbyname failed; the wake-time lease guard (#3551) may be disabled"
+        );
+        return None;
+    }
+    if size != std::mem::size_of::<libc::timeval>() || tv.tv_sec <= 0 {
+        tracing::warn!(
+            sysctl = %name.to_string_lossy(),
+            size,
+            tv_sec = tv.tv_sec,
+            "sysctl returned an unusable timeval; the wake-time lease guard (#3551) may be disabled"
+        );
+        return None;
+    }
+    let nanos = (tv.tv_usec.max(0) as u32).saturating_mul(1_000);
+    Some(SystemTime::UNIX_EPOCH + Duration::new(tv.tv_sec as u64, nanos))
+}
+
+/// How long the machine has been awake since it last woke from sleep (or since boot
+/// when it has never slept), from the kernel's `kern.waketime` / `kern.boottime`.
+///
+/// Lease readers use it to tell a lease that went stale because the machine slept
+/// from one whose engine died (#3551). `None` when the time is unavailable.
+#[cfg(target_os = "macos")]
+pub fn awake_for() -> Option<std::time::Duration> {
+    let since = sysctl_timeval(c"kern.waketime").or_else(|| sysctl_timeval(c"kern.boottime"))?;
+    std::time::SystemTime::now().duration_since(since).ok()
+}
+
+/// Always `None` on non-macOS platforms: they expose no last-wake time.
+#[cfg(not(target_os = "macos"))]
+pub fn awake_for() -> Option<std::time::Duration> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -142,6 +203,18 @@ mod tests {
         let ts = super::process_started_at_rfc3339(own).expect("start time unavailable");
         assert!(chrono::DateTime::parse_from_rfc3339(&ts).is_ok());
         assert!(!super::pid_was_recycled(own, &ts));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn awake_for_is_within_time_since_boot() {
+        let awake = super::awake_for().expect("awake time unavailable");
+        let boot = super::sysctl_timeval(c"kern.boottime").expect("boot time unavailable");
+        let since_boot = std::time::SystemTime::now()
+            .duration_since(boot)
+            .expect("boot time is in the past");
+        // Allow a second of slack between the two clock reads.
+        assert!(awake <= since_boot + std::time::Duration::from_secs(1));
     }
 
     #[test]

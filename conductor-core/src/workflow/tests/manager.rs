@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::agent::AgentManager;
+use crate::workflow::manager::lease::test_support::{
+    get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
+};
 use rusqlite::{named_params, Connection};
 use std::collections::HashMap;
 
@@ -3841,15 +3844,6 @@ fn insert_orphaned_root_run(
     id
 }
 
-fn get_run_status(conn: &Connection, run_id: &str) -> String {
-    conn.query_row(
-        "SELECT status FROM workflow_runs WHERE id = :id",
-        named_params! { ":id": run_id },
-        |r| r.get("status"),
-    )
-    .unwrap()
-}
-
 fn get_step_status(conn: &Connection, step_id: &str) -> String {
     conn.query_row(
         "SELECT status FROM workflow_run_steps WHERE id = :id",
@@ -4144,14 +4138,6 @@ fn test_step_error_persisted_on_schema_validation_failure() {
 // ────────────────────────────────────────────────────────────────────────────
 // claim_stuck_workflows
 // ────────────────────────────────────────────────────────────────────────────
-
-fn set_lease(conn: &Connection, run_id: &str, lease_expr: &str) {
-    conn.execute(
-        &format!("UPDATE workflow_runs SET lease_until = {lease_expr} WHERE id = :id"),
-        named_params! { ":id": run_id },
-    )
-    .unwrap();
-}
 
 /// #3435: a live engine's unexpired lease keeps a between-steps run from being claimed.
 #[test]
@@ -5029,4 +5015,202 @@ fn test_reap_finalization_orphan_mid_body_flagged_for_resume() {
         status, "needs_resume",
         "orphaned mid-body run must land in needs_resume, not completed (got: {status})"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #3551: lease readers right after a wake from sleep
+//
+// The machine slept ~600s and just woke. A live engine's lease, last renewed 600s
+// ago with its 30s TTL, looks expired until the engine's refresh thread runs. Each
+// lease reader must leave such a run alone while the machine has been awake for
+// less than the confirmation window, and still act on it once the machine has been
+// awake longer (the engine really is gone).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_reap_orphaned_workflow_runs_defers_stale_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::reap_orphaned_workflow_runs_gated;
+
+    let conn = setup_db();
+    let run_id = "run-woke-gate";
+    let step_id = insert_waiting_run_with_gate(
+        &conn,
+        run_id,
+        "failed",
+        Some("1s"),
+        Some("2020-01-01T00:00:00Z"),
+    );
+    set_lease(&conn, run_id, SLEPT_LEASE);
+
+    let reaped = reap_orphaned_workflow_runs_gated(&conn, just_woke()).unwrap();
+    assert_eq!(
+        reaped, 0,
+        "a lease stale only from sleep must not be reaped"
+    );
+    assert_eq!(get_run_status(&conn, run_id), "waiting");
+    assert_eq!(get_step_status(&conn, &step_id), "waiting");
+
+    let reaped = reap_orphaned_workflow_runs_gated(&conn, long_awake()).unwrap();
+    assert_eq!(reaped, 1, "once awake past the window the run is orphaned");
+    assert_eq!(get_run_status(&conn, run_id), "cancelled");
+}
+
+#[test]
+fn test_claim_stuck_workflows_defers_stale_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::{
+        claim_stuck_workflows_gated, detect_stuck_workflow_run_ids_gated,
+    };
+
+    let conn = setup_db();
+    insert_running_root_run(&conn, "woke-stuck");
+    set_lease(&conn, "woke-stuck", SLEPT_LEASE);
+
+    assert!(detect_stuck_workflow_run_ids_gated(&conn, 60, just_woke())
+        .unwrap()
+        .is_empty());
+    let claimed =
+        claim_stuck_workflows_gated(&conn, &Config::default(), None, just_woke()).unwrap();
+    assert!(claimed.is_empty(), "a live run must not be claimed on wake");
+    assert_eq!(get_run_status(&conn, "woke-stuck"), "running");
+
+    let claimed =
+        claim_stuck_workflows_gated(&conn, &Config::default(), None, long_awake()).unwrap();
+    assert_eq!(claimed, vec!["woke-stuck".to_string()]);
+    assert_eq!(get_run_status(&conn, "woke-stuck"), "failed");
+}
+
+#[test]
+fn test_claim_expired_lease_runs_defers_stale_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::claim_expired_lease_runs_gated;
+
+    let conn = setup_db();
+    insert_running_root_run(&conn, "woke-expired");
+    set_lease(&conn, "woke-expired", SLEPT_LEASE);
+
+    // No CAS flip, so claim_and_resume_expired_leases neither terminates the live
+    // run's subprocesses nor resumes a duplicate.
+    let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), just_woke()).unwrap();
+    assert!(claimed.is_empty(), "a live run must not be claimed on wake");
+    assert_eq!(get_run_status(&conn, "woke-expired"), "running");
+
+    let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), long_awake()).unwrap();
+    let ids: Vec<&str> = claimed.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(ids, vec!["woke-expired"]);
+    assert_eq!(get_run_status(&conn, "woke-expired"), "failed");
+}
+
+#[test]
+fn test_claim_expired_lease_runs_claims_null_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::claim_expired_lease_runs_gated;
+
+    let conn = setup_db();
+    insert_running_root_run(&conn, "never-leased");
+
+    let claimed = claim_expired_lease_runs_gated(&conn, &Config::default(), just_woke()).unwrap();
+    assert_eq!(
+        claimed.len(),
+        1,
+        "a run that never held a lease stays eligible"
+    );
+}
+
+#[test]
+fn test_reap_finalization_defers_stale_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    insert_root_run_with_actor_step(
+        &conn,
+        "woke-final",
+        "step-impl",
+        "completed",
+        "2020-01-01T00:00:00Z",
+    );
+    set_lease(&conn, "woke-final", SLEPT_LEASE);
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
+    assert_eq!(
+        reaped, 0,
+        "a lease stale only from sleep must not be flagged"
+    );
+    assert_eq!(get_run_status(&conn, "woke-final"), "running");
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 1);
+    assert_eq!(get_run_status(&conn, "woke-final"), "needs_resume");
+}
+
+#[test]
+fn test_reap_finalization_skips_run_with_fresh_lease() {
+    use crate::workflow::manager::recovery::reap_finalization_stuck_workflow_runs_gated;
+
+    let conn = setup_db();
+    insert_root_run_with_actor_step(
+        &conn,
+        "live-final",
+        "step-impl",
+        "completed",
+        "2020-01-01T00:00:00Z",
+    );
+    set_lease(&conn, "live-final", "datetime('now', '+30 seconds')");
+
+    let reaped = reap_finalization_stuck_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped, 0, "a live engine between steps holds a fresh lease");
+    assert_eq!(get_run_status(&conn, "live-final"), "running");
+}
+
+#[test]
+fn test_reap_stale_defers_stale_lease_right_after_wake() {
+    use crate::workflow::manager::recovery::reap_stale_workflow_runs_gated;
+
+    let conn = setup_db();
+    insert_running_root_run_with_label(&conn, "woke-stale", "deploy", None);
+    let agent_mgr = AgentManager::new(&conn);
+    let child = agent_mgr.create_run(None, "step prompt", None).unwrap();
+    // No subprocess pid recorded: the pid check can't protect this run.
+    conn.execute(
+        "INSERT INTO workflow_run_steps \
+         (id, workflow_run_id, step_name, role, position, status, iteration, \
+          started_at, child_run_id) \
+         VALUES ('s-woke', 'woke-stale', 'step-a', 'actor', 0, 'running', 0, \
+                 '2020-01-01T00:00:00Z', :child_run_id)",
+        named_params! { ":child_run_id": child.id },
+    )
+    .unwrap();
+    set_lease(&conn, "woke-stale", SLEPT_LEASE);
+
+    let reaped = reap_stale_workflow_runs_gated(&conn, 60, just_woke()).unwrap();
+    assert!(
+        reaped.is_empty(),
+        "a lease stale only from sleep must not be reaped"
+    );
+    assert_eq!(get_run_status(&conn, "woke-stale"), "running");
+
+    let reaped = reap_stale_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(get_run_status(&conn, "woke-stale"), "failed");
+}
+
+#[test]
+fn test_reap_stale_skips_run_with_fresh_lease() {
+    use crate::workflow::manager::recovery::reap_stale_workflow_runs_gated;
+
+    let conn = setup_db();
+    insert_running_root_run_with_label(&conn, "live-stale", "deploy", None);
+    conn.execute(
+        "INSERT INTO workflow_run_steps \
+         (id, workflow_run_id, step_name, role, position, status, iteration, started_at) \
+         VALUES ('s-live', 'live-stale', 'step-a', 'actor', 0, 'running', 0, \
+                 '2020-01-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    set_lease(&conn, "live-stale", "datetime('now', '+30 seconds')");
+
+    let reaped = reap_stale_workflow_runs_gated(&conn, 60, long_awake()).unwrap();
+    assert!(
+        reaped.is_empty(),
+        "a run whose engine holds its lease is alive"
+    );
+    assert_eq!(get_run_status(&conn, "live-stale"), "running");
 }

@@ -49,6 +49,7 @@ use super::failure_chain::{
     chain_or_empty, failed_call_step_chain, format_failure_cause, is_workflow_call_step,
 };
 use super::helpers::waiting_gate_step_row_mapper;
+use super::lease::{engine_lease_ttl_secs, lease_confirm_window};
 use super::queries::{get_workflow_run, get_workflow_steps};
 
 /// How often the wait loop re-checks the run.
@@ -118,26 +119,12 @@ pub struct WaitOptions {
     pub through_gates: bool,
 }
 
-/// The engine's lease TTL in seconds. Conductor runs every workflow with
-/// `WorkflowExecConfig::default()`, so this is the TTL actually in use; keep the
-/// derived lease renewal time in [`run_tree_liveness`] in step with it.
-fn engine_lease_ttl_secs() -> i64 {
-    runkon_flow::types::WorkflowExecConfig::default()
-        .lease_ttl_secs
-        .max(1)
-}
-
-/// The engine's lease refresh interval. See [`engine_lease_ttl_secs`].
-fn engine_lease_refresh_interval() -> Duration {
-    runkon_flow::types::WorkflowExecConfig::default().lease_refresh_interval
-}
-
 impl Default for WaitOptions {
     fn default() -> Self {
         Self {
             timeout: None,
             stall_after: Duration::from_secs(engine_lease_ttl_secs() as u64 * 2),
-            stall_confirm: engine_lease_refresh_interval() * 2 + Duration::from_secs(5),
+            stall_confirm: lease_confirm_window(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             progress_interval: DEFAULT_PROGRESS_INTERVAL,
             through_gates: false,
@@ -901,6 +888,7 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lease::engine_lease_refresh_interval;
     use super::*;
 
     fn setup() -> Connection {
