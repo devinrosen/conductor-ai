@@ -231,28 +231,11 @@ pub(super) fn tool_run_workflow(
     // Resolve ticket_id from inputs if provided, the same way the run itself does
     // (#3711): a ticket ULID, an issue number, `#N` or another source ID of this repo.
     // Failing here gives the tool caller the error before anything is launched.
-    let resolved_ticket_id: Option<String> = match inputs
-        .get("ticket_id")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw_tid) => {
-            use conductor_core::error::ConductorError;
-            use conductor_core::tickets::TicketSyncer;
-            match TicketSyncer::new(conn).resolve_in_repo(&repo, raw_tid) {
-                Ok(t) => Some(t.id),
-                Err(e) if !matches!(e, ConductorError::InvalidInput(_)) => return tool_err(e),
-                Err(_) => {
-                    return tool_err(format!(
-                        "ticket_id '{raw_tid}' names no ticket in {repo_slug}; run \
-                         conductor_sync_tickets (CLI `conductor tickets sync {repo_slug}`) \
-                         or link the worktree to the ticket"
-                    ))
-                }
-            }
-        }
-        None => None,
-    };
+    let resolved_ticket_id: Option<String> =
+        match conductor_core::workflow::resolve_ticket_input(conn, Some(&repo), &inputs, false) {
+            Ok(t) => t.map(|t| t.id),
+            Err(e) => return tool_err(e),
+        };
 
     // Resolve worktree: either from `worktree` slug or from `pr` number/URL
     let (worktree_id, working_dir, target_label) = if let Some(pr_number) = pr_number {

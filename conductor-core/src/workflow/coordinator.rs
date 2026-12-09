@@ -254,21 +254,11 @@ fn inject_ticket_variables(
     set_input(merged_inputs, "ticket_raw_json", ticket.raw_json.clone());
 }
 
-/// Where a run's ticket came from (#3711).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunTicketSource {
-    /// The launcher passed it (`WorkflowExecStandalone::ticket_id`).
-    Caller,
-    /// The worktree's linked ticket.
-    WorktreeLink,
-    /// The run's `ticket_id` input, resolved in the worktree's repo.
-    Input,
-}
-
-/// The ticket a run is about and where it came from.
+/// The ticket a run is about (#3711).
 struct RunTicket {
     ticket: crate::tickets::Ticket,
-    source: RunTicketSource,
+    /// Resolved from the run's `ticket_id` input, not from the caller or the worktree link.
+    from_input: bool,
 }
 
 /// The error for a `ticket_id` input that names no known ticket.
@@ -303,15 +293,32 @@ fn resolve_run_ticket(
     if let Some(tid) = caller {
         return Ok(Some(RunTicket {
             ticket: syncer.get_by_id(tid)?,
-            source: RunTicketSource::Caller,
+            from_input: false,
         }));
     }
     if let Some(tid) = wt.and_then(|w| w.ticket_id.as_deref()) {
         return Ok(Some(RunTicket {
             ticket: syncer.get_by_id(tid)?,
-            source: RunTicketSource::WorktreeLink,
+            from_input: false,
         }));
     }
+    Ok(resolve_ticket_input(conn, repo, inputs, lenient)?.map(|ticket| RunTicket {
+        ticket,
+        from_input: true,
+    }))
+}
+
+/// Resolve a non-empty `ticket_id` input in `repo` (a ticket ULID, an issue number, `#N`
+/// or another source ID such as a Jira key). `Ok(None)` when the input is absent or
+/// empty, or, if `lenient` (a dry run or smoke), names no ticket: it stays a plain
+/// input. Otherwise an input that names no ticket is an error. Shared by the run
+/// itself and the MCP launcher, so the trim and the message live in one place.
+pub fn resolve_ticket_input(
+    conn: &Connection,
+    repo: Option<&crate::repo::Repo>,
+    inputs: &HashMap<String, String>,
+    lenient: bool,
+) -> Result<Option<crate::tickets::Ticket>> {
     let Some(spec) = inputs
         .get("ticket_id")
         .map(|s| s.trim())
@@ -319,16 +326,13 @@ fn resolve_run_ticket(
     else {
         return Ok(None);
     };
+    let syncer = crate::tickets::TicketSyncer::new(conn);
     let found = match repo {
         Some(r) => syncer.resolve_in_repo(r, spec),
         None => syncer.get_by_id(spec),
     };
     match found {
-        Ok(ticket) => Ok(Some(RunTicket {
-            ticket,
-            source: RunTicketSource::Input,
-        })),
-        // A dry run or smoke may carry a placeholder `ticket_id`: it stays a plain input.
+        Ok(ticket) => Ok(Some(ticket)),
         Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) if lenient => {
             Ok(None)
         }
@@ -1282,7 +1286,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             // child runs it is passed to) see the same value either way. An input
             // naming a different ticket than the caller's or the link is left as is.
             if let Some(v) = merged_inputs.get_mut("ticket_id") {
-                if rt.source == RunTicketSource::Input || input_names_ticket(v, &rt.ticket) {
+                if rt.from_input || input_names_ticket(v, &rt.ticket) {
                     *v = rt.ticket.id.clone();
                 }
             }
