@@ -19,6 +19,12 @@ workflow review-pr {
     // The decisions the user made at ticket-to-pr's plan gate (push-and-pr's
     // plan_decisions export). Empty falls back to the PR body's ## Decisions section (#3484).
     plan_decisions default = ""
+    // Reviewer step names, comma-separated (e.g. "review-performance"): iterate-pr's and
+    // quick-fix-pr's pushback-only re-review passes the disputed reviewers (#3720). When the
+    // latest conductor review is on HEAD and can be carried, only these (plus any reviewer
+    // still blocking in it) run and the others are carried from it; otherwise, and when
+    // empty, every reviewer runs.
+    only_reviewers default = ""
   }
 
   // Resolve the PR's base branch once at workflow start. Exposes it to all
@@ -101,13 +107,33 @@ workflow review-pr {
     }
   }
 
+  // Which reviewers run (#3720). Without only_reviewers, or when the latest conductor review
+  // can't be carried (dismissed, untrusted, not on HEAD, unreadable or incomplete), the full
+  // review below runs as before. Otherwise it sets `subset`, run_*/skip_* per reviewer and
+  // skip_hooks, and exports carried_reviewers for the aggregator and selected_reviewers for
+  // hook-reviewers. Keep REVIEWERS in step with the two reviewer blocks below. Never name it
+  // review-*, and keep the name: the aggregator reads the last select-reviewers entry.
+  script select-reviewers {
+    run = ".conductor/scripts/select-reviewers.sh"
+    env = {
+      ONLY_REVIEWERS      = "{{only_reviewers}}"
+      PR_NUMBER           = "{{pr_number}}"
+      TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
+      CARRY               = "true"
+      PRIOR_CONTEXTS      = "{{prior_contexts}}"
+      REVIEWERS           = "review-architecture review-dry-abstraction review-security:detect-file-types.has_security_changes review-performance:detect-file-types.has_code_changes review-error-handling:detect-file-types.has_code_changes review-test-coverage:detect-file-types.has_code_changes review-workflow-semantics:detect-workflow-changes.has_workflow_changes validate-workflows:detect-workflow-changes.has_workflow_changes"
+    }
+  }
+
   // Deterministic validation of workflows and templates (#3290): an unknown
   // gate type, agent, schema or script fails here even if every LLM reviewer
   // misses it (#3281). Its reviewer-shaped output blocks through the aggregator.
   if detect-workflow-changes.has_workflow_changes {
-    script validate-workflows {
-      run = ".conductor/scripts/validate-workflows.sh"
-      env = { BASE_BRANCH = "{{base_branch}}" }
+    unless select-reviewers.skip_validate_workflows {
+      script validate-workflows {
+        run = ".conductor/scripts/validate-workflows.sh"
+        env = { BASE_BRANCH = "{{base_branch}}" }
+      }
     }
   }
 
@@ -125,19 +151,43 @@ workflow review-pr {
     }
   }
 
-  parallel {
-    output    = "review-findings"
-    with      = ["review-diff-scope", "off-diff-findings", "repo-context"]
-    fail_fast = false
-    call review-architecture       { retries = 1 }
-    call review-dry-abstraction    { retries = 1 }
-    // Security also reviews CI workflow changes (#3335). Conditions have no OR,
-    // so detect-file-types emits has_security_changes for code or CI files.
-    call review-security           { retries = 1  if = "detect-file-types.has_security_changes" }
-    call review-performance        { retries = 1  if = "detect-file-types.has_code_changes" }
-    call review-error-handling     { retries = 1  if = "detect-file-types.has_code_changes" }
-    call review-test-coverage      { retries = 1  if = "detect-file-types.has_code_changes" }
-    call review-workflow-semantics { retries = 1  if = "detect-workflow-changes.has_workflow_changes" }
+  // The full review: every reviewer whose detect condition holds.
+  unless select-reviewers.subset {
+    parallel {
+      output    = "review-findings"
+      with      = ["review-diff-scope", "off-diff-findings", "repo-context"]
+      fail_fast = false
+      call review-architecture       { retries = 1 }
+      call review-dry-abstraction    { retries = 1 }
+      // Security also reviews CI workflow changes (#3335). Conditions have no OR,
+      // so detect-file-types emits has_security_changes for code or CI files.
+      call review-security           { retries = 1  if = "detect-file-types.has_security_changes" }
+      call review-performance        { retries = 1  if = "detect-file-types.has_code_changes" }
+      call review-error-handling     { retries = 1  if = "detect-file-types.has_code_changes" }
+      call review-test-coverage      { retries = 1  if = "detect-file-types.has_code_changes" }
+      call review-workflow-semantics { retries = 1  if = "detect-workflow-changes.has_workflow_changes" }
+    }
+  }
+
+  // The disputed-only re-review (#3720): only the selected reviewers run; the aggregator
+  // carries the others from the disputed review. A separate block, not run_* conditions on the
+  // calls above, because a condition can't combine markers and a dry run skips scripts (no
+  // markers), so the full block, and every smoke, stays as it was. Only one block runs, and a
+  // branch not taken claims no resume occurrence slot (docs/workflow/language.md, Resume), so
+  // the repeated step names never both run or collide. Keep the calls in step with the full block.
+  if select-reviewers.subset {
+    parallel {
+      output    = "review-findings"
+      with      = ["review-diff-scope", "off-diff-findings", "repo-context"]
+      fail_fast = false
+      call review-architecture       { retries = 1  if = "select-reviewers.run_review_architecture" }
+      call review-dry-abstraction    { retries = 1  if = "select-reviewers.run_review_dry_abstraction" }
+      call review-security           { retries = 1  if = "select-reviewers.run_review_security" }
+      call review-performance        { retries = 1  if = "select-reviewers.run_review_performance" }
+      call review-error-handling     { retries = 1  if = "select-reviewers.run_review_error_handling" }
+      call review-test-coverage      { retries = 1  if = "select-reviewers.run_review_test_coverage" }
+      call review-workflow-semantics { retries = 1  if = "select-reviewers.run_review_workflow_semantics" }
+    }
   }
 
   // Extension point: a repo's hook-reviewers workflow adds reviewers to the swarm
@@ -145,14 +195,20 @@ workflow review-pr {
   // The aggregator finds a hook's reviewers by their review-* step names. A hook
   // declares these inputs (default "") since a child doesn't see this workflow's
   // variables; previous_round and user_decisions feed the shared review-diff-scope prompt.
-  call workflow hook-reviewers {
-    optional = true
-    inputs {
-      base_branch    = "{{base_branch}}"
-      scope          = "{{scope}}"
-      since          = "{{since}}"
-      previous_round = "{{previous_round}}"
-      user_decisions = "{{user_decisions}}"
+  // only_reviewers is select-reviewers' selection in a disputed-only re-review ("" otherwise):
+  // a hook runs only those of its reviewers (select-reviewers.sh in hook mode), and is
+  // skipped when none of its reviewers can be selected (#3720).
+  unless select-reviewers.skip_hooks {
+    call workflow hook-reviewers {
+      optional = true
+      inputs {
+        base_branch    = "{{base_branch}}"
+        scope          = "{{scope}}"
+        since          = "{{since}}"
+        previous_round = "{{previous_round}}"
+        user_decisions = "{{user_decisions}}"
+        only_reviewers = "{{selected_reviewers}}"
+      }
     }
   }
 

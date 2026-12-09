@@ -679,4 +679,31 @@ body=$(last_body)
 case "$body" in *"- **warning** conflicts with base"*) ;; *) fail "file-less finding rendered with a location: $body" ;; esac
 case "$body" in *"\`src/a.txt:1\` — m2 (also raised by Security)"*) ;; *) fail "also_raised_by not named: $body" ;; esac
 
+case_begin "carried reviewers are marked in the body; the payload keeps the plain reviewed_by (#3720)"
+new_case
+run_submit PRIOR_OUTPUT='{"overall_approved":true,"reviewed_by":"Performance, Architecture, DRY Abstraction","summary":"s",
+  "carried_reviewers":["Architecture","DRY Abstraction"],"carried_from":{"review_id":"55","head":"abcdef1234567890"},
+  "blocking_findings":[],"off_diff_findings":[]}'
+assert_exit 0
+body=$(last_body)
+case "$body" in *"**Reviewed by:** Performance, Architecture (carried), DRY Abstraction (carried)"*) ;; *) fail "carried reviewers not marked: $body" ;; esac
+case "$body" in *"**Carried from the previous review** (abcdef12, same commit, not re-run): Architecture, DRY Abstraction"*) ;; *) fail "no carried line: $body" ;; esac
+assert_eq '"Performance, Architecture, DRY Abstraction"' "$(payload_of "$body" | jq '.reviewed_by')" "payload reviewed_by"
+
+case_begin "no carried reviewers: the reviewed-by line is unchanged and there is no carried line"
+new_case
+run_submit PRIOR_OUTPUT="$CLEAN"
+assert_exit 0
+body=$(last_body)
+case "$body" in *"**Reviewed by:** Architecture, DRY Abstraction"*) ;; *) fail "reviewed-by line changed: $body" ;; esac
+case "$body" in *"(carried)"*|*"Carried from the previous review"*) fail "carried marking without carried reviewers: $body" ;; esac
+
+case_begin "dry run prints the carried reviewers"
+new_case
+run_submit DRY_RUN=true PRIOR_OUTPUT='{"overall_approved":true,"reviewed_by":"Performance, Architecture","summary":"s",
+  "carried_reviewers":["Architecture"],"blocking_findings":[],"off_diff_findings":[]}'
+assert_exit 0
+assert_stdout_contains 'carried_reviewers:'
+assert_stdout_contains '["Architecture"]'
+
 finish
