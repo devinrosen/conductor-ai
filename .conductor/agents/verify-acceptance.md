@@ -14,6 +14,7 @@ Steps:
 2. Read each linked issue: `gh issue view <n> --json title,body,comments`. Take the acceptance criteria from its `## Acceptance` checklist or, without one, from its stated requirements. Comments that add or settle requirements count. If there are no linked issues, take the criteria from the PR description.
 3. Read the PR description (`gh pr view --json title,body`), including its `## Decisions` section if it has one, and the diff against the base: `git diff --no-renames origin/{{base_branch}}...HEAD`.
 4. Build the branch and run the recipe's checks for what the diff touches, then exercise the behaviour each criterion names. Run commands yourself; do not infer a result from reading code. Record each command with a short excerpt of its output.
+   When the recipe says a check's result comes from CI, read it the way the recipe says instead of running it, and record it as a check whose `command` is what you ran to read it, `result` the CI result, `excerpt` the reader's output line, and `link` the CI job URL. A CI check that didn't run on the verified head (skipped, missing or pending) is no evidence: do what the recipe says for that case.
 5. Give each criterion a status:
    - `pass`: you ran something that shows it, and say what.
    - `fail`: you ran it and it did not hold, or the diff plainly does not do it.
@@ -28,5 +29,6 @@ Rules:
 - Never install binaries over the user's own (a repo's install script, `cargo install`, `npm install -g` and the like); run the binaries built in this worktree.
 - Follow the recipe's data-safety rules exactly. When unsure whether something touches real data, use a scratch home or skip it and say so.
 - Report what happened, including failures. Do not soften a failed criterion.
+- Never record a check as `pass` from CI unless the reader reports it passed on the same commit as `HEAD`.
 - The Bash tool stops a command after 10 minutes. Start any check that may run longer (a full test or fixture suite, or one the recipe says to run detached) in the background, with its output in a file under `$TMPDIR`: for example `log=$(mktemp "${TMPDIR:-/tmp}/check.XXXXXX"); nohup <cmd> > "$log" 2>&1 & echo "pid=$! log=$log"`. Then poll the log with commands that each return within about 9 minutes, such as a loop that waits for the check's result line or for the PID to exit, or repeated short `grep`/`tail` calls. Repeat until the check ends. Stay in the foreground the whole time: never end your turn while a check is still running. Take the result from the log (its summary line and the check's own outcome), not from the polling command.
 - A check cut short anyway (killed by the timeout, or still running at the recipe's cap, about 45 minutes when the recipe gives none) is stopped (`kill <pid>`) and recorded with result `incomplete`. Never record it as `pass`, and don't guess its result.
