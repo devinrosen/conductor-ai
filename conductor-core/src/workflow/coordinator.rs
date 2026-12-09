@@ -819,7 +819,7 @@ fn build_rk_engine_components(
     runtime_override: Option<String>,
     fresh_children: super::runkon_bridge::FreshChildren,
     smoke: Option<&super::SmokeStop>,
-    follower: Option<Arc<crate::pipeline::PinFollower>>,
+    follower: Arc<crate::pipeline::PinFollower>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
         super::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(Arc::clone(
@@ -845,7 +845,7 @@ fn build_rk_engine_components(
         )
         .with_fresh_children(fresh_children)
         .with_smoke(smoke.cloned())
-        .with_pin_follower(follower),
+        .with_pin_follower(Some(follower)),
     );
     RkEngineComponents {
         persistence,
@@ -887,13 +887,13 @@ fn new_pin_follower(
 }
 
 /// The run context of a start or resume: the pipeline's fallback roots, plus the run's
-/// pin follower when it has one.
+/// pin follower.
 fn build_run_context(
     pipeline: &crate::pipeline::RunPipeline,
-    follower: Option<Arc<crate::pipeline::PinFollower>>,
+    follower: Arc<crate::pipeline::PinFollower>,
     ids: RunContextIds,
 ) -> Arc<dyn runkon_flow::traits::run_context::RunContext> {
-    let mut ctx = super::run_context::WorktreeRunContext::new(
+    let ctx = super::run_context::WorktreeRunContext::new(
         ids.working_dir,
         ids.repo_path,
         ids.worktree_id,
@@ -904,10 +904,8 @@ fn build_run_context(
         ids.parent_run_id,
         ids.shutdown,
     )
-    .with_fallback_roots(pipeline.fallback.clone());
-    if let Some(follower) = follower {
-        ctx = ctx.with_pin_follower(follower);
-    }
+    .with_fallback_roots(pipeline.fallback.clone())
+    .with_pin_follower(follower);
     Arc::new(ctx)
 }
 
@@ -922,7 +920,7 @@ fn make_schema_resolver(
     working_dir: String,
     repo_path: String,
     run_ctx: Arc<dyn runkon_flow::traits::run_context::RunContext>,
-    follower: Option<Arc<crate::pipeline::PinFollower>>,
+    follower: Arc<crate::pipeline::PinFollower>,
 ) -> Arc<
     dyn Fn(&str) -> runkon_flow::engine_error::Result<runkon_flow::output_schema::OutputSchema>
         + Send
@@ -939,13 +937,7 @@ fn make_schema_resolver(
             // #3663).
             run_ctx.fallback_roots(),
         )
-        .map_err(|e| {
-            let message = match &follower {
-                Some(follower) => follower.annotate_miss(e),
-                None => e.to_string(),
-            };
-            runkon_flow::engine_error::EngineError::Workflow(message)
-        })
+        .map_err(|e| runkon_flow::engine_error::EngineError::Workflow(follower.annotate_miss(e)))
     })
 }
 
@@ -1229,13 +1221,13 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     // Reuse the snapshot JSON already computed during setup to avoid a second serialization.
     let rk_def = deserialize_workflow_snapshot(&snapshot_json)?;
 
-    let follower = Some(new_pin_follower(
+    let follower = new_pin_follower(
         &pipeline,
         &params.working_dir,
         &params.repo_path,
         &db,
         &wf_run_id,
-    ));
+    );
     let RkEngineComponents {
         persistence,
         action_registry,
@@ -1909,13 +1901,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         crate::workflow::set_workflow_run_inputs(&guard, &wf_run.id, &resume_inputs)?;
     }
 
-    let follower = Some(new_pin_follower(
-        &pipeline,
-        &worktree_path,
-        &repo_path,
-        &db,
-        &wf_run.id,
-    ));
+    let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
         persistence,
         action_registry,

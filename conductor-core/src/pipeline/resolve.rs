@@ -437,6 +437,13 @@ impl PinFollower {
         &added.roots
     }
 
+    /// Drop the remembered pin failure: the pin it names no longer applies.
+    fn clear_failure(&self) {
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        self.set_error(None);
+        *failed = None;
+    }
+
     /// The roots of the base the run moved to, moving to the worktree's pin first when it
     /// names a base the run should follow. `None` while the run still uses the base it
     /// started with (or, without one, while nothing is pinned or the pin can't be adopted).
@@ -455,12 +462,8 @@ impl PinFollower {
         let version = match pin {
             Ok(Some(v)) => v,
             Ok(None) => {
-                if !has_base {
-                    // The pin is gone (or never was): an earlier failure no longer applies.
-                    let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
-                    self.set_error(None);
-                    *failed = None;
-                }
+                // The pin is gone (or never was): an earlier failure no longer applies.
+                self.clear_failure();
                 return self.roots();
             }
             Err(e) => {
@@ -478,6 +481,8 @@ impl PinFollower {
         };
         if let Some(cur) = &current {
             if !self.is_newer(&version, cur) {
+                // The pin reads fine and asks for nothing newer: an earlier failure is stale.
+                self.clear_failure();
                 return self.roots();
             }
         }
