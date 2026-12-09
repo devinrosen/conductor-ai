@@ -151,6 +151,58 @@ assert_exit 0
 tail -n 1 "$stub/edited" | grep -x "Closes #42" >/dev/null || fail "edited body does not end with Closes #42"
 grep -q "Plan summary text." "$stub/edited" || fail "edited body lost the plan summary"
 
+# no_ticket_warning_absent — neither stderr nor the context carries the no-ticket warning.
+no_ticket_warning_absent() {
+  case "$STDERR" in
+    *"no ticket linked"*) fail "stderr has the no-ticket warning: $STDERR" ;;
+  esac
+  assert_jq '(.context | contains("no ticket linked")) | not'
+}
+
+case_begin "a numeric TICKET_SOURCE_ID gives no no-ticket warning"
+new_case
+run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=42
+assert_exit 0
+no_ticket_warning_absent
+
+case_begin "an empty TICKET_SOURCE_ID (ticket-to-pr with no ticket) warns that the PR has no Closes line"
+new_case
+run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=
+assert_exit 0
+assert_marker pr_created
+assert_stderr_contains "no ticket linked: the PR has no Closes line"
+assert_context_contains "PR created at"
+assert_context_contains "warning: no ticket linked: the PR has no Closes line"
+has_call "pr edit" && fail "gh pr edit was called"
+
+case_begin "an unsubstituted TICKET_SOURCE_ID placeholder warns too"
+new_case
+run_pap "PRIOR_CONTEXTS=$CTX" 'TICKET_SOURCE_ID={{ticket_source_id}}'
+assert_exit 0
+assert_stderr_contains "no ticket linked: the PR has no Closes line"
+assert_context_contains "warning: no ticket linked: the PR has no Closes line"
+has_call "pr edit" && fail "gh pr edit was called"
+
+case_begin "an unset TICKET_SOURCE_ID (a workflow with no ticket) gives no warning"
+new_case
+unset TICKET_SOURCE_ID
+run_pap "PRIOR_CONTEXTS=$CTX"
+assert_exit 0
+no_ticket_warning_absent
+
+case_begin "a Jira-key TICKET_SOURCE_ID gives no no-ticket warning"
+new_case
+run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=PROJ-1
+assert_exit 0
+no_ticket_warning_absent
+
+case_begin "an existing PR with an empty TICKET_SOURCE_ID gives no warning"
+new_case
+touch "$stub/create.exists"
+run_pap "PRIOR_CONTEXTS=$CTX" TICKET_SOURCE_ID=
+assert_exit 0
+no_ticket_warning_absent
+
 case_begin "a body that already links the ticket is not edited"
 new_case
 CTX_LINK=$(contexts "$(entry plan x "$PLAN")" "$(entry implement 'Changed the builder. Closes #42')")

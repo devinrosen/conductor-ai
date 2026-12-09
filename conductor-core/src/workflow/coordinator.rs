@@ -254,6 +254,104 @@ fn inject_ticket_variables(
     set_input(merged_inputs, "ticket_raw_json", ticket.raw_json.clone());
 }
 
+/// The ticket a run is about (#3711).
+struct RunTicket {
+    ticket: crate::tickets::Ticket,
+    /// Resolved from the run's `ticket_id` input, not from the caller or the worktree link.
+    from_input: bool,
+}
+
+/// The error for a `ticket_id` input that names no known ticket.
+fn unknown_ticket_input_error(spec: &str, repo: Option<&crate::repo::Repo>) -> ConductorError {
+    match repo {
+        Some(r) => ConductorError::InvalidInput(format!(
+            "ticket_id '{spec}' names no ticket in {slug}; run `conductor tickets sync {slug}` \
+             (MCP conductor_sync_tickets) or link the worktree with --ticket",
+            slug = r.slug
+        )),
+        None => ConductorError::InvalidInput(format!(
+            "ticket_id '{spec}' names no ticket; run `conductor tickets sync` \
+             (MCP conductor_sync_tickets) or link the worktree with --ticket"
+        )),
+    }
+}
+
+/// Work out the ticket a run is about (#3711): the launcher's `caller` ticket ID, else
+/// the worktree's linked ticket, else a non-empty `ticket_id` input resolved in `repo`
+/// (a ticket ULID, an issue number, `#N` or another source ID such as a Jira key).
+/// An input that names no ticket is an error, so the run fails before it starts,
+/// unless `lenient` (a dry run or smoke), where it stays a plain input.
+fn resolve_run_ticket(
+    conn: &Connection,
+    caller: Option<&str>,
+    wt: Option<&crate::worktree::Worktree>,
+    repo: Option<&crate::repo::Repo>,
+    inputs: &HashMap<String, String>,
+    lenient: bool,
+) -> Result<Option<RunTicket>> {
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    if let Some(tid) = caller {
+        return Ok(Some(RunTicket {
+            ticket: syncer.get_by_id(tid)?,
+            from_input: false,
+        }));
+    }
+    if let Some(tid) = wt.and_then(|w| w.ticket_id.as_deref()) {
+        return Ok(Some(RunTicket {
+            ticket: syncer.get_by_id(tid)?,
+            from_input: false,
+        }));
+    }
+    Ok(
+        resolve_ticket_input(conn, repo, inputs, lenient)?.map(|ticket| RunTicket {
+            ticket,
+            from_input: true,
+        }),
+    )
+}
+
+/// Resolve a non-empty `ticket_id` input in `repo` (a ticket ULID, an issue number, `#N`
+/// or another source ID such as a Jira key). `Ok(None)` when the input is absent or
+/// empty, or, if `lenient` (a dry run or smoke), names no ticket: it stays a plain
+/// input. Otherwise an input that names no ticket is an error. Shared by the run
+/// itself and the MCP launcher, so the trim and the message live in one place.
+pub fn resolve_ticket_input(
+    conn: &Connection,
+    repo: Option<&crate::repo::Repo>,
+    inputs: &HashMap<String, String>,
+    lenient: bool,
+) -> Result<Option<crate::tickets::Ticket>> {
+    let Some(spec) = inputs
+        .get("ticket_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    let found = match repo {
+        Some(r) => syncer.resolve_in_repo(r, spec),
+        None => syncer.get_by_id(spec),
+    };
+    match found {
+        Ok(ticket) => Ok(Some(ticket)),
+        Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) if lenient => {
+            Ok(None)
+        }
+        Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) => {
+            Err(unknown_ticket_input_error(spec, repo))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the `ticket_id` input `value` names `ticket`: its ULID, or its source ID
+/// with an optional leading `#`.
+fn input_names_ticket(value: &str, ticket: &crate::tickets::Ticket) -> bool {
+    let v = value.trim();
+    v == ticket.id || v.trim_start_matches('#') == ticket.source_id
+}
+
 fn inject_repo_variables(repo: &crate::repo::Repo, merged_inputs: &mut HashMap<String, String>) {
     set_input(merged_inputs, "repo_id", repo.id.clone());
     set_input(merged_inputs, "repo_path", repo.local_path.clone());
@@ -1011,6 +1109,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         effective_repo_id_owned,
         snapshot_json,
         repo_owner,
+        run_ticket_id,
     ) = {
         let guard = lock_shared(&shared_conn)?;
         let conn: &Connection = &guard;
@@ -1047,33 +1146,43 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             }
         }
 
-        // Derive repo_id from worktree when not explicitly provided.
-        // Cache the fetched Worktree to avoid a second DB lookup during variable injection below.
-        let mut fetched_worktree: Option<crate::worktree::Worktree> = None;
-        let derived_repo_id = match (&params.repo_id, &params.worktree_id) {
-            (None, Some(wt_id)) => {
-                match crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id) {
-                    Ok(wt) => {
-                        let repo_id = wt.repo_id.clone();
-                        fetched_worktree = Some(wt);
-                        Some(repo_id)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to look up worktree '{wt_id}' for repo_id derivation: {e}"
-                        );
-                        None
-                    }
-                }
+        // The worktree and repo the run targets, fetched once and reused for the
+        // ticket resolution and variable injection below. repo_id is derived from
+        // the worktree when not explicitly provided.
+        let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
+            Some(wt_id) => {
+                Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?)
             }
-            _ => None,
+            None => None,
         };
-        let effective_repo_id: Option<String> = params.repo_id.clone().or(derived_repo_id);
+        let effective_repo_id: Option<String> = params
+            .repo_id
+            .clone()
+            .or_else(|| fetched_worktree.as_ref().map(|wt| wt.repo_id.clone()));
+        let fetched_repo = match effective_repo_id {
+            Some(ref rid) => Some(crate::repo::RepoManager::new(conn, config).get_by_id(rid)?),
+            None => None,
+        };
+
+        // The run's ticket (#3711): the caller's, else the worktree's linked one,
+        // else the `ticket_id` input. Before admission and before any row exists,
+        // so an unknown ticket fails the run at start with nothing left behind.
+        let run_ticket = resolve_run_ticket(
+            conn,
+            params.ticket_id.as_deref(),
+            fetched_worktree.as_ref(),
+            fetched_repo.as_ref(),
+            &defaulted_inputs,
+            params.exec_config.dry_run || params.smoke.is_some(),
+        )?;
+        let run_ticket_id: Option<String> = run_ticket.as_ref().map(|rt| rt.ticket.id.clone());
 
         // Usage admission (#3491): before any row exists, so a refusal leaves
         // nothing behind. Top-level, non-smoke, non-dry runs only.
+        let top_level_real_run =
+            params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run;
         let usage_decision: Option<crate::usage::admission::AdmissionDecision> =
-            if params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run {
+            if top_level_real_run {
                 usage_admission_for(
                     conn,
                     config,
@@ -1086,6 +1195,33 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             } else {
                 None
             };
+
+        // Link an unlinked worktree to the run's ticket (#3711), so later runs and
+        // `conductor` commands see it too. Top-level real runs only, after admission
+        // passed; a failure only warns, since the run gets its ticket variables anyway.
+        if top_level_real_run {
+            if let (Some(rt), Some(wt)) = (run_ticket.as_ref(), fetched_worktree.as_ref()) {
+                if wt.ticket_id.is_none() && rt.ticket.repo_id == wt.repo_id {
+                    match crate::tickets::TicketSyncer::new(conn)
+                        .link_to_worktree(&rt.ticket.id, &wt.id)
+                    {
+                        Ok(()) => tracing::info!(
+                            "Linked worktree '{}' to ticket {} ({} #{})",
+                            wt.slug,
+                            rt.ticket.id,
+                            rt.ticket.source_type,
+                            rt.ticket.source_id
+                        ),
+                        Err(e) => tracing::warn!(
+                            "Could not link worktree '{}' to ticket {}: {e}; the run continues \
+                             with the ticket's variables",
+                            wt.slug,
+                            rt.ticket.id
+                        ),
+                    }
+                }
+            }
+        }
 
         // Create parent agent run.
         let parent_prompt = format!("Workflow: {} — {}", workflow.name, workflow.description);
@@ -1105,7 +1241,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             conn,
             &workflow.name,
             params.worktree_id.as_deref(),
-            params.ticket_id.as_deref(),
+            run_ticket_id.as_deref(),
             effective_repo_id.as_deref(),
             &parent_run.id,
             params.exec_config.dry_run || params.smoke.is_some(),
@@ -1146,29 +1282,27 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
 
         // Build merged inputs, injecting ticket/repo/worktree variables.
         let mut merged_inputs = defaulted_inputs;
-        if let Some(ref tid) = params.ticket_id {
-            let ticket = crate::tickets::TicketSyncer::new(conn).get_by_id(tid)?;
-            inject_ticket_variables(&ticket, &mut merged_inputs);
+        if let Some(ref rt) = run_ticket {
+            // A `ticket_id` input that names the run's ticket by issue number or `#N`
+            // becomes its ULID, as on a linked worktree, so `{{ticket_id}}` (and the
+            // child runs it is passed to) see the same value either way. An input
+            // naming a different ticket than the caller's or the link is left as is.
+            if let Some(v) = merged_inputs.get_mut("ticket_id") {
+                if rt.from_input || input_names_ticket(v, &rt.ticket) {
+                    *v = rt.ticket.id.clone();
+                }
+            }
+            inject_ticket_variables(&rt.ticket, &mut merged_inputs);
         }
-        let fetched_repo = if let Some(ref rid) = effective_repo_id {
-            let repo = crate::repo::RepoManager::new(conn, config).get_by_id(rid)?;
-            inject_repo_variables(&repo, &mut merged_inputs);
-            Some(repo)
-        } else {
-            None
-        };
+        if let Some(ref repo) = fetched_repo {
+            inject_repo_variables(repo, &mut merged_inputs);
+        }
         let repo_owner: String = fetched_repo
             .as_ref()
             .and_then(|r| crate::github::parse_github_remote(&r.remote_url))
             .map(|(o, _)| o)
             .unwrap_or_default();
-        if let Some(ref wt_id) = params.worktree_id {
-            // Reuse the Worktree cached during repo_id derivation (the common case where
-            // effective_repo_id came from this same worktree), or fetch it now if needed.
-            let wt = match fetched_worktree {
-                Some(cached) => cached,
-                None => crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?,
-            };
+        if let Some(ref wt) = fetched_worktree {
             let repo_for_wt = match fetched_repo.as_ref() {
                 Some(r) => std::borrow::Cow::Borrowed(r),
                 None => std::borrow::Cow::Owned(
@@ -1182,7 +1316,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             // to the repo root and broken cwd-dependent `gh pr view`.
             let pr_number = crate::github::detect_pr_number(&repo_for_wt.remote_url, &wt.branch);
             inject_worktree_variables(
-                &wt,
+                wt,
                 &repo_for_wt.default_branch,
                 pr_number,
                 &mut merged_inputs,
@@ -1210,6 +1344,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             effective_repo_id,
             snapshot_json,
             repo_owner,
+            run_ticket_id,
         )
         // guard drops here — connection lock released
     };
@@ -1264,7 +1399,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             working_dir: params.working_dir.clone(),
             repo_path: params.repo_path.clone(),
             worktree_id: params.worktree_id.clone(),
-            ticket_id: params.ticket_id.clone(),
+            ticket_id: run_ticket_id,
             repo_id: effective_repo_id_owned,
             run_id: wf_run_id.clone(),
             workflow_name: workflow.name.clone(),
@@ -3013,6 +3148,178 @@ mod tests {
             result.is_err(),
             "nonexistent ticket_id must produce an error"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // execute_workflow_standalone — the run's ticket (#3711)
+    // -------------------------------------------------------------------------
+
+    const T3711_ULID: &str = "01TESTTICKET0000000000000A";
+
+    /// Ticket variables a run gets: the keys compared between linked and unlinked runs.
+    const TICKET_KEYS: &[&str] = &[
+        "ticket_id",
+        "ticket_source_id",
+        "ticket_source_type",
+        "ticket_title",
+        "ticket_body",
+        "ticket_url",
+        "ticket_raw_json",
+    ];
+
+    /// A database with repo `r1` (a non-GitHub remote, so no `gh` call), worktree
+    /// `w1` (linked to the ticket when `linked`) and GitHub ticket #42.
+    fn seed_ticket_db(linked: bool) -> tempfile::NamedTempFile {
+        let db_file = tempfile::NamedTempFile::new().unwrap();
+        let conn = crate::test_helpers::open_test_db_file(db_file.path());
+        crate::test_helpers::insert_test_repo(&conn, "r1", "test-repo", "/tmp");
+        conn.execute(
+            "UPDATE repos SET remote_url = '/tmp/not-github.git' WHERE id = 'r1'",
+            [],
+        )
+        .unwrap();
+        crate::test_helpers::insert_test_worktree(&conn, "w1", "r1", "feat-test", "/tmp");
+        conn.execute(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
+             VALUES (?1, 'r1', 'github', '42', 'Fix the thing', 'The body', 'open', '[]', \
+             'https://github.com/test/repo/issues/42', '2024-01-01T00:00:00Z', '{\"number\":42}')",
+            [T3711_ULID],
+        )
+        .unwrap();
+        if linked {
+            conn.execute(
+                "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
+                [T3711_ULID],
+            )
+            .unwrap();
+        }
+        db_file
+    }
+
+    /// Run an empty workflow on `w1` with no caller ticket and the given `ticket_id` input.
+    fn run_on_w1(db: &std::path::Path, ticket_input: Option<&str>, dry_run: bool) -> Result<()> {
+        let mut params = make_standalone_params(db.to_path_buf(), None, None);
+        params.worktree_id = Some("w1".into());
+        params.exec_config.dry_run = dry_run;
+        if let Some(v) = ticket_input {
+            params.inputs.insert("ticket_id".into(), v.into());
+        }
+        execute_workflow_standalone(&params).map(|_| ())
+    }
+
+    fn ticket_vars(inputs: &HashMap<String, String>) -> Vec<(String, Option<String>)> {
+        TICKET_KEYS
+            .iter()
+            .map(|k| (k.to_string(), inputs.get(*k).cloned()))
+            .collect()
+    }
+
+    fn run_ticket_column(db: &std::path::Path) -> Option<String> {
+        let conn = crate::db::open_database(db).unwrap();
+        conn.query_row("SELECT ticket_id FROM workflow_runs LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn worktree_link(db: &std::path::Path) -> Option<String> {
+        let conn = crate::db::open_database(db).unwrap();
+        conn.query_row("SELECT ticket_id FROM worktrees WHERE id = 'w1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn execute_standalone_unlinked_worktree_resolves_ticket_id_input() {
+        let unlinked = seed_ticket_db(false);
+        run_on_w1(unlinked.path(), Some("42"), false).expect("run on unlinked worktree");
+        let inputs = stored_inputs(unlinked.path()).expect("run row");
+        assert_eq!(inputs["ticket_id"], T3711_ULID);
+        assert_eq!(inputs["ticket_source_id"], "42");
+        assert_eq!(inputs["ticket_source_type"], "github");
+        assert_eq!(inputs["ticket_title"], "Fix the thing");
+        assert_eq!(inputs["ticket_body"], "The body");
+        assert_eq!(
+            inputs["ticket_url"],
+            "https://github.com/test/repo/issues/42"
+        );
+        assert_eq!(inputs["ticket_raw_json"], "{\"number\":42}");
+        assert_eq!(
+            run_ticket_column(unlinked.path()).as_deref(),
+            Some(T3711_ULID)
+        );
+        assert_eq!(
+            worktree_link(unlinked.path()).as_deref(),
+            Some(T3711_ULID),
+            "a top-level run links the worktree to the ticket it resolved"
+        );
+
+        // The same run on a linked worktree with no input gets the same variables.
+        let linked = seed_ticket_db(true);
+        run_on_w1(linked.path(), None, false).expect("run on linked worktree");
+        let linked_inputs = stored_inputs(linked.path()).expect("run row");
+        assert_eq!(ticket_vars(&inputs), ticket_vars(&linked_inputs));
+        assert_eq!(
+            run_ticket_column(linked.path()).as_deref(),
+            Some(T3711_ULID)
+        );
+    }
+
+    #[test]
+    fn execute_standalone_ticket_id_input_accepts_hash_and_ulid() {
+        for spec in ["#42", T3711_ULID] {
+            let db = seed_ticket_db(false);
+            run_on_w1(db.path(), Some(spec), false).expect("run");
+            let inputs = stored_inputs(db.path()).expect("run row");
+            assert_eq!(inputs["ticket_id"], T3711_ULID, "spec {spec}");
+            assert_eq!(inputs["ticket_source_id"], "42", "spec {spec}");
+            assert_eq!(
+                run_ticket_column(db.path()).as_deref(),
+                Some(T3711_ULID),
+                "spec {spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_standalone_unknown_ticket_id_input_fails_before_any_row() {
+        let db = seed_ticket_db(false);
+        let err = run_on_w1(db.path(), Some("999"), false).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ticket_id '999'"), "got: {msg}");
+        assert!(
+            msg.contains("conductor tickets sync test-repo"),
+            "got: {msg}"
+        );
+        let conn = crate::db::open_database(db.path()).unwrap();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("workflow_runs"), 0);
+        assert_eq!(count("agent_runs"), 0);
+        assert_eq!(worktree_link(db.path()), None);
+    }
+
+    #[test]
+    fn execute_standalone_linked_worktree_injects_ticket_without_caller_id() {
+        let db = seed_ticket_db(true);
+        run_on_w1(db.path(), None, false).expect("run");
+        let inputs = stored_inputs(db.path()).expect("run row");
+        assert_eq!(inputs["ticket_id"], T3711_ULID);
+        assert_eq!(inputs["ticket_source_id"], "42");
+        assert_eq!(inputs["ticket_title"], "Fix the thing");
+    }
+
+    #[test]
+    fn execute_standalone_dry_run_resolves_ticket_but_does_not_link() {
+        let db = seed_ticket_db(false);
+        run_on_w1(db.path(), Some("42"), true).expect("dry run");
+        let inputs = stored_inputs(db.path()).expect("run row");
+        assert_eq!(inputs["ticket_id"], T3711_ULID);
+        assert_eq!(inputs["ticket_source_id"], "42");
+        assert_eq!(worktree_link(db.path()), None, "a dry run links nothing");
     }
 
     // -------------------------------------------------------------------------

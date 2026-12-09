@@ -100,7 +100,20 @@ fi
 # Only a numeric ID counts (rejects empty, Jira keys, an unsubstituted template).
 # The line is added with `gh pr edit` after creating the PR, so it lands on both
 # the built body and the --fill one. An existing PR's body is left alone.
+#
+# A ticket workflow (ticket-to-pr, quick-fix-pr) passes TICKET_SOURCE_ID; when the
+# run has no ticket it arrives empty or as the unsubstituted {{ticket_source_id}}.
+# Then a new PR gets no Closes line, so say so in the step output and the context
+# instead of dropping it silently (#3711). An unset TICKET_SOURCE_ID (a workflow
+# with no ticket) or a Jira key (a real ticket with no GitHub Closes line) gets
+# no warning.
 ticket_id="${TICKET_SOURCE_ID:-}"
+no_ticket=0
+if [ -n "${TICKET_SOURCE_ID+set}" ]; then
+  case "$ticket_id" in
+    ''|'{{'*'}}') no_ticket=1 ;;
+  esac
+fi
 case "$ticket_id" in
   ''|*[!0-9]*) ticket_id="" ;;
 esac
@@ -142,6 +155,11 @@ if [ "$created" -eq 1 ] && [ -n "$ticket_id" ]; then
   if [ -n "$link_warning" ]; then
     echo "WARNING: could not add 'Closes #${ticket_id}' to $pr_url" >&2
   fi
+fi
+
+if [ "$created" -eq 1 ] && [ "$no_ticket" -eq 1 ]; then
+  echo "WARNING: no ticket linked: the PR has no Closes line ($pr_url)" >&2
+  link_warning=" (warning: no ticket linked: the PR has no Closes line)"
 fi
 
 # pr_url and pr_number let hook-context.sh pass the PR to the hooks after the push (#3620):

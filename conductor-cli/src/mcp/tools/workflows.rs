@@ -228,36 +228,14 @@ pub(super) fn tool_run_workflow(
         Err(e) => return tool_err(e),
     };
 
-    // Resolve ticket_id from inputs if provided.
-    // Accepts either the internal ULID (26 chars, tried first) or an external source ID
-    // (e.g. GitHub issue number). Falls back from ULID to source_id on TicketNotFound so
-    // 26-char source IDs still work in the unlikely edge case.
-    let resolved_ticket_id: Option<String> = if let Some(raw_tid) = inputs.get("ticket_id") {
-        use conductor_core::error::ConductorError;
-        use conductor_core::tickets::TicketSyncer;
-        let syncer = TicketSyncer::new(conn);
-        let ticket = if raw_tid.len() == 26 {
-            match syncer.get_by_id(raw_tid) {
-                Ok(t) => Ok(t),
-                Err(ConductorError::TicketNotFound { .. }) => {
-                    syncer.get_by_source_id(&repo.id, raw_tid)
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            syncer.get_by_source_id(&repo.id, raw_tid)
+    // Resolve ticket_id from inputs if provided, the same way the run itself does
+    // (#3711): a ticket ULID, an issue number, `#N` or another source ID of this repo.
+    // Failing here gives the tool caller the error before anything is launched.
+    let resolved_ticket_id: Option<String> =
+        match conductor_core::workflow::resolve_ticket_input(conn, Some(&repo), &inputs, false) {
+            Ok(t) => t.map(|t| t.id),
+            Err(e) => return tool_err(e),
         };
-        match ticket {
-            Ok(t) => Some(t.id),
-            Err(_) => {
-                return tool_err(format!(
-                    "ticket_id '{raw_tid}' not found in repo '{repo_slug}'"
-                ))
-            }
-        }
-    } else {
-        None
-    };
 
     // Resolve worktree: either from `worktree` slug or from `pr` number/URL
     let (worktree_id, working_dir, target_label) = if let Some(pr_number) = pr_number {
@@ -1550,9 +1528,9 @@ workflow wt-only-wf {
         let (is_error, text) =
             run_workflow_with_ticket_id(&conductor, "nonexistent-wf", "tid-src-repo", "382");
         assert_eq!(is_error, Some(true));
-        // Must NOT fail with "ticket_id '382' not found" — resolution succeeded.
+        // Must NOT fail with "ticket_id '382' names no ticket" — resolution succeeded.
         assert!(
-            !text.contains("ticket_id '382' not found"),
+            !text.contains("ticket_id '382' names no ticket"),
             "ticket resolution should succeed; got: {text}"
         );
         // Should fail at workflow-load, not at ticket resolution.
@@ -1582,7 +1560,7 @@ workflow wt-only-wf {
         assert_eq!(is_error, Some(true));
         // Must NOT fail with a ticket-not-found message.
         assert!(
-            !text.contains("not found in repo"),
+            !text.contains("names no ticket"),
             "ULID resolution should succeed; got: {text}"
         );
     }
@@ -1613,8 +1591,12 @@ workflow wt-only-wf {
             run_workflow_with_ticket_id(&conductor, "any-wf", "tid-unknown-repo", "99999");
         assert_eq!(is_error, Some(true));
         assert!(
-            text.contains("ticket_id '99999' not found"),
+            text.contains("ticket_id '99999' names no ticket"),
             "expected ticket-not-found error; got: {text}"
+        );
+        assert!(
+            text.contains("conductor_sync_tickets"),
+            "error should say how to sync tickets; got: {text}"
         );
         assert!(
             text.contains("tid-unknown-repo"),
