@@ -17,6 +17,7 @@ pub(crate) mod failure_chain;
 pub(crate) mod fan_out;
 pub(crate) mod gate_plan;
 mod helpers;
+pub(crate) mod lease;
 pub(crate) mod lifecycle;
 pub(crate) mod queries;
 pub(crate) mod recovery;

@@ -11,6 +11,7 @@ use crate::db::{open_database, query_collect, sql_placeholders};
 use crate::error::Result;
 
 use super::helpers::row_to_workflow_run;
+use super::lease::ExpiredLeases;
 
 use crate::workflow::constants::{CONDUCTOR_METRICS_COLUMNS, RUN_COLUMNS};
 use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
@@ -257,14 +258,27 @@ pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Re
 /// its gate timeout, including `on_timeout = continue`, so the reaper must never
 /// cancel it. For a run with a dead engine, a dead parent agent run or an elapsed
 /// gate timeout marks it orphaned.
+///
+/// Right after the machine wakes from sleep every lease looks expired until the
+/// engine's refresh thread runs, so an expired lease counts only once the machine
+/// has been awake for the confirmation window ([`ExpiredLeases`], #3551).
 pub fn reap_orphaned_workflow_runs(conn: &Connection) -> Result<usize> {
+    reap_orphaned_workflow_runs_gated(conn, ExpiredLeases::from_system())
+}
+
+/// [`reap_orphaned_workflow_runs`] with an explicit wake gate.
+pub(crate) fn reap_orphaned_workflow_runs_gated(
+    conn: &Connection,
+    leases: ExpiredLeases,
+) -> Result<usize> {
     // Query root runs in 'waiting' status whose engine no longer holds a lease.
     let waiting_runs: Vec<(String, String)> = query_collect(
         conn,
         &format!(
             "SELECT id, parent_run_id FROM workflow_runs \
              WHERE status = 'waiting' AND parent_workflow_run_id IS NULL \
-               AND {LEASE_EXPIRED_SQL}"
+               AND {}",
+            leases.sql()
         ),
         [],
         |row| Ok((row.get("id")?, row.get("parent_run_id")?)),
@@ -361,11 +375,6 @@ pub fn reap_orphaned_workflow_runs(conn: &Connection) -> Result<usize> {
     Ok(reaped)
 }
 
-/// SQL condition: the run's lease is unset or expired. `datetime()` normalises
-/// both the `YYYY-MM-DD HH:MM:SS` and RFC 3339 forms before comparing. Shared by
-/// every reclaim path so they agree on whether a lease has expired.
-const LEASE_EXPIRED_SQL: &str = "(lease_until IS NULL OR datetime(lease_until) <= datetime('now'))";
-
 /// SQL condition: the run is a root `running` run with no active step (it
 /// includes zero-step runs). Shared by the stuck-run and expired-lease claims so
 /// the definition of "idle" can't drift between them. Unqualified columns refer
@@ -386,21 +395,33 @@ const ROOT_RUN_IDLE_SQL: &str = "status = 'running' \
 /// Conductor never writes `last_heartbeat`, so the age falls back to
 /// `started_at`. Without the lease check, any run older than the threshold was
 /// claimable in the gap between two steps, and a second process executed it
-/// alongside the live one (#3435).
+/// alongside the live one (#3435). Right after a wake from sleep an expired
+/// lease counts only once the machine has been awake for the confirmation
+/// window ([`ExpiredLeases`], #3551).
 pub fn detect_stuck_workflow_run_ids(
     conn: &Connection,
     threshold_secs: i64,
+) -> Result<Vec<String>> {
+    detect_stuck_workflow_run_ids_gated(conn, threshold_secs, ExpiredLeases::from_system())
+}
+
+/// [`detect_stuck_workflow_run_ids`] with an explicit wake gate.
+pub(crate) fn detect_stuck_workflow_run_ids_gated(
+    conn: &Connection,
+    threshold_secs: i64,
+    leases: ExpiredLeases,
 ) -> Result<Vec<String>> {
     query_collect(
         conn,
         &format!(
             "SELECT id FROM workflow_runs \
              WHERE {ROOT_RUN_IDLE_SQL} \
-               AND {LEASE_EXPIRED_SQL} \
+               AND {} \
                AND ( \
                  CAST(strftime('%s', 'now') AS INTEGER) - \
                  CAST(strftime('%s', COALESCE(last_heartbeat, started_at)) AS INTEGER) \
-               ) > :threshold_secs"
+               ) > :threshold_secs",
+            leases.sql()
         ),
         named_params![":threshold_secs": threshold_secs],
         |row| row.get("id"),
@@ -452,9 +473,25 @@ pub fn detect_stale_workflow_runs(
     )
 }
 
+/// Fail root runs whose running step is older than `threshold_minutes` and whose
+/// agent process is dead or unknown.
+///
+/// A run whose lease is still held belongs to a live engine (its step's child may
+/// have just exited, or recorded no pid), so it is skipped. Right after a wake from
+/// sleep an expired lease counts only once the machine has been awake for the
+/// confirmation window ([`ExpiredLeases`], #3551).
 pub fn reap_stale_workflow_runs(
     conn: &Connection,
     threshold_minutes: i64,
+) -> Result<Vec<ReapedStaleRun>> {
+    reap_stale_workflow_runs_gated(conn, threshold_minutes, ExpiredLeases::from_system())
+}
+
+/// [`reap_stale_workflow_runs`] with an explicit wake gate.
+pub(crate) fn reap_stale_workflow_runs_gated(
+    conn: &Connection,
+    threshold_minutes: i64,
+    leases: ExpiredLeases,
 ) -> Result<Vec<ReapedStaleRun>> {
     let stale = detect_stale_workflow_runs(conn, threshold_minutes)?;
     if stale.is_empty() {
@@ -475,6 +512,22 @@ pub fn reap_stale_workflow_runs(
                 if crate::process_utils::pid_is_alive(pid as u32) {
                     continue;
                 }
+            }
+
+            // A run whose engine still holds its lease is alive (#3551).
+            let lease_expired = conn
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM workflow_runs WHERE id = :id AND {}",
+                        leases.sql()
+                    ),
+                    named_params![":id": s.run_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !lease_expired {
+                continue;
             }
 
             // Agent process is dead. Mark child agent run as failed.
@@ -585,16 +638,33 @@ fn cas_claim_ids_and_notify(
 
 /// Claim root runs that look stuck between steps (see
 /// [`detect_stuck_workflow_run_ids`]). A run whose lease is still valid is
-/// owned by a live engine and is never claimed (#3435).
+/// owned by a live engine and is never claimed (#3435), and right after a wake
+/// from sleep an expired lease counts only once the machine has been awake for
+/// the confirmation window ([`ExpiredLeases`], #3551).
 pub fn claim_stuck_workflows(
     conn: &Connection,
     config: &Config,
     configurable_threshold_secs: Option<i64>,
 ) -> Result<Vec<String>> {
+    claim_stuck_workflows_gated(
+        conn,
+        config,
+        configurable_threshold_secs,
+        ExpiredLeases::from_system(),
+    )
+}
+
+/// [`claim_stuck_workflows`] with an explicit wake gate.
+pub(crate) fn claim_stuck_workflows_gated(
+    conn: &Connection,
+    config: &Config,
+    configurable_threshold_secs: Option<i64>,
+    leases: ExpiredLeases,
+) -> Result<Vec<String>> {
     // Use the smallest threshold so we catch all stuck runs in a single query.
     let threshold = configurable_threshold_secs.map(|t| t.min(60)).unwrap_or(60);
 
-    let stuck_ids = detect_stuck_workflow_run_ids(conn, threshold)?;
+    let stuck_ids = detect_stuck_workflow_run_ids_gated(conn, threshold, leases)?;
     if stuck_ids.is_empty() {
         return Ok(vec![]);
     }
@@ -617,9 +687,26 @@ pub fn claim_stuck_workflows(
     Ok(flipped_ids)
 }
 
+/// CAS-claim idle root runs whose lease has expired (or was never set), so the
+/// caller can terminate their subprocesses and resume them.
+///
+/// Every `conductor workflow` command runs this at startup. Right after a wake
+/// from sleep a live engine's lease looks expired until its refresh thread runs,
+/// and claiming it would kill the live run's subprocesses and start a duplicate,
+/// so an expired lease counts only once the machine has been awake for the
+/// confirmation window ([`ExpiredLeases`], #3551).
 pub fn claim_expired_lease_runs(
     conn: &Connection,
     config: &Config,
+) -> Result<Vec<(String, String, Option<String>)>> {
+    claim_expired_lease_runs_gated(conn, config, ExpiredLeases::from_system())
+}
+
+/// [`claim_expired_lease_runs`] with an explicit wake gate.
+pub(crate) fn claim_expired_lease_runs_gated(
+    conn: &Connection,
+    config: &Config,
+    leases: ExpiredLeases,
 ) -> Result<Vec<(String, String, Option<String>)>> {
     // Find orphaned root runs whose lease has expired (or was never set, which
     // covers runs created before migration 084). Includes zero-step runs where
@@ -629,7 +716,8 @@ pub fn claim_expired_lease_runs(
         &format!(
             "SELECT id, workflow_name, target_label FROM workflow_runs \
              WHERE {ROOT_RUN_IDLE_SQL} \
-               AND {LEASE_EXPIRED_SQL}"
+               AND {}",
+            leases.sql()
         ),
         [],
         |row| {
@@ -665,9 +753,25 @@ pub fn claim_expired_lease_runs(
         .collect())
 }
 
+/// Flag root runs whose steps are all terminal and whose last activity is older
+/// than `threshold_secs` as `needs_resume` (or `failed` when a step failed).
+///
+/// Only runs whose lease is expired or unset are considered: a live engine holds a
+/// fresh lease between steps, and the wall-clock age includes any time the machine
+/// slept. Right after a wake an expired lease counts only once the machine has been
+/// awake for the confirmation window ([`ExpiredLeases`], #3551).
 pub fn reap_finalization_stuck_workflow_runs(
     conn: &Connection,
     threshold_secs: i64,
+) -> crate::error::Result<usize> {
+    reap_finalization_stuck_workflow_runs_gated(conn, threshold_secs, ExpiredLeases::from_system())
+}
+
+/// [`reap_finalization_stuck_workflow_runs`] with an explicit wake gate.
+pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
+    conn: &Connection,
+    threshold_secs: i64,
+    leases: ExpiredLeases,
 ) -> crate::error::Result<usize> {
     // Find root running workflow runs where all steps are terminal and
     // the last step (or the run itself) ended more than threshold_secs ago.
@@ -680,9 +784,13 @@ pub fn reap_finalization_stuck_workflow_runs(
     // `threshold_secs` and trip the false-positive branch of this reaper.
     // Skip parents whose latest actor step still has a `running`
     // `agent_run` — see issue #2787.
+    //
+    // A run whose engine still holds its lease is live, however old its last step
+    // is, so only expired or unset leases qualify (#3551).
     let stuck: Vec<(String, String, bool)> = query_collect(
         conn,
-        "SELECT id, parent_run_id, has_failure FROM ( \
+        &format!(
+            "SELECT id, parent_run_id, has_failure FROM ( \
                SELECT wr.id, wr.parent_run_id, \
                  COALESCE( \
                    (SELECT MAX(ended_at) FROM workflow_run_steps wrs2 \
@@ -697,6 +805,7 @@ pub fn reap_finalization_stuck_workflow_runs(
                FROM workflow_runs wr \
                WHERE wr.status = 'running' \
                  AND wr.parent_workflow_run_id IS NULL \
+                 AND {lease} \
                  AND NOT EXISTS ( \
                    SELECT 1 FROM workflow_run_steps wrs \
                    WHERE wrs.workflow_run_id = wr.id \
@@ -712,6 +821,8 @@ pub fn reap_finalization_stuck_workflow_runs(
              WHERE age_ref IS NOT NULL \
                AND (CAST(strftime('%s', 'now') AS INTEGER) \
                     - CAST(strftime('%s', age_ref) AS INTEGER)) > :threshold_secs",
+            lease = leases.sql_for("wr")
+        ),
         named_params![":threshold_secs": threshold_secs],
         |row| {
             Ok((
