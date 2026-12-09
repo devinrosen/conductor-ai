@@ -12,12 +12,18 @@ pub(crate) fn looks_like_ulid(s: &str) -> bool {
     s.len() == 26 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// A PR number from a bare number (`"123"`) or a GitHub PR URL.
+/// A PR number from a bare number (`"123"`), a GitHub PR URL or `owner/repo#N`.
+/// The CLI's `--pr` and MCP's `pr` argument both parse through here.
 pub(crate) fn parse_pr_number(s: &str) -> Option<i64> {
     s.trim()
         .parse::<i64>()
         .ok()
         .or_else(|| conductor_core::github::parse_pr_number_from_url(s))
+        .or_else(|| {
+            conductor_core::workflow_ephemeral::parse_pr_ref(s)
+                .ok()
+                .and_then(|p| i64::try_from(p.number).ok())
+        })
 }
 
 /// The registered worktree of PR `pr_number` in `repo`: the PR's head branch

@@ -198,7 +198,7 @@ pub(super) fn tool_run_workflow(
             Some(n)
         } else {
             return tool_err(format!(
-                "Invalid pr value '{pr_str}': expected a PR number (e.g. \"123\") or URL (e.g. \"https://github.com/owner/repo/pull/123\")"
+                "Invalid pr value '{pr_str}': expected a PR number (e.g. \"123\"), URL (e.g. \"https://github.com/owner/repo/pull/123\") or owner/repo#N"
             ));
         }
     } else {

@@ -1114,11 +1114,6 @@ pub fn handle_workflow(
                 let r = repo_mgr.get_by_slug(&repo_slug)?;
                 let (wt, wt_label) = if let Some(pr_arg) = pr {
                     let pr_number = crate::helpers::parse_pr_number(&pr_arg)
-                        .or_else(|| {
-                            conductor_core::workflow_ephemeral::parse_pr_ref(&pr_arg)
-                                .ok()
-                                .and_then(|p| i64::try_from(p.number).ok())
-                        })
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "Invalid --pr value '{pr_arg}': expected a PR number, \
