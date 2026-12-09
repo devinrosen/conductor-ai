@@ -9,7 +9,7 @@ PACKAGE="$REPO_ROOT/scripts/release/package-base.sh"
 
 run_package() {
   local errf
-  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(bash "$PACKAGE" "$@" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")

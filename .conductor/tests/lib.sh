@@ -15,14 +15,26 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 CASE_NAME=""
 CASE_FAILED=0
 FAILED_CASES=0
-SCRATCH_DIRS=""
 STDOUT=""
 STDERR=""
 EXIT=0
 
+# TEST_TMP — this test file's own temp dir, made here in the main shell and removed by the
+# EXIT trap. scratch_dir and every mktemp land inside it: TMPDIR points at it, so the scripts
+# under test (and nested run.sh runs) write their temp files there too. Registering each
+# scratch dir for cleanup didn't work, because callers run scratch_dir in a $(...) subshell
+# and the registration was lost; a quarter of a million leftovers made the suite 6x slower and
+# made bash's getcwd fallback, in a stub started from a deleted cwd, scan them all (#3687).
+TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pipeline-test.XXXXXX") || { echo "FAIL  setup: mktemp failed"; exit 1; }
+export TEST_TMP TMPDIR="$TEST_TMP"
+
+# The last command of an EXIT trap doesn't change the shell's exit status, so the file's
+# exit code survives. cd / first so the shell never removes its own cwd, and make the tree
+# writable in case a test dropped write permission on a dir.
 _cleanup() {
-  local d
-  for d in $SCRATCH_DIRS; do rm -rf "$d"; done
+  cd / || true
+  chmod -R u+w "$TEST_TMP" 2>/dev/null
+  rm -rf "$TEST_TMP"
 }
 trap _cleanup EXIT
 
@@ -64,12 +76,10 @@ fail() {
   echo "      $*"
 }
 
-# scratch_dir — print a new temp dir, removed when the test file exits.
+# scratch_dir — print a new temp dir inside TEST_TMP, removed with it when the test file
+# exits; safe to call in a subshell, since nothing needs registering.
 scratch_dir() {
-  local d
-  d=$(mktemp -d "${TMPDIR:-/tmp}/pipeline-test.XXXXXX") || die "mktemp failed"
-  SCRATCH_DIRS="$SCRATCH_DIRS $d"
-  echo "$d"
+  mktemp -d "$TEST_TMP/scratch.XXXXXX" || die "mktemp failed"
 }
 
 # scratch_repo — create a git repo on branch main with one commit; print its path.
@@ -110,7 +120,7 @@ run_script() {
   local name="$1"
   shift
   local errf
-  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(env "$@" bash "$SCRIPTS/$name" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")
