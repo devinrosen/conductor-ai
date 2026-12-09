@@ -222,6 +222,14 @@ APPROVED=$(printf '%s' "${REVIEW}" | jq -r '
   | if ($payload | type) == "boolean" then $payload
     else ($b | contains("Conductor Review Swarm — All Clear")) end')
 [ "${APPROVED}" = "true" ] || refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear"
+# An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
+# but says incomplete: true in its payload; its heading isn't All Clear either.
+if printf '%s' "${REVIEW}" | jq -e '
+  (.body // "") as $b
+  | [ try ($b | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d | @base64d | fromjson | .incomplete) catch empty ]
+  | .[0] == true' >/dev/null 2>&1; then
+  refuse "last conductor review (${REVIEW_COMMIT:0:7}) is incomplete (a reviewer that should have run didn't); re-run review-pr"
+fi
 
 # submit-review posts an All Clear as a COMMENT, not an APPROVE, when the PR changes
 # the review pipeline: a person must approve it. sign_off (the queue's `queue approve`,

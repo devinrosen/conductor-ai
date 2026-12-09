@@ -10,6 +10,27 @@
 # self-review notice, with #3596's pin-change section, appended to the body; "true" withholds the
 # approval. When the flag isn't "true" or "false", lib-review-notice.sh computes both here).
 # SCOPE / SINCE (the scope review-pr ran with; "full" and "" when unset).
+# PRIOR_CONTEXTS (review-pr's prior_contexts: fetch-previous-round's entry gives the previous
+# round's blocking findings and head for "Since the last review"; unset or a placeholder: no
+# such section).
+#
+# Body sections (#3665, lib-review-sections.sh), each switched by `[review]` in
+# .conductor/pipeline.toml (lib-review-delivery.sh's review_setting; all default to true):
+#   skipped_reviewers  a "Skipped reviewers" section and a heading that says when the review is
+#                      partial (conditional reviewers the diff didn't need) or Incomplete (one
+#                      that should have run didn't, from re-running the detect-* scripts). An
+#                      Incomplete review never posts an approval, and its payload has
+#                      incomplete: true, which check-pr-ready.sh refuses.
+#   coverage           a "**Scope:**" line: the full PR or the commits since the last review,
+#                      with commit and file counts.
+#   since_last_review  how each blocking finding of the previous round ended: still open,
+#                      answered, decided at the plan gate, fixed in a commit, or resolved.
+# Always on: an off-diff finding on a line the PR itself added or changed is listed as a note,
+# not filed as an issue (a duplicate of a blocking finding is dropped).
+# Hook: a repo's review-body-sections.sh (found through lib_path; the base ships none) runs
+# with PR_NUMBER, BASE_BRANCH, SCOPE, SINCE, REVIEWED_SHA, OVERALL_APPROVED, DELIVERY and
+# REVIEW_DATA_FILE (the final aggregate JSON). Its stdout goes in the body before the
+# findings, with any "<!--" defused; a failing hook is only a warning.
 #
 # The review body ends with a hidden payload, <!-- conductor-review-data:v1 BASE64 -->,
 # holding the final verdict, findings and scope. review-scope.sh and reuse-review.sh
@@ -34,6 +55,8 @@ source "$(lib_path lib-review-notice.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
+# shellcheck source=lib-review-sections.sh
+source "$(lib_path lib-review-sections.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -57,6 +80,17 @@ if ! DELIVERY=$(review_delivery); then
   echo "Could not read the review delivery setting — aborting." >&2
   exit 1
 fi
+
+# Which optional body sections this repo wants (#3665). A bad value only warns.
+SHOW_SKIPPED_REVIEWERS=$(review_setting skipped_reviewers true)
+SHOW_SINCE_LAST_REVIEW=$(review_setting since_last_review true)
+SHOW_COVERAGE=$(review_setting coverage true)
+
+# The scope review-pr ran with; an unsubstituted placeholder counts as unset.
+REVIEW_SCOPE_VAL="${SCOPE:-full}"
+REVIEW_SINCE_VAL="${SINCE:-}"
+[[ "${REVIEW_SCOPE_VAL}" == *"{{"* ]] && REVIEW_SCOPE_VAL="full"
+[[ "${REVIEW_SINCE_VAL}" == *"{{"* ]] && REVIEW_SINCE_VAL=""
 
 # When this step started, for finding the review it posts (step 7, #3331).
 # GitHub's submitted_at is server time and the local clock can drift, so the
@@ -135,6 +169,97 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 1c. Off-diff findings on the PR's own lines become notes (#3665, aperture#640).
+#
+# An incremental re-review sees only the commits since the last review, so code an
+# earlier commit of this PR added looks unchanged to it, and a reviewer reports it as
+# off-diff. Check each off-diff finding against the PR's whole diff: drop one a blocking
+# finding already covers, and list the rest as notes in the review instead of filing
+# issues for the PR's own code. Each fallback leaves them off-diff and says why on stderr.
+# ---------------------------------------------------------------------------
+IN_PR_OFF_DIFF=""
+PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq '.in_pr_off_diff_findings = [] | .off_diff_duplicates = []')
+if [ "$(echo "${PRIOR_OUTPUT}" | jq '.off_diff_findings // [] | length')" -gt 0 ]; then
+  CHANGED_LINES_JSON=""
+  if [ -z "${BASE_BRANCH}" ]; then
+    echo "Warning: PR base branch unresolved — off-diff findings are not checked against the PR's own lines." >&2
+  elif ! CHANGED_LINES_JSON=$(pr_changed_lines_json "origin/${BASE_BRANCH}") || [ -z "${CHANGED_LINES_JSON}" ]; then
+    echo "Warning: git diff origin/${BASE_BRANCH}...HEAD failed — off-diff findings are not checked against the PR's own lines." >&2
+    CHANGED_LINES_JSON=""
+  elif [ "$(echo "${CHANGED_LINES_JSON}" | jq 'length')" -eq 0 ]; then
+    echo "Warning: origin/${BASE_BRANCH}...HEAD adds or changes no lines — off-diff findings are not checked against the PR's own lines." >&2
+    CHANGED_LINES_JSON=""
+  fi
+  if [ -n "${CHANGED_LINES_JSON}" ]; then
+    PRIOR_OUTPUT=$(split_off_diff_findings "${PRIOR_OUTPUT}" "${CHANGED_LINES_JSON}")
+    if [ "$(echo "${PRIOR_OUTPUT}" | jq '.off_diff_duplicates | length')" -gt 0 ]; then
+      echo "Dropped $(echo "${PRIOR_OUTPUT}" | jq '.off_diff_duplicates | length') off-diff finding(s) on lines this PR changed that a blocking finding already covers:"
+      echo "${PRIOR_OUTPUT}" | jq -c '.off_diff_duplicates[] | {file, line, reviewer, title}'
+    fi
+    IN_PR_OFF_DIFF=$(echo "${PRIOR_OUTPUT}" | jq -r '
+      .in_pr_off_diff_findings[]
+      | "- **\(.severity)** `\(.file):\(.line)` (\(.reviewer)) — \(.title // ""): \(.message // .body // "")"
+    ')
+    if [ -n "${IN_PR_OFF_DIFF}" ]; then
+      echo "Listing $(echo "${PRIOR_OUTPUT}" | jq '.in_pr_off_diff_findings | length') off-diff finding(s) on lines this PR changed as review notes, not issues."
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 1d. Reviewers that didn't run (#3665, aperture#452, #519).
+#
+# review-pr gates the conditional reviewers on the detect-* steps' markers. If a marker is
+# lost on the way (a renamed output block once made the engine record markers: []), they
+# are skipped as if the diff didn't need them and the review reads as a pass. Re-run the
+# detectors here, outside the engine's marker plumbing, and compare with who reported.
+# A detector that fails gives "unknown", which makes a missing reviewer count as Incomplete.
+# ---------------------------------------------------------------------------
+# run_detector SCRIPT — prints the detector's FLOW_OUTPUT JSON; returns 1 (reason on stderr)
+# when it can't be run or read.
+run_detector() {
+  local script out json
+  if [ -z "${BASE_BRANCH}" ]; then
+    echo "submit-review: could not run $1 (BASE_BRANCH is empty)" >&2
+    return 1
+  fi
+  script=$(lib_path "$1") || return 1
+  if ! out=$(BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" SINCE="${REVIEW_SINCE_VAL}" bash "${script}"); then
+    echo "submit-review: $1 exited non-zero" >&2
+    return 1
+  fi
+  json=$(printf '%s\n' "${out}" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' | sed '1d;$d')
+  if [ -z "${json}" ] || ! printf '%s' "${json}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    echo "submit-review: no readable FLOW_OUTPUT block in $1's output" >&2
+    return 1
+  fi
+  printf '%s\n' "${json}"
+}
+
+# has_marker JSON MARKER — "true" or "false"; "unknown" when JSON is empty.
+has_marker() {
+  [ -n "$1" ] || { echo unknown; return 0; }
+  printf '%s' "$1" | jq -r --arg m "$2" 'if ((.markers // []) | index($m)) != null then "true" else "false" end' 2>/dev/null \
+    || echo unknown
+}
+
+REVIEW_SKIPPED_SECTION=""
+REVIEW_SKIPPED_COUNT=0
+REVIEW_REVIEWER_TOTAL=0
+REVIEW_INCOMPLETE="false"
+if [ "${SHOW_SKIPPED_REVIEWERS}" = "true" ]; then
+  FILE_TYPES_JSON=$(run_detector detect-file-types.sh) || FILE_TYPES_JSON=""
+  WORKFLOW_JSON=$(run_detector detect-workflow-changes.sh) || WORKFLOW_JSON=""
+  DETECT_CONTEXT=""
+  [ -n "${FILE_TYPES_JSON}" ] && DETECT_CONTEXT=$(printf '%s' "${FILE_TYPES_JSON}" | jq -r '.context // ""' 2>/dev/null || true)
+  review_skipped_reviewers "$(echo "${PRIOR_OUTPUT}" | jq -r '.reviewed_by // ""')" \
+    "$(has_marker "${FILE_TYPES_JSON}" has_code_changes)" \
+    "$(has_marker "${FILE_TYPES_JSON}" has_security_changes)" \
+    "$(has_marker "${WORKFLOW_JSON}" has_workflow_changes)" \
+    "${DETECT_CONTEXT}"
+fi
+
+# ---------------------------------------------------------------------------
 # 2. No-op on dry run
 # ---------------------------------------------------------------------------
 # Dry runs must never file issues: this exit has to stay before step 4 (#3090).
@@ -154,6 +279,14 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   echo "${PRIOR_OUTPUT}" | jq '.decided_findings // []'
   echo "off_diff_findings:"
   echo "${PRIOR_OUTPUT}" | jq '.off_diff_findings // []'
+  echo "in_pr_off_diff_findings:"
+  echo "${PRIOR_OUTPUT}" | jq '.in_pr_off_diff_findings // []'
+  echo "off_diff_duplicates:"
+  echo "${PRIOR_OUTPUT}" | jq '.off_diff_duplicates // []'
+  echo "skipped_reviewers: ${SHOW_SKIPPED_REVIEWERS} (${REVIEW_SKIPPED_COUNT} of ${REVIEW_REVIEWER_TOTAL} skipped, incomplete: ${REVIEW_INCOMPLETE})"
+  printf '%s' "${REVIEW_SKIPPED_SECTION}"
+  echo "since_last_review: ${SHOW_SINCE_LAST_REVIEW}"
+  echo "coverage:          ${SHOW_COVERAGE}"
   exit 0
 fi
 
@@ -385,7 +518,9 @@ else
   echo "Warning: the aggregator reported overall_approved=false with no blocking findings; not approving." >&2
 fi
 
-if [ "${OVERALL_APPROVED}" = "true" ]; then
+if [ "${SHOW_SKIPPED_REVIEWERS}" = "true" ]; then
+  HEADING=$(review_heading "${OVERALL_APPROVED}" "${REVIEW_INCOMPLETE}" "${REVIEW_SKIPPED_COUNT}" "${REVIEW_REVIEWER_TOTAL}")
+elif [ "${OVERALL_APPROVED}" = "true" ]; then
   HEADING="## Conductor Review Swarm — All Clear"
 else
   HEADING="## Conductor Review Swarm — Changes Requested"
@@ -397,6 +532,84 @@ REVIEWED_BY=$(echo "${PRIOR_OUTPUT}" | jq -r '.reviewed_by // ""')
 REVIEW_BODY="${HEADING}
 
 **Reviewed by:** ${REVIEWED_BY}"
+
+# What this review covered (#3665, aperture#581): the whole PR, or the commits since the
+# last review, with the commit and file counts.
+if [ "${SHOW_COVERAGE}" = "true" ]; then
+  SCOPE_COMMITS=""
+  SCOPE_FILES=""
+  if [ "${REVIEW_SCOPE_VAL}" = "incremental" ]; then
+    if [[ "${REVIEW_SINCE_VAL}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+      # A failed git call leaves the count empty (left out of the Scope line), never "0".
+      if ! SCOPE_COMMITS=$(git rev-list --count "${REVIEW_SINCE_VAL}..HEAD"); then
+        echo "Warning: could not count the commits since ${REVIEW_SINCE_VAL}" >&2
+        SCOPE_COMMITS=""
+      fi
+      if ! scope_names=$(git diff --name-only "${REVIEW_SINCE_VAL}" HEAD); then
+        echo "Warning: could not count the files since ${REVIEW_SINCE_VAL}" >&2
+        SCOPE_FILES=""
+      else
+        SCOPE_FILES=$(printf '%s\n' "${scope_names}" | grep -c . || true)
+      fi
+    fi
+  elif [ -n "${BASE_BRANCH}" ]; then
+    SCOPE_FILES="${DIFF_FILE_COUNT}"
+  fi
+  SCOPE_LINE=$(review_scope_line "${REVIEW_SCOPE_VAL}" "${REVIEW_SINCE_VAL}" "${SCOPE_COMMITS}" "${SCOPE_FILES}")
+  if [ -n "${SCOPE_LINE}" ]; then
+    REVIEW_BODY="${REVIEW_BODY}
+${SCOPE_LINE}"
+  fi
+fi
+
+# How each blocking finding of the previous round ended (#3665, aperture#641). The previous
+# round comes from fetch-previous-round's entry in PRIOR_CONTEXTS, picked as
+# aggregate-reviews.sh picks it (the latest one: inside iterate-pr's loop the contexts hold
+# every earlier iteration).
+if [ "${SHOW_SINCE_LAST_REVIEW}" = "true" ] && [ -n "${PRIOR_CONTEXTS:-}" ] \
+    && [[ "${PRIOR_CONTEXTS}" != *"{{"* ]] \
+    && jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
+  PREV_ROUND=$(jq -c '
+    def json_obj: strings | try fromjson catch empty | objects;
+    def parsed:
+      ((.structured_output // empty) | json_obj)
+      // ((.context // empty) | json_obj)
+      // null;
+    . as $all
+    | ([ $all[] | select(.step == "fetch-previous-round") ] | last // null | if . == null then {} else (parsed // {}) end) as $pf
+    | (if ($pf.previous_available // "") == "true" and (($pf.previous_blocking // null) | type) == "array"
+       then [ $pf.previous_blocking[] | objects | select(((.file // "") | tostring) != "") ] else [] end) as $prev
+    | {findings: $prev, head: (($pf.previous_head // "") | tostring)}' <<< "${PRIOR_CONTEXTS}") || {
+    echo "Warning: could not read the previous round from PRIOR_CONTEXTS; leaving out the 'Since the last review' section" >&2
+    PREV_ROUND=""
+  }
+  if [ -n "${PREV_ROUND}" ] && [ "$(echo "${PREV_ROUND}" | jq '.findings | length')" -gt 0 ]; then
+    PREV_HEAD=$(echo "${PREV_ROUND}" | jq -r '.head')
+    SINCE_SECTION=""
+    while IFS= read -r finding; do
+      SINCE_SECTION="${SINCE_SECTION}$(since_review_entry "${finding}" "${PRIOR_OUTPUT}" "${PREV_HEAD}")
+"
+    done < <(echo "${PREV_ROUND}" | jq -c '.findings[] | del(.diff, .head_excerpt)')
+    REVIEW_BODY="${REVIEW_BODY}
+
+### Since the last review
+${SINCE_SECTION}"
+  fi
+fi
+
+# Say who was skipped and why, so a partial review never reads as a full pass
+if [ -n "${REVIEW_SKIPPED_SECTION}" ]; then
+  INCOMPLETE_NOTE=""
+  if [ "${REVIEW_INCOMPLETE}" = "true" ]; then
+    INCOMPLETE_NOTE="
+This review is incomplete: do not treat it as approval. Fix the cause and re-run review-pr.
+"
+  fi
+  REVIEW_BODY="${REVIEW_BODY}
+
+### Skipped reviewers
+${REVIEW_SKIPPED_SECTION}${INCOMPLETE_NOTE}"
+fi
 
 # A PR that changes the review pipeline was reviewed by its own changes; such a review gets a
 # notice and isn't counted as an approval (#3293). review-pr's pipeline-notice step computes the
@@ -415,6 +628,43 @@ if [ -n "${REVIEW_NOTICE}" ]; then
 ${REVIEW_NOTICE}"
 fi
 
+# The commit this review covers: the PR head, which is what GitHub records as a formal
+# review's commit_id. A review comment has no commit_id, so the readers take it from the
+# marker appended below (lib-review-delivery.sh, #3626). Carried in both deliveries.
+REVIEWED_SHA=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
+if ! [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  REVIEWED_SHA=$(git rev-parse HEAD 2>/dev/null || true)
+fi
+[[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEWED_SHA=""
+
+# A repo's own sections (#3665): review-body-sections.sh in the repo's scripts (the base ships
+# none), for what only the repo knows, such as the result of its hook-before-review check.
+# Its stdout goes here, before the findings; "<!--" is defused so it can't plant a conductor
+# marker, and output past HOOK_MAX_CHARS is cut. A failing hook is a warning, never a failure.
+HOOK_MAX_CHARS=20000
+if HOOK_SCRIPT=$(lib_path review-body-sections.sh 2>/dev/null); then # lib_path-optional
+  REVIEW_DATA_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_data.XXXXXXXXXX")
+  echo "${PRIOR_OUTPUT}" > "${REVIEW_DATA_FILE}"
+  echo "Running the repo's review body sections hook: ${HOOK_SCRIPT}"
+  if HOOK_OUT=$(PR_NUMBER="${PR_NUMBER}" BASE_BRANCH="${BASE_BRANCH}" SCOPE="${REVIEW_SCOPE_VAL}" \
+      SINCE="${REVIEW_SINCE_VAL}" REVIEWED_SHA="${REVIEWED_SHA}" OVERALL_APPROVED="${OVERALL_APPROVED}" \
+      DELIVERY="${DELIVERY}" REVIEW_DATA_FILE="${REVIEW_DATA_FILE}" bash "${HOOK_SCRIPT}"); then
+    if [ "${#HOOK_OUT}" -gt "${HOOK_MAX_CHARS}" ]; then
+      echo "Warning: review-body-sections.sh printed ${#HOOK_OUT} characters; keeping the first ${HOOK_MAX_CHARS}." >&2
+      HOOK_OUT="${HOOK_OUT:0:${HOOK_MAX_CHARS}}"
+    fi
+    HOOK_OUT=$(printf '%s' "${HOOK_OUT}" | sed 's/<!--/\&lt;!--/g')
+    if [ -n "${HOOK_OUT}" ]; then
+      REVIEW_BODY="${REVIEW_BODY}
+
+${HOOK_OUT}"
+    fi
+  else
+    echo "Warning: review-body-sections.sh exited non-zero; its sections are left out of the review." >&2
+  fi
+  rm -f "${REVIEW_DATA_FILE}"
+fi
+
 # Append blocking findings section if any
 if [ "${HAS_BLOCKING_CHECK}" = "true" ]; then
   BLOCKING_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r '
@@ -423,7 +673,7 @@ if [ "${HAS_BLOCKING_CHECK}" = "true" ]; then
       [(.blocking_findings // []) | group_by(.reviewer)[] |
         . as $group |
         "<details>\n<summary><b>\($group[0].reviewer)</b> — \($group | length) \(if ($group | length) == 1 then "issue" else "issues" end)</summary>\n",
-        ($group[] | "- **\(.severity)** `\(.file):\(.line)` — \(.message)"),
+        ($group[] | "- **\(.severity)** \(if (.file // "") == "" then "" else "`\(.file):\(.line)` — " end)\(.message)\(if (.also_raised_by // []) | length > 0 then " (also raised by \(.also_raised_by | join(", ")))" else "" end)"),
         "</details>"
       ] | .[]
     )
@@ -471,33 +721,28 @@ if [ -n "${UNFILED_OFF_DIFF}" ]; then
 ${UNFILED_OFF_DIFF}"
 fi
 
-# The commit this review covers: the PR head, which is what GitHub records as a formal
-# review's commit_id. A review comment has no commit_id, so the readers take it from this
-# marker (lib-review-delivery.sh, #3626). Carried in both deliveries, so switching works.
-REVIEWED_SHA=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
-if ! [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
-  REVIEWED_SHA=$(git rev-parse HEAD 2>/dev/null || true)
+if [ -n "${IN_PR_OFF_DIFF}" ]; then
+  REVIEW_BODY="${REVIEW_BODY}
+
+### Notes on code this PR added (reported as off-diff, not filed, not blocking)
+${IN_PR_OFF_DIFF}"
 fi
-if [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+
+if [ -n "${REVIEWED_SHA}" ]; then
   REVIEW_BODY="${REVIEW_BODY}
 
 <!-- conductor-review-commit: ${REVIEWED_SHA} -->"
 else
-  REVIEWED_SHA=""
   echo "Warning: could not resolve the PR head commit; the review carries no commit marker." >&2
 fi
 
 # Machine-readable payload for review reuse (#3307). Built from the final,
 # post-adjustment findings so it matches what this review says. base64 keeps a
 # "-->" inside a message from closing the comment. Never fails the step.
-REVIEW_SCOPE_VAL="${SCOPE:-full}"
-REVIEW_SINCE_VAL="${SINCE:-}"
-[[ "${REVIEW_SCOPE_VAL}" == *"{{"* ]] && REVIEW_SCOPE_VAL="full"
-[[ "${REVIEW_SINCE_VAL}" == *"{{"* ]] && REVIEW_SINCE_VAL=""
 if REVIEW_PAYLOAD=$(echo "${PRIOR_OUTPUT}" | jq -r \
   --arg scope "${REVIEW_SCOPE_VAL}" --arg since "${REVIEW_SINCE_VAL}" \
-  --argjson approved "${OVERALL_APPROVED}" '
-  {v: 1, scope: $scope, since: $since, overall_approved: $approved,
+  --argjson approved "${OVERALL_APPROVED}" --argjson incomplete "${REVIEW_INCOMPLETE}" '
+  {v: 1, scope: $scope, since: $since, overall_approved: $approved, incomplete: $incomplete,
    reviewed_by: (.reviewed_by // ""), summary: (.summary // ""),
    blocking_findings: (.blocking_findings // []),
    answered_findings: (.answered_findings // []),
@@ -564,6 +809,12 @@ else
   # blip here used to fail the whole run after every reviewer had finished.
   if [ "${OVERALL_APPROVED}" = "true" ] && [ "${WITHHOLD_APPROVAL}" = "true" ]; then
     echo "Approval withheld (review pipeline changed or unchecked) — submitting a COMMENT review so a person must approve (#3293)…"
+    EVENT="COMMENT"
+    gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+  elif [ "${OVERALL_APPROVED}" = "true" ] && [ "${REVIEW_INCOMPLETE}" = "true" ]; then
+    # A reviewer that should have run didn't (#3665): nothing for iterate-pr to fix, but the
+    # review must not read as an approval. A person re-runs review-pr.
+    echo "Review incomplete (a reviewer that should have run didn't) — submitting a COMMENT review, not an approval…"
     EVENT="COMMENT"
     gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
   elif [ "${OVERALL_APPROVED}" = "true" ]; then
@@ -635,6 +886,10 @@ elif REVIEWS_JSON=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_N
   fi
 fi
 LOOKUP_NOTE=""
+INCOMPLETE_NOTE_CTX=""
+if [ "${REVIEW_INCOMPLETE}" = "true" ]; then
+  INCOMPLETE_NOTE_CTX=" The review is incomplete: a reviewer that should have run didn't; re-run review-pr."
+fi
 if [ -z "${REVIEW_URL}" ]; then
   echo "Warning: could not look up the URL of the review just posted on PR #${PR_NUMBER}; it is not recorded." >&2
   LOOKUP_NOTE=" (its URL could not be looked up)"
@@ -642,9 +897,10 @@ fi
 
 if FLOW_JSON=$(jq -nc \
   --arg id "${REVIEW_ID}" --arg url "${REVIEW_URL}" --arg event "${EVENT}" \
-  --arg pr "${PR_NUMBER}" --arg note "${LOOKUP_NOTE}" --argjson approved "${OVERALL_APPROVED}" '
+  --arg pr "${PR_NUMBER}" --arg note "${LOOKUP_NOTE}" --argjson approved "${OVERALL_APPROVED}" \
+  --arg incomplete "${INCOMPLETE_NOTE_CTX}" '
   {markers: [],
-   context: ("Submitted \($event) review for PR #\($pr)" + (if $url != "" then ": \($url)" else $note end)),
+   context: ("Submitted \($event) review for PR #\($pr)" + (if $url != "" then ": \($url)" else $note end) + $incomplete),
    review_id: (if $id == "" then null else ($id | tonumber? // null) end),
    review_url: (if $url == "" then null else $url end),
    event: $event,

@@ -288,6 +288,85 @@ wording: `check-pr-ready.sh` matches it in a posted review. The base `submit-rev
 both itself when the flag isn't `"true"` or `"false"`, for a repo that overrides `review-pr.wf`
 without passing them.
 
+### Review body sections
+
+The base `submit-review.sh` writes these sections into the review body (#3665), so a repo
+doesn't need its own copy for them. Three can be switched off in `[review]`; each defaults to
+`true`, and a value other than `true` or `false` is a warning that keeps the default:
+
+```toml
+# .conductor/pipeline.toml
+[review]
+skipped_reviewers = true   # the "Skipped reviewers" section and the partial / Incomplete heading
+since_last_review = true   # how each blocking finding of the previous round ended
+coverage          = true   # the **Scope:** line
+```
+
+- **Skipped reviewers.** `submit-review.sh` runs `detect-file-types.sh` and
+  `detect-workflow-changes.sh` again and compares their markers with the reviewers that
+  reported. Architecture and DRY Abstraction always run. Security (`has_security_changes`),
+  Performance, Error Handling and Test Coverage (`has_code_changes`) are conditional. A
+  conditional reviewer the diff didn't need makes the heading
+  `All Clear (partial: N of 6 reviewers skipped)`, and the section names each one and the
+  detector's reason. One that should have run and didn't, including Workflow Semantics on a
+  workflow change, or one whose condition couldn't be checked because a detector failed, makes
+  the review **Incomplete**. An Incomplete review never posts an approval, its data payload has
+  `incomplete: true`, and `check-pr-ready.sh` refuses it. Re-run review-pr to replace it.
+  Reviewers a repo's hooks add aren't on the roster. A repo whose own detectors emit other
+  markers turns this off.
+- **Scope.** `**Scope:** the full PR (N files)`, or
+  ``**Scope:** N commits since the last review (`abc1234`, M files)`` for an incremental round.
+- **Since the last review.** One line for each blocking finding of the previous round
+  (fetch-previous-round's `previous_blocking`, which review-pr passes to `submit-review` in
+  `PRIOR_CONTEXTS`). Each line says **Still open**, **Answered** (the aggregator's
+  `answered_findings`, under its trusted-author rules), **Decided at the plan gate**
+  (`decided_findings`), **Fixed** in the commit that changed the finding's line
+  (`git blame --reverse`), or **Resolved**. Without a previous round, the section is left out.
+- **Notes on code this PR added.** This one is always on. An incremental round sees only the
+  new commits, so a reviewer can report code that an earlier commit of the same PR added as
+  off-diff. Such a finding is listed as a note instead of being filed as an issue. One on the
+  same file as a blocking finding, at its line or from its reviewer, is dropped as a duplicate.
+
+#### Adding a repo's own sections: `review-body-sections.sh`
+
+For a section only the repo can produce, such as the result of its own `hook-before-review`
+check, add `.conductor/scripts/review-body-sections.sh` to the repo. The base ships none.
+`submit-review.sh` finds it through `lib_path`, runs it with `bash` in the worktree, and puts
+its stdout in the body after the skipped-reviewers section and the self-review notice, before
+the findings. The hook gets these env vars:
+
+| Variable | Value |
+|---|---|
+| `PR_NUMBER`, `BASE_BRANCH` | the PR and its base branch |
+| `SCOPE`, `SINCE` | the scope this round ran with (`full` / `incremental`) |
+| `REVIEWED_SHA` | the PR head the review covers |
+| `OVERALL_APPROVED` | `true` or `false` |
+| `DELIVERY` | `review` or `comment` |
+| `REVIEW_DATA_FILE` | a file holding the final aggregate JSON (blocking, answered, decided and off-diff findings) |
+
+`<!--` in its output is defused, so a hook can't plant a conductor marker. Output past 20000
+characters is cut. A non-zero exit is a warning on stderr: the review goes out without the
+hook's sections. For example, the base-merge section aperture-live-ios writes from its
+`hook-before-review` result:
+
+```bash
+#!/usr/bin/env bash
+# .conductor/scripts/review-body-sections.sh
+f="$(git rev-parse --git-dir)/conductor-review-base-merge.json"
+[ -r "$f" ] && [ "$(jq -r .head "$f")" = "$(git rev-parse HEAD)" ] || {
+  printf '### Base branch\n**Not checked:** no result from the base-branch check for this commit.\n'
+  exit 0
+}
+case "$(jq -r .status "$f")" in
+  clean) ;;
+  behind) printf '### Base branch\n**Warning:** %s\n' "$(jq -r .summary "$f")" ;;
+  *) printf '### Base branch\n%s\n' "$(jq -r .summary "$f")" ;;
+esac
+```
+
+A change to a repo's `review-body-sections.sh` counts as a review-pipeline change
+(`lib-review-pipeline.sh`), like a change to `submit-review.sh`.
+
 ## Hooks
 
 The base workflows have named extension points, so a repo changes what happens at one place
