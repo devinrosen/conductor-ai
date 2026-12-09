@@ -15,7 +15,8 @@ use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::{AgentCommands, CONDUCTOR_RUN_ID_ENV};
 use crate::helpers::{
-    generate_plan, join_prompt_writer, read_and_maybe_cleanup_prompt_file, write_prompt_to_stdin,
+    apply_agent_isolation, generate_plan, join_prompt_writer, read_and_maybe_cleanup_prompt_file,
+    write_prompt_to_stdin,
 };
 
 pub fn handle_agent(command: AgentCommands, conn: &Connection, config: &Config) -> Result<()> {
@@ -174,6 +175,39 @@ fn headless_resume_session_id(
     Ok(resumable)
 }
 
+/// The registered repo of the run's worktree, if the run has one.
+fn worktree_repo(
+    conn: &rusqlite::Connection,
+    config: &Config,
+    worktree_id: Option<&str>,
+) -> Option<conductor_core::repo::Repo> {
+    let wt = WorktreeManager::new(conn, config)
+        .get_by_id(worktree_id?)
+        .ok()?;
+    RepoManager::new(conn, config).get_by_id(&wt.repo_id).ok()
+}
+
+/// Whether an agent run is launched isolated from the user's Claude setup (#3729): the user's
+/// `[repos.<slug>] isolate_agents`, else `[agents] isolate` in the registered checkout's
+/// `.conductor/pipeline.toml` (never the worktree's own file), else on. A `pipeline.toml` that can't be read keeps
+/// isolation on, with a warning: a broken file must not widen what agents load.
+fn agent_isolation(
+    config: &Config,
+    repo: Option<&conductor_core::repo::Repo>,
+) -> conductor_core::pipeline::AgentIsolation {
+    let user = repo
+        .and_then(|r| config.repos.get(&r.slug))
+        .and_then(|s| s.isolate_agents);
+    let repo_path = repo.map(|r| r.local_path.as_str()).unwrap_or("");
+    match conductor_core::pipeline::resolve_agent_isolation(user, std::path::Path::new(repo_path)) {
+        Ok(isolation) => isolation,
+        Err(e) => {
+            eprintln!("[conductor] Warning: {e}; keeping agent isolation on");
+            conductor_core::pipeline::AgentIsolation::default()
+        }
+    }
+}
+
 /// Run a Claude agent for a worktree as a headless subprocess.
 ///
 /// Uses `--output-format stream-json` to emit structured events. Claude's output is streamed
@@ -227,10 +261,32 @@ pub(crate) fn run_agent(
         prompt.to_string()
     };
 
+    // The run's registered repo: its worktree's repo (also the GitHub App token's owner),
+    // else, for the isolation settings only, the repo whose checkout contains the working
+    // directory.
+    let wt_repo = worktree_repo(conn, &config, run.worktree_id.as_deref());
+    let settings_repo = wt_repo.clone().or_else(|| {
+        RepoManager::new(conn, &config)
+            .find_by_path(std::path::Path::new(worktree_path))
+            .ok()
+            .flatten()
+    });
+    let isolation = agent_isolation(&config, settings_repo.as_ref());
+    if isolation.enabled {
+        eprintln!(
+            "[conductor] Agent isolation: on (no MCP servers, user plugins, user settings or auto-memory)"
+        );
+    } else {
+        eprintln!(
+            "[conductor] Agent isolation: off ({} = false)",
+            isolation.source.describe()
+        );
+    }
+
     // Phase 1: Plan generation (only for new runs, not resumes)
     if resume_session_id.is_none() {
         eprintln!("[conductor] Phase 1: Generating plan...");
-        match generate_plan(worktree_path, &effective_prompt, &config) {
+        match generate_plan(worktree_path, &effective_prompt, &config, isolation.enabled) {
             Some(steps) => {
                 eprintln!("[conductor] Plan ({} steps):", steps.len());
                 for (i, step) in steps.iter().enumerate() {
@@ -361,6 +417,8 @@ pub(crate) fn run_agent(
         if let Some(pattern) = effective_perm_mode.allowed_tools() {
             cmd.arg("--allowedTools").arg(pattern);
         }
+        // Every turn, feedback resumes included, so a resumed session keeps the same setup.
+        apply_agent_isolation(&mut cmd, isolation.enabled);
         cmd.env(CONDUCTOR_RUN_ID_ENV, run_id)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -381,16 +439,11 @@ pub(crate) fn run_agent(
         // Inject GH_TOKEN from the GitHub App installation token so all `gh` calls
         // made by the agent (including `gh pr create`) use the bot identity rather
         // than the human `gh` CLI user. Fall back gracefully when not configured.
-        let repo_owner: String = (|| -> Option<String> {
-            let wt_id = run.worktree_id.as_deref()?;
-            let wt = WorktreeManager::new(conn, &config).get_by_id(wt_id).ok()?;
-            let repo = RepoManager::new(conn, &config)
-                .get_by_id(&wt.repo_id)
-                .ok()?;
-            let (owner, _) = github::parse_github_remote(&repo.remote_url)?;
-            Some(owner)
-        })()
-        .unwrap_or_default();
+        let repo_owner: String = wt_repo
+            .as_ref()
+            .and_then(|repo| github::parse_github_remote(&repo.remote_url))
+            .map(|(owner, _)| owner)
+            .unwrap_or_default();
         match github_app::resolve_named_app_token(&config, bot_name, &repo_owner, "agent-run") {
             github_app::TokenResolution::AppToken(token) => {
                 if let Some(name) = bot_name {

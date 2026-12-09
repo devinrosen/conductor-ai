@@ -90,6 +90,30 @@ pub fn repo_layer_is_worktree(working_dir: &Path, repo_path: &Path) -> bool {
         && working_dir.join(".conductor").is_dir()
 }
 
+/// The setting a `pipeline.toml` read yields for `working_dir`, layered: the worktree's file
+/// when it exists (it shadows the repo's file as a whole, so `read` returning `Some` stops the
+/// search even when the setting itself is absent), else the repo's, unless the worktree is the
+/// repo layer. `None` when no file applies. An empty path means "none", not the current
+/// directory. `read` reads one root's `pipeline.toml`: `Ok(None)` when it has no file.
+pub fn layered_pipeline_setting<T>(
+    working_dir: &Path,
+    repo_path: &Path,
+    read: impl Fn(&Path) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if !working_dir.as_os_str().is_empty() {
+        if let Some(found) = read(working_dir)? {
+            return Ok(Some(found));
+        }
+    }
+    if repo_path != working_dir
+        && !repo_path.as_os_str().is_empty()
+        && !repo_layer_is_worktree(working_dir, repo_path)
+    {
+        return read(repo_path);
+    }
+    Ok(None)
+}
+
 /// The `(worktree, repo layer)` roots a lookup in `working_dir` searches. The one place that
 /// picks both: an empty path stands for the other one, never the current directory, and the
 /// repo layer is the one [`lookup_repo_root`] chooses.
