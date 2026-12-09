@@ -8,14 +8,16 @@ workflow hook-reviewers {
   }
 
   // The inputs review-pr passes to hook-reviewers. A child doesn't see the parent's
-  // variables, so a hook declares all five; previous_round and user_decisions feed the
-  // shared review-diff-scope prompt.
+  // variables, so a hook declares all six; previous_round and user_decisions feed the
+  // shared review-diff-scope prompt, and only_reviewers is review-pr's selection in a
+  // disputed-only re-review (#3720), "" otherwise.
   inputs {
     base_branch default = ""
     scope default = "full"
     since default = ""
     previous_round default = ""
     user_decisions default = ""
+    only_reviewers default = ""
   }
 
   // DB Migrations: fires on conductor-core/src/db/migrations/**. An incremental
@@ -40,13 +42,25 @@ workflow hook-reviewers {
     }
   }
 
+  // Which of the two run (#3720): without only_reviewers, each on its detect marker as
+  // before; with it, only the selected ones. Not named select-reviewers: the aggregator reads
+  // the last select-reviewers entry (review-pr's) for the carried reviewers.
+  script select-hook-reviewers {
+    run = ".conductor/scripts/select-reviewers.sh"
+    env = {
+      ONLY_REVIEWERS = "{{only_reviewers}}"
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+      REVIEWERS      = "review-db-migrations:detect-db-migrations.has_db_migrations review-doc-accuracy:detect-engine-doc-changes.has_engine_doc_changes"
+    }
+  }
+
   // The step names must start with review-: aggregate-reviews.sh finds reviewers by that
   // convention, and each reviewer emits the review-findings schema.
   parallel {
     output    = "review-findings"
     with      = ["review-diff-scope", "off-diff-findings"]
     fail_fast = false
-    call review-db-migrations { retries = 1  if = "detect-db-migrations.has_db_migrations" }
-    call review-doc-accuracy  { retries = 1  if = "detect-engine-doc-changes.has_engine_doc_changes" }
+    call review-db-migrations { retries = 1  if = "select-hook-reviewers.run_review_db_migrations" }
+    call review-doc-accuracy  { retries = 1  if = "select-hook-reviewers.run_review_doc_accuracy" }
   }
 }

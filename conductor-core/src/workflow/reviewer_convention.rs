@@ -18,7 +18,7 @@ pub(crate) const REVIEWER_WORKFLOWS: &[&str] =
     &["review-pr", "hook-reviewers", "hook-before-review"];
 
 /// `review-*` step names the aggregator does not treat as reviewers. Mirrors
-/// `is_reviewer` in `.conductor/scripts/aggregate-reviews.sh`; change both together.
+/// `is_reviewer_step` in `.conductor/scripts/lib-reviewers.sh`; change both together.
 pub(crate) const NON_REVIEWER_REVIEW_STEPS: &[&str] = &["review-reply-check", "review-aggregator"];
 
 const REVIEW_FINDINGS_SCHEMA: &str = "review-findings";

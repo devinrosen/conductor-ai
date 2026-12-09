@@ -150,11 +150,23 @@ workflow iterate-pr {
       // this cycle's scope (a reused review's own scope when one was reused).
       unless triage-reviews.has_to_address {
         if triage-reviews.has_pushback {
+          // Re-run only the disputed reviewers (#3720): every reviewer with a blocking finding
+          // in the review being disputed, plus those triage pushed back on. review-pr carries
+          // the others from that review while HEAD is the commit it reviewed (nothing was
+          // pushed); otherwise, or when the set is empty, it runs the full review.
+          script disputed-reviewers {
+            run = ".conductor/scripts/disputed-reviewers.sh"
+            env = {
+              PRIOR_CONTEXTS = "{{prior_contexts}}"
+            }
+          }
+
           call workflow review-pr {
             inputs {
               scope = "{{review_scope}}"
               since = "{{review_since}}"
               plan_decisions = "{{plan_decisions}}"
+              only_reviewers = "{{only_reviewers}}"
             }
           }
 
