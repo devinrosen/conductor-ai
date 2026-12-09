@@ -211,10 +211,7 @@ pub fn load_agent_layered(
             extra_plugin_dirs,
             fallback,
         ),
-        AgentSpec::Path(rel_path) => load_agent_by_path(
-            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
-            rel_path,
-        ),
+        AgentSpec::Path(rel_path) => load_agent_by_path(worktree_path, repo_path, rel_path),
     }
 }
 
@@ -235,12 +232,15 @@ fn find_in_tier(
 
 /// Verify that `path` (canonicalized) is contained within `base` (canonicalized).
 /// Returns the canonicalized path on success.
-fn validate_path_within_base(path: &Path, base: &str) -> Result<PathBuf> {
+fn validate_path_within_base(path: &Path, base: &Path) -> Result<PathBuf> {
     let canonical = path.canonicalize().map_err(|_| {
         ConductorError::AgentConfig(format!("Agent file not found: '{}'", path.display()))
     })?;
-    let canonical_base = PathBuf::from(base).canonicalize().map_err(|e| {
-        ConductorError::AgentConfig(format!("Failed to canonicalize base '{base}': {e}"))
+    let canonical_base = base.canonicalize().map_err(|e| {
+        ConductorError::AgentConfig(format!(
+            "Failed to canonicalize base '{}': {e}",
+            base.display()
+        ))
     })?;
     if !canonical.starts_with(&canonical_base) {
         return Err(ConductorError::AgentConfig(format!(
@@ -299,7 +299,7 @@ fn load_agent_by_name(
     for dir in extra_plugin_dirs {
         let path = Path::new(dir).join("agents").join(&filename);
         if path.is_file() {
-            validate_path_within_base(&path, dir)?;
+            validate_path_within_base(&path, Path::new(dir))?;
             return parse_agent_file(&path, None);
         }
     }
@@ -322,15 +322,18 @@ fn load_agent_by_name(
 /// Resolve an agent from an explicit path relative to the repository root.
 ///
 /// The path must remain within the repository root (no escaping via `../`).
-fn load_agent_by_path(repo_path: &str, rel_path: &str) -> Result<AgentDef> {
+/// An explicit agent path resolves against the repo layer [`crate::pipeline::lookup_paths`]
+/// picks for the worktree.
+fn load_agent_by_path(worktree_path: &str, repo_path: &str, rel_path: &str) -> Result<AgentDef> {
     if Path::new(rel_path).is_absolute() {
         return Err(ConductorError::AgentConfig(format!(
             "Explicit agent path '{rel_path}' must be relative, not absolute"
         )));
     }
 
-    let joined = PathBuf::from(repo_path).join(rel_path);
-    let canonical = validate_path_within_base(&joined, repo_path)?;
+    let (_, base) = crate::pipeline::lookup_paths(Path::new(worktree_path), Path::new(repo_path));
+    let joined = base.join(rel_path);
+    let canonical = validate_path_within_base(&joined, base)?;
 
     if !canonical.is_file() {
         return Err(ConductorError::AgentConfig(format!(
@@ -417,16 +420,13 @@ fn collect_md_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>> {
 /// 3. `.claude/agents/` in the worktree
 /// 4. `.claude/agents/` in the repo root
 pub fn load_all_agents(worktree_path: &str, repo_path: &str) -> Result<Vec<AgentDef>> {
-    let lookup_repo = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
-    let mut search_dirs: Vec<PathBuf> = vec![
-        PathBuf::from(worktree_path)
-            .join(".conductor")
-            .join("agents"),
-        PathBuf::from(lookup_repo).join(".conductor").join("agents"),
-        PathBuf::from(worktree_path).join(".claude").join("agents"),
-        PathBuf::from(lookup_repo).join(".claude").join("agents"),
-    ];
-    search_dirs.dedup();
+    // Tier-major: every local root's `.conductor/agents`, then every local root's
+    // `.claude/agents`.
+    let roots = crate::pipeline::local_roots(Path::new(worktree_path), Path::new(repo_path));
+    let mut search_dirs: Vec<PathBuf> = [".conductor", ".claude"]
+        .iter()
+        .flat_map(|tier| roots.iter().map(move |r| r.join(tier).join("agents")))
+        .collect();
     // The pinned pipeline base's agents come last: any repo copy of the same name wins.
     let fallback =
         crate::pipeline::cached_fallback_roots(Path::new(worktree_path), Path::new(repo_path));

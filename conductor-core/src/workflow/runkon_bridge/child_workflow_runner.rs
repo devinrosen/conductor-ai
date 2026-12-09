@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use runkon_flow::engine_error::EngineError;
 
 use super::{bridge_lock_err, wrap_child_workflow_err};
-use crate::workflow::manager::definitions::{effective_paths, load_layered};
+use crate::workflow::manager::definitions::load_layered;
 
 /// Load `workflow_name` through the parent run's layers (worktree, repo, pinned base): the
 /// lookup both `child_workflow_exists` and `execute_child` use.
@@ -17,10 +17,9 @@ fn load_parent_layered(
         .run_ctx
         .get(crate::workflow::engine_keys::REPO_PATH)
         .unwrap_or_default();
-    let (layer_wd, layer_repo) = effective_paths(&parent_working_dir, &parent_repo_path);
-    let layers = runkon_flow::lookup::PipelineLayers::new(
-        std::path::Path::new(layer_wd),
-        std::path::Path::new(layer_repo),
+    let layers = crate::pipeline::worktree_layers(
+        std::path::Path::new(&parent_working_dir),
+        std::path::Path::new(&parent_repo_path),
         parent_ctx.run_ctx.fallback_roots(),
     );
     load_layered(&layers, workflow_name)
@@ -373,8 +372,10 @@ impl ConductorChildWorkflowRunner {
         use crate::pipeline::{FetchPolicy, RunPipeline};
         let wrap = |e: crate::error::ConductorError| EngineError::Workflow(e.to_string());
         self.ensure_base();
-        let (wd, repo) = effective_paths(&target.working_dir, &target.repo_path);
-        let (wd, repo) = (std::path::Path::new(wd), std::path::Path::new(repo));
+        let (wd, repo) = crate::pipeline::lookup_paths(
+            std::path::Path::new(&target.working_dir),
+            std::path::Path::new(&target.repo_path),
+        );
         if target.retargeted && target.repo_path != parent_repo_path {
             return RunPipeline::resolve(wd, repo, FetchPolicy::FetchIfMissing).map_err(wrap);
         }
