@@ -282,14 +282,18 @@ pub(crate) fn sync_repo(
 #[cfg(test)]
 mod tests {
     use super::{
-        join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
+        join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file, truncate_str,
+        write_prompt_to_stdin,
     };
 
     #[test]
     fn parse_pr_arg_accepts_number_url_and_owner_repo_ref() {
         assert_eq!(parse_pr_arg("123"), Ok(123));
         assert_eq!(parse_pr_arg(" 123 "), Ok(123));
-        assert_eq!(parse_pr_arg("https://github.com/owner/repo/pull/77"), Ok(77));
+        assert_eq!(
+            parse_pr_arg("https://github.com/owner/repo/pull/77"),
+            Ok(77)
+        );
         assert_eq!(parse_pr_arg("owner/repo#45"), Ok(45));
     }
 
