@@ -289,13 +289,15 @@ fn unknown_ticket_input_error(spec: &str, repo: Option<&crate::repo::Repo>) -> C
 /// Work out the ticket a run is about (#3711): the launcher's `caller` ticket ID, else
 /// the worktree's linked ticket, else a non-empty `ticket_id` input resolved in `repo`
 /// (a ticket ULID, an issue number, `#N` or another source ID such as a Jira key).
-/// An input that names no ticket is an error, so the run fails before it starts.
+/// An input that names no ticket is an error, so the run fails before it starts,
+/// unless `lenient` (a dry run or smoke), where it stays a plain input.
 fn resolve_run_ticket(
     conn: &Connection,
     caller: Option<&str>,
     wt: Option<&crate::worktree::Worktree>,
     repo: Option<&crate::repo::Repo>,
     inputs: &HashMap<String, String>,
+    lenient: bool,
 ) -> Result<Option<RunTicket>> {
     let syncer = crate::tickets::TicketSyncer::new(conn);
     if let Some(tid) = caller {
@@ -326,6 +328,10 @@ fn resolve_run_ticket(
             ticket,
             source: RunTicketSource::Input,
         })),
+        // A dry run or smoke may carry a placeholder `ticket_id`: it stays a plain input.
+        Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) if lenient => {
+            Ok(None)
+        }
         Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) => {
             Err(unknown_ticket_input_error(spec, repo))
         }
@@ -1161,6 +1167,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             fetched_worktree.as_ref(),
             fetched_repo.as_ref(),
             &defaulted_inputs,
+            params.exec_config.dry_run || params.smoke.is_some(),
         )?;
         let run_ticket_id: Option<String> = run_ticket.as_ref().map(|rt| rt.ticket.id.clone());
 
