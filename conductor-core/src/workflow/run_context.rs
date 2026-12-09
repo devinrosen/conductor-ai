@@ -78,10 +78,7 @@ impl WorktreeRunContext {
 
     /// The first lookup after the run's worktree pins a base the run should follow (a first
     /// pin, #3618, or a newer one, #3663) moves the run to it and records it on the run.
-    pub(crate) fn with_pin_follower(
-        mut self,
-        follower: Arc<crate::pipeline::PinFollower>,
-    ) -> Self {
+    pub(crate) fn with_pin_follower(mut self, follower: Arc<crate::pipeline::PinFollower>) -> Self {
         self.follower = Some(follower);
         self
     }
@@ -370,7 +367,13 @@ mod pin_follower_tests {
         let ws = bare_ws(None);
         let w = ws.path().to_str().unwrap();
         let ctx = WorktreeRunContext::new(w, w, None, None, None, "r", "wf", None, None)
-            .with_pin_follower(Arc::new(PinFollower::new(ws.path(), ws.path(), "/no/db", "r", None)));
+            .with_pin_follower(Arc::new(PinFollower::new(
+                ws.path(),
+                ws.path(),
+                "/no/db",
+                "r",
+                None,
+            )));
         assert!(ctx.fallback_roots().is_empty());
     }
 
@@ -379,7 +382,13 @@ mod pin_follower_tests {
         let ws = bare_ws(Some("not a version!"));
         let w = ws.path().to_str().unwrap();
         let run_id = "r-pin-follower-error";
-        let late = Arc::new(PinFollower::new(ws.path(), ws.path(), "/no/db", run_id, None));
+        let late = Arc::new(PinFollower::new(
+            ws.path(),
+            ws.path(),
+            "/no/db",
+            run_id,
+            None,
+        ));
         let ctx = WorktreeRunContext::new(w, w, None, None, None, run_id, "wf", None, None)
             .with_pin_follower(Arc::clone(&late));
         assert!(ctx.fallback_roots().is_empty());

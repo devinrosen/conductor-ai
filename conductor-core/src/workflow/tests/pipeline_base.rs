@@ -439,7 +439,10 @@ fn install_old_and_new_base(old: &str, new: &str) -> String {
     install_fixture_base(
         &base_cache_root(),
         old,
-        &[("scripts/check.sh", "#!/bin/sh\necho 'old base' >&2\nexit 1\n")],
+        &[(
+            "scripts/check.sh",
+            "#!/bin/sh\necho 'old base' >&2\nexit 1\n",
+        )],
     );
     let check = format!(
         "#!/bin/sh\ncase \"$CONDUCTOR_PIPELINE_BASE\" in */{new}/*) ;; *) exit 1 ;; esac\n{}",
@@ -567,12 +570,12 @@ fn a_run_ignores_a_newer_pin_in_the_registered_checkout() {
     p.repo_path = checkout.path().display().to_string();
     let result = crate::workflow::execute_workflow_standalone(&p);
     let failed = result.map(|r| !r.all_succeeded).unwrap_or(true);
-    assert!(
-        failed,
-        "the run must not follow a pin outside its worktree"
-    );
+    assert!(failed, "the run must not follow a pin outside its worktree");
     let pin = std::fs::read_to_string(checkout.path().join(".conductor/pipeline.toml")).unwrap();
-    assert!(pin.contains(v2), "the step really did move the checkout's pin: {pin}");
+    assert!(
+        pin.contains(v2),
+        "the step really did move the checkout's pin: {pin}"
+    );
     assert_eq!(recorded(&e, "checkout-pin").unwrap().base_version, v1);
 }
 
