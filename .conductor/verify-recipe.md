@@ -1,6 +1,8 @@
 # Verify recipe — conductor-ai
 
-What `verify-acceptance` runs to check a reviewed PR against its issue. CI already gates fmt, clippy and the full test suite, so do not re-run the workspace suite: run only what shows the issue's behaviour. Run everything from this worktree.
+What `verify-acceptance` runs to check a reviewed PR against its issue. Run only what shows the issue's behaviour. Run everything from this worktree.
+
+Checks that come from CI: clippy, the workspace tests and workflow validation are required checks, which check-pr-ready confirmed green on the head, so do not re-run them. Format is not required: read it with `ci-check-result.sh <sha> Format` or run `cargo fmt --all --check`. The pipeline fixture suite (CI's **Pipeline Scripts**) is not a required check, and its job reports success even when the path filter skipped every step, so read it with `.conductor/scripts/ci-check-result.sh` as **Pipeline changes** says.
 
 ## Build
 
@@ -23,7 +25,18 @@ What `verify-acceptance` runs to check a reviewed PR against its issue. CI alrea
 
 ## Pipeline changes
 
-- A change under `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**`: run the full `.conductor/tests/run.sh`. It takes more than 10 minutes on a developer machine, so never run it as one foreground call. Start it detached:
+- A change under `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `.github/actions/**` or `.github/workflows/ci.yml` (the Pipeline Scripts path filter):
+  1. **Full suite from CI.** Confirm `git rev-parse HEAD` equals `gh pr view --json headRefOid -q .headRefOid`, then run:
+     ```
+     .conductor/scripts/ci-check-result.sh "$(git rev-parse HEAD)" "Pipeline Scripts" "Run pipeline script tests"
+     ```
+     - `result=pass` (exit 0): record the check with `result: pass`, the output line as the excerpt and its `url` as `link`. Do **not** run the full `run.sh`.
+     - `result=fail` (exit 1): record it as `fail` with the link. CI's suite failed on this head; don't try to outvote it with a local run.
+     - `result=skipped`, `pending` or `missing` (exit 3), or exit 2: CI gives no evidence for this head. Run the full `run.sh` locally as below, and say in its excerpt why CI wasn't used.
+  2. **Targeted fixture files, always.** Run the fixture files that cover the issue's criteria and the diff: every changed `.conductor/tests/test-*.sh`, and for each changed script the test files that name it (`grep -l <script basename> .conductor/tests/test-*.sh`), for example `test-release-finish.sh` for `scripts/release/finish.sh`. Run them in one call, `bash .conductor/tests/run.sh <file> [<file> ...]`. When the set includes `test-verify-and-merge.sh` or more than about 3 files, start it detached as below, since it can outlive 10 minutes. Pass or fail comes from its `passed: N, failed: M` line, as for the full suite.
+  3. Run the full local `run.sh` anyway when a criterion is about the suite as a whole (run.sh itself, its parallelism, the temp-leak checks).
+
+  **Running `run.sh` locally** (the full suite, or a long targeted set): it takes more than 10 minutes on a developer machine, so never run it as one foreground call. Start it detached (add the file names after `run.sh` for a targeted set):
   ```
   log=$(mktemp "${TMPDIR:-/tmp}/run-sh.XXXXXX"); nohup bash .conductor/tests/run.sh > "$log" 2>&1 & echo "pid=$! log=$log"
   ```
