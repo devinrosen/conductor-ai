@@ -124,7 +124,7 @@ rm -f "$pr_create_err"
 
 if [ "$created" -eq 1 ] && [ -n "$ticket_id" ]; then
   if body=$(gh pr view "$pr_url" --json body -q .body); then
-    if printf '%s' "$body" | grep -qiE "(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+#${ticket_id}([^0-9]|$)"; then
+    if grep -qiE "(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+#${ticket_id}([^0-9]|$)" <<< "$body"; then
       : # body already links the ticket
     else
       if [ -n "$body" ]; then

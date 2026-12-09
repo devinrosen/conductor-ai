@@ -322,7 +322,7 @@ applied=$(cat "$stub/labels_applied" 2>/dev/null)
 case "$created" in *pwned*) fail "pwned label was created: $created" ;; esac
 case "$applied" in *pwned*) fail "pwned label was applied: $applied" ;; esac
 for l in conductor-off-diff bug security; do
-  printf '%s\n' "$applied" | grep -qx "$l" || fail "label $l not applied: $applied"
+  grep -qx "$l" <<< "$applied" || fail "label $l not applied: $applied"
 done
 
 case_begin "every label aggregate-reviews can produce is in the submit-review allowlist (#3539)"

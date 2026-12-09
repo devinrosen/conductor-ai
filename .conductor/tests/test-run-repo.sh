@@ -175,7 +175,7 @@ homes=$(printf '%s\n' "$STDOUT" | sed -n 's/^HOME //p')
 tmps=$(printf '%s\n' "$STDOUT" | sed -n 's/^TMP //p')
 [ "$(printf '%s\n' "$homes" | sort -u | wc -l | tr -d ' ')" = 2 ] || fail "the homes are not distinct: $homes"
 [ "$(printf '%s\n' "$tmps" | sort -u | wc -l | tr -d ' ')" = 2 ] || fail "the temp dirs are not distinct: $tmps"
-printf '%s\n' "$homes" "$tmps" | grep -qv '/pipeline-test-run\.[^/]*/slots/' && fail "a dir is outside the run dir's slots: $homes $tmps"
+printf '%s\n' "$homes" "$tmps" | grep -v '/pipeline-test-run\.[^/]*/slots/' >/dev/null && fail "a dir is outside the run dir's slots: $homes $tmps"
 
 case_begin "a bad -j exits 2 with the usage line"
 for bad in "-j 0" "-j x" "-j -1" "-j" "-j0" "--jobs 07"; do
@@ -197,7 +197,7 @@ assert_exit 0
 assert_stdout_contains "JOBS 3"
 run_jobs_env "" --repo "$repo"
 assert_exit 0
-printf '%s\n' "$STDOUT" | grep -qE '^JOBS [1-9][0-9]*$' || fail "no CPU-count default: $STDOUT"
+grep -qE '^JOBS [1-9][0-9]*$' <<< "$STDOUT" || fail "no CPU-count default: $STDOUT"
 
 case_begin "-j works before and after --repo, as -j N, -jN and --jobs N"
 for args in "-j 2 --repo $ordered" "--repo $ordered -j2" "--jobs 2 --repo $ordered"; do
@@ -205,6 +205,34 @@ for args in "-j 2 --repo $ordered" "--repo $ordered -j2" "--jobs 2 --repo $order
   run_repo $args
   [ "$EXIT" -eq 0 ] || fail "run.sh $args exited $EXIT"
   assert_stdout_is "$ordered_out"
+done
+
+for jobs_arg in "" "-j 1"; do
+case_begin "run.sh ${jobs_arg:-(default -j)} stopped with TERM stops the test, removes its run dir and exits 143 (#3692)"
+repo=$(make_repo)
+tmp=$(cd "$(scratch_dir)" && pwd)
+marker="$tmp/started"
+# Ends on its own after about 5s, so a run.sh that ignores TERM can't hang the suite.
+cat > "$repo/.conductor/tests/test-slow.sh" <<EOF2
+#!/usr/bin/env bash
+touch "$marker"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.25; done
+echo "PASS  slow"
+EOF2
+env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
+  # shellcheck disable=SC2086
+  bash "$RUN_SH" $jobs_arg --repo "$repo" test-slow.sh >"$tmp/out" 2>&1 &
+pid=$!
+n=0
+while [ ! -e "$marker" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+[ -e "$marker" ] || fail "the repo test never started"
+kill -TERM "$pid" 2>/dev/null
+wait "$pid"
+EXIT=$?
+assert_exit 143
+left=$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')
+[ -z "$left" ] || fail "run dir left behind: $left"
+grep 'PASS  slow' "$tmp/out" >/dev/null && fail "the test file ran to the end: $(cat "$tmp/out")"
 done
 
 finish

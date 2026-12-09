@@ -53,7 +53,16 @@ exit code. It fails with `temp leak: <path> (test-x.sh)` when a test file leaves
 in the real temp dir, whether the tests passed or not. Since files run at the same time, a test must not
 rely on state another file can touch: no fixed paths, no ports, no global git config (`lib.sh` sets
 `GIT_CONFIG_GLOBAL=/dev/null`) and no writes to the real `$HOME` (point the script's override variable,
-such as `CARGO_HOME` or `FINISH_WEB_LOG`, at a scratch dir).
+such as `CARGO_HOME` or `FINISH_WEB_LOG`, at a scratch dir). A `run.sh` stopped with INT or TERM stops the running test files, removes its run
+dir and exits 130 or 143, at `-j 1` and in parallel (#3692, `test-run-repo.sh`).
+
+Never pipe into a grep that stops reading early (`-q`, `-l`, `-m`, `--quiet`, `--silent`,
+`--files-with-matches`, `--max-count`) in a script, library or test that runs under `set -o pipefail`
+(#3692). grep exits at its first match, the writer gets SIGPIPE and exits 141, and pipefail makes the
+pipeline fail, so an `if` reads a match as no match, at random. Read one variable with a here-string
+(`grep -q pat <<< "$v"`), or let grep read everything (`... | grep pat >/dev/null`). `test-script-lint.sh`
+fails on such a pipe in any `scripts/*.sh` or `tests/*.sh` file with a `set ... pipefail` line, and in
+every `lib*.sh` (a sourced library runs under its caller's options), naming the file and line.
 
 Beware bash 3.2: a `\"` inside a single-quoted jq program nested in `"$( )"` loses its backslash.
 Pass JSON strings with `jq --arg`.

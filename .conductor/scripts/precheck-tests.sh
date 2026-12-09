@@ -46,7 +46,7 @@ if ! merge_base=$(git merge-base HEAD "origin/${base}" 2>/dev/null || git merge-
   echo "WARNING: could not find the merge base with ${base}; running the precheck anyway" >&2
 elif ! changed=$(git diff --name-only "${merge_base}") || ! untracked=$(git ls-files --others --exclude-standard); then
   echo "WARNING: git could not list the changed files; running the precheck anyway" >&2
-elif ! printf '%s\n%s\n' "${changed}" "${untracked}" | grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$|\.snap$'; then
+elif ! printf '%s\n%s\n' "${changed}" "${untracked}" | grep -E '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$|\.snap$' >/dev/null; then
   emit '[]' "PASS: no Rust changes; precheck skipped."
   exit 0
 fi

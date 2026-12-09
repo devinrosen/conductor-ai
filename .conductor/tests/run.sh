@@ -90,24 +90,49 @@ fi
 # new pipeline-test* entry in the real temp dir, fails the run: leaked scratch dirs once piled
 # up by the quarter million (scratch_dir registered them in a subshell), made the suite 6x
 # slower and made bash's getcwd fallback, in a stub started from a deleted cwd, scan them all.
+# A run stopped with INT or TERM (#3692) stops the running test files (the -j 1 child or the
+# pool's scheduler, which stops its files), removes the run dir and exits 130 or 143. Test
+# files never run in the foreground of run.sh, because bash runs a trap only after a
+# foreground child exits.
 ORIG_TMP=${TMPDIR:-/tmp}
 ORIG_TMP=${ORIG_TMP%/}
 tmp_before=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' 2>/dev/null | sort)
 RUN_TMP=$(mktemp -d "$ORIG_TMP/pipeline-test-run.XXXXXX") || { echo "error: mktemp failed" >&2; exit 2; }
 export TMPDIR="$RUN_TMP"
 sched_pid=""
-cleanup() {
+child=""
+# stop_children — stop the -j 1 test file (and the commands it started; TERM, since a
+# background child of a non-interactive shell ignores INT) or the pool's scheduler (which
+# stops its own files), and wait for them.
+stop_children() {
+  if [ -n "$child" ]; then
+    pkill -TERM -P "$child" 2>/dev/null
+    kill -TERM "$child" 2>/dev/null
+    wait "$child" 2>/dev/null
+    child=""
+  fi
   if [ -n "$sched_pid" ] && kill -0 "$sched_pid" 2>/dev/null; then
     kill -TERM "$sched_pid" 2>/dev/null
     wait "$sched_pid" 2>/dev/null
   fi
-  cd /
+}
+cleanup() {
+  stop_children
+  cd / || true
+  [ -d "$RUN_TMP" ] || return 0
   chmod -R u+w "$RUN_TMP" 2>/dev/null
   rm -rf "$RUN_TMP" 2>/dev/null
 }
+# on_signal STATUS — stop the running test files, clean up and exit with STATUS.
+on_signal() {
+  trap '' INT TERM
+  cleanup
+  trap - EXIT
+  exit "$1"
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 if [ "$#" -gt 0 ]; then
   files=()
@@ -208,7 +233,11 @@ for f in "${files[@]}"; do
   fi
   d="$RUN_TMP/slots/$i"
   if [ "$jobs" -eq 1 ]; then
-    run_one "$i" "$f"
+    # In the background, so an INT or TERM trap runs at once (see the top).
+    run_one "$i" "$f" &
+    child=$!
+    wait "$child"
+    child=""
   else
     while [ ! -f "$d/rc" ] && kill -0 "$sched_pid" 2>/dev/null; do
       sleep 0.2
