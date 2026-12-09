@@ -992,7 +992,7 @@ workflow deploy {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(
-            text.contains("Invalid pr value"),
+            text.contains("Invalid PR value"),
             "expected parse error, got: {text}"
         );
     }
@@ -1013,7 +1013,7 @@ workflow deploy {
             .unwrap_or("");
         // Must fail at repo lookup (ghost-repo not found), not at PR parse.
         assert!(
-            !text.contains("Invalid pr value"),
+            !text.contains("Invalid PR value"),
             "should not fail on PR parse; got: {text}"
         );
     }
@@ -1037,7 +1037,7 @@ workflow deploy {
             .unwrap_or("");
         // Must fail at repo lookup (ghost-repo not found), not at PR URL parse.
         assert!(
-            !text.contains("Invalid pr value"),
+            !text.contains("Invalid PR value"),
             "should not fail on PR URL parse; got: {text}"
         );
     }
