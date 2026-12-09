@@ -3460,7 +3460,10 @@ fn test_resolve_in_repo_rejects_ulid_of_other_repo() {
         .resolve_in_repo(&make_repo(), &other_ulid)
         .unwrap_err()
         .to_string();
-    assert!(err.contains(&format!("no ticket {other_ulid} in test-repo")), "{err}");
+    assert!(
+        err.contains(&format!("no ticket {other_ulid} in test-repo")),
+        "{err}"
+    );
 }
 
 #[test]
