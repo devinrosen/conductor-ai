@@ -25,7 +25,7 @@ EXIT=0
 # scratch dir for cleanup didn't work, because callers run scratch_dir in a $(...) subshell
 # and the registration was lost; a quarter of a million leftovers made the suite 6x slower and
 # made bash's getcwd fallback, in a stub started from a deleted cwd, scan them all (#3687).
-TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pipeline-test.XXXXXX") || { echo "FAIL  setup: mktemp failed"; exit 1; }
+TEST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/pipeline-test.XXXXXX") || { echo "FAIL  setup: mktemp failed" >&2; exit 1; }
 export TEST_TMP TMPDIR="$TEST_TMP"
 
 # The last command of an EXIT trap doesn't change the shell's exit status, so the file's
@@ -38,10 +38,45 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
-# Print and exit the file with a failure; used when the environment is broken.
+# The test file's main shell. A die in a subshell sends it USR1 (#3702): bash runs this trap
+# once its foreground subshell has ended, the EXIT trap above still cleans up, and the file
+# exits 1. Subshells reset caught traps, so only the main shell handles it; a test file must
+# not trap or ignore USR1 itself.
+_LIB_MAIN_PID=$$
+trap 'exit 1' USR1
+
+# die MSG — print the FAIL line to stderr and exit the test file with a failure; used when the
+# environment is broken. Called in a subshell, as in `x=$(scratch_dir)`, it stops the whole
+# file, not only the subshell (#3702): it signals the main shell and TERMs every subshell
+# between itself and the main shell, so no caller goes on with an empty value (an empty path
+# makes `git -C "" …`, `cd ""` or `mkdir -p "/x"` act on the current directory). The message
+# goes to stderr so a `$(…)` never captures it as a value; run.sh reads stderr with stdout.
 die() {
-  echo "FAIL  ${CASE_NAME:-setup}: $*"
+  echo "FAIL  ${CASE_NAME:-setup}: $*" >&2
+  if [ "${BASH_SUBSHELL:-0}" -gt 0 ]; then _die_abort_main; fi
   exit 1
+}
+
+# _die_abort_main — from a subshell: USR1 the main shell, then TERM the subshells between this
+# one and it. bash 3.2 has no BASHPID, so this subshell's PID is the parent of an exec'd sh,
+# and the chain up to the main shell comes from ps. Every process on it shares $$, so all are
+# forks of this test file's shell. When the walk doesn't reach the main shell (no ps, a PID
+# gone), nothing is TERMed; the USR1 still stops the file once the outer subshells end.
+_die_abort_main() {
+  local self p chain="" n=0
+  kill -USR1 "$_LIB_MAIN_PID" 2>/dev/null
+  self=$(exec sh -c 'echo $PPID')
+  p=$(ps -o ppid= -p "$self" 2>/dev/null | tr -d ' ')
+  while [ -n "$p" ] && [ "$p" != "$_LIB_MAIN_PID" ] && [ "$p" -gt 1 ] 2>/dev/null && [ "$n" -lt 64 ]; do
+    chain="$chain $p"
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    n=$((n + 1))
+  done
+  if [ "$p" = "$_LIB_MAIN_PID" ] && [ -n "$chain" ]; then
+    # shellcheck disable=SC2086
+    kill -TERM $chain 2>/dev/null
+  fi
+  return 0
 }
 
 case_begin() {
@@ -77,7 +112,9 @@ fail() {
 }
 
 # scratch_dir — print a new temp dir inside TEST_TMP, removed with it when the test file
-# exits; safe to call in a subshell, since nothing needs registering.
+# exits; safe to call in a subshell, since nothing needs registering. When mktemp fails (say
+# TEST_TMP is gone), die stops the whole test file, even from `x=$(scratch_dir)`, and x never
+# holds the FAIL message (#3702).
 scratch_dir() {
   mktemp -d "$TEST_TMP/scratch.XXXXXX" || die "mktemp failed"
 }
@@ -85,7 +122,7 @@ scratch_dir() {
 # scratch_repo — create a git repo on branch main with one commit; print its path.
 scratch_repo() {
   local d
-  d=$(scratch_dir)
+  d=$(scratch_dir) || exit 1
   git -C "$d" init -q >/dev/null 2>&1 || die "git init failed"
   git -C "$d" symbolic-ref HEAD refs/heads/main
   git -C "$d" config commit.gpgsign false
@@ -98,7 +135,7 @@ scratch_repo() {
 # (needs sqlite3); print its path. For lib-branch-home.sh and verify's tripwire.
 scratch_conductor_home() {
   local h
-  h=$(scratch_dir)
+  h=$(scratch_dir) || exit 1
   sqlite3 "$h/conductor.db" "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT);
     INSERT INTO _conductor_meta VALUES ('schema_version', '$1');
     CREATE TABLE marker (v TEXT); INSERT INTO marker VALUES ('real-data');" || die "sqlite3 failed"
