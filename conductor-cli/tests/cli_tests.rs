@@ -765,7 +765,15 @@ fn workflow_run_wait_text_prints_the_run_id_line_first() {
 fn workflow_run_wait_conflicts_with_background() {
     let home = tempfile::tempdir().unwrap();
     conductor_cmd(home.path())
-        .args(["workflow", "run", "hello", "r", "wt", "--wait", "--background"])
+        .args([
+            "workflow",
+            "run",
+            "hello",
+            "r",
+            "wt",
+            "--wait",
+            "--background",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));

@@ -1840,7 +1840,10 @@ fn wait_and_report(conn: &Connection, run_id: &str, args: WaitArgs) -> Result<()
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
-        print!("{}", conductor_core::workflow::format_wait_summary(&summary));
+        print!(
+            "{}",
+            conductor_core::workflow::format_wait_summary(&summary)
+        );
     }
     let code = summary.outcome.exit_code();
     if code != 0 {
