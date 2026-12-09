@@ -1349,20 +1349,29 @@ impl<'a> TicketSyncer<'a> {
     /// ID is tried first, then the source ID. An unknown spec fails with
     /// [`ConductorError::InvalidInput`] naming the spec and suggesting a ticket sync.
     pub fn resolve_in_repo(&self, repo: &crate::repo::Repo, spec: &str) -> Result<Ticket> {
-        let spec = spec.trim();
-        match self.get_by_id(spec) {
-            Ok(t) if t.repo_id == repo.id => return Ok(t),
-            Ok(_) | Err(ConductorError::TicketNotFound { .. }) => {}
-            Err(e) => return Err(e),
-        }
-        let source_id = spec.trim_start_matches('#');
-        match self.get_by_source_id(&repo.id, source_id) {
-            Ok(t) => Ok(t),
-            Err(ConductorError::TicketNotFound { .. }) => {
-                Err(no_ticket_in_repo_error(spec, &repo.slug))
-            }
-            Err(e) => Err(e),
-        }
+        let mut tickets = self.resolve_specs_in_repo(repo, &[spec.to_string()])?;
+        Ok(tickets.remove(0))
+    }
+
+    /// Resolve several user-supplied ticket specs to tickets of `repo`, in order.
+    ///
+    /// The one place that normalises a spec (trim, leading `#` stripped) and maps an
+    /// unresolvable one to [`no_ticket_in_repo_error`]; [`Self::resolve_in_repo`] and
+    /// worktree stack creation both go through it.
+    pub fn resolve_specs_in_repo(
+        &self,
+        repo: &crate::repo::Repo,
+        specs: &[String],
+    ) -> Result<Vec<Ticket>> {
+        let normalised: Vec<String> = specs
+            .iter()
+            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .collect();
+        self.resolve_tickets_in_repo(&repo.id, &normalised)
+            .map_err(|e| match e {
+                ConductorError::TicketNotFound { id } => no_ticket_in_repo_error(&id, &repo.slug),
+                e => e,
+            })
     }
 }
 

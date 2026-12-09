@@ -731,18 +731,7 @@ impl<'a> WorktreeManager<'a> {
         // Resolve all caller-supplied IDs in 2 DB queries (batch ULID + batch source_id).
         // A leading `#` on an issue number (`#42`) is accepted.
         let syncer = TicketSyncer::new(self.conn);
-        let specs: Vec<String> = ticket_ids
-            .iter()
-            .map(|s| s.trim().trim_start_matches('#').to_string())
-            .collect();
-        let tickets = syncer
-            .resolve_tickets_in_repo(&repo.id, &specs)
-            .map_err(|e| match e {
-                ConductorError::TicketNotFound { id } => {
-                    crate::tickets::no_ticket_in_repo_error(&id, &repo.slug)
-                }
-                e => e,
-            })?;
+        let tickets = syncer.resolve_specs_in_repo(&repo, ticket_ids)?;
 
         // Build the set of internal ULIDs for intra-set edge filtering.
         let ulid_set: Vec<String> = tickets.iter().map(|t| t.id.clone()).collect();
