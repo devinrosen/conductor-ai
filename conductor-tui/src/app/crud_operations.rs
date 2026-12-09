@@ -381,6 +381,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show_delete_worktree_modal(
         &mut self,
         repo_slug: &str,
