@@ -12,7 +12,7 @@
 # whose reviews count (#3626).
 # Changing this definition is itself a pipeline change, so the lib is on its own list.
 
-REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-trusted-review|review-notice|lib-review-notice)\.sh)$'
+REVIEW_PIPELINE_RE='^\.conductor/(agents/review-[^/]*\.md|schemas/review-[^/]*\.yaml|workflows/review-pr\.wf|pipeline\.toml|scripts/(aggregate-reviews|fetch-pr-replies|submit-review|resolve-pr-base|detect-[^/]*|lib-diff-range|lib-gh-retry|lib-review-pipeline|lib-pin-change|lib-review-delivery|lib-review-sections|review-body-sections|lib-trusted-review|review-notice|lib-review-notice)\.sh)$'
 
 # review_pipeline_files: read file names on stdin, print the review-pipeline ones.
 review_pipeline_files() {

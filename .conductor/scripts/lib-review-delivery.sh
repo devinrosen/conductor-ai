@@ -19,6 +19,13 @@
 #   exists, else from ${CONDUCTOR_PIPELINE_REPO}/pipeline.toml; else "review". Any other value:
 #   a message on stderr and exit 1.
 #
+# review_setting KEY DEFAULT
+#   Prints "true" or "false" for a boolean `[review] KEY` (#3665): REVIEW_<KEY> in the
+#   environment (upper-cased, e.g. REVIEW_SINCE_LAST_REVIEW) wins, then the same files as
+#   review_delivery, else DEFAULT. An unreadable file or a value other than true/false (bare
+#   or quoted) is a warning on stderr and gives DEFAULT: a section setting never fails a step.
+#   Keys submit-review.sh reads: skipped_reviewers, since_last_review, coverage.
+#
 # conductor_reviews OWNER/REPO PR
 #   Prints a JSON array of the PR's conductor reviews in the REST review shape, whatever the
 #   delivery, so a reader's jq doesn't change:
@@ -49,17 +56,18 @@ _review_delivery_gh() {
   fi
 }
 
-# _review_delivery_value FILE — prints "=VALUE" for `[review] delivery` in FILE, nothing when
-# the key is absent. A strict subset of TOML: comments, [table] headers, key = "str" / 'str'.
-_review_delivery_value() {
-  awk -v q="'" '
+# _review_toml_value FILE KEY — prints "=VALUE" for `[review] KEY` in FILE, nothing when the
+# key is absent. A strict subset of TOML: comments, [table] headers, key = "str" / 'str' / bare.
+# KEY is a plain [a-z_] name (it is used in a regex).
+_review_toml_value() {
+  awk -v q="'" -v key="$2" '
     { line = $0; sub(/^[ \t]+/, "", line) }
     line ~ /^#/ || line == "" { next }
     line ~ /^\[/ {
       t = line; sub(/^\[[ \t]*/, "", t); sub(/[ \t]*\].*$/, "", t); table = t; next
     }
-    table == "review" && line ~ /^delivery[ \t]*=/ {
-      v = line; sub(/^delivery[ \t]*=[ \t]*/, "", v)
+    table == "review" && line ~ ("^" key "[ \t]*=") {
+      v = line; sub("^" key "[ \t]*=[ \t]*", "", v)
       if (substr(v, 1, 1) == "\"") { v = substr(v, 2); sub(/".*$/, "", v) }
       else if (substr(v, 1, 1) == q) { v = substr(v, 2); sub(q ".*$", "", v) }
       else { sub(/[ \t]*(#.*)?$/, "", v) }
@@ -67,16 +75,52 @@ _review_delivery_value() {
     }' "$1"
 }
 
+# _review_delivery_value FILE — `[review] delivery` in FILE, as _review_toml_value prints it.
+_review_delivery_value() {
+  _review_toml_value "$1" delivery
+}
+
+# _review_settings_file — the pipeline.toml the [review] settings come from: the worktree's
+# (the step's cwd), else ${CONDUCTOR_PIPELINE_REPO}/pipeline.toml; nothing when neither exists.
+_review_settings_file() {
+  if [ -f ".conductor/pipeline.toml" ]; then
+    printf '%s\n' ".conductor/pipeline.toml"
+  elif [ -n "${CONDUCTOR_PIPELINE_REPO:-}" ] && [ -f "${CONDUCTOR_PIPELINE_REPO}/pipeline.toml" ]; then
+    printf '%s\n' "${CONDUCTOR_PIPELINE_REPO}/pipeline.toml"
+  fi
+}
+
+review_setting() {
+  local key="$1" default="$2" env_name value origin file found=""
+  env_name="REVIEW_$(printf '%s' "${key}" | tr '[:lower:]' '[:upper:]')"
+  value="${!env_name:-}"
+  origin="${env_name}"
+  if [ -z "${value}" ]; then
+    file=$(_review_settings_file)
+    if [ -n "${file}" ]; then
+      origin="${file}"
+      if ! found=$(_review_toml_value "${file}" "${key}"); then
+        echo "review settings: could not read ${file}; using ${key} = ${default}" >&2
+        found=""
+      fi
+    fi
+    value="${found#=}"
+  fi
+  case "${value}" in
+    "") printf '%s\n' "${default}" ;;
+    true|false) printf '%s\n' "${value}" ;;
+    *)
+      echo "review settings: ${origin}: [review] ${key} must be true or false, got \"${value}\"; using ${default}" >&2
+      printf '%s\n' "${default}" ;;
+  esac
+}
+
 review_delivery() {
   local value="" origin="REVIEW_DELIVERY" file="" found=""
   if [ -n "${REVIEW_DELIVERY:-}" ]; then
     value="${REVIEW_DELIVERY}"
   else
-    if [ -f ".conductor/pipeline.toml" ]; then
-      file=".conductor/pipeline.toml"
-    elif [ -n "${CONDUCTOR_PIPELINE_REPO:-}" ] && [ -f "${CONDUCTOR_PIPELINE_REPO}/pipeline.toml" ]; then
-      file="${CONDUCTOR_PIPELINE_REPO}/pipeline.toml"
-    fi
+    file=$(_review_settings_file)
     if [ -n "${file}" ]; then
       origin="${file}"
       found=$(_review_delivery_value "${file}") || {

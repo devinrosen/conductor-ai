@@ -243,11 +243,11 @@ check_base_refs() {
     done < "$f"
   done
   # Every library or sibling script a base script loads through lib_path ships in the base
-  # (#3571). lib-path.sh's own header documents the call with sample names.
+  # (#3571), except a call marked `lib_path-optional` (a hook a repo fills, #3665). lib-path.sh's own header documents the call with sample names.
   for f in "$root"/scripts/*.sh; do
     [ -f "$f" ] || continue
     [ "$(basename "$f")" = lib-path.sh ] && continue
-    for name in $(grep -oE 'lib_path [a-z][a-z0-9.-]*\.sh' "$f" | sed 's/^lib_path //' | sort -u); do
+    for name in $(grep -v 'lib_path-optional' "$f" | grep -oE 'lib_path [a-z][a-z0-9.-]*\.sh' | sed 's/^lib_path //' | sort -u); do
       [ -f "$root/scripts/$name" ] || echo "$(basename "$f"): lib_path $name -> scripts/$name"
     done
   done
