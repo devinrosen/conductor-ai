@@ -506,12 +506,14 @@ fn show_confirm_quit_with_running_agents_includes_count() {
 fn delete_worktree_no_bg_tx_no_crash() {
     let mut app = make_app();
     assert!(app.bg_tx.is_none());
-    app.execute_confirm_action(crate::state::ConfirmAction::DeleteWorktree {
-        repo_slug: "test".into(),
-        wt_slug: "test-wt".into(),
-        wt_id: "w1".into(),
-        repo_id: "r1".into(),
-    });
+    app.execute_confirm_action(crate::state::ConfirmAction::DeleteWorktree(
+        crate::state::WorktreeDeleteTarget {
+            repo_slug: "test".into(),
+            wt_slug: "test-wt".into(),
+            wt_id: "w1".into(),
+            repo_id: "r1".into(),
+        },
+    ));
     // No crash, modal should show error (bg_tx is None → user gets feedback)
     assert!(matches!(app.state.modal, Modal::Error { .. }));
 }
@@ -705,11 +707,18 @@ fn pr_create_complete_err_shows_error() {
     assert!(matches!(app.state.modal, Modal::Error { .. }));
 }
 
-fn worktree_delete_ok(wt_id: &str, repo_id: &str) -> Action {
-    Action::WorktreeDeleteComplete {
+fn delete_target(wt_id: &str, repo_id: &str) -> crate::state::WorktreeDeleteTarget {
+    crate::state::WorktreeDeleteTarget {
+        repo_slug: "my-repo".into(),
         wt_slug: "feat-x".into(),
         wt_id: wt_id.into(),
         repo_id: repo_id.into(),
+    }
+}
+
+fn worktree_delete_ok(wt_id: &str, repo_id: &str) -> Action {
+    Action::WorktreeDeleteComplete {
+        target: delete_target(wt_id, repo_id),
         result: Ok("Merged".into()),
     }
 }
@@ -775,9 +784,7 @@ fn worktree_delete_complete_other_view_keeps_view_and_selection() {
 fn worktree_delete_complete_err_shows_error() {
     let mut app = make_app();
     app.update(Action::WorktreeDeleteComplete {
-        wt_slug: "feat-x".into(),
-        wt_id: "w1".into(),
-        repo_id: "r1".into(),
+        target: delete_target("w1", "r1"),
         result: Err("worktree busy".into()),
     });
     assert!(matches!(app.state.modal, Modal::Error { .. }));

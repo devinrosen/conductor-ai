@@ -169,12 +169,12 @@ fn snap_modal_confirm() {
     state.modal = Modal::Confirm {
         title: "Delete worktree".into(),
         message: "Are you sure you want to delete feat-123-add-login?".into(),
-        on_confirm: ConfirmAction::DeleteWorktree {
+        on_confirm: ConfirmAction::DeleteWorktree(conductor_tui::state::WorktreeDeleteTarget {
             repo_slug: "my-app".into(),
             wt_slug: "feat-123-add-login".into(),
             wt_id: "w1".into(),
             repo_id: "r1".into(),
-        },
+        }),
     };
     insta::assert_snapshot!(render_to_string(&state));
 }

@@ -5,6 +5,7 @@ use conductor_core::repo::{derive_local_path, RepoManager};
 use crate::action::Action;
 use crate::state::{
     ConfirmAction, FormAction, FormField, FormFieldType, InputAction, Modal, RepoDetailFocus, View,
+    WorktreeDeleteTarget,
 };
 
 use super::helpers::derive_worktree_slug;
@@ -381,23 +382,16 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn show_delete_worktree_modal(
         &mut self,
-        repo_slug: &str,
-        wt_slug: &str,
-        wt_id: &str,
-        repo_id: &str,
+        target: &WorktreeDeleteTarget,
         issue_closed: bool,
         pr_merged: bool,
         has_ticket: bool,
     ) {
-        let on_confirm = ConfirmAction::DeleteWorktree {
-            repo_slug: repo_slug.to_string(),
-            wt_slug: wt_slug.to_string(),
-            wt_id: wt_id.to_string(),
-            repo_id: repo_id.to_string(),
-        };
+        let repo_slug = &target.repo_slug;
+        let wt_slug = &target.wt_slug;
+        let on_confirm = ConfirmAction::DeleteWorktree(target.clone());
 
         if issue_closed && pr_merged {
             // Work is done — simple confirm
@@ -423,7 +417,7 @@ impl App {
             self.state.modal = Modal::ConfirmByName {
                 title: "Delete Worktree".to_string(),
                 message: format!("{reason} This removes the git worktree and branch."),
-                expected: wt_slug.to_string(),
+                expected: wt_slug.clone(),
                 value: String::new(),
                 on_confirm,
             };
@@ -511,20 +505,19 @@ impl App {
                                 .map(|r| r.remote_url.clone())
                                 .unwrap_or_default();
                             let branch = wt.branch.clone();
-                            let slug = wt.slug.clone();
-                            let rs = repo_slug.clone();
-                            let wid = wt.id.clone();
-                            let rid = wt.repo_id.clone();
+                            let target = WorktreeDeleteTarget {
+                                repo_slug: repo_slug.clone(),
+                                wt_slug: wt.slug.clone(),
+                                wt_id: wt.id.clone(),
+                                repo_id: wt.repo_id.clone(),
+                            };
                             if let Some(ref tx) = self.bg_tx {
                                 let tx = tx.clone();
                                 std::thread::spawn(move || {
                                     let pr_merged =
                                         conductor_core::github::has_merged_pr(&remote_url, &branch);
                                     let _ = tx.send(Action::DeleteWorktreeReady {
-                                        repo_slug: rs,
-                                        wt_slug: slug,
-                                        wt_id: wid,
-                                        repo_id: rid,
+                                        target,
                                         issue_closed: true,
                                         pr_merged,
                                         has_ticket: true,
@@ -534,14 +527,14 @@ impl App {
                             }
                         } else {
                             // Issue is open or no ticket — no network call needed
-                            let wt_slug = wt.slug.clone();
-                            let wt_id = wt.id.clone();
-                            let wt_repo_id = wt.repo_id.clone();
+                            let target = WorktreeDeleteTarget {
+                                repo_slug: repo_slug.clone(),
+                                wt_slug: wt.slug.clone(),
+                                wt_id: wt.id.clone(),
+                                repo_id: wt.repo_id.clone(),
+                            };
                             self.show_delete_worktree_modal(
-                                &repo_slug,
-                                &wt_slug,
-                                &wt_id,
-                                &wt_repo_id,
+                                &target,
                                 issue_closed,
                                 false,
                                 has_ticket,

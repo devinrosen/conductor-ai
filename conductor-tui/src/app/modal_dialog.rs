@@ -37,12 +37,7 @@ impl App {
                     },
                 );
             }
-            ConfirmAction::DeleteWorktree {
-                repo_slug,
-                wt_slug,
-                wt_id,
-                repo_id,
-            } => {
+            ConfirmAction::DeleteWorktree(target) => {
                 let Some(bg_tx) = self.require_bg_tx() else {
                     return;
                 };
@@ -55,13 +50,11 @@ impl App {
                         let db = conductor_core::config::db_path();
                         let conn = conductor_core::db::open_database(&db)?;
                         let wt_mgr = WorktreeManager::new(&conn, &config);
-                        let wt = wt_mgr.delete(&repo_slug, &wt_slug)?;
+                        let wt = wt_mgr.delete(&target.repo_slug, &target.wt_slug)?;
                         Ok(wt.status.to_string())
                     })();
                     let _ = bg_tx.send(Action::WorktreeDeleteComplete {
-                        wt_slug,
-                        wt_id,
-                        repo_id,
+                        target,
                         result: result.map_err(|e| e.to_string()),
                     });
                 });

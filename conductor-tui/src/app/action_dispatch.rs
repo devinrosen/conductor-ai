@@ -1174,24 +1174,13 @@ impl App {
                 self.refresh_data();
             }
             Action::DeleteWorktreeReady {
-                repo_slug,
-                wt_slug,
-                wt_id,
-                repo_id,
+                target,
                 issue_closed,
                 pr_merged,
                 has_ticket,
             } => {
                 self.state.status_message = None;
-                self.show_delete_worktree_modal(
-                    &repo_slug,
-                    &wt_slug,
-                    &wt_id,
-                    &repo_id,
-                    issue_closed,
-                    pr_merged,
-                    has_ticket,
-                );
+                self.show_delete_worktree_modal(&target, issue_closed, pr_merged, has_ticket);
             }
             Action::PushComplete { result } => {
                 self.state.modal = Modal::None;
@@ -1229,18 +1218,13 @@ impl App {
                     }
                 }
             }
-            Action::WorktreeDeleteComplete {
-                wt_slug,
-                wt_id,
-                repo_id,
-                result,
-            } => {
+            Action::WorktreeDeleteComplete { target, result } => {
                 self.state.modal = Modal::None;
                 match result {
                     Ok(status) => {
                         self.state.status_message =
-                            Some(format!("Worktree {} marked as {}", wt_slug, status));
-                        self.finish_worktree_delete(&wt_id, &repo_id);
+                            Some(format!("Worktree {} marked as {}", target.wt_slug, status));
+                        self.finish_worktree_delete(&target.wt_id, &target.repo_id);
                     }
                     Err(e) => {
                         self.state.modal = Modal::Error {
