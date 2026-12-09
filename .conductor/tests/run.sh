@@ -1,27 +1,77 @@
 #!/usr/bin/env bash
 # run.sh — run the pipeline script tests. See README.md.
-#   .conductor/tests/run.sh                    # every test-*.sh
+#   .conductor/tests/run.sh                    # every test-*.sh, CPU-count files at a time
 #   .conductor/tests/run.sh test-fmt-fix.sh    # named files only
 #   .conductor/tests/run.sh --repo DIR [files] # a downstream repo's own tests (DIR/.conductor/tests)
+#   .conductor/tests/run.sh -j 1               # one file at a time (-j N, -jN, --jobs N; or RUN_JOBS=N)
+# Options come before the files, in any order. The job count is -j, then RUN_JOBS, then the CPU
+# count; it is exported as RUN_JOBS, so a nested run.sh (test-pipeline-base.sh) runs as wide.
+# Output is printed per file in file order as soon as that file and every one before it finished,
+# so the log reads the same at any -j.
 # With --repo, CONDUCTOR_PIPELINE_BASE is this run.sh's own .conductor and CONDUCTOR_PIPELINE_REPO is
 # DIR/.conductor, so repo tests load lib.sh from the base and repo scripts load base libraries
 # through lib_path.
 # Plain bash (3.2 compatible), jq, git and rustfmt; no other dependencies.
 set -uo pipefail
 
+usage() {
+  echo "usage: run.sh [--repo DIR] [-j N] [test files]" >&2
+  exit 2
+}
+# valid_jobs N — N is a positive integer (no sign, no leading zero).
+valid_jobs() {
+  case "$1" in '' | *[!0-9]* | 0*) return 1 ;; esac
+}
+
 TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TESTS_DIR/../.." && pwd)"
 OWN_CONDUCTOR_DIR="$REPO_ROOT/.conductor"
 repo_mode=0
-if [ "${1:-}" = "--repo" ]; then
-  [ "$#" -ge 2 ] || { echo "usage: run.sh [--repo DIR] [test files]" >&2; exit 2; }
-  [ -d "$2/.conductor/tests" ] || { echo "error: $2 has no .conductor/tests" >&2; exit 2; }
-  REPO_ROOT="$(cd "$2" && pwd)"
+repo_arg=""
+jobs_arg=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo)
+      [ "$#" -ge 2 ] || usage
+      repo_arg=$2 repo_mode=1
+      shift 2
+      ;;
+    -j | --jobs)
+      [ "$#" -ge 2 ] || usage
+      jobs_arg=$2
+      valid_jobs "$jobs_arg" || usage
+      shift 2
+      ;;
+    -j*)
+      jobs_arg=${1#-j}
+      valid_jobs "$jobs_arg" || usage
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
+if [ "$repo_mode" -eq 1 ]; then
+  [ -d "$repo_arg/.conductor/tests" ] || { echo "error: $repo_arg has no .conductor/tests" >&2; exit 2; }
+  REPO_ROOT="$(cd "$repo_arg" && pwd)"
   TESTS_DIR="$REPO_ROOT/.conductor/tests"
-  repo_mode=1
-  shift 2
 fi
 export TESTS_DIR REPO_ROOT SCRIPTS="$REPO_ROOT/.conductor/scripts"
+
+if [ -n "$jobs_arg" ]; then
+  jobs=$jobs_arg
+elif [ -n "${RUN_JOBS:-}" ]; then
+  valid_jobs "$RUN_JOBS" || { echo "error: RUN_JOBS must be a positive integer, got '$RUN_JOBS'" >&2; usage; }
+  jobs=$RUN_JOBS
+else
+  jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null)
+  valid_jobs "$jobs" || jobs=1
+fi
+export RUN_JOBS="$jobs"
 
 # A run inside a workflow step must behave like a local one.
 for v in $(env | sed -n 's/^\(\(CONDUCTOR\|FLOW\)_[A-Za-z0-9_]*\)=.*/\1/p'); do
@@ -32,25 +82,32 @@ if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
 fi
 
-# The whole run works in its own temp dir (#3687): TMPDIR points at it, so each test file's
-# TEST_TMP (lib.sh), every mktemp and every script under test land inside it, and the EXIT
-# trap removes it even when a test file is killed before its own trap runs. After the tests,
-# anything a file left in it, or a new pipeline-test* entry in the real temp dir, fails the
-# run: leaked scratch dirs once piled up by the quarter million (scratch_dir registered them
-# in a subshell), made the suite 6x slower and made bash's getcwd fallback, in a stub started
-# from a deleted cwd, scan them all.
+# The whole run works in its own temp dir (#3687), and each test file in its own slot of it,
+# slots/<n>/ (#3689): home/ is the file's CONDUCTOR_HOME, tmp/ its TMPDIR (so its TEST_TMP
+# (lib.sh), every mktemp and every script under test land there), out its output and rc its
+# exit code. The EXIT trap removes the run dir even when a test file is killed before its own
+# trap runs. After the tests, anything a file left in its slot's tmp/ or in the run dir, or a
+# new pipeline-test* entry in the real temp dir, fails the run: leaked scratch dirs once piled
+# up by the quarter million (scratch_dir registered them in a subshell), made the suite 6x
+# slower and made bash's getcwd fallback, in a stub started from a deleted cwd, scan them all.
 ORIG_TMP=${TMPDIR:-/tmp}
 ORIG_TMP=${ORIG_TMP%/}
 tmp_before=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' 2>/dev/null | sort)
 RUN_TMP=$(mktemp -d "$ORIG_TMP/pipeline-test-run.XXXXXX") || { echo "error: mktemp failed" >&2; exit 2; }
 export TMPDIR="$RUN_TMP"
-trap 'cd /; chmod -R u+w "$RUN_TMP" 2>/dev/null; rm -rf "$RUN_TMP"' EXIT
-
-# Scripts that read the conductor database (verify's schema tripwire,
-# lib-branch-home.sh) must never see the real ~/.conductor (#3469). An empty home
-# means "no database"; a case that needs one sets CONDUCTOR_HOME itself.
-CONDUCTOR_HOME=$(mktemp -d "$RUN_TMP/home.XXXXXX")
-export CONDUCTOR_HOME
+sched_pid=""
+cleanup() {
+  if [ -n "$sched_pid" ] && kill -0 "$sched_pid" 2>/dev/null; then
+    kill -TERM "$sched_pid" 2>/dev/null
+    wait "$sched_pid" 2>/dev/null
+  fi
+  cd /
+  chmod -R u+w "$RUN_TMP" 2>/dev/null
+  rm -rf "$RUN_TMP" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ "$#" -gt 0 ]; then
   files=()
@@ -61,30 +118,123 @@ else
   files=("$TESTS_DIR"/test-*.sh)
 fi
 
+# Scripts that read the conductor database (verify's schema tripwire, lib-branch-home.sh) must
+# never see the real ~/.conductor (#3469). Each file's empty home means "no database"; a case
+# that needs one sets CONDUCTOR_HOME itself.
+mkdir -p "$RUN_TMP/slots"
+i=0
+for f in "${files[@]}"; do
+  [ -f "$f" ] && mkdir -p "$RUN_TMP/slots/$i/home" "$RUN_TMP/slots/$i/tmp"
+  i=$((i + 1))
+done
+
+# run_one I FILE — run one test file in its own bash, in slot I, and write its exit code
+# (atomically: the printer waits for rc).
+run_one() {
+  local d="$RUN_TMP/slots/$1" rc
+  CONDUCTOR_HOME="$d/home" TMPDIR="$d/tmp" bash "$2" >"$d/out" 2>&1
+  rc=$?
+  echo "$rc" >"$d/rc.tmp" && mv "$d/rc.tmp" "$d/rc"
+}
+
+# The slowest files start first, so they don't trail at the end of a parallel run. Add a file
+# here when it takes much longer than the rest; a name the run doesn't include is skipped.
+SLOW_FIRST="test-pipeline-base.sh test-verify-and-merge.sh test-verify.sh test-submit-review.sh
+  test-smoke-workflows.sh test-release-finish.sh"
+
+# The pool, for -j > 1: a background scheduler starts files in start order while fewer than
+# $jobs run, polling with kill -0 (bash 3.2 has no wait -n). On TERM it kills the files it is
+# running (and their direct children; a test's own stubs further down may outlive it briefly,
+# they are short-lived and the run dir is removed anyway).
+if [ "$jobs" -gt 1 ]; then
+  order=()
+  taken=()
+  for s in $SLOW_FIRST; do
+    i=0
+    for f in "${files[@]}"; do
+      if [ -z "${taken[$i]:-}" ] && [ "$(basename "$f")" = "$s" ]; then
+        order+=("$i")
+        taken[$i]=1
+      fi
+      i=$((i + 1))
+    done
+  done
+  i=0
+  for f in "${files[@]}"; do
+    [ -n "${taken[$i]:-}" ] || order+=("$i")
+    i=$((i + 1))
+  done
+  (
+    live=()
+    kill_live() {
+      local p
+      for p in ${live[@]+"${live[@]}"}; do
+        pkill -TERM -P "$p" 2>/dev/null
+        kill -TERM "$p" 2>/dev/null
+      done
+      exit 143
+    }
+    trap kill_live TERM
+    trap - EXIT INT
+    for i in "${order[@]}"; do
+      f=${files[$i]}
+      [ -f "$f" ] || continue
+      while :; do
+        still=()
+        for p in ${live[@]+"${live[@]}"}; do
+          if kill -0 "$p" 2>/dev/null; then still+=("$p"); else wait "$p" 2>/dev/null; fi
+        done
+        live=(${still[@]+"${still[@]}"})
+        [ "${#live[@]}" -lt "$jobs" ] && break
+        sleep 0.1
+      done
+      run_one "$i" "$f" &
+      live+=("$!")
+    done
+    wait
+  ) &
+  sched_pid=$!
+fi
+
 total_failed=0
 total_passed=0
+i=0
 for f in "${files[@]}"; do
   if [ ! -f "$f" ]; then
     echo "FAIL  $f: no such test file"
     total_failed=$((total_failed + 1))
+    i=$((i + 1))
     continue
   fi
+  d="$RUN_TMP/slots/$i"
+  if [ "$jobs" -eq 1 ]; then
+    run_one "$i" "$f"
+  else
+    while [ ! -f "$d/rc" ] && kill -0 "$sched_pid" 2>/dev/null; do
+      sleep 0.2
+    done
+  fi
   echo "== $(basename "$f")"
-  out=$(mktemp)
-  # Each file runs in its own bash so state and cwd never leak between files.
-  bash "$f" >"$out" 2>&1
-  rc=$?
-  cat "$out"
-  p=$(grep -c '^PASS  ' "$out" || true)
-  n=$(grep -c '^FAIL  ' "$out" || true)
-  rm -f "$out"
+  if [ ! -f "$d/rc" ]; then
+    echo "FAIL  $(basename "$f"): did not run (the scheduler stopped)"
+    total_failed=$((total_failed + 1))
+    i=$((i + 1))
+    continue
+  fi
+  rc=$(cat "$d/rc")
+  cat "$d/out"
+  p=$(grep -c '^PASS  ' "$d/out" || true)
+  n=$(grep -c '^FAIL  ' "$d/out" || true)
   total_passed=$((total_passed + p))
   total_failed=$((total_failed + n))
   if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
     echo "FAIL  $(basename "$f"): exited $rc without reporting a failed case"
     total_failed=$((total_failed + 1))
   fi
+  i=$((i + 1))
 done
+[ -z "$sched_pid" ] || wait "$sched_pid" 2>/dev/null
+sched_pid=""
 
 # report_leaks LIST — print a `temp leak:` failure per entry (at most 20, then a count)
 # and count one failure for the lot.
@@ -97,8 +247,21 @@ report_leaks() {
   total_failed=$((total_failed + 1))
 }
 
-# Left in the run dir by a test file (passing or failing).
-report_leaks "$(find "$RUN_TMP" -mindepth 1 -maxdepth 1 ! -path "$CONDUCTOR_HOME" 2>/dev/null | sort)"
+# Left by a test file (passing or failing) in its slot's tmp/ or beside the slot's own entries,
+# named with the file; then anything else in the run dir.
+leaks=""
+i=0
+for f in "${files[@]}"; do
+  d="$RUN_TMP/slots/$i"
+  if [ -d "$d" ]; then
+    while IFS= read -r e; do
+      [ -n "$e" ] && leaks="$leaks$e ($(basename "$f"))"$'\n'
+    done < <({ find "$d" -mindepth 1 -maxdepth 1 ! -name home ! -name tmp ! -name out ! -name rc
+      find "$d/tmp" -mindepth 1 -maxdepth 1; } 2>/dev/null | sort)
+  fi
+  i=$((i + 1))
+done
+report_leaks "$(printf '%s' "$leaks"; find "$RUN_TMP" -mindepth 1 -maxdepth 1 ! -path "$RUN_TMP/slots" 2>/dev/null | sort)"
 # New in the real temp dir, from a test writing to a hard-coded path instead of $TMPDIR.
 # Run dirs (ours and a concurrent run's in another worktree) don't count.
 tmp_after=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' \
