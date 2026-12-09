@@ -12,6 +12,38 @@ pub(crate) fn looks_like_ulid(s: &str) -> bool {
     s.len() == 26 && s.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// A PR number from a bare number (`"123"`) or a GitHub PR URL.
+pub(crate) fn parse_pr_number(s: &str) -> Option<i64> {
+    s.trim()
+        .parse::<i64>()
+        .ok()
+        .or_else(|| conductor_core::github::parse_pr_number_from_url(s))
+}
+
+/// The registered worktree of PR `pr_number` in `repo`: the PR's head branch
+/// (from `gh`) looked up among the repo's worktrees. `workflow run <repo> --pr N`
+/// and MCP's `conductor_run_workflow` both resolve a PR here, so they agree.
+/// `create_hint` names how to create the missing worktree in the error.
+pub(crate) fn resolve_pr_worktree(
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+    repo: &conductor_core::repo::Repo,
+    pr_number: i64,
+    create_hint: &str,
+) -> anyhow::Result<conductor_core::worktree::Worktree> {
+    let branch = conductor_core::github::get_pr_head_branch(&repo.remote_url, pr_number)?;
+    match conductor_core::worktree::WorktreeManager::new(conn, config)
+        .get_by_branch(&repo.id, &branch)
+    {
+        Ok(wt) => Ok(wt),
+        Err(ConductorError::WorktreeNotFound { .. }) => Err(anyhow::anyhow!(
+            "PR #{pr_number} (branch: {branch}) has no local worktree. \
+             Create one with {create_hint} first."
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) fn check_prerequisites() {
     let mut missing = Vec::new();
     if Command::new("gh").arg("--version").output().is_err() {

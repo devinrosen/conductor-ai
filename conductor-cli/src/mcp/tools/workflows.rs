@@ -194,10 +194,7 @@ pub(super) fn tool_run_workflow(
 
     // Validate and parse pr number early, before any DB access.
     let pr_number: Option<i64> = if let Some(pr_str) = pr_arg {
-        use conductor_core::github::parse_pr_number_from_url;
-        if let Ok(n) = pr_str.parse::<i64>() {
-            Some(n)
-        } else if let Some(n) = parse_pr_number_from_url(pr_str) {
+        if let Some(n) = crate::helpers::parse_pr_number(pr_str) {
             Some(n)
         } else {
             return tool_err(format!(
@@ -267,24 +264,15 @@ pub(super) fn tool_run_workflow(
 
     // Resolve worktree: either from `worktree` slug or from `pr` number/URL
     let (worktree_id, working_dir, target_label) = if let Some(pr_number) = pr_number {
-        use conductor_core::github::get_pr_head_branch;
-
-        // Fetch the head branch from GitHub
-        let branch = match get_pr_head_branch(&repo.remote_url, pr_number) {
-            Ok(b) => b,
-            Err(e) => return tool_err(e),
-        };
-
-        // Find the local worktree for that branch
-        let wt_mgr = WorktreeManager::new(conn, config);
-        let wt = match wt_mgr.get_by_branch(&repo.id, &branch) {
+        // The PR's head branch (from GitHub), then the local worktree for it.
+        let wt = match crate::helpers::resolve_pr_worktree(
+            conn,
+            config,
+            &repo,
+            pr_number,
+            "conductor_create_worktree",
+        ) {
             Ok(wt) => wt,
-            Err(conductor_core::error::ConductorError::WorktreeNotFound { .. }) => {
-                return tool_err(format!(
-                    "PR #{pr_number} (branch: {branch}) has no local worktree. \
-                     Create one with conductor_create_worktree first."
-                ))
-            }
             Err(e) => return tool_err(e),
         };
         (Some(wt.id), wt.path, format!("{}#{}", repo_slug, pr_number))

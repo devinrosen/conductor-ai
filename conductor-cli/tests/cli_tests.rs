@@ -637,6 +637,184 @@ fn workflow_run_background_reports_unknown_worktree() {
         .stderr(predicate::str::contains("pass a worktree slug"));
 }
 
+/// Add workflow `name` to the `hello` fixture: one script step running `script`,
+/// followed by `extra` (more workflow body lines).
+#[cfg(unix)]
+fn add_fixture_workflow(dir: &std::path::Path, name: &str, script: &str, extra: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let script_path = dir.join(".conductor/scripts").join(format!("{name}.sh"));
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join(".conductor/workflows").join(format!("{name}.wf")),
+        format!(
+            "workflow {name} {{\n  meta {{\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  script step-one {{\n    run = \".conductor/scripts/{name}.sh\"\n  }}\n{extra}}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// `workflow run … --wait --json`: the exit code, the run ID from the first
+/// stdout line, and the `wait --json` summary that follows it.
+#[cfg(unix)]
+fn run_wait_json(
+    home: &std::path::Path,
+    args: &[&str],
+) -> (Option<i32>, String, serde_json::Value) {
+    let out = conductor_cmd(home)
+        .args(["workflow", "run"])
+        .args(args)
+        .args(["--wait", "--json", "--timeout", "120"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let (first, rest) = stdout.split_once('\n').unwrap_or_else(|| {
+        panic!(
+            "no run ID line; stdout: {stdout:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    let id_line: serde_json::Value = serde_json::from_str(first)
+        .unwrap_or_else(|e| panic!("first line {first:?} is not JSON: {e}"));
+    let run_id = id_line["run_id"].as_str().unwrap().to_string();
+    assert_eq!(run_id.len(), 26, "got {first:?}");
+    let summary: serde_json::Value = serde_json::from_str(rest)
+        .unwrap_or_else(|e| panic!("the rest {rest:?} is not the wait summary: {e}"));
+    assert_eq!(summary["run_id"], run_id.as_str());
+    (out.status.code(), run_id, summary)
+}
+
+/// #3690: `run --wait --json` prints the run ID first, then `wait --json`'s
+/// summary, and exits 0 when the run completes.
+#[cfg(unix)]
+#[test]
+fn workflow_run_wait_json_reports_a_completed_run() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    register_worktree_fixture(home.path(), wt.path());
+
+    let (code, _id, summary) = run_wait_json(home.path(), &["hello", "r", "wt"]);
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_run_wait_json_exits_1_for_a_failed_run() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    add_fixture_workflow(wt.path(), "fail", "#!/bin/sh\nexit 1\n", "");
+    register_worktree_fixture(home.path(), wt.path());
+
+    let (code, _id, summary) = run_wait_json(home.path(), &["fail", "r", "wt"]);
+    assert_eq!(code, Some(1), "summary: {summary}");
+    assert_eq!(summary["outcome"], "failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_run_wait_json_exits_4_at_a_gate() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    add_fixture_workflow(
+        wt.path(),
+        "gated",
+        "#!/bin/sh\necho hi\n",
+        "  gate human_approval {\n    prompt     = \"Approve?\"\n    timeout    = \"1h\"\n    on_timeout = continue\n  }\n",
+    );
+    register_worktree_fixture(home.path(), wt.path());
+
+    let (code, id, summary) = run_wait_json(home.path(), &["gated", "r", "wt"]);
+    // Cancel first, so the detached engine never outlives the test.
+    conductor_cmd(home.path())
+        .args(["workflow", "cancel", &id])
+        .assert()
+        .success();
+    assert_eq!(code, Some(4), "summary: {summary}");
+    assert_eq!(summary["outcome"], "gate_waiting");
+}
+
+/// Text mode: the first line is `run_id: <id>`, then the text summary.
+#[cfg(unix)]
+#[test]
+fn workflow_run_wait_text_prints_the_run_id_line_first() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    register_worktree_fixture(home.path(), wt.path());
+
+    let out = conductor_cmd(home.path())
+        .args(["workflow", "run", "hello", "r", "wt", "--wait"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let first = stdout.lines().next().unwrap_or_default();
+    let id = first
+        .strip_prefix("run_id: ")
+        .unwrap_or_else(|| panic!("first line {first:?}"));
+    assert_eq!(id.len(), 26);
+    assert!(stdout.contains("outcome: completed"), "stdout: {stdout}");
+}
+
+#[test]
+fn workflow_run_wait_conflicts_with_background() {
+    let home = tempfile::tempdir().unwrap();
+    conductor_cmd(home.path())
+        .args(["workflow", "run", "hello", "r", "wt", "--wait", "--background"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    conductor_cmd(home.path())
+        .args(["workflow", "run", "hello", "r", "wt", "--json"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--wait"));
+}
+
+/// `--repo` used to ignore `--background`; it now honours `--wait` (#3690).
+#[cfg(unix)]
+#[test]
+fn workflow_run_wait_works_for_a_repo_target() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    register_worktree_fixture(home.path(), wt.path());
+
+    let (code, _id, summary) = run_wait_json(home.path(), &["hello", "--repo", "r"]);
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+}
+
+/// The ephemeral `--pr <url>` run can't be detached: refused, not run in the
+/// foreground. A bare number without a repo names the form that works.
+#[test]
+fn workflow_run_ephemeral_pr_refuses_background_and_wait() {
+    let home = tempfile::tempdir().unwrap();
+    for flag in ["--wait", "--background"] {
+        conductor_cmd(home.path())
+            .args([
+                "workflow",
+                "run",
+                "hello",
+                "--pr",
+                "https://github.com/o/r/pull/1",
+                flag,
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("registered target"));
+    }
+    conductor_cmd(home.path())
+        .args(["workflow", "run", "hello", "--pr", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("<repo> --pr 1"));
+}
+
 /// Run the hidden `workflow launch-detached` with `spec` on stdin. Its notify fd
 /// is 2, so what the child reports on the pipe arrives as the captured stderr.
 /// That stderr also carries the child's log lines until it redirects its output,
@@ -2178,6 +2356,33 @@ mod usage_admission {
             .stderr(predicate::str::contains("Not starting 'agentic'"))
             .stderr(predicate::str::contains("90%"))
             .stderr(predicate::str::contains("--force"));
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "a refused run must leave no run record");
+    }
+
+    /// #3690: `run --wait` exits 71 on a refusal, before any run exists, and
+    /// prints no run ID line.
+    #[test]
+    fn run_wait_refusal_exits_71_and_creates_no_run() {
+        let (home, _wt) = nearly_full_fixture();
+        let out = conductor_cmd(home.path())
+            .args(["workflow", "run", "agentic", "r", "wt", "--wait", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(71));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("Not starting 'agentic'"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("run_id"),
+            "stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))

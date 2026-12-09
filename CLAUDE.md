@@ -256,6 +256,7 @@ gh pr create ...
 - All record IDs are ULIDs (sortable, collision-resistant)
 - All timestamps are ISO 8601 strings
 - Worktree branch naming maps a fixed list of name prefixes to branch prefixes: `feat-`, `fix-`, `bug-` (→ `fix/`), `release-`, `chore-`, `docs-`, `refactor-`, `test-`, `ci-` and `perf-` (`SLUG_PREFIXES` in `conductor-core/src/worktree/manager.rs`). Any other name gets `feat-` prepended: `bump-0223` becomes slug `feat-bump-0223` on branch `feat/bump-0223`. A worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with the release branch; name a release-commit worktree `chore-bump-XYZ` (branch `chore/bump-XYZ`)
+- To start a run and watch it from a session or script, run `conductor workflow run <wf> … --wait --json` as one background command: its first stdout line is `{"run_id":"<id>"}`, then it waits and exits like `conductor workflow wait <id> --json` (0-4; 71 when usage admission refuses and no run exists). Don't copy a run ID from `--background` or `conductor_run_workflow` into a separate `workflow wait` (#3690)
 - A GitHub issue filed after the last ticket sync isn't known to conductor yet: run a full `conductor_sync_tickets` (syncing that single ticket fails) before passing its number as `ticket_id`
 - JS dep auto-install detects package manager via lockfile: bun > pnpm > yarn > npm
 - Ticket upserts use `ON CONFLICT DO UPDATE` on `(repo_id, source_type, source_id)` for idempotency
