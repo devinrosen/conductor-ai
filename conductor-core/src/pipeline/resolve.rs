@@ -971,6 +971,39 @@ mod pin_follower_tests {
         assert!(f.follow_pin().is_none());
         assert_eq!(f.last_error().as_deref(), Some(cause.as_str()));
     }
+
+    #[test]
+    fn a_recorded_pin_failure_clears_once_the_pin_is_fine_for_a_run_with_a_base() {
+        let write_pin = |ws: &tempfile::TempDir, pin: &str| {
+            std::fs::write(
+                ws.path().join(".conductor/pipeline.toml"),
+                format!("base = \"{pin}\"\n"),
+            )
+            .unwrap();
+        };
+        let fail = |f: &PinFollower| {
+            assert!(f.follow_pin().is_none());
+            assert!(f.last_error().is_some());
+        };
+
+        // A same or older pin clears the cause (the `!is_newer` branch).
+        for fixed in ["2.0.0", "1.9.9"] {
+            let ws = ws_pinned("not a version!");
+            let f = PinFollower::new(ws.path(), ws.path(), "/no/db", "r", Some("2.0.0".into()));
+            fail(&f);
+            write_pin(&ws, fixed);
+            assert!(f.follow_pin().is_none(), "{fixed}");
+            assert_eq!(f.last_error(), None, "{fixed}");
+        }
+
+        // A removed pin clears it too (the `Ok(None)` arm).
+        let ws = ws_pinned("not a version!");
+        let f = PinFollower::new(ws.path(), ws.path(), "/no/db", "r", Some("2.0.0".into()));
+        fail(&f);
+        std::fs::remove_file(ws.path().join(".conductor/pipeline.toml")).unwrap();
+        assert!(f.follow_pin().is_none());
+        assert_eq!(f.last_error(), None);
+    }
 }
 
 #[cfg(test)]
