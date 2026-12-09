@@ -172,8 +172,9 @@ workflow review-pr {
   // The disputed-only re-review (#3720): only the selected reviewers run; the aggregator
   // carries the others from the disputed review. A separate block, not run_* conditions on the
   // calls above, because a condition can't combine markers and a dry run skips scripts (no
-  // markers), so the full block, and every smoke, stays as it was. Only one block runs, so the
-  // repeated step names never both run. Keep the calls in step with the full block.
+  // markers), so the full block, and every smoke, stays as it was. Only one block runs, and a
+  // branch not taken claims no resume occurrence slot (docs/workflow/language.md, Resume), so
+  // the repeated step names never both run or collide. Keep the calls in step with the full block.
   if select-reviewers.subset {
     parallel {
       output    = "review-findings"
