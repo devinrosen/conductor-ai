@@ -33,6 +33,13 @@ Add `case_begin "name"`, run the script with `run_script NAME VAR=value ...`, th
 `assert_stdout_contains` / `assert_stdout_not_contains` (see `lib.sh`). New decision logic in a script
 needs a case that fails without it.
 
+Temp files: `lib.sh` gives each test file its own temp dir, `TEST_TMP`, and points `TMPDIR` at it while
+the file runs, so `scratch_dir`, every `mktemp` and the scripts under test create their files there, and
+the file's EXIT trap removes it (#3687). Never write temp files to a hard-coded `/tmp`. `run.sh` runs
+the whole suite inside a run dir of its own (`pipeline-test-run.*`, which also holds `CONDUCTOR_HOME`)
+and fails with `temp leak: <path>` when a test file leaves anything there, or when a new
+`pipeline-test*` entry appears in the real temp dir, whether the tests passed or not.
+
 Beware bash 3.2: a `\"` inside a single-quoted jq program nested in `"$( )"` loses its backslash.
 Pass JSON strings with `jq --arg`.
 

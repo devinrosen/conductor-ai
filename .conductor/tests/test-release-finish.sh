@@ -53,7 +53,7 @@ new_script() { printf '#!/usr/bin/env bash\necho "%s"\n' "$NEW_MARKER"; }
 
 run_finish() {
   local errf
-  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(PATH="$STUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")
@@ -179,7 +179,7 @@ new_release_clone() {
 
 run_release_finish() {
   local errf
-  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(PATH="$RSTUB:$PATH" bash "$clone/scripts/release/finish.sh" "$@" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")

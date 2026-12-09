@@ -32,12 +32,25 @@ if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
 fi
 
+# The whole run works in its own temp dir (#3687): TMPDIR points at it, so each test file's
+# TEST_TMP (lib.sh), every mktemp and every script under test land inside it, and the EXIT
+# trap removes it even when a test file is killed before its own trap runs. After the tests,
+# anything a file left in it, or a new pipeline-test* entry in the real temp dir, fails the
+# run: leaked scratch dirs once piled up by the quarter million (scratch_dir registered them
+# in a subshell), made the suite 6x slower and made bash's getcwd fallback, in a stub started
+# from a deleted cwd, scan them all.
+ORIG_TMP=${TMPDIR:-/tmp}
+ORIG_TMP=${ORIG_TMP%/}
+tmp_before=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' 2>/dev/null | sort)
+RUN_TMP=$(mktemp -d "$ORIG_TMP/pipeline-test-run.XXXXXX") || { echo "error: mktemp failed" >&2; exit 2; }
+export TMPDIR="$RUN_TMP"
+trap 'cd /; chmod -R u+w "$RUN_TMP" 2>/dev/null; rm -rf "$RUN_TMP"' EXIT
+
 # Scripts that read the conductor database (verify's schema tripwire,
 # lib-branch-home.sh) must never see the real ~/.conductor (#3469). An empty home
 # means "no database"; a case that needs one sets CONDUCTOR_HOME itself.
-CONDUCTOR_HOME=$(mktemp -d "${TMPDIR:-/tmp}/pipeline-test-home.XXXXXX")
+CONDUCTOR_HOME=$(mktemp -d "$RUN_TMP/home.XXXXXX")
 export CONDUCTOR_HOME
-trap 'rm -rf "$CONDUCTOR_HOME"' EXIT
 
 if [ "$#" -gt 0 ]; then
   files=()
@@ -72,6 +85,25 @@ for f in "${files[@]}"; do
     total_failed=$((total_failed + 1))
   fi
 done
+
+# report_leaks LIST — print a `temp leak:` failure per entry (at most 20, then a count)
+# and count one failure for the lot.
+report_leaks() {
+  [ -n "$1" ] || return 0
+  local n
+  n=$(printf '%s\n' "$1" | wc -l | tr -d ' ')
+  printf '%s\n' "$1" | head -20 | while IFS= read -r e; do echo "FAIL  temp leak: $e"; done
+  [ "$n" -gt 20 ] && echo "FAIL  temp leak: ... and $((n - 20)) more"
+  total_failed=$((total_failed + 1))
+}
+
+# Left in the run dir by a test file (passing or failing).
+report_leaks "$(find "$RUN_TMP" -mindepth 1 -maxdepth 1 ! -path "$CONDUCTOR_HOME" 2>/dev/null | sort)"
+# New in the real temp dir, from a test writing to a hard-coded path instead of $TMPDIR.
+# Run dirs (ours and a concurrent run's in another worktree) don't count.
+tmp_after=$(find "$ORIG_TMP" -mindepth 1 -maxdepth 1 -name 'pipeline-test*' \
+  ! -name 'pipeline-test-run.*' 2>/dev/null | sort)
+report_leaks "$(comm -13 <(printf '%s\n' "$tmp_before") <(printf '%s\n' "$tmp_after") | sed '/^$/d')"
 
 echo
 echo "passed: $total_passed, failed: $total_failed"

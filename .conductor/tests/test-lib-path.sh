@@ -23,7 +23,7 @@ EOF2
 resolve() {
   local name="$1" errf
   shift
-  errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+  errf=$(mktemp "$TEST_TMP/err.XXXXXX")
   STDOUT=$(env "$@" bash "$OWN/caller.sh" "$name" 2>"$errf")
   EXIT=$?
   STDERR=$(cat "$errf")
@@ -99,7 +99,7 @@ STDOUT=$(env "CONDUCTOR_PIPELINE_REPO=$repo/.conductor" "CONDUCTOR_PIPELINE_BASE
 assert_exit 0; assert_marker has_code_changes
 
 case_begin "the same override fails clearly with no base to fall back to"
-errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-test-err.XXXXXX")
+errf=$(mktemp "$TEST_TMP/err.XXXXXX")
 STDOUT=$(env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO BASE_BRANCH=main bash "$override" 2>"$errf"); EXIT=$?
 STDERR=$(cat "$errf"); rm -f "$errf"
 assert_exit_nonzero
