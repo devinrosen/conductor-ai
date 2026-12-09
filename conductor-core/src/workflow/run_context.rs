@@ -19,8 +19,8 @@ pub(crate) struct WorktreeRunContext {
     /// when it has its own `.conductor/`. The `REPO_PATH` variable stays the registered repo.
     lookup_repo: PathBuf,
     fallback: FallbackRoots,
-    /// Set for a run that started without a base: adopts the first pin that appears (#3618).
-    late: Option<Arc<crate::pipeline::LateBase>>,
+    /// Follows the worktree's pin: its first pin (#3618) or a newer one (#3663).
+    follower: Option<Arc<crate::pipeline::PinFollower>>,
     injected: HashMap<&'static str, String>,
     run_id: String,
     workflow_name: String,
@@ -60,7 +60,7 @@ impl WorktreeRunContext {
             working_dir,
             lookup_repo,
             fallback: FallbackRoots::default(),
-            late: None,
+            follower: None,
             injected,
             run_id: run_id.into(),
             workflow_name: workflow_name.into(),
@@ -76,10 +76,10 @@ impl WorktreeRunContext {
         self
     }
 
-    /// For a run that started without a base: the first lookup after its worktree gains a
-    /// pin adopts that base and records it on the run (#3618).
-    pub(crate) fn with_late_base(mut self, late: Arc<crate::pipeline::LateBase>) -> Self {
-        self.late = Some(late);
+    /// The first lookup after the run's worktree pins a base the run should follow (a first
+    /// pin, #3618, or a newer one, #3663) moves the run to it and records it on the run.
+    pub(crate) fn with_pin_follower(mut self, follower: Arc<crate::pipeline::PinFollower>) -> Self {
+        self.follower = Some(follower);
         self
     }
 }
@@ -118,15 +118,12 @@ impl RunContext for WorktreeRunContext {
     }
 
     /// Lazy by necessity: the engine looks agents, prompts and scripts up through this getter
-    /// and its trait has no adopt step, so for a run without a base it adopts the worktree's
-    /// first pin here. The child runner does not depend on that: it adopts explicitly through
-    /// its own `LateBase` handle before it resolves a child.
+    /// and its trait has no adopt step, so the run follows its worktree's pin here (#3618,
+    /// #3663). The child runner does not depend on that: it follows explicitly through its
+    /// own `PinFollower` handle before it resolves a child.
     fn fallback_roots(&self) -> &FallbackRoots {
-        if !self.fallback.is_empty() {
-            return &self.fallback;
-        }
-        match &self.late {
-            Some(late) => late.adopt_if_pinned().unwrap_or(&self.fallback),
+        match &self.follower {
+            Some(follower) => follower.follow_pin().unwrap_or(&self.fallback),
             None => &self.fallback,
         }
     }
@@ -348,9 +345,9 @@ mod worktree_layer_tests {
 }
 
 #[cfg(test)]
-mod late_base_tests {
+mod pin_follower_tests {
     use super::*;
-    use crate::pipeline::LateBase;
+    use crate::pipeline::PinFollower;
 
     fn bare_ws(pin: Option<&str>) -> tempfile::TempDir {
         let ws = tempfile::tempdir().unwrap();
@@ -366,11 +363,17 @@ mod late_base_tests {
     }
 
     #[test]
-    fn no_pin_means_no_roots_even_with_a_late_base() {
+    fn no_pin_means_no_roots_even_with_a_pin_follower() {
         let ws = bare_ws(None);
         let w = ws.path().to_str().unwrap();
         let ctx = WorktreeRunContext::new(w, w, None, None, None, "r", "wf", None, None)
-            .with_late_base(Arc::new(LateBase::new(ws.path(), ws.path(), "/no/db", "r")));
+            .with_pin_follower(Arc::new(PinFollower::new(
+                ws.path(),
+                ws.path(),
+                "/no/db",
+                "r",
+                None,
+            )));
         assert!(ctx.fallback_roots().is_empty());
     }
 
@@ -378,10 +381,16 @@ mod late_base_tests {
     fn a_pin_that_cannot_be_adopted_leaves_its_cause_for_the_miss_error() {
         let ws = bare_ws(Some("not a version!"));
         let w = ws.path().to_str().unwrap();
-        let run_id = "r-late-base-error";
-        let late = Arc::new(LateBase::new(ws.path(), ws.path(), "/no/db", run_id));
+        let run_id = "r-pin-follower-error";
+        let late = Arc::new(PinFollower::new(
+            ws.path(),
+            ws.path(),
+            "/no/db",
+            run_id,
+            None,
+        ));
         let ctx = WorktreeRunContext::new(w, w, None, None, None, run_id, "wf", None, None)
-            .with_late_base(Arc::clone(&late));
+            .with_pin_follower(Arc::clone(&late));
         assert!(ctx.fallback_roots().is_empty());
         let cause = late.last_error().expect("a recorded cause");
         assert!(cause.contains("pin"), "{cause}");

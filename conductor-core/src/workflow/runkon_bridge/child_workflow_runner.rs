@@ -236,9 +236,9 @@ pub(crate) struct ConductorChildWorkflowRunner {
     /// Smoke mode of the parent run, copied into every child's params so a
     /// child stops at its own first agent or gate step.
     smoke: Option<crate::workflow::SmokeStop>,
-    /// Set when the parent run started without a base: the runner adopts the first pin
-    /// explicitly before it resolves a child, and names a failed adoption in a miss (#3618).
-    late: Option<Arc<crate::pipeline::LateBase>>,
+    /// The parent run's pin follower: the runner follows the worktree's pin explicitly
+    /// before it resolves a child, and names a failed adoption in a miss (#3618, #3663).
+    follower: Option<Arc<crate::pipeline::PinFollower>>,
 }
 
 impl ConductorChildWorkflowRunner {
@@ -257,28 +257,31 @@ impl ConductorChildWorkflowRunner {
             triggered_by_hook,
             fresh_children: FreshChildren::None,
             smoke: None,
-            late: None,
+            follower: None,
         }
     }
 
-    /// The parent run's late-base state, if it started without a base.
-    pub(crate) fn with_late_base(mut self, late: Option<Arc<crate::pipeline::LateBase>>) -> Self {
-        self.late = late;
+    /// The parent run's pin follower.
+    pub(crate) fn with_pin_follower(
+        mut self,
+        follower: Option<Arc<crate::pipeline::PinFollower>>,
+    ) -> Self {
+        self.follower = follower;
         self
     }
 
-    /// Adopt the worktree's pin now if the run has none, so the recorded row and the parent's
-    /// roots are current before a child resolves, whatever ran before.
+    /// Follow the worktree's pin now (a first pin, or a newer one), so the recorded row and
+    /// the parent's roots are current before a child resolves, whatever ran before.
     fn ensure_base(&self) {
-        if let Some(late) = &self.late {
-            let _ = late.adopt_if_pinned();
+        if let Some(follower) = &self.follower {
+            let _ = follower.follow_pin();
         }
     }
 
-    /// `message` plus the reason a late pin couldn't be adopted, for a lookup miss.
+    /// `message` plus the reason a pin couldn't be adopted, for a lookup miss.
     fn annotate_miss(&self, message: String) -> String {
-        match &self.late {
-            Some(late) => late.annotate_miss(message),
+        match &self.follower {
+            Some(follower) => follower.annotate_miss(message),
             None => message,
         }
     }
@@ -359,8 +362,8 @@ impl ConductorChildWorkflowRunner {
     /// says now. A child retargeted to another repo resolves that repo's own pin instead,
     /// because the parent's base is the wrong one for it.
     ///
-    /// A parent that started without a base records one when it adopts its worktree's first
-    /// pin (#3618); `ensure_base` does that before the row is read.
+    /// A parent records a new base when it adopts its worktree's first pin (#3618) or follows
+    /// a newer one (#3663); `ensure_base` does that before the row is read.
     fn child_pipeline(
         &self,
         parent_ctx: &runkon_flow::engine::ChildWorkflowContext,

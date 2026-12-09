@@ -819,7 +819,7 @@ fn build_rk_engine_components(
     runtime_override: Option<String>,
     fresh_children: super::runkon_bridge::FreshChildren,
     smoke: Option<&super::SmokeStop>,
-    late: Option<Arc<crate::pipeline::LateBase>>,
+    follower: Arc<crate::pipeline::PinFollower>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
         super::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(Arc::clone(
@@ -845,7 +845,7 @@ fn build_rk_engine_components(
         )
         .with_fresh_children(fresh_children)
         .with_smoke(smoke.cloned())
-        .with_late_base(late),
+        .with_pin_follower(Some(follower)),
     );
     RkEngineComponents {
         persistence,
@@ -867,33 +867,33 @@ struct RunContextIds {
     shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
-/// The late-base state of a run that recorded no base: it adopts the first pin its worktree
-/// gains (#3618). `None` for a run that started with a base.
-fn new_late_base(
+/// A run's handle on its worktree's pin, starting from the base it starts or resumes with:
+/// it adopts the first pin of a run that has none (#3618) and follows a newer pin its own
+/// worktree sets (#3663). Every run gets one.
+fn new_pin_follower(
     pipeline: &crate::pipeline::RunPipeline,
     working_dir: &str,
     repo_path: &str,
     db: &std::path::Path,
     run_id: &str,
-) -> Option<Arc<crate::pipeline::LateBase>> {
-    pipeline.base.is_none().then(|| {
-        Arc::new(crate::pipeline::LateBase::new(
-            working_dir,
-            repo_path,
-            db,
-            run_id,
-        ))
-    })
+) -> Arc<crate::pipeline::PinFollower> {
+    Arc::new(crate::pipeline::PinFollower::new(
+        working_dir,
+        repo_path,
+        db,
+        run_id,
+        pipeline.base_version().map(str::to_owned),
+    ))
 }
 
 /// The run context of a start or resume: the pipeline's fallback roots, plus the run's
-/// late-base state when it has one.
+/// pin follower.
 fn build_run_context(
     pipeline: &crate::pipeline::RunPipeline,
-    late: Option<Arc<crate::pipeline::LateBase>>,
+    follower: Arc<crate::pipeline::PinFollower>,
     ids: RunContextIds,
 ) -> Arc<dyn runkon_flow::traits::run_context::RunContext> {
-    let mut ctx = super::run_context::WorktreeRunContext::new(
+    let ctx = super::run_context::WorktreeRunContext::new(
         ids.working_dir,
         ids.repo_path,
         ids.worktree_id,
@@ -904,10 +904,8 @@ fn build_run_context(
         ids.parent_run_id,
         ids.shutdown,
     )
-    .with_fallback_roots(pipeline.fallback.clone());
-    if let Some(late) = late {
-        ctx = ctx.with_late_base(late);
-    }
+    .with_fallback_roots(pipeline.fallback.clone())
+    .with_pin_follower(follower);
     Arc::new(ctx)
 }
 
@@ -922,7 +920,7 @@ fn make_schema_resolver(
     working_dir: String,
     repo_path: String,
     run_ctx: Arc<dyn runkon_flow::traits::run_context::RunContext>,
-    late: Option<Arc<crate::pipeline::LateBase>>,
+    follower: Arc<crate::pipeline::PinFollower>,
 ) -> Arc<
     dyn Fn(&str) -> runkon_flow::engine_error::Result<runkon_flow::output_schema::OutputSchema>
         + Send
@@ -935,16 +933,11 @@ fn make_schema_resolver(
             &repo_path,
             &schema_ref,
             Some(&workflow_name),
-            // Per lookup, so a base the run adopts after it started is searched (#3618).
+            // Per lookup, so a base the run moves to after it started is searched (#3618,
+            // #3663).
             run_ctx.fallback_roots(),
         )
-        .map_err(|e| {
-            let message = match &late {
-                Some(late) => late.annotate_miss(e),
-                None => e.to_string(),
-            };
-            runkon_flow::engine_error::EngineError::Workflow(message)
-        })
+        .map_err(|e| runkon_flow::engine_error::EngineError::Workflow(follower.annotate_miss(e)))
     })
 }
 
@@ -1228,7 +1221,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     // Reuse the snapshot JSON already computed during setup to avoid a second serialization.
     let rk_def = deserialize_workflow_snapshot(&snapshot_json)?;
 
-    let late = new_late_base(
+    let follower = new_pin_follower(
         &pipeline,
         &params.working_dir,
         &params.repo_path,
@@ -1248,7 +1241,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         params.runtime.clone(),
         super::runkon_bridge::FreshChildren::None,
         params.smoke.as_ref(),
-        late.clone(),
+        follower.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -1266,7 +1259,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
 
     let run_ctx = build_run_context(
         &pipeline,
-        late.clone(),
+        follower.clone(),
         RunContextIds {
             working_dir: params.working_dir.clone(),
             repo_path: params.repo_path.clone(),
@@ -1285,7 +1278,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         params.working_dir.clone(),
         params.repo_path.clone(),
         run_ctx.clone(),
-        late,
+        follower,
     );
 
     let mut rk_exec_config = params.exec_config.clone();
@@ -1908,7 +1901,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         crate::workflow::set_workflow_run_inputs(&guard, &wf_run.id, &resume_inputs)?;
     }
 
-    let late = new_late_base(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
+    let follower = new_pin_follower(&pipeline, &worktree_path, &repo_path, &db, &wf_run.id);
     let RkEngineComponents {
         persistence,
         action_registry,
@@ -1922,7 +1915,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         input.runtime.map(String::from),
         fresh_children,
         None,
-        late.clone(),
+        follower.clone(),
     );
 
     let item_registry = Arc::new(super::runkon_bridge::build_rk_item_provider_registry(
@@ -1940,7 +1933,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
 
     let run_ctx = build_run_context(
         &pipeline,
-        late.clone(),
+        follower.clone(),
         RunContextIds {
             working_dir: worktree_path.clone(),
             repo_path: repo_path.clone(),
@@ -1959,7 +1952,7 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         worktree_path.clone(),
         repo_path.clone(),
         run_ctx.clone(),
-        late,
+        follower,
     );
 
     let event_sinks: Arc<[Arc<dyn runkon_flow::EventSink>]> = Arc::from(input.event_sinks.clone());
@@ -2282,7 +2275,13 @@ mod tests {
                 None,
                 None,
             )),
-            None,
+            Arc::new(crate::pipeline::PinFollower::new(
+                ws.path(),
+                ws.path(),
+                ws.path().join("unused.db"),
+                "r",
+                None,
+            )),
         ));
         let result = engine.run(&def, &mut state).unwrap();
         let steps = persistence.get_steps(&result.workflow_run_id).unwrap();
