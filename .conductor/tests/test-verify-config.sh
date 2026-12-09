@@ -446,6 +446,84 @@ detect_diff = ["full"]' "\`detect_diff\` must be a string"
 reject "a duplicate [review] table" '[review]
 [review]' "duplicate table"
 
+# --- [review] deny-list mode (#3664) ---------------------------------------------------------
+
+case_begin "review: the deny-list keys parse"
+lc '[review]
+code = "all-except"
+include_conductor = true
+not_code_extensions = ["md", "png"]
+not_code_globs = [
+  "docs/**",   # prose
+  "*.xcassets/**",
+]' 'vc_load; echo "rc=$? mode=$VC_REVIEW_CODE_MODE inc=$VC_REVIEW_INCLUDE_CONDUCTOR"
+echo "ext=$(printf "%s" "$VC_REVIEW_NOT_CODE_EXTENSIONS" | paste -sd, -)"
+echo "globs=$(printf "%s" "$VC_REVIEW_NOT_CODE_GLOBS" | paste -sd, -)"'
+assert_eq "rc=0 mode=all-except inc=1
+ext=md,png
+globs=docs/**,*.xcassets/**" "$STDOUT" "deny-list"
+
+case_begin "review: the deny-list defaults"
+lc NONE 'vc_load; echo "$VC_REVIEW_CODE_MODE [$VC_REVIEW_NOT_CODE_EXTENSIONS] [$VC_REVIEW_NOT_CODE_GLOBS] $VC_REVIEW_INCLUDE_CONDUCTOR"'
+assert_eq "listed [] [] 0" "$STDOUT" "no file"
+lc '[review]
+detect_diff = "full"' 'vc_load; echo "$VC_REVIEW_CODE_MODE [$VC_REVIEW_NOT_CODE_EXTENSIONS] [$VC_REVIEW_NOT_CODE_GLOBS] $VC_REVIEW_INCLUDE_CONDUCTOR"'
+assert_eq "listed [] [] 0" "$STDOUT" "no deny-list keys"
+
+case_begin "review: code = listed with include_conductor and code_extensions"
+lc '[review]
+code = "listed"
+include_conductor = true
+code_extensions = ["py"]' 'vc_load; echo "rc=$? $VC_REVIEW_CODE_MODE $VC_REVIEW_INCLUDE_CONDUCTOR $VC_REVIEW_CODE_EXTENSIONS"'
+assert_eq "rc=0 listed 1 py" "$STDOUT" "listed"
+
+case_begin "review: include_conductor = false, and a comment after a bool"
+lc '[review]
+include_conductor = false # off' 'vc_load; echo "rc=$? $VC_REVIEW_INCLUDE_CONDUCTOR"'
+assert_eq "rc=0 0" "$STDOUT" "false"
+lc '[review]
+include_conductor = true   # on' 'vc_load; echo "rc=$? $VC_REVIEW_INCLUDE_CONDUCTOR"'
+assert_eq "rc=0 1" "$STDOUT" "true with a comment"
+
+case_begin "review: an empty not_code list is accepted in all-except mode"
+lc '[review]
+code = "all-except"
+not_code_globs = []' 'vc_load; echo "rc=$? $VC_REVIEW_CODE_MODE [$VC_REVIEW_NOT_CODE_GLOBS]"'
+assert_eq "rc=0 all-except []" "$STDOUT" "empty"
+
+reject "an unknown code mode" '[review]
+code = "deny"' "code must be \"listed\" or \"all-except\""
+reject "a quoted include_conductor" '[review]
+include_conductor = "true"' "\`include_conductor\` must be true or false"
+reject "an include_conductor of yes" '[review]
+include_conductor = yes' "\`include_conductor\` must be true or false"
+reject "text after a bool" '[review]
+include_conductor = true false' "\`include_conductor\` must be true or false"
+reject "an array include_conductor" '[review]
+include_conductor = [true]' "\`include_conductor\` must be true or false"
+reject "a bool for a string key" '[review]
+detect_diff = true' "the value of \`detect_diff\` must be a quoted string"
+reject "a not_code extension with a leading dot" '[review]
+code = "all-except"
+not_code_extensions = [".md"]' "not_code_extensions entries are extensions without the dot"
+reject "an empty not_code glob" '[review]
+code = "all-except"
+not_code_globs = [""]' "not_code_globs entries are patterns on the repo-relative path"
+reject "an absolute not_code glob" '[review]
+code = "all-except"
+not_code_globs = ["/docs/**"]' "not_code_globs entries are patterns on the repo-relative path"
+reject "not_code_globs without code = all-except" '[review]
+not_code_globs = ["docs/**"]' ".conductor/verify.toml: [review] \`not_code_globs\` needs code = \"all-except\""
+reject "an empty not_code_extensions in listed mode" '[review]
+code = "listed"
+not_code_extensions = []' "[review] \`not_code_extensions\` needs code = \"all-except\""
+reject "code_extensions with code = all-except" '[review]
+code = "all-except"
+code_extensions = ["swift"]' "[review] \`code_extensions\` is the allow-list; it can't be combined with code = \"all-except\""
+reject "code_names with code = all-except" '[review]
+code_names = []
+code = "all-except"' "[review] \`code_names\` is the allow-list"
+
 # --- [commands] (#3625) ----------------------------------------------------------------
 
 CMDS='conductor = "my-conductor"

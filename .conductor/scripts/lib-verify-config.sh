@@ -56,10 +56,22 @@
 #                                  # default Cargo.toml Cargo.lock. An empty array: none
 #   detect_diff = "full"           # "full": decide from the PR's full diff even on an
 #                                  # incremental review. Default "scope"
+#   code = "all-except"            # deny-list mode (#3664): every changed file is code
+#                                  # unless not_code_* excludes it. Default "listed" (the
+#                                  # allow-list above); code_extensions and code_names
+#                                  # can't be combined with "all-except"
+#   not_code_extensions = ["md"]   # all-except only: extensions without the dot that are
+#                                  # not code
+#   not_code_globs = ["docs/**"]   # all-except only: bash [[ == ]] patterns on the
+#                                  # repo-relative path (`*` also matches `/`) that are not
+#                                  # code; not empty, not absolute
+#   include_conductor = true       # classify .conductor/ files like any others, in either
+#                                  # mode (a bare TOML bool). Default false: only *.sh there
 #
 # The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
 # python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
-# escapes, or 'literal' strings), `key = ["a", "b"]` (an array of strings, on one line or
+# escapes, or 'literal' strings), `key = true|false` (include_conductor only),
+# `key = ["a", "b"]` (an array of strings, on one line or
 # across lines with one or more elements per line, `#` comments and a trailing comma
 # allowed), and the tables above. Strings stay on one line. Table keys may be bare
 # ([A-Za-z0-9_-]) or quoted. Anything else (an unknown key or table, a nested array or
@@ -81,6 +93,9 @@
 #   VC_REVIEW_CODE_EXTENSIONS, VC_REVIEW_CODE_NAMES  newline lists; each has a _SET flag
 #                         (1 when the key is present, an empty array included)
 #   VC_REVIEW_DETECT_DIFF `full` or `scope` (the default)
+#   VC_REVIEW_CODE_MODE   `listed` (the default) or `all-except`
+#   VC_REVIEW_NOT_CODE_EXTENSIONS, VC_REVIEW_NOT_CODE_GLOBS  newline lists (all-except only)
+#   VC_REVIEW_INCLUDE_CONDUCTOR  1 when include_conductor = true, else 0
 #   VC_COMMAND_MODE       1 when [commands] is present, else 0; vc_command_mode tests it
 #   VC_CMD_BUILD          the build command, may be empty
 #   VC_CMD_TEST, VC_CMD_LINT, VC_CMD_FIX  newline lists of commands; vc_cmd_checks KIND
@@ -134,8 +149,9 @@ _vc_parse() {
         return ""
       }
       if (tbl == "review") {
-        if (key == "detect_diff") return "string"
-        if (key == "code_extensions" || key == "code_names") return "array"
+        if (key == "detect_diff" || key == "code") return "string"
+        if (key == "code_extensions" || key == "code_names" || key == "not_code_extensions" || key == "not_code_globs") return "array"
+        if (key == "include_conductor") return "bool"
         return ""
       }
       if (tbl == "commands") {
@@ -178,8 +194,10 @@ _vc_parse() {
         if (table == "top" && key == "clippy_args" && v == "--") { err_at(elem_line[i], "clippy_args takes cargo flags; lint flags after `--` are not supported"); return 0 }
         if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err_at(elem_line[i], "smoke_inputs entries must be k=v, got `" v "`"); return 0 }
         if (table == "path_crates" && v !~ /^[A-Za-z0-9_-]+$/) { err_at(elem_line[i], "path_crates entries are crate names (letters, digits, _ and - only), got `" v "`"); return 0 }
-        if (table == "review" && key == "code_extensions" && v !~ /^[A-Za-z0-9_+-]+(\.[A-Za-z0-9_+-]+)*$/) { err_at(elem_line[i], "code_extensions entries are extensions without the dot (letters, digits and _ + - .), got `" v "`"); return 0 }
+        if (table == "review" && (key == "code_extensions" || key == "not_code_extensions") && v !~ /^[A-Za-z0-9_+-]+(\.[A-Za-z0-9_+-]+)*$/) { err_at(elem_line[i], key " entries are extensions without the dot (letters, digits and _ + - .), got `" v "`"); return 0 }
         if (table == "review" && key == "code_names" && (v == "" || v ~ /[\/*?[]/)) { err_at(elem_line[i], "code_names entries are file names without a directory or glob characters, got `" v "`"); return 0 }
+        if (table == "review" && key == "not_code_globs" && (v == "" || substr(v, 1, 1) == "/")) { err_at(elem_line[i], "not_code_globs entries are patterns on the repo-relative path, not empty or absolute, got `" v "`"); return 0 }
+        if (table == "review" && key == "code" && v != "listed" && v != "all-except") { err_at(elem_line[i], "code must be \"listed\" or \"all-except\", got `" v "`"); return 0 }
         if (table == "review" && key == "detect_diff" && v != "full" && v != "scope") { err_at(elem_line[i], "detect_diff must be \"full\" or \"scope\", got `" v "`"); return 0 }
         if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err_at(elem_line[i], "feature names may use letters, digits and _ / : . - only, got `" v "`"); return 0 }
         if (table == "commands" && trim(v) == "") { err_at(elem_line[i], "[commands] `" key "` must not hold an empty command"); return 0 }
@@ -227,7 +245,10 @@ _vc_parse() {
       key_line = NR
       nelem = 0
       first = substr(rest, 1, 1)
-      if (first == "\"" || first == "\047") {
+      if (k == "bool") {
+        if (rest !~ /^(true|false)[ \t]*(#.*)?$/) { err("`" key "` must be true or false (unquoted)"); next }
+        elem[++nelem] = (substr(rest, 1, 4) == "true" ? "true" : "false"); elem_line[nelem] = NR
+      } else if (first == "\"" || first == "\047") {
         if (k != "string") { err("`" key "` must be an array of strings, like [\"a\", \"b\"]"); next }
         if (!pstr(rest)) { err("unterminated or unsupported string (only \\\" and \\\\ escapes)"); next }
         if (!blank_or_comment(PS_REST)) { err("unexpected text after the string"); next }
@@ -269,6 +290,10 @@ vc_load() {
   VC_REVIEW_CODE_NAMES=""
   VC_REVIEW_CODE_NAMES_SET=0
   VC_REVIEW_DETECT_DIFF="scope"
+  VC_REVIEW_CODE_MODE="listed"
+  VC_REVIEW_NOT_CODE_EXTENSIONS=""
+  VC_REVIEW_NOT_CODE_GLOBS=""
+  VC_REVIEW_INCLUDE_CONDUCTOR=0
   VC_CRATES=""
   VC_COMMAND_MODE=0
   VC_CMD_BUILD=""
@@ -282,7 +307,7 @@ vc_load() {
   [ -f "${file}" ] || return 0
   VC_CONFIG_FILE="${file}"
 
-  local parsed rec kind a b c d nl=$'\n' have_prebuild=0 conductor_str="" cargo_only=""
+  local parsed rec kind a b c d nl=$'\n' have_prebuild=0 conductor_str="" cargo_only="" not_code_key=""
   if ! parsed=$(_vc_parse "${file}" 2>&1); then
     VC_ERROR="${file}: could not read the file: ${parsed}"
     return 1
@@ -311,6 +336,9 @@ vc_load() {
           [ "${a}" = "prebuild" ] && have_prebuild=1
           [ "${a}:${b}" = "review:code_extensions" ] && VC_REVIEW_CODE_EXTENSIONS_SET=1
           [ "${a}:${b}" = "review:code_names" ] && VC_REVIEW_CODE_NAMES_SET=1
+          case "${a}:${b}" in
+            review:not_code_extensions|review:not_code_globs) [ -n "${not_code_key}" ] || not_code_key="${b}" ;;
+          esac
           continue
         fi
         case "${a}:${b}" in
@@ -327,6 +355,10 @@ vc_load() {
           review:code_extensions) VC_REVIEW_CODE_EXTENSIONS_SET=1; VC_REVIEW_CODE_EXTENSIONS="${VC_REVIEW_CODE_EXTENSIONS:+${VC_REVIEW_CODE_EXTENSIONS}${nl}}${c}" ;;
           review:code_names) VC_REVIEW_CODE_NAMES_SET=1; VC_REVIEW_CODE_NAMES="${VC_REVIEW_CODE_NAMES:+${VC_REVIEW_CODE_NAMES}${nl}}${c}" ;;
           review:detect_diff) VC_REVIEW_DETECT_DIFF="${c}" ;;
+          review:code) VC_REVIEW_CODE_MODE="${c}" ;;
+          review:not_code_extensions) [ -n "${not_code_key}" ] || not_code_key="${b}"; VC_REVIEW_NOT_CODE_EXTENSIONS="${VC_REVIEW_NOT_CODE_EXTENSIONS:+${VC_REVIEW_NOT_CODE_EXTENSIONS}${nl}}${c}" ;;
+          review:not_code_globs) [ -n "${not_code_key}" ] || not_code_key="${b}"; VC_REVIEW_NOT_CODE_GLOBS="${VC_REVIEW_NOT_CODE_GLOBS:+${VC_REVIEW_NOT_CODE_GLOBS}${nl}}${c}" ;;
+          review:include_conductor) if [ "${c}" = true ]; then VC_REVIEW_INCLUDE_CONDUCTOR=1; fi ;;
           path_crates:*) VC_PATH_CRATES="${VC_PATH_CRATES:+${VC_PATH_CRATES}${nl}}${b%/}${_VC_TAB}${c}" ;;
           commands:build) VC_CMD_BUILD="${c}" ;;
           commands:test) VC_CMD_TEST="${VC_CMD_TEST:+${VC_CMD_TEST}${nl}}${c}" ;;
@@ -347,6 +379,21 @@ vc_load() {
   if [ "${VC_COMMAND_MODE}" -eq 1 ] && [ -n "${cargo_only}" ]; then
     VC_ERROR="${file}: [commands] replaces cargo; remove \`${cargo_only}\`"
     return 1
+  fi
+  # [review] modes (#3664): the deny lists need deny-list mode, and the allow-list keys
+  # can't be combined with it.
+  if [ -n "${not_code_key}" ] && [ "${VC_REVIEW_CODE_MODE}" != all-except ]; then
+    VC_ERROR="${file}: [review] \`${not_code_key}\` needs code = \"all-except\""
+    return 1
+  fi
+  if [ "${VC_REVIEW_CODE_MODE}" = all-except ]; then
+    local allow_key=""
+    [ "${VC_REVIEW_CODE_NAMES_SET}" -eq 1 ] && allow_key="code_names"
+    [ "${VC_REVIEW_CODE_EXTENSIONS_SET}" -eq 1 ] && allow_key="code_extensions"
+    if [ -n "${allow_key}" ]; then
+      VC_ERROR="${file}: [review] \`${allow_key}\` is the allow-list; it can't be combined with code = \"all-except\""
+      return 1
+    fi
   fi
   if [ "${have_prebuild}" -eq 1 ] && { [ -z "${VC_PREBUILD_COMMAND}" ] || [ -z "${VC_PREBUILD_CREATES}" ]; }; then
     VC_ERROR="${file}: [prebuild] needs both command and creates"
