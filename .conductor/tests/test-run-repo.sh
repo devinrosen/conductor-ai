@@ -219,13 +219,15 @@ touch "$marker"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.25; done
 echo "PASS  slow"
 EOF2
+# shellcheck disable=SC2086
 env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
-  # shellcheck disable=SC2086
   bash "$RUN_SH" $jobs_arg --repo "$repo" test-slow.sh >"$tmp/out" 2>&1 &
 pid=$!
 n=0
 while [ ! -e "$marker" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
 [ -e "$marker" ] || fail "the repo test never started"
+[ -n "$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')" ] \
+  || fail "run.sh's run dir is not under the test's TMPDIR ($tmp)"
 kill -TERM "$pid" 2>/dev/null
 wait "$pid"
 EXIT=$?
@@ -252,12 +254,15 @@ touch "$marker"
 out=\$(bash -c 'exec -a $token sleep 8')
 echo "PASS  nested"
 EOF2
+# shellcheck disable=SC2086
 env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
   bash "$RUN_SH" $jobs_arg --repo "$repo" test-nested.sh >"$tmp/out" 2>&1 &
 pid=$!
 n=0
 while [ ! -e "$marker" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
 [ -e "$marker" ] || fail "the repo test never started"
+[ -n "$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')" ] \
+  || fail "run.sh's run dir is not under the test's TMPDIR ($tmp)"
 sleep 0.3
 kill -TERM "$pid" 2>/dev/null
 wait "$pid"
