@@ -46,7 +46,9 @@ impl IsolationSource {
         match self {
             IsolationSource::Default => "default",
             IsolationSource::PipelineToml => "[agents] isolate in .conductor/pipeline.toml",
-            IsolationSource::UserConfig => "[repos.<slug>] isolate_agents in ~/.conductor/config.toml",
+            IsolationSource::UserConfig => {
+                "[repos.<slug>] isolate_agents in ~/.conductor/config.toml"
+            }
         }
     }
 }
@@ -83,9 +85,7 @@ fn pipeline_isolate(working_dir: &Path, repo_path: &Path) -> Result<Option<bool>
         && !repo_path.as_os_str().is_empty()
         && !repo_layer_is_worktree(working_dir, repo_path)
     {
-        return Ok(read_agents_config(repo_path)?
-            .flatten()
-            .map(|a| a.isolate));
+        return Ok(read_agents_config(repo_path)?.flatten().map(|a| a.isolate));
     }
     Ok(None)
 }
@@ -230,6 +230,9 @@ mod tests {
             AGENT_ISOLATION_ARGS,
             &["--strict-mcp-config", "--setting-sources", "project"]
         );
-        assert_eq!(AGENT_ISOLATION_ENV, ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"));
+        assert_eq!(
+            AGENT_ISOLATION_ENV,
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        );
     }
 }

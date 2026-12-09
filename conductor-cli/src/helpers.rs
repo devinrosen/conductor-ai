@@ -292,8 +292,8 @@ pub(crate) fn sync_repo(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_agent_isolation, join_prompt_writer, parse_pr_arg, read_and_maybe_cleanup_prompt_file,
-        truncate_str, write_prompt_to_stdin,
+        apply_agent_isolation, join_prompt_writer, parse_pr_arg,
+        read_and_maybe_cleanup_prompt_file, truncate_str, write_prompt_to_stdin,
     };
 
     fn args_of(cmd: &std::process::Command) -> Vec<String> {
