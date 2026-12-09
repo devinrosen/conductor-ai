@@ -26,7 +26,8 @@ pub fn handle_dev(command: DevCommands) -> Result<()> {
             web,
             path,
         } => reinstall(check, force, web, path)?,
-        DevCommands::Processes => print_processes(),
+        DevCommands::Processes { json: false } => print_processes(),
+        DevCommands::Processes { json: true } => print_processes_json()?,
     }
     Ok(())
 }
@@ -212,6 +213,49 @@ fn print_processes() {
     print_waiters(&live);
 }
 
+/// The registered processes as a JSON array, one object per live process with its
+/// staleness (`stale`, `reason`). `disk_sha` gives the commit of the binary on disk.
+fn processes_json(
+    live: &[conductor_core::process_registry::ProcessRecord],
+    stale: &[conductor_core::process_registry::StaleInfo],
+    disk_sha: &dyn Fn(&conductor_core::process_registry::ProcessRecord) -> Option<String>,
+) -> serde_json::Value {
+    let items = live
+        .iter()
+        .map(|r| {
+            let s = stale.iter().find(|s| s.record.pid == r.pid);
+            let disk = s
+                .and_then(|s| s.disk_git_sha.clone())
+                .or_else(|| disk_sha(r));
+            serde_json::json!({
+                "kind": r.kind.to_string(),
+                "pid": r.pid,
+                "exe": r.exe.display().to_string(),
+                "git_sha": r.git_sha,
+                "started_at": r.started_at,
+                "cwd": r.cwd.as_ref().map(|c| c.display().to_string()),
+                "disk_git_sha": disk,
+                "stale": s.is_some(),
+                "reason": s.map(|s| s.reason.clone()),
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
+}
+
+fn print_processes_json() -> Result<()> {
+    use conductor_core::process_registry::{disk_build_sha_for, list_live, stale_processes};
+    let live = list_live();
+    let stale = if live.is_empty() {
+        Vec::new()
+    } else {
+        stale_processes()
+    };
+    let value = processes_json(&live, &stale, &disk_build_sha_for);
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
 /// Usage-limit waiters (#3492) with the run each is waiting to resume. Opening
 /// the database is best-effort: without it only the table above is shown.
 fn print_waiters(live: &[conductor_core::process_registry::ProcessRecord]) {
@@ -255,6 +299,7 @@ fn print_waiters(live: &[conductor_core::process_registry::ProcessRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::process_registry::{ProcessKind, ProcessRecord, StaleInfo};
 
     #[test]
     fn install_commands_without_web() {
@@ -276,6 +321,55 @@ mod tests {
         assert_eq!(steps[3].1, ["bun", "run", "build"]);
         assert!(steps[2].0.ends_with("conductor-web/frontend"));
         assert!(steps[4].1.contains(&"conductor-web".to_string()));
+    }
+
+    fn record(pid: u32, kind: ProcessKind) -> ProcessRecord {
+        ProcessRecord {
+            pid,
+            kind,
+            exe: PathBuf::from("/home/u/.cargo/bin/conductor-web"),
+            git_sha: "abc1234".into(),
+            commit_time: "2026-12-01T00:00:00Z".into(),
+            version: "0.27.0".into(),
+            started_at: "2026-12-02T00:00:00Z".into(),
+            parent_pid: None,
+            cwd: Some(PathBuf::from("/home/u")),
+        }
+    }
+
+    #[test]
+    fn processes_json_marks_stale_records() {
+        let web = record(41, ProcessKind::Web);
+        let mut tui = record(42, ProcessKind::Tui);
+        tui.cwd = None;
+        let stale = vec![StaleInfo {
+            record: web.clone(),
+            exe_modified_at: None,
+            disk_git_sha: Some("def5678".into()),
+            reason: "binary rebuilt after process started".into(),
+            is_self: false,
+        }];
+        let v = processes_json(&[web, tui], &stale, &|_| None);
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["kind"], "web");
+        assert_eq!(arr[0]["pid"], 41);
+        assert_eq!(arr[0]["exe"], "/home/u/.cargo/bin/conductor-web");
+        assert_eq!(arr[0]["cwd"], "/home/u");
+        assert_eq!(arr[0]["stale"], true);
+        assert_eq!(arr[0]["reason"], "binary rebuilt after process started");
+        assert_eq!(arr[0]["disk_git_sha"], "def5678");
+        assert_eq!(arr[1]["kind"], "tui");
+        assert_eq!(arr[1]["stale"], false);
+        assert!(arr[1]["reason"].is_null());
+        assert!(arr[1]["cwd"].is_null());
+        assert!(arr[1]["disk_git_sha"].is_null());
+    }
+
+    #[test]
+    fn processes_json_empty_is_empty_array() {
+        let v = processes_json(&[], &[], &|_| Some("x".into()));
+        assert_eq!(serde_json::to_string(&v).unwrap(), "[]");
     }
 
     #[test]
