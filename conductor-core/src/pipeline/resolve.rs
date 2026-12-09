@@ -82,35 +82,49 @@ pub fn lookup_repo_root<'a>(working_dir: &'a Path, repo_path: &'a Path) -> &'a P
 }
 
 /// Whether [`lookup_repo_root`] picks the worktree: a separate, non-empty `working_dir` with
-/// its own `.conductor/`. The one place that decides it.
+/// its own `.conductor/`. The one place that decides it; [`lookup_paths`] applies it together
+/// with the empty-path rule.
 pub fn repo_layer_is_worktree(working_dir: &Path, repo_path: &Path) -> bool {
     !working_dir.as_os_str().is_empty()
         && working_dir != repo_path
         && working_dir.join(".conductor").is_dir()
 }
 
-/// [`lookup_repo_root`] for callers holding `&str` paths.
-pub fn lookup_repo_root_str<'a>(working_dir: &'a str, repo_path: &'a str) -> &'a str {
-    if repo_layer_is_worktree(Path::new(working_dir), Path::new(repo_path)) {
-        working_dir
+/// The `(worktree, repo layer)` roots a lookup in `working_dir` searches. The one place that
+/// picks both: an empty path stands for the other one, never the current directory, and the
+/// repo layer is the one [`lookup_repo_root`] chooses.
+pub fn lookup_paths<'a>(working_dir: &'a Path, repo_path: &'a Path) -> (&'a Path, &'a Path) {
+    if working_dir.as_os_str().is_empty() {
+        (repo_path, repo_path)
+    } else if repo_path.as_os_str().is_empty() {
+        (working_dir, working_dir)
     } else {
-        repo_path
+        (working_dir, lookup_repo_root(working_dir, repo_path))
     }
 }
 
-/// The layers a lookup in `working_dir` searches: the worktree, its repo layer chosen by
-/// [`lookup_repo_root`], then `fallback`. Every lookup builds its layers here, so none can
+/// The layers a lookup in `working_dir` searches: the worktree and repo layer chosen by
+/// [`lookup_paths`], then `fallback`. Every lookup builds its layers here, so none can
 /// forget the rule.
 pub fn worktree_layers<'a>(
     working_dir: &'a Path,
     repo_path: &'a Path,
     fallback: &'a FallbackRoots,
 ) -> PipelineLayers<'a> {
-    PipelineLayers::new(
-        working_dir,
-        lookup_repo_root(working_dir, repo_path),
-        fallback,
-    )
+    let (wd, repo) = lookup_paths(working_dir, repo_path);
+    PipelineLayers::new(wd, repo, fallback)
+}
+
+/// The local (non-fallback) roots a directory scan in `working_dir` searches, highest
+/// priority first: the worktree, then the repo layer unless it is the same directory. Empty
+/// when both paths are empty, never the current directory.
+pub fn local_roots(working_dir: &Path, repo_path: &Path) -> Vec<PathBuf> {
+    worktree_layers(working_dir, repo_path, FallbackRoots::empty())
+        .roots()
+        .into_iter()
+        .map(|(root, _)| root)
+        .filter(|root| !root.as_os_str().is_empty())
+        .collect()
 }
 
 impl RunPipeline {
@@ -736,12 +750,59 @@ mod tests {
             checkout.path()
         );
         assert_eq!(lookup_repo_root(wt.path(), wt.path()), wt.path());
-        let (w, c) = (
-            wt.path().to_str().unwrap(),
-            checkout.path().to_str().unwrap(),
+    }
+
+    #[test]
+    fn lookup_paths_applies_the_empty_path_and_worktree_rules() {
+        let wt = repo(None, &[("workflows/a.wf", "x")]);
+        let wt_bare = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let empty = Path::new("");
+        assert_eq!(
+            lookup_paths(empty, checkout.path()),
+            (checkout.path(), checkout.path())
         );
-        assert_eq!(lookup_repo_root_str(w, c), w);
-        assert_eq!(lookup_repo_root_str("", c), c);
+        assert_eq!(lookup_paths(wt.path(), empty), (wt.path(), wt.path()));
+        assert_eq!(
+            lookup_paths(wt.path(), checkout.path()),
+            (wt.path(), wt.path())
+        );
+        assert_eq!(
+            lookup_paths(wt_bare.path(), checkout.path()),
+            (wt_bare.path(), checkout.path())
+        );
+    }
+
+    #[test]
+    fn local_roots_are_worktree_first_and_deduplicated() {
+        let wt = repo(None, &[("workflows/a.wf", "x")]);
+        let wt_bare = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        assert_eq!(
+            local_roots(wt_bare.path(), checkout.path()),
+            vec![wt_bare.path().to_path_buf(), checkout.path().to_path_buf()]
+        );
+        assert_eq!(
+            local_roots(wt.path(), checkout.path()),
+            vec![wt.path().to_path_buf()]
+        );
+        assert_eq!(
+            local_roots(Path::new(""), checkout.path()),
+            vec![checkout.path().to_path_buf()]
+        );
+        assert!(local_roots(Path::new(""), Path::new("")).is_empty());
+    }
+
+    #[test]
+    fn worktree_layers_never_search_an_empty_root() {
+        let checkout = tempfile::tempdir().unwrap();
+        let layers = worktree_layers(Path::new(""), checkout.path(), FallbackRoots::empty());
+        let roots = layers.roots();
+        assert!(
+            roots.iter().all(|(r, _)| !r.as_os_str().is_empty()),
+            "{roots:?}"
+        );
+        assert_eq!(roots.len(), 1);
     }
 
     #[test]

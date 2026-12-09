@@ -12,7 +12,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
+use runkon_flow::lookup::FallbackRoots;
 
 use crate::error::{ConductorError, Result};
 
@@ -84,11 +84,9 @@ pub fn load_prompt_snippet_layered(
         PromptSnippetRef::Name(name) => {
             load_snippet_by_name(worktree_path, repo_path, name, workflow_name, fallback)
         }
-        PromptSnippetRef::Path(rel_path) => load_snippet_by_path(
-            crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
-            rel_path,
-            fallback,
-        ),
+        PromptSnippetRef::Path(rel_path) => {
+            load_snippet_by_path(worktree_path, repo_path, rel_path, fallback)
+        }
     }
 }
 
@@ -215,6 +213,7 @@ fn load_snippet_by_name(
 /// Returns `None` if the file does not exist. Returns `Err` for absolute paths
 /// or paths that escape the repository root.
 fn resolve_snippet_by_path(
+    worktree_path: &str,
     repo_path: &str,
     rel_path: &str,
     fallback: &FallbackRoots,
@@ -225,9 +224,8 @@ fn resolve_snippet_by_path(
         )));
     }
 
-    // Repo first, then the pinned base; `..` components are rejected.
-    let repo = Path::new(repo_path);
-    PipelineLayers::new(repo, repo, fallback)
+    // The repo layer first, then the pinned base; `..` components are rejected.
+    crate::pipeline::worktree_layers(Path::new(worktree_path), Path::new(repo_path), fallback)
         .resolve_relative(rel_path, "Prompt snippet")
         .map(|hit| hit.map(|h| h.canonical))
         .map_err(ConductorError::Workflow)
@@ -235,16 +233,19 @@ fn resolve_snippet_by_path(
 
 /// Resolve a snippet from an explicit path relative to the repo root.
 fn load_snippet_by_path(
+    worktree_path: &str,
     repo_path: &str,
     rel_path: &str,
     fallback: &FallbackRoots,
 ) -> Result<String> {
-    if let Some(path) = resolve_snippet_by_path(repo_path, rel_path, fallback)? {
+    if let Some(path) = resolve_snippet_by_path(worktree_path, repo_path, rel_path, fallback)? {
         return read_snippet_file(&path);
     }
 
+    let (_, repo) = crate::pipeline::lookup_paths(Path::new(worktree_path), Path::new(repo_path));
     Err(ConductorError::Workflow(format!(
-        "Prompt snippet file not found: '{rel_path}' (resolved relative to repo root '{repo_path}')"
+        "Prompt snippet file not found: '{rel_path}' (resolved relative to repo root '{}')",
+        repo.display()
     )))
 }
 
@@ -292,11 +293,7 @@ pub fn snippet_exists_layered(
         }
         PromptSnippetRef::Path(rel_path) => {
             matches!(
-                resolve_snippet_by_path(
-                    crate::pipeline::lookup_repo_root_str(worktree_path, repo_path),
-                    rel_path,
-                    fallback
-                ),
+                resolve_snippet_by_path(worktree_path, repo_path, rel_path, fallback),
                 Ok(Some(_))
             )
         }
@@ -477,6 +474,7 @@ mod tests {
         fs::write(snippets_dir.join("rules.md"), "explicit path content").unwrap();
 
         let result = load_snippet_by_path(
+            "",
             dir.path().to_str().unwrap(),
             "docs/rules.md",
             &FallbackRoots::default(),
@@ -489,6 +487,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let abs = dir.path().join("rules.md").to_str().unwrap().to_string();
         let result = load_snippet_by_path(
+            "",
             dir.path().to_str().unwrap(),
             &abs,
             &FallbackRoots::default(),
@@ -502,6 +501,7 @@ mod tests {
     fn test_load_snippet_by_path_rejects_traversal() {
         let dir = tempfile::tempdir().unwrap();
         let result = load_snippet_by_path(
+            "",
             dir.path().to_str().unwrap(),
             "../../etc/passwd",
             &FallbackRoots::default(),
@@ -516,6 +516,7 @@ mod tests {
     fn test_load_snippet_by_path_not_found() {
         let dir = tempfile::tempdir().unwrap();
         let result = load_snippet_by_path(
+            "",
             dir.path().to_str().unwrap(),
             "nonexistent/file.md",
             &FallbackRoots::default(),

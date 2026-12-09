@@ -109,7 +109,7 @@ pub fn check_schemas_layered(
                             ),
                         });
                     }
-                    match resolve_schema_path(repo_path, rel, fallback) {
+                    match resolve_schema_path(worktree_path, repo_path, rel, fallback) {
                         Ok(Some(path)) => path,
                         Ok(None) => return Some(SchemaIssue::Missing(name.clone())),
                         Err(e) => {

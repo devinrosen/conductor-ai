@@ -79,18 +79,10 @@ pub fn resolve_conductor_subdir(
     repo_path: &str,
     subdir: &str,
 ) -> Option<PathBuf> {
-    if !worktree_path.is_empty() {
-        let worktree_dir = PathBuf::from(worktree_path).join(".conductor").join(subdir);
-        if worktree_dir.is_dir() {
-            return Some(worktree_dir);
-        }
-    }
-    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
-    let repo_dir = PathBuf::from(repo_path).join(".conductor").join(subdir);
-    if repo_dir.is_dir() {
-        return Some(repo_dir);
-    }
-    None
+    crate::pipeline::local_roots(Path::new(worktree_path), Path::new(repo_path))
+        .into_iter()
+        .map(|root| root.join(".conductor").join(subdir))
+        .find(|dir| dir.is_dir())
 }
 
 /// Resolve a `.conductor/<subdir>` directory for a specific file, preferring `worktree_path`
@@ -111,18 +103,10 @@ pub fn resolve_conductor_subdir_for_file(
     if !filename_is_safe(filename) {
         return None;
     }
-    if !worktree_path.is_empty() {
-        let dir = PathBuf::from(worktree_path).join(".conductor").join(subdir);
-        if dir.join(filename).exists() {
-            return Some(dir);
-        }
-    }
-    let repo_path = crate::pipeline::lookup_repo_root_str(worktree_path, repo_path);
-    let dir = PathBuf::from(repo_path).join(".conductor").join(subdir);
-    if dir.join(filename).exists() {
-        return Some(dir);
-    }
-    None
+    crate::pipeline::local_roots(Path::new(worktree_path), Path::new(repo_path))
+        .into_iter()
+        .map(|root| root.join(".conductor").join(subdir))
+        .find(|dir| dir.join(filename).exists())
 }
 
 /// Truncate a string at a char boundary no greater than `max_bytes`.
