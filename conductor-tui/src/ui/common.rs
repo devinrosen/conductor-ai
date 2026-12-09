@@ -113,7 +113,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         if state.view == View::Settings {
             format!("[{view_name}]  Tab:pane  j/k:nav  Enter:edit  c:cycle  Esc:back")
         } else {
-            format!("[{view_name}]  Tab:panel  [/]:column  \\:workflows  [S]:settings  q:quit")
+            format!("[{view_name}]  Tab:panel  h/l:column  \\:workflows  [S]:settings  q:quit")
         }
     };
 
