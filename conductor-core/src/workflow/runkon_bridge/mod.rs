@@ -88,21 +88,15 @@ pub(crate) fn find_agent_exists(
     fallback: &runkon_flow::lookup::FallbackRoots,
     plugin_dirs: &[String],
 ) -> Result<bool, String> {
-    // `lookup_paths` returns one of its inputs, so map each back to the `&str` it came from.
     let (wt, repo) = crate::pipeline::lookup_paths(
         std::path::Path::new(wt_path),
         std::path::Path::new(repo_path),
     );
-    let as_str = |p: &std::path::Path| {
-        if p == std::path::Path::new(wt_path) {
-            wt_path
-        } else {
-            repo_path
-        }
-    };
+    // Both roots are a `&str` input or the same path, so they are always valid UTF-8.
+    let utf8 = |p: &std::path::Path| p.to_str().ok_or_else(|| format!("non-UTF-8 path {p:?}"));
     runkon_flow_executors::find_agent(
-        as_str(wt),
-        as_str(repo),
+        utf8(wt)?,
+        utf8(repo)?,
         name,
         workflow_name,
         &conductor_config_dir(),
