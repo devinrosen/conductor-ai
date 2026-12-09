@@ -149,7 +149,21 @@ fn sysctl_timeval(name: &std::ffi::CStr) -> Option<std::time::SystemTime> {
             0,
         )
     };
-    if ret != 0 || size != std::mem::size_of::<libc::timeval>() || tv.tv_sec <= 0 {
+    if ret != 0 {
+        tracing::warn!(
+            sysctl = %name.to_string_lossy(),
+            error = %std::io::Error::last_os_error(),
+            "sysctlbyname failed; the wake-time lease guard (#3551) may be disabled"
+        );
+        return None;
+    }
+    if size != std::mem::size_of::<libc::timeval>() || tv.tv_sec <= 0 {
+        tracing::warn!(
+            sysctl = %name.to_string_lossy(),
+            size,
+            tv_sec = tv.tv_sec,
+            "sysctl returned an unusable timeval; the wake-time lease guard (#3551) may be disabled"
+        );
         return None;
     }
     let nanos = (tv.tv_usec.max(0) as u32).saturating_mul(1_000);

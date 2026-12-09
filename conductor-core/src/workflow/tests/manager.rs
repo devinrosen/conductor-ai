@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::agent::AgentManager;
+use crate::workflow::manager::lease::test_support::{
+    get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
+};
 use rusqlite::{named_params, Connection};
 use std::collections::HashMap;
 
@@ -3841,15 +3844,6 @@ fn insert_orphaned_root_run(
     id
 }
 
-fn get_run_status(conn: &Connection, run_id: &str) -> String {
-    conn.query_row(
-        "SELECT status FROM workflow_runs WHERE id = :id",
-        named_params! { ":id": run_id },
-        |r| r.get("status"),
-    )
-    .unwrap()
-}
-
 fn get_step_status(conn: &Connection, step_id: &str) -> String {
     conn.query_row(
         "SELECT status FROM workflow_run_steps WHERE id = :id",
@@ -4144,14 +4138,6 @@ fn test_step_error_persisted_on_schema_validation_failure() {
 // ────────────────────────────────────────────────────────────────────────────
 // claim_stuck_workflows
 // ────────────────────────────────────────────────────────────────────────────
-
-fn set_lease(conn: &Connection, run_id: &str, lease_expr: &str) {
-    conn.execute(
-        &format!("UPDATE workflow_runs SET lease_until = {lease_expr} WHERE id = :id"),
-        named_params! { ":id": run_id },
-    )
-    .unwrap();
-}
 
 /// #3435: a live engine's unexpired lease keeps a between-steps run from being claimed.
 #[test]
@@ -5040,21 +5026,6 @@ fn test_reap_finalization_orphan_mid_body_flagged_for_resume() {
 // less than the confirmation window, and still act on it once the machine has been
 // awake longer (the engine really is gone).
 // ---------------------------------------------------------------------------
-
-/// A lease last renewed ~600s ago: expired by the whole sleep.
-const SLEPT_LEASE: &str = "datetime('now', '-570 seconds')";
-
-fn just_woke() -> crate::workflow::manager::lease::ExpiredLeases {
-    crate::workflow::manager::lease::ExpiredLeases::for_awake(Some(std::time::Duration::from_secs(
-        1,
-    )))
-}
-
-fn long_awake() -> crate::workflow::manager::lease::ExpiredLeases {
-    crate::workflow::manager::lease::ExpiredLeases::for_awake(Some(std::time::Duration::from_secs(
-        60,
-    )))
-}
 
 #[test]
 fn test_reap_orphaned_workflow_runs_defers_stale_lease_right_after_wake() {

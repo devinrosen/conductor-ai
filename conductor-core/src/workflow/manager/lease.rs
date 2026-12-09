@@ -97,6 +97,46 @@ impl ExpiredLeases {
     }
 }
 
+/// Fixtures shared by the lease-gate tests of the workflow manager and the agent
+/// orphan reaper (#3551).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::ExpiredLeases;
+    use rusqlite::{named_params, Connection};
+    use std::time::Duration;
+
+    /// A lease last renewed ~600s ago: expired by the whole sleep.
+    pub(crate) const SLEPT_LEASE: &str = "datetime('now', '-570 seconds')";
+
+    /// The gate one second after a wake.
+    pub(crate) fn just_woke() -> ExpiredLeases {
+        ExpiredLeases::for_awake(Some(Duration::from_secs(1)))
+    }
+
+    /// The gate once the machine has been awake past the confirmation window.
+    pub(crate) fn long_awake() -> ExpiredLeases {
+        ExpiredLeases::for_awake(Some(Duration::from_secs(60)))
+    }
+
+    /// Set a workflow run's `lease_until` to the SQL expression `lease_expr`.
+    pub(crate) fn set_lease(conn: &Connection, run_id: &str, lease_expr: &str) {
+        conn.execute(
+            &format!("UPDATE workflow_runs SET lease_until = {lease_expr} WHERE id = :id"),
+            named_params! { ":id": run_id },
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn get_run_status(conn: &Connection, run_id: &str) -> String {
+        conn.query_row(
+            "SELECT status FROM workflow_runs WHERE id = :id",
+            named_params! { ":id": run_id },
+            |r| r.get("status"),
+        )
+        .unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

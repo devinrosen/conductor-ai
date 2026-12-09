@@ -269,6 +269,9 @@ mod tests {
     use super::super::setup_db;
     use super::super::AgentManager;
     use crate::agent::status::AgentRunStatus;
+    use crate::workflow::manager::lease::test_support::{
+        get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
+    };
     use rusqlite::named_params;
 
     #[test]
@@ -852,34 +855,18 @@ mod tests {
             .contains("parent agent run reached terminal state"));
     }
 
-    fn wf_run_status(conn: &rusqlite::Connection, wf_run_id: &str) -> String {
-        conn.query_row(
-            "SELECT status FROM workflow_runs WHERE id = :id",
-            rusqlite::named_params! { ":id": wf_run_id },
-            |r| r.get("status"),
-        )
-        .unwrap()
-    }
-
     /// #3551: the machine slept ~600s and just woke. The live engine's lease (renewed
     /// 600s ago with its 30s TTL) looks expired until the refresh thread runs, and the
     /// resumed run's parent agent run is terminal. The reaper must leave it alone, and
     /// once the engine renews, it stays alone.
     #[test]
     fn test_reap_wf_runs_dead_parent_skips_stale_lease_right_after_wake() {
-        use crate::workflow::manager::lease::ExpiredLeases;
-        use std::time::Duration;
-
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
         let wf_run_id = setup_dead_parent_with_wf_run(&conn, &mgr, "failed", "running");
-        conn.execute(
-            "UPDATE workflow_runs SET lease_until = datetime('now', '-570 seconds') WHERE id = :id",
-            rusqlite::named_params! { ":id": wf_run_id },
-        )
-        .unwrap();
+        set_lease(&conn, &wf_run_id, SLEPT_LEASE);
 
-        let just_woke = ExpiredLeases::for_awake(Some(Duration::from_secs(1)));
+        let just_woke = just_woke();
         let reaped = mgr
             .reap_workflow_runs_with_dead_parent_gated(just_woke)
             .unwrap();
@@ -887,62 +874,48 @@ mod tests {
             reaped, 0,
             "a lease stale only from sleep must not be reaped"
         );
-        assert_eq!(wf_run_status(&conn, &wf_run_id), "running");
+        assert_eq!(get_run_status(&conn, &wf_run_id), "running");
 
         // The engine's refresh thread renews the lease.
-        conn.execute(
-            "UPDATE workflow_runs SET lease_until = datetime('now', '+30 seconds') WHERE id = :id",
-            rusqlite::named_params! { ":id": wf_run_id },
-        )
-        .unwrap();
-        let awake = ExpiredLeases::for_awake(Some(Duration::from_secs(60)));
+        set_lease(&conn, &wf_run_id, "datetime('now', '+30 seconds')");
+        let awake = long_awake();
         let reaped = mgr
             .reap_workflow_runs_with_dead_parent_gated(awake)
             .unwrap();
         assert_eq!(reaped, 0, "a renewed lease must not be reaped");
-        assert_eq!(wf_run_status(&conn, &wf_run_id), "running");
+        assert_eq!(get_run_status(&conn, &wf_run_id), "running");
     }
 
     /// #3551: a ~600s-old lease is still reaped once the machine has been awake past
     /// the confirmation window: its engine really is gone.
     #[test]
     fn test_reap_wf_runs_dead_parent_reaps_stale_lease_once_awake() {
-        use crate::workflow::manager::lease::ExpiredLeases;
-        use std::time::Duration;
-
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
         let wf_run_id = setup_dead_parent_with_wf_run(&conn, &mgr, "failed", "running");
-        conn.execute(
-            "UPDATE workflow_runs SET lease_until = datetime('now', '-570 seconds') WHERE id = :id",
-            rusqlite::named_params! { ":id": wf_run_id },
-        )
-        .unwrap();
+        set_lease(&conn, &wf_run_id, SLEPT_LEASE);
 
-        let awake = ExpiredLeases::for_awake(Some(Duration::from_secs(60)));
+        let awake = long_awake();
         let reaped = mgr
             .reap_workflow_runs_with_dead_parent_gated(awake)
             .unwrap();
         assert_eq!(reaped, 1);
-        assert_eq!(wf_run_status(&conn, &wf_run_id), "failed");
+        assert_eq!(get_run_status(&conn, &wf_run_id), "failed");
     }
 
     /// #3551: a run that never held a lease (NULL) is reaped even right after a wake.
     #[test]
     fn test_reap_wf_runs_dead_parent_reaps_null_lease_right_after_wake() {
-        use crate::workflow::manager::lease::ExpiredLeases;
-        use std::time::Duration;
-
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
         let wf_run_id = setup_dead_parent_with_wf_run(&conn, &mgr, "failed", "running");
 
-        let just_woke = ExpiredLeases::for_awake(Some(Duration::from_secs(1)));
+        let just_woke = just_woke();
         let reaped = mgr
             .reap_workflow_runs_with_dead_parent_gated(just_woke)
             .unwrap();
         assert_eq!(reaped, 1);
-        assert_eq!(wf_run_status(&conn, &wf_run_id), "failed");
+        assert_eq!(get_run_status(&conn, &wf_run_id), "failed");
     }
 
     /// A workflow_run with NULL lease_until and a terminal parent must be reaped —

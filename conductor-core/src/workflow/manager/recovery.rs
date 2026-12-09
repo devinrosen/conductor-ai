@@ -432,12 +432,34 @@ pub fn detect_stale_workflow_runs(
     conn: &Connection,
     threshold_minutes: i64,
 ) -> Result<Vec<StaleWorkflowRun>> {
+    detect_stale_workflow_runs_impl(conn, threshold_minutes, None)
+}
+
+/// [`detect_stale_workflow_runs`] that also skips runs whose lease is still held,
+/// with expired leases counted per the wake gate (#3551).
+pub(crate) fn detect_stale_workflow_runs_gated(
+    conn: &Connection,
+    threshold_minutes: i64,
+    leases: ExpiredLeases,
+) -> Result<Vec<StaleWorkflowRun>> {
+    detect_stale_workflow_runs_impl(conn, threshold_minutes, Some(leases))
+}
+
+fn detect_stale_workflow_runs_impl(
+    conn: &Connection,
+    threshold_minutes: i64,
+    leases: Option<ExpiredLeases>,
+) -> Result<Vec<StaleWorkflowRun>> {
     if threshold_minutes <= 0 {
         return Ok(vec![]);
     }
+    let lease_clause = leases
+        .map(|l| format!("AND {} ", l.sql_for("wr")))
+        .unwrap_or_default();
     query_collect(
         conn,
-        "SELECT wr.id AS run_id, wr.workflow_name, wr.target_label, \
+        &format!(
+            "SELECT wr.id AS run_id, wr.workflow_name, wr.target_label, \
                     wrs.step_name, \
                     (CAST(strftime('%s', 'now') AS INTEGER) \
                      - CAST(strftime('%s', wrs.started_at) AS INTEGER)) / 60 AS running_minutes, \
@@ -456,7 +478,9 @@ pub fn detect_stale_workflow_runs(
                  SELECT 1 FROM workflow_runs child \
                  WHERE child.parent_workflow_run_id = wr.id \
                    AND child.status IN ('running', 'pending', 'waiting') \
-               )",
+               ) \
+               {lease_clause}"
+        ),
         named_params![":threshold_minutes": threshold_minutes],
         |row| {
             Ok(StaleWorkflowRun {
@@ -493,7 +517,7 @@ pub(crate) fn reap_stale_workflow_runs_gated(
     threshold_minutes: i64,
     leases: ExpiredLeases,
 ) -> Result<Vec<ReapedStaleRun>> {
-    let stale = detect_stale_workflow_runs(conn, threshold_minutes)?;
+    let stale = detect_stale_workflow_runs_gated(conn, threshold_minutes, leases)?;
     if stale.is_empty() {
         return Ok(vec![]);
     }
@@ -512,22 +536,6 @@ pub(crate) fn reap_stale_workflow_runs_gated(
                 if crate::process_utils::pid_is_alive(pid as u32) {
                     continue;
                 }
-            }
-
-            // A run whose engine still holds its lease is alive (#3551).
-            let lease_expired = conn
-                .query_row(
-                    &format!(
-                        "SELECT 1 FROM workflow_runs WHERE id = :id AND {}",
-                        leases.sql()
-                    ),
-                    named_params![":id": s.run_id],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if !lease_expired {
-                continue;
             }
 
             // Agent process is dead. Mark child agent run as failed.
