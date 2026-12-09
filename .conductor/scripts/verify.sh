@@ -162,7 +162,7 @@ name_leaky() {
   total=$(printf '%s\n' "${names}" | grep -c .)
   list=$(printf '%s\n' "${names}" | head -n 5 | paste -sd '|' - | sed 's/|/, /g')
   [ "${total}" -gt 5 ] && list="${list}, +$((total - 5)) more"
-  if printf '%s' "${summary}" | grep -qE '\([0-9]+ leaky\)'; then
+  if grep -qE '\([0-9]+ leaky\)' <<< "${summary}"; then
     printf '%s' "${summary}" | sed -E "s/\(([0-9]+) leaky\)/(\1 leaky: $(printf '%s' "${list}" | sed -e 's/[\/&]/\\&/g'))/"
   else
     printf '%s (leaky: %s)' "${summary:-nextest}" "${list}"
@@ -242,17 +242,17 @@ elif ! changed=$(git diff --name-only "${merge_base}") || ! untracked=$(git ls-f
 else
   all_changed=$(printf '%s\n%s\n' "${changed}" "${untracked}")
   rust_files=$(printf '%s\n' "${all_changed}" | grep -E '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$' || true)
-  if printf '%s\n' "${all_changed}" | grep -qE "^(\.conductor/${tpl_re:+|${tpl_re}/})"; then
+  if grep -qE "^(\.conductor/${tpl_re:+|${tpl_re}/})" <<< "${all_changed}"; then
     validate_pipeline=1
   fi
-  if printf '%s\n' "${all_changed}" | grep -qE "^(\.conductor/workflows/[^/]+\.wf${tpl_re:+|${tpl_re}/[^/]+\.wft})\$"; then
+  if grep -qE "^(\.conductor/workflows/[^/]+\.wf${tpl_re:+|${tpl_re}/[^/]+\.wft})\$" <<< "${all_changed}"; then
     smoke_workflows=1
   fi
-  if printf '%s\n' "${all_changed}" | grep -qE '^\.conductor/(scripts|tests)/'; then
+  if grep -qE '^\.conductor/(scripts|tests)/' <<< "${all_changed}"; then
     script_tests=1
   fi
   if [ "${cmd_mode}" -eq 1 ]; then
-    if printf '%s\n' "${all_changed}" | grep -v -E '^\.conductor/|\.md$' | grep -q .; then
+    if grep -v -E '^\.conductor/|\.md$' <<< "${all_changed}" | grep . >/dev/null; then
       run_cmds=1
     fi
     if [ "${run_cmds}" -eq 0 ] && [ "${validate_pipeline}" -eq 0 ]; then
@@ -276,7 +276,7 @@ $(vc_path_crates_of "${f}")"
     emit '[]' "PASS: no Rust or pipeline changes; checks skipped." true
     exit 0
   fi
-  if [ -n "${rust_files}" ] && printf '%s\n' "${rust_files}" | grep -qE '^Cargo\.(toml|lock)$'; then
+  if [ -n "${rust_files}" ] && grep -qE '^Cargo\.(toml|lock)$' <<< "${rust_files}"; then
     crates=(${all_crates[@]+"${all_crates[@]}"})
   elif [ -z "${rust_files}" ] && [ -z "${path_crate_hits}" ]; then
     : # pipeline files only: build conductor and validate, no per-crate checks
@@ -288,7 +288,7 @@ $(vc_path_crates_of "${f}")"
 $(vc_crate_of "${f}")"
     done <<< "${rust_files}"
     for crate in ${all_crates[@]+"${all_crates[@]}"}; do
-      if printf '%s\n' "${changed_crates}" | grep -qxF -- "${crate}"; then
+      if grep -qxF -- "${crate}" <<< "${changed_crates}"; then
         crates+=("${crate}")
       fi
     done

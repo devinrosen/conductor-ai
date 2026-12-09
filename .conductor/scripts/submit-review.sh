@@ -317,7 +317,7 @@ ${MESSAGE}"
       APPLIED_LABELS=$(gh issue view "${ISSUE_NUMBER}" --json labels -q '[.labels[].name] | .[]' 2>/dev/null || true)
       MISSING_LABELS=()
       for label in "${REQUESTED_LABELS[@]}"; do
-        if ! printf '%s\n' "${APPLIED_LABELS}" | grep -qxF -- "${label}"; then
+        if ! grep -qxF -- "${label}" <<< "${APPLIED_LABELS}"; then
           MISSING_LABELS+=("${label}")
         fi
       done

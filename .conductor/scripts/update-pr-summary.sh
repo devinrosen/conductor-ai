@@ -34,7 +34,7 @@ echo "${PRIOR_OUTPUT:-}" | jq -e '(.changed | type) == "boolean"' >/dev/null 2>&
 CHANGED=$(echo "${PRIOR_OUTPUT}" | jq -r '.changed')
 NEW_SUMMARY=$(echo "${PRIOR_OUTPUT}" | jq -r '.summary // ""' | tr -d '\r')
 if [ "${CHANGED}" = "true" ]; then
-  printf '%s' "${NEW_SUMMARY}" | grep -q '[^[:space:]]' || fail "refresh-summary rewrote the Summary to nothing"
+  grep -q '[^[:space:]]' <<< "${NEW_SUMMARY}" || fail "refresh-summary rewrote the Summary to nothing"
   # A heading or comment in the text would break the section or the marker.
   NEW_SUMMARY=$(printf '%s\n' "${NEW_SUMMARY}" | sed -e '/^## Summary[[:space:]]*$/d' -e 's/<!--.*-->//g' | sed -e '/./,$!d')
 fi

@@ -23,12 +23,12 @@ GIT_PUSH_RETRY_DELAYS="${GIT_PUSH_RETRY_DELAYS:-2 5 10}"
 # git_is_transient_push_error OUTPUT_TEXT
 git_is_transient_push_error() {
   # Refused by the remote, or not there at all: retrying can't help.
-  if printf '%s' "$1" | grep -qiE \
-    '\[rejected\]|\[remote rejected\]|non-fast-forward|stale info|fetch first|protected branch|GH006|GH013|repository not found|does not appear to be a git repository'; then
+  if grep -qiE \
+    '\[rejected\]|\[remote rejected\]|non-fast-forward|stale info|fetch first|protected branch|GH006|GH013|repository not found|does not appear to be a git repository' <<< "$1"; then
     return 1
   fi
-  printf '%s' "$1" | grep -qiE \
-    'Permission denied \(publickey\)|Could not read from remote repository|connection (reset|refused|closed)|timed? ?out|could not resolve host|kex_exchange_identification|ssh_exchange_identification|remote end hung up unexpectedly|early EOF|RPC failed|broken pipe|network is unreachable|temporary failure|HTTP 5[0-9][0-9]|bad gateway|service unavailable|internal server error'
+  grep -qiE \
+    'Permission denied \(publickey\)|Could not read from remote repository|connection (reset|refused|closed)|timed? ?out|could not resolve host|kex_exchange_identification|ssh_exchange_identification|remote end hung up unexpectedly|early EOF|RPC failed|broken pipe|network is unreachable|temporary failure|HTTP 5[0-9][0-9]|bad gateway|service unavailable|internal server error' <<< "$1"
 }
 
 git_push_retry() {

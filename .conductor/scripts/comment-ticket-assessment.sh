@@ -14,7 +14,7 @@ ISSUE_NUMBER=$(echo "$TICKET_URL" | sed -E 's|https://github.com/([^/]+)/([^/]+)
 
 # Validate that URL parsing succeeded — sed returns the original string if pattern doesn't match
 if [ -z "$OWNER" ] || [ -z "$REPO" ] || [ -z "$ISSUE_NUMBER" ] || \
-   [ "$OWNER" = "$TICKET_URL" ] || ! echo "$ISSUE_NUMBER" | grep -qE '^[0-9]+$'; then
+   [ "$OWNER" = "$TICKET_URL" ] || ! grep -qE '^[0-9]+$' <<< "$ISSUE_NUMBER"; then
   echo "ERROR: Could not parse OWNER/REPO/ISSUE_NUMBER from TICKET_URL: ${TICKET_URL}" >&2
   exit 1
 fi

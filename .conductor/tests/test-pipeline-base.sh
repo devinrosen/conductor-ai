@@ -167,7 +167,7 @@ else
     fail "the extracted base's tests failed (exit $base_rc): $(printf '%s\n' "$base_out" | grep -E '^(FAIL|  )' | head -20)"
   fi
 fi
-if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep -q 'schema-diagram\|test-release-'; then
+if tar -tzf "$out/conductor-pipeline-base-$real_version.tar.gz" | grep 'schema-diagram\|test-release-' >/dev/null; then
   fail "an excluded file is in the base"
 fi
 

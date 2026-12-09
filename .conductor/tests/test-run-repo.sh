@@ -78,4 +78,29 @@ EXIT=$?
 assert_exit 0
 assert_stdout_contains "passed: 1, failed: 0"
 
+case_begin "run.sh stopped with TERM stops the test, removes its run dir and exits 143 (#3692)"
+repo=$(make_repo)
+tmp=$(cd "$(scratch_dir)" && pwd)
+marker="$tmp/started"
+# Ends on its own after about 5s, so a run.sh that ignores TERM can't hang the suite.
+cat > "$repo/.conductor/tests/test-slow.sh" <<EOF2
+#!/usr/bin/env bash
+touch "$marker"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.25; done
+echo "PASS  slow"
+EOF2
+env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
+  bash "$RUN_SH" --repo "$repo" test-slow.sh >"$tmp/out" 2>&1 &
+pid=$!
+n=0
+while [ ! -e "$marker" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+[ -e "$marker" ] || fail "the repo test never started"
+kill -TERM "$pid" 2>/dev/null
+wait "$pid"
+EXIT=$?
+assert_exit 143
+left=$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')
+[ -z "$left" ] || fail "run dir left behind: $left"
+grep 'PASS  slow' "$tmp/out" >/dev/null && fail "the test file ran to the end: $(cat "$tmp/out")"
+
 finish
