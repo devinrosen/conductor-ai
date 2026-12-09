@@ -11,14 +11,24 @@ job when `.conductor/scripts/**`, `.conductor/tests/**` or `scripts/release/**` 
 .conductor/tests/run.sh                      # everything
 .conductor/tests/run.sh test-fmt-fix.sh      # one file
 .conductor/tests/run.sh --repo DIR           # a downstream repo's own tests (#3595)
+.conductor/tests/run.sh -j 4                 # 4 files at a time (also -j4, --jobs 4)
+RUN_JOBS=1 .conductor/tests/run.sh           # one file at a time
 ```
+
+run.sh runs the test files in parallel (#3689): `-j N` files at a time, else `RUN_JOBS`, else the CPU
+count; `-j 1` is the old serial run. Options come before the file names, in any order, and a value that
+isn't a positive integer exits 2. Each file's output is kept apart and printed as a block (`== test-x.sh`
+and its lines) in file order as soon as that file and every one before it finished, so the log, the
+totals and the exit code are the same at any `-j`. The slowest files (`SLOW_FIRST` in run.sh) start
+first so they don't trail at the end; add a file there when it takes much longer than the rest. run.sh
+exports `RUN_JOBS`, so the extracted base's own suite in `test-pipeline-base.sh` runs as wide.
 
 With `--repo DIR`, run.sh runs `DIR/.conductor/tests/test-*.sh` and sets `CONDUCTOR_PIPELINE_BASE` (its own `.conductor`) and
 `CONDUCTOR_PIPELINE_REPO` (`DIR/.conductor`). A repo test sources the base's `lib.sh` with
 `source "$(d=$(dirname "$0"); [ -f "$d/lib.sh" ] && echo "$d/lib.sh" || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/tests/lib.sh")"`
 (`test-run-repo.sh` covers it; `test-fetch-pipeline-base.sh` covers `.github/actions/fetch-pipeline-base`, and the base leaves it out).
 
-The runner unsets `CONDUCTOR_*` and `FLOW_*`, then points `CONDUCTOR_HOME` at an empty temp dir,
+The runner unsets `CONDUCTOR_*` and `FLOW_*`, then points each file's `CONDUCTOR_HOME` at an empty temp dir of its own,
 so no case reads your real `~/.conductor`; a case that needs a database makes one with
 `scratch_conductor_home VERSION` (a `conductor.db` at that schema, with a `marker` row and a
 `config.toml`) and passes it as `CONDUCTOR_HOME`. The scratch repos ignore your git config, so
@@ -36,11 +46,15 @@ needs a case that fails without it.
 Temp files: `lib.sh` gives each test file its own temp dir, `TEST_TMP`, and points `TMPDIR` at it while
 the file runs, so `scratch_dir`, every `mktemp` and the scripts under test create their files there, and
 the file's EXIT trap removes it (#3687). Never write temp files to a hard-coded `/tmp`. `run.sh` runs
-the whole suite inside a run dir of its own (`pipeline-test-run.*`, which also holds `CONDUCTOR_HOME`)
-and fails with `temp leak: <path>` when a test file leaves anything there, or when a new
-`pipeline-test*` entry appears in the real temp dir, whether the tests passed or not. A `run.sh` stopped
-with INT or TERM stops the running test file, removes its run dir and exits 130 or 143 (#3692,
-`test-run-repo.sh`).
+the whole suite inside a run dir of its own (`pipeline-test-run.*`), and each test file in its own slot
+of it, `slots/<n>/`: `home/` is the file's `CONDUCTOR_HOME`, `tmp/` its `TMPDIR`, plus its output and
+exit code. It fails with `temp leak: <path> (test-x.sh)` when a test file leaves anything in its slot's
+`tmp/`, `temp leak: <path>` for anything else left in the run dir, and for a new `pipeline-test*` entry
+in the real temp dir, whether the tests passed or not. Since files run at the same time, a test must not
+rely on state another file can touch: no fixed paths, no ports, no global git config (`lib.sh` sets
+`GIT_CONFIG_GLOBAL=/dev/null`) and no writes to the real `$HOME` (point the script's override variable,
+such as `CARGO_HOME` or `FINISH_WEB_LOG`, at a scratch dir). A `run.sh` stopped with INT or TERM stops the running test files, removes its run
+dir and exits 130 or 143, at `-j 1` and in parallel (#3692, `test-run-repo.sh`).
 
 Never pipe into a grep that stops reading early (`-q`, `-l`, `-m`, `--quiet`, `--silent`,
 `--files-with-matches`, `--max-count`) in a script, library or test that runs under `set -o pipefail`
