@@ -827,9 +827,10 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         // Toggle workflow column visibility
         KeyCode::Char('\\') => Action::ToggleWorkflowColumn,
 
-        // Navigate between columns
-        KeyCode::Char('[') => Action::FocusContentColumn,
-        KeyCode::Char(']') => Action::FocusWorkflowColumn,
+        // Navigate between columns ([ / ], h / l, ← / →). Modals, filters,
+        // text inputs and views with their own h / l meaning return earlier.
+        KeyCode::Char('[') | KeyCode::Char('h') | KeyCode::Left => Action::FocusContentColumn,
+        KeyCode::Char(']') | KeyCode::Char('l') | KeyCode::Right => Action::FocusWorkflowColumn,
 
         // Open the in-TUI theme picker
         KeyCode::Char('T') => Action::ShowThemePicker,
@@ -1753,6 +1754,180 @@ mod tests {
         assert!(matches!(
             map_key(key(KeyCode::Char(']')), &state),
             Action::FocusWorkflowColumn
+        ));
+    }
+
+    #[test]
+    fn h_and_left_map_to_focus_content_column() {
+        let state = AppState::new();
+        for code in [KeyCode::Char('h'), KeyCode::Left] {
+            assert!(
+                matches!(map_key(key(code), &state), Action::FocusContentColumn),
+                "expected FocusContentColumn for {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn l_and_right_map_to_focus_workflow_column() {
+        let state = AppState::new();
+        for code in [KeyCode::Char('l'), KeyCode::Right] {
+            assert!(
+                matches!(map_key(key(code), &state), Action::FocusWorkflowColumn),
+                "expected FocusWorkflowColumn for {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn h_and_l_switch_columns_from_workflow_column() {
+        let mut state = AppState::new();
+        state.column_focus = crate::state::ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Runs;
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::FocusContentColumn
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Left), &state),
+            Action::FocusContentColumn
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::FocusWorkflowColumn
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Right), &state),
+            Action::FocusWorkflowColumn
+        ));
+    }
+
+    #[test]
+    fn event_detail_h_l_still_scroll_horizontally() {
+        let mut state = AppState::new();
+        state.modal = Modal::EventDetail {
+            title: "Event".to_string(),
+            body: "body".to_string(),
+            line_count: 1,
+            scroll_offset: 0,
+            horizontal_offset: 0,
+        };
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::ScrollLeft
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::ScrollRight
+        ));
+        assert!(matches!(map_key(key(KeyCode::Left), &state), Action::ScrollLeft));
+        assert!(matches!(
+            map_key(key(KeyCode::Right), &state),
+            Action::ScrollRight
+        ));
+    }
+
+    #[test]
+    fn graph_view_h_l_still_navigate_the_graph() {
+        let mut state = AppState::new();
+        state.modal = Modal::GraphView {
+            data: crate::ui::graph::GraphData::default(),
+            nav: crate::ui::graph::GraphNavState::default(),
+            title: "Graph".to_string(),
+        };
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::GraphNavLeft
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::GraphNavRight
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Left), &state),
+            Action::GraphNavLeft
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Right), &state),
+            Action::GraphNavRight
+        ));
+    }
+
+    #[test]
+    fn workflow_defs_l_still_toggles_step_tree() {
+        let mut state = AppState::new();
+        state.column_focus = crate::state::ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Defs;
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::ToggleDefStepTree
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Right), &state),
+            Action::ToggleDefStepTree
+        ));
+    }
+
+    #[test]
+    fn input_modal_takes_h_l_as_typed_chars() {
+        let mut state = AppState::new();
+        state.modal = Modal::Input {
+            title: "Title".to_string(),
+            prompt: "Prompt".to_string(),
+            value: String::new(),
+            on_submit: crate::state::InputAction::LinkTicket {
+                worktree_id: "wt".to_string(),
+            },
+        };
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::InputChar('h')
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::InputChar('l')
+        ));
+    }
+
+    #[test]
+    fn active_filter_takes_h_l_as_typed_chars() {
+        let mut state = AppState::new();
+        state.filter.active = true;
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::FilterChar('h')
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::FilterChar('l')
+        ));
+    }
+
+    #[test]
+    fn workflow_filter_bar_takes_h_l_as_typed_chars() {
+        let mut state = AppState::new();
+        state.column_focus = crate::state::ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Filter;
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::WorkflowFilterInput('h')
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::WorkflowFilterInput('l')
+        ));
+    }
+
+    #[test]
+    fn prompt_input_focus_takes_h_l_as_textarea_input() {
+        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::PromptInput);
+        assert!(matches!(
+            map_key(key(KeyCode::Char('h')), &state),
+            Action::PromptTextAreaInput(_)
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Char('l')), &state),
+            Action::PromptTextAreaInput(_)
         ));
     }
 
