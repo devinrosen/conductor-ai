@@ -2,7 +2,7 @@
 
 What `verify-acceptance` runs to check a reviewed PR against its issue. Run only what shows the issue's behaviour. Run everything from this worktree.
 
-Checks that come from CI: fmt, clippy, the workspace tests and workflow validation are required checks, which check-pr-ready confirmed green on the head, so do not re-run them. The pipeline fixture suite (CI's **Pipeline Scripts**) is not a required check, and its job reports success even when the path filter skipped every step, so read it with `.conductor/scripts/ci-check-result.sh` as **Pipeline changes** says.
+Checks that come from CI: clippy, the workspace tests and workflow validation are required checks, which check-pr-ready confirmed green on the head, so do not re-run them. Format is not required: read it with `ci-check-result.sh <sha> Format` or run `cargo fmt --all --check`. The pipeline fixture suite (CI's **Pipeline Scripts**) is not a required check, and its job reports success even when the path filter skipped every step, so read it with `.conductor/scripts/ci-check-result.sh` as **Pipeline changes** says.
 
 ## Build
 

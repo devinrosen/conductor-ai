@@ -1001,9 +1001,9 @@ assert_eq "yes" "$(grep -F '<a href="https://github.com/o/r/actions/runs/1/job/2
 
 case_begin "post-verification: a link with a quote or a non-https scheme is not rendered"
 new_case
-run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"CI"}],"checks":[{"command":"a","result":"pass","excerpt":"x","link":"https://x\" onclick=\"y"},{"command":"b","result":"pass","excerpt":"y","link":"javascript:alert(1)"}],"summary":"ok"}'
+run_post '{"verified":true,"issues":[1],"criteria":[{"criterion":"it works","status":"pass","evidence":"CI"}],"checks":[{"command":"a","result":"pass","excerpt":"x","link":"https://x\" onclick=\"y"},{"command":"b","result":"pass","excerpt":"y","link":"javascript:alert(1)"},{"command":"c","result":"pass","excerpt":"z","link":"https://ok.example\n\"><img src=x>"}],"summary":"ok"}'
 assert_exit 0
-assert_eq "no" "$(grep -F '<a href' "$stub/comment" >/dev/null && echo yes || echo no)" "no anchor rendered"
+assert_eq "no" "$(grep -F '<a href' "$stub/comment" >/dev/null && echo yes || echo no)" "no anchor rendered (incl. a multi-line link)"
 assert_eq "yes" "$(grep -F '<code>b</code></summary>' "$stub/comment" >/dev/null && echo yes || echo no)" "the check itself still rendered"
 
 case_begin "post-verification: a report already posted for this head is not posted again"
