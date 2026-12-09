@@ -101,18 +101,52 @@ RUN_TMP=$(mktemp -d "$ORIG_TMP/pipeline-test-run.XXXXXX") || { echo "error: mkte
 export TMPDIR="$RUN_TMP"
 sched_pid=""
 child=""
-# stop_children — stop the -j 1 test file (and the commands it started; TERM, since a
-# background child of a non-interactive shell ignores INT) or the pool's scheduler (which
-# stops its own files), and wait for them.
+# tree_pids PID... — the PIDs and all their descendants, one per line.
+tree_pids() {
+  local p c
+  for p in "$@"; do
+    echo "$p"
+    for c in $(pgrep -P "$p" 2>/dev/null); do tree_pids "$c"; done
+  done
+}
+# kill_tree PID... — TERM the PIDs and every process under them. A test file's EXIT trap
+# (lib.sh) makes its bash finish the command it is running before it acts on TERM, so
+# signalling the file alone leaves it, and a nested suite it waits on (test-pipeline-base.sh),
+# running after run.sh exits. The tree is frozen first (STOP), listed again (a stopped
+# process can't start another), then sent TERM and CONT, so no process is missed by being
+# reparented or started mid-way. It then waits for them to exit.
+kill_tree() {
+  local pids
+  pids=$(tree_pids "$@" | sort -u)
+  [ -n "$pids" ] || return 0
+  # shellcheck disable=SC2086
+  kill -STOP $pids 2>/dev/null
+  pids=$(tree_pids $pids | sort -u)
+  # shellcheck disable=SC2086
+  kill -TERM $pids 2>/dev/null
+  # shellcheck disable=SC2086
+  kill -CONT $pids 2>/dev/null
+  # Wait (up to 5s) until they have all exited: a test file's EXIT trap still removing its
+  # TEST_TMP would race the run dir's removal and leave it behind.
+  local n=0 p alive
+  while [ "$n" -lt 50 ]; do
+    alive=""
+    for p in $pids; do kill -0 "$p" 2>/dev/null && { alive=1; break; }; done
+    [ -n "$alive" ] || break
+    sleep 0.1
+    n=$((n + 1))
+  done
+}
+# stop_children — stop the -j 1 test file or the pool's scheduler, with every process under
+# them, and wait for them.
 stop_children() {
   if [ -n "$child" ]; then
-    pkill -TERM -P "$child" 2>/dev/null
-    kill -TERM "$child" 2>/dev/null
+    kill_tree "$child"
     wait "$child" 2>/dev/null
     child=""
   fi
   if [ -n "$sched_pid" ] && kill -0 "$sched_pid" 2>/dev/null; then
-    kill -TERM "$sched_pid" 2>/dev/null
+    kill_tree "$sched_pid"
     wait "$sched_pid" 2>/dev/null
   fi
 }
@@ -168,9 +202,8 @@ SLOW_FIRST="test-pipeline-base.sh test-verify-and-merge.sh test-verify.sh test-s
   test-smoke-workflows.sh test-release-finish.sh"
 
 # The pool, for -j > 1: a background scheduler starts files in start order while fewer than
-# $jobs run, polling with kill -0 (bash 3.2 has no wait -n). On TERM it kills the files it is
-# running (and their direct children; a test's own stubs further down may outlive it briefly,
-# they are short-lived and the run dir is removed anyway).
+# $jobs run, polling with kill -0 (bash 3.2 has no wait -n). On TERM it stops the files it is
+# running with every process under them (kill_tree).
 if [ "$jobs" -gt 1 ]; then
   order=()
   taken=()
@@ -192,11 +225,7 @@ if [ "$jobs" -gt 1 ]; then
   (
     live=()
     kill_live() {
-      local p
-      for p in ${live[@]+"${live[@]}"}; do
-        pkill -TERM -P "$p" 2>/dev/null
-        kill -TERM "$p" 2>/dev/null
-      done
+      [ "${#live[@]}" -eq 0 ] || kill_tree "${live[@]}"
       exit 143
     }
     trap kill_live TERM

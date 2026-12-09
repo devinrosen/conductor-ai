@@ -235,4 +235,38 @@ left=$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')
 grep 'PASS  slow' "$tmp/out" >/dev/null && fail "the test file ran to the end: $(cat "$tmp/out")"
 done
 
+
+for jobs_arg in "" "-j 1"; do
+case_begin "run.sh ${jobs_arg:-(default -j)} stopped with TERM also stops a test file's nested command (EXIT trap)"
+repo=$(make_repo)
+tmp=$(cd "$(scratch_dir)" && pwd)
+marker="$tmp/started"
+token="nested-sleep-$$-${jobs_arg// /}"
+# Like test-pipeline-base.sh: an EXIT trap (as lib.sh sets) and a long command substitution, so
+# the file's bash finishes that command before it acts on TERM. The nested command ends on
+# its own after about 8s, so a run.sh that leaves it running can't hang the suite.
+cat > "$repo/.conductor/tests/test-nested.sh" <<EOF2
+#!/usr/bin/env bash
+trap ':' EXIT
+touch "$marker"
+out=\$(bash -c 'exec -a $token sleep 8')
+echo "PASS  nested"
+EOF2
+env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO TMPDIR="$tmp" \
+  bash "$RUN_SH" $jobs_arg --repo "$repo" test-nested.sh >"$tmp/out" 2>&1 &
+pid=$!
+n=0
+while [ ! -e "$marker" ] && [ "$n" -lt 100 ]; do sleep 0.1; n=$((n + 1)); done
+[ -e "$marker" ] || fail "the repo test never started"
+sleep 0.3
+kill -TERM "$pid" 2>/dev/null
+wait "$pid"
+EXIT=$?
+assert_exit 143
+sleep 0.5
+pgrep -f "$token" >/dev/null && { pkill -f "$token"; fail "the nested command outlived run.sh"; }
+left=$(find "$tmp" -mindepth 1 -maxdepth 1 -name 'pipeline-test-run.*')
+[ -z "$left" ] || fail "run dir left behind: $left"
+done
+
 finish
