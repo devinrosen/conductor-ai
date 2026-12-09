@@ -386,10 +386,10 @@ HEAD, and the call passes the same fixed set of values as inputs:
 | `verify_result` | `passed` or `failed`, from the last `verify` step with structured output (`passed`) | no verify in this workflow's contexts |
 | `verify_failures` | that verify's `failure_count` (or its number of failing `checks`) | same |
 | `verify_runs` | the number of `verify` runs (1 = passed first time, 2–3 = the fix loop ran) | same |
-| `review_verdict` | `approved` or `changes_requested`, from the last `review-aggregator` (`overall_approved`) | no review yet |
-| `review_rounds` | the number of `review-aggregator` results, reused reviews included | same |
-| `review_blocking` | that aggregator's number of `blocking_findings` | same |
-| `review_summary` | that aggregator's one-line `summary` | same |
+| `review_verdict` | `approved` or `changes_requested`, from the last `review-aggregator` (`overall_approved`), or from a called `iterate-pr`'s final `hook-context` when that came later (see below) | no review yet |
+| `review_rounds` | the number of `review-aggregator` results, reused reviews included, plus the rounds of each called `iterate-pr` (summed across calls) | same |
+| `review_blocking` | that review's number of `blocking_findings` | same |
+| `review_summary` | that review's one-line `summary` | same |
 | `pr_created` | `true` when this run's last `push-and-pr` created the PR (its `pr_created` marker), `false` when it found the PR already open or had no changes (#3629) | no `push-and-pr` in this workflow's contexts (`iterate-pr`, and `hook-before-push` in `ticket-to-pr` and `quick-fix-pr`) |
 
 - Every value is always passed, as a string, and `""` when it isn't known; a hook never gets a
@@ -399,8 +399,14 @@ HEAD, and the call passes the same fixed set of values as inputs:
   prompt.
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
   ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
-  `ticket-to-pr`'s verify is in the parent run. In `ticket-to-pr`'s `hook-after-pr` the review
-  values include `iterate-pr`'s reviews, because a child's contexts reach its parent.
+  `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one
+  level, followed by the call's summary entry: `iterate-pr`'s reviews run in `review-pr`, two
+  levels below `ticket-to-pr`, so `hook-context` reads them through `iterate-pr`'s final
+  `hook-context`, the last one before each `iterate-pr` entry, which already holds that call's
+  review values (#3681). In `ticket-to-pr`'s `hook-after-pr` the review values therefore cover
+  `iterate-pr`'s reviews, with `review_rounds` summed over both `iterate-pr` calls of
+  `auto_merge`; the verify values still come from `ticket-to-pr`'s own verify only, not the
+  verifies run inside `iterate-pr`.
 - `review_summary` is the aggregator's one-line summary, not the findings; those stay in the PR
   review. To pass more (the `blocking_findings`, `reviewed_by` of the `review-aggregator`
   structured output), a repo overrides `hook-context.sh` (layered resolution) to export more

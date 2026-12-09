@@ -208,6 +208,85 @@ assert_exit 0
 assert_all_strings
 assert_jq '.hook_pr_created == "false"'
 
+# hc_entry VERDICT ROUNDS BLOCKING SUMMARY — a hook-context entry as the engine stores it
+# (structured_output a JSON string with the hook_review_* keys, among others).
+hc_entry() {
+  entry hook-context "$(jq -nc --arg v "$1" --arg r "$2" --arg b "$3" --arg s "$4" \
+    '{hook_pr_number:"7", hook_verify_result:"", hook_review_verdict:$v, hook_review_rounds:$r,
+      hook_review_blocking:$b, hook_review_summary:$s}')"
+}
+
+# #3681: ticket-to-pr calls iterate-pr, which calls review-pr. The engine passes only
+# iterate-pr's own steps up to ticket-to-pr, then the `iterate-pr` summary entry.
+case_begin "a review inside a called iterate-pr reaches the caller"
+new_stub
+CTX=$(contexts "$(entry verify "$VERIFY_PASS")" "$(entry verify)" \
+  "$(hc_entry "" "" "" "")" \
+  "$(entry push-and-pr "" '["pr_created"]')" \
+  "$(hc_entry "" "" "" "")" \
+  "$(hc_entry changes_requested 1 2 "Two blocking findings.")" \
+  "$(hc_entry approved 2 0 "Looks good.")" \
+  "$(entry iterate-pr)")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_all_strings
+assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "2" and .hook_review_blocking == "0"'
+assert_jq '.hook_review_summary == "Looks good."'
+assert_jq '.hook_verify_result == "passed" and .hook_verify_runs == "1" and .hook_pr_created == "true"'
+assert_context_contains "review approved"
+
+case_begin "two iterate-pr calls (auto_merge): rounds add up, the later verdict wins"
+new_stub
+CTX=$(contexts "$(hc_entry approved 2 0 "First.")" "$(entry iterate-pr)" \
+  "$(hc_entry changes_requested 1 3 "Second.")" "$(entry iterate-pr)")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_review_verdict == "changes_requested" and .hook_review_rounds == "3" and .hook_review_blocking == "3"'
+assert_jq '.hook_review_summary == "Second."'
+
+case_begin "an iterate-pr whose final hook-context has no review leaves the review fields empty"
+new_stub
+CTX=$(contexts "$(hc_entry approved 1 0 "Earlier, in the loop.")" "$(hc_entry "" "" "" "")" "$(entry iterate-pr)")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_all_strings
+assert_jq '[.hook_review_verdict, .hook_review_rounds, .hook_review_blocking, .hook_review_summary] | all(. == "")'
+assert_context_contains "review none"
+
+case_begin "a direct review after a nested one wins; rounds add both"
+new_stub
+CTX=$(contexts "$(hc_entry approved 2 0 "Nested.")" "$(entry iterate-pr)" "$(entry review-aggregator "$AGG_CR")")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_review_verdict == "changes_requested" and .hook_review_rounds == "3" and .hook_review_blocking == "2"'
+assert_jq '.hook_review_summary == "Two blocking findings."'
+
+case_begin "a nested review after a direct one wins; rounds add both"
+new_stub
+CTX=$(contexts "$(entry review-aggregator "$AGG_CR")" "$(hc_entry approved 2 0 "Nested.")" "$(entry iterate-pr)")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "3" and .hook_review_blocking == "0"'
+assert_jq '.hook_review_summary == "Nested."'
+
+case_begin "hook-context entries without an iterate-pr entry after them are not counted"
+new_stub
+# iterate-pr's own view: an in-loop hook-context between its direct aggregators.
+CTX=$(contexts "$(entry review-aggregator "$AGG_CR")" "$(hc_entry changes_requested 1 2 "Two blocking findings.")" \
+  "$(entry review-aggregator "$AGG_OK")")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "2" and .hook_review_blocking == "0"'
+assert_jq '.hook_review_summary == "Looks good."'
+
+case_begin "a non-numeric nested round count counts as 0"
+new_stub
+CTX=$(contexts "$(hc_entry approved "many" 0 "Odd rounds.")" "$(entry iterate-pr)" "$(entry review-aggregator "$AGG_OK")")
+run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
+assert_exit 0
+assert_all_strings
+assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "1"'
+
 case_begin "jq fails: exit 0, all eleven hook_* keys empty, and a stderr message"
 new_stub
 mkdir -p "$stub/bin"
