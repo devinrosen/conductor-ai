@@ -540,8 +540,17 @@ if [ "${SHOW_COVERAGE}" = "true" ]; then
   SCOPE_FILES=""
   if [ "${REVIEW_SCOPE_VAL}" = "incremental" ]; then
     if [[ "${REVIEW_SINCE_VAL}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-      SCOPE_COMMITS=$(git rev-list --count "${REVIEW_SINCE_VAL}..HEAD" 2>/dev/null || true)
-      SCOPE_FILES=$(git diff --name-only "${REVIEW_SINCE_VAL}" HEAD 2>/dev/null | grep -c . || true)
+      # A failed git call leaves the count empty (left out of the Scope line), never "0".
+      if ! SCOPE_COMMITS=$(git rev-list --count "${REVIEW_SINCE_VAL}..HEAD"); then
+        echo "Warning: could not count the commits since ${REVIEW_SINCE_VAL}" >&2
+        SCOPE_COMMITS=""
+      fi
+      if ! scope_names=$(git diff --name-only "${REVIEW_SINCE_VAL}" HEAD); then
+        echo "Warning: could not count the files since ${REVIEW_SINCE_VAL}" >&2
+        SCOPE_FILES=""
+      else
+        SCOPE_FILES=$(printf '%s\n' "${scope_names}" | grep -c . || true)
+      fi
     fi
   elif [ -n "${BASE_BRANCH}" ]; then
     SCOPE_FILES="${DIFF_FILE_COUNT}"
@@ -570,7 +579,10 @@ if [ "${SHOW_SINCE_LAST_REVIEW}" = "true" ] && [ -n "${PRIOR_CONTEXTS:-}" ] \
     | ([ $all[] | select(.step == "fetch-previous-round") ] | last // null | if . == null then {} else (parsed // {}) end) as $pf
     | (if ($pf.previous_available // "") == "true" and (($pf.previous_blocking // null) | type) == "array"
        then [ $pf.previous_blocking[] | objects | select(((.file // "") | tostring) != "") ] else [] end) as $prev
-    | {findings: $prev, head: (($pf.previous_head // "") | tostring)}' <<< "${PRIOR_CONTEXTS}" 2>/dev/null || true)
+    | {findings: $prev, head: (($pf.previous_head // "") | tostring)}' <<< "${PRIOR_CONTEXTS}") || {
+    echo "Warning: could not read the previous round from PRIOR_CONTEXTS; leaving out the 'Since the last review' section" >&2
+    PREV_ROUND=""
+  }
   if [ -n "${PREV_ROUND}" ] && [ "$(echo "${PREV_ROUND}" | jq '.findings | length')" -gt 0 ]; then
     PREV_HEAD=$(echo "${PREV_ROUND}" | jq -r '.head')
     SINCE_SECTION=""

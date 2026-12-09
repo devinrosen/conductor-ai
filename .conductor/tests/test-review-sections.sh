@@ -106,5 +106,7 @@ assert_eq "- **Resolved:** \`b.txt:1\` (Error Handling) — no longer reported, 
   "$(since_review_entry "$(f b.txt 1 'Error Handling')" "$agg" "$prev")" "untouched file"
 assert_eq "- **Resolved:** \`b.txt:1\` (Error Handling) — no longer reported (could not look up the fixing commit)" \
   "$(since_review_entry "$(f b.txt 1 'Error Handling')" "$agg" "0000000000000000000000000000000000000000" 2>/dev/null)" "unknown previous head"
+assert_eq "- **Unknown:** \`a.txt:2\` (Error Handling) (could not determine its state)" \
+  "$(since_review_entry "$(f a.txt 2 'Error Handling')" 'not json' "$prev" 2>/dev/null)" "a failed state lookup is Unknown, not Resolved"
 
 finish

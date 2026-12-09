@@ -226,7 +226,7 @@ since_review_entry() {
   f_label="\`${f_file}:${f_line}\` (${f_reviewer})"
 
   # The aggregate's own verdict on the finding, first match wins.
-  state=$(echo "${prior}" | jq -r --argjson f "${finding}" "${_REVIEW_KEY_JQ}"'
+  if ! state=$(echo "${prior}" | jq -r --argjson f "${finding}" "${_REVIEW_KEY_JQ}"'
     def num: tonumber? // 0;
     def same_reviewer($x): ($f.reviewer | reviewer_key) as $k
       | any(([$x.reviewer] + ($x.also_raised_by // []))[]; reviewer_key == $k);
@@ -240,7 +240,12 @@ since_review_entry() {
       | if $a != null then "answered\t\(($a.answered_by // "") | tostring)"
         elif $d != null then "decided\t\(($d.decision // "") | tostring)"
         else "" end
-    end' 2>/dev/null || true)
+    end'); then
+    # A failed lookup is not "no longer reported": say so instead of falling through to Resolved.
+    echo "Warning: could not classify ${f_label}: the state lookup failed" >&2
+    echo "- **Unknown:** ${f_label} (could not determine its state)"
+    return 0
+  fi
   case "${state}" in
     open)
       echo "- **Still open:** ${f_label}"
