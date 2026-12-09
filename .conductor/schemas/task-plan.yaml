@@ -31,7 +31,14 @@ fields:
     type: number
     desc: "Estimated total minutes to complete the entire plan, including all tasks"
   summary: string
+  already_fixed?:
+    type: string
+    desc: "Set only when the base branch already meets every acceptance item: for each item, where it is met (file:line) and how, as self-contained markdown. It is posted on the issue verbatim. Leave tasks and decisions empty when set; omit it otherwise, including for a partial fix."
+  fixed_by?:
+    type: string
+    desc: "With already_fixed: the commit that made the change (short SHA, plus its subject or PR number when known)"
 
 markers:
   has_complex_tasks: "tasks[complexity == high].length > 0"
   needs_decision: "decisions.length > 0"
+  already_fixed: "already_fixed.length > 0"
