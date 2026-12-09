@@ -146,8 +146,11 @@ find "${dirs[@]}" -mindepth 1 -maxdepth 1 -print | hash_of | sort -u > "$work/en
 # Hashes with any path changed in the last N days, at any depth.
 find "${dirs[@]}" -mindepth 1 -mtime -"$days" -print | hash_of | cut -f1 | sort -u > "$work/recent" ||
   scan_failed "finding recently used builds"
-# Entries whose hash isn't recent.
-awk -F'\t' 'NR == FNR { r[$1] = 1; next } !($1 in r) { print $2 }' "$work/recent" "$work/entries" > "$work/doomed" ||
+# Entries whose hash isn't recent. The recent list is told apart by its name, not by
+# NR == FNR, which is also true for the entries when the recent list is empty (no unit used
+# within the cutoff) and would then keep everything.
+awk -F'\t' -v recent="$work/recent" 'FILENAME == recent { r[$1] = 1; next } !($1 in r) { print $2 }' \
+  "$work/recent" "$work/entries" > "$work/doomed" ||
   scan_failed "choosing entries to delete"
 
 count=$(wc -l < "$work/doomed" | tr -d ' ')

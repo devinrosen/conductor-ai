@@ -102,6 +102,25 @@ run_prune -- --target-dir "$t"
 assert_exit 0
 assert_stdout_contains "nothing older than 14 days to prune"
 
+case_begin "every unit older than the cutoff: all of them are pruned (no recent build)"
+t=$(new_target)
+d="$t/debug"
+# Age everything, so the list of recently used hashes is empty.
+# shellcheck disable=SC2046
+old $(find "$t" -mindepth 1 -print)
+run_prune -- --target-dir "$t"
+assert_exit 0
+for p in "deps/libold_crate-$H_OLD.rlib" "build/old-crate-$H_OLD" ".fingerprint/old-crate-$H_OLD" \
+  "deps/libnew_crate-$H_NEW.rlib" ".fingerprint/new_crate-$H_NEW" "deps/libmix-$H_MIX.rlib" \
+  ".fingerprint/mix-$H_MIX"; do
+  [ ! -e "$d/$p" ] || fail "old entry kept: $p"
+done
+for p in "deps/plain.txt" "build/plain-dir" "conductor-tui" ".cargo-lock"; do
+  [ -e "$d/$p" ] || fail "entry deleted: $p"
+done
+[ -e "$t/release/deps/libold_crate-$H_OLD.rlib" ] || fail "release/ entry deleted"
+assert_stdout_contains "Pruned 9 build artifacts older than 14 days"
+
 case_begin "--dry-run deletes nothing and says what it would prune"
 t=$(new_target)
 before=$(listing "$t")
