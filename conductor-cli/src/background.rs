@@ -1,9 +1,10 @@
 //! Background workflow execution for Unix systems.
 //!
-//! When `conductor workflow run --background` is used, the CLI starts a fresh
-//! copy of itself (same arguments, minus `--background`, plus a hidden
-//! `--background-notify-fd <fd>`) in a new session, and reads the workflow run
-//! ID back through a pipe. The parent prints the ID and exits immediately.
+//! When `conductor workflow run --background` (or `--wait`) is used, the CLI
+//! starts a fresh copy of itself (same arguments, minus `--background`, plus a
+//! hidden `--background-notify-fd <fd>`) in a new session, and reads the
+//! workflow run ID back through a pipe. The parent prints the ID and exits
+//! immediately, or with `--wait` waits on the run like `workflow wait`.
 //!
 //! # Process boundary
 //!
@@ -703,6 +704,72 @@ mod tests {
             ),
             Some(4)
         );
+    }
+
+    /// `--wait` stays in the child's arguments (with its wait flags): the child
+    /// must still parse them, and its notify fd takes precedence (#3690).
+    #[test]
+    fn child_args_of_a_wait_run_parse_with_the_notify_fd() {
+        let parent = os(&[
+            "workflow",
+            "run",
+            "review-pr",
+            "repo",
+            "wt",
+            "--wait",
+            "--json",
+            "--timeout",
+            "5",
+        ]);
+        let cli = parse(child_args(parent, 6)).expect("child args must parse");
+        match cli.command {
+            crate::commands::Commands::Workflow {
+                command:
+                    crate::commands::WorkflowCommands::Run {
+                        wait,
+                        json,
+                        timeout,
+                        background_notify_fd,
+                        ..
+                    },
+            } => {
+                assert!(wait);
+                assert!(json);
+                assert_eq!(timeout, Some(5));
+                assert_eq!(background_notify_fd, Some(6));
+            }
+            _ => panic!("expected `workflow run`"),
+        }
+    }
+
+    #[test]
+    fn wait_conflicts_with_background_and_wait_flags_need_wait() {
+        let base = ["workflow", "run", "x", "r", "w"];
+        let with = |extra: &[&str]| {
+            let mut v: Vec<&str> = base.to_vec();
+            v.extend_from_slice(extra);
+            parse(os(&v))
+        };
+        assert!(with(&["--wait", "--background"]).is_err());
+        for flag in [
+            &["--json"][..],
+            &["--through-gates"],
+            &["--timeout", "5"],
+            &["--stall-after", "5"],
+        ] {
+            assert!(with(flag).is_err(), "{flag:?} must require --wait");
+            let mut waited = vec!["--wait"];
+            waited.extend_from_slice(flag);
+            assert!(with(&waited).is_ok(), "{flag:?} must parse with --wait");
+        }
+    }
+
+    /// `<repo> --pr N` targets the PR's linked worktree; `--pr` still conflicts
+    /// with a worktree.
+    #[test]
+    fn pr_parses_with_a_positional_repo_but_not_a_worktree() {
+        assert!(parse(os(&["workflow", "run", "x", "r", "--pr", "42", "--wait"])).is_ok());
+        assert!(parse(os(&["workflow", "run", "x", "r", "w", "--pr", "42"])).is_err());
     }
 
     #[test]

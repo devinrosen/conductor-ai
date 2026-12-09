@@ -867,12 +867,36 @@ pub fn handle_workflow(
             step_timeout_secs,
             inputs,
             background,
+            wait,
+            timeout,
+            stall_after,
+            through_gates,
+            json,
             background_notify_fd,
             plugin_dirs,
             force,
             usage_admission: usage_admission_json,
         } => {
-            let _process_guard = register_foreground_run();
+            let mode = if let Some(fd) = background_notify_fd {
+                LaunchMode::Child(fd)
+            } else if wait {
+                LaunchMode::Wait(WaitArgs {
+                    timeout,
+                    stall_after,
+                    through_gates,
+                    json,
+                })
+            } else if background {
+                LaunchMode::Background
+            } else {
+                LaunchMode::Foreground
+            };
+            // A `--background` / `--wait` parent only starts the run (and waits on
+            // it); the process that executes it registers itself.
+            let _process_guard = match mode {
+                LaunchMode::Foreground | LaunchMode::Child(_) => register_foreground_run(),
+                LaunchMode::Background | LaunchMode::Wait(_) => None,
+            };
             // `--background` parents check before detaching and pass the decision on.
             let admission = match usage_admission_json {
                 Some(json) => conductor_core::workflow::UsageAdmission::Admitted(Box::new(
@@ -898,12 +922,40 @@ pub fn handle_workflow(
             };
 
             if dry_run {
-                println!("DRY RUN: Actor steps will show intended changes without committing.");
+                // With --background or --wait, stdout's first line is the run ID.
+                let banner = "DRY RUN: Actor steps will show intended changes without committing.";
+                if matches!(mode, LaunchMode::Foreground) {
+                    println!("{banner}");
+                } else {
+                    eprintln!("{banner}");
+                }
             }
 
-            if let Some(pr_url) = pr {
-                // Ephemeral PR run
-                let pr_ref = conductor_core::workflow_ephemeral::parse_pr_ref(&pr_url)?;
+            let opts = ExecOptions {
+                usage_admission: admission.clone(),
+                model: model.clone(),
+                exec_config: exec_config.clone(),
+                inputs: std::collections::HashMap::new(),
+                extra_plugin_dirs: plugin_dirs,
+                db_path: None,
+            };
+
+            if let (Some(pr_url), None) = (pr.as_deref(), repo.as_deref()) {
+                // Ephemeral PR run: a temporary checkout tied to this process.
+                if !matches!(mode, LaunchMode::Foreground) {
+                    anyhow::bail!(
+                        "--background and --wait need a registered target; pass the repo \
+                         first: `conductor workflow run {name} <repo> --pr <number>`"
+                    );
+                }
+                if pr_url.trim().parse::<u64>().is_ok() {
+                    anyhow::bail!(
+                        "A bare PR number needs the registered repo first: \
+                         `conductor workflow run {name} <repo> --pr {pr_url}` \
+                         (or pass the PR URL or owner/repo#N)"
+                    );
+                }
+                let pr_ref = conductor_core::workflow_ephemeral::parse_pr_ref(pr_url)?;
 
                 println!(
                     "Running workflow '{}' against PR #{} ({})...",
@@ -950,25 +1002,24 @@ pub fn handle_workflow(
 
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
-                let node_count = workflow.total_nodes();
-                println!(
+                let header = format!(
                     "Running workflow '{}' ({} nodes) on repo '{}'...",
-                    workflow.name, node_count, repo_slug
+                    workflow.name,
+                    workflow.total_nodes(),
+                    repo_slug
                 );
-
-                run_and_report(exec_params(
+                launch_run(
+                    conn,
                     config,
+                    &mode,
                     workflow,
                     ExecTarget::for_repo(&r),
                     ExecOptions {
-                        usage_admission: admission.clone(),
-                        model: model.clone(),
-                        exec_config: exec_config.clone(),
                         inputs: input_map,
-                        extra_plugin_dirs: plugin_dirs.clone(),
-                        db_path: None,
+                        ..opts
                     },
-                ))?;
+                    &header,
+                )?;
             } else if let Some(run_id) = workflow_run {
                 // Workflow-run targeted run (e.g. postmortem workflows)
                 let ctx = conductor_core::workflow::resolve_run_context(conn, &run_id, config)?;
@@ -986,14 +1037,16 @@ pub fn handle_workflow(
 
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
-                let node_count = workflow.total_nodes();
-                println!(
+                let header = format!(
                     "Running workflow '{}' ({} nodes) on workflow run {}...",
-                    workflow.name, node_count, run_id
+                    workflow.name,
+                    workflow.total_nodes(),
+                    run_id
                 );
-
-                run_and_report(exec_params(
+                launch_run(
+                    conn,
                     config,
+                    &mode,
                     workflow,
                     ExecTarget {
                         worktree_id: ctx.worktree_id.clone(),
@@ -1004,14 +1057,11 @@ pub fn handle_workflow(
                         target_label: Some(run_id.clone()),
                     },
                     ExecOptions {
-                        usage_admission: admission.clone(),
-                        model: model.clone(),
-                        exec_config: exec_config.clone(),
                         inputs: input_map,
-                        extra_plugin_dirs: plugin_dirs.clone(),
-                        db_path: None,
+                        ..opts
                     },
-                ))?;
+                    &header,
+                )?;
             } else if let Some(ticket_id) = ticket {
                 let syncer = TicketSyncer::new(conn);
                 let ticket = syncer.get_by_id(&ticket_id)?;
@@ -1026,15 +1076,16 @@ pub fn handle_workflow(
 
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
-                println!(
+                let header = format!(
                     "Running workflow '{}' ({} nodes) on ticket {}...",
                     workflow.name,
                     workflow.total_nodes(),
                     ticket_id
                 );
-
-                run_and_report(exec_params(
+                launch_run(
+                    conn,
                     config,
+                    &mode,
                     workflow,
                     ExecTarget {
                         worktree_id: None,
@@ -1045,26 +1096,42 @@ pub fn handle_workflow(
                         target_label: Some(repo.slug.clone()),
                     },
                     ExecOptions {
-                        usage_admission: admission.clone(),
-                        model: model.clone(),
-                        exec_config: exec_config.clone(),
                         inputs: input_map,
-                        extra_plugin_dirs: plugin_dirs.clone(),
-                        db_path: None,
+                        ..opts
                     },
-                ))?;
+                    &header,
+                )?;
             } else {
-                // Normal registered repo/worktree run
-                let repo_slug = repo
-                    .ok_or_else(|| anyhow::anyhow!("--repo is required when --pr is not used"))?;
-                let worktree_slug = worktree.ok_or_else(|| {
-                    anyhow::anyhow!("--worktree is required when --pr is not used")
+                // Registered repo plus a worktree, or plus a PR whose linked worktree
+                // the run targets (as MCP's `conductor_run_workflow` resolves it).
+                let repo_slug = repo.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "a repo is required unless --pr, --repo, --workflow-run or --ticket is used"
+                    )
                 })?;
 
                 let repo_mgr = RepoManager::new(conn, config);
                 let r = repo_mgr.get_by_slug(&repo_slug)?;
-                let wt_mgr = WorktreeManager::new(conn, config);
-                let wt = wt_mgr.get_by_slug_or_branch(&r.id, &worktree_slug)?;
+                let (wt, wt_label) = if let Some(pr_arg) = pr {
+                    let pr_number =
+                        crate::helpers::parse_pr_arg(&pr_arg).map_err(|e| anyhow::anyhow!(e))?;
+                    let wt = crate::helpers::resolve_pr_worktree(
+                        conn,
+                        config,
+                        &r,
+                        pr_number,
+                        "`conductor worktree create`",
+                    )?;
+                    (wt, format!("{repo_slug}#{pr_number}"))
+                } else {
+                    let worktree_slug = worktree.ok_or_else(|| {
+                        anyhow::anyhow!("a worktree (or --pr) is required with a repo")
+                    })?;
+                    let wt = WorktreeManager::new(conn, config)
+                        .get_by_slug_or_branch(&r.id, &worktree_slug)?;
+                    let label = format!("{repo_slug}/{}", wt.slug);
+                    (wt, label)
+                };
 
                 let workflow =
                     conductor_core::workflow::load_def_for_run(&wt.path, &r.local_path, &name)?;
@@ -1072,71 +1139,16 @@ pub fn handle_workflow(
                 // Validate required inputs and apply defaults
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
-                let node_count = workflow.total_nodes();
-                let wt_label = format!("{repo_slug}/{}", wt.slug);
-
-                #[cfg(unix)]
-                if let Some(notify_fd) = background_notify_fd {
-                    let params = exec_params(
-                        config,
-                        workflow,
-                        ExecTarget {
-                            worktree_id: Some(wt.id.clone()),
-                            working_dir: wt.path.clone(),
-                            repo_path: r.local_path.clone(),
-                            ticket_id: wt.ticket_id.clone(),
-                            repo_id: Some(r.id.clone()),
-                            target_label: Some(wt_label),
-                        },
-                        ExecOptions {
-                            usage_admission: admission.clone(),
-                            model,
-                            exec_config,
-                            inputs: input_map,
-                            extra_plugin_dirs: plugin_dirs,
-                            db_path: None,
-                        },
-                    );
-                    crate::background::run_as_background_child(params, None, notify_fd);
-                }
-                #[cfg(unix)]
-                if background {
-                    // Check here, not in the child: the probe can take longer than
-                    // the 30 s the parent waits for the run ID.
-                    let mut extra: Vec<std::ffi::OsString> = Vec::new();
-                    if !dry_run {
-                        if let conductor_core::workflow::UsageAdmission::Check { force } =
-                            &admission
-                        {
-                            let decision = conductor_core::usage::admission::admit_workflow(
-                                conn,
-                                config,
-                                &workflow,
-                                Some(&r.id),
-                                &r.local_path,
-                                &wt.path,
-                                *force,
-                            )?;
-                            extra.push("--usage-admission".into());
-                            extra.push(serde_json::to_string(&decision)?.into());
-                        }
-                    }
-                    let run_id = crate::background::spawn_background_workflow(&extra)?;
-                    println!("{}", run_id);
-                    return Ok(());
-                }
-                #[cfg(not(unix))]
-                if background || background_notify_fd.is_some() {
-                    anyhow::bail!("--background is only supported on Unix systems");
-                }
-
-                println!(
-                    "Running workflow '{}' ({} nodes) on {}/{}...",
-                    workflow.name, node_count, repo_slug, wt.slug
+                let header = format!(
+                    "Running workflow '{}' ({} nodes) on {}...",
+                    workflow.name,
+                    workflow.total_nodes(),
+                    wt_label
                 );
-
-                run_and_report(exec_params(
+                launch_run(
+                    conn,
                     config,
+                    &mode,
                     workflow,
                     ExecTarget {
                         worktree_id: Some(wt.id.clone()),
@@ -1144,17 +1156,14 @@ pub fn handle_workflow(
                         repo_path: r.local_path.clone(),
                         ticket_id: wt.ticket_id.clone(),
                         repo_id: Some(r.id.clone()),
-                        target_label: Some(wt_label.clone()),
+                        target_label: Some(wt_label),
                     },
                     ExecOptions {
-                        usage_admission: admission.clone(),
-                        model: model.clone(),
-                        exec_config: exec_config.clone(),
                         inputs: input_map,
-                        extra_plugin_dirs: plugin_dirs,
-                        db_path: None,
+                        ..opts
                     },
-                ))?;
+                    &header,
+                )?;
             }
         }
         WorkflowCommands::Wait {
@@ -1164,24 +1173,16 @@ pub fn handle_workflow(
             through_gates,
             json,
         } => {
-            let opts = conductor_core::workflow::WaitOptions::with_overrides(
-                timeout.map(std::time::Duration::from_secs),
-                stall_after.map(std::time::Duration::from_secs),
-                through_gates,
-            );
-            let summary = conductor_core::workflow::wait_for_workflow_run(conn, &id, &opts)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
-            } else {
-                print!(
-                    "{}",
-                    conductor_core::workflow::format_wait_summary(&summary)
-                );
-            }
-            let code = summary.outcome.exit_code();
-            if code != 0 {
-                std::process::exit(code);
-            }
+            wait_and_report(
+                conn,
+                &id,
+                WaitArgs {
+                    timeout,
+                    stall_after,
+                    through_gates,
+                    json,
+                },
+            )?;
         }
         WorkflowCommands::RunStats {
             run_ids,
@@ -1707,6 +1708,138 @@ pub fn handle_workflow(
             let preview: String = prompt_result.prompt.chars().take(500).collect();
             println!("{preview}…");
         }
+    }
+    Ok(())
+}
+
+/// The `workflow wait` flags, shared by `workflow wait` and `workflow run --wait`.
+#[derive(Debug, Clone, Copy)]
+struct WaitArgs {
+    timeout: Option<u64>,
+    stall_after: Option<u64>,
+    through_gates: bool,
+    json: bool,
+}
+
+/// How `workflow run` starts the run it resolved.
+#[derive(Debug, Clone, Copy)]
+enum LaunchMode {
+    /// Run it in this process and report the result.
+    Foreground,
+    /// This is the re-executed child of `--background` / `--wait`: start the
+    /// run, report its ID on the fd, drive it to completion.
+    Child(i32),
+    /// `--background`: start a detached child, print the run ID, exit.
+    Background,
+    /// `--wait`: start a detached child, print the run ID line, then wait on
+    /// the run like `workflow wait`.
+    Wait(WaitArgs),
+}
+
+/// Start a resolved `workflow run` as `mode` says. Every registered target
+/// (worktree, `<repo> --pr N`, `--repo`, `--ticket`, `--workflow-run`) goes
+/// through here, so `--background` and `--wait` behave the same for each.
+/// `header` is printed before a foreground run only.
+fn launch_run(
+    conn: &Connection,
+    config: &Config,
+    mode: &LaunchMode,
+    workflow: conductor_core::workflow::WorkflowDef,
+    target: ExecTarget,
+    opts: ExecOptions,
+    header: &str,
+) -> Result<()> {
+    match *mode {
+        LaunchMode::Foreground => {
+            println!("{header}");
+            run_and_report(exec_params(config, workflow, target, opts))
+        }
+        #[cfg(unix)]
+        LaunchMode::Child(fd) => crate::background::run_as_background_child(
+            exec_params(config, workflow, target, opts),
+            None,
+            fd,
+        ),
+        #[cfg(unix)]
+        LaunchMode::Background | LaunchMode::Wait(_) => {
+            use conductor_core::error::ConductorError;
+            // Check here, not in the child: the probe can take longer than
+            // the 30 s the parent waits for the run ID.
+            let mut extra: Vec<std::ffi::OsString> = Vec::new();
+            if !opts.exec_config.dry_run {
+                if let conductor_core::workflow::UsageAdmission::Check { force } =
+                    &opts.usage_admission
+                {
+                    let decision = match conductor_core::usage::admission::admit_workflow(
+                        conn,
+                        config,
+                        &workflow,
+                        target.repo_id.as_deref(),
+                        &target.repo_path,
+                        &target.working_dir,
+                        *force,
+                    ) {
+                        Ok(d) => d,
+                        // `--wait` callers tell a refusal (no run exists) from a
+                        // run's outcome by its own exit code.
+                        Err(e @ ConductorError::UsageAdmissionRefused(_))
+                            if matches!(mode, LaunchMode::Wait(_)) =>
+                        {
+                            eprintln!("Error: {e}");
+                            std::process::exit(e.exit_code());
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    extra.push("--usage-admission".into());
+                    extra.push(serde_json::to_string(&decision)?.into());
+                }
+            }
+            let run_id = crate::background::spawn_background_workflow(&extra)?;
+            match *mode {
+                LaunchMode::Wait(args) => {
+                    use std::io::Write;
+                    if args.json {
+                        println!("{}", serde_json::json!({ "run_id": run_id }));
+                    } else {
+                        println!("run_id: {run_id}");
+                    }
+                    // A caller reading the output as it arrives gets the ID now.
+                    std::io::stdout().flush()?;
+                    wait_and_report(conn, &run_id, args)
+                }
+                _ => {
+                    println!("{run_id}");
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        _ => anyhow::bail!("--background and --wait are only supported on Unix systems"),
+    }
+}
+
+/// `workflow wait`: wait on `run_id`, print the summary (text or JSON), and exit
+/// with the outcome's code when it is not 0.
+fn wait_and_report(conn: &Connection, run_id: &str, args: WaitArgs) -> Result<()> {
+    let opts = conductor_core::workflow::WaitOptions::with_overrides(
+        args.timeout.map(std::time::Duration::from_secs),
+        args.stall_after.map(std::time::Duration::from_secs),
+        args.through_gates,
+    );
+    let summary = conductor_core::workflow::wait_for_workflow_run(conn, run_id, &opts)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        print!(
+            "{}",
+            conductor_core::workflow::format_wait_summary(&summary)
+        );
+    }
+    let code = summary.outcome.exit_code();
+    if code != 0 {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(code);
     }
     Ok(())
 }

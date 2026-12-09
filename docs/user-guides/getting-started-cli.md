@@ -180,6 +180,15 @@ It prints the final status, error, and last step. A non-terminal run with no lea
 | 2 | Timeout (the run may still be going) |
 | 3 | Stalled (no lease or step activity for `--stall-after`; the run may still be going) |
 | 4 | Waiting at a gate (in the run or a child run) |
+| 71 | `workflow run --wait` only: usage admission refused the run, so no run exists |
+
+To start a run and wait on it in one command, with no run ID to copy, add `--wait` to `workflow run`:
+
+```bash
+conductor workflow run <workflow> <repo> <worktree> --wait [--json] [--timeout <secs>] [--stall-after <secs>] [--through-gates]
+```
+
+It starts the run as `--background` does (its own detached process, the same usage admission and `--force`), and prints the run ID right away on the first stdout line: `run_id: <id>`, or `{"run_id":"<id>"}` with `--json`. The rest of the output and the exit code are exactly `wait`'s. A usage admission refusal exits 71 before any run exists; any other failure before the run ID line exits 1 and prints no `run_id` line. Interrupting `--wait` (Ctrl-C, or killing it) stops only the waiting: the run keeps going, and `conductor workflow wait <id>` picks it up again. `--wait` can't be combined with `--background`. Both work for every registered target: `<repo> <worktree>`, `<repo> --pr <number>` (the PR's linked worktree), `--repo`, `--ticket` and `--workflow-run`. An ephemeral `--pr <url>` run without a registered repo can't be detached, so both are refused for it.
 
 ## Gates
 
