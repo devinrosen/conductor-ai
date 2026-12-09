@@ -1113,13 +1113,12 @@ pub fn handle_workflow(
                 let repo_mgr = RepoManager::new(conn, config);
                 let r = repo_mgr.get_by_slug(&repo_slug)?;
                 let (wt, wt_label) = if let Some(pr_arg) = pr {
-                    let pr_number = crate::helpers::parse_pr_number(&pr_arg)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Invalid --pr value '{pr_arg}': expected a PR number, \
+                    let pr_number = crate::helpers::parse_pr_number(&pr_arg).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Invalid --pr value '{pr_arg}': expected a PR number, \
                                  URL or owner/repo#N"
-                            )
-                        })?;
+                        )
+                    })?;
                     let wt = crate::helpers::resolve_pr_worktree(
                         conn,
                         config,
