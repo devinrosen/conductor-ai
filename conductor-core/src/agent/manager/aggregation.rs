@@ -6,20 +6,49 @@ use super::super::context::PR_REVIEW_SWARM_PROMPT_PREFIX;
 use super::super::types::{ActiveAgentCounts, CostPhase, RunTreeTotals, TicketAgentTotals};
 use super::AgentManager;
 
+/// Edges of a run tree: an agent run under its `parent_run_id` (a workflow step under its
+/// workflow's rollup row), and a child workflow's rollup row under its parent workflow's
+/// rollup row. A child workflow's rollup row has no `parent_run_id`, so without the second
+/// kind its steps would form a separate tree.
+const RUN_TREE_EDGES: &str = "edges(parent_id, child_id) AS ( \
+         SELECT parent_run_id, id FROM agent_runs WHERE parent_run_id IS NOT NULL \
+         UNION ALL \
+         SELECT pwr.parent_run_id, cwr.parent_run_id \
+         FROM workflow_runs cwr \
+         JOIN workflow_runs pwr ON pwr.id = cwr.parent_workflow_run_id \
+         WHERE pwr.parent_run_id IS NOT NULL AND cwr.parent_run_id IS NOT NULL \
+     )";
+
+/// SQL predicate on an `agent_runs` alias: true when the row is a child workflow's rollup
+/// row, which belongs in its parent workflow's tree, not in a tree of its own.
+fn child_workflow_rollup(alias: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM workflow_runs cw_x \
+                 WHERE cw_x.parent_run_id = {alias}.id AND cw_x.parent_workflow_run_id IS NOT NULL)"
+    )
+}
+
 impl<'a> AgentManager<'a> {
     /// Shared implementation for ticket-level aggregation with optional repo filter.
     fn totals_by_ticket_inner(
         &self,
         repo_id: Option<&str>,
     ) -> Result<HashMap<String, TicketAgentTotals>> {
-        let (where_clause, param_values): (&str, Vec<Box<dyn rusqlite::types::ToSql>>) =
+        // A workflow's rollup row repeats its steps' totals, so only counted runs are summed.
+        let counted = crate::usage::counted_agent_run("a");
+        let (where_clause, param_values): (String, Vec<Box<dyn rusqlite::types::ToSql>>) =
             match repo_id {
                 Some(id) => (
-                    "WHERE w.ticket_id IS NOT NULL AND a.status = 'completed' AND w.repo_id = ?",
+                    format!(
+                        "WHERE w.ticket_id IS NOT NULL AND a.status = 'completed' AND {counted} \
+                         AND w.repo_id = ?"
+                    ),
                     vec![Box::new(id.to_string())],
                 ),
                 None => (
-                    "WHERE w.ticket_id IS NOT NULL AND a.status = 'completed'",
+                    format!(
+                        "WHERE w.ticket_id IS NOT NULL AND a.status = 'completed' AND {counted}"
+                    ),
                     vec![],
                 ),
             };
@@ -82,26 +111,32 @@ impl<'a> AgentManager<'a> {
 
     /// Build a per-phase cost breakdown for all runs in a worktree.
     ///
-    /// Top-level runs (no parent) are classified as either "Initial run" or
-    /// "Review fix #N" based on prompt content. Each phase aggregates cost
-    /// from the run tree (parent + all child/grandchild runs).
+    /// Top-level runs (no parent, and not a child workflow's rollup row) are classified as
+    /// either "Initial run" or "Review fix #N" based on prompt content. Each phase sums the
+    /// counted runs in its tree: the run itself, its child and grandchild runs, and the
+    /// steps of any child workflows. A workflow's own rollup row is not counted, as its
+    /// steps already are.
     pub fn worktree_cost_phases(&self, worktree_id: &str) -> Result<Vec<CostPhase>> {
         // Single recursive-CTE query: find all root runs and aggregate each
         // tree's cost/duration in one round-trip instead of 1+N queries.
-        let mut stmt = self.conn.prepare_cached(
-            "WITH RECURSIVE tree(root_id, node_id) AS ( \
-                 SELECT id, id \
-                 FROM agent_runs \
-                 WHERE worktree_id = :worktree_id AND parent_run_id IS NULL \
+        let counted = crate::usage::counted_agent_run("a");
+        let child_rollup = child_workflow_rollup("r");
+        let sql = format!(
+            "WITH RECURSIVE {RUN_TREE_EDGES}, \
+             tree(root_id, node_id) AS ( \
+                 SELECT r.id, r.id \
+                 FROM agent_runs r \
+                 WHERE r.worktree_id = :worktree_id AND r.parent_run_id IS NULL \
+                   AND NOT {child_rollup} \
                  UNION ALL \
-                 SELECT t.root_id, a.id \
-                 FROM agent_runs a \
-                 JOIN tree t ON a.parent_run_id = t.node_id \
+                 SELECT t.root_id, e.child_id \
+                 FROM edges e \
+                 JOIN tree t ON e.parent_id = t.node_id \
              ), \
              agg(root_id, total_cost, total_duration_ms) AS ( \
                  SELECT t.root_id, \
-                        COALESCE(SUM(CASE WHEN a.status = 'completed' THEN a.cost_usd ELSE 0.0 END), 0.0), \
-                        COALESCE(SUM(CASE WHEN a.status = 'completed' THEN a.duration_ms ELSE 0 END), 0) \
+                        COALESCE(SUM(CASE WHEN a.status = 'completed' AND {counted} THEN a.cost_usd ELSE 0.0 END), 0.0), \
+                        COALESCE(SUM(CASE WHEN a.status = 'completed' AND {counted} THEN a.duration_ms ELSE 0 END), 0) \
                  FROM tree t \
                  LEFT JOIN agent_runs a ON a.id = t.node_id \
                  GROUP BY t.root_id \
@@ -112,8 +147,10 @@ impl<'a> AgentManager<'a> {
              FROM agent_runs r \
              LEFT JOIN agg ON agg.root_id = r.id \
              WHERE r.worktree_id = :worktree_id AND r.parent_run_id IS NULL \
-             ORDER BY r.started_at ASC",
-        )?;
+               AND NOT {child_rollup} \
+             ORDER BY r.started_at ASC"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
 
         let rows = stmt.query_map(
             rusqlite::named_params! { ":worktree_id": worktree_id },
@@ -153,13 +190,17 @@ impl<'a> AgentManager<'a> {
         Ok(phases)
     }
 
-    /// Compute aggregated cost/turns/duration for a run and all its descendants.
+    /// Compute aggregated cost/turns/duration for a run and all its descendants, child
+    /// workflows' steps included. Only counted runs are summed: a workflow's rollup row
+    /// repeats its steps' totals, so it is left out.
     pub fn aggregate_run_tree(&self, root_run_id: &str) -> Result<RunTreeTotals> {
-        let row = self.conn.query_row(
-            "WITH RECURSIVE tree(id) AS ( \
+        let counted = crate::usage::counted_agent_run("a");
+        let sql = format!(
+            "WITH RECURSIVE {RUN_TREE_EDGES}, \
+             tree(id) AS ( \
                  SELECT id FROM agent_runs WHERE id = :root_run_id \
                  UNION ALL \
-                 SELECT a.id FROM agent_runs a JOIN tree t ON a.parent_run_id = t.id \
+                 SELECT e.child_id FROM edges e JOIN tree t ON e.parent_id = t.id \
              ) \
              SELECT COUNT(*) AS total_runs, \
                     COALESCE(SUM(a.cost_usd), 0.0) AS total_cost, \
@@ -169,7 +210,10 @@ impl<'a> AgentManager<'a> {
                     COALESCE(SUM(a.output_tokens), 0) AS total_output_tokens \
              FROM agent_runs a \
              JOIN tree t ON a.id = t.id \
-             WHERE a.status = 'completed'",
+             WHERE a.status = 'completed' AND {counted}"
+        );
+        let row = self.conn.query_row(
+            &sql,
             rusqlite::named_params! { ":root_run_id": root_run_id },
             |row| {
                 Ok(RunTreeTotals {
@@ -185,22 +229,26 @@ impl<'a> AgentManager<'a> {
         Ok(row)
     }
 
-    /// Returns cumulative completed-run token totals per worktree.
+    /// Returns cumulative completed-run token totals per worktree. Workflow rollup rows are
+    /// left out (see [`crate::usage::counted_agent_run`]); their steps are counted.
     ///
     /// Only `completed` runs are included so the caller can safely add live-run
     /// tokens on top without double-counting.
     ///
     /// Returns `worktree_id -> (total_input_tokens, total_output_tokens)`.
     pub fn totals_by_worktree(&self) -> Result<HashMap<String, (i64, i64)>> {
-        let mut stmt = self.conn.prepare_cached(
+        let sql = format!(
             "SELECT a.worktree_id, \
                     COALESCE(SUM(a.input_tokens), 0) AS total_input_tokens, \
                     COALESCE(SUM(a.output_tokens), 0) AS total_output_tokens \
              FROM agent_runs a \
              WHERE a.status = 'completed' \
                AND a.worktree_id IS NOT NULL \
+               AND {} \
              GROUP BY a.worktree_id",
-        )?;
+            crate::usage::counted_agent_run("a")
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>("worktree_id")?,
@@ -864,5 +912,151 @@ mod tests {
         let t2 = r2_totals.get("t2").unwrap();
         assert_eq!(t2.total_runs, 1);
         assert!((t2.total_cost - 0.20).abs() < 0.001);
+    }
+
+    /// A ticket-to-pr-shaped run on worktree `w1` (ticket `t1`): a workflow rollup row
+    /// `wf` with two step agents, and a child workflow (rollup `child`, linked only
+    /// through `workflow_runs.parent_workflow_run_id`) with one step agent. Each rollup row
+    /// carries its subtree's total, as the coordinator records it. Returns the rollup
+    /// row's id. Steps cost 1.00 + 2.00 + 0.50 = 3.50.
+    fn seed_nested_workflow(conn: &rusqlite::Connection, mgr: &AgentManager) -> String {
+        conn.execute(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
+             VALUES ('t1', 'r1', 'github', '42', 'Ticket', '', 'open', '', 'https://example.com', '2024-01-01T00:00:00Z', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE worktrees SET ticket_id = 't1' WHERE id = 'w1'", [])
+            .unwrap();
+        let done = |id: &str, cost: f64, turns: i64, dur: i64, input: i64, output: i64| {
+            mgr.update_run_completed(
+                id,
+                None,
+                None,
+                Some(cost),
+                Some(turns),
+                Some(dur),
+                Some(input),
+                Some(output),
+                None,
+                None,
+            )
+            .unwrap();
+        };
+        let wf = mgr
+            .create_run(Some("w1"), "Workflow: ticket-to-pr — t", None)
+            .unwrap();
+        let child = mgr
+            .create_run(Some("w1"), "Workflow: verify — v", None)
+            .unwrap();
+        for (id, rollup, parent_wf) in [
+            ("wr-root", &wf.id, None),
+            ("wr-child", &child.id, Some("wr-root")),
+        ] {
+            conn.execute(
+                "INSERT INTO workflow_runs (id, workflow_name, worktree_id, parent_run_id, status, \
+                 dry_run, started_at, parent_workflow_run_id) \
+                 VALUES (?1, 'wf', 'w1', ?2, 'completed', 0, '2024-01-01T00:00:00Z', ?3)",
+                rusqlite::params![id, rollup, parent_wf],
+            )
+            .unwrap();
+        }
+        let plan = mgr
+            .create_child_run(Some("w1"), "plan", None, &wf.id, None)
+            .unwrap();
+        let implement = mgr
+            .create_child_run(Some("w1"), "implement", None, &wf.id, None)
+            .unwrap();
+        let fix = mgr
+            .create_child_run(Some("w1"), "fix-verify", None, &child.id, None)
+            .unwrap();
+        done(&plan.id, 1.00, 2, 1000, 100, 10);
+        done(&implement.id, 2.00, 3, 2000, 200, 20);
+        done(&fix.id, 0.50, 1, 500, 50, 5);
+        // Rollup rows: each carries its subtree's total.
+        done(&child.id, 0.50, 1, 500, 50, 5);
+        done(&wf.id, 3.50, 6, 3500, 350, 35);
+        wf.id
+    }
+
+    #[test]
+    fn workflow_rollup_rows_are_not_counted_twice() {
+        // #3736: every view sums the step agents once, not the rollup rows on top.
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let root = seed_nested_workflow(&conn, &mgr);
+
+        let ticket = &mgr.totals_by_ticket_all().unwrap()["t1"];
+        assert_eq!(ticket.total_runs, 3);
+        assert!(
+            (ticket.total_cost - 3.50).abs() < 1e-9,
+            "{}",
+            ticket.total_cost
+        );
+        assert_eq!(ticket.total_turns, 6);
+        assert_eq!(ticket.total_duration_ms, 3500);
+        assert_eq!(ticket.total_input_tokens, 350);
+        assert_eq!(ticket.total_output_tokens, 35);
+        let for_repo = &mgr.totals_by_ticket_for_repo("r1").unwrap()["t1"];
+        assert!((for_repo.total_cost - 3.50).abs() < 1e-9);
+
+        assert_eq!(mgr.totals_by_worktree().unwrap()["w1"], (350, 35));
+
+        let tree = mgr.aggregate_run_tree(&root).unwrap();
+        assert_eq!(
+            tree.total_runs, 3,
+            "the child workflow's step is in the tree"
+        );
+        assert!((tree.total_cost - 3.50).abs() < 1e-9, "{}", tree.total_cost);
+        assert_eq!(tree.total_turns, 6);
+        assert_eq!(tree.total_duration_ms, 3500);
+        assert_eq!(
+            (tree.total_input_tokens, tree.total_output_tokens),
+            (350, 35)
+        );
+
+        let phases = mgr.worktree_cost_phases("w1").unwrap();
+        assert_eq!(
+            phases.len(),
+            1,
+            "the child workflow's rollup is not a phase of its own: {phases:?}"
+        );
+        assert_eq!(phases[0].label, "Initial run");
+        assert!(
+            (phases[0].cost_usd - 3.50).abs() < 1e-9,
+            "{}",
+            phases[0].cost_usd
+        );
+        assert_eq!(phases[0].duration_ms, 3500);
+    }
+
+    #[test]
+    fn a_plain_run_tree_still_counts_its_root() {
+        // A run that isn't a workflow's rollup row (a supervisor, an interactive take-over
+        // parent) keeps its own cost; only workflow rollup rows are left out.
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let _ = seed_nested_workflow(&conn, &mgr);
+        let solo = mgr.create_run(Some("w1"), "Fix the typo", None).unwrap();
+        mgr.update_run_completed(
+            &solo.id,
+            None,
+            None,
+            Some(0.25),
+            Some(1),
+            Some(100),
+            Some(10),
+            Some(1),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let ticket = &mgr.totals_by_ticket_all().unwrap()["t1"];
+        assert_eq!(ticket.total_runs, 4);
+        assert!((ticket.total_cost - 3.75).abs() < 1e-9);
+        let phases = mgr.worktree_cost_phases("w1").unwrap();
+        assert_eq!(phases.len(), 2);
+        assert!((phases[1].cost_usd - 0.25).abs() < 1e-9);
     }
 }
