@@ -22,7 +22,8 @@
 # With `[review] delivery = "comment"` (lib-review-delivery.sh, #3626) the conductor reviews are
 # marked issue comments, usually posted under the user's own identity: the replies then exclude
 # the review comments themselves, not the reviewer's login, whose other comments (the user's
-# answers, triage's [Pushback on …]) are what this step is for.
+# answers, the [Pushback on …] comments of triage and of address-reviews, which posts one for a
+# partly fixed finding) are what this step is for.
 #
 # Failures are non-fatal: with no replies, every finding stays blocking.
 set -euo pipefail
