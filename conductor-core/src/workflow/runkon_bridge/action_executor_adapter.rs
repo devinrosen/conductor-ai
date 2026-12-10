@@ -983,7 +983,7 @@ mod tests {
     /// `[repos.conductor-ai] short_agent_cache = setting` in the user's config and one
     /// registered repo (`r1`, slug `conductor-ai`).
     fn user_cache_switch(setting: Option<bool>, ctx_repo_id: Option<&str>) -> Option<bool> {
-        let conn = crate::test_helpers::setup_db();
+        let conn = crate::test_helpers::create_test_conn();
         crate::test_helpers::insert_test_repo(&conn, "r1", "conductor-ai", "/tmp/repo");
         let mut config = crate::config::Config::default();
         config.repos.insert(
