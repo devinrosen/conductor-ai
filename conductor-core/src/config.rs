@@ -2947,4 +2947,13 @@ custom_models = ["model-a"]
         // and delegates to the env.)
         let _ = config.gemini_api_key(); // must compile and not panic
     }
+
+    #[test]
+    fn repo_short_agent_cache_parses_from_toml() {
+        let config: Config =
+            toml::from_str("[repos.x]\nshort_agent_cache = false\n[repos.y]\ntrust_hooks = true\n")
+                .unwrap();
+        assert_eq!(config.repos["x"].short_agent_cache, Some(false));
+        assert_eq!(config.repos["y"].short_agent_cache, None);
+    }
 }

@@ -21,7 +21,6 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::str::FromStr;
 
 use serde::Deserialize;
 
@@ -50,20 +49,6 @@ impl CacheTtl {
         match self {
             CacheTtl::FiveMinutes => "5m",
             CacheTtl::OneHour => "1h",
-        }
-    }
-}
-
-impl FromStr for CacheTtl {
-    type Err = ConductorError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "5m" => Ok(CacheTtl::FiveMinutes),
-            "1h" => Ok(CacheTtl::OneHour),
-            other => Err(ConductorError::InvalidInput(format!(
-                "invalid cache_ttl \"{other}\": expected \"5m\" or \"1h\""
-            ))),
         }
     }
 }
@@ -426,12 +411,16 @@ mod tests {
     }
 
     #[test]
-    fn parses_from_str() {
-        assert_eq!("5m".parse::<CacheTtl>().unwrap(), CacheTtl::FiveMinutes);
-        assert_eq!("1h".parse::<CacheTtl>().unwrap(), CacheTtl::OneHour);
-        assert!("10m".parse::<CacheTtl>().is_err());
-        assert_eq!(CacheTtl::FiveMinutes.as_str(), "5m");
-        assert_eq!(CacheTtl::OneHour.as_str(), "1h");
+    fn serde_names_match_as_str() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            ttl: CacheTtl,
+        }
+        for ttl in [CacheTtl::FiveMinutes, CacheTtl::OneHour] {
+            let parsed: Wrapper = toml::from_str(&format!("ttl = \"{}\"", ttl.as_str())).unwrap();
+            assert_eq!(parsed.ttl, ttl);
+        }
+        assert!(toml::from_str::<Wrapper>("ttl = \"10m\"").is_err());
     }
 
     #[test]
