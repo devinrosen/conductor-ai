@@ -76,7 +76,7 @@ agents still take precedence.
 3. **The file must exist** at resolution time. A missing file is an error, not a
    fallback trigger.
 4. **Frontmatter is parsed identically** to short-name agents — same `role`,
-   `can_commit`, `model` fields.
+   `can_commit`, `model`, `cache_ttl` fields.
 5. **The agent name** is derived from the file stem (e.g.,
    `"lib/agents/my-lint.md"` produces agent name `my-lint`).
 6. **Path traversal** (`../`) is allowed but constrained — the resolved path

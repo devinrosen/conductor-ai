@@ -665,6 +665,7 @@ Implement the plan written in PLAN.md.
 | `role` | `actor` / `reviewer` | Semantic label. `reviewer` = read-only intent; `actor` = side effects expected |
 | `can_commit` | bool | Whether the agent may commit code. Requires `role: actor` |
 | `model` | string | Optional model. A repo's `[models]` table (`pipeline.toml` or `[repos.<slug>.models]` in `~/.conductor/config.toml`) or a run-level `--model` beats it ([pipeline/README.md](../../pipeline/README.md#per-agent-model-overrides)) |
+| `cache_ttl` | `5m` / `1h` | Optional prompt-cache lifetime of the agent's workflow steps. Unset: `5m` for `role: reviewer`, `1h` for `role: actor`. A repo's `[cache_ttl]` table and the `short_cache` / `short_agent_cache` switches beat it ([pipeline/README.md](../../pipeline/README.md#prompt-cache-lifetime)) |
 
 Files without frontmatter are valid — they default to `role: reviewer`,
 `can_commit: false`.
