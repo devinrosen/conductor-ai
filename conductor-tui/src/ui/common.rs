@@ -597,13 +597,14 @@ pub fn list_visible_window(
         return 0..0;
     }
     let mut first = offset.min(len - 1);
-    if let Some(sel) = selected.map(|s| s.min(len - 1)) {
-        if sel >= first + height {
-            first = sel + 1 - height;
-        }
-        if sel < first {
-            first = sel;
-        }
+    // ratatui treats no selection as row 0 when scrolling, so an offset past
+    // row 0 snaps back to it.
+    let sel = selected.unwrap_or(0).min(len - 1);
+    if sel >= first + height {
+        first = sel + 1 - height;
+    }
+    if sel < first {
+        first = sel;
     }
     first..(first + height).min(len)
 }
