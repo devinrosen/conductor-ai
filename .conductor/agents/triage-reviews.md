@@ -61,11 +61,22 @@ A person stopped this run at the review gate, because a finding came back after 
 
 {{review_gate_feedback}}
 
-This feedback is authoritative and overrides the hard rules above:
+This feedback **adds to** the review; it does not replace it. Every blocking finding in `blocking_findings` still gets exactly one `source: "finding"` entry, whether or not the feedback mentions it. The feedback only changes how the findings it names are classified, and for those findings it is authoritative and overrides the hard rules above:
 
-- Classify each blocking finding as the feedback says. A finding it dismisses or accepts as is becomes `pushback`, and its pushback comment cites the gate feedback as the evidence. This is the one case where a Security finding may be pushed back on, and where the pushback-count check in 2b does not apply.
-- A finding it asks you to fix becomes `address`. A finding it doesn't mention is triaged as usual.
+- Classify each finding the feedback names as it says. A finding it dismisses or accepts as is becomes `pushback`, and its pushback comment cites the gate feedback as the evidence. This is the one case where a Security finding may be pushed back on, and where the pushback-count check in 2b does not apply.
+- A finding it asks you to fix becomes `address`.
+- A finding it doesn't mention is triaged as usual, under the hard rules, through steps 2a–2g. Never leave it out because the feedback didn't name it.
 - Anything it asks for beyond the findings becomes one `address` entry with `source: "change-request"`, `reviewer: "Gate feedback (human_approval)"`, `author: "human_approval"`, `message` set to the feedback verbatim, `file` `""`, `line` 0, a one-line `reason`, and no `comment_id`.
+{{/if}}
+
+{{#if triage_missing}}
+### Findings the last triage left out
+
+This is a retry. The previous `triage-reviews` entry in the full context history above has no entry for these blocking findings of the latest review, and the workflow checks after triage that every blocking finding has one:
+
+{{triage_missing}}
+
+Emit the full `triaged` list again: repeat every entry of the previous `triage-reviews` output unchanged, without posting its pushback or clarify comments a second time, and add one classified `source: "finding"` entry for each finding listed here, with its `file`, `line` and `reviewer`, following steps 2a–2g (post pushback or clarify comments only for these findings). If the run stops again with one of them unclassified, the run fails.
 {{/if}}
 
 ### Halting on missing data
@@ -158,6 +169,8 @@ After processing all findings, emit your output. The JSON has top-level `context
 {"context": "Triaged N findings and M change requests: A address, P pushback (brief reasons), C clarify.", "triaged": [{"file": "<path>", "line": <line>, "reviewer": "<display name>", "outcome": "address|pushback|clarify", "reason": "<one-line reason>", "source": "finding"}, {"file": "", "line": 0, "reviewer": "Change request (@<author>)", "outcome": "address", "reason": "<one-line reason>", "source": "change-request", "comment_id": <id>, "author": "<login>", "message": "<the reply, verbatim>"}]}
 <<<END_FLOW_OUTPUT>>>
 ```
+
+`triaged` has exactly one `source: "finding"` entry for each item in `blocking_findings`, with the finding's `file`, `line` and `reviewer`, plus the change-request entries. Leave none out, whatever the gate feedback names: the workflow checks after triage that every blocking finding has an entry, runs triage once more for the ones that don't, and fails the run if any are still missing.
 
 The workflow derives `has_to_address` from `triaged`: it is set when **any** entry has `outcome: "address"` (including findings escalated to `[NEEDS_FEEDBACK]` that defaulted to address). You only have to classify correctly; never set markers yourself.
 

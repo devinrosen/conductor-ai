@@ -33,7 +33,15 @@
 # repeat+cap or ""), review_rounds (the round count, a string) and review_stop_prompt (the
 # gate prompt, markdown; "" without a stop). Every field is always emitted, since exported
 # variables persist across loop iterations. Never fails: bad input means no stop.
+# The matching helpers (trim, near, names, ...) live in lib-findings.sh, shared with
+# triage-coverage.sh (#3737).
 set -uo pipefail
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
 
 DEFAULT_MAX_REVIEW_ROUNDS=3
 
@@ -62,20 +70,7 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
   exit 0
 fi
 
-if ! RESULT=$(jq -c --argjson max "${MAX}" '
-  def json_obj: strings | try fromjson catch empty | objects;
-  def parsed:
-    ((.structured_output // empty) | json_obj)
-    // ((.context // empty) | json_obj)
-    // {};
-  def trim: tostring | gsub("^\\s+|\\s+$"; "");
-  def lineno: (.line // 0) | tonumber? // 0;
-  def abs: if . < 0 then -. else . end;
-  def near($a; $b): $a == 0 or $b == 0 or (($a - $b) | abs) <= 10;
-  def names: [ (.reviewer // empty), ((.also_raised_by // [])[]?) ] | map(strings | trim) | map(select(. != ""));
-  def oneline: tostring | gsub("\\s+"; " ") | trim;
-  def short: oneline | if length > 200 then .[0:200] + "…" else . end;
-  def where: "`" + (.file | tostring) + (if .line > 0 then ":" + (.line | tostring) else "" end) + "`";
+if ! RESULT=$(jq -c --argjson max "${MAX}" "${FINDINGS_JQ_DEFS}"'
   def join_rounds: map(tostring) | join(", ");
   def did: . as $o | {pushback: "pushed back on", clarify: "asked to clarify", address: "addressed"} | .[$o | tostring] // $o;
 

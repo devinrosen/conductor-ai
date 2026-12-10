@@ -137,6 +137,33 @@ workflow iterate-pr {
         with = ["developer-context"]
       }
 
+      // Triage coverage (#3737): every blocking finding of the round's review must get a
+      // triage entry, including the ones the review gate's feedback doesn't name. When some
+      // have none, triage runs once more with them listed (triage_missing); the second check
+      // fails the run if any are still unclassified. Both are deliberate same-name retries,
+      // so the conditions below read the retry's markers.
+      script triage-coverage {
+        run = ".conductor/scripts/triage-coverage.sh"
+        env = {
+          PRIOR_CONTEXTS = "{{prior_contexts}}"
+        }
+      }
+
+      if triage-coverage.triage_incomplete {
+        call triage-reviews {
+          as = "developer"
+          output = "triage-reviews"
+          with = ["developer-context"]
+        }
+
+        script triage-coverage {
+          run = ".conductor/scripts/triage-coverage.sh"
+          env = {
+            PRIOR_CONTEXTS = "{{prior_contexts}}"
+          }
+        }
+      }
+
       if triage-reviews.has_to_address {
         call address-reviews {
           with = ["developer-context"]
