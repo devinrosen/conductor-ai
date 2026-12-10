@@ -6,7 +6,10 @@ use ratatui::Frame;
 
 use conductor_core::worktree::WorktreeStatus;
 
-use super::common::{highlight_matches, reserve_search_bar, search_title_suffix};
+use super::common::{
+    highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix,
+    visible_query,
+};
 use super::helpers::shorten_paths;
 use crate::state::{AppState, ColumnFocus, SearchPane, VisualRow, WorktreeDetailFocus};
 
@@ -421,7 +424,20 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let mut items: Vec<ListItem> = Vec::new();
 
-    for row in state.data.visual_rows() {
+    // Only the rows ratatui will draw get find highlights (#3714). The borrow
+    // ends here, before render_stateful_widget takes borrow_mut.
+    let rows = state.data.visual_rows();
+    let window = {
+        let list_state = state.agent_list_state.borrow();
+        list_visible_window(
+            rows.len(),
+            list_state.selected(),
+            list_state.offset(),
+            activity_block.inner(area).height as usize,
+        )
+    };
+
+    for (idx, row) in rows.into_iter().enumerate() {
         match row {
             VisualRow::RunSeparator(run_num, model, started_at) => {
                 let ts = started_at
@@ -465,7 +481,7 @@ fn render_agent_log(frame: &mut Frame, area: Rect, state: &AppState) {
                 };
                 let mut spans = highlight_matches(
                     display_text,
-                    find_query.as_deref(),
+                    visible_query(find_query.as_deref(), &window, idx),
                     effective_style,
                     &state.theme,
                 );

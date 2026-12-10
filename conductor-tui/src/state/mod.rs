@@ -22,6 +22,8 @@ pub use workflow_rows::*;
 // so we need an explicit re-export.
 #[allow(unused_imports)]
 pub(crate) use workflow_rows::max_iter_by_step_name;
+#[cfg(test)]
+pub(crate) use search::{match_ranges_calls, reset_match_ranges_calls};
 
 #[cfg(test)]
 pub(crate) mod tests;

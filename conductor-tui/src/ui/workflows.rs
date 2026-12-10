@@ -13,7 +13,8 @@ use conductor_core::workflow::{
 };
 
 use super::common::{
-    gate_type_icon, highlight_matches, reserve_search_bar, search_title_suffix, truncate,
+    gate_type_icon, highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix,
+    truncate, visible_query,
 };
 use super::helpers::{format_condition, shorten_paths};
 use crate::state::AppState;
@@ -1942,9 +1943,20 @@ fn render_step_agent_activity(
         .map(|wt| wt.path.as_str())
         .unwrap_or("");
 
+    // Only the rows ratatui will draw get find highlights (#3714). The focused
+    // list renders with a fresh ListState (offset 0, the step event selected);
+    // the unfocused one with no selection, so it shows the first rows.
+    let window = list_visible_window(
+        events.len(),
+        focused.then_some(state.step_agent_event_index),
+        0,
+        activity_block.inner(area).height as usize,
+    );
+
     let items: Vec<ListItem> = events
         .iter()
-        .map(|ev| {
+        .enumerate()
+        .map(|(idx, ev)| {
             let style = event_kind_style(&ev.kind, &state.theme);
             let dur = ev
                 .duration_ms()
@@ -1968,7 +1980,7 @@ fn render_step_agent_activity(
             ];
             spans.extend(highlight_matches(
                 summary,
-                find_query.as_deref(),
+                visible_query(find_query.as_deref(), &window, idx),
                 style,
                 &state.theme,
             ));

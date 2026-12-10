@@ -121,41 +121,72 @@ pub fn any_matches<'a>(fields: impl IntoIterator<Item = &'a str>, query_lower: &
 /// `query_lower`, for highlighting. Ranges always fall on char boundaries of
 /// `text`, including for text whose lowercase form has a different byte length.
 pub fn match_ranges(text: &str, query_lower: &str) -> Vec<Range<usize>> {
+    #[cfg(test)]
+    MATCH_RANGES_CALLS.with(|c| c.set(c.get() + 1));
     if query_lower.is_empty() {
         return Vec::new();
     }
     if text.is_ascii() && query_lower.is_ascii() {
         return ascii_match_ranges(text, query_lower);
     }
-    let query: Vec<char> = query_lower.chars().collect();
     // Lowercase each char of `text` on its own, remembering where it came from,
     // so a match in the lowercased chars maps back onto `text`'s byte offsets.
-    let mut lowered: Vec<(char, usize, usize)> = Vec::with_capacity(text.len());
-    for (start, ch) in text.char_indices() {
+    // The stream is a lazy iterator (cloned per candidate start), so nothing is
+    // allocated besides the returned ranges.
+    let mut cursor = text.char_indices().flat_map(|(start, ch)| {
         let end = start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            lowered.push((lc, start, end));
-        }
-    }
+        ch.to_lowercase().map(move |lc| (lc, start, end))
+    });
+    let query_len = query_lower.chars().count();
     let mut ranges = Vec::new();
-    let mut i = 0;
-    while i + query.len() <= lowered.len() {
-        if lowered[i..i + query.len()]
-            .iter()
-            .zip(&query)
-            .all(|((c, _, _), q)| c == q)
-        {
-            let start = lowered[i].1;
-            let end = lowered[i + query.len() - 1].2;
-            if ranges.last().is_none_or(|r: &Range<usize>| r.end <= start) {
-                ranges.push(start..end);
+    loop {
+        let mut attempt = cursor.clone();
+        let mut span: Option<Range<usize>> = None;
+        let mut matched = true;
+        for q in query_lower.chars() {
+            match attempt.next() {
+                Some((lc, start, end)) if lc == q => {
+                    let s = span.as_ref().map_or(start, |r| r.start);
+                    span = Some(s..end);
+                }
+                Some(_) => {
+                    matched = false;
+                    break;
+                }
+                // Fewer lowered chars left than the query has: no later start can match.
+                None => return ranges,
             }
-            i += query.len();
-        } else {
-            i += 1;
+        }
+        if matched {
+            if let Some(r) = span {
+                if ranges.last().is_none_or(|l: &Range<usize>| l.end <= r.start) {
+                    ranges.push(r);
+                }
+            }
+            if cursor.nth(query_len - 1).is_none() {
+                return ranges;
+            }
+        } else if cursor.next().is_none() {
+            return ranges;
         }
     }
-    ranges
+}
+
+#[cfg(test)]
+thread_local! {
+    static MATCH_RANGES_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `match_ranges` calls on this thread since the last reset (tests only).
+#[cfg(test)]
+pub(crate) fn match_ranges_calls() -> usize {
+    MATCH_RANGES_CALLS.with(|c| c.get())
+}
+
+/// Reset this thread's `match_ranges` call counter (tests only).
+#[cfg(test)]
+pub(crate) fn reset_match_ranges_calls() {
+    MATCH_RANGES_CALLS.with(|c| c.set(0));
 }
 
 /// `match_ranges` for ASCII text and query: lowercasing is length-preserving, so
