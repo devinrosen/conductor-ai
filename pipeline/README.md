@@ -609,12 +609,15 @@ Change requests don't count. **The round cap:** the `max_review_rounds` input (d
 counting the first review; every `review-aggregator` of the run counts, reused reviews and
 pushback re-reviews included, as `review_rounds` does) is reached and blocking findings remain.
 The gate prompt lists each repeated finding with the triage outcome and reason that came before
-it and the rounds it appeared in, and at the cap every open blocking finding. Approving without
-feedback skips triage, so nothing is pushed and the loop ends, as the pushback gate does.
-Approving with feedback sends it to triage (`needs-triage` exports it as `review_gate_feedback`),
-which treats it as authoritative: a finding it dismisses becomes pushback citing it, and anything
-else it asks for becomes an `address` entry, then the round goes on as usual; a later round past the
-cap or with a repeat stops at the gate again. Rejecting stops the run, as every rejected gate does.
+it and the rounds it appeared in, and at the cap every open blocking finding. The gate has
+`on_reject = continue` (#3724), so its three answers are: **approve** (with or without a note)
+accepts the PR as it stands: triage is skipped, nothing is pushed and the loop ends, as the
+pushback gate does, and a note is not sent to the developer. **Reject** runs another round: a
+`stop-gate-rejected` step records the rejection where `needs-triage` can read it, and triage
+runs, with the rejection's feedback, if any, exported as `review_gate_feedback` and treated as
+authoritative: a finding it dismisses becomes pushback citing it, and anything else it asks
+for becomes an `address` entry, then the round goes on as usual; a later round past the cap or
+with a repeat stops at the gate again. **Cancel** the run to stop it.
 The do-while's `max_iterations = 10` stays only as a backstop. A findings set that changes every
 round and resolves within the cap never stops. Each `iterate-pr` call counts its own rounds, so
 `ticket-to-pr`'s second call on the `auto_merge` path starts again at 1.

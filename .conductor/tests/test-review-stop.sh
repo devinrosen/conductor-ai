@@ -53,7 +53,8 @@ assert_jq '.review_rounds == "2"'
 assert_jq '.review_stop_prompt | contains("**Performance** `src/a.rs:12`")'
 assert_jq '.review_stop_prompt | contains("pushed back on in round 1: only ASCII reaches this path")'
 assert_jq '.review_stop_prompt | contains("raised in rounds 1, 2")'
-assert_jq '.review_stop_prompt | contains("Approve without feedback")'
+assert_jq '.review_stop_prompt | contains("**Approve** to accept the PR as it stands")'
+assert_jq '.review_stop_prompt | contains("**Reject** to run another round")'
 
 case_begin "addressed and then raised again narrowed (a line within 10) stops"
 run_stop "$( { agg_entry "[$(bf Performance src/a.rs 40 'allocates')]"

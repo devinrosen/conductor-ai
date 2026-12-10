@@ -5,14 +5,17 @@
 # review-aggregator has blocking findings, or the latest fetch-change-requests
 # found change request candidates. Emits the needs_triage marker when either holds.
 #
-# Review stop (#3721): when this cycle's review-stop step stopped at the human_approval gate
-# (the latest review-stop entry carries stop_for_review), the gate's feedback decides:
-#   - approved without feedback: no triage, so nothing is pushed and the loop ends;
-#   - approved with feedback: triage runs, and the feedback is exported as
-#     review_gate_feedback for the triage brief, which treats it as authoritative.
+# Review stop (#3721, #3724): when this cycle's review-stop step stopped at the human_approval
+# gate (the latest review-stop entry carries stop_for_review), the gate's answer decides:
+#   - approved (with or without a note): no triage, so nothing is pushed and the loop ends;
+#     the PR is accepted as it stands, and a note is not sent to the developer;
+#   - rejected (the gate has on_reject = continue, and iterate-pr then runs the
+#     stop-gate-rejected step, whose entry follows this cycle's review-stop entry): triage
+#     runs, and the feedback, if any, is exported as review_gate_feedback for the triage
+#     brief, which treats it as authoritative. Without feedback triage runs as usual.
 # Otherwise GATE_FEEDBACK is ignored (it can be an earlier iteration's), and the step decides
-# as before. review_gate_feedback is always emitted ("" unless this cycle stopped with
-# feedback), since exported variables persist across loop iterations.
+# as before. review_gate_feedback is always emitted ("" unless this cycle's gate was rejected
+# with feedback), since exported variables persist across loop iterations.
 #
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array.
@@ -37,15 +40,21 @@ jq -c --arg feedback "${GATE_FEEDBACK}" '
   | ([ .[] | select(.step == "fetch-change-requests") ] | last // {}) as $fcr
   | ([ .[] | select(.step == "review-stop") ] | last // {}) as $stop
   | ($stop | has_marker("stop_for_review")) as $stopped
+  | ([ to_entries[] | select(.value.step == "review-stop") | .key ] | last // -1) as $stop_at
+  | ([ to_entries[] | select(.value.step == "stop-gate-rejected") | .key ] | last // -1) as $rejected_at
+  | ($stopped and $rejected_at > $stop_at) as $rejected
   | ($feedback | gsub("^\\s+|\\s+$"; "")) as $fb
   | ($agg | has_marker("has_blocking_findings")) as $blocking
   | ([ ($fcr.structured_output // empty) | json_obj | (.change_requests // [])[] ] | length) as $crs
-  | if $stopped and $fb == "" then
+  | if $stopped and ($rejected | not) then
       {markers: [], review_gate_feedback: "",
-       context: "Stopped at the review gate; approved without feedback, skipping triage."}
-    elif $stopped then
+       context: "Stopped at the review gate; approved, so the PR is accepted as it stands and triage is skipped."}
+    elif $rejected and $fb == "" then
+      {markers: ["needs_triage"], review_gate_feedback: "",
+       context: "Stopped at the review gate; rejected without feedback, so another round triages as usual."}
+    elif $rejected then
       {markers: ["needs_triage"], review_gate_feedback: $fb,
-       context: ("Stopped at the review gate; approved with feedback, triaging with it: " + $fb)}
+       context: ("Stopped at the review gate; rejected with feedback, so another round triages with it: " + $fb)}
     else
       ($blocking or $crs > 0) as $need
       | {markers: (if $need then ["needs_triage"] else [] end),

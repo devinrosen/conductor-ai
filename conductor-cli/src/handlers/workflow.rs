@@ -1470,17 +1470,12 @@ pub fn handle_workflow(
                 Ok(())
             })?;
         }
-        WorkflowCommands::GateReject { run_id } => {
+        WorkflowCommands::GateReject { run_id, feedback } => {
             with_waiting_gate(conn, &run_id, |step, user| {
-                conductor_core::workflow::reject_gate(conn, &step.id, user, None)?;
-                let reject_msg = format!("Gate '{}' rejected by {user}", step.step_name);
-                conductor_core::workflow::update_workflow_status(
-                    conn,
-                    &run_id,
-                    conductor_core::workflow::WorkflowRunStatus::Failed,
-                    Some(&reject_msg),
-                    Some(&reject_msg),
-                )?;
+                // The engine decides what the rejection does: it fails the run, or with
+                // `on_reject = continue` goes on (#3724). Failing the run here as well would
+                // break a gate that continues.
+                conductor_core::workflow::reject_gate(conn, &step.id, user, feedback.as_deref())?;
                 println!("Gate '{}' rejected by {user}.", step.step_name);
                 Ok(())
             })?;

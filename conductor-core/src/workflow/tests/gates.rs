@@ -524,3 +524,90 @@ fn test_engine_same_type_gates_record_their_own_prompts() {
         .expect("workflow should complete");
     assert!(result.all_succeeded, "run should succeed after approvals");
 }
+
+/// iterate-pr's review-stop gate (#3724): with `on_reject = continue`, a person's rejection
+/// through conductor's `reject_gate` completes the gate instead of failing the run, keeps its
+/// feedback, sets the `rejected` marker for `if <gate>.rejected`, and is not a stop.
+const ON_REJECT_CONTINUE_WF: &str = r#"workflow reject-continues {
+    meta { trigger = "manual" targets = ["worktree"] }
+    gate human_approval { prompt = "Accept?" timeout = "1h" on_timeout = fail on_reject = continue }
+    if human_approval.rejected {
+      gate human_review { prompt = "Another round" timeout = "1h" on_timeout = fail }
+    }
+}"#;
+
+#[test]
+fn test_engine_rejected_gate_with_on_reject_continue_runs_the_rejected_branch() {
+    let (_tmp, db_path) = make_standalone_db();
+    let ws = tempfile::tempdir().unwrap();
+    let def = runkon_flow::dsl::parse_workflow_str(ON_REJECT_CONTINUE_WF, "<test>")
+        .expect("on_reject workflow should parse");
+
+    let (handle, run_id) = spawn_standalone(def, ws.path(), &db_path);
+    let conn = crate::db::open_database(&db_path).unwrap();
+
+    let gate = wait_for_gate(&db_path, &run_id);
+    assert_eq!(gate.gate_type.as_deref(), Some("human_approval"));
+    crate::workflow::reject_gate(&conn, &gate.id, "alice", Some("fix the DRY finding")).unwrap();
+
+    // The rejected branch's gate is reached, so the run went on past the rejection.
+    let next = loop {
+        let s = wait_for_gate(&db_path, &run_id);
+        if s.id != gate.id {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(next.gate_type.as_deref(), Some("human_review"));
+    crate::workflow::approve_gate(&conn, &next.id, "alice", None, None, None).unwrap();
+
+    let result = handle
+        .join()
+        .expect("workflow thread panicked")
+        .expect("workflow should complete");
+    assert!(
+        result.all_succeeded,
+        "a continued rejection must not fail the run"
+    );
+
+    let steps = crate::workflow::get_workflow_steps(&conn, &run_id).unwrap();
+    let step = steps.iter().find(|s| s.id == gate.id).expect("gate step");
+    assert_eq!(step.status, WorkflowStepStatus::Completed);
+    assert_eq!(step.gate_feedback.as_deref(), Some("fix the DRY finding"));
+    assert!(
+        step.gate_approved_at.is_none(),
+        "a rejection is not an approval"
+    );
+    let run = crate::workflow::get_workflow_run(&conn, &run_id)
+        .unwrap()
+        .expect("run");
+    assert_eq!(run.status, WorkflowRunStatus::Completed);
+}
+
+#[test]
+fn test_engine_approved_gate_with_on_reject_continue_skips_the_rejected_branch() {
+    let (_tmp, db_path) = make_standalone_db();
+    let ws = tempfile::tempdir().unwrap();
+    let def = runkon_flow::dsl::parse_workflow_str(ON_REJECT_CONTINUE_WF, "<test>")
+        .expect("on_reject workflow should parse");
+
+    let (handle, run_id) = spawn_standalone(def, ws.path(), &db_path);
+    let conn = crate::db::open_database(&db_path).unwrap();
+
+    let gate = wait_for_gate(&db_path, &run_id);
+    crate::workflow::approve_gate(&conn, &gate.id, "alice", Some("ship it"), None, None).unwrap();
+
+    let result = handle
+        .join()
+        .expect("workflow thread panicked")
+        .expect("workflow should complete");
+    assert!(result.all_succeeded);
+
+    let steps = crate::workflow::get_workflow_steps(&conn, &run_id).unwrap();
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.gate_type.as_deref() == Some("human_review")),
+        "approval must not enter the rejected branch"
+    );
+}

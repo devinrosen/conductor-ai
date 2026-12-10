@@ -198,8 +198,9 @@ When a workflow reaches a `gate human_approval` or `gate human_review` step, it 
 # Approve (continue):
 conductor workflow gate-approve <run-id>
 
-# Reject (fails the workflow):
-conductor workflow gate-reject <run-id>
+# Reject (fails the workflow, unless the gate has on_reject = continue: then the run
+# goes on with the feedback, as iterate-pr's review stop does for another round):
+conductor workflow gate-reject <run-id> --feedback "Fix the DRY finding first"
 
 # Approve with feedback (injected into next agent as {{gate_feedback}}):
 conductor workflow gate-feedback <run-id> "Focus on the auth module, skip UI changes"

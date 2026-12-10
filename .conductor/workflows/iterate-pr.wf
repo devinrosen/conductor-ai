@@ -85,10 +85,11 @@ workflow iterate-pr {
     // gate when a blocking finding repeats one an earlier round triaged (pushed back on,
     // clarified or addressed: same reviewer, same file, a near line or carried_from), or
     // when this is review round max_review_rounds and blocking findings remain. The prompt
-    // lists the repeated findings, or the open ones at the cap. Approving without feedback
-    // skips triage (needs-triage), so nothing is pushed and the loop ends; approving with
-    // feedback sends it to triage as authoritative guidance for another round; rejecting
-    // stops the run, as every gate does. Never name this step review-*: aggregate-reviews.sh
+    // lists the repeated findings, or the open ones at the cap. The gate has three answers
+    // (#3724): approving, with or without a note, accepts the PR as it stands, so triage is
+    // skipped (needs-triage), nothing is pushed and the loop ends; rejecting continues
+    // (on_reject = continue) with another round, its feedback, if any, going to triage as
+    // authoritative guidance; cancelling the run stops it. Never name this step review-*: aggregate-reviews.sh
     // counts every review-* step as a reviewer. The gate is human_approval (the same resolver
     // as human_review) so its name, and its {{human_approval.feedback}}, never collide with
     // the pushback gate's human_review below.
@@ -105,12 +106,22 @@ workflow iterate-pr {
         prompt     = "{{review_stop_prompt}}"
         timeout    = "72h"
         on_timeout = fail
+        on_reject  = continue
+      }
+
+      // The gate's rejected marker is not in prior_contexts, which is what scripts read,
+      // so record the rejection as a step needs-triage can see.
+      if human_approval.rejected {
+        script stop-gate-rejected {
+          run = ".conductor/scripts/stop-gate-rejected.sh"
+        }
       }
     }
 
     // Triage runs for blocking findings or trusted change requests. The DSL has no
-    // `or`, so this script computes it (#3308). After a review stop it follows the gate:
-    // no triage without feedback, triage with the feedback otherwise (#3721).
+    // `or`, so this script computes it (#3308). After a review stop it follows the gate
+    // (#3721, #3724): no triage when it was approved, triage (with its feedback) when it
+    // was rejected.
     script needs-triage {
       run = ".conductor/scripts/needs-triage.sh"
       env = {
