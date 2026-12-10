@@ -6,18 +6,25 @@ use super::super::context::PR_REVIEW_SWARM_PROMPT_PREFIX;
 use super::super::types::{ActiveAgentCounts, CostPhase, RunTreeTotals, TicketAgentTotals};
 use super::AgentManager;
 
-/// Edges of a run tree: an agent run under its `parent_run_id` (a workflow step under its
-/// workflow's rollup row), and a child workflow's rollup row under its parent workflow's
-/// rollup row. A child workflow's rollup row has no `parent_run_id`, so without the second
-/// kind its steps would form a separate tree.
-const RUN_TREE_EDGES: &str = "edges(parent_id, child_id) AS ( \
-         SELECT parent_run_id, id FROM agent_runs WHERE parent_run_id IS NOT NULL \
+/// The recursive steps of a run-tree walk over a CTE `{cte}` whose node column is
+/// `node_col`, carrying `carry` (for example `t.root_id, `) unchanged: an agent run under
+/// its `parent_run_id` (a workflow step under its workflow's rollup row), and a child
+/// workflow's rollup row under its parent workflow's rollup row. A child workflow's rollup
+/// row has no `parent_run_id`, so without the second step its steps would form a separate
+/// tree. Each step probes an index per node (`idx_agent_runs_parent`,
+/// `idx_workflow_runs_parent`, `idx_workflow_runs_parent_wf`), so a walk costs the size of
+/// the tree, not of the run history.
+fn run_tree_steps(cte: &str, node_col: &str, carry: &str) -> String {
+    format!(
+        "SELECT {carry}a.id FROM agent_runs a JOIN {cte} t ON a.parent_run_id = t.{node_col} \
          UNION ALL \
-         SELECT pwr.parent_run_id, cwr.parent_run_id \
-         FROM workflow_runs cwr \
-         JOIN workflow_runs pwr ON pwr.id = cwr.parent_workflow_run_id \
-         WHERE pwr.parent_run_id IS NOT NULL AND cwr.parent_run_id IS NOT NULL \
-     )";
+         SELECT {carry}cwr.parent_run_id \
+         FROM {cte} t \
+         JOIN workflow_runs pwr ON pwr.parent_run_id = t.{node_col} \
+         JOIN workflow_runs cwr ON cwr.parent_workflow_run_id = pwr.id \
+         WHERE cwr.parent_run_id IS NOT NULL"
+    )
+}
 
 /// SQL predicate on an `agent_runs` alias: true when the row is a child workflow's rollup
 /// row, which belongs in its parent workflow's tree, not in a tree of its own.
@@ -121,17 +128,15 @@ impl<'a> AgentManager<'a> {
         // tree's cost/duration in one round-trip instead of 1+N queries.
         let counted = crate::usage::counted_agent_run("a");
         let child_rollup = child_workflow_rollup("r");
+        let steps = run_tree_steps("tree", "node_id", "t.root_id, ");
         let sql = format!(
-            "WITH RECURSIVE {RUN_TREE_EDGES}, \
-             tree(root_id, node_id) AS ( \
+            "WITH RECURSIVE tree(root_id, node_id) AS ( \
                  SELECT r.id, r.id \
                  FROM agent_runs r \
                  WHERE r.worktree_id = :worktree_id AND r.parent_run_id IS NULL \
                    AND NOT {child_rollup} \
                  UNION ALL \
-                 SELECT t.root_id, e.child_id \
-                 FROM edges e \
-                 JOIN tree t ON e.parent_id = t.node_id \
+                 {steps} \
              ), \
              agg(root_id, total_cost, total_duration_ms) AS ( \
                  SELECT t.root_id, \
@@ -195,12 +200,12 @@ impl<'a> AgentManager<'a> {
     /// repeats its steps' totals, so it is left out.
     pub fn aggregate_run_tree(&self, root_run_id: &str) -> Result<RunTreeTotals> {
         let counted = crate::usage::counted_agent_run("a");
+        let steps = run_tree_steps("tree", "id", "");
         let sql = format!(
-            "WITH RECURSIVE {RUN_TREE_EDGES}, \
-             tree(id) AS ( \
+            "WITH RECURSIVE tree(id) AS ( \
                  SELECT id FROM agent_runs WHERE id = :root_run_id \
                  UNION ALL \
-                 SELECT e.child_id FROM edges e JOIN tree t ON e.parent_id = t.id \
+                 {steps} \
              ) \
              SELECT COUNT(*) AS total_runs, \
                     COALESCE(SUM(a.cost_usd), 0.0) AS total_cost, \
