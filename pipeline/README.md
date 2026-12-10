@@ -615,8 +615,14 @@ accepts the PR as it stands: triage is skipped, nothing is pushed and the loop e
 pushback gate does, and a note is not sent to the developer. **Reject** runs another round: a
 `stop-gate-rejected` step records the rejection where `needs-triage` can read it, and triage
 runs, with the rejection's feedback, if any, exported as `review_gate_feedback` and treated as
-authoritative: a finding it dismisses becomes pushback citing it, and anything else it asks
-for becomes an `address` entry, then the round goes on as usual; a later round past the cap or
+authoritative for the findings it names: a finding it dismisses becomes pushback citing it, and
+anything else it asks for becomes an `address` entry. The feedback adds to the review and doesn't
+replace it: a finding it doesn't name is triaged as usual. A `triage-coverage` step
+(`triage-coverage.sh`, pure, #3737) after every `triage-reviews` checks that each blocking finding
+of the round has a finding entry (the same file and reviewer, or one of its `also_raised_by`, and
+a line within 10), runs triage once more with the missing ones listed (`triage_missing`), and
+fails the run if some are still unclassified; resume it with `--from-step triage-reviews`. Then
+the round goes on as usual; a later round past the cap or
 with a repeat stops at the gate again. **Cancel** the run to stop it.
 The do-while's `max_iterations = 10` stays only as a backstop. A findings set that changes every
 round and resolves within the cap never stops. Each `iterate-pr` call counts its own rounds, so
