@@ -4,7 +4,7 @@ fields:
     desc: "Triaged N findings and M change requests: A address, P pushback (brief reasons), C clarify."
   triaged:
     type: array
-    desc: "One entry per blocking finding and per trusted change request acted on. Empty when triage halted or there was nothing to triage."
+    desc: "Exactly one entry per blocking finding (whether or not the gate feedback names it) and one per trusted change request acted on. Empty when triage halted or there was nothing to triage."
     items:
       file: string
       line: number
