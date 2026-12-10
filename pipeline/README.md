@@ -286,6 +286,75 @@ Whether a run is isolated is, highest first:
 - A conductor older than 0.27.5 refuses a `pipeline.toml` with an `[agents]` table, as it
   would any unknown table, so upgrade every installed binary before committing one.
 
+## Prompt-cache lifetime
+
+Claude Code writes its prompt cache with a one-hour lifetime, billed at 2× the input price.
+Cache writes are most of what a pipeline spends, and most agent steps finish in a few minutes,
+so they pay for an hour of cache they never use. A workflow agent step that is short and
+never sits idle long between turns is launched with `FORCE_PROMPT_CACHING_5M=1`, which makes
+Claude Code write the five-minute cache instead, billed at 1.25× (#3730). The variable reaches
+every turn of the step, the plan-generation call and feedback resumes included.
+
+A step that can idle longer than five minutes between turns keeps one hour: when the cache
+expires mid-run, the next turn writes the whole context again, which costs more than the
+short lifetime saves. Long builds or test runs, polls (verify-acceptance waits up to 9
+minutes for CI) and human feedback are the usual causes.
+
+The lifetime of an agent step is, highest first:
+
+1. `[repos.<slug>] short_agent_cache` in `~/.conductor/config.toml`: `false` puts every agent
+   step of the repo on one hour; `true` lets the layers below decide even when `pipeline.toml`
+   turns them off;
+2. `[agents] short_cache = false` in `.conductor/pipeline.toml`, the pipeline-wide switch:
+   every agent step on one hour;
+3. the agent's entry in `[cache_ttl]` in `.conductor/pipeline.toml`, `"5m"` or `"1h"`;
+4. `cache_ttl: 5m` or `cache_ttl: 1h` in the brief's frontmatter;
+5. the agent's role: `reviewer` five minutes, `actor` one hour.
+
+```toml
+# .conductor/pipeline.toml
+base = "0.27.5"
+
+[cache_ttl]
+review-ios-build = "1h"   # a reviewer that runs a long build
+label-ticket = "5m"
+
+# [agents]
+# short_cache = false     # every agent step on one hour
+```
+
+```toml
+# ~/.conductor/config.toml
+[repos.conductor-ai]
+short_agent_cache = false
+```
+
+The base's briefs tag the actors that are short (`plan`, `triage-reviews`, `complete-plan`,
+`refresh-summary`, `label-ticket`, `draft-gh-issue`) with `cache_ttl: 5m`, and tag the long ones
+(`implement`, `verify-acceptance`, `fix-verify`, `fix-ci-failures`, `address-reviews` and the
+other committing actors) with `cache_ttl: 1h`. Reviewers get five minutes by role.
+
+- **Tune a base agent with `[cache_ttl]`**, not by overriding its brief. Keys match the way
+  `[models]` keys do: the name the workflow calls, and a path call's file stem.
+- **Check a repo's own reviewers.** An overriding reviewer brief gets five minutes by role. If it
+  runs a long build or test command, tag it `cache_ttl: 1h` or add it to `[cache_ttl]`.
+- **Read live** at each agent step, the worktree's `pipeline.toml` if it exists, else the
+  repo's, like `[models]`. Only the price changes, so a PR branch may set it.
+- **Falls back to one hour.** A brief whose `cache_ttl` isn't `5m` or `1h`, or a brief that
+  can't be read, logs a warning and keeps one hour, Claude Code's default; the lifetime lookup
+  never fails a step. In `pipeline.toml`, a `[cache_ttl]` value other than `"5m"` or `"1h"`,
+  an empty agent name or a `short_cache` that isn't a TOML bool makes the file invalid, an
+  error naming it, which fails the steps that read it as any invalid `pipeline.toml` does.
+- **Only workflow agent steps.** `conductor agent run` launched by hand, the TUI and
+  interactive sessions keep one hour.
+- **Checking it.** The step's log line says which applies (`step '<name>': prompt cache 5m
+  (<setting>)`). In a step's stream-json log, the final `result` event's
+  `usage.cache_creation.ephemeral_5m_input_tokens` is above 0 and `ephemeral_1h_input_tokens`
+  is 0 on a five-minute step. A step whose `cache_creation_input_tokens` go up after a move to
+  five minutes is idling past the lifetime and belongs on one hour.
+- A `pipeline.toml` with only a `[cache_ttl]` table (no `base`) is allowed. A conductor older
+  than 0.27.5 refuses a `pipeline.toml` with a `[cache_ttl]` table or `[agents] short_cache`.
+
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,

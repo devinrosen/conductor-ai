@@ -78,20 +78,12 @@ impl RkActionExecutorAdapter {
         if let Some(model) = params.model.as_deref() {
             return Ok(Some(model.to_string()));
         }
-        let slug = match ctx.get(crate::workflow::engine_keys::REPO_ID) {
-            // The user's per-repo tables are the only reason to look the slug up: with none
-            // configured, don't touch the connection.
-            Some(id) if !id.is_empty() && !self.config.repos.is_empty() => {
-                let conn = self.conn.lock().map_err(bridge_lock_err)?;
-                crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
-                    .map_err(|e| {
-                        tracing::warn!(
-                            "step '{agent}': cannot look up repo {id} for model overrides: {e}"
-                        );
-                    })
-                    .ok()
-            }
-            _ => None,
+        // The user's per-repo tables are the only reason to look the slug up: with none
+        // configured, don't touch the connection.
+        let slug = if self.config.repos.is_empty() {
+            None
+        } else {
+            self.repo_slug_from_ctx(ctx, agent, "model overrides")?
         };
         let user = crate::pipeline::user_model_overrides(&self.config, slug.as_deref());
         let repo_path = ctx
@@ -113,6 +105,121 @@ impl RkActionExecutorAdapter {
             );
         }
         Ok(step.model)
+    }
+
+    /// The environment agent step `params.name` adds for its prompt-cache lifetime (#3730):
+    /// `FORCE_PROMPT_CACHING_5M=1` when [`crate::pipeline::resolve_step_cache_ttl`] picks five
+    /// minutes, nothing for one hour. Any error (an agent that can't be loaded, an unreadable
+    /// brief, an invalid `pipeline.toml`) warns and keeps one hour, Claude Code's default: the
+    /// cache price never fails a step.
+    fn step_cache_env(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        params: &runkon_flow::traits::action_executor::ActionParams,
+        agent_def: Option<&runkon_runtimes::agent_def::AgentDef>,
+        repo_path: &str,
+        config_dir: &runkon_flow_executors::ConfigDir,
+    ) -> std::collections::HashMap<String, String> {
+        let agent = &params.name;
+        let Some(agent_def) = agent_def else {
+            return std::collections::HashMap::new();
+        };
+        let working_dir = ctx.working_dir();
+        let user_switch = self.user_short_agent_cache(ctx, agent);
+        // `AgentDef` doesn't carry the brief's path, so the brief is found again here.
+        let brief = match runkon_flow_executors::agent_loader::find_agent(
+            &working_dir.to_string_lossy(),
+            repo_path,
+            agent,
+            Some(ctx.workflow_name()),
+            config_dir,
+            ctx.fallback_roots(),
+            &params.plugin_dirs,
+        ) {
+            Ok(Some(brief)) => brief,
+            Ok(None) => {
+                tracing::warn!("step '{agent}': no brief found for its cache_ttl, keeping 1h");
+                return std::collections::HashMap::new();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "step '{agent}': cannot find the brief for its cache_ttl, keeping 1h: {e}"
+                );
+                return std::collections::HashMap::new();
+            }
+        };
+        match crate::pipeline::resolve_step_cache_ttl(
+            user_switch,
+            working_dir,
+            std::path::Path::new(repo_path),
+            agent,
+            Some(brief.as_path()),
+            agent_def.role.clone(),
+        ) {
+            Ok(step) => {
+                tracing::info!(
+                    "step '{agent}': prompt cache {} ({})",
+                    step.ttl.as_str(),
+                    step.source.describe()
+                );
+                crate::pipeline::cache_ttl_env(step.ttl)
+                    .into_iter()
+                    .collect()
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "step '{agent}': cannot resolve the prompt-cache lifetime, keeping 1h: {e}"
+                );
+                std::collections::HashMap::new()
+            }
+        }
+    }
+
+    /// The slug of the repo in the context's `REPO_ID`, for the user's per-repo settings.
+    /// `Ok(None)` when there is no repo id or the lookup fails (warned, naming `what` it was
+    /// for). A poisoned database lock is an `Err`: each caller decides whether it fails the step.
+    fn repo_slug_from_ctx(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        agent: &str,
+        what: &str,
+    ) -> Result<Option<String>, EngineError> {
+        let Some(id) = ctx
+            .get(crate::workflow::engine_keys::REPO_ID)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().map_err(bridge_lock_err)?;
+        Ok(crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
+            .map_err(|e| {
+                tracing::warn!("step '{agent}': cannot look up repo {id} for {what}: {e}");
+            })
+            .ok())
+    }
+
+    /// The user's `[repos.<slug>] short_agent_cache` for the context's repo, when set. The slug
+    /// is looked up only when some repo in `~/.conductor/config.toml` sets it.
+    fn user_short_agent_cache(
+        &self,
+        ctx: &dyn runkon_flow::traits::run_context::RunContext,
+        agent: &str,
+    ) -> Option<bool> {
+        if !self
+            .config
+            .repos
+            .values()
+            .any(|r| r.short_agent_cache.is_some())
+        {
+            return None;
+        }
+        let slug = self
+            .repo_slug_from_ctx(ctx, agent, "the prompt-cache switch")
+            .unwrap_or_else(|e| {
+                tracing::warn!("step '{agent}': {e}; keeping the default prompt-cache lifetime");
+                None
+            })?;
+        self.config.repos.get(&slug)?.short_agent_cache
     }
 }
 
@@ -204,10 +311,42 @@ impl RkActionExecutorAdapter {
         model: Option<String>,
         child_run_id: String,
     ) -> Result<runkon_flow::traits::action_executor::ActionOutput, EngineError> {
+        // For the unfinished-turn check (#3177): the agent definition (for
+        // `can_commit` and the resume request) and whether the tree was clean
+        // before the step, so a dirty tree inherited from earlier is not blamed
+        // on the agent. A load error is left for `inner.execute` to report. The
+        // definition's role also feeds the step's prompt-cache lifetime (#3730).
+        let working_dir = ctx.working_dir().to_path_buf();
+        let config_dir = super::conductor_config_dir();
+        let repo_path = ctx
+            .get(crate::workflow::engine_keys::REPO_PATH)
+            .unwrap_or_default();
+        let agent_def = runkon_flow_executors::agent_loader::load_agent(
+            &working_dir.to_string_lossy(),
+            &repo_path,
+            &params.name,
+            Some(ctx.workflow_name()),
+            &config_dir,
+            ctx.fallback_roots(),
+            &params.plugin_dirs,
+            self.config.general.default_runtime.as_deref(),
+        )
+        .map_err(|e| {
+            tracing::warn!(
+                "step '{}': cannot load agent for the unfinished-turn check, skipping it: {e}",
+                params.name
+            );
+        })
+        .ok();
+        let cache_env =
+            self.step_cache_env(ctx, params, agent_def.as_ref(), &repo_path, &config_dir);
+
         // Build per-step RuntimeOptions — max_turns is step-level so the resolver is fresh per call.
+        // `env` reaches the `conductor agent run` subprocess and through it every `claude` turn,
+        // including resumes.
         let options = runkon_runtimes::RuntimeOptions {
             binary_path: crate::agent_runtime::resolve_conductor_bin().into(),
-            env: Default::default(),
+            env: cache_env,
             log_path_for_run: std::sync::Arc::new(|run_id: &str| {
                 crate::config::agent_log_path(run_id)
                     .unwrap_or_else(|_| std::env::temp_dir().join(format!("{run_id}.log")))
@@ -264,30 +403,6 @@ impl RkActionExecutorAdapter {
             }
         }
 
-        // For the unfinished-turn check (#3177): the agent definition (for
-        // `can_commit` and the resume request) and whether the tree was clean
-        // before the step, so a dirty tree inherited from earlier is not blamed
-        // on the agent. A load error is left for `inner.execute` to report.
-        let working_dir = ctx.working_dir().to_path_buf();
-        let config_dir = super::conductor_config_dir();
-        let agent_def = runkon_flow_executors::agent_loader::load_agent(
-            &working_dir.to_string_lossy(),
-            &ctx.get(crate::workflow::engine_keys::REPO_PATH)
-                .unwrap_or_default(),
-            &params.name,
-            Some(ctx.workflow_name()),
-            &config_dir,
-            ctx.fallback_roots(),
-            &params.plugin_dirs,
-            self.config.general.default_runtime.as_deref(),
-        )
-        .map_err(|e| {
-            tracing::warn!(
-                "step '{}': cannot load agent for the unfinished-turn check, skipping it: {e}",
-                params.name
-            );
-        })
-        .ok();
         let tree_clean_before = !params.dry_run
             && agent_def.as_ref().is_some_and(|d| d.can_commit)
             && turn_completion::tracked_changes(&working_dir).is_some_and(|f| f.is_empty());
@@ -865,5 +980,52 @@ mod tests {
         })
         .join();
         record_step_usage(&conn, "st1", "impl", "ar1");
+    }
+
+    /// `user_short_agent_cache` for a context whose repo id is `ctx_repo_id`, with
+    /// `[repos.conductor-ai] short_agent_cache = setting` in the user's config and one
+    /// registered repo (`r1`, slug `conductor-ai`).
+    fn user_cache_switch(setting: Option<bool>, ctx_repo_id: Option<&str>) -> Option<bool> {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "conductor-ai", "/tmp/repo");
+        let mut config = crate::config::Config::default();
+        config.repos.insert(
+            "conductor-ai".into(),
+            crate::config::RepoUserSettings {
+                short_agent_cache: setting,
+                ..Default::default()
+            },
+        );
+        let adapter = super::RkActionExecutorAdapter::new(
+            config,
+            std::sync::Arc::new(std::sync::Mutex::new(conn)),
+            std::path::PathBuf::new(),
+            None,
+        );
+        let ctx = crate::workflow::run_context::WorktreeRunContext::new(
+            "/tmp/wt",
+            "/tmp/repo",
+            None,
+            None,
+            ctx_repo_id.map(str::to_string),
+            "run1",
+            "wf",
+            None,
+            None,
+        );
+        adapter.user_short_agent_cache(&ctx, "reviewer")
+    }
+
+    #[test]
+    fn user_short_agent_cache_reads_the_setting_of_the_contexts_repo() {
+        assert_eq!(user_cache_switch(Some(false), Some("r1")), Some(false));
+        assert_eq!(user_cache_switch(Some(true), Some("r1")), Some(true));
+    }
+
+    #[test]
+    fn user_short_agent_cache_is_none_without_a_setting_or_a_known_repo() {
+        assert_eq!(user_cache_switch(None, Some("r1")), None);
+        assert_eq!(user_cache_switch(Some(false), None), None);
+        assert_eq!(user_cache_switch(Some(false), Some("unknown")), None);
     }
 }

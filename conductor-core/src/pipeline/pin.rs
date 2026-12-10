@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::cache_ttl::CacheTtl;
 use crate::error::{ConductorError, Result};
 
 /// Path of the pin file relative to a repo root.
@@ -23,6 +24,10 @@ struct PipelineConfig {
     review: Option<ReviewConfig>,
     /// `[agents]`: how agent runs are launched (#3729).
     agents: Option<AgentsConfig>,
+    /// `[cache_ttl]`: per-agent prompt-cache lifetime, agent name → `"5m"` or `"1h"` (#3730).
+    /// The keys are agent names, so any key is allowed inside the table.
+    #[serde(default)]
+    cache_ttl: BTreeMap<String, CacheTtl>,
 }
 
 /// `[agents]` in `pipeline.toml` (#3729).
@@ -34,13 +39,22 @@ pub struct AgentsConfig {
     /// whose agents need an MCP server or a user plugin. A TOML bool only.
     #[serde(default = "default_true")]
     pub isolate: bool,
+    /// `[agents] short_cache`: let short agent steps write the five-minute prompt cache
+    /// (#3730). `true`, the default, lets each agent's `[cache_ttl]` entry, `cache_ttl:`
+    /// frontmatter or role decide; `false` puts every agent step on the one-hour cache. A TOML
+    /// bool only.
+    #[serde(default = "default_true")]
+    pub short_cache: bool,
 }
 
-/// Written by hand: a derived `Default` would set `isolate` to `false`, and a
-/// default-constructed config must never turn isolation off.
+/// Written by hand: a derived `Default` would set `isolate` and `short_cache` to `false`, and
+/// a default-constructed config must never turn isolation off.
 impl Default for AgentsConfig {
     fn default() -> Self {
-        Self { isolate: true }
+        Self {
+            isolate: true,
+            short_cache: true,
+        }
     }
 }
 
@@ -88,8 +102,9 @@ pub enum ReviewDelivery {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineToml {
     /// The pinned base version. `None` only in a file whose content is a non-empty
-    /// `[models]` table and/or a `[review]` or `[agents]` table (a repo not on the base may
-    /// still override its own briefs' models or set its review or agent settings).
+    /// `[models]` or `[cache_ttl]` table and/or a `[review]` or `[agents]` table (a repo not
+    /// on the base may still override its own briefs' models or set its review or agent
+    /// settings).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
@@ -97,6 +112,8 @@ pub struct PipelineToml {
     pub review: Option<ReviewConfig>,
     /// `[agents]`, when the file has one.
     pub agents: Option<AgentsConfig>,
+    /// `[cache_ttl]`: agent name → prompt-cache lifetime.
+    pub cache_ttl: BTreeMap<String, CacheTtl>,
 }
 
 /// Where a repo's pin file lives.
@@ -128,7 +145,8 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 }
 
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
-/// unless the file has a non-empty `[models]` table, a `[review]` table or an `[agents]` table.
+/// unless the file has a non-empty `[models]` or `[cache_ttl]` table, a `[review]` table or an
+/// `[agents]` table.
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
@@ -144,10 +162,19 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
             )));
         }
     }
+    if config.cache_ttl.keys().any(|agent| agent.trim().is_empty()) {
+        return Err(ConductorError::InvalidInput(format!(
+            "{origin}: `[cache_ttl]` has an empty agent name"
+        )));
+    }
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
-        None if config.models.is_empty() && config.review.is_none() && config.agents.is_none() => {
+        None if config.models.is_empty()
+            && config.cache_ttl.is_empty()
+            && config.review.is_none()
+            && config.agents.is_none() =>
+        {
             return Err(ConductorError::InvalidInput(format!(
                 "{origin} has no `base` version"
             )))
@@ -159,11 +186,12 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         models: config.models,
         review: config.review,
         agents: config.agents,
+        cache_ttl: config.cache_ttl,
     })
 }
 
 /// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
-/// has only `[models]`, `[review]` and/or `[agents]` tables.
+/// has only `[models]`, `[cache_ttl]`, `[review]` and/or `[agents]` tables.
 pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
     parse_pipeline_toml(text, origin).map(|p| p.base)
 }
@@ -190,6 +218,18 @@ pub fn read_model_overrides(repo_root: &Path) -> Result<Option<BTreeMap<String, 
 /// doesn't exist, `Ok(Some(None))` when it exists without the table.
 pub fn read_agents_config(repo_root: &Path) -> Result<Option<Option<AgentsConfig>>> {
     Ok(read_pipeline_toml(repo_root)?.map(|p| p.agents))
+}
+
+/// The prompt-cache settings of `<repo_root>/.conductor/pipeline.toml` (#3730): `[agents]
+/// short_cache` (`true` when the file has no `[agents]` table or the table doesn't set it) and
+/// the `[cache_ttl]` table. `Ok(None)` when the file doesn't exist.
+pub fn read_cache_ttl_config(
+    repo_root: &Path,
+) -> Result<Option<(bool, BTreeMap<String, CacheTtl>)>> {
+    Ok(read_pipeline_toml(repo_root)?.map(|p| {
+        let short_cache = p.agents.is_none_or(|a| a.short_cache);
+        (short_cache, p.cache_ttl)
+    }))
 }
 
 /// Read the pinned base version from `<repo_root>/.conductor/pipeline.toml`. `Ok(None)` when
@@ -550,6 +590,66 @@ mod tests {
         let msg = err_of("base = \"0.27.5\"\n[agents]\nisolated = false\n");
         assert!(msg.contains("pipeline.toml"), "{msg}");
         assert!(msg.contains("isolated"), "{msg}");
+    }
+
+    #[test]
+    fn agents_short_cache_parses_and_defaults_to_true() {
+        let short_cache_of = |text: &str| {
+            parse_pipeline_toml(text, "t")
+                .unwrap()
+                .agents
+                .map(|a| a.short_cache)
+        };
+        assert_eq!(
+            short_cache_of("base = \"0.27.5\"\n[agents]\nshort_cache = false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            short_cache_of("base = \"0.27.5\"\n[agents]\nisolate = false\n"),
+            Some(true)
+        );
+        assert!(AgentsConfig::default().short_cache);
+        let msg = err_of("base = \"0.27.5\"\n[agents]\nshort_cache = \"no\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("short_cache"), "{msg}");
+    }
+
+    #[test]
+    fn cache_ttl_table_parses() {
+        let dir = repo_with(Some(
+            "base = \"0.27.5\"\n[cache_ttl]\nplan = \"1h\"\nreview-security = \"5m\"\n",
+        ));
+        let (short_cache, table) = read_cache_ttl_config(dir.path()).unwrap().unwrap();
+        assert!(short_cache);
+        assert_eq!(table["plan"], CacheTtl::OneHour);
+        assert_eq!(table["review-security"], CacheTtl::FiveMinutes);
+        let dir = repo_with(Some("base = \"0.27.5\"\n[agents]\nshort_cache = false\n"));
+        let (short_cache, table) = read_cache_ttl_config(dir.path()).unwrap().unwrap();
+        assert!(!short_cache);
+        assert!(table.is_empty());
+        assert_eq!(read_cache_ttl_config(repo_with(None).path()).unwrap(), None);
+    }
+
+    #[test]
+    fn bad_cache_ttl_entries_are_refused_and_named() {
+        let msg = err_of("base = \"0.27.5\"\n[cache_ttl]\nplan = \"10m\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("10m"), "{msg}");
+        let msg = err_of("base = \"0.27.5\"\n[cache_ttl]\nplan = 5\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        let msg = err_of("base = \"0.27.5\"\n[cache_ttl]\n\"\" = \"5m\"\n");
+        assert!(msg.contains("empty agent name"), "{msg}");
+        let msg = err_of("base = \"0.27.5\"\n[agents]\nshort_caches = false\n");
+        assert!(msg.contains("short_caches"), "{msg}");
+    }
+
+    #[test]
+    fn cache_ttl_only_file_has_no_pin() {
+        let dir = repo_with(Some("[cache_ttl]\nplan = \"1h\"\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        // An empty `[cache_ttl]` table doesn't excuse a missing `base`.
+        let msg = err_of("[cache_ttl]\n");
+        assert!(msg.contains("no `base` version"), "{msg}");
     }
 
     #[test]

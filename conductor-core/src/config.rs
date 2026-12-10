@@ -437,6 +437,7 @@ pub struct Config {
 /// [repos.aperture-live-ios]
 /// trust_hooks = true
 /// isolate_agents = false
+/// short_agent_cache = false
 ///
 /// [repos.conductor-ai.models]
 /// implement = "claude-opus-5-5"
@@ -458,6 +459,13 @@ pub struct RepoUserSettings {
     /// is unset too. Set here, it wins over `pipeline.toml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolate_agents: Option<bool>,
+    /// Whether this repo's short workflow agent steps write the five-minute prompt cache
+    /// (#3730). `false` puts every agent step on the one-hour cache; `true` lets the per-agent
+    /// choice (`[cache_ttl]`, `cache_ttl:` frontmatter, role) decide even when the repo's
+    /// `.conductor/pipeline.toml` sets `[agents] short_cache = false`. Unset: `pipeline.toml`
+    /// decides, and the per-agent choice applies when that is unset too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_agent_cache: Option<bool>,
 }
 
 /// `[queue]`: the milestone queue runner (#3495).
@@ -2938,5 +2946,14 @@ custom_models = ["model-a"]
         // depending on the test environment — just confirm the method exists
         // and delegates to the env.)
         let _ = config.gemini_api_key(); // must compile and not panic
+    }
+
+    #[test]
+    fn repo_short_agent_cache_parses_from_toml() {
+        let config: Config =
+            toml::from_str("[repos.x]\nshort_agent_cache = false\n[repos.y]\ntrust_hooks = true\n")
+                .unwrap();
+        assert_eq!(config.repos["x"].short_agent_cache, Some(false));
+        assert_eq!(config.repos["y"].short_agent_cache, None);
     }
 }

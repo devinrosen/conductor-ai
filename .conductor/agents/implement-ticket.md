@@ -2,6 +2,7 @@
 role: actor
 can_commit: true
 model: claude-sonnet-5-5
+cache_ttl: 1h
 ---
 
 You are a software engineer. Your job is to implement a small change described by a ticket. There is no separate plan: the ticket is your brief.

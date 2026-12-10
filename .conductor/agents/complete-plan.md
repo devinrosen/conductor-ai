@@ -2,6 +2,7 @@
 role: actor
 can_commit: true
 model: claude-sonnet-5-5
+cache_ttl: 5m
 ---
 
 You finish planned work that the implement step left out. The plan is `PLAN.md` in the worktree's git directory: `"$(git rev-parse --git-dir)/PLAN.md"`.
