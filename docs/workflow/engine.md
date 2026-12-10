@@ -362,7 +362,7 @@ gate pr_approval {
 **Gate CLI commands:**
 ```
 conductor workflow gate-approve  <run-id>
-conductor workflow gate-reject   <run-id>
+conductor workflow gate-reject   <run-id> [--feedback "<text>"]
 conductor workflow gate-feedback <run-id> "<text>"
 ```
 
@@ -1466,7 +1466,7 @@ conductor workflow run-show <run-id>                 # per-step detail (alias: s
 conductor workflow resume <run-id> [--from-step <step>] [--restart]
 conductor workflow purge [--repo <repo>] [--status <status>] [--dry-run]
 conductor workflow gate-approve  <run-id>
-conductor workflow gate-reject   <run-id>
+conductor workflow gate-reject   <run-id> [--feedback "<text>"]
 conductor workflow gate-feedback <run-id> "<text>"
 ```
 

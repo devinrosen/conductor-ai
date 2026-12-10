@@ -620,14 +620,17 @@ pub enum WorkflowCommands {
         #[arg(value_name = "RUN_ID")]
         run_id: String,
     },
-    /// Reject a pending human gate (fails the workflow)
+    /// Reject a pending human gate (fails the workflow, unless the gate has `on_reject = continue`)
     #[command(
-        after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nFind the RUN_ID with: conductor workflow runs <repo>"
+        after_help = "A gate pauses the workflow at a checkpoint waiting for human approval.\nA rejection fails the run, unless the gate has `on_reject = continue`: then the run goes on, and the feedback reaches its next steps (iterate-pr's review stop runs another round with it).\nFind the RUN_ID with: conductor workflow runs <repo>"
     )]
     GateReject {
         /// Workflow run ID — find it with: conductor workflow runs <repo>
         #[arg(value_name = "RUN_ID")]
         run_id: String,
+        /// Feedback to record with the rejection
+        #[arg(long)]
+        feedback: Option<String>,
     },
     /// Provide feedback and approve a pending human gate
     #[command(
