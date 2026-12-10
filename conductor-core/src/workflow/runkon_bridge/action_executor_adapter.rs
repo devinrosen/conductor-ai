@@ -164,7 +164,9 @@ impl RkActionExecutorAdapter {
                     step.ttl.as_str(),
                     step.source.describe()
                 );
-                crate::pipeline::cache_ttl_env(step.ttl).into_iter().collect()
+                crate::pipeline::cache_ttl_env(step.ttl)
+                    .into_iter()
+                    .collect()
             }
             Err(e) => {
                 tracing::warn!(
@@ -197,7 +199,9 @@ impl RkActionExecutorAdapter {
             .conn
             .lock()
             .map_err(|e| {
-                tracing::warn!("step '{agent}': cannot lock the database for the cache switch: {e}");
+                tracing::warn!(
+                    "step '{agent}': cannot lock the database for the cache switch: {e}"
+                );
             })
             .ok()?;
         let slug = crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)

@@ -200,10 +200,9 @@ pub fn resolve_step_cache_ttl(
 /// five minutes, nothing for one hour.
 pub fn cache_ttl_env(ttl: CacheTtl) -> Vec<(String, String)> {
     match ttl {
-        CacheTtl::FiveMinutes => vec![(
-            SHORT_CACHE_ENV.0.to_string(),
-            SHORT_CACHE_ENV.1.to_string(),
-        )],
+        CacheTtl::FiveMinutes => {
+            vec![(SHORT_CACHE_ENV.0.to_string(), SHORT_CACHE_ENV.1.to_string())]
+        }
         CacheTtl::OneHour => Vec::new(),
     }
 }
@@ -246,7 +245,13 @@ mod tests {
     fn role_defaults_with_no_settings() {
         let repo = dir_with(None);
         assert_eq!(
-            resolve(None, repo.path(), "review-security", None, AgentRole::Reviewer),
+            resolve(
+                None,
+                repo.path(),
+                "review-security",
+                None,
+                AgentRole::Reviewer
+            ),
             ttl(CacheTtl::FiveMinutes, CacheTtlSource::RoleDefault)
         );
         assert_eq!(
@@ -263,9 +268,19 @@ mod tests {
             resolve(None, repo.path(), "triage", Some(&short), AgentRole::Actor),
             ttl(CacheTtl::FiveMinutes, CacheTtlSource::Frontmatter)
         );
-        let long = brief(repo.path(), "slow-review", "role: reviewer\ncache_ttl: 1h\n");
+        let long = brief(
+            repo.path(),
+            "slow-review",
+            "role: reviewer\ncache_ttl: 1h\n",
+        );
         assert_eq!(
-            resolve(None, repo.path(), "slow-review", Some(&long), AgentRole::Reviewer),
+            resolve(
+                None,
+                repo.path(),
+                "slow-review",
+                Some(&long),
+                AgentRole::Reviewer
+            ),
             ttl(CacheTtl::OneHour, CacheTtlSource::Frontmatter)
         );
         // A brief without the key falls through to the role.
@@ -321,7 +336,13 @@ mod tests {
         ));
         let short = brief(repo.path(), "triage", "cache_ttl: 5m\n");
         assert_eq!(
-            resolve(None, repo.path(), "triage", Some(&short), AgentRole::Reviewer),
+            resolve(
+                None,
+                repo.path(),
+                "triage",
+                Some(&short),
+                AgentRole::Reviewer
+            ),
             ttl(CacheTtl::OneHour, CacheTtlSource::PipelineSwitch)
         );
         assert_eq!(
@@ -339,7 +360,13 @@ mod tests {
         );
         let off = dir_with(Some("[agents]\nshort_cache = false\n"));
         assert_eq!(
-            resolve(Some(true), off.path(), "review-x", None, AgentRole::Reviewer),
+            resolve(
+                Some(true),
+                off.path(),
+                "review-x",
+                None,
+                AgentRole::Reviewer
+            ),
             ttl(CacheTtl::FiveMinutes, CacheTtlSource::RoleDefault)
         );
     }
@@ -348,16 +375,13 @@ mod tests {
     fn the_worktree_file_shadows_the_repos() {
         let repo = dir_with(Some("[agents]\nshort_cache = false\n"));
         let wt = dir_with(Some("[cache_ttl]\nplan = \"5m\"\n"));
-        let got = resolve_step_cache_ttl(
-            None,
-            wt.path(),
-            repo.path(),
-            "plan",
-            None,
-            AgentRole::Actor,
-        )
-        .unwrap();
-        assert_eq!(got, ttl(CacheTtl::FiveMinutes, CacheTtlSource::PipelineTable));
+        let got =
+            resolve_step_cache_ttl(None, wt.path(), repo.path(), "plan", None, AgentRole::Actor)
+                .unwrap();
+        assert_eq!(
+            got,
+            ttl(CacheTtl::FiveMinutes, CacheTtlSource::PipelineTable)
+        );
     }
 
     #[test]
