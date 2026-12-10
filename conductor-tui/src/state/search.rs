@@ -159,7 +159,10 @@ pub fn match_ranges(text: &str, query_lower: &str) -> Vec<Range<usize>> {
         }
         if matched {
             if let Some(r) = span {
-                if ranges.last().is_none_or(|l: &Range<usize>| l.end <= r.start) {
+                if ranges
+                    .last()
+                    .is_none_or(|l: &Range<usize>| l.end <= r.start)
+                {
                     ranges.push(r);
                 }
             }

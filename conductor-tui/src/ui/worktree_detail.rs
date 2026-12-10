@@ -7,8 +7,7 @@ use ratatui::Frame;
 use conductor_core::worktree::WorktreeStatus;
 
 use super::common::{
-    highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix,
-    visible_query,
+    highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix, visible_query,
 };
 use super::helpers::shorten_paths;
 use crate::state::{AppState, ColumnFocus, SearchPane, VisualRow, WorktreeDetailFocus};

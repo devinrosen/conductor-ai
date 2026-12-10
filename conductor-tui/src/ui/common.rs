@@ -680,13 +680,7 @@ mod tests {
         for len in [1usize, 2, 5, 50] {
             for height in [1usize, 3, 10] {
                 for offset in [0, 1, len / 2, len.saturating_sub(1), len + 3] {
-                    for selected in [
-                        None,
-                        Some(0),
-                        Some(len / 2),
-                        Some(len - 1),
-                        Some(len + 2),
-                    ] {
+                    for selected in [None, Some(0), Some(len / 2), Some(len - 1), Some(len + 2)] {
                         assert_eq!(
                             list_visible_window(len, selected, offset, height),
                             ratatui_window(len, selected, offset, height),

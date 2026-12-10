@@ -13,8 +13,8 @@ use conductor_core::workflow::{
 };
 
 use super::common::{
-    gate_type_icon, highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix,
-    truncate, visible_query,
+    gate_type_icon, highlight_matches, list_visible_window, reserve_search_bar,
+    search_title_suffix, truncate, visible_query,
 };
 use super::helpers::{format_condition, shorten_paths};
 use crate::state::AppState;

@@ -1902,22 +1902,15 @@ mod tests {
         crate::state::reset_match_ranges_calls();
         terminal
             .draw(|f| {
-                render_event_detail(
-                    f,
-                    f.area(),
-                    "Event",
-                    &body,
-                    500,
-                    200,
-                    0,
-                    &search,
-                    &theme,
-                )
+                render_event_detail(f, f.area(), "Event", &body, 500, 200, 0, &search, &theme)
             })
             .unwrap();
         let calls = crate::state::match_ranges_calls();
         assert!(calls > 0, "visible lines must still be highlighted");
-        assert!(calls <= 40, "match_ranges ran {calls} times for a 40-row screen");
+        assert!(
+            calls <= 40,
+            "match_ranges ran {calls} times for a 40-row screen"
+        );
 
         let buf = terminal.backend().buffer();
         let highlighted = buf

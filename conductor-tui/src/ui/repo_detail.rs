@@ -7,8 +7,7 @@ use ratatui::Frame;
 use conductor_core::github::GithubPr;
 
 use super::common::{
-    highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix,
-    visible_query,
+    highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix, visible_query,
 };
 use super::helpers::{shorten_paths, visual_idx_with_headers};
 use crate::state::{AppState, ColumnFocus, RepoDetailFocus, SearchPane, TreePosition, VisualRow};
