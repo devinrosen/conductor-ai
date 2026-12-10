@@ -83,7 +83,7 @@ impl RkActionExecutorAdapter {
         let slug = if self.config.repos.is_empty() {
             None
         } else {
-            self.repo_slug_from_ctx(ctx, agent, "model overrides")
+            self.repo_slug_from_ctx(ctx, agent, "model overrides")?
         };
         let user = crate::pipeline::user_model_overrides(&self.config, slug.as_deref());
         let repo_path = ctx
@@ -176,28 +176,26 @@ impl RkActionExecutorAdapter {
     }
 
     /// The slug of the repo in the context's `REPO_ID`, for the user's per-repo settings.
-    /// `None` when there is no repo id or the lookup fails (warned, naming `what` it was for).
+    /// `Ok(None)` when there is no repo id or the lookup fails (warned, naming `what` it was
+    /// for). A poisoned database lock is an `Err`: each caller decides whether it fails the step.
     fn repo_slug_from_ctx(
         &self,
         ctx: &dyn runkon_flow::traits::run_context::RunContext,
         agent: &str,
         what: &str,
-    ) -> Option<String> {
-        let id = ctx
+    ) -> Result<Option<String>, EngineError> {
+        let Some(id) = ctx
             .get(crate::workflow::engine_keys::REPO_ID)
-            .filter(|id| !id.is_empty())?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| {
-                tracing::warn!("step '{agent}': cannot lock the database for {what}: {e}");
-            })
-            .ok()?;
-        crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().map_err(bridge_lock_err)?;
+        Ok(crate::pipeline::repo_slug_for_id(&conn, &self.config, &id)
             .map_err(|e| {
                 tracing::warn!("step '{agent}': cannot look up repo {id} for {what}: {e}");
             })
-            .ok()
+            .ok())
     }
 
     /// The user's `[repos.<slug>] short_agent_cache` for the context's repo, when set. The slug
@@ -215,7 +213,12 @@ impl RkActionExecutorAdapter {
         {
             return None;
         }
-        let slug = self.repo_slug_from_ctx(ctx, agent, "the prompt-cache switch")?;
+        let slug = self
+            .repo_slug_from_ctx(ctx, agent, "the prompt-cache switch")
+            .unwrap_or_else(|e| {
+                tracing::warn!("step '{agent}': {e}; keeping the default prompt-cache lifetime");
+                None
+            })?;
         self.config.repos.get(&slug)?.short_agent_cache
     }
 }
