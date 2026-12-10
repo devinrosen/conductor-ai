@@ -139,8 +139,9 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" '
                  | "- **\(.reviewer // "?")** \(where) (\(.severity // "warning")): \(.message // .title // "" | short)" ]
              + [ "" ]
            else [] end)
-        + [ "Approve without feedback to stop iterating and handle the PR yourself; approve with feedback "
-            + "to send it to the developer for another round; reject to stop the run." ]
+        + [ "**Approve** to accept the PR as it stands and stop iterating (a note is not sent to the developer). "
+            + "**Reject** to run another round: feedback, if you give it, goes to the developer as guidance. "
+            + "To stop the run, cancel it." ]
         | join("\n"))
      end)}
 ' <<< "${PRIOR_CONTEXTS}" 2>/dev/null); then

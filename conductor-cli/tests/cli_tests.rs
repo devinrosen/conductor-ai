@@ -3291,3 +3291,71 @@ mod agent_run_prompt {
         );
     }
 }
+
+/// Runs `gated` to its gate, rejects it with `gate-reject --feedback`, then waits for the
+/// run's outcome. Returns the wait's exit code and summary.
+#[cfg(unix)]
+fn reject_gate_and_wait(on_reject: &str) -> (Option<i32>, serde_json::Value) {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    add_fixture_workflow(
+        wt.path(),
+        "gated",
+        "#!/bin/sh\necho hi\n",
+        &format!(
+            "  gate human_approval {{\n    prompt     = \"Approve?\"\n    timeout    = \"1h\"\n    on_timeout = fail\n{on_reject}  }}\n"
+        ),
+    );
+    register_worktree_fixture(home.path(), wt.path());
+
+    let (code, id, summary) = run_wait_json(home.path(), &["gated", "r", "wt"]);
+    assert_eq!(code, Some(4), "summary: {summary}");
+    conductor_cmd(home.path())
+        .args([
+            "workflow",
+            "gate-reject",
+            &id,
+            "--feedback",
+            "another round",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("rejected"));
+    let out = conductor_cmd(home.path())
+        .args(["workflow", "wait", &id, "--json", "--timeout", "60"])
+        .output()
+        .unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("wait JSON: {e}: {}", String::from_utf8_lossy(&out.stdout)));
+
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let steps = conductor_core::workflow::get_workflow_steps(&conn, &id).unwrap();
+    let gate = steps
+        .iter()
+        .find(|s| s.gate_type.is_some())
+        .expect("gate step");
+    assert_eq!(gate.gate_feedback.as_deref(), Some("another round"));
+    (out.status.code(), summary)
+}
+
+/// `gate-reject` leaves the outcome to the engine (#3724): a gate with
+/// `on_reject = continue` goes on, and the run completes.
+#[cfg(unix)]
+#[test]
+fn workflow_gate_reject_lets_a_continuing_gate_complete_the_run() {
+    let (code, summary) = reject_gate_and_wait("    on_reject  = continue\n");
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+}
+
+/// Without `on_reject = continue` the engine fails the run on the rejection.
+#[cfg(unix)]
+#[test]
+fn workflow_gate_reject_fails_the_run_by_default() {
+    let (code, summary) = reject_gate_and_wait("");
+    assert_eq!(code, Some(1), "summary: {summary}");
+    assert_eq!(
+        summary["outcome"], "stopped",
+        "a person's rejection is a stop"
+    );
+}

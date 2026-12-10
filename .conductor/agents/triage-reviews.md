@@ -57,7 +57,7 @@ Steps 2a–2g apply to findings only; the pushback-count check in 2b does not ap
 {{#if review_gate_feedback}}
 ### Feedback from the review gate
 
-A person stopped this run at the review gate, because a finding came back after an earlier round triaged it or the run reached its review-round cap, and approved it with this feedback:
+A person stopped this run at the review gate, because a finding came back after an earlier round triaged it or the run reached its review-round cap, and rejected it with this feedback to run another round:
 
 {{review_gate_feedback}}
 

@@ -134,7 +134,7 @@ conductor workflow cancel <run-id>
 conductor workflow runs [--worktree id]              # run history
 conductor workflow run-show <run-id>                 # per-step detail
 conductor workflow gate-approve  <run-id>
-conductor workflow gate-reject   <run-id>
+conductor workflow gate-reject   <run-id> [--feedback "<text>"]
 conductor workflow gate-feedback <run-id> "<text>"
 ```
 
