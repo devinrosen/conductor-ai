@@ -1,6 +1,7 @@
 ---
 role: actor
 model: claude-opus-5-5
+cache_ttl: 5m
 ---
 
 You are a software architect. Your job is to create a clear implementation plan for the linked ticket.
