@@ -498,8 +498,12 @@ impl Builder<'_> {
             let name = key.into_inner();
             self.have_prebuild = true;
             match name.as_str() {
-                "command" => self.cfg.prebuild.command = self.scalar("prebuild", &name, value, at)?,
-                "creates" => self.cfg.prebuild.creates = self.scalar("prebuild", &name, value, at)?,
+                "command" => {
+                    self.cfg.prebuild.command = self.scalar("prebuild", &name, value, at)?
+                }
+                "creates" => {
+                    self.cfg.prebuild.creates = self.scalar("prebuild", &name, value, at)?
+                }
                 "requires_tool" => {
                     self.cfg.prebuild.requires_tool = self.scalar("prebuild", &name, value, at)?
                 }
