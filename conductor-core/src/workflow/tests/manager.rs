@@ -2548,8 +2548,11 @@ fn test_summaries_and_attempts_keep_summaries_when_label_lookup_fails() {
     )
     .unwrap();
     // The label lookup reads definition_snapshot; the summary queries never do.
-    conn.execute("ALTER TABLE workflow_runs DROP COLUMN definition_snapshot", [])
-        .unwrap();
+    conn.execute(
+        "ALTER TABLE workflow_runs DROP COLUMN definition_snapshot",
+        [],
+    )
+    .unwrap();
 
     let (summaries, attempts) =
         crate::workflow::get_step_summaries_and_attempts_for_runs(&conn, &["root1"]).unwrap();
