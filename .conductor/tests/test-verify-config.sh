@@ -267,6 +267,20 @@ case "$STDOUT" in
   *) fail "got: $STDOUT" ;;
 esac
 
+case_begin "an old installed conductor falls back to VERIFY_CONFIG_CONDUCTOR_FALLBACK binaries"
+mkdir -p "$STUB_DIR/oldbin"
+cp "$STUB_DIR/bin/old-conductor" "$STUB_DIR/oldbin/conductor"
+lc 'templates = "tpl/"' 'unset VERIFY_CONFIG_CONDUCTOR; PATH="'"$STUB_DIR"'/oldbin:$PATH"
+VERIFY_CONFIG_CONDUCTOR_FALLBACK="/nonexistent/conductor '"$REAL_CONDUCTOR"'"; vc_load; echo "rc=$? tpl=[$VC_TEMPLATES]"'
+assert_eq "rc=0 tpl=[tpl]" "$STDOUT" "the fallback binary parses"
+lc 'templates = "tpl/"' 'unset VERIFY_CONFIG_CONDUCTOR; PATH="'"$STUB_DIR"'/oldbin:$PATH"
+VERIFY_CONFIG_CONDUCTOR_FALLBACK=""; vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in
+  "rc=1
+"*"conductor older than 0.29.0"*) ;;
+  *) fail "an empty fallback list disables it; got: $STDOUT" ;;
+esac
+
 case_begin "a parser command that isn't found fails with a clear message"
 lc 'templates = "tpl"' 'VERIFY_CONFIG_CONDUCTOR=/nonexistent/conductor; vc_load; echo "rc=$? tpl=[$VC_TEMPLATES]"; echo "$VC_ERROR"'
 case "$STDOUT" in

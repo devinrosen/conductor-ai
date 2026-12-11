@@ -78,8 +78,11 @@
 # The parser command is VERIFY_CONFIG_CONDUCTOR (word-split; the test harness sets it to
 # a real binary, since the tests stub `conductor` and `cargo`), else `conductor` (in a
 # workflow script step, the running binary). The file's own `conductor` key is never used
-# to parse it: the file is under review, and the detect-* scripts load it too. It needs conductor 0.29.0 or later: an
-# older one has no `pipeline verify-config`, which vc_load reports as such.
+# to parse it: the file is under review, and the detect-* scripts load it too. It needs
+# conductor 0.29.0 or later: an older one has no `pipeline verify-config`, which vc_load
+# reports as such, after trying VERIFY_CONFIG_CONDUCTOR_FALLBACK (space-separated conductor
+# binaries; default `$CARGO_TARGET_DIR/debug/conductor` and `target/debug/conductor`, a
+# cargo build of the checkout; set it empty to disable).
 #
 # After vc_load:
 #   VC_CONFIG_FILE        the file read, empty when there is none
@@ -171,14 +174,16 @@ vc_load() {
   }
   out=$("${_VC_PARSER[@]}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
   err=$(cat "${errf}" 2>/dev/null)
-  # The installed conductor predates the subcommand (conductor-ai's own checkout, before
-  # the release is installed): try this checkout's own build, if there is one. Only when
-  # VERIFY_CONFIG_CONDUCTOR is unset, and a binary built from the checkout, never the
-  # file's `conductor` key.
+  # The installed conductor predates the subcommand: try the fallback binaries, if any.
+  # VERIFY_CONFIG_CONDUCTOR_FALLBACK is a space-separated list of conductor binaries
+  # (default: a cargo build of the current directory, `$CARGO_TARGET_DIR/debug/conductor`
+  # then `target/debug/conductor`). Only when VERIFY_CONFIG_CONDUCTOR is unset; never the
+  # file's own `conductor` key.
   if [ "${rc}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
-     && [ -f conductor-cli/Cargo.toml ] && case "${err}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
-    local cand
-    for cand in "${CARGO_TARGET_DIR:-}/debug/conductor" "target/debug/conductor"; do
+     && case "${err}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
+    local cand fallbacks
+    fallbacks="${VERIFY_CONFIG_CONDUCTOR_FALLBACK-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR}/debug/conductor }target/debug/conductor}"
+    for cand in ${fallbacks}; do
       [ -x "${cand}" ] || continue
       rc=0
       out=$("${cand}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
