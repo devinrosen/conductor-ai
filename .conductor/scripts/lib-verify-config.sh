@@ -171,6 +171,21 @@ vc_load() {
   }
   out=$("${_VC_PARSER[@]}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
   err=$(cat "${errf}" 2>/dev/null)
+  # The installed conductor predates the subcommand (conductor-ai's own checkout, before
+  # the release is installed): try this checkout's own build, if there is one. Only when
+  # VERIFY_CONFIG_CONDUCTOR is unset, and a binary built from the checkout, never the
+  # file's `conductor` key.
+  if [ "${rc}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+     && [ -f conductor-cli/Cargo.toml ] && case "${err}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
+    local cand
+    for cand in "${CARGO_TARGET_DIR:-}/debug/conductor" "target/debug/conductor"; do
+      [ -x "${cand}" ] || continue
+      rc=0
+      out=$("${cand}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
+      err=$(cat "${errf}" 2>/dev/null)
+      [ "${rc}" -eq 0 ] && break
+    done
+  fi
   rm -f "${errf}"
 
   if [ "${rc}" -eq 0 ]; then
