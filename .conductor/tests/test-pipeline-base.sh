@@ -135,6 +135,50 @@ assert_exit 1
 assert_stderr_contains "not 1.2.4"
 if [ -n "$(ls "$out")" ]; then fail "wrote output despite the mismatch"; fi
 
+case_begin "copies min_conductor from pipeline/base.toml into the packaged manifest"
+new_fixture
+printf 'min_conductor = "1.2.0"\n' >> pipeline/base.toml
+git commit -q -am min
+out=$(scratch_dir)
+run_package 1.2.3 "$out"
+assert_exit 0
+ex=$(scratch_dir)
+tar -xzf "$out/conductor-pipeline-base-1.2.3.tar.gz" -C "$ex"
+assert_eq "version = \"1.2.3\"
+commit = \"$(git rev-parse HEAD)\"
+min_conductor = \"1.2.0\"" "$(cat "$ex/.conductor/pipeline-base.toml")" "manifest with min_conductor"
+
+case_begin "accepts a min_conductor equal to the version"
+new_fixture
+printf 'min_conductor = "1.2.3"\n' >> pipeline/base.toml
+git commit -q -am min
+run_package 1.2.3 "$(scratch_dir)"
+assert_exit 0
+
+case_begin "refuses a min_conductor above the base's version, writing nothing"
+for above in 1.3.0 1.2.10 2.0.0; do
+  new_fixture
+  printf 'min_conductor = "%s"\n' "$above" >> pipeline/base.toml
+  git commit -q -am min
+  out=$(scratch_dir)
+  run_package 1.2.3 "$out"
+  assert_exit 1
+  assert_stderr_contains "min_conductor $above is above the base's version 1.2.3"
+  if [ -n "$(ls "$out")" ]; then fail "wrote output despite min_conductor $above"; fi
+done
+
+case_begin "refuses a min_conductor that isn't X.Y.Z"
+for bad in '"1.2"' '"latest"' '1.2.0'; do
+  new_fixture
+  printf 'min_conductor = %s\n' "$bad" >> pipeline/base.toml
+  git commit -q -am min
+  out=$(scratch_dir)
+  run_package 1.2.3 "$out"
+  assert_exit 1
+  assert_stderr_contains "min_conductor"
+  if [ -n "$(ls "$out")" ]; then fail "wrote output despite min_conductor $bad"; fi
+done
+
 case_begin "refuses an exclude entry that matches no file"
 new_fixture '  "scripts/stale.sh",
 '

@@ -576,6 +576,13 @@ pub fn handle_fetch(
         force,
         &pipeline::http_download,
     )?;
+    // The base stays cached, so it is ready once conductor is upgraded (#3704).
+    if let Err(e) = pipeline::check_min_conductor(&fetched) {
+        bail!(
+            "{e}\nThe base is cached at {} and ready once conductor is upgraded.",
+            fetched.path.display()
+        );
+    }
     if json {
         println!("{}", render_fetch_json(&fetched));
     } else {
@@ -1189,6 +1196,7 @@ mod tests {
             version: "0.24.0".into(),
             sha256: "ab".repeat(32),
             commit: "abc".into(),
+            min_conductor: None,
             fetched: true,
         };
         assert!(render_fetch_text(&f).contains("0.24.0 fetched at /c/0.24.0 (sha256 abab"));

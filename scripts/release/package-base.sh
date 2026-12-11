@@ -8,7 +8,8 @@
 # Lists the files tracked at <git-ref> (default HEAD, so committed content and not the
 # working tree) under .conductor/{workflows,scripts,agents,prompts,schemas,tests}, drops the
 # paths in pipeline/base.toml's `exclude`, applies the overlay below, stamps .conductor/pipeline-base.toml with the
-# version and the commit, and writes into <out-dir>:
+# version, the commit and, when pipeline/base.toml sets one, `min_conductor` (the oldest
+# conductor that can run the base, #3704), and writes into <out-dir>:
 #   conductor-pipeline-base-<version>.tar.gz
 #   conductor-pipeline-base-<version>.tar.gz.sha256   (`sha256sum` format)
 #
@@ -17,8 +18,8 @@
 # excludes, so a path may be both excluded and overridden. This lets the base ship a neutral
 # version of a file (prompts/repo-context.md) while conductor-ai's own tree keeps its own.
 #
-# Fails when pipeline/base.toml's version differs from <version>, when an exclude entry
-# matches no file, or when nothing is left to package. Works with GNU and BSD tar, and
+# Fails when pipeline/base.toml's version differs from <version>, when its min_conductor
+# isn't X.Y.Z or is above <version>, when an exclude entry matches no file, or when nothing is left to package. Works with GNU and BSD tar, and
 # with sha256sum or shasum. bash 3.2 compatible.
 set -euo pipefail
 
@@ -54,6 +55,33 @@ base_version=$(printf '%s\n' "$manifest" | sed -n 's/^version = "\(.*\)"[[:space
 if [[ $base_version != "$version" ]]; then
   echo "error: pipeline/base.toml is at '$base_version', not $version (scripts/release/bump.sh keeps it in step)" >&2
   exit 1
+fi
+# Optional: the oldest conductor that can run this base. Never above the base's own version.
+min_conductor=$(printf '%s\n' "$manifest" | sed -n 's/^min_conductor = "\(.*\)"[[:space:]]*$/\1/p' | head -1)
+if [[ -z $min_conductor ]] && printf '%s\n' "$manifest" | grep -q '^min_conductor[[:space:]]*='; then
+  echo "error: pipeline/base.toml's min_conductor must be a quoted X.Y.Z, for example min_conductor = \"0.29.0\"" >&2
+  exit 1
+fi
+if [[ -n $min_conductor ]]; then
+  if [[ ! $min_conductor =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: invalid min_conductor '$min_conductor' in pipeline/base.toml: expected X.Y.Z" >&2
+    exit 1
+  fi
+  # Numeric, per-component comparison (sort -V differs between GNU and BSD).
+  IFS=. read -r min_a min_b min_c <<< "$min_conductor"
+  IFS=. read -r ver_a ver_b ver_c <<< "$version"
+  above=
+  if (( 10#$min_a != 10#$ver_a )); then
+    (( 10#$min_a > 10#$ver_a )) && above=1
+  elif (( 10#$min_b != 10#$ver_b )); then
+    (( 10#$min_b > 10#$ver_b )) && above=1
+  elif (( 10#$min_c > 10#$ver_c )); then
+    above=1
+  fi
+  if [[ -n $above ]]; then
+    echo "error: pipeline/base.toml's min_conductor $min_conductor is above the base's version $version" >&2
+    exit 1
+  fi
 fi
 # The quoted strings inside the exclude = [ ... ] array.
 excludes=$(printf '%s\n' "$manifest" | awk '
@@ -111,6 +139,9 @@ if [[ -s $tmp/overrides ]]; then
 fi
 
 printf 'version = "%s"\ncommit = "%s"\n' "$version" "$commit" > "$tmp/stage/.conductor/pipeline-base.toml"
+if [[ -n $min_conductor ]]; then
+  printf 'min_conductor = "%s"\n' "$min_conductor" >> "$tmp/stage/.conductor/pipeline-base.toml"
+fi
 
 mkdir -p "$outdir"
 name="conductor-pipeline-base-$version.tar.gz"
