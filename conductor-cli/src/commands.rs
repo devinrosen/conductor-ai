@@ -1317,14 +1317,21 @@ pub enum PipelineCommands {
         #[arg(long, value_name = "SHA", default_value = "")]
         head_sha: String,
         /// Output format
-        #[arg(long, value_enum, default_value_t = ReviewStateFormat::Json)]
-        format: ReviewStateFormat,
+        #[arg(long, value_enum, default_value_t = HookContextFormat::Json)]
+        format: HookContextFormat,
     },
 }
 
-/// The output of `pipeline review-state` and `pipeline hook-context`.
+/// The output of `pipeline review-state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum ReviewStateFormat {
+    /// One line of JSON, the step's FLOW_OUTPUT
+    Json,
+}
+
+/// The output of `pipeline hook-context`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum HookContextFormat {
     /// One line of JSON, the step's FLOW_OUTPUT
     Json,
 }

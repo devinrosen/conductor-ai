@@ -23,7 +23,10 @@ fn every_recorded_jq_output_is_reproduced_byte_for_byte() {
         let wb = case["warnings_block"].as_bool().expect("warnings_block");
         let want = case["output"].as_str().expect("output");
         let want_exit = case["exit"].as_i64().expect("exit") as i32;
-        let (got, exit, _) = review_state_json(prior, wb);
+        let (got, exit) = match review_state_json(prior, wb) {
+            Ok(json) => (json, 0),
+            Err(failure) => (failure.json, 1),
+        };
         if got != want || exit != want_exit {
             failures.push(format!(
                 "line {} ({name}):\n  want exit {want_exit}: {want}\n  got  exit {exit}: {got}",
@@ -213,17 +216,37 @@ fn a_string_line_is_read_as_a_number() {
 }
 
 #[test]
+fn strip_carry_undoes_every_carry_prefix() {
+    for how in [
+        CARRY_OPEN.to_string(),
+        CARRY_UNCONFIRMED.to_string(),
+        format!("{CARRY_UNCONFIRMED} (cut off)"),
+    ] {
+        let prefixed = format!("{}old message", carry_prefix("abcdef01", &how));
+        assert_eq!(strip_carry(&prefixed), "old message", "how: {how}");
+    }
+    assert_eq!(strip_carry("old message"), "old message");
+}
+
+#[test]
+fn severity_ranks_and_person_rule() {
+    assert!(Severity::Critical.rank() > Severity::Warning.rank());
+    assert_eq!(Severity::parse("critical"), Some(Severity::Critical));
+    assert_eq!(Severity::parse("suggestion"), None);
+    assert!(needs_person(SECURITY_REVIEWER, Severity::Warning));
+    assert!(needs_person("Architecture", Severity::Critical));
+    assert!(!needs_person("Architecture", Severity::Warning));
+}
+
+#[test]
 fn no_reviewer_is_an_error() {
     let e = aggregate(&[entry("detect-file-types", json!({}))], true).unwrap_err();
     assert_eq!(e, NO_REVIEWER);
-    let (out, code, _) = review_state_json("[]", true);
-    assert_eq!(code, 1);
-    assert!(out.contains("\"overall_approved\":false"));
-    let (_, code, msg) = review_state_json("not json", true);
-    assert_eq!(code, 1);
-    assert_eq!(msg.as_deref(), Some(NOT_AN_ARRAY));
-    let (_, code, _) = review_state_json("", true);
-    assert_eq!(code, 1);
+    let failure = review_state_json("[]", true).unwrap_err();
+    assert!(failure.json.contains("\"overall_approved\":false"));
+    let failure = review_state_json("not json", true).unwrap_err();
+    assert_eq!(failure.message, NOT_AN_ARRAY);
+    assert!(review_state_json("", true).is_err());
 }
 
 #[test]
@@ -443,7 +466,7 @@ fn off_diff_dedupes_by_file_and_line_keeping_the_higher_severity() {
     assert!(a.overall_approved);
     assert_eq!(a.off_diff_findings.len(), 1);
     let f = &a.off_diff_findings[0];
-    assert_eq!(f.severity, "critical");
+    assert_eq!(f.severity, Severity::Critical);
     assert_eq!(f.reviewer, "Security");
     assert_eq!(f.labels, vec!["bug", "security"]);
 }

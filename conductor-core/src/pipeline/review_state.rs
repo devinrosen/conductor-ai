@@ -40,8 +40,9 @@ use regex_lite::Regex;
 use serde_json::{Number, Value};
 
 pub use model::{
-    parse_prior_contexts, to_jq_json, Aggregate, AggregateError, CarriedFrom, Finding, Object,
-    OffDiffFinding, PriorContextEntry, ReviewerOutput, UnverifiedFinding,
+    has_marker, needs_person, parse_prior_contexts, to_jq_json, Aggregate, AggregateError,
+    CarriedFrom, Finding, Object, OffDiffFinding, PriorContextEntry, ReviewerOutput, Severity,
+    UnverifiedFinding, SECURITY_REVIEWER,
 };
 pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
@@ -59,16 +60,27 @@ pub const NO_REVIEWER: &str = "no reviewer output was found in prior_contexts";
 /// Two findings this many lines apart or fewer can be one problem.
 const MERGE_WINDOW: f64 = 10.0;
 
+/// The aggregate when it could not be computed: the fail-closed error aggregate as one line
+/// of JSON, and the reason (for stderr). The caller decides the exit status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewStateFailure {
+    pub json: String,
+    pub message: String,
+}
+
 /// The output of `conductor pipeline review-state --format json`: the aggregate as one line
-/// of JSON and exit status 0, or the fail-closed error aggregate and exit status 1 (the
-/// error message is the third value, for stderr).
+/// of JSON, or the fail-closed [`ReviewStateFailure`]. Same shape as `hook_context_json`:
+/// `Ok` is the line to print, `Err` carries what to say about it.
 pub fn review_state_json(
     prior_contexts: &str,
     warnings_block: bool,
-) -> (String, i32, Option<String>) {
+) -> Result<String, ReviewStateFailure> {
     match aggregate_text(prior_contexts, warnings_block) {
-        Ok(agg) => (to_jq_json(&agg), 0, None),
-        Err(msg) => (to_jq_json(&AggregateError::new(&msg)), 1, Some(msg)),
+        Ok(agg) => Ok(to_jq_json(&agg)),
+        Err(message) => Err(ReviewStateFailure {
+            json: to_jq_json(&AggregateError::new(&message)),
+            message,
+        }),
     }
 }
 
@@ -213,8 +225,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             w.f.decision
                 .as_ref()
                 .is_some_and(|d| num(d) <= decision_count)
-                && w.f.reviewer != "Security"
-                && w.f.severity != "critical";
+                && !needs_person(&w.f.reviewer, w.f.severity);
         if decidable {
             decided.push(w.f.clone());
         } else {
@@ -251,7 +262,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
                 if replies.can_answer(
                     &text(a, "answered_by"),
                     &b.f.file,
-                    &b.f.severity,
+                    b.f.severity,
                     &b.f.reviewer,
                 ) =>
             {
@@ -286,11 +297,9 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             &text(p, "reviewer"),
             &text(p, "file"),
             number(p, "line"),
-            if field(p, "severity") == Some(&Value::String("critical".into())) {
-                "critical"
-            } else {
-                "warning"
-            },
+            Severity::from_critical(
+                field(p, "severity") == Some(&Value::String("critical".into())),
+            ),
             text(p, "message"),
         );
         let s = prev_status.iter().copied().find(|o| matches_prev(o, &f));
@@ -312,12 +321,11 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             PrevState::Covered
         } else if status_is("fixed") && file_changed {
             PrevState::Fixed
-        } else if says_answered && replies.can_answer(&who, &f.file, &f.severity, &f.reviewer) {
+        } else if says_answered && replies.can_answer(&who, &f.file, f.severity, &f.reviewer) {
             PrevState::Answered
         } else if status_is("unverified") {
             if file_changed
-                && f.reviewer != "Security"
-                && f.severity != "critical"
+                && !needs_person(&f.reviewer, f.severity)
                 && fresh
                     .iter()
                     .any(|r| r.name == f.reviewer && r.out.is_some())
@@ -358,16 +366,16 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             PrevState::Open | PrevState::Unconfirmed => {
                 let why = one_line_reason(&c.reason);
                 let how = if c.state == PrevState::Open {
-                    "neither fixed nor answered".to_string()
+                    CARRY_OPEN.to_string()
                 } else if why.is_empty() {
-                    "not confirmed fixed".to_string()
+                    CARRY_UNCONFIRMED.to_string()
                 } else {
-                    format!("not confirmed fixed ({why})")
+                    format!("{CARRY_UNCONFIRMED} ({why})")
                 };
                 let mut f = c.f.clone();
                 f.message = format!(
-                    "Still open from the previous review ({}): {how}. {}",
-                    c.carried_from,
+                    "{}{}",
+                    carry_prefix(&c.carried_from, &how),
                     strip_carry(&c.f.message)
                 );
                 f.carried_from = Some(c.carried_from.clone());
@@ -428,7 +436,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
         let mut blocking = Vec::new();
         let mut nonblocking = Vec::new();
         for w in blocking_merged {
-            if w.f.severity == "critical" || w.always_block {
+            if w.f.severity.is_critical() || w.always_block {
                 blocking.push(w.f);
             } else {
                 let mut f = w.f;
@@ -466,7 +474,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
     if !blocking.is_empty() {
         markers.push("has_blocking_findings".to_string());
     }
-    if blocking.iter().any(|f| f.severity == "warning") {
+    if blocking.iter().any(|f| f.severity == Severity::Warning) {
         markers.push("has_warnings".to_string());
     }
     let reviewed_by = revs
@@ -583,23 +591,11 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
     })
 }
 
-/// jq's `(.markers // []) | index(m) != null`: an array holding `m`, or a string containing
-/// it. Any other type made the jq fail.
-fn has_marker(markers: &Value, m: &str) -> Result<bool, String> {
-    match alt(Some(markers)) {
-        None => Ok(false),
-        Some(Value::Array(a)) => Ok(a.iter().any(|x| x.as_str() == Some(m))),
-        Some(Value::String(s)) => Ok(s.contains(m)),
-        Some(Value::Object(o)) if !o.contains_key(m) => Ok(false),
-        Some(_) => Err("a reviewer entry's markers are neither an array nor a string".to_string()),
-    }
-}
-
 /// The blocking findings of one reviewer, including the synthetic ones for unreadable output
 /// and for a reviewer that did not approve but listed no finding.
 fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
     let synthetic = |message: String| Work {
-        f: Finding::new(&v.name, "", Number::from(0), "warning", message),
+        f: Finding::new(&v.name, "", Number::from(0), Severity::Warning, message),
         symbols: BTreeSet::new(),
         always_block: true,
     };
@@ -613,7 +609,10 @@ fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
     for raw in iter_values(alt(Some(&out.findings))) {
         let Some(o) = raw.as_object() else { continue };
         let severity = match field(o, "severity") {
-            Some(Value::String(s)) if s == "critical" || s == "warning" => s.clone(),
+            Some(Value::String(s)) => match Severity::parse(s) {
+                Some(severity) => severity,
+                None => continue,
+            },
             _ => continue,
         };
         let suggestion = field(o, "suggestion");
@@ -639,7 +638,7 @@ fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
             &v.name,
             &text(o, "file"),
             number(o, "line"),
-            &severity,
+            severity,
             message,
         );
         f.decision = decision;
@@ -691,14 +690,6 @@ pub fn code_symbols(suggestion: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn sev_rank(severity: &str) -> u8 {
-    match severity {
-        "critical" => 2,
-        "warning" => 1,
-        _ => 0,
-    }
-}
-
 fn linked(a: &Work, b: &Work) -> bool {
     a.f.file == b.f.file
         && !a.f.file.is_empty()
@@ -733,8 +724,8 @@ fn merge_findings(items: Vec<Work>) -> Vec<Work> {
                 .iter()
                 .min_by_key(|&&i| {
                     (
-                        items[i].f.reviewer != "Security",
-                        std::cmp::Reverse(sev_rank(&items[i].f.severity)),
+                        items[i].f.reviewer != SECURITY_REVIEWER,
+                        std::cmp::Reverse(items[i].f.severity.rank()),
                         i,
                     )
                 })
@@ -750,12 +741,8 @@ fn merge_findings(items: Vec<Work>) -> Vec<Work> {
                 .filter(|r| *r != items[lead].f.reviewer)
                 .collect();
             let mut w = items[lead].clone();
-            w.f.severity = if g.iter().any(|&i| items[i].f.severity == "critical") {
-                "critical"
-            } else {
-                "warning"
-            }
-            .to_string();
+            w.f.severity =
+                Severity::from_critical(g.iter().any(|&i| items[i].f.severity.is_critical()));
             for o in &others {
                 w.f.message += &format!(
                     " Also raised by {} at {}:{}: {}",
@@ -790,7 +777,7 @@ fn off_diff_findings(revs: &[Rev]) -> Vec<OffDiffFinding> {
             all.push(OffDiffFinding {
                 file: text(o, "file"),
                 line: number(o, "line"),
-                severity: if critical { "critical" } else { "warning" }.to_string(),
+                severity: Severity::from_critical(critical),
                 title: text(o, "title"),
                 message: field(o, "body")
                     .or_else(|| field(o, "message"))
@@ -815,7 +802,7 @@ fn off_diff_findings(revs: &[Rev]) -> Vec<OffDiffFinding> {
         let key = (f.file.clone(), num(&f.line));
         if last_key.as_ref() == Some(&key) {
             let kept = out.last_mut().expect("a group has a kept finding");
-            if sev_rank(&f.severity) >= sev_rank(&kept.severity) {
+            if f.severity.rank() >= kept.severity.rank() {
                 *kept = f;
             }
         } else {
@@ -872,8 +859,8 @@ impl Replies<'_> {
                 .any(|r| r.author == who && r.author_type != "Bot" && names_file(r, file))
     }
 
-    fn can_answer(&self, who: &str, file: &str, severity: &str, reviewer: &str) -> bool {
-        if reviewer == "Security" || severity == "critical" {
+    fn can_answer(&self, who: &str, file: &str, severity: Severity, reviewer: &str) -> bool {
+        if needs_person(reviewer, severity) {
             self.person_answer(who, file)
         } else {
             self.trusted_answer(who, file)
@@ -923,14 +910,29 @@ fn same_reviewer(x: &str, display: &str) -> bool {
     x == display || (x.starts_with("review-") && reviewer_info(x).name == display)
 }
 
+/// The start of a carried finding's prefix, and the two reasons it gives. `carry_prefix`
+/// writes the prefix and `strip_carry` reads it back, both from these.
+const CARRY_HEAD: &str = "Still open from the previous review";
+const CARRY_OPEN: &str = "neither fixed nor answered";
+const CARRY_UNCONFIRMED: &str = "not confirmed fixed";
+
+/// The prefix of a carried finding's message: where it came from and why it is still open
+/// (`how` is [`CARRY_OPEN`], or [`CARRY_UNCONFIRMED`] with an optional parenthesised reason).
+fn carry_prefix(carried_from: &str, how: &str) -> String {
+    format!("{CARRY_HEAD} ({carried_from}): {how}. ")
+}
+
 /// A carried message's earlier "Still open from the previous review" prefix, removed so rounds
 /// don't stack them.
 pub fn strip_carry(message: &str) -> String {
     static PREFIX: OnceLock<Regex> = OnceLock::new();
     let re = PREFIX.get_or_init(|| {
-        Regex::new(
-            r"^Still open from the previous review \([^)]*\): (neither fixed nor answered|not confirmed fixed( \([^()]*\))?)\. ",
-        )
+        Regex::new(&format!(
+            r"^{} \([^)]*\): ({}|{}( \([^()]*\))?)\. ",
+            regex_lite::escape(CARRY_HEAD),
+            regex_lite::escape(CARRY_OPEN),
+            regex_lite::escape(CARRY_UNCONFIRMED),
+        ))
         .expect("valid regex")
     });
     re.replace(message, "").into_owned()

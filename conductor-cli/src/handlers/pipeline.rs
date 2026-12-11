@@ -4,7 +4,9 @@ use anyhow::{bail, Context, Result};
 use conductor_core::pipeline::{self, DriftReport};
 use rusqlite::Connection;
 
-use crate::commands::{PipelineCommands, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat};
+use crate::commands::{
+    HookContextFormat, PipelineCommands, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
+};
 
 /// Run a `pipeline` subcommand and return the process exit code.
 pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
@@ -737,12 +739,17 @@ pub fn handle_review_state(
 ) -> Result<i32> {
     let ReviewStateFormat::Json = format;
     let prior = read_prior_contexts(input)?;
-    let (out, code, err) = pipeline::review_state_json(&prior, warnings_block);
-    if let Some(err) = err {
-        eprintln!("ERROR: {err}");
+    match pipeline::review_state_json(&prior, warnings_block) {
+        Ok(out) => {
+            println!("{out}");
+            Ok(0)
+        }
+        Err(failure) => {
+            eprintln!("ERROR: {}", failure.message);
+            println!("{}", failure.json);
+            Ok(1)
+        }
     }
-    println!("{out}");
-    Ok(code)
 }
 
 /// Print the hook caller values (#3707). Always exit 0: a value that can't be read empties
@@ -750,9 +757,9 @@ pub fn handle_review_state(
 pub fn handle_hook_context(
     input: Option<&Path>,
     inputs: pipeline::HookInputs,
-    format: ReviewStateFormat,
+    format: HookContextFormat,
 ) -> Result<i32> {
-    let ReviewStateFormat::Json = format;
+    let HookContextFormat::Json = format;
     let prior = read_prior_contexts(input)?;
     let out = match pipeline::hook_context_json(&prior, &inputs) {
         Ok(out) => out,

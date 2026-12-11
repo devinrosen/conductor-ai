@@ -50,7 +50,9 @@ pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
-pub use review_state::{aggregate_text, review_state_json, Aggregate, AggregateError};
+pub use review_state::{
+    aggregate_text, review_state_json, Aggregate, AggregateError, ReviewStateFailure,
+};
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
     load_verify_config, parse_verify_config, VerifyConfig, VerifyConfigError, VERIFY_CONFIG_PATH,

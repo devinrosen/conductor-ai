@@ -75,14 +75,72 @@ impl PriorContextEntry {
     /// or an object as it is.
     pub fn structured_object(&self) -> Option<Object> {
         match &self.structured_output {
-            Value::String(s) => match serde_json::from_str::<Value>(s) {
-                Ok(Value::Object(o)) => Some(o),
-                _ => None,
-            },
             Value::Object(o) => Some(o.clone()),
+            other => string_json_obj(other),
+        }
+    }
+}
+
+/// jq's `(.markers // []) | index(m) != null`: an array holding `m`, or a string containing
+/// it. Any other type made the jq fail. The one reading of a markers value, for the
+/// aggregator and hook-context.
+pub fn has_marker(markers: &Value, m: &str) -> Result<bool, String> {
+    match alt(Some(markers)) {
+        None => Ok(false),
+        Some(Value::Array(a)) => Ok(a.iter().any(|x| x.as_str() == Some(m))),
+        Some(Value::String(s)) => Ok(s.contains(m)),
+        Some(Value::Object(o)) if !o.contains_key(m) => Ok(false),
+        Some(_) => Err("a reviewer entry's markers are neither an array nor a string".to_string()),
+    }
+}
+
+/// A finding's severity. Anything a reviewer writes that is neither is dropped on input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Critical,
+    Warning,
+}
+
+impl Severity {
+    pub fn is_critical(self) -> bool {
+        self == Severity::Critical
+    }
+
+    /// Critical is the higher one.
+    pub fn rank(self) -> u8 {
+        match self {
+            Severity::Critical => 2,
+            Severity::Warning => 1,
+        }
+    }
+
+    /// `critical` for true, else `warning`.
+    pub fn from_critical(critical: bool) -> Self {
+        if critical {
+            Severity::Critical
+        } else {
+            Severity::Warning
+        }
+    }
+
+    /// `critical` and `warning` read; anything else is `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "critical" => Some(Severity::Critical),
+            "warning" => Some(Severity::Warning),
             _ => None,
         }
     }
+}
+
+/// The reviewer whose findings only a person can set aside.
+pub const SECURITY_REVIEWER: &str = "Security";
+
+/// Whether a finding of this reviewer and severity can be set aside only by a person's
+/// reply, and never by a plan decision: Security's and critical ones.
+pub fn needs_person(reviewer: &str, severity: Severity) -> bool {
+    reviewer == SECURITY_REVIEWER || severity.is_critical()
 }
 
 fn string_json_obj(v: &Value) -> Option<Object> {
@@ -238,7 +296,7 @@ pub struct Finding {
     pub reviewer: String,
     pub file: String,
     pub line: Number,
-    pub severity: String,
+    pub severity: Severity,
     /// The plan decision the finding disputes (decided findings only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<Number>,
@@ -259,12 +317,18 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn new(reviewer: &str, file: &str, line: Number, severity: &str, message: String) -> Self {
+    pub fn new(
+        reviewer: &str,
+        file: &str,
+        line: Number,
+        severity: Severity,
+        message: String,
+    ) -> Self {
         Self {
             reviewer: reviewer.to_string(),
             file: file.to_string(),
             line,
-            severity: severity.to_string(),
+            severity,
             decision: None,
             message,
             carried_from: None,
@@ -283,7 +347,7 @@ pub struct UnverifiedFinding {
     pub reviewer: String,
     pub file: String,
     pub line: Number,
-    pub severity: String,
+    pub severity: Severity,
     pub carried_from: String,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,7 +360,7 @@ pub struct UnverifiedFinding {
 pub struct OffDiffFinding {
     pub file: String,
     pub line: Number,
-    pub severity: String,
+    pub severity: Severity,
     pub title: String,
     pub message: String,
     pub reviewer: String,
@@ -360,7 +424,7 @@ impl AggregateError {
                 "Aggregator",
                 "",
                 Number::from(0),
-                "warning",
+                Severity::Warning,
                 format!("The review could not be aggregated: {msg}"),
             )],
             answered_findings: Vec::new(),

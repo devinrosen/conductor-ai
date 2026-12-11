@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::review_state::model::{
-    alt, iter_values, parse_prior_contexts, to_jq_json, tonumber, tostring, Object,
+    alt, has_marker, iter_values, parse_prior_contexts, to_jq_json, tonumber, tostring, Object,
     PriorContextEntry,
 };
 
@@ -228,10 +228,15 @@ pub fn hook_context(entries: &[Value], inputs: &HookInputs) -> Result<HookContex
     let push = objs.iter().rev().find(|(_, e)| e.is_step("push-and-pr"));
     let hook_pr_created = match push {
         None => "",
-        Some((_, e)) => match &e.markers {
-            Value::Array(a) if a.iter().any(|m| m.as_str() == Some("pr_created")) => "true",
-            _ => "false",
-        },
+        Some((_, e)) => {
+            // A markers value that isn't an array or a string reads as "no marker", as the
+            // jq it replaced did.
+            if has_marker(&e.markers, "pr_created").unwrap_or(false) {
+                "true"
+            } else {
+                "false"
+            }
+        }
     }
     .to_string();
 

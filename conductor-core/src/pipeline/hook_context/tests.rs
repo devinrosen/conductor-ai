@@ -226,10 +226,11 @@ fn pr_created_follows_the_last_push_and_pr() {
         "true"
     );
     assert_eq!(run(vec![push(json!([]))]).hook_pr_created, "false");
-    assert_eq!(
-        run(vec![push(json!("pr_created"))]).hook_pr_created,
-        "false"
-    );
+    // The one markers reading (`has_marker`, shared with the aggregator) also takes the
+    // string form; the engine only writes arrays, so no real run differs from the old jq.
+    assert_eq!(run(vec![push(json!("pr_created"))]).hook_pr_created, "true");
+    // A markers value of any other type reads as no marker.
+    assert_eq!(run(vec![push(json!(5))]).hook_pr_created, "false");
     assert_eq!(
         run(vec![push(json!(["pr_created"])), push(json!([]))]).hook_pr_created,
         "false"
