@@ -1376,23 +1376,15 @@ pub fn run_bump(
     }
 
     let wt_name = format!("chore-pipeline-base-{}", opts.version.replace('.', "-"));
-    let manager = crate::worktree::WorktreeManager::new(conn, config);
-    let wt = match manager.get_by_slug(&repo.id, &wt_name) {
-        Ok(existing) if existing.is_active() => existing,
-        _ => {
-            manager
-                .create(
-                    repo_slug,
-                    &wt_name,
-                    crate::worktree::WorktreeCreateOptions {
-                        from_branch: Some(base_branch.clone()),
-                        ticket_id: opts.ticket.clone(),
-                        ..Default::default()
-                    },
-                )?
-                .0
-        }
-    };
+    let (wt, _) = ensure_worktree(
+        conn,
+        config,
+        repo_slug,
+        &repo.id,
+        &wt_name,
+        &base_branch,
+        opts.ticket.clone(),
+    )?;
     bump_in_worktree(
         &WorktreeBump {
             repo: repo_slug,
@@ -1431,6 +1423,32 @@ pub fn resolve_smoke_ticket(
 pub fn is_base_repo(remote_url: &str) -> bool {
     crate::github::parse_github_remote(remote_url)
         .is_some_and(|(owner, repo)| owner == BASE_OWNER && repo == BASE_REPO)
+}
+
+/// The active worktree `wt_name` of a repo, created from `from_branch` when it doesn't
+/// exist or isn't active. The warnings are the create's (empty for a reused worktree).
+pub(crate) fn ensure_worktree(
+    conn: &Connection,
+    config: &Config,
+    repo_slug: &str,
+    repo_id: &str,
+    wt_name: &str,
+    from_branch: &str,
+    ticket_id: Option<String>,
+) -> Result<(crate::worktree::Worktree, Vec<String>)> {
+    let manager = crate::worktree::WorktreeManager::new(conn, config);
+    match manager.get_by_slug(repo_id, wt_name) {
+        Ok(existing) if existing.is_active() => Ok((existing, Vec::new())),
+        _ => manager.create(
+            repo_slug,
+            wt_name,
+            crate::worktree::WorktreeCreateOptions {
+                from_branch: Some(from_branch.to_string()),
+                ticket_id,
+                ..Default::default()
+            },
+        ),
+    }
 }
 
 /// The base version `base_branch` of a registered repo pins, read as `pipeline bump` reads

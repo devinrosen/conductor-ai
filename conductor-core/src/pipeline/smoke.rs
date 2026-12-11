@@ -6,13 +6,13 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::bump::{pin_on_branch, resolve_smoke_ticket, NO_TICKETS_NOTE};
+use super::bump::{ensure_worktree, pin_on_branch, resolve_smoke_ticket, NO_TICKETS_NOTE};
 use super::{is_base_repo, CheckResults, CheckStatus, SmokeOutcome, SmokeTicket, ValidateOutcome};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::repo::Repo;
 use crate::tickets::TicketSyncer;
-use crate::worktree::{WorktreeCreateOptions, WorktreeManager};
+use crate::worktree::WorktreeManager;
 
 /// One repo's downstream smoke against an unreleased base (`pipeline smoke`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -121,7 +121,6 @@ pub fn smoke_worktree_name(commit: &str, version: &str) -> String {
 }
 
 /// One repo of `pipeline smoke`. Never fails: every problem lands in the result.
-/// One repo of `pipeline smoke`. Never fails: every problem lands in the result.
 #[allow(clippy::too_many_arguments)]
 pub fn smoke_one_repo(
     conn: &Connection,
@@ -163,26 +162,15 @@ pub fn smoke_one_repo(
         }
     }
 
-    let manager = WorktreeManager::new(conn, config);
-    let wt = match manager.get_by_slug(&repo.id, wt_name) {
-        Ok(existing) if existing.is_active() => existing,
-        _ => match manager.create(
-            &repo.slug,
-            wt_name,
-            WorktreeCreateOptions {
-                from_branch: Some(branch.clone()),
-                ..Default::default()
-            },
-        ) {
-            Ok((wt, warnings)) => {
-                out.warnings.extend(warnings);
-                wt
-            }
-            Err(e) => {
-                out.error = Some(format!("could not create worktree {wt_name}: {e}"));
-                return out;
-            }
-        },
+    let wt = match ensure_worktree(conn, config, &repo.slug, &repo.id, wt_name, branch, None) {
+        Ok((wt, warnings)) => {
+            out.warnings.extend(warnings);
+            wt
+        }
+        Err(e) => {
+            out.error = Some(format!("could not create worktree {wt_name}: {e}"));
+            return out;
+        }
     };
     out.worktree = Some(wt.path.clone());
 
@@ -205,7 +193,7 @@ pub fn smoke_one_repo(
     }
 
     if !keep_worktree {
-        if let Err(e) = manager.delete_by_id(&wt.id) {
+        if let Err(e) = WorktreeManager::new(conn, config).delete_by_id(&wt.id) {
             out.warnings
                 .push(format!("could not delete worktree {}: {e}", wt.path));
         } else {
@@ -356,5 +344,112 @@ mod tests {
             assert!(repo.get(key).is_some(), "missing {key}: {repo}");
         }
         assert_eq!(repo["smokes"][0]["run_id"], "run-review-pr");
+    }
+
+    /// A registered repo whose checkout is a git repo pinning `pin` (or none), with an
+    /// active worktree row named `wt_name` so the smoke reuses it and creates nothing.
+    fn smoke_fixture(pin: Option<&str>, wt_name: &str) -> (tempfile::TempDir, Connection, Repo) {
+        use crate::test_helpers::{git_fixture, insert_test_repo, insert_test_worktree};
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git_fixture(&checkout, &["init", "-q", "-b", "main"]);
+        crate::test_helpers::write_fixture(&checkout, "README", "x\n");
+        if let Some(p) = pin {
+            crate::test_helpers::write_fixture(
+                &checkout,
+                ".conductor/pipeline.toml",
+                format!("base = \"{p}\"\n"),
+            );
+        }
+        git_fixture(&checkout, &["add", "-A"]);
+        git_fixture(&checkout, &["commit", "-q", "-m", "init"]);
+        let wt = root.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let conn = crate::test_helpers::create_test_conn();
+        insert_test_repo(&conn, "r1", "alpha", &checkout.display().to_string());
+        insert_test_worktree(&conn, "w1", "r1", wt_name, &wt.display().to_string());
+        let repo = crate::repo::RepoManager::new(&conn, &Config::default())
+            .get_by_slug("alpha")
+            .unwrap();
+        (root, conn, repo)
+    }
+
+    fn run_smoke_one(
+        conn: &Connection,
+        repo: &Repo,
+        checker: &dyn Fn(&Path, Option<&str>) -> Result<CheckResults>,
+    ) -> RepoSmoke {
+        smoke_one_repo(
+            conn,
+            &Config::default(),
+            repo,
+            "chore-base-smoke-test",
+            None,
+            true,
+            checker,
+        )
+    }
+
+    fn checks(passed: bool, smoke_status: CheckStatus) -> CheckResults {
+        CheckResults {
+            validate: ValidateOutcome {
+                passed,
+                detail: "detail".into(),
+            },
+            smokes: vec![smoke("review-pr", smoke_status)],
+        }
+    }
+
+    #[test]
+    fn smoke_one_repo_skips_a_repo_with_no_pin_without_running_checks() {
+        let (_root, conn, repo) = smoke_fixture(None, "chore-base-smoke-test");
+        let called = std::cell::Cell::new(false);
+        let checker = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            called.set(true);
+            Err(ConductorError::InvalidInput("unreachable".into()))
+        };
+        let out = run_smoke_one(&conn, &repo, &checker);
+        assert!(!called.get(), "the checker must not run");
+        assert!(out
+            .skipped_reason
+            .unwrap()
+            .contains("no pipeline base pinned"));
+        assert!(out.error.is_none() && out.pin.is_none());
+    }
+
+    #[test]
+    fn smoke_one_repo_fails_on_a_failed_check() {
+        let (_root, conn, repo) = smoke_fixture(Some("0.27.6"), "chore-base-smoke-test");
+        let failed_smoke = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            Ok(checks(true, CheckStatus::Fail))
+        };
+        let out = run_smoke_one(&conn, &repo, &failed_smoke);
+        assert_eq!(out.pin.as_deref(), Some("0.27.6"));
+        assert!(out.worktree.is_some(), "kept worktree is reported");
+        assert!(out.failed());
+
+        let failed_validate = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            Ok(checks(false, CheckStatus::Pass))
+        };
+        assert!(run_smoke_one(&conn, &repo, &failed_validate).failed());
+
+        let passing = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            Ok(checks(true, CheckStatus::Pass))
+        };
+        assert!(!run_smoke_one(&conn, &repo, &passing).failed());
+    }
+
+    #[test]
+    fn smoke_one_repo_records_a_checker_error() {
+        let (_root, conn, repo) = smoke_fixture(Some("0.27.6"), "chore-base-smoke-test");
+        let checker = |_: &Path, _: Option<&str>| -> Result<CheckResults> {
+            Err(ConductorError::InvalidInput("no conductor binary".into()))
+        };
+        let out = run_smoke_one(&conn, &repo, &checker);
+        let err = out.error.clone().unwrap();
+        assert!(err.contains("the checks could not run"), "{err}");
+        assert!(err.contains("no conductor binary"), "{err}");
+        assert!(out.failed());
     }
 }
