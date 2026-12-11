@@ -193,8 +193,8 @@ fn a_changed_workflow_smokes_it_and_its_callers() {
 
 #[test]
 fn a_changed_template_smokes_its_workflow_and_callers() {
-    let cfg = cfg_templates("conductor-core/templates");
-    let p = plan(&["conductor-core/templates/child.wft"], &cfg);
+    let templates_cfg = cfg_templates("conductor-core/templates");
+    let p = plan(&["conductor-core/templates/child.wft"], &templates_cfg);
     assert!(p.validate && p.smoke);
     assert_eq!(
         lines(&p.smokes),
@@ -205,7 +205,7 @@ fn a_changed_template_smokes_its_workflow_and_callers() {
         ]
     );
     // A template with no workflow of its name is skipped by name.
-    let p = plan(&["conductor-core/templates/orphan.wft"], &cfg);
+    let p = plan(&["conductor-core/templates/orphan.wft"], &templates_cfg);
     assert!(p.smoke && p.smokes.is_empty());
     assert_eq!(
         p.smoke_skips,

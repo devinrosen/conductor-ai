@@ -3088,9 +3088,7 @@ fn pipeline_verify_plan_prints_the_plan_from_paths() {
     let out = conductor_cmd(home.path())
         .current_dir(repo.path())
         .args(["pipeline", "verify-plan", "--paths", "-"])
-        .write_stdin("cli/src/main.rs\n.conductor/workflows/child.wf\nREADME.md\n")
-        .output()
-        .unwrap();
+        .spawn_with_stdin("cli/src/main.rs\n.conductor/workflows/child.wf\nREADME.md\n");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     // No cargo metadata: each configured crate's dir is its name, with a warning.
@@ -3120,9 +3118,7 @@ fn pipeline_verify_plan_prints_the_plan_from_paths() {
     let out = conductor_cmd(home.path())
         .current_dir(repo.path())
         .args(["pipeline", "verify-plan", "--paths", "-", "--smokes-only"])
-        .write_stdin("tpl/child.wft\ntpl/orphan.wft\n")
-        .output()
-        .unwrap();
+        .spawn_with_stdin("tpl/child.wft\ntpl/orphan.wft\n");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["smokes"][0]["workflow"], "child");
@@ -3130,6 +3126,30 @@ fn pipeline_verify_plan_prints_the_plan_from_paths() {
     assert_eq!(v["smoke_skips"][0]["workflow"], "template orphan");
     assert!(out.stderr.is_empty(), "{out:?}");
     assert!(!home.path().join("conductor.db").exists());
+}
+
+/// Run a command with `input` on its stdin and collect its output.
+trait SpawnWithStdin {
+    fn spawn_with_stdin(&mut self, input: &str) -> std::process::Output;
+}
+
+impl SpawnWithStdin for std::process::Command {
+    fn spawn_with_stdin(&mut self, input: &str) -> std::process::Output {
+        use std::io::Write;
+        let mut child = self
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
 }
 
 #[test]
@@ -3164,7 +3184,7 @@ fn pipeline_verify_plan_unknown_diff_and_config_errors() {
     conductor_cmd(home.path())
         .current_dir(repo.path())
         .args(["pipeline", "verify-plan", "--paths", "-"])
-        .write_stdin("")
+        .spawn_with_stdin("")
         .assert()
         .code(1)
         .stdout("")
