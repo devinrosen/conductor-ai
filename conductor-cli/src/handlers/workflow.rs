@@ -351,10 +351,29 @@ fn validate(command: WorkflowCommands, conn: Option<&Connection>, config: &Confi
         dry_run,
         inputs,
         json,
+        base_dir: _,
     } = command
     else {
         unreachable!("validate is only called with WorkflowCommands::Validate");
     };
+    // `--base-dir` was applied to the environment at startup (`apply_base_dir_flag`); say
+    // which unreleased base is in use, on stderr when stdout carries JSON.
+    if let Some(dir) = conductor_core::pipeline::base_dir_override() {
+        let line = match conductor_core::pipeline::local_base(&dir) {
+            Ok(b) => format!(
+                "using unreleased pipeline base {} ({}) from {}",
+                b.version,
+                b.commit.chars().take(12).collect::<String>(),
+                dir.display()
+            ),
+            Err(e) => anyhow::bail!("{e}"),
+        };
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
     if !all && name.is_none() && !templates {
         anyhow::bail!(
             "either <NAME>, --all or --templates must be provided. \
@@ -699,6 +718,29 @@ fn print_model_override_warnings(
 /// `Conductor::open()` so a branch build never migrates the real database or
 /// runs workflow maintenance (#3470). The database is opened read-only, only
 /// when it exists and its schema isn't newer than this binary's.
+/// Apply `workflow validate --base-dir <DIR>`: canonicalize the directory and export it as
+/// `CONDUCTOR_PIPELINE_BASE_DIR`, so this process's base resolution, its smoke runs and every
+/// subprocess and script step use the unreleased base. Called from `main` right after
+/// parsing, before any thread starts. A no-op for every other command.
+pub fn apply_base_dir_flag(command: &crate::commands::Commands) -> Result<()> {
+    let crate::commands::Commands::Workflow {
+        command:
+            WorkflowCommands::Validate {
+                base_dir: Some(dir),
+                ..
+            },
+    } = command
+    else {
+        return Ok(());
+    };
+    let canonical = std::fs::canonicalize(dir)
+        .with_context(|| format!("--base-dir {}: no such directory", dir.display()))?;
+    // Fails early with a clear message when it isn't an unpacked base.
+    conductor_core::pipeline::local_base(&canonical)?;
+    std::env::set_var(conductor_core::pipeline::BASE_DIR_ENV, &canonical);
+    Ok(())
+}
+
 pub fn handle_static_validate(command: WorkflowCommands) -> Result<()> {
     let config = conductor_core::config::load_config()?;
     let db_path = conductor_core::config::db_path();
