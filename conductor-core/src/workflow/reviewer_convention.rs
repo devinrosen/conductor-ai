@@ -1,6 +1,7 @@
 //! Reviewer naming convention for `review-pr`, `hook-reviewers` and `hook-before-review` (#3565).
 //!
-//! `.conductor/scripts/aggregate-reviews.sh` finds reviewers by step name: every
+//! `.conductor/scripts/aggregate-reviews.sh` (through `conductor pipeline review-state`,
+//! #3707) finds reviewers by step name: every
 //! `review-*` step except `review-reply-check` and `review-aggregator`, plus
 //! `validate-workflows`. A reviewer under any other name is never read, so its
 //! findings are dropped. A call's step name is always its agent's name (`as`
@@ -17,8 +18,9 @@ use super::batch_validate::BatchValidationWarning;
 pub(crate) const REVIEWER_WORKFLOWS: &[&str] =
     &["review-pr", "hook-reviewers", "hook-before-review"];
 
-/// `review-*` step names the aggregator does not treat as reviewers. Mirrors
-/// `is_reviewer_step` in `.conductor/scripts/lib-reviewers.sh`; change both together.
+/// `review-*` step names the aggregator does not treat as reviewers. Used by
+/// `pipeline::review_state::reviewers::is_reviewer_step` and mirrored in `is_reviewer_step` in
+/// `.conductor/scripts/lib-reviewers.sh`; change both together.
 pub(crate) const NON_REVIEWER_REVIEW_STEPS: &[&str] = &["review-reply-check", "review-aggregator"];
 
 const REVIEW_FINDINGS_SCHEMA: &str = "review-findings";

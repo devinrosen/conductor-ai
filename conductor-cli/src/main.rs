@@ -56,8 +56,8 @@ fn main() -> Result<()> {
     }
 
     // `pipeline drift` needs no database unless `--repo` names a slug, and `pipeline
-    // verify-config` and `pipeline verify-plan` never do (the pipeline scripts call them on
-    // every vc_load and every verify): dispatch
+    // verify-config`, `verify-plan`, `review-state` and `hook-context` never do (the pipeline
+    // scripts call them on every vc_load, every verify, review and hook call): dispatch
     // before `Conductor::open()` so they run in CI and never migrate the real database.
     // `pipeline bump` and `pipeline smoke` create worktrees, so they take the normal path below.
     if matches!(

@@ -1273,6 +1273,60 @@ pub enum PipelineCommands {
         #[arg(long, value_enum, default_value_t = VerifyPlanFormat::Json)]
         format: VerifyPlanFormat,
     },
+    /// Aggregate the review swarm's outputs and print the review-aggregator result as one
+    /// line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT.
+    ///
+    /// Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the
+    /// PRIOR_CONTEXTS environment variable. The rules are conductor-core's
+    /// `pipeline::review_state`. Reads no database and no conductor config.
+    ///
+    /// Exit status: 0, or 1 with the fail-closed aggregate (never an approval) when the prior
+    /// contexts aren't a JSON array or hold no reviewer output; the reason goes to stderr.
+    ReviewState {
+        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+        #[arg(long, value_name = "FILE")]
+        input: Option<std::path::PathBuf>,
+        /// Whether warning findings block (`[review] warnings_block`, which the script reads)
+        #[arg(long, value_name = "BOOL", default_value_t = true, action = clap::ArgAction::Set)]
+        warnings_block: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ReviewStateFormat::Json)]
+        format: ReviewStateFormat,
+    },
+    /// Print the caller values a non-review hook receives as one line of JSON (#3707), as
+    /// hook-context.sh's FLOW_OUTPUT.
+    ///
+    /// Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the
+    /// PRIOR_CONTEXTS environment variable; anything but a JSON array counts as `[]`. The PR
+    /// number, URL and head SHA are passed in (the script resolves them with gh and git). Reads
+    /// no database and no conductor config.
+    ///
+    /// Exit status: 0. When a value can't be read, every hook_* value is empty and the reason
+    /// goes to stderr.
+    HookContext {
+        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+        #[arg(long, value_name = "FILE")]
+        input: Option<std::path::PathBuf>,
+        /// The PR number ("" when unknown)
+        #[arg(long, value_name = "N", default_value = "")]
+        pr_number: String,
+        /// The PR URL ("" when unknown)
+        #[arg(long, value_name = "URL", default_value = "")]
+        pr_url: String,
+        /// The head commit SHA ("" when unknown)
+        #[arg(long, value_name = "SHA", default_value = "")]
+        head_sha: String,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ReviewStateFormat::Json)]
+        format: ReviewStateFormat,
+    },
+}
+
+/// The output of `pipeline review-state` and `pipeline hook-context`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReviewStateFormat {
+    /// One line of JSON, the step's FLOW_OUTPUT
+    Json,
 }
 
 /// The output of `pipeline verify-plan`.

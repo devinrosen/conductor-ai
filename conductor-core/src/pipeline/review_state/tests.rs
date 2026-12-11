@@ -1,0 +1,639 @@
+//! The aggregate's decisions (#3707). The golden cases are every aggregate-reviews.sh fixture
+//! case of `.conductor/tests/test-aggregate-reviews.sh` as of #3706, with the exact output the
+//! jq version printed: each must come out byte for byte the same.
+
+use serde_json::{json, Value};
+
+use super::*;
+
+const GOLDEN: &str = include_str!("testdata/aggregate_golden.jsonl");
+
+#[test]
+fn every_recorded_jq_output_is_reproduced_byte_for_byte() {
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for (n, line) in GOLDEN.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        count += 1;
+        let case: Value = serde_json::from_str(line).expect("golden line is JSON");
+        let name = case["case"].as_str().unwrap_or("?");
+        let prior = case["prior_contexts"].as_str().unwrap_or("");
+        let wb = case["warnings_block"].as_bool().expect("warnings_block");
+        let want = case["output"].as_str().expect("output");
+        let want_exit = case["exit"].as_i64().expect("exit") as i32;
+        let (got, exit, _) = review_state_json(prior, wb);
+        if got != want || exit != want_exit {
+            failures.push(format!(
+                "line {} ({name}):\n  want exit {want_exit}: {want}\n  got  exit {exit}: {got}",
+                n + 1
+            ));
+        }
+    }
+    assert!(count >= 100, "expected the recorded cases, found {count}");
+    assert!(
+        failures.is_empty(),
+        "{} of {count} golden cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+// --- builders ----------------------------------------------------------------------------
+
+/// A reviewer's entry, with its output as a JSON string in structured_output.
+fn rev(step: &str, approved: bool, findings: Value) -> Value {
+    rev_off(step, approved, findings, json!([]))
+}
+
+fn rev_off(step: &str, approved: bool, findings: Value, off: Value) -> Value {
+    json!({
+        "step": step, "iteration": 0, "context": "",
+        "markers": if approved { json!([]) } else { json!(["has_review_issues"]) },
+        "structured_output": json!({
+            "approved": approved, "findings": findings, "off_diff_findings": off, "summary": "s"
+        }).to_string(),
+    })
+}
+
+fn finding(file: &str, line: i64, severity: &str) -> Value {
+    json!({"file": file, "line": line, "severity": severity, "message": "m"})
+}
+
+fn entry(step: &str, output: Value) -> Value {
+    json!({"step": step, "iteration": 0, "context": "", "markers": [],
+           "structured_output": output.to_string()})
+}
+
+fn agg(entries: Vec<Value>) -> Aggregate {
+    aggregate(&entries, true).expect("aggregates")
+}
+
+fn reply(author: &str, assoc: &str, kind: &str, path: &str, body: &str) -> Value {
+    json!({"author": author, "author_association": assoc, "author_type": kind,
+           "path": path, "body": body, "kind": "comment"})
+}
+
+fn answered(reviewer: &str, file: &str, line: i64, by: &str) -> Value {
+    entry(
+        "review-reply-check",
+        json!({"answered": [{"reviewer": reviewer, "file": file, "line": line,
+                             "answered_by": by, "reply": "r"}], "summary": "s"}),
+    )
+}
+
+fn replies(list: Value) -> Value {
+    entry("fetch-pr-replies", json!({"replies": list}))
+}
+
+// --- verdict and counts -------------------------------------------------------------------
+
+#[test]
+fn all_clear_approves() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        rev("review-security", true, json!([])),
+    ]);
+    assert!(a.overall_approved);
+    assert_eq!(a.markers, vec!["approved"]);
+    assert_eq!(a.reviewed_by, "Architecture, Security");
+    assert_eq!(a.summary, "All reviewers approved.");
+    assert_eq!(a.context, a.summary);
+    assert!(a.blocking_findings.is_empty());
+}
+
+#[test]
+fn a_warning_blocks_with_every_marker() {
+    let a = agg(vec![
+        rev("review-architecture", false, json!([finding("src/a.rs", 10, "warning")])),
+        rev("review-security", true, json!([])),
+    ]);
+    assert!(!a.overall_approved);
+    assert_eq!(
+        a.markers,
+        vec!["has_review_issues", "has_blocking_findings", "has_warnings"]
+    );
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert_eq!(a.summary, "1 blocking finding(s) from Architecture.");
+}
+
+#[test]
+fn a_critical_blocks_without_has_warnings() {
+    let a = agg(vec![rev(
+        "review-architecture",
+        false,
+        json!([finding("src/a.rs", 10, "critical")]),
+    )]);
+    assert_eq!(a.markers, vec!["has_review_issues", "has_blocking_findings"]);
+}
+
+#[test]
+fn a_suggestion_severity_finding_does_not_block() {
+    let a = agg(vec![rev(
+        "review-architecture",
+        true,
+        json!([finding("src/a.rs", 10, "suggestion")]),
+    )]);
+    assert!(a.overall_approved);
+}
+
+#[test]
+fn unparseable_output_blocks() {
+    let a = agg(vec![json!({"step": "review-architecture", "context": "not json",
+                            "markers": [], "structured_output": null})]);
+    assert!(!a.overall_approved);
+    assert!(a.blocking_findings[0].message.contains("no parseable output"));
+}
+
+#[test]
+fn output_without_a_boolean_approved_blocks() {
+    let a = agg(vec![json!({"step": "review-architecture", "context": "", "markers": [],
+        "structured_output": "{\"approved\":\"yes\",\"findings\":[]}"})]);
+    assert!(a.blocking_findings[0].message.contains("no parseable output"));
+}
+
+#[test]
+fn an_object_structured_output_is_not_read_but_the_context_string_is() {
+    let a = agg(vec![json!({"step": "review-architecture", "markers": [],
+        "structured_output": {"approved": true, "findings": []},
+        "context": "{\"approved\":true,\"findings\":[]}"})]);
+    assert!(a.overall_approved);
+    let a = agg(vec![json!({"step": "review-architecture", "markers": [], "context": "",
+        "structured_output": {"approved": true, "findings": []}})]);
+    assert!(!a.overall_approved);
+}
+
+#[test]
+fn not_approving_with_no_finding_blocks() {
+    let a = agg(vec![rev("review-architecture", false, json!([]))]);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        "The Architecture reviewer did not approve but listed no finding: s"
+    );
+}
+
+#[test]
+fn a_suggestion_is_appended_to_the_message() {
+    let mut f = finding("src/a.rs", 3, "warning");
+    f["suggestion"] = json!("use foo_bar");
+    let a = agg(vec![rev("review-architecture", false, json!([f]))]);
+    assert_eq!(a.blocking_findings[0].message, "m Suggested fix: use foo_bar");
+}
+
+#[test]
+fn a_string_line_is_read_as_a_number() {
+    let a = agg(vec![rev(
+        "review-architecture",
+        false,
+        json!([{"file": "a.rs", "line": "12", "severity": "warning", "message": "m"}]),
+    )]);
+    assert_eq!(a.blocking_findings[0].line, serde_json::Number::from(12));
+    assert!(serde_json::to_string(&a).unwrap().contains("\"line\":12,"));
+}
+
+#[test]
+fn no_reviewer_is_an_error() {
+    let e = aggregate(&[entry("detect-file-types", json!({}))], true).unwrap_err();
+    assert_eq!(e, NO_REVIEWER);
+    let (out, code, _) = review_state_json("[]", true);
+    assert_eq!(code, 1);
+    assert!(out.contains("\"overall_approved\":false"));
+    let (_, code, msg) = review_state_json("not json", true);
+    assert_eq!(code, 1);
+    assert_eq!(msg.as_deref(), Some(NOT_AN_ARRAY));
+    let (_, code, _) = review_state_json("", true);
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn a_non_object_entry_is_an_error() {
+    assert!(aggregate(&[json!(1), rev("review-security", true, json!([]))], true).is_err());
+    // null entries are skipped.
+    assert!(aggregate(&[json!(null), rev("review-security", true, json!([]))], true).is_ok());
+}
+
+// --- answered -----------------------------------------------------------------------------
+
+fn blocked_then_answered(by: &str, reply_list: Value, reviewer: &str, step: &str, sev: &str) -> Aggregate {
+    agg(vec![
+        rev(step, false, json!([finding("src/db.rs", 10, sev)])),
+        replies(reply_list),
+        answered(reviewer, "src/db.rs", 10, by),
+    ])
+}
+
+#[test]
+fn a_trusted_inline_reply_answers_a_finding() {
+    let a = blocked_then_answered(
+        "owner",
+        json!([reply("owner", "OWNER", "User", "src/db.rs", "fixed")]),
+        "review-architecture",
+        "review-architecture",
+        "warning",
+    );
+    assert!(a.overall_approved);
+    assert_eq!(a.answered_findings.len(), 1);
+    let f = &a.answered_findings[0];
+    assert_eq!(f.answered_by.as_deref(), Some("owner"));
+    assert_eq!(f.answered_by_person, Some(true));
+    assert_eq!(
+        a.summary,
+        "All reviewers approved. 1 finding(s) were already answered on the PR."
+    );
+}
+
+#[test]
+fn an_untrusted_reply_does_not_answer() {
+    let a = blocked_then_answered(
+        "drive-by",
+        json!([reply("drive-by", "CONTRIBUTOR", "User", "src/db.rs", "x")]),
+        "review-architecture",
+        "review-architecture",
+        "warning",
+    );
+    assert!(!a.overall_approved);
+    assert!(a.answered_findings.is_empty());
+}
+
+#[test]
+fn a_bot_answers_a_warning_but_not_a_security_or_critical_finding() {
+    let bot = json!([reply("triage[bot]", "NONE", "Bot", "", "pushback on src/db.rs:10")]);
+    let a = blocked_then_answered("triage[bot]", bot.clone(), "review-architecture", "review-architecture", "warning");
+    assert!(a.overall_approved);
+    assert_eq!(a.answered_findings[0].answered_by_person, Some(false));
+    let a = blocked_then_answered("triage[bot]", bot.clone(), "review-security", "review-security", "warning");
+    assert!(!a.overall_approved);
+    let a = blocked_then_answered("triage[bot]", bot, "review-architecture", "review-architecture", "critical");
+    assert!(!a.overall_approved);
+}
+
+#[test]
+fn a_reply_naming_the_basename_as_a_token_answers() {
+    let a = blocked_then_answered(
+        "owner",
+        json!([reply("owner", "OWNER", "User", "", "see db.rs:10")]),
+        "Architecture",
+        "review-architecture",
+        "warning",
+    );
+    assert!(a.overall_approved);
+    let a = blocked_then_answered(
+        "owner",
+        json!([reply("owner", "OWNER", "User", "", "see mydb.rs:10")]),
+        "Architecture",
+        "review-architecture",
+        "warning",
+    );
+    assert!(!a.overall_approved);
+}
+
+#[test]
+fn names_basename_checks_both_boundaries() {
+    assert!(names_basename("in queries.rs:181", "src/queries.rs"));
+    assert!(names_basename("queries.rs", "src/queries.rs"));
+    assert!(!names_basename("src2/xqueries.rs", "src/queries.rs"));
+    assert!(!names_basename("queries.rsx", "src/queries.rs"));
+    assert!(!names_basename("a/queries.rs", "src/queries.rs"));
+    assert!(names_basename("é queries.rs é", "src/queries.rs"));
+}
+
+// --- decided ------------------------------------------------------------------------------
+
+fn decisions(n: i64) -> Value {
+    entry("fetch-plan-decisions", json!({"decision_count": n}))
+}
+
+fn tagged(sev: &str, decision: Value) -> Value {
+    json!({"file": "a.rs", "line": 4, "severity": sev, "message": "m", "decision": decision})
+}
+
+#[test]
+fn an_in_range_decision_tag_is_decided_not_blocking() {
+    let a = agg(vec![
+        decisions(2),
+        rev("review-architecture", false, json!([tagged("warning", json!(2))])),
+    ]);
+    assert!(a.overall_approved);
+    assert_eq!(a.decided_findings.len(), 1);
+    assert_eq!(a.decided_findings[0].decision, Some(serde_json::Number::from(2)));
+    assert!(to_jq_json(&a.decided_findings[0]).contains("\"severity\":\"warning\",\"decision\":2,\"message\""));
+}
+
+#[test]
+fn security_critical_and_out_of_range_tags_still_block() {
+    let a = agg(vec![decisions(2), rev("review-security", false, json!([tagged("warning", json!(1))]))]);
+    assert!(!a.overall_approved);
+    let a = agg(vec![decisions(2), rev("review-architecture", false, json!([tagged("critical", json!(1))]))]);
+    assert!(!a.overall_approved);
+    let a = agg(vec![decisions(2), rev("review-architecture", false, json!([tagged("warning", json!(3))]))]);
+    assert!(!a.overall_approved);
+    let a = agg(vec![rev("review-architecture", false, json!([tagged("warning", json!(1))]))]);
+    assert!(!a.overall_approved);
+    let a = agg(vec![decisions(2), rev("review-architecture", false, json!([tagged("warning", json!(1.5))]))]);
+    assert!(!a.overall_approved);
+    // A blocking finding never carries its decision tag.
+    assert!(a.blocking_findings[0].decision.is_none());
+}
+
+// --- off-diff ------------------------------------------------------------------------------
+
+#[test]
+fn off_diff_dedupes_by_file_and_line_keeping_the_higher_severity() {
+    let w = json!([{"file": "x.rs", "line": 5, "severity": "warning", "title": "t", "body": "b"}]);
+    let c = json!([{"file": "x.rs", "line": 5, "severity": "critical", "title": "t", "body": "b"}]);
+    let a = agg(vec![
+        rev_off("review-architecture", true, json!([]), w),
+        rev_off("review-security", true, json!([]), c),
+    ]);
+    assert!(a.overall_approved);
+    assert_eq!(a.off_diff_findings.len(), 1);
+    let f = &a.off_diff_findings[0];
+    assert_eq!(f.severity, "critical");
+    assert_eq!(f.reviewer, "Security");
+    assert_eq!(f.labels, vec!["bug", "security"]);
+}
+
+#[test]
+fn off_diff_ties_keep_the_later_finding_and_sort_by_file_then_line() {
+    let one = json!([{"file": "b.rs", "line": 2, "severity": "warning", "title": "1"},
+                     {"file": "a.rs", "line": 9, "severity": "warning", "title": "2"}]);
+    let two = json!([{"file": "b.rs", "line": 2, "severity": "warning", "title": "3"}]);
+    let a = agg(vec![
+        rev_off("review-architecture", true, json!([]), one),
+        rev_off("review-performance", true, json!([]), two),
+    ]);
+    let titles: Vec<&str> = a.off_diff_findings.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(titles, vec!["2", "3"]);
+}
+
+// --- warnings_block -------------------------------------------------------------------------
+
+#[test]
+fn warnings_block_false_lists_warnings_apart_and_approves() {
+    let entries = vec![
+        rev("review-architecture", false, json!([finding("a.rs", 1, "warning")])),
+        rev("review-performance", false, json!([finding("b.rs", 1, "critical")])),
+        rev("review-error-handling", false, json!([])),
+    ];
+    let a = aggregate(&entries, false).unwrap();
+    assert!(!a.overall_approved);
+    let blocking: Vec<&str> = a.blocking_findings.iter().map(|f| f.reviewer.as_str()).collect();
+    assert_eq!(blocking, vec!["Error Handling", "Performance"]);
+    assert_eq!(a.nonblocking_warnings.len(), 1);
+    assert_eq!(a.nonblocking_warnings[0].labels, Some(vec!["refactor".to_string()]));
+    let a = aggregate(&entries[..1], false).unwrap();
+    assert!(a.overall_approved);
+    assert!(a.summary.starts_with("No blocking findings; 1 warning(s) listed as not blocking"));
+}
+
+// --- merge ----------------------------------------------------------------------------------
+
+#[test]
+fn findings_sharing_a_symbol_nearby_merge_with_security_leading() {
+    let mut f1 = finding("src/a.rs", 10, "warning");
+    f1["suggestion"] = json!("rename load_config");
+    let mut f2 = finding("src/a.rs", 14, "warning");
+    f2["suggestion"] = json!("check load_config first");
+    let a = agg(vec![
+        rev("review-architecture", false, json!([f1])),
+        rev("review-security", false, json!([f2])),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    let f = &a.blocking_findings[0];
+    assert_eq!(f.reviewer, "Security");
+    assert_eq!(f.also_raised_by, Some(vec!["Architecture".to_string()]));
+    assert!(f.message.contains(" Also raised by Architecture at src/a.rs:10: m"));
+    assert_eq!(a.summary, "1 blocking finding(s) from Architecture, Security.");
+}
+
+#[test]
+fn far_apart_or_unrelated_findings_stay_separate() {
+    let mut f1 = finding("src/a.rs", 10, "warning");
+    f1["suggestion"] = json!("load_config");
+    let mut f2 = finding("src/a.rs", 40, "warning");
+    f2["suggestion"] = json!("load_config");
+    let a = agg(vec![
+        rev("review-architecture", false, json!([f1])),
+        rev("review-security", false, json!([f2])),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 2);
+}
+
+#[test]
+fn code_symbols_keep_identifiers_and_path_tails() {
+    let s = code_symbols("Call conductor_core::pipeline::verifyPlan and the HashMap, not words");
+    let want: BTreeSet<String> = ["HashMap", "conductor_core::pipeline::verifyPlan", "verifyPlan"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    assert_eq!(s, want);
+}
+
+// --- previous round -------------------------------------------------------------------------
+
+fn prev_round(file_changed: Value, extra: Value) -> Value {
+    let mut p = json!({"reviewer": "Architecture", "file": "src/a.rs", "line": 5,
+                       "severity": "warning", "message": "old", "file_changed": file_changed});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            p.insert(k.clone(), v.clone());
+        }
+    }
+    entry(
+        "fetch-previous-round",
+        json!({"previous_available": "true", "previous_head": "abcdef0123456",
+               "previous_blocking": [p]}),
+    )
+}
+
+fn check(status: &str, reason: &str) -> Value {
+    entry(
+        "review-reply-check",
+        json!({"previous": [{"reviewer": "review-architecture", "file": "src/a.rs", "line": 5,
+                             "status": status, "reason": reason}]}),
+    )
+}
+
+#[test]
+fn an_unanswered_previous_finding_is_carried_as_blocking() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(false), json!({})),
+    ]);
+    assert!(!a.overall_approved);
+    let f = &a.blocking_findings[0];
+    assert_eq!(f.carried_from.as_deref(), Some("abcdef01"));
+    assert_eq!(
+        f.message,
+        "Still open from the previous review (abcdef01): neither fixed nor answered. old"
+    );
+    assert!(a.summary.ends_with(" 1 finding(s) from the previous review are still open."));
+}
+
+#[test]
+fn a_fixed_previous_finding_needs_a_changed_file() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(true), json!({})),
+        check("fixed", ""),
+    ]);
+    assert!(a.overall_approved);
+    assert!(a.summary.contains("1 finding(s) from the previous review were fixed or answered."));
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(null), json!({})),
+        check("fixed", ""),
+    ]);
+    assert!(!a.overall_approved);
+}
+
+#[test]
+fn a_previous_finding_raised_again_is_covered() {
+    let a = agg(vec![
+        rev("review-architecture", false, json!([finding("src/a.rs", 9, "warning")])),
+        prev_round(json!(false), json!({})),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert!(a.blocking_findings[0].carried_from.is_none());
+}
+
+#[test]
+fn unverified_is_listed_only_when_the_reviewer_looked_again() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(json!(true), json!({"last_change": "1234567"})),
+        check("unverified", "diff (cut off)\n here"),
+    ]);
+    assert!(a.overall_approved);
+    let u = &a.unverified_findings[0];
+    assert_eq!(u.reason, "diff [cut off] here");
+    assert_eq!(u.last_change.as_deref(), Some("1234567"));
+    assert_eq!(u.message, "May be fixed in 1234567; not re-raised by Architecture. old");
+
+    // The raising reviewer didn't run: not confirmed, blocking.
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        prev_round(json!(true), json!({})),
+        check("unverified", "cut off"),
+    ]);
+    assert!(!a.overall_approved);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        "Still open from the previous review (abcdef01): not confirmed fixed (cut off). old"
+    );
+}
+
+#[test]
+fn a_carried_prefix_is_replaced_not_stacked() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_round(
+            json!(false),
+            json!({"carried_from": "11112222",
+                   "message": "Still open from the previous review (11112222): neither fixed nor answered. old"}),
+        ),
+    ]);
+    assert_eq!(
+        a.blocking_findings[0].message,
+        "Still open from the previous review (11112222): neither fixed nor answered. old"
+    );
+}
+
+#[test]
+fn one_line_reason_caps_at_200_characters() {
+    let long = "é".repeat(250);
+    let r = one_line_reason(&long);
+    assert_eq!(r.chars().count(), 201);
+    assert!(r.ends_with('…'));
+    assert_eq!(one_line_reason("  a\t(b)  "), "a [b]");
+}
+
+// --- carried reviewers ----------------------------------------------------------------------
+
+#[test]
+fn carried_reviewers_are_approvals_and_a_fresh_one_wins() {
+    let sel = entry(
+        "select-reviewers",
+        json!({"carried_reviewers": ["Security", "Architecture", "Aggregator"],
+               "carried_review_id": "42", "carried_head": "0123456789abcdef"}),
+    );
+    let a = agg(vec![rev("review-architecture", true, json!([])), sel]);
+    assert!(a.overall_approved);
+    assert_eq!(a.reviewed_by, "Architecture, Security");
+    assert_eq!(a.carried_reviewers, vec!["Security"]);
+    assert_eq!(
+        a.carried_from,
+        Some(CarriedFrom {
+            review_id: "42".into(),
+            head: "0123456789abcdef".into()
+        })
+    );
+    assert_eq!(
+        a.summary,
+        "All reviewers approved. 1 reviewer(s) carried from the previous review (01234567)."
+    );
+    let s = to_jq_json(&a);
+    assert!(s.contains("\"summary\":"));
+    assert!(s.ends_with(&format!(
+        "\"carried_from\":{{\"review_id\":\"42\",\"head\":\"0123456789abcdef\"}},\"context\":{}}}",
+        serde_json::to_string(&a.summary).unwrap()
+    )));
+}
+
+// --- reviewer table -------------------------------------------------------------------------
+
+#[test]
+fn reviewer_names_and_steps() {
+    assert!(is_reviewer_step("validate-workflows"));
+    assert!(is_reviewer_step("review-anything"));
+    assert!(!is_reviewer_step("review-reply-check"));
+    assert!(!is_reviewer_step("review-aggregator"));
+    assert_eq!(derived_name("review-db-migrations"), "DB Migrations");
+    assert_eq!(derived_name("review-ux--copy"), "UX Copy");
+    assert_eq!(reviewer_step("Workflow Validation"), "validate-workflows");
+    assert_eq!(reviewer_step(" Hook  Thing "), "review-hook-thing");
+    assert_eq!(reviewer_step("review-reply-check"), "");
+    assert_eq!(reviewer_step("Reply Check"), "");
+    assert_eq!(reviewer_step(""), "");
+}
+
+/// The table in lib-reviewers.sh (still used by disputed-reviewers.sh and select-reviewers.sh)
+/// must match [`REVIEWERS`].
+#[test]
+fn reviewer_table_matches_lib_reviewers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../.conductor/scripts/lib-reviewers.sh");
+    let script = std::fs::read_to_string(&path).expect("lib-reviewers.sh is readable");
+    let row = Regex::new(r#""([a-z-]+)":\s*\{name:\s*"([^"]+)",\s*labels:\s*\[([^\]]*)\]\}"#)
+        .unwrap();
+    let mut shell: Vec<(String, String, Vec<String>)> = row
+        .captures_iter(&script)
+        .map(|c| {
+            let labels = c[3]
+                .split(',')
+                .map(|l| l.trim().trim_matches('"').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            (c[1].to_string(), c[2].to_string(), labels)
+        })
+        .collect();
+    let mut rust: Vec<(String, String, Vec<String>)> = REVIEWERS
+        .iter()
+        .map(|(s, n, l)| {
+            (
+                s.to_string(),
+                n.to_string(),
+                l.iter().map(|x| x.to_string()).collect(),
+            )
+        })
+        .collect();
+    shell.sort();
+    rust.sort();
+    assert_eq!(shell, rust);
+}
+
+#[test]
+fn del_is_escaped_as_jq_does() {
+    assert_eq!(to_jq_json(&"a\u{7f}b"), "\"a\\u007fb\"");
+}

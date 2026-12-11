@@ -9,7 +9,10 @@ version = "0.28.0"
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
 # (pipeline/README.md, #3704). The 0.29.0 release commit sets it to "0.29.0": from then on
-# lib-verify-config.sh reads verify.toml with `conductor pipeline verify-config` (#3705). It
+# lib-verify-config.sh reads verify.toml with `conductor pipeline verify-config` (#3705), and
+# aggregate-reviews.sh and hook-context.sh call `conductor pipeline review-state` and
+# `hook-context` (#3707; an older conductor fails the review closed and passes empty hook
+# values). It
 # stays commented until `version` reaches 0.29.0, since it may not be above `version`.
 # min_conductor = "0.29.0"
 
