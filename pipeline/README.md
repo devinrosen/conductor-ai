@@ -518,8 +518,22 @@ coverage          = true   # the **Scope:** line
   (fetch-previous-round's `previous_blocking`, which review-pr passes to `submit-review` in
   `PRIOR_CONTEXTS`). Each line says **Still open**, **Answered** (the aggregator's
   `answered_findings`, under its trusted-author rules), **Decided at the plan gate**
-  (`decided_findings`), **Fixed** in the commit that changed the finding's line
-  (`git blame --reverse`), or **Resolved**. Without a previous round, the section is left out.
+  (`decided_findings`), **Possibly fixed, not re-raised** (`unverified_findings`, see below),
+  **Fixed** in the commit that changed the finding's line (`git blame --reverse`), or
+  **Resolved**. Without a previous round, the section is left out.
+- **Possibly fixed, not re-raised.** A blocking finding of the previous round that no
+  reviewer raises again is carried over as blocking unless `review-reply-check` says it was
+  fixed or a reply answered it. When the fix is out of its sight (the cited file's diff was cut
+  off, or the code moved into another file), reply-check says `unverified` instead (#3749). The
+  aggregator then lists the finding here, "may be fixed in <sha>; not re-raised", without
+  blocking, when the file changed since the review that raised it, the reviewer that raised it
+  ran again this round (not carried by a disputed-only re-review) and didn't raise it, and it is
+  neither a Security nor a `critical` finding. Otherwise it keeps blocking, worded "not
+  confirmed fixed" instead of "neither fixed nor answered". It isn't carried into the next
+  round. To give reply-check the evidence, `fetch-previous-round.sh` sends each changed
+  finding's file diff (up to 16 KB), `diff_truncated`, the last commit that touched the file, a
+  `git diff --stat` of the PR's other changed files and their diffs (test files first for a Test
+  Coverage finding, added files first otherwise), all within a 60 KB total budget.
 - **Notes on code this PR added.** This one is always on. An incremental round sees only the
   new commits, so a reviewer can report code that an earlier commit of the same PR added as
   off-diff. Such a finding is listed as a note instead of being filed as an issue. One on the

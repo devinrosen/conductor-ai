@@ -22,6 +22,18 @@
 # `previous_available` ("true" when the data was readable). Unreadable data carries nothing
 # over, as before.
 #
+# When the file changed, each finding also gets the evidence a fix outside the excerpt needs
+# (#3749): `diff_truncated` (the cited file's diff, now capped at MAX_DIFF_CHARS, was cut),
+# `last_change` (the short SHA of the last commit since `since_commit` that touched the file),
+# `other_files` (a `git diff --stat` of the PR's other files changed since then, so code moved
+# into another file shows up) and `related_diff` (those files' diffs, test files first for a
+# Test Coverage finding, added files first otherwise). Every diff, stat and related diff counts
+# against one total budget (MAX_TOTAL_EVIDENCE_CHARS, in bytes) so the FLOW_OUTPUT, which later
+# steps receive in the PRIOR_CONTEXTS env var, stays well under exec's per-string limit; past
+# it a finding's diff is cut or left out and marked `diff_truncated`. Findings with the same
+# base commit and file share one copy: a repeat's diff points at the first. Each cap can be
+# overridden with a PREV_ROUND_<NAME> env var (for the fixture tests).
+#
 # Always emits every field, since exported variables persist across loop iterations
 # (iterate-pr calls review-pr in a loop). Never fails the review: on any error the field
 # says the previous round is unavailable.
@@ -37,9 +49,16 @@ source "$(lib_path lib-review-delivery.sh)"
 
 MAX_FINDINGS=30
 MAX_MESSAGE_CHARS=600
-MAX_DIFF_CHARS=4000
+# Byte caps (head -c), overridable for the fixture tests.
+MAX_DIFF_CHARS="${PREV_ROUND_MAX_DIFF_CHARS:-16000}"
+MAX_OTHER_FILES_CHARS="${PREV_ROUND_MAX_OTHER_FILES_CHARS:-3000}"
+MAX_RELATED_DIFF_CHARS="${PREV_ROUND_MAX_RELATED_DIFF_CHARS:-6000}"
+MAX_TOTAL_EVIDENCE_CHARS="${PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS:-60000}"
 MAX_EXCERPT_CHARS=3000
 EXCERPT_RADIUS=30
+for v in MAX_DIFF_CHARS MAX_OTHER_FILES_CHARS MAX_RELATED_DIFF_CHARS MAX_TOTAL_EVIDENCE_CHARS; do
+  [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "WARN: ${v} is not a number; using 0" >&2; printf -v "${v}" '%s' 0; }
+done
 
 emit() {
   # $1 = context, $2 = previous_round text, $3 = previous_head, $4 = needs_check,
@@ -127,9 +146,55 @@ ITEMS=$(echo "${PAYLOAD}" | jq -c '
       severity: (if (.severity // "") == "critical" then "critical" else "warning" end),
       message: ((.message // "") | tostring)}
      + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)]' 2>/dev/null || echo "[]")
+# Scratch files for capping git output by bytes without holding a whole diff in a variable.
+EVID_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prev-round.XXXXXX" 2>/dev/null || true)
+if [ -n "${EVID_DIR}" ]; then trap 'rm -rf "${EVID_DIR}"' EXIT; fi
+
+# cap_file FILE CAP — read FILE's first CAP bytes into CAP_TEXT, with a "[truncated]" trailer
+# when it is longer; CAP_BYTES is the number of bytes shown, CAP_CUT whether it was cut.
+cap_file() {
+  local size
+  size=$(wc -c < "$1" 2>/dev/null | tr -d ' ' || echo 0)
+  [[ "${size}" =~ ^[0-9]+$ ]] || size=0
+  CAP_CUT=false
+  CAP_BYTES="${size}"
+  if [ "${size}" -gt "$2" ]; then CAP_CUT=true; CAP_BYTES="$2"; fi
+  CAP_TEXT=""
+  if [ "${CAP_BYTES}" -gt 0 ]; then CAP_TEXT=$(head -c "${CAP_BYTES}" "$1" || true); fi
+  if [ "${CAP_CUT}" = true ] && [ -n "${CAP_TEXT}" ]; then CAP_TEXT="${CAP_TEXT}"$'\n'"[truncated]"; fi
+}
+min() { if [ "$1" -lt "$2" ]; then echo "$1"; else echo "$2"; fi; }
+
+# A test file: under a tests/ or spec/ directory, or with test or spec in its name.
+TEST_FILE_RE='(^|/)(tests?|specs?|__tests__)/|(test|spec)[^/]*$'
+
+# related_files BASE FILE TESTS_FIRST — the PR's other changed files since BASE, one per line:
+# test files first when TESTS_FIRST is true, added files first otherwise, then the rest.
+related_files() {
+  local all added added_list p first="" rest=""
+  all="${EVID_DIR}/all"
+  added="${EVID_DIR}/added"
+  git diff --name-only -z "$1" "${CUR_HEAD}" -- . ":(exclude,literal)$2" > "${all}" 2>/dev/null || : > "${all}"
+  git diff --name-only -z --diff-filter=A "$1" "${CUR_HEAD}" -- . ":(exclude,literal)$2" > "${added}" 2>/dev/null || : > "${added}"
+  added_list=$'\n'$(tr '\0' '\n' < "${added}")$'\n'
+  while IFS= read -r -d '' p; do
+    if [ "$3" = true ]; then
+      if [[ "${p}" =~ ${TEST_FILE_RE} ]]; then first="${first}${p}"$'\n'; else rest="${rest}${p}"$'\n'; fi
+    else
+      case "${added_list}" in
+        *$'\n'"${p}"$'\n'*) first="${first}${p}"$'\n' ;;
+        *) rest="${rest}${p}"$'\n' ;;
+      esac
+    fi
+  done < "${all}"
+  printf '%s%s' "${first}" "${rest}"
+}
+
 OUT="[]"
 NEEDS=false
 N=0
+BUDGET="${MAX_TOTAL_EVIDENCE_CHARS}"
+SEEN=""  # lines of base<TAB>file<TAB>line<TAB>diff_truncated, for findings that share evidence
 while IFS= read -r item; do
   [ -z "${item}" ] && continue
   file=$(echo "${item}" | jq -r '.file')
@@ -137,6 +202,10 @@ while IFS= read -r item; do
   changed=null
   diff=""
   excerpt=""
+  truncated=""
+  last_change=""
+  other_files=""
+  related_diff=""
   # The base of the comparison is the review that first raised the finding (carried_from,
   # when it resolves locally), not the latest review: a fix that landed before an earlier
   # round must still be seen as a change (#3624). Falls back to the latest review's commit.
@@ -157,9 +226,44 @@ while IFS= read -r item; do
     elif [ "$?" -eq 1 ]; then
       changed=true
       # Past the cap a finding is still carried over, just without a diff.
-      if [ "${N}" -lt "${MAX_FINDINGS}" ]; then
-        diff=$(git diff "${base}" "${CUR_HEAD}" -- "${file}" 2>/dev/null | head -c "${MAX_DIFF_CHARS}" || true)
-        if [ "${#diff}" -ge "${MAX_DIFF_CHARS}" ]; then diff="${diff}"$'\n'"[truncated]"; fi
+      if [ "${N}" -lt "${MAX_FINDINGS}" ] && [ -n "${EVID_DIR}" ]; then
+        last_change=$(git log -1 --format=%h "${base}..${CUR_HEAD}" -- ":(literal)${file}" 2>/dev/null || true)
+        key="${base}"$'\t'"${file}"$'\t'
+        prior=$(awk -F '\t' -v b="${base}" -v f="${file}" '$1 == b && $2 == f { print; exit }' <<< "${SEEN}")
+        if [ -n "${prior}" ]; then
+          # Same base and file as an earlier finding: point at its evidence, outside the budget.
+          diff="(same as the finding at ${file}:$(cut -f3 <<< "${prior}") above, with its other_files and related_diff)"
+          truncated=$(cut -f4 <<< "${prior}")
+        else
+          # The cited file's own diff first, up to its cap or what is left of the budget.
+          git diff "${base}" "${CUR_HEAD}" -- ":(literal)${file}" > "${EVID_DIR}/diff" 2>/dev/null || : > "${EVID_DIR}/diff"
+          cap_file "${EVID_DIR}/diff" "$(min "${MAX_DIFF_CHARS}" "${BUDGET}")"
+          diff="${CAP_TEXT}"
+          truncated="${CAP_CUT}"
+          BUDGET=$((BUDGET - CAP_BYTES))
+          # The PR's other changed files, so a fix that moved code elsewhere is visible.
+          git diff --stat=200,180 "${base}" "${CUR_HEAD}" -- . ":(exclude,literal)${file}" > "${EVID_DIR}/stat" 2>/dev/null || : > "${EVID_DIR}/stat"
+          cap_file "${EVID_DIR}/stat" "$(min "${MAX_OTHER_FILES_CHARS}" "${BUDGET}")"
+          other_files="${CAP_TEXT}"
+          BUDGET=$((BUDGET - CAP_BYTES))
+          # Their diffs: test files first for a Test Coverage finding, added files first otherwise.
+          reviewer=$(echo "${item}" | jq -r '.reviewer')
+          tests_first=false
+          case "${reviewer}" in "Test Coverage" | review-test-coverage) tests_first=true ;; esac
+          rcap=$(min "${MAX_RELATED_DIFF_CHARS}" "${BUDGET}")
+          : > "${EVID_DIR}/related"
+          if [ "${rcap}" -gt 0 ]; then
+            while IFS= read -r rel; do
+              [ -z "${rel}" ] && continue
+              git diff "${base}" "${CUR_HEAD}" -- ":(literal)${rel}" >> "${EVID_DIR}/related" 2>/dev/null || true
+              if [ "$(wc -c < "${EVID_DIR}/related" | tr -d ' ')" -gt "${rcap}" ]; then break; fi
+            done < <(related_files "${base}" "${file}" "${tests_first}")
+          fi
+          cap_file "${EVID_DIR}/related" "${rcap}"
+          related_diff="${CAP_TEXT}"
+          BUDGET=$((BUDGET - CAP_BYTES))
+          SEEN="${SEEN}${key}${line}"$'\t'"${truncated}"$'\n'
+        fi
       fi
     fi
   fi
@@ -177,9 +281,14 @@ while IFS= read -r item; do
   fi
   [ "${changed}" != false ] && NEEDS=true
   OUT=$(jq -cn --argjson out "${OUT}" --argjson item "${item}" --argjson changed "${changed}" --arg diff "${diff}" \
-    --arg since "${base}" --arg excerpt "${excerpt}" \
+    --arg since "${base}" --arg excerpt "${excerpt}" --arg trunc "${truncated}" --arg last "${last_change}" \
+    --arg others "${other_files}" --arg related "${related_diff}" \
     '$out + [$item + {file_changed: $changed} + (if $since != "" then {since_commit: $since} else {} end)
              + (if $diff != "" then {diff: $diff} else {} end)
+             + (if $trunc != "" then {diff_truncated: ($trunc == "true")} else {} end)
+             + (if $last != "" then {last_change: $last} else {} end)
+             + (if $others != "" then {other_files: $others} else {} end)
+             + (if $related != "" then {related_diff: $related} else {} end)
              + (if $excerpt != "" then {head_excerpt: $excerpt} else {} end)]')
   N=$((N + 1))
 done < <(echo "${ITEMS}" | jq -c '.[]')
