@@ -392,7 +392,10 @@ fn an_update_after_a_push_swaps_the_old_smokes_for_the_new() {
     let first = pr_body(&contexts(&[smokes_verify("01FIRST")]), None, Section::Smokes)
         .unwrap()
         .unwrap();
-    let body = replace_smokes_section("## Summary\n\ns\n\nCloses #1", &first);
+    let body = replace_smokes_section(
+        "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nCloses #1",
+        &first,
+    );
     let second = pr_body(&contexts(&[smokes_verify("01SECOND")]), None, Section::Smokes)
         .unwrap()
         .unwrap();

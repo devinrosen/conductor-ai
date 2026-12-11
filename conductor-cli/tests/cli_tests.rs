@@ -3204,7 +3204,14 @@ fn pipeline_commit_message_prints_the_subject_and_body() {
     })
     .to_string();
     let out = conductor_cmd(home.path())
-        .args(["pipeline", "commit-message", "--pr-json", "-", "--pr-number", "7"])
+        .args([
+            "pipeline",
+            "commit-message",
+            "--pr-json",
+            "-",
+            "--pr-number",
+            "7",
+        ])
         .args(["--issues", "1 2"])
         .spawn_with_stdin(&pr);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -3219,7 +3226,14 @@ fn pipeline_commit_message_prints_the_subject_and_body() {
     let out = conductor_cmd(home.path())
         .env("PR_NUMBER", "9")
         .env("LINKED_ISSUES", "{{linked_issues}}")
-        .args(["pipeline", "commit-message", "--pr-json", "-", "--format", "text"])
+        .args([
+            "pipeline",
+            "commit-message",
+            "--pr-json",
+            "-",
+            "--format",
+            "text",
+        ])
         .spawn_with_stdin(&pr);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
@@ -3229,7 +3243,14 @@ fn pipeline_commit_message_prints_the_subject_and_body() {
 
     // Unreadable PR JSON or no PR number: exit 1 with the reason.
     conductor_cmd(home.path())
-        .args(["pipeline", "commit-message", "--pr-json", "-", "--pr-number", "7"])
+        .args([
+            "pipeline",
+            "commit-message",
+            "--pr-json",
+            "-",
+            "--pr-number",
+            "7",
+        ])
         .spawn_with_stdin("not json")
         .assert()
         .code(1)

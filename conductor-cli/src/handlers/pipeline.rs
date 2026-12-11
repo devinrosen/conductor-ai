@@ -800,8 +800,7 @@ fn read_input(path: &Path, what: &str) -> Result<String> {
             .with_context(|| format!("could not read {what} from stdin"))?;
         Ok(s)
     } else {
-        std::fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))
+        std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))
     }
 }
 
