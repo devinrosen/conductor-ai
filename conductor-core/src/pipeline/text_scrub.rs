@@ -197,6 +197,47 @@ mod tests {
         assert_eq!(split_sentences("  lead. x"), vec!["  lead.", "x"]);
     }
 
+    fn is_secret(s: &str) -> bool {
+        s.contains("SECRET")
+    }
+
+    #[test]
+    fn scrub_lines_keeps_or_omits_an_emptied_line() {
+        let lines = ["Keep one.", "SECRET a. SECRET b.", "Keep two."];
+        for split in [split_sentences, awk_sentences] {
+            assert_eq!(
+                scrub_lines(lines, split, is_secret, true),
+                vec!["Keep one.", "", "Keep two."]
+            );
+            assert_eq!(
+                scrub_lines(lines, split, is_secret, false),
+                vec!["Keep one.", "Keep two."]
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_lines_blanks_a_whitespace_only_line_in_both_modes() {
+        for split in [split_sentences, awk_sentences] {
+            for keep in [true, false] {
+                assert_eq!(
+                    scrub_lines(["a.", "   \t", ""], split, is_secret, keep),
+                    vec!["a.", "", ""]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scrub_lines_joins_surviving_sentences_with_one_space() {
+        for split in [split_sentences, awk_sentences] {
+            assert_eq!(
+                scrub_lines(["One.  SECRET two.   Three."], split, is_secret, false),
+                vec!["One. Three."]
+            );
+        }
+    }
+
     #[test]
     fn local_paths_are_narrow() {
         assert!(names_local_path("Plan at /Users/me/r/x.", false));
