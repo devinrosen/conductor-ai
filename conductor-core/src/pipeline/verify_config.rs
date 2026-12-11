@@ -450,20 +450,15 @@ impl Builder<'_> {
         let name = key.into_inner();
         match name.as_str() {
             "conductor" => {
-                let (s, off) = self.string(&name, value, at)?;
-                self.check("top", &name, &[(s.clone(), off)])?;
-                self.conductor = Some(s);
+                self.conductor = Some(self.scalar("top", &name, value, at)?);
             }
             "templates" => {
-                let (s, off) = self.string(&name, value, at)?;
-                self.check("top", &name, &[(s.clone(), off)])?;
+                let s = self.scalar("top", &name, value, at)?;
                 self.cfg.templates = s.strip_suffix('/').unwrap_or(&s).to_string();
             }
             "crates" | "clippy_args" => {
-                let items = self.array(&name, value, at)?;
-                self.check("top", &name, &items)?;
+                let values = self.list("top", &name, value, at)?;
                 self.cargo_only.get_or_insert_with(|| name.clone());
-                let values = values_of(items);
                 if name == "crates" {
                     self.cfg.crates = Some(values);
                 } else {
@@ -503,21 +498,12 @@ impl Builder<'_> {
             let name = key.into_inner();
             self.have_prebuild = true;
             match name.as_str() {
-                "command" | "creates" | "requires_tool" => {
-                    let (s, off) = self.string(&name, value, at)?;
-                    self.check("prebuild", &name, &[(s.clone(), off)])?;
-                    let p = &mut self.cfg.prebuild;
-                    match name.as_str() {
-                        "command" => p.command = s,
-                        "creates" => p.creates = s,
-                        _ => p.requires_tool = s,
-                    }
+                "command" => self.cfg.prebuild.command = self.scalar("prebuild", &name, value, at)?,
+                "creates" => self.cfg.prebuild.creates = self.scalar("prebuild", &name, value, at)?,
+                "requires_tool" => {
+                    self.cfg.prebuild.requires_tool = self.scalar("prebuild", &name, value, at)?
                 }
-                "crates" => {
-                    let items = self.array(&name, value, at)?;
-                    self.check("prebuild", &name, &items)?;
-                    self.cfg.prebuild.crates = values_of(items);
-                }
+                "crates" => self.cfg.prebuild.crates = self.list("prebuild", &name, value, at)?,
                 _ => return Err(self.unknown_key(at, &name, "prebuild")),
             }
         }
@@ -529,29 +515,24 @@ impl Builder<'_> {
             let at = key.span().start;
             let name = key.into_inner();
             match name.as_str() {
-                "detect_diff" | "code" => {
-                    let (s, off) = self.string(&name, value, at)?;
-                    self.check("review", &name, &[(s.clone(), off)])?;
-                    if name == "code" {
-                        self.cfg.review.code = s;
-                    } else {
-                        self.cfg.review.detect_diff = s;
-                    }
+                "detect_diff" => {
+                    self.cfg.review.detect_diff = self.scalar("review", &name, value, at)?
                 }
-                "code_extensions" | "code_names" | "not_code_extensions" | "not_code_globs" => {
-                    let items = self.array(&name, value, at)?;
-                    self.check("review", &name, &items)?;
-                    let values = values_of(items);
-                    let r = &mut self.cfg.review;
-                    match name.as_str() {
-                        "code_extensions" => r.code_extensions = Some(values),
-                        "code_names" => r.code_names = Some(values),
-                        "not_code_extensions" => r.not_code_extensions = values,
-                        _ => r.not_code_globs = values,
+                "code" => self.cfg.review.code = self.scalar("review", &name, value, at)?,
+                "code_extensions" => {
+                    self.cfg.review.code_extensions = Some(self.list("review", &name, value, at)?)
+                }
+                "code_names" => {
+                    self.cfg.review.code_names = Some(self.list("review", &name, value, at)?)
+                }
+                "not_code_extensions" | "not_code_globs" => {
+                    let values = self.list("review", &name, value, at)?;
+                    if name == "not_code_extensions" {
+                        self.cfg.review.not_code_extensions = values;
+                    } else {
+                        self.cfg.review.not_code_globs = values;
                     }
-                    if name.starts_with("not_code_") {
-                        self.not_code_key.get_or_insert_with(|| name.clone());
-                    }
+                    self.not_code_key.get_or_insert_with(|| name.clone());
                 }
                 "include_conductor" => match value {
                     Raw::Bool(b) => self.cfg.review.include_conductor = b,
@@ -573,21 +554,10 @@ impl Builder<'_> {
             let at = key.span().start;
             let name = key.into_inner();
             match name.as_str() {
-                "build" => {
-                    let (s, off) = self.string(&name, value, at)?;
-                    self.check("commands", &name, &[(s.clone(), off)])?;
-                    c.build = s;
-                }
-                "test" | "lint" | "fix" => {
-                    let items = self.array(&name, value, at)?;
-                    self.check("commands", &name, &items)?;
-                    let values = values_of(items);
-                    match name.as_str() {
-                        "test" => c.test = values,
-                        "lint" => c.lint = values,
-                        _ => c.fix = values,
-                    }
-                }
+                "build" => c.build = self.scalar("commands", &name, value, at)?,
+                "test" => c.test = self.list("commands", &name, value, at)?,
+                "lint" => c.lint = self.list("commands", &name, value, at)?,
+                "fix" => c.fix = self.list("commands", &name, value, at)?,
                 _ => return Err(self.unknown_key(at, &name, "commands")),
             }
         }
@@ -605,8 +575,7 @@ impl Builder<'_> {
                     .src
                     .err_at(at, "a value contains a tab or control character"));
             }
-            let items = self.array(&name, value, at)?;
-            self.check(table, &name, &items)?;
+            let items = self.checked_array(table, &name, value, at)?;
             let mut key = name.clone();
             if table == "path_crates" {
                 if name.is_empty() || name.starts_with('/') {
@@ -644,6 +613,26 @@ impl Builder<'_> {
             Raw::Str(s) => Ok((s, at)),
             _ => Err(self.src.err_at(at, format!("`{name}` must be a string"))),
         }
+    }
+
+    /// A string value that passed `table`.`name`'s per-value rules. Every scalar key reads
+    /// its value here, so a key can't skip the rules.
+    fn scalar(&self, table: &str, name: &str, value: Raw, at: usize) -> R<String> {
+        let (s, off) = self.string(name, value, at)?;
+        self.check(table, name, &[(s.clone(), off)])?;
+        Ok(s)
+    }
+
+    /// A string array that passed `table`.`name`'s per-value rules.
+    fn list(&self, table: &str, name: &str, value: Raw, at: usize) -> R<Vec<String>> {
+        Ok(values_of(self.checked_array(table, name, value, at)?))
+    }
+
+    /// Like `list`, keeping each element's offset for later whole-file errors.
+    fn checked_array(&self, table: &str, name: &str, value: Raw, at: usize) -> R<Vec<Located>> {
+        let items = self.array(name, value, at)?;
+        self.check(table, name, &items)?;
+        Ok(items)
     }
 
     /// An array of strings, each with its own offset.

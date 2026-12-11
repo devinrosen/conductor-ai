@@ -1003,8 +1003,9 @@ combinations, an incomplete `[prebuild]`) is an error naming the file and line; 
 ignored. Without the file `vc_load` runs nothing.
 
 `vc_load` runs the subcommand with `VERIFY_CONFIG_CONDUCTOR` (word-split) when it is set, else
-with the file's top-level `conductor` (read with a one-line match before any table), else with
-`conductor`, which in a workflow script step is the running binary. It needs conductor 0.29.0 or
+with `conductor`, which in a workflow script step is the running binary. It never runs the
+file's own `conductor` key to parse the file (a PR can edit that file, and the detect scripts
+load it during review); that key only sets `VC_CONDUCTOR`. It needs conductor 0.29.0 or
 later: with an older one it fails with a message that says so (`` … has no `pipeline
 verify-config` (conductor older than 0.29.0) … ``), never with empty values, and a command that
 can't run fails the same way. The base sets `min_conductor` from 0.29.0 on. The fixture tests

@@ -279,24 +279,16 @@ case_begin "a parser that prints no settings is an error"
 lc 'templates = "tpl"' 'VERIFY_CONFIG_CONDUCTOR=silent-conductor; vc_load; echo "rc=$? $VC_ERROR"'
 assert_eq "rc=1 .conductor/verify.toml: \`silent-conductor pipeline verify-config\` printed no settings" "$STDOUT" "silent"
 
-case_begin "the parser command: VERIFY_CONFIG_CONDUCTOR, then the file's conductor, then conductor"
-lc 'conductor = "log-conductor --flag"   # comment
-templates = "tpl"
-
-[features]
-conductor = ["x"]' 'rm -f "$CARGO_STUB_DIR/parser_calls"
-unset VERIFY_CONFIG_CONDUCTOR; vc_load; echo "rc=$? tpl=$VC_TEMPLATES"; cat "$CARGO_STUB_DIR/parser_calls"'
-assert_eq "rc=0 tpl=from-stub
-log-conductor --flag pipeline verify-config --file .conductor/verify.toml --format sh" "$STDOUT" "the file's conductor"
+case_begin "the parser command: VERIFY_CONFIG_CONDUCTOR, else conductor; never the file's own conductor key"
+lc 'conductor = "log-conductor --flag"
+templates = "tpl"' 'rm -f "$CARGO_STUB_DIR/parser_calls"
+unset VERIFY_CONFIG_CONDUCTOR; vc_load; echo "rc=$? cmd=${VC_CONDUCTOR[*]}"; [ -e "$CARGO_STUB_DIR/parser_calls" ] && cat "$CARGO_STUB_DIR/parser_calls"'
+assert_eq "rc=0 cmd=conductor
+conductor pipeline verify-config --file .conductor/verify.toml --format sh" "$STDOUT" "the file's conductor key is not run to parse it"
 lc "conductor = 'log-conductor'" 'rm -f "$CARGO_STUB_DIR/parser_calls"
 VERIFY_CONFIG_CONDUCTOR="'"$REAL_CONDUCTOR"'"; vc_load; echo "rc=$? cmd=${VC_CONDUCTOR[*]} tpl=[$VC_TEMPLATES]"; [ -e "$CARGO_STUB_DIR/parser_calls" ] || echo "stub not run"'
 assert_eq "rc=0 cmd=log-conductor tpl=[]
 stub not run" "$STDOUT" "the override wins"
-lc '[features]
-conductor = ["x"]' 'rm -f "$CARGO_STUB_DIR/parser_calls"
-unset VERIFY_CONFIG_CONDUCTOR; vc_load; echo "rc=$?"; cat "$CARGO_STUB_DIR/parser_calls"'
-assert_eq "rc=0
-conductor pipeline verify-config --file .conductor/verify.toml --format sh" "$STDOUT" "a conductor key in a table is not the command"
 
 FULL='# comment
 conductor = "cargo run -q --bin conductor --"   # trailing comment

@@ -75,10 +75,10 @@
 # script reports it as a failure instead of silently using a default. Without a file
 # vc_load runs nothing and every default applies.
 #
-# The parser command is, in order: VERIFY_CONFIG_CONDUCTOR (word-split; the test harness
-# sets it to a real binary, since the tests stub `conductor` and `cargo`), the file's
-# top-level `conductor` (read with a one-line match, before any [table]), then `conductor`
-# (in a workflow script step, the running binary). It needs conductor 0.29.0 or later: an
+# The parser command is VERIFY_CONFIG_CONDUCTOR (word-split; the test harness sets it to
+# a real binary, since the tests stub `conductor` and `cargo`), else `conductor` (in a
+# workflow script step, the running binary). The file's own `conductor` key is never used
+# to parse it: the file is under review, and the detect-* scripts load it too. It needs conductor 0.29.0 or later: an
 # older one has no `pipeline verify-config`, which vc_load reports as such.
 #
 # After vc_load:
@@ -110,31 +110,17 @@
 
 _VC_TAB=$'\t'
 
-# _vc_parser_command FILE — set _VC_PARSER (array) to the command that runs
-# `pipeline verify-config`: VERIFY_CONFIG_CONDUCTOR, else FILE's top-level `conductor`
-# string, else `conductor`. The match is a bootstrap only (a quoted value without
-# escapes on a line before the first table); the subcommand validates the key itself.
+# _vc_parser_command — set _VC_PARSER (array) to the command that runs
+# `pipeline verify-config`: VERIFY_CONFIG_CONDUCTOR, else the installed `conductor`.
+# It is never taken from the file's own `conductor` key: that file is under review (a
+# PR can edit it), and the detect-* and review scripts load it too, so running its
+# command there would run PR-controlled code. The key only sets VC_CONDUCTOR, which the
+# verify, smoke and validate scripts run later. It also keeps a `cargo run` conductor
+# from paying cargo's freshness check on every load.
 _vc_parser_command() {
-  local boot=""
   _VC_PARSER=()
   if [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
     read -ra _VC_PARSER <<< "${VERIFY_CONFIG_CONDUCTOR}"
-  else
-    boot=$(awk '
-      /^[ \t]*\[/ { exit }
-      /^[ \t]*conductor[ \t]*=/ {
-        s = $0
-        sub(/^[ \t]*conductor[ \t]*=[ \t]*/, "", s)
-        q = substr(s, 1, 1)
-        if (q == "\"" || q == "\047") {
-          s = substr(s, 2)
-          i = index(s, q)
-          if (i > 0) print substr(s, 1, i - 1)
-        }
-        exit
-      }
-    ' "$1" 2>/dev/null)
-    [ -z "${boot}" ] || read -ra _VC_PARSER <<< "${boot}"
   fi
   [ "${#_VC_PARSER[@]}" -gt 0 ] || _VC_PARSER=(conductor)
 }
@@ -177,7 +163,7 @@ vc_load() {
   [ -f "${file}" ] || return 0
 
   local out err errf rc=0 cmd_text
-  _vc_parser_command "${file}"
+  _vc_parser_command
   cmd_text="${_VC_PARSER[*]}"
   errf=$(mktemp "${TMPDIR:-/tmp}/vc-load-err.XXXXXX") || {
     VC_ERROR="${file}: could not create a temp file to read it"
@@ -199,7 +185,7 @@ vc_load() {
   fi
   case "${err}" in
     *"unrecognized subcommand"*)
-      VC_ERROR="${file}: \`${cmd_text}\` has no \`pipeline verify-config\` (conductor older than 0.29.0), which reads this file; run ./install-cli.sh, or point \`conductor\` in it or VERIFY_CONFIG_CONDUCTOR at a newer conductor"
+      VC_ERROR="${file}: \`${cmd_text}\` has no \`pipeline verify-config\` (conductor older than 0.29.0), which reads this file; run ./install-cli.sh, or point VERIFY_CONFIG_CONDUCTOR at a newer conductor"
       return 1
       ;;
   esac
