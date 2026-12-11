@@ -1054,15 +1054,21 @@ fn shell_quote_escapes_single_quotes_only() {
 /// The output evals in bash to exactly the parsed values.
 #[test]
 fn the_shell_output_round_trips_through_bash() {
-    let c = ok(r#"conductor = "my-conductor --x"
+    // `clippy_args` is cargo-only and can't be combined with `[commands]`: two files.
+    let cargo = ok(
+        r#"conductor = "my-conductor --x"
 clippy_args = ["--features", "a b", "it's", "$HOME", "back\\slash", "`tick`", "--all-features"]
+"#,
+    );
+    let c = ok(r#"conductor = "my-conductor --x"
 
 [commands]
 build = "echo 'one' && echo \"two\" $PATH"
 test = ["make test", "printf '%s\\n' \"a b\""]
 "#);
     let script = format!(
-        "{}\nprintf '[%s]\\n' \"${{VC_CONDUCTOR[@]}}\" \"${{VC_CLIPPY_ARGS[@]}}\"\nprintf '<%s>\\n' \"$VC_CMD_BUILD\" \"$VC_CMD_TEST\" \"$VC_COMMAND_MODE\"\n",
+        "{}\nprintf '[%s]\\n' \"${{VC_CONDUCTOR[@]}}\" \"${{VC_CLIPPY_ARGS[@]}}\"\n{}\nprintf '<%s>\\n' \"$VC_CMD_BUILD\" \"$VC_CMD_TEST\" \"$VC_COMMAND_MODE\"\n",
+        cargo.to_shell(),
         c.to_shell()
     );
     let out = std::process::Command::new("bash")
