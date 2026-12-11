@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # verify.sh — the cargo checks that gate a PR, decided by exit codes (#3065).
 #
-# Replaces the verify agent. Maps the changed files to crates, then runs:
+# Replaces the verify agent. `conductor pipeline verify-plan` (#3706, conductor-core's
+# pipeline::verify_plan) maps the changed files to the checks below; this script runs them:
 #   cargo build
 #   cargo nextest run -p <crate> --no-fail-fast --no-tests=pass [--features <configured>]
 #   cargo clippy -p <crate> --all-targets [<clippy_args>] -- -D warnings
@@ -76,6 +77,10 @@
 # above VERIFY_RERUN_MAX_TESTS changed tests and starts no new rerun after
 # VERIFY_RERUN_BUDGET seconds. It records nothing when no test changed, and needs the
 # diff (it is off under VERIFY_CRATES).
+#
+# The plan is made with the parser conductor of lib-verify-config.sh (VERIFY_CONFIG_CONDUCTOR,
+# else `conductor`, never the config's `conductor` key). A conductor without the subcommand
+# (older than 0.29.0) gets a warning and every check, as for an unknown diff.
 #
 # Env: FEATURE_BASE_BRANCH (default main). VERIFY_CRATES overrides the crate
 # list (space-separated), for testing. VERIFY_CONFIG overrides the config path. VERIFY_RERUNS (default 5),
@@ -162,7 +167,8 @@ name_leaky() {
   total=$(printf '%s\n' "${names}" | grep -c .)
   list=$(printf '%s\n' "${names}" | head -n 5 | paste -sd '|' - | sed 's/|/, /g')
   [ "${total}" -gt 5 ] && list="${list}, +$((total - 5)) more"
-  if grep -qE '\([0-9]+ leaky\)' <<< "${summary}"; then
+  local leaky_re='\([0-9]+ leaky\)'
+  if [[ ${summary} =~ ${leaky_re} ]]; then
     printf '%s' "${summary}" | sed -E "s/\(([0-9]+) leaky\)/(\1 leaky: $(printf '%s' "${list}" | sed -e 's/[\/&]/\\&/g'))/"
   else
     printf '%s (leaky: %s)' "${summary:-nextest}" "${list}"
@@ -195,104 +201,86 @@ $4}"
 # --- Config ----------------------------------------------------------------
 # A config error fails verify loudly: guessing the crates or the conductor command
 # could skip checks.
-all_crates=()
-if ! vc_load || ! vc_resolve_crates; then
+if ! vc_load; then
   record "verify config" fail "${VC_ERROR}" "${VC_ERROR}"
   emit '["has_failures"]' "FAIL:${fail_details}" false
   exit 0
 fi
 cmd_mode=0
 vc_command_mode && cmd_mode=1
-while IFS= read -r name; do
-  [ -n "${name}" ] && all_crates+=("${name}")
-done < <(vc_crate_names)
 conductor_cmd=("${VC_CONDUCTOR[@]}")
-# The templates directory as a regex prefix, for the trigger patterns below.
-tpl_re=""
-[ -n "${VC_TEMPLATES}" ] && tpl_re=$(vc_templates_regex)
 
-# --- Which crates changed --------------------------------------------------
-# Only a successful diff can skip the checks: if the merge base or the diff
-# fails, check every crate, since skipping would hide breakage.
+# --- Which checks run (#3706) ----------------------------------------------
+# `conductor pipeline verify-plan` decides from the changed files (the diff against the
+# merge base plus the untracked files) and the config: the crates, validate, the smokes
+# and their targets, the script tests, the [commands], or the message when nothing needs
+# checking. Only a successful diff can skip the checks: when the merge base or the diff
+# fails, the plan has unknown_diff and checks every crate, since skipping would hide
+# breakage. VERIFY_CRATES (cargo mode) replaces the crate list and needs no diff: the
+# plan reads an empty change list, which still checks the config and the crates. A
+# conductor without the subcommand (older than 0.29.0) checks everything too.
 crates=()
 validate_pipeline=0
 script_tests=0
 smoke_workflows=0
 smoke_unknown=0
-all_changed=""
-# Command mode: whether the configured commands run (any change outside .conductor/ that
-# isn't Markdown, or an unknown diff).
 run_cmds=0
+all_changed=""
+merge_base=""
+plan_skip=""
+verify_crates_override=0
+plan_args=(--base "${base}")
 if [ "${cmd_mode}" -eq 0 ] && [ -n "${VERIFY_CRATES:-}" ]; then
-  read -ra crates <<< "${VERIFY_CRATES}"
-elif ! merge_base=$(git merge-base HEAD "origin/${base}" 2>/dev/null || git merge-base HEAD "${base}" 2>/dev/null); then
-  echo "WARNING: could not find the merge base with ${base}; checking every crate" >&2
-  crates=(${all_crates[@]+"${all_crates[@]}"})
-  validate_pipeline=1
-  script_tests=1
-  smoke_unknown=1
-  run_cmds=1
-elif ! changed=$(git diff --name-only "${merge_base}") || ! untracked=$(git ls-files --others --exclude-standard); then
-  echo "WARNING: git could not list the changed files; checking every crate" >&2
-  crates=(${all_crates[@]+"${all_crates[@]}"})
+  verify_crates_override=1
+  plan_args=(--paths /dev/null)
+fi
+if vc_plan "${plan_args[@]}"; then
+  if ! plan_vars=$(jq -r '@sh "plan_skip=\(.skip // "")",
+      @sh "merge_base=\(.merge_base // "")",
+      @sh "all_changed=\(.changed | join("\n"))",
+      "validate_pipeline=\(if .validate then 1 else 0 end)",
+      "script_tests=\(if .script_tests then 1 else 0 end)",
+      "smoke_workflows=\(if .smoke then 1 else 0 end)",
+      "smoke_unknown=\(if .unknown_diff then 1 else 0 end)",
+      "run_cmds=\(if .commands then 1 else 0 end)",
+      @sh "crates=(\(.crates))"' <<< "${VC_PLAN}" 2>&1); then
+    record "verify config" fail "verify-plan printed an unreadable plan" "${plan_vars}"
+    emit '["has_failures"]' "FAIL:${fail_details}" false
+    exit 0
+  fi
+  eval "${plan_vars}"
+elif [ "${VC_PLAN_UNAVAILABLE:-0}" -eq 1 ]; then
+  echo "WARNING: ${VC_ERROR}; checking everything" >&2
+  if ! vc_resolve_crates; then
+    record "verify config" fail "${VC_ERROR}" "${VC_ERROR}"
+    emit '["has_failures"]' "FAIL:${fail_details}" false
+    exit 0
+  fi
+  while IFS= read -r name; do
+    [ -n "${name}" ] && crates+=("${name}")
+  done < <(vc_crate_names)
   validate_pipeline=1
   script_tests=1
   smoke_unknown=1
   run_cmds=1
 else
-  all_changed=$(printf '%s\n%s\n' "${changed}" "${untracked}")
-  rust_files=$(printf '%s\n' "${all_changed}" | grep -E '\.rs$|(^|/)Cargo\.(toml|lock)$|(^|/)build\.rs$' || true)
-  if grep -qE "^(\.conductor/${tpl_re:+|${tpl_re}/})" <<< "${all_changed}"; then
-    validate_pipeline=1
-  fi
-  if grep -qE "^(\.conductor/workflows/[^/]+\.wf${tpl_re:+|${tpl_re}/[^/]+\.wft})\$" <<< "${all_changed}"; then
-    smoke_workflows=1
-  fi
-  if grep -qE '^\.conductor/(scripts|tests)/' <<< "${all_changed}"; then
-    script_tests=1
-  fi
-  if [ "${cmd_mode}" -eq 1 ]; then
-    if grep -v -E '^\.conductor/|\.md$' <<< "${all_changed}" | grep . >/dev/null; then
-      run_cmds=1
-    fi
-    if [ "${run_cmds}" -eq 0 ] && [ "${validate_pipeline}" -eq 0 ]; then
-      emit '[]' "PASS: no code or pipeline changes; checks skipped." true
-      exit 0
-    fi
-  fi
-  # [path_crates] (#3607): a changed file under a mapped path selects the listed crates.
-  path_crate_hits=""
-  if [ -n "${VC_PATH_CRATES}" ]; then
-    while IFS= read -r f; do
-      [ -n "${f}" ] || continue
-      path_crate_hits="${path_crate_hits}
-$(vc_path_crates_of "${f}")"
-    done <<< "${all_changed}"
-    path_crate_hits=$(printf '%s\n' "${path_crate_hits}" | sed '/^$/d' | sort -u)
-  fi
-  if [ "${cmd_mode}" -eq 1 ]; then
-    : # command mode: no crates
-  elif [ -z "${rust_files}" ] && [ "${validate_pipeline}" -eq 0 ] && [ -z "${path_crate_hits}" ]; then
-    emit '[]' "PASS: no Rust or pipeline changes; checks skipped." true
-    exit 0
-  fi
-  if [ -n "${rust_files}" ] && grep -qE '^Cargo\.(toml|lock)$' <<< "${rust_files}"; then
-    crates=(${all_crates[@]+"${all_crates[@]}"})
-  elif [ -z "${rust_files}" ] && [ -z "${path_crate_hits}" ]; then
-    : # pipeline files only: build conductor and validate, no per-crate checks
-  else
-    changed_crates="${path_crate_hits}"
-    while IFS= read -r f; do
-      [ -n "${f}" ] || continue
-      changed_crates="${changed_crates}
-$(vc_crate_of "${f}")"
-    done <<< "${rust_files}"
-    for crate in ${all_crates[@]+"${all_crates[@]}"}; do
-      if grep -qxF -- "${crate}" <<< "${changed_crates}"; then
-        crates+=("${crate}")
-      fi
-    done
-  fi
+  record "verify config" fail "${VC_ERROR}" "${VC_ERROR}"
+  emit '["has_failures"]' "FAIL:${fail_details}" false
+  exit 0
+fi
+if [ "${verify_crates_override}" -eq 1 ]; then
+  read -ra crates <<< "${VERIFY_CRATES}"
+  validate_pipeline=0
+  script_tests=0
+  smoke_workflows=0
+  smoke_unknown=0
+  all_changed=""
+  merge_base=""
+  plan_skip=""
+fi
+if [ -n "${plan_skip}" ]; then
+  emit '[]' "PASS: ${plan_skip}" true
+  exit 0
 fi
 
 logs=$(mktemp -d)
@@ -583,7 +571,9 @@ if [ "${smoke_workflows}" -eq 1 ] || { [ "${smoke_unknown}" -eq 1 ] && [ "${vali
     record "workflow smokes" skipped "not run: conductor workflow validate failed"
   else
     smoke_status=0
-    smoke_out=$(printf '%s\n' "${all_changed}" | bash "$(lib_path smoke-workflows.sh)" 2> "${logs}/smokes.err") || smoke_status=$?
+    # The targets are the plan's (smokes, smoke_skips), passed as SMOKE_PLAN.
+    printf '%s\n' "${VC_PLAN}" > "${logs}/plan.json"
+    smoke_out=$(SMOKE_PLAN="${logs}/plan.json" bash "$(lib_path smoke-workflows.sh)" < /dev/null 2> "${logs}/smokes.err") || smoke_status=$?
     if smoke_json=$(jq -c '.smokes | arrays' <<< "${smoke_out}" 2>/dev/null) && [ -n "${smoke_json}" ]; then
       smokes_json="${smoke_json}"
       counts=$(jq -r '[(map(select(.status == "pass")) | length), (map(select(.status == "skip")) | length), (map(select(.status == "fail")) | length)] | "\(.[0]) passed, \(.[1]) skipped, \(.[2]) failed"' <<< "${smokes_json}")

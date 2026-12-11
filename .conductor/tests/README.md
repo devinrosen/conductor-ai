@@ -104,6 +104,11 @@ or a JSON fail object (`01TESTFAIL`) while a `fail_smoke` file exists.
 A `nextest` call with `-E` is a rerun of changed tests (#3485): the stub counts it in `rerun_count` and fails
 it when `flaky_on` holds that number (naming the test in `flaky_name`).
 A `pass_nextest` file is the output of a passing (non-rerun) nextest call, for the leaky-test cases (#3535); `fail_nextest` is the failing one.
+Which checks run for which changed files is decided by `conductor pipeline verify-plan` (#3706), so those cases
+live in Rust (`conductor-core/src/pipeline/verify_plan/tests.rs`) over plain path lists; `test-verify.sh` keeps
+the cases that run the plan (failures, the signature, reruns, the smokes, the config errors, the unknown-diff
+fail-safe and the fallback for a conductor without the subcommand). The plan runs on the real
+`VERIFY_CONFIG_CONDUCTOR`, which calls the stub `cargo metadata` from the same `PATH`.
 
 Command mode (`[commands]` in verify.toml, #3625) has cases in `test-verify-config.sh` (the parser, labels and the
 cargo-only key conflicts), `test-verify.sh` (stub `cmd-ok`/`cmd-fail` commands that log to `$CARGO_STUB_DIR/cmds`),
@@ -111,8 +116,8 @@ cargo-only key conflicts), `test-verify.sh` (stub `cmd-ok`/`cmd-fail` commands t
 `cargo` stub that logs any call, on the `PATH` of those cases only, so they need no crate). Each asserts that no cargo
 ran. `test-precheck-tests.sh` covers the precheck's command-mode skip (and that no `[commands]`, no verify.toml and a config error take the cargo path) with a `cargo` stub that logs its calls.
 
-`test-smoke-workflows.sh` covers `smoke-workflows.sh` (changed-file and caller detection (transitive) with
-`SMOKE_DETECT_ONLY=1`; result classification with a stub `conductor` set through `SMOKE_CONDUCTOR`, driven by
+`test-smoke-workflows.sh` covers `smoke-workflows.sh` (changed-file and caller detection (transitive), made by
+`verify-plan --smokes-only`, and a `SMOKE_PLAN` file, with `SMOKE_DETECT_ONLY=1`; result classification with a stub `conductor` set through `SMOKE_CONDUCTOR`, driven by
 `$SMOKE_STUB_DIR/<workflow>.out` (the JSON the real CLI prints with `--json`) and `.rc`, logging its arguments to `calls`) and `update-pr-smokes.sh`
 (a stub `gh` driven by `body.md` and `fail_edit`, writing the edited body to `edited.md`).
 

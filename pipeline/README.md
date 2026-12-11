@@ -1015,6 +1015,32 @@ installed `conductor`) and exports it as `VERIFY_CONFIG_CONDUCTOR`; a repo whose
 tests load a `verify.toml` needs conductor 0.29.0 or later on its CI's `PATH`
 ([below](#running-the-repos-fixture-tests-in-ci)).
 
+Which checks verify runs is decided by `conductor pipeline verify-plan` (#3706; conductor-core's
+`pipeline::verify_plan`), which `verify.sh` calls once through `vc_plan`, with the same parser
+command as `vc_load` (never the file's `conductor` key). It reads the diff against the merge base
+with `--base` (default `$FEATURE_BASE_BRANCH`, else `main`) plus the untracked files, or
+`--paths FILE` (`-` for stdin), loads `verify.toml` (`--file`), resolves the crates with
+`cargo metadata` (none in command mode) and the workflow call lines of
+`.conductor/workflows/*.wf`, and prints one JSON object:
+
+| Field | Meaning |
+|---|---|
+| `skip` | the message when nothing needs checking (verify passes with it), else `null` |
+| `unknown_diff` | git could not list the changed files: every crate, validate, the script tests and the commands run, and the smokes are recorded as not run |
+| `command_mode`, `build` | `[commands]` is configured; cargo mode and not skipped (`cargo build` and fmt run) |
+| `crates`, `all_crates` | the crates to test and lint, and every checked crate |
+| `validate` | `workflow validate --all` runs |
+| `smoke`, `smokes`, `smoke_skips` | a workflow or template changed; the workflows to smoke with their reason (`changed`, `calls X, which …`), and templates with no workflow |
+| `script_tests`, `commands` | `.conductor/tests/run.sh` runs; command mode's commands run |
+| `merge_base`, `changed`, `warnings` | the diff's merge base, the changed paths, and the warnings it also printed on stderr |
+
+Path rules are plain prefix and suffix tests, so a templates directory with regex
+metacharacters in its name matches only literally. `--smokes-only` prints just `smokes` and
+`smoke_skips` (smoke-workflows.sh uses it when it gets paths on stdin instead of verify's
+`SMOKE_PLAN`). A config or crate error exits 1 with the message; a failed diff exits 0 with
+`unknown_diff`. With a conductor older than the subcommand, verify warns and checks everything.
+`VERIFY_CRATES` still replaces the crate list (the plan then reads no diff).
+
 A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
 leaving verify to report it), makes validate-workflows report one blocking finding,
