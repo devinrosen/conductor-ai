@@ -1055,11 +1055,9 @@ fn shell_quote_escapes_single_quotes_only() {
 #[test]
 fn the_shell_output_round_trips_through_bash() {
     // `clippy_args` is cargo-only and can't be combined with `[commands]`: two files.
-    let cargo = ok(
-        r#"conductor = "my-conductor --x"
+    let cargo = ok(r#"conductor = "my-conductor --x"
 clippy_args = ["--features", "a b", "it's", "$HOME", "back\\slash", "`tick`", "--all-features"]
-"#,
-    );
+"#);
     let c = ok(r#"conductor = "my-conductor --x"
 
 [commands]
