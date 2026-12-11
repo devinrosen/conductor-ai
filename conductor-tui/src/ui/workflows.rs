@@ -2042,7 +2042,6 @@ fn role_color(role: &str, theme: &Theme) -> Color {
     }
 }
 
-/// Builds the ►/▼ [████░░░] N/T (R running, P pending, F failed) spans for a foreach step.
 /// Spans for a step's "attempt x/y" label: the attempt in the accent colour, a retry of
 /// a repeat or loop attempt in the error colour.
 fn attempt_spans(
@@ -2050,18 +2049,16 @@ fn attempt_spans(
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
-        format!("  attempt {}/{}", attempt.attempt, attempt.max_attempts),
+        format!("  attempt {}", attempt.base_label()),
         Style::default().fg(theme.label_accent),
     )];
-    if let Some(r) = attempt.retry {
-        spans.push(Span::styled(
-            format!(" · retry {}/{}", r.attempt, r.max_attempts),
-            Style::default().fg(theme.label_error),
-        ));
+    if let Some(suffix) = attempt.retry_suffix() {
+        spans.push(Span::styled(suffix, Style::default().fg(theme.label_error)));
     }
     spans
 }
 
+/// Builds the ►/▼ [████░░░] N/T (R running, P pending, F failed) spans for a foreach step.
 fn foreach_progress_spans(
     step: &WorkflowRunStep,
     items: &[conductor_core::workflow::FanOutItemRow],

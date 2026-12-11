@@ -209,13 +209,9 @@ impl App {
                     tracing::warn!("Failed to load steps for run '{run_id}': {e}");
                     Default::default()
                 });
-            // Label from the full list, before loop iterations collapse; step ids survive it.
-            self.state.data.workflow_step_attempts =
-                conductor_core::workflow::step_attempts_for_steps(&self.conn, run_id, &steps)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("Failed to label step attempts for run '{run_id}': {e}");
-                        Default::default()
-                    });
+            // Attempt labels are computed by the background poller (the definition parse
+            // is too slow for this thread) and keyed by step id, so the map from the last
+            // poll stays valid across a reload and a stale one never matches another run.
             self.state.data.workflow_steps = collapse_loop_iterations(steps);
         } else {
             self.state.data.workflow_steps.clear();

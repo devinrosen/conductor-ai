@@ -261,11 +261,10 @@ pub fn worktree_list_item_with_prefix(
                     .map(
                         |s| match state.data.workflow_current_step_attempts.get(&wf.id) {
                             Some(a) => format!(
-                                "{} › {} {}/{}",
+                                "{} › {} {}",
                                 wf.display_name(),
                                 s.step_name,
-                                a.attempt,
-                                a.max_attempts
+                                a.short_label()
                             ),
                             None => format!("{} › {}", wf.display_name(), s.step_name),
                         },

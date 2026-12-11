@@ -518,9 +518,8 @@ fn format_run_detail(
     }
     out.push_str("\nsteps:\n");
     // "attempt x of up to y" for steps that can run more than once; a failed lookup
-    // leaves the lines unlabelled rather than hiding the run.
-    let attempts =
-        conductor_core::workflow::step_attempts_for_steps(conn, &run.id, steps).unwrap_or_default();
+    // leaves the lines unlabelled (and logs) rather than hiding the run.
+    let attempts = conductor_core::workflow::step_attempts_or_empty(conn, &run.id, steps);
     for step in steps {
         let attempt = attempts
             .get(&step.id)
@@ -765,6 +764,59 @@ mod tests {
             .unwrap();
         let steps = conductor_core::workflow::get_workflow_steps(conn, run_id).unwrap();
         format_run_detail(conn, &run, &steps, None, None)
+    }
+
+    #[test]
+    fn test_format_run_detail_labels_repeated_steps_only() {
+        let (_f, conductor) = make_test_conductor();
+        let conn = &conductor.conn;
+        insert_test_wf_run(conn, "r1", "wf", "running", None);
+        let def = conductor_core::workflow::parse_workflow_str(
+            r#"
+workflow wf {
+  meta {
+    description = "x"
+    trigger     = "manual"
+    targets     = ["worktree"]
+  }
+  script build { run = "b.sh" }
+  script lint { run = "l.sh" }
+  script build { run = "b.sh" }
+}
+"#,
+            "wf.wf",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET definition_snapshot = ?1 WHERE id = 'r1'",
+            [serde_json::to_string(&def).unwrap()],
+        )
+        .unwrap();
+        for (id, name, pos) in [("s1", "build", 0), ("s2", "lint", 1), ("s3", "build", 2)] {
+            insert_test_wf_step(
+                conn,
+                id,
+                "r1",
+                name,
+                "actor",
+                "completed",
+                pos,
+                "2026-01-01T00:00:01Z",
+                None,
+                None,
+            );
+        }
+        let out = run_detail(conn, "r1");
+        let line = |name: &str, n: usize| {
+            out.lines()
+                .filter(|l| l.trim_start().starts_with(&format!("{name} [")))
+                .nth(n)
+                .unwrap_or_else(|| panic!("no {name} line {n} in:\n{out}"))
+                .to_string()
+        };
+        assert!(line("build", 0).contains("(attempt 1 of up to 2)"));
+        assert!(line("build", 1).contains("(attempt 2 of up to 2)"));
+        assert!(!line("lint", 0).contains("attempt"));
     }
 
     #[test]

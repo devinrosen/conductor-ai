@@ -101,7 +101,8 @@ pub use manager::queries::{
     get_active_steps_for_runs, get_all_pending_gates, get_completed_run_durations,
     get_completed_step_durations, get_current_step_attempts_for_runs, get_gate_analytics,
     get_plan_estimates_for_runs, get_progress_steps_for_runs, get_run_metrics, get_step_by_id,
-    get_step_failure_heatmap, get_step_retry_analytics, get_step_summaries_for_runs,
+    get_step_failure_heatmap, get_step_retry_analytics, get_step_summaries_and_attempts_for_runs,
+    get_step_summaries_for_runs,
     get_step_token_heatmap, get_steps_for_runs, get_workflow_failure_rate_trend,
     get_workflow_percentiles, get_workflow_regression_signals, get_workflow_run,
     get_workflow_run_ids_for_agent_runs, get_workflow_run_status, get_workflow_spike_baseline,
@@ -161,8 +162,9 @@ pub use smoke::{
     SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
 };
 pub use step_attempts::{
-    compute_step_attempts, step_attempts_for_run, step_attempts_for_steps, AttemptKind,
-    RetryAttempt, StepAttempt,
+    compute_step_attempts, run_definition_snapshot, step_attempts_for_run, step_attempts_for_steps,
+    step_attempts_from_snapshot, step_attempts_or_empty,
+    AttemptKind, RetryAttempt, StepAttempt,
 };
 pub use step_log::{
     render_step_log, resolve_step_log_target, StepLogMode, StepLogSource, StepLogTarget,

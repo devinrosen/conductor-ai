@@ -55,11 +55,22 @@ pub struct StepAttempt {
 }
 
 impl StepAttempt {
+    /// The attempt alone: `"2/3"`.
+    pub fn base_label(&self) -> String {
+        format!("{}/{}", self.attempt, self.max_attempts)
+    }
+
+    /// The retry part of a retried row, with its separator: `" · retry 2/2"`.
+    pub fn retry_suffix(&self) -> Option<String> {
+        self.retry
+            .map(|r| format!(" · retry {}/{}", r.attempt, r.max_attempts))
+    }
+
     /// Compact label: `"2/3"`, or `"1/2 · retry 2/2"` for a retried row.
     pub fn short_label(&self) -> String {
-        let mut s = format!("{}/{}", self.attempt, self.max_attempts);
-        if let Some(r) = self.retry {
-            s.push_str(&format!(" · retry {}/{}", r.attempt, r.max_attempts));
+        let mut s = self.base_label();
+        if let Some(suffix) = self.retry_suffix() {
+            s.push_str(&suffix);
         }
         s
     }
@@ -151,17 +162,17 @@ fn to_u32(v: i64) -> u32 {
 ///
 /// Returns a map from step id to attempt. Rows whose step can run only once are absent.
 /// Rows are assumed to belong to one run; pass each run's rows with its own definition.
-pub fn compute_step_attempts(
-    def: &WorkflowDef,
-    steps: &[WorkflowRunStep],
-) -> HashMap<String, StepAttempt> {
+pub fn compute_step_attempts<'a, I>(def: &WorkflowDef, steps: I) -> HashMap<String, StepAttempt>
+where
+    I: IntoIterator<Item = &'a WorkflowRunStep> + Clone,
+{
     let names = collect_names(def);
 
     // Distinct positions per (name, iteration), sorted, for written-out repeats. Counting
     // positions rather than rows keeps a retry or a resumed re-run (same position) from
     // advancing the count.
     let mut positions: HashMap<(&str, i64), BTreeSet<i64>> = HashMap::new();
-    for s in steps {
+    for s in steps.clone() {
         if names
             .get(&s.step_name)
             .is_some_and(|info| info.occurrences > 1)
@@ -220,28 +231,52 @@ pub fn compute_step_attempts(
     out
 }
 
-/// The run's recorded definition, or `None` when it has none or it doesn't parse.
-fn load_run_definition(conn: &Connection, run_id: &str) -> Result<Option<WorkflowDef>> {
-    let snapshot: Option<String> = conn
+/// The run's recorded `definition_snapshot` JSON, if it has one. Cheap: no parsing, so a
+/// caller holding a lock can read it, release the lock, then label with
+/// [`step_attempts_from_snapshot`].
+pub fn run_definition_snapshot(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT definition_snapshot FROM workflow_runs WHERE id = :id",
             named_params! { ":id": run_id },
             |row| row.get(0),
         )
         .optional()?
-        .flatten();
-    let Some(snapshot) = snapshot else {
-        return Ok(None);
-    };
-    match serde_json::from_str::<WorkflowDef>(&snapshot) {
-        Ok(def) => Ok(Some(def)),
+        .flatten())
+}
+
+/// Parse a run's snapshot, or `None` when it doesn't parse.
+fn parse_definition(run_id: &str, snapshot: &str) -> Option<WorkflowDef> {
+    match serde_json::from_str::<WorkflowDef>(snapshot) {
+        Ok(def) => Some(def),
         Err(e) => {
             tracing::debug!(
                 "run {run_id}: definition_snapshot doesn't parse, no attempt labels: {e}"
             );
-            Ok(None)
+            None
         }
     }
+}
+
+/// Label `run_id`'s rows from its snapshot JSON (see [`run_definition_snapshot`]). A snapshot
+/// that doesn't parse gives no labels. Needs no connection, so it can run outside a DB lock.
+pub fn step_attempts_from_snapshot(
+    run_id: &str,
+    snapshot: &str,
+    steps: &[WorkflowRunStep],
+) -> HashMap<String, StepAttempt> {
+    match parse_definition(run_id, snapshot) {
+        Some(def) => compute_step_attempts(
+            &def,
+            steps.iter().filter(|s| s.workflow_run_id == run_id),
+        ),
+        None => HashMap::new(),
+    }
+}
+
+/// The run's recorded definition, or `None` when it has none or it doesn't parse.
+fn load_run_definition(conn: &Connection, run_id: &str) -> Result<Option<WorkflowDef>> {
+    Ok(run_definition_snapshot(conn, run_id)?.and_then(|snap| parse_definition(run_id, &snap)))
 }
 
 /// Attempt labels for already-loaded rows of `run_id`, from the run's `definition_snapshot`.
@@ -254,12 +289,24 @@ pub fn step_attempts_for_steps(
     let Some(def) = load_run_definition(conn, run_id)? else {
         return Ok(HashMap::new());
     };
-    let own: Vec<WorkflowRunStep> = steps
-        .iter()
-        .filter(|s| s.workflow_run_id == run_id)
-        .cloned()
-        .collect();
-    Ok(compute_step_attempts(&def, &own))
+    Ok(compute_step_attempts(
+        &def,
+        steps.iter().filter(|s| s.workflow_run_id == run_id),
+    ))
+}
+
+/// [`step_attempts_for_steps`] for surfaces that must not fail on a broken lookup: logs a
+/// warning naming the run and returns no labels. Every surface goes through here so the
+/// failure policy is set in one place.
+pub fn step_attempts_or_empty(
+    conn: &Connection,
+    run_id: &str,
+    steps: &[WorkflowRunStep],
+) -> HashMap<String, StepAttempt> {
+    step_attempts_for_steps(conn, run_id, steps).unwrap_or_else(|e| {
+        tracing::warn!("run {run_id}: step attempt labels failed: {e}");
+        HashMap::new()
+    })
 }
 
 /// Attempt labels for every step row of `run_id`, keyed by step id.
@@ -557,5 +604,49 @@ workflow parent {
         assert!(step_attempts_for_run(&conn, "none").unwrap().is_empty());
         assert!(step_attempts_for_run(&conn, "bad").unwrap().is_empty());
         assert!(step_attempts_for_run(&conn, "missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn from_snapshot_labels_only_the_runs_own_rows_and_tolerates_a_bad_snapshot() {
+        let snapshot = serde_json::to_string(&def(VERIFY_WF)).unwrap();
+        let mut rows = verify_rows("r");
+        rows.push(row("other", "elsewhere", "verify", 0));
+        let m = step_attempts_from_snapshot("r", &snapshot, &rows);
+        assert_eq!(short(&m, "v3").as_deref(), Some("3/3"));
+        assert!(!m.contains_key("other"), "another run's row is not labelled");
+        assert!(step_attempts_from_snapshot("r", "{not json", &rows).is_empty());
+    }
+
+    #[test]
+    fn or_empty_matches_the_labels_and_is_empty_without_a_snapshot() {
+        let conn = crate::test_helpers::create_test_conn();
+        let snapshot = serde_json::to_string(&def(VERIFY_WF)).unwrap();
+        insert_run(&conn, "r", None, Some(&snapshot));
+        insert_run(&conn, "none", None, None);
+        let rows = verify_rows("r");
+        assert_eq!(
+            step_attempts_or_empty(&conn, "r", &rows),
+            step_attempts_for_steps(&conn, "r", &rows).unwrap()
+        );
+        assert!(step_attempts_or_empty(&conn, "none", &verify_rows("none")).is_empty());
+    }
+
+    #[test]
+    fn label_parts_compose_the_short_label() {
+        let a = StepAttempt {
+            attempt: 1,
+            max_attempts: 2,
+            kind: AttemptKind::Repeat,
+            retry: Some(RetryAttempt {
+                attempt: 2,
+                max_attempts: 2,
+            }),
+        };
+        assert_eq!(a.base_label(), "1/2");
+        assert_eq!(a.retry_suffix().as_deref(), Some(" · retry 2/2"));
+        assert_eq!(a.short_label(), "1/2 · retry 2/2");
+        let plain = StepAttempt { retry: None, ..a };
+        assert_eq!(plain.retry_suffix(), None);
+        assert_eq!(plain.short_label(), "1/2");
     }
 }

@@ -366,13 +366,9 @@ fn last_step_summary(conn: &Connection, run_id: &str) -> Result<Option<WaitStepS
         failed_call_step_chain(conn, s, &[]),
     ));
     // Like the cause, a broken attempt lookup must not hide the wait result.
-    let attempt = match crate::workflow::step_attempts_for_steps(conn, run_id, &steps) {
-        Ok(map) => map.get(&s.id).copied(),
-        Err(e) => {
-            tracing::warn!("run {run_id}: attempt lookup failed: {e}");
-            None
-        }
-    };
+    let attempt = crate::workflow::step_attempts_or_empty(conn, run_id, &steps)
+        .get(&s.id)
+        .copied();
     Ok(Some(WaitStepSummary {
         step_name: s.step_name.clone(),
         status: s.status.to_string(),
