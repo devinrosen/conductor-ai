@@ -22,6 +22,10 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // `workflow validate --base-dir` exports CONDUCTOR_PIPELINE_BASE_DIR before any thread
+    // starts, so every resolution in this process and its children uses that base (#3594).
+    handlers::workflow::apply_base_dir_flag(&cli.command)?;
+
     // `session hook` runs on every Claude Code hook: dispatch before tracing
     // init (a stray warning must not reach stderr), config loading,
     // `Conductor::open()` and `check_prerequisites()`. It never returns.
@@ -53,10 +57,11 @@ fn main() -> Result<()> {
 
     // `pipeline drift` needs no database unless `--repo` names a slug: dispatch before
     // `Conductor::open()` so it runs in CI and never migrates the real database. `pipeline
-    // bump` creates a worktree, so it takes the normal path below.
+    // bump` and `pipeline smoke` create worktrees, so they take the normal path below.
     if matches!(
         &cli.command,
-        Commands::Pipeline { command } if !matches!(command, PipelineCommands::Bump { .. })
+        Commands::Pipeline { command }
+            if !matches!(command, PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. })
     ) {
         init_tracing();
         let Commands::Pipeline { command } = cli.command else {
@@ -151,7 +156,7 @@ fn run(cli: Cli) -> Result<()> {
             handlers::workflow::handle_workflow(command, &conductor.conn, &conductor.config)?
         }
         Commands::Pipeline { command } => {
-            let code = handlers::pipeline::handle_bump_command(
+            let code = handlers::pipeline::handle_db_command(
                 command,
                 &conductor.conn,
                 &conductor.config,

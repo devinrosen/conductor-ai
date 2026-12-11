@@ -275,6 +275,77 @@ pub fn ensure_base(
     }
 }
 
+/// Env var that points the base layer at an unpacked `package-base.sh` output instead of the
+/// cached release, whatever version the repo pins (#3594). For trying an unreleased base in a
+/// downstream repo; never downloads and checks no release checksum.
+pub const BASE_DIR_ENV: &str = "CONDUCTOR_PIPELINE_BASE_DIR";
+
+/// The unreleased base directory [`BASE_DIR_ENV`] names, when it is set and non-empty.
+/// A relative value is resolved against the current directory.
+pub fn base_dir_override() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os(BASE_DIR_ENV).filter(|v| !v.is_empty())?);
+    Some(std::fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+/// The manifest of an unpacked base at `dir`, or a clear error naming [`BASE_DIR_ENV`].
+fn local_manifest(dir: &Path) -> Result<Manifest> {
+    let hint = "unpack a `scripts/release/package-base.sh` output there with `tar -xzf`";
+    if !dir.join(".conductor").is_dir() {
+        return Err(ConductorError::InvalidInput(format!(
+            "{BASE_DIR_ENV}={} has no .conductor/ directory; {hint}",
+            dir.display()
+        )));
+    }
+    let path = dir.join(MANIFEST_PATH);
+    let bytes = std::fs::read(&path).map_err(|e| {
+        ConductorError::InvalidInput(format!(
+            "{BASE_DIR_ENV}={}: cannot read {MANIFEST_PATH} ({e}); {hint}",
+            dir.display()
+        ))
+    })?;
+    parse_manifest(&bytes)
+}
+
+/// Check that `dir` holds an unpacked base, without hashing it. Returns its version.
+pub(crate) fn check_local_base(dir: &Path) -> Result<String> {
+    local_manifest(dir).map(|m| m.version)
+}
+
+/// SHA-256 over an unpacked base's pipeline files and manifest: each file's path relative to
+/// `.conductor/`, a NUL, its length, a NUL and its contents, in path order. Deterministic, so
+/// a run recorded against the directory can be resumed against it while it is unchanged.
+pub fn local_tree_sha256(dir: &Path) -> Result<String> {
+    let mut tree = super::read_repo_tree(dir)?;
+    let manifest = dir.join(MANIFEST_PATH);
+    tree.insert(
+        "pipeline-base.toml".to_string(),
+        std::fs::read(&manifest).map_err(|e| io_err("read", &manifest, e))?,
+    );
+    let mut hasher = Sha256::new();
+    for (rel, data) in &tree {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(data.len().to_string().as_bytes());
+        hasher.update([0u8]);
+        hasher.update(data);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// An unpacked, unreleased base at `dir` (a `package-base.sh` tarball extracted there), read
+/// as a [`FetchedBase`]: the manifest's version and commit, and [`local_tree_sha256`] as the
+/// checksum. A missing directory or manifest is an error, never a silent fallback.
+pub fn local_base(dir: &Path) -> Result<FetchedBase> {
+    let manifest = local_manifest(dir)?;
+    Ok(FetchedBase {
+        path: dir.to_path_buf(),
+        version: manifest.version,
+        sha256: local_tree_sha256(dir)?,
+        commit: manifest.commit,
+        fetched: false,
+    })
+}
+
 /// Download over HTTP(S). A 404 means the release has no base asset.
 pub fn http_download(url: &str) -> Result<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
@@ -507,6 +578,51 @@ pub(crate) mod tests {
             seen.borrow()[0],
             "http://x/dl/v0.24.0/conductor-pipeline-base-0.24.0.tar.gz"
         );
+    }
+
+    /// An unpacked base laid out like `package-base.sh` output, extracted.
+    pub(crate) fn unpacked_base(version: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, content: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        };
+        write(
+            MANIFEST_PATH,
+            &format!("version = \"{version}\"\ncommit = \"deadbeef\"\n"),
+        );
+        for (rel, content) in files {
+            write(&format!(".conductor/{rel}"), content);
+        }
+        dir
+    }
+
+    #[test]
+    fn local_base_reads_the_manifest_and_hashes_the_tree() {
+        let dir = unpacked_base("0.27.7", &[("workflows/x.wf", "a"), ("scripts/s.sh", "b")]);
+        let got = local_base(dir.path()).unwrap();
+        assert_eq!(got.version, "0.27.7");
+        assert_eq!(got.commit, "deadbeef");
+        assert!(!got.fetched);
+        assert_eq!(got.path, dir.path());
+        assert_eq!(got.sha256.len(), 64);
+        // Stable across reads.
+        assert_eq!(local_base(dir.path()).unwrap().sha256, got.sha256);
+        // A changed file changes it.
+        std::fs::write(dir.path().join(".conductor/workflows/x.wf"), "changed").unwrap();
+        assert_ne!(local_base(dir.path()).unwrap().sha256, got.sha256);
+    }
+
+    #[test]
+    fn local_base_without_a_manifest_names_the_env_var() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = local_base(dir.path()).unwrap_err().to_string();
+        assert!(err.contains(BASE_DIR_ENV), "{err}");
+        std::fs::create_dir_all(dir.path().join(".conductor/workflows")).unwrap();
+        let err = local_base(dir.path()).unwrap_err().to_string();
+        assert!(err.contains(MANIFEST_PATH), "{err}");
+        assert!(err.contains("package-base.sh"), "{err}");
     }
 
     #[test]

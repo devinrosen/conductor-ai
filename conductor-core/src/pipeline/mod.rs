@@ -13,12 +13,14 @@ pub mod pin;
 pub mod resolve;
 
 pub use base::{
-    asset_name, base_cache_root, cached_base, default_release_url, ensure_base, fetch_base,
-    http_download, FetchedBase, RELEASE_URL_ENV,
+    asset_name, base_cache_root, base_dir_override, cached_base, default_release_url,
+    ensure_base, fetch_base, http_download, local_base, local_tree_sha256, FetchedBase,
+    BASE_DIR_ENV, RELEASE_URL_ENV,
 };
 pub use bump::{
-    bump_in_worktree, run_bump, BumpDeps, BumpOptions, BumpReport, CheckResults, CheckStatus,
-    ReleaseInfo, SmokeOutcome, SmokeTicket, ValidateOutcome, NO_TICKETS_NOTE, SMOKE_WORKFLOWS,
+    bump_in_worktree, is_base_repo, pin_on_branch, run_bump, BumpDeps, BumpOptions, BumpReport,
+    CheckResults, CheckStatus, ReleaseInfo, SmokeOutcome, SmokeTicket, ValidateOutcome,
+    NO_TICKETS_NOTE, SMOKE_WORKFLOWS,
 };
 pub use cache_ttl::{
     brief_cache_ttl, cache_ttl_env, resolve_step_cache_ttl, role_default_cache_ttl, CacheTtl,

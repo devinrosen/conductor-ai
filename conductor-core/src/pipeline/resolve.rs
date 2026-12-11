@@ -12,6 +12,10 @@
 //! with a base moves to a newer one its worktree pins (a pin-bump PR, #3663). It records the
 //! new base on its row, so child runs and resumes rebuild from it. An older pin, or a pin
 //! change in the registered checkout, changes nothing for a run that has a base.
+//!
+//! [`BASE_DIR_ENV`] (`CONDUCTOR_PIPELINE_BASE_DIR`) replaces the pinned base with an unpacked,
+//! unreleased one, whatever version the repo pins (#3594). A repo without a pin is unaffected.
+//! Its checksum is a hash of the unpacked tree, so a resume needs the same, unchanged directory.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -20,8 +24,8 @@ use std::sync::{Mutex, OnceLock};
 use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
 use super::base::{
-    base_cache_root, cached_base, default_release_url, fetch_base, http_download, Downloader,
-    FetchedBase,
+    base_cache_root, base_dir_override, cached_base, check_local_base, default_release_url,
+    fetch_base, http_download, local_base, Downloader, FetchedBase, BASE_DIR_ENV,
 };
 use super::pin::{compare_versions, read_pin};
 use super::read_repo_tree;
@@ -302,18 +306,65 @@ impl RunPipeline {
         release_url: &str,
         download: Downloader<'_>,
     ) -> Result<Self> {
+        Self::from_recorded_with(
+            base_dir_override().as_deref(),
+            version,
+            sha256,
+            working_dir,
+            repo_path,
+            policy,
+            cache_root,
+            release_url,
+            download,
+        )
+    }
+
+    /// [`from_recorded_in`](Self::from_recorded_in) with the unreleased base directory passed
+    /// in rather than read from [`BASE_DIR_ENV`].
+    #[allow(clippy::too_many_arguments)]
+    fn from_recorded_with(
+        override_dir: Option<&Path>,
+        version: Option<&str>,
+        sha256: Option<&str>,
+        working_dir: &Path,
+        repo_path: &Path,
+        policy: FetchPolicy,
+        cache_root: &Path,
+        release_url: &str,
+        download: Downloader<'_>,
+    ) -> Result<Self> {
         let Some(version) = version else {
             return Ok(Self::none());
         };
-        let base = locate(version, policy, cache_root, release_url, download)?;
+        let base = locate_with(
+            override_dir,
+            version,
+            policy,
+            cache_root,
+            release_url,
+            download,
+        )?;
         if let Some(recorded) = sha256 {
             if recorded != base.sha256 {
-                return Err(ConductorError::Workflow(format!(
-                    "pipeline base {version} changed since this run started: it recorded \
-                     SHA-256 {recorded}, the cached base has {}. Run `conductor pipeline fetch \
-                     {version}` after removing the cached copy, or start a new run",
-                    base.sha256
-                )));
+                let message = match override_dir {
+                    Some(dir) => format!(
+                        "pipeline base {version} changed since this run started: it recorded \
+                         SHA-256 {recorded}, the unreleased base at {} ({BASE_DIR_ENV}) has {}. \
+                         Point {BASE_DIR_ENV} at the same, unchanged directory the run started \
+                         with, or start a new run",
+                        dir.display(),
+                        base.sha256
+                    ),
+                    None => format!(
+                        "pipeline base {version} changed since this run started: it recorded \
+                         SHA-256 {recorded}, the cached base has {}. Run `conductor pipeline \
+                         fetch {version}` after removing the cached copy, or start a new run. A \
+                         run started against an unreleased base needs {BASE_DIR_ENV} set to the \
+                         same, unchanged directory",
+                        base.sha256
+                    ),
+                };
+                return Err(ConductorError::Workflow(message));
             }
         }
         Self::build(base, working_dir, repo_path)
@@ -488,6 +539,11 @@ impl PinFollower {
     pub fn follow_pin(&self) -> Option<&FallbackRoots> {
         let current = self.current_version().map(str::to_owned);
         let has_base = current.is_some();
+        // An unreleased base (BASE_DIR_ENV) stands in for every pinned version, so a newer pin
+        // would only "switch" to the same directory.
+        if has_base && base_dir_override().is_some() {
+            return self.roots();
+        }
         let pin = if has_base {
             // Only the worktree's own pin moves a run that has a base.
             if self.working_dir.as_os_str().is_empty() {
@@ -640,7 +696,24 @@ impl PinFollower {
 /// For callers that only read definitions (listings, loaders, validation after the cache was
 /// filled). A missing or malformed pin, or a pinned version that isn't cached, gives no roots
 /// and a warning, so a listing never fails because of the base.
+///
+/// With [`BASE_DIR_ENV`] set, a pinned repo gets the unreleased base's root instead.
 pub fn cached_fallback_roots(working_dir: &Path, repo_path: &Path) -> FallbackRoots {
+    cached_fallback_roots_with(
+        base_dir_override().as_deref(),
+        &base_cache_root(),
+        working_dir,
+        repo_path,
+    )
+}
+
+/// [`cached_fallback_roots`] with the unreleased base directory and the cache root passed in.
+fn cached_fallback_roots_with(
+    override_dir: Option<&Path>,
+    cache_root: &Path,
+    working_dir: &Path,
+    repo_path: &Path,
+) -> FallbackRoots {
     let version = match RunPipeline::pinned_version(working_dir, repo_path) {
         Ok(Some(v)) => v,
         Ok(None) => return FallbackRoots::default(),
@@ -649,7 +722,19 @@ pub fn cached_fallback_roots(working_dir: &Path, repo_path: &Path) -> FallbackRo
             return FallbackRoots::default();
         }
     };
-    match cached_base(&base_cache_root(), &version) {
+    if let Some(dir) = override_dir {
+        return match check_local_base(dir) {
+            Ok(_) => FallbackRoots::new([dir.to_path_buf()]).unwrap_or_else(|e| {
+                tracing::warn!("unreleased pipeline base at {} unusable: {e}", dir.display());
+                FallbackRoots::default()
+            }),
+            Err(e) => {
+                tracing::warn!("{e}; its files are not listed");
+                FallbackRoots::default()
+            }
+        };
+    }
+    match cached_base(cache_root, &version) {
         Some(base) => FallbackRoots::new([base.path]).unwrap_or_else(|e| {
             tracing::warn!("pipeline base {version} unusable: {e}");
             FallbackRoots::default()
@@ -671,6 +756,39 @@ fn locate(
     release_url: &str,
     download: Downloader<'_>,
 ) -> Result<FetchedBase> {
+    locate_with(
+        base_dir_override().as_deref(),
+        version,
+        policy,
+        cache_root,
+        release_url,
+        download,
+    )
+}
+
+/// The base for a pinned `version`: the unreleased base at `override_dir` when one is given
+/// (whatever its version, no download, no release checksum), else the cached release, fetched
+/// first under [`FetchPolicy::FetchIfMissing`].
+fn locate_with(
+    override_dir: Option<&Path>,
+    version: &str,
+    policy: FetchPolicy,
+    cache_root: &Path,
+    release_url: &str,
+    download: Downloader<'_>,
+) -> Result<FetchedBase> {
+    if let Some(dir) = override_dir {
+        let base = local_base(dir)?;
+        if base.version != version {
+            tracing::info!(
+                "pinned pipeline base {version}, using unreleased base {} (commit {}) from {}",
+                base.version,
+                base.commit,
+                dir.display()
+            );
+        }
+        return Ok(base);
+    }
     match policy {
         FetchPolicy::FetchIfMissing => fetch_base(cache_root, version, release_url, false, download),
         FetchPolicy::CacheOnly => cached_base(cache_root, version).ok_or_else(|| {
@@ -969,6 +1087,121 @@ mod tests {
         .unwrap();
         assert_eq!(rp.base_sha256(), Some(sum.as_str()));
         assert_eq!(calls.get(), 2, "tarball and checksum downloaded once");
+    }
+
+    #[test]
+    fn an_unreleased_base_dir_wins_over_a_cached_base_of_another_version() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(cache.path(), "9.9.9", &[("workflows/a.wf", "cached")]);
+        let unpacked =
+            super::super::base::tests::unpacked_base("1.0.0", &[("workflows/a.wf", "new")]);
+        for policy in [FetchPolicy::FetchIfMissing, FetchPolicy::CacheOnly] {
+            let got = locate_with(
+                Some(unpacked.path()),
+                "9.9.9",
+                policy,
+                cache.path(),
+                "http://unused",
+                &no_download,
+            )
+            .unwrap();
+            assert_eq!(got.path, unpacked.path());
+            assert_eq!(got.version, "1.0.0");
+            assert_eq!(got.commit, "deadbeef");
+        }
+        // A pin with nothing cached and no network still resolves through the override.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(locate_with(
+            Some(unpacked.path()),
+            "8.8.8",
+            FetchPolicy::FetchIfMissing,
+            empty.path(),
+            "http://unused",
+            &no_download,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_unreleased_base_dir_without_a_manifest_is_an_error() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(cache.path(), "9.9.9", &[]);
+        let bad = tempfile::tempdir().unwrap();
+        let err = locate_with(
+            Some(bad.path()),
+            "9.9.9",
+            FetchPolicy::CacheOnly,
+            cache.path(),
+            "http://unused",
+            &no_download,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(BASE_DIR_ENV), "{err}");
+    }
+
+    #[test]
+    fn from_recorded_against_an_unreleased_base_checks_its_tree_hash() {
+        let cache = tempfile::tempdir().unwrap();
+        let unpacked =
+            super::super::base::tests::unpacked_base("1.0.0", &[("workflows/a.wf", "a")]);
+        let sha = local_base(unpacked.path()).unwrap().sha256;
+        let wt = repo(Some("9.9.9"), &[]);
+        let rebuild = |sha: &str| {
+            RunPipeline::from_recorded_with(
+                Some(unpacked.path()),
+                Some("1.0.0"),
+                Some(sha),
+                wt.path(),
+                wt.path(),
+                FetchPolicy::CacheOnly,
+                cache.path(),
+                "http://unused",
+                &no_download,
+            )
+        };
+        let rp = rebuild(&sha).unwrap();
+        assert_eq!(rp.base_sha256(), Some(sha.as_str()));
+        std::fs::write(unpacked.path().join(".conductor/workflows/a.wf"), "edited").unwrap();
+        let err = rebuild(&sha).unwrap_err().to_string();
+        assert!(err.contains("changed since this run started"), "{err}");
+        assert!(err.contains(BASE_DIR_ENV), "{err}");
+    }
+
+    #[test]
+    fn cached_fallback_roots_use_the_unreleased_base_only_for_a_pinned_repo() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base(cache.path(), "9.9.9", &[("workflows/a.wf", "a")]);
+        let unpacked = super::super::base::tests::unpacked_base("1.0.0", &[]);
+        let pinned = repo(Some("9.9.9"), &[]);
+        let roots = cached_fallback_roots_with(
+            Some(unpacked.path()),
+            cache.path(),
+            pinned.path(),
+            pinned.path(),
+        );
+        assert_eq!(roots, FallbackRoots::new([unpacked.path()]).unwrap());
+        // Without the override, the cached release.
+        let roots = cached_fallback_roots_with(None, cache.path(), pinned.path(), pinned.path());
+        assert_eq!(
+            roots,
+            FallbackRoots::new([cache.path().join("9.9.9")]).unwrap()
+        );
+        // No pin, no base, even with the override.
+        let unpinned = repo(None, &[]);
+        assert!(cached_fallback_roots_with(
+            Some(unpacked.path()),
+            cache.path(),
+            unpinned.path(),
+            unpinned.path(),
+        )
+        .is_empty());
+        // A broken override lists nothing rather than the cached release.
+        let bad = tempfile::tempdir().unwrap();
+        assert!(
+            cached_fallback_roots_with(Some(bad.path()), cache.path(), pinned.path(), pinned.path())
+                .is_empty()
+        );
     }
 
     #[test]

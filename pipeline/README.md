@@ -94,6 +94,44 @@ The checksum comes from the same release as the tarball, so it guards against co
 mismatched downloads, not against a compromised release. The trust root is GitHub's TLS and
 the `v*` tag ruleset.
 
+## Testing an unreleased base
+
+A base problem used to show up only after a release, when a downstream repo moved to it
+(#3567, #3586). To try a base built from a conductor-ai branch first (#3594):
+
+- `CONDUCTOR_PIPELINE_BASE_DIR=<dir>`, where `<dir>` holds an unpacked `package-base.sh`
+  tarball (`tar -xzf conductor-pipeline-base-X.Y.Z.tar.gz -C <dir>`, so
+  `<dir>/.conductor/pipeline-base.toml` exists), makes that directory the base layer of every
+  repo that pins a base, whatever version it pins: runs, child runs, resumes, listings,
+  `workflow validate` and its `--dry-run` smokes. Nothing is downloaded and no release
+  checksum is checked. A version that differs from the pin is logged. A repo that pins no
+  base is unaffected, and a directory without the manifest is an error, never a silent
+  fallback to the cached release.
+- `conductor workflow validate --base-dir <dir>` sets the variable for that command (and its
+  smoke runs and script steps) and prints which base it used (on stderr with `--json`).
+- A run records the manifest's version and, as its checksum, a SHA-256 of the unpacked files
+  (paths and contents), so a child run or a resume needs the variable set to the same,
+  unchanged directory; without it, or after an edit, it refuses rather than switch bases. A
+  run with a base doesn't follow a newer pin while the variable is set. It is for validation
+  and smokes, not for real runs.
+- `conductor pipeline smoke --base-dir <dir> [--repo <slug>]... [--ticket <id>]
+  [--keep-worktrees] [--json]` checks every registered repo whose default branch pins a base
+  (conductor-ai itself excluded), or each `--repo`: in a throwaway worktree
+  `chore-base-smoke-<commit>` from the default branch it runs `workflow validate --all` and
+  the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr`, `quick-fix-pr` and
+  `verify-and-merge` with the variable set, like `pipeline bump`'s checks (the ticket smokes
+  use the repo's most recent known ticket without `--ticket`), then deletes the worktree. It
+  reports each repo (a repo without a pin is skipped) and exits 1 when any check failed.
+- `scripts/release/smoke-downstream.sh [--ref <ref>] [--repo <slug>]... [--keep <dir>]`
+  packages the base from `<ref>` (default `HEAD`) at the version `pipeline/base.toml` holds
+  there, unpacks it into a temp dir and runs `pipeline smoke` against it, exiting with its
+  status. `CONDUCTOR_BIN` names the conductor binary (default `conductor` on `PATH`); before
+  a release, use the one built from the release branch. `--keep` leaves the package in
+  `<dir>`. It is a step of the release checklist ("Smoke before releasing" in CLAUDE.md).
+
+The dry-run smokes record cancelled runs in the conductor database, like every smoke.
+`conductor pipeline drift` still compares with the cached pinned base.
+
 ## Running the repo's fixture tests in CI
 
 A repo's CI has no pipeline base, so its fixture tests can't load base libraries or the base's test helpers. The

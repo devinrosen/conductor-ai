@@ -1427,6 +1427,18 @@ pub fn resolve_smoke_ticket(
         .map(|t| SmokeTicket::from_ticket(&t, repo_id, false)))
 }
 
+/// Whether `remote_url` is conductor-ai itself, whose `.conductor/` is the base's source.
+pub fn is_base_repo(remote_url: &str) -> bool {
+    crate::github::parse_github_remote(remote_url)
+        .is_some_and(|(owner, repo)| owner == BASE_OWNER && repo == BASE_REPO)
+}
+
+/// The base version `base_branch` of a registered repo pins, read as `pipeline bump` reads
+/// it: `origin/<base>` after a fetch, else the checkout's file. `None` without a pin.
+pub fn pin_on_branch(main_checkout: &Path, base_branch: &str) -> Result<Option<String>> {
+    pin_before(main_checkout, base_branch)
+}
+
 /// The pin on the base branch: `origin/<base>` when it exists, else the checkout's file.
 /// Reading the branch, not a worktree, keeps a re-run after a failure (whose worktree
 /// already holds the new pin) on the right old version. It fetches `origin <base>` first,
@@ -2491,6 +2503,14 @@ mod tests {
             rusqlite::params![ts, repo_id, source_id],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn is_base_repo_matches_only_conductor_ai() {
+        assert!(is_base_repo("git@github.com:devinrosen/conductor-ai.git"));
+        assert!(is_base_repo("https://github.com/devinrosen/conductor-ai"));
+        assert!(!is_base_repo("https://github.com/devinrosen/aperture"));
+        assert!(!is_base_repo("/local/path"));
     }
 
     #[test]

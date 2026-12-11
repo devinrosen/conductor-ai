@@ -579,6 +579,12 @@ pub enum WorkflowCommands {
         /// Print one JSON object per smoke (one per line) instead of the human output
         #[arg(long, requires = "dry_run", conflicts_with = "templates")]
         json: bool,
+        /// Use an unpacked pipeline base (a scripts/release/package-base.sh tarball extracted
+        /// there) instead of the release the repo pins, whatever its version: no download
+        /// and no release checksum. Same as setting CONDUCTOR_PIPELINE_BASE_DIR. A repo that
+        /// pins no base is unaffected
+        #[arg(long, value_name = "DIR")]
+        base_dir: Option<std::path::PathBuf>,
     },
     /// Resume a failed or stalled workflow run
     #[command(
@@ -1177,6 +1183,39 @@ pub enum PipelineCommands {
         /// instead of deleting them
         #[arg(long)]
         keep_stale: bool,
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate and smoke every registered repo that pins a pipeline base against an
+    /// unreleased base, before releasing it (#3594).
+    ///
+    /// --base-dir is an unpacked scripts/release/package-base.sh output
+    /// (scripts/release/smoke-downstream.sh builds one from a branch and calls this). For
+    /// each registered repo whose default branch pins a base (conductor-ai itself excluded),
+    /// it creates a throwaway conductor worktree (chore-base-smoke-<commit>) from the default
+    /// branch and runs `workflow validate --all` and the dry-run smokes of ticket-to-pr,
+    /// iterate-pr, review-pr, quick-fix-pr and verify-and-merge there with
+    /// CONDUCTOR_PIPELINE_BASE_DIR set, so the base layer is the unreleased one whatever
+    /// version the repo pins. The worktree is deleted afterwards and never pushed.
+    ///
+    /// Without --ticket, the ticket smokes use each repo's most recent known ticket; a repo
+    /// with none skips them. A repo without a pin is skipped.
+    ///
+    /// Exit status: 0 when every check passed or was skipped, 1 when any failed.
+    Smoke {
+        /// Unpacked pipeline base to test (holds .conductor/pipeline-base.toml)
+        #[arg(long, value_name = "DIR")]
+        base_dir: std::path::PathBuf,
+        /// Registered repo slug to smoke (repeatable; default: every repo that pins a base)
+        #[arg(long = "repo", value_name = "SLUG")]
+        repos: Vec<String>,
+        /// Conductor ticket ID for the ticket smokes (needs exactly one --repo)
+        #[arg(long)]
+        ticket: Option<String>,
+        /// Keep each throwaway worktree instead of deleting it
+        #[arg(long)]
+        keep_worktrees: bool,
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
