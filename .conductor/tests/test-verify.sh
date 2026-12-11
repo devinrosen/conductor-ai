@@ -244,7 +244,8 @@ commit_file "$repo" README.md "hi" change
 run_script verify.sh FEATURE_BASE_BRANCH=no-such-branch
 assert_exit 0
 assert_no_markers
-assert_stderr_contains "could not find the merge base with no-such-branch; checking every crate"
+assert_stderr_contains "could not find the merge base with no-such-branch"
+assert_stderr_contains "; checking every crate"
 assert_jq '[.checks[] | select(.name | startswith("cargo nextest")) | .name] == ["cargo nextest -p conductor-core", "cargo nextest -p conductor-cli", "cargo nextest -p conductor-tui", "cargo nextest -p conductor-web"]'
 assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
 assert_eq "pass" "$(check_status)" "script tests status"
