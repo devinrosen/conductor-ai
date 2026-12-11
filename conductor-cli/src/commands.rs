@@ -1320,6 +1320,84 @@ pub enum PipelineCommands {
         #[arg(long, value_enum, default_value_t = HookContextFormat::Json)]
         format: HookContextFormat,
     },
+    /// Print the squash commit message for a PR (#3708), for verify-and-merge's
+    /// squash-merge.sh.
+    ///
+    /// Reads the PR as `gh pr view --json title,body,commits` prints it. The subject is
+    /// `<title> (#N)`; the body is the PR's Summary (or first paragraph) without HTML comments
+    /// or sentences naming a local path, a `Closes #N` line per linked issue, and the commits'
+    /// Co-Authored-By and Claude-Session trailers, deduplicated. The rules are conductor-core's
+    /// `pipeline::commit_message`. Reads no database and no conductor config.
+    ///
+    /// Exit status: 0, or 1 when the PR JSON can't be read or the PR number isn't a number,
+    /// printed on stderr.
+    CommitMessage {
+        /// The PR JSON file (`-`: stdin)
+        #[arg(long, value_name = "FILE")]
+        pr_json: std::path::PathBuf,
+        /// The PR number (default: $PR_NUMBER)
+        #[arg(long, value_name = "N")]
+        pr_number: Option<String>,
+        /// The linked issue numbers, separated by spaces (default: $LINKED_ISSUES; a `{{...}}`
+        /// placeholder counts as none)
+        #[arg(long, value_name = "NUMBERS")]
+        issues: Option<String>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = CommitMessageFormat::Json)]
+        format: CommitMessageFormat,
+    },
+    /// Print the PR description built from the engine's prior_contexts (#3708), for
+    /// pr-body.sh, or splice a `## Smokes` section into an existing PR body.
+    ///
+    /// Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS
+    /// environment variable, and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the
+    /// literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to
+    /// PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database
+    /// and no conductor config.
+    ///
+    /// With `--replace-in FILE` (only with `--section smokes`), prints that PR body with its
+    /// `## Smokes` section replaced (or inserted before `## Risks and open questions`, else
+    /// before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a
+    /// push. The section is `--section-file`'s text when given, else built from the prior
+    /// contexts; without one the body is printed unchanged.
+    ///
+    /// Exit status: 0 (with no output when there is nothing to write), or 1: with nothing on
+    /// stderr when the prior contexts are empty or a bare `{{...}}` template, with the reason
+    /// on stderr when they can't be read.
+    PrBody {
+        /// Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+        #[arg(long, value_name = "FILE")]
+        input: Option<std::path::PathBuf>,
+        /// The text to print (default: $PR_BODY_SECTION, else the whole body)
+        #[arg(long, value_enum)]
+        section: Option<PrBodySectionArg>,
+        /// The PR body file to put the `## Smokes` section in
+        #[arg(long, value_name = "FILE", requires = "section")]
+        replace_in: Option<std::path::PathBuf>,
+        /// The rendered `## Smokes` section to put in `--replace-in`'s body
+        #[arg(long, value_name = "FILE", requires = "replace_in")]
+        section_file: Option<std::path::PathBuf>,
+    },
+}
+
+/// The output of `pipeline commit-message`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CommitMessageFormat {
+    /// One line of JSON: `{"subject": …, "body": …}`
+    Json,
+    /// `Subject: …`, `Body:` and the body, as squash-merge.sh's dry run prints it
+    Text,
+}
+
+/// The text `pipeline pr-body` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PrBodySectionArg {
+    /// The whole description
+    Full,
+    /// Only the `## Smokes` section
+    Smokes,
+    /// Only the Decisions text, without its heading
+    Decisions,
 }
 
 /// The output of `pipeline review-state`.

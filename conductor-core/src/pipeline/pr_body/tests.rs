@@ -1,0 +1,461 @@
+//! The PR description and the `## Smokes` splice (#3708). The golden cases are every
+//! pr-body.sh call of `.conductor/tests/test-pr-body.sh` as of #3707 plus new ones (non-ASCII
+//! text, a no-break space after a period, CRLF, object outputs, smoke and decision edge
+//! cases, path and untested-claim variants), with the exact stdout and exit status the jq
+//! version gave; and the update-pr-smokes.sh cases of `test-smoke-workflows.sh` plus new ones,
+//! with the exact body file the awk version wrote.
+
+use serde_json::{json, Value};
+
+use super::*;
+
+const GOLDEN: &str = include_str!("testdata/pr_body_golden.jsonl");
+const SPLICE_GOLDEN: &str = include_str!("testdata/smokes_splice_golden.jsonl");
+
+#[test]
+fn every_recorded_pr_body_output_is_reproduced_byte_for_byte() {
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for (n, line) in GOLDEN.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        count += 1;
+        let case: Value = serde_json::from_str(line).expect("golden line is JSON");
+        let name = case["case"].as_str().unwrap_or("?");
+        let prior = case["prior_contexts"].as_str().expect("prior_contexts");
+        let feedback = case["gate_feedback"]
+            .as_str()
+            .filter(|f| *f != "{{human_review.feedback}}");
+        let section = Section::from_env_value(case["section"].as_str().unwrap_or(""));
+        let want_exit = case["exit"].as_i64().expect("exit");
+        let want_stderr = case["stderr_nonempty"].as_bool().expect("stderr_nonempty");
+        let want = case["stdout"].as_str().expect("stdout");
+        let got = pr_body(prior, feedback, section);
+        let ok = match (&got, want_exit) {
+            (Ok(Some(text)), 0) => format!("{text}\n") == want,
+            (Ok(None), 0) => want.is_empty(),
+            (Err(PrBodyError::Unusable), 1) => !want_stderr && want.is_empty(),
+            (Err(PrBodyError::Parse(_)), code) => code != 0 && want_stderr && want.is_empty(),
+            _ => false,
+        };
+        if !ok {
+            failures.push(format!(
+                "line {} ({name}):\n  want exit {want_exit} {want:?}\n  got  {got:?}",
+                n + 1
+            ));
+        }
+    }
+    assert!(count >= 60, "expected the recorded cases, found {count}");
+    assert!(
+        failures.is_empty(),
+        "{} of {count} golden cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn every_recorded_smokes_splice_is_reproduced_byte_for_byte() {
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for (n, line) in SPLICE_GOLDEN.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        count += 1;
+        let case: Value = serde_json::from_str(line).expect("golden line is JSON");
+        let name = case["case"].as_str().unwrap_or("?");
+        let prior = case["prior_contexts"].as_str().expect("prior_contexts");
+        let body = case["body"].as_str().expect("body");
+        let want_section = case["section"].as_str().expect("section");
+        let want = case["output"].as_str().expect("output");
+        let section = pr_body(prior, None, Section::Smokes)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if section != want_section {
+            failures.push(format!(
+                "line {} ({name}): section\n  want {want_section:?}\n  got  {section:?}",
+                n + 1
+            ));
+            continue;
+        }
+        let got = replace_smokes_section(body, &section);
+        if got != want {
+            failures.push(format!(
+                "line {} ({name}):\n  want {want:?}\n  got  {got:?}",
+                n + 1
+            ));
+        }
+    }
+    assert!(count >= 10, "expected the recorded cases, found {count}");
+    assert!(
+        failures.is_empty(),
+        "{} of {count} golden cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// One prior_contexts entry, with `so` as its JSON-string structured output.
+fn entry(step: &str, context: &str, so: Option<Value>) -> Value {
+    let mut e = json!({"step": step, "iteration": 0, "context": context, "markers": []});
+    if let Some(so) = so {
+        e["structured_output"] = Value::String(so.to_string());
+    }
+    e
+}
+
+fn contexts(entries: &[Value]) -> String {
+    Value::Array(entries.to_vec()).to_string()
+}
+
+fn plan(so: Value) -> Value {
+    entry("plan", "x", Some(so))
+}
+
+fn verify_pass() -> Value {
+    entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "cargo nextest -p conductor-core", "status": "pass", "summary": "12 tests run: 12 passed"},
+            {"name": "cargo clippy", "status": "pass", "summary": ""},
+            {"name": "cargo fmt", "status": "fail", "summary": "diff"}
+        ]})),
+    )
+}
+
+fn smokes_verify(run: &str) -> Value {
+    entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [], "smokes": [
+            {"workflow": "child", "reason": "changed", "status": "pass", "run_id": run},
+            {"workflow": "parent", "reason": "calls child", "status": "fail", "run_id": "01BAD"},
+            {"workflow": "ticket-to-pr", "reason": "calls parent", "status": "skip",
+             "detail": "no value for required input ticket_id\nmore"}
+        ]})),
+    )
+}
+
+fn full(entries: &[Value], feedback: Option<&str>) -> String {
+    pr_body(&contexts(entries), feedback, Section::Full)
+        .expect("builds")
+        .expect("has a body")
+}
+
+#[test]
+fn a_full_body_has_every_section_in_order() {
+    let p = plan(
+        json!({"summary": "Plan summary.", "risks": ["A risk", "", 3],
+        "decisions": [{"question": "Q?", "default": "D", "defers": "item"}]}),
+    );
+    let body = full(
+        &[
+            p,
+            entry("implement", "Changed it.", None),
+            verify_pass(),
+            smokes_verify("01R"),
+        ],
+        Some(""),
+    );
+    assert_eq!(
+        body,
+        "## Summary\n\nPlan summary.\n\n## Implementation\n\nChanged it.\n\n## Decisions\n\n\
+         The plan gate settled these before implementation:\n\n1. Q?\n   - Default: D\n   - Defers: item\n\n\
+         Answer at the gate: kept the defaults.\n\nDeferred acceptance items: item\n\n\
+         ## Verification\n\nPASS\n\n\
+         ## Smokes\n\n`conductor workflow validate --dry-run` from this branch's worktree:\n\n\
+         - `child` (changed): pass, run `01R`\n- `parent` (calls child): FAIL, run `01BAD`\n\
+         - `ticket-to-pr` (calls parent): skipped, no value for required input ticket_id\n\n\
+         ## Risks and open questions\n\n- A risk"
+    );
+}
+
+#[test]
+fn verification_lists_the_passing_checks_of_the_last_verify_with_output() {
+    let body = full(&[plan(json!({"summary": "S."})), verify_pass()], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - cargo nextest -p conductor-core: 12 tests run: 12 passed\n- cargo clippy"
+    );
+}
+
+#[test]
+fn without_a_plan_the_implement_summary_is_the_summary() {
+    let body = full(
+        &[
+            entry(
+                "implement-ticket",
+                "Fixed the crash. Nothing was built or tested here.",
+                None,
+            ),
+            verify_pass(),
+        ],
+        None,
+    );
+    assert!(
+        body.starts_with("## Summary\n\nFixed the crash.\n\n## Verification"),
+        "{body}"
+    );
+    assert!(!body.contains("## Implementation"));
+}
+
+#[test]
+fn nothing_to_write_is_empty_output_and_unusable_contexts_are_an_error() {
+    assert_eq!(pr_body("[]", None, Section::Full), Ok(None));
+    assert_eq!(
+        pr_body(&contexts(&[verify_pass()]), None, Section::Full),
+        Ok(None)
+    );
+    assert_eq!(
+        pr_body(
+            &contexts(&[entry(
+                "implement",
+                "Nothing was built or tested here.",
+                None
+            )]),
+            None,
+            Section::Full
+        ),
+        Ok(None)
+    );
+    assert_eq!(pr_body("", None, Section::Full), Err(PrBodyError::Unusable));
+    assert_eq!(
+        pr_body("  {{prior_contexts}}\n", None, Section::Full),
+        Err(PrBodyError::Unusable)
+    );
+    assert!(matches!(
+        pr_body("not json", None, Section::Full),
+        Err(PrBodyError::Parse(_))
+    ));
+    assert!(matches!(
+        pr_body("[1]", None, Section::Smokes),
+        Err(PrBodyError::Parse(_))
+    ));
+}
+
+#[test]
+fn each_section_alone() {
+    let ctx = contexts(&[
+        plan(json!({"summary": "S.", "decisions": [{"question": "Q?"}]})),
+        smokes_verify("01R"),
+    ]);
+    let smokes = pr_body(&ctx, None, Section::Smokes).unwrap().unwrap();
+    assert!(
+        smokes.starts_with("## Smokes\n\n`conductor workflow validate"),
+        "{smokes}"
+    );
+    assert!(!smokes.contains("## Summary"));
+    let decisions = pr_body(&ctx, Some(""), Section::Decisions)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decisions,
+        "The plan gate settled these before implementation:\n\n1. Q?\n   - Default: none\n\n\
+         Answer at the gate: kept the defaults."
+    );
+    assert_eq!(pr_body(&ctx, None, Section::Decisions), Ok(None));
+    let no_smokes = contexts(&[verify_pass()]);
+    assert_eq!(pr_body(&no_smokes, None, Section::Smokes), Ok(None));
+}
+
+#[test]
+fn decisions_follow_the_gate() {
+    let p = plan(json!({"summary": "S.", "decisions": [
+        {"question": "Fix it here?", "default": "No", "defers": "x -> #9"},
+        {"question": "Rename?", "default": "Keep"}
+    ]}));
+    let entries = [p, entry("implement", "Did.", None)];
+    // The gate never ran.
+    assert!(!full(&entries, None).contains("## Decisions"));
+    // Defaults kept.
+    let kept = full(&entries, Some("  "));
+    assert!(kept
+        .contains("Answer at the gate: kept the defaults.\n\nDeferred acceptance items: x -> #9"));
+    // Feedback quoted, paths scrubbed.
+    let fb = full(
+        &entries,
+        Some("Fix them here. See /Users/me/x/y.\nKeep {braces}."),
+    );
+    assert!(fb.contains("Answer at the gate:\n\n> Fix them here.\n> Keep {braces}.\n\nDefers (if the default was kept): x -> #9"), "{fb}");
+    assert!(!fb.contains("kept the defaults"));
+}
+
+#[test]
+fn smokes_list_pass_skip_fail_and_the_database_note() {
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "smokes": [
+            {"workflow": "a", "status": "skip"},
+            {"workflow": "b", "status": "weird"},
+            {"workflow": "", "status": "pass"},
+            "junk",
+            {"workflow": "c", "status": "pass", "run_id": "R", "db_note": "a copy of the conductor database"}
+        ]})),
+    );
+    assert_eq!(
+        pr_body(&contexts(&[v]), None, Section::Smokes)
+            .unwrap()
+            .unwrap(),
+        "## Smokes\n\n`conductor workflow validate --dry-run` from this branch's worktree:\n\n\
+         - `a`: skipped, \n- `b`: FAIL\n- `c`: pass, run `R`\n\n\
+         Run against a copy of the conductor database."
+    );
+}
+
+#[test]
+fn a_call_workflow_summary_entry_does_not_hide_verify() {
+    let summary_entry = entry("verify", "Child workflow verify completed.", None);
+    let body = full(
+        &[
+            plan(json!({"summary": "S."})),
+            smokes_verify("01R"),
+            summary_entry,
+        ],
+        None,
+    );
+    assert!(body.contains("## Smokes"), "{body}");
+}
+
+#[test]
+fn untested_claims_are_dropped_and_behaviour_sentences_kept() {
+    for s in [
+        "Nothing was built or tested here.",
+        "The tests were not run.",
+        "Clippy hasn't been run.",
+        "I didn't run any cargo commands.",
+        "Not run: cargo build.",
+        "Left it to the verify step.",
+        "The new tests are uncompiled.",
+        "NEVER BUILT.",
+        "The café was not tested.",
+        "It was not\u{a0}tested.",
+    ] {
+        assert!(untested(s), "{s}");
+    }
+    for s in [
+        "The hook does not run on dry runs.",
+        "The build step does not run on dry runs.",
+        "Tests were added for the parser.",
+        "It has not yet been compiled.",
+        "The snot tested.",
+        "Énot tested.",
+        "notbuilt fine.",
+    ] {
+        assert!(!untested(s), "{s}");
+    }
+}
+
+#[test]
+fn local_paths_are_scrubbed_from_summary_and_implementation() {
+    let body = full(
+        &[
+            plan(
+                json!({"summary": "Adds X. Plan written to /Users/me/r/.git/worktrees/w/PLAN.md."}),
+            ),
+            entry(
+                "implement",
+                "Changed Y. Plan at '/home/me/r/x/'. See ~/.conductor/config.toml.",
+                None,
+            ),
+        ],
+        None,
+    );
+    assert_eq!(
+        body,
+        "## Summary\n\nAdds X.\n\n## Implementation\n\nChanged Y. See ~/.conductor/config.toml."
+    );
+}
+
+#[test]
+fn non_ascii_text_is_kept_intact() {
+    let body = full(
+        &[
+            plan(
+                json!({"summary": "Café — naïve 🚀.\u{a0}Plan at /Users/me/r/PLAN.md. Größe.", "risks": ["Ünïcode — ok"]}),
+            ),
+            entry(
+                "implement",
+                "\u{a0}Émoji 🎉 stays.\u{a0}Tests were not run.",
+                None,
+            ),
+        ],
+        None,
+    );
+    assert_eq!(
+        body,
+        "## Summary\n\nCafé — naïve 🚀. Größe.\n\n## Implementation\n\nÉmoji 🎉 stays.\n\n\
+         ## Risks and open questions\n\n- Ünïcode — ok"
+    );
+}
+
+const SECTION: &str = "## Smokes\n\n`conductor workflow validate --dry-run` from this branch's worktree:\n\n- `child` (changed): pass, run `01NEW`";
+
+#[test]
+fn replacing_smokes_leaves_the_other_sections_byte_identical() {
+    let before = "## Summary\n\nCafé — s.\n\n## Smokes\n\n- `child` (changed): pass, run `01OLD`\n\n## Risks and open questions\n\n- r\n\nCloses #1";
+    let after = replace_smokes_section(before, SECTION);
+    assert_eq!(
+        after,
+        format!("## Summary\n\nCafé — s.\n\n{SECTION}\n\n## Risks and open questions\n\n- r\n\nCloses #1\n")
+    );
+    assert!(!after.contains("01OLD"));
+}
+
+#[test]
+fn smokes_go_before_risks_else_before_a_trailing_closes_line_else_at_the_end() {
+    assert_eq!(
+        replace_smokes_section(
+            "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nFixes #2\n",
+            SECTION
+        ),
+        format!("## Summary\n\ns\n\n{SECTION}\n\n## Risks and open questions\n\n- r\n\nFixes #2\n")
+    );
+    assert_eq!(
+        replace_smokes_section("## Summary\n\ns\n\nCloses #3453", SECTION),
+        format!("## Summary\n\ns\n\n{SECTION}\n\nCloses #3453\n")
+    );
+    assert_eq!(
+        replace_smokes_section("## Summary\n\ns", SECTION),
+        format!("## Summary\n\ns\n\n{SECTION}\n")
+    );
+    // A Closes line that isn't the last line doesn't count, nor does a lowercase one.
+    assert_eq!(
+        replace_smokes_section("## Summary\n\ncloses #1", SECTION),
+        format!("## Summary\n\ncloses #1\n\n{SECTION}\n")
+    );
+}
+
+#[test]
+fn an_update_after_a_push_swaps_the_old_smokes_for_the_new() {
+    let first = pr_body(
+        &contexts(&[smokes_verify("01FIRST")]),
+        None,
+        Section::Smokes,
+    )
+    .unwrap()
+    .unwrap();
+    let body = replace_smokes_section(
+        "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nCloses #1",
+        &first,
+    );
+    let second = pr_body(
+        &contexts(&[smokes_verify("01SECOND")]),
+        None,
+        Section::Smokes,
+    )
+    .unwrap()
+    .unwrap();
+    let updated = replace_smokes_section(&body, &second);
+    assert!(updated.contains("run `01SECOND`"));
+    assert!(!updated.contains("01FIRST"));
+    assert_eq!(updated.matches("## Smokes").count(), 1);
+    assert!(updated.ends_with("\n\nCloses #1\n"), "{updated}");
+    // Running it again changes nothing.
+    assert_eq!(replace_smokes_section(&updated, &second), updated);
+}

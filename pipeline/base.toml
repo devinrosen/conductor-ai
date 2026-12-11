@@ -12,7 +12,9 @@ version = "0.28.0"
 # lib-verify-config.sh reads verify.toml with `conductor pipeline verify-config` (#3705), and
 # aggregate-reviews.sh and hook-context.sh call `conductor pipeline review-state` and
 # `hook-context` (#3707; an older conductor fails the review closed and passes empty hook
-# values). It
+# values), and squash-merge.sh, pr-body.sh and update-pr-smokes.sh call `conductor pipeline
+# commit-message` and `pr-body` (#3708; an older conductor merges nothing and opens PRs with
+# --fill bodies). It
 # stays commented until `version` reaches 0.29.0, since it may not be above `version`.
 # min_conductor = "0.29.0"
 
