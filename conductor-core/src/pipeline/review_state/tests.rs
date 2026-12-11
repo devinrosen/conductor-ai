@@ -106,7 +106,11 @@ fn all_clear_approves() {
 #[test]
 fn a_warning_blocks_with_every_marker() {
     let a = agg(vec![
-        rev("review-architecture", false, json!([finding("src/a.rs", 10, "warning")])),
+        rev(
+            "review-architecture",
+            false,
+            json!([finding("src/a.rs", 10, "warning")]),
+        ),
         rev("review-security", true, json!([])),
     ]);
     assert!(!a.overall_approved);
@@ -125,7 +129,10 @@ fn a_critical_blocks_without_has_warnings() {
         false,
         json!([finding("src/a.rs", 10, "critical")]),
     )]);
-    assert_eq!(a.markers, vec!["has_review_issues", "has_blocking_findings"]);
+    assert_eq!(
+        a.markers,
+        vec!["has_review_issues", "has_blocking_findings"]
+    );
 }
 
 #[test]
@@ -140,17 +147,25 @@ fn a_suggestion_severity_finding_does_not_block() {
 
 #[test]
 fn unparseable_output_blocks() {
-    let a = agg(vec![json!({"step": "review-architecture", "context": "not json",
-                            "markers": [], "structured_output": null})]);
+    let a = agg(vec![
+        json!({"step": "review-architecture", "context": "not json",
+                            "markers": [], "structured_output": null}),
+    ]);
     assert!(!a.overall_approved);
-    assert!(a.blocking_findings[0].message.contains("no parseable output"));
+    assert!(a.blocking_findings[0]
+        .message
+        .contains("no parseable output"));
 }
 
 #[test]
 fn output_without_a_boolean_approved_blocks() {
-    let a = agg(vec![json!({"step": "review-architecture", "context": "", "markers": [],
-        "structured_output": "{\"approved\":\"yes\",\"findings\":[]}"})]);
-    assert!(a.blocking_findings[0].message.contains("no parseable output"));
+    let a = agg(vec![
+        json!({"step": "review-architecture", "context": "", "markers": [],
+        "structured_output": "{\"approved\":\"yes\",\"findings\":[]}"}),
+    ]);
+    assert!(a.blocking_findings[0]
+        .message
+        .contains("no parseable output"));
 }
 
 #[test]
@@ -159,8 +174,10 @@ fn an_object_structured_output_is_not_read_but_the_context_string_is() {
         "structured_output": {"approved": true, "findings": []},
         "context": "{\"approved\":true,\"findings\":[]}"})]);
     assert!(a.overall_approved);
-    let a = agg(vec![json!({"step": "review-architecture", "markers": [], "context": "",
-        "structured_output": {"approved": true, "findings": []}})]);
+    let a = agg(vec![
+        json!({"step": "review-architecture", "markers": [], "context": "",
+        "structured_output": {"approved": true, "findings": []}}),
+    ]);
     assert!(!a.overall_approved);
 }
 
@@ -178,7 +195,10 @@ fn a_suggestion_is_appended_to_the_message() {
     let mut f = finding("src/a.rs", 3, "warning");
     f["suggestion"] = json!("use foo_bar");
     let a = agg(vec![rev("review-architecture", false, json!([f]))]);
-    assert_eq!(a.blocking_findings[0].message, "m Suggested fix: use foo_bar");
+    assert_eq!(
+        a.blocking_findings[0].message,
+        "m Suggested fix: use foo_bar"
+    );
 }
 
 #[test]
@@ -210,12 +230,22 @@ fn no_reviewer_is_an_error() {
 fn a_non_object_entry_is_an_error() {
     assert!(aggregate(&[json!(1), rev("review-security", true, json!([]))], true).is_err());
     // null entries are skipped.
-    assert!(aggregate(&[json!(null), rev("review-security", true, json!([]))], true).is_ok());
+    assert!(aggregate(
+        &[json!(null), rev("review-security", true, json!([]))],
+        true
+    )
+    .is_ok());
 }
 
 // --- answered -----------------------------------------------------------------------------
 
-fn blocked_then_answered(by: &str, reply_list: Value, reviewer: &str, step: &str, sev: &str) -> Aggregate {
+fn blocked_then_answered(
+    by: &str,
+    reply_list: Value,
+    reviewer: &str,
+    step: &str,
+    sev: &str,
+) -> Aggregate {
     agg(vec![
         rev(step, false, json!([finding("src/db.rs", 10, sev)])),
         replies(reply_list),
@@ -258,13 +288,37 @@ fn an_untrusted_reply_does_not_answer() {
 
 #[test]
 fn a_bot_answers_a_warning_but_not_a_security_or_critical_finding() {
-    let bot = json!([reply("triage[bot]", "NONE", "Bot", "", "pushback on src/db.rs:10")]);
-    let a = blocked_then_answered("triage[bot]", bot.clone(), "review-architecture", "review-architecture", "warning");
+    let bot = json!([reply(
+        "triage[bot]",
+        "NONE",
+        "Bot",
+        "",
+        "pushback on src/db.rs:10"
+    )]);
+    let a = blocked_then_answered(
+        "triage[bot]",
+        bot.clone(),
+        "review-architecture",
+        "review-architecture",
+        "warning",
+    );
     assert!(a.overall_approved);
     assert_eq!(a.answered_findings[0].answered_by_person, Some(false));
-    let a = blocked_then_answered("triage[bot]", bot.clone(), "review-security", "review-security", "warning");
+    let a = blocked_then_answered(
+        "triage[bot]",
+        bot.clone(),
+        "review-security",
+        "review-security",
+        "warning",
+    );
     assert!(!a.overall_approved);
-    let a = blocked_then_answered("triage[bot]", bot, "review-architecture", "review-architecture", "critical");
+    let a = blocked_then_answered(
+        "triage[bot]",
+        bot,
+        "review-architecture",
+        "review-architecture",
+        "critical",
+    );
     assert!(!a.overall_approved);
 }
 
@@ -312,25 +366,65 @@ fn tagged(sev: &str, decision: Value) -> Value {
 fn an_in_range_decision_tag_is_decided_not_blocking() {
     let a = agg(vec![
         decisions(2),
-        rev("review-architecture", false, json!([tagged("warning", json!(2))])),
+        rev(
+            "review-architecture",
+            false,
+            json!([tagged("warning", json!(2))]),
+        ),
     ]);
     assert!(a.overall_approved);
     assert_eq!(a.decided_findings.len(), 1);
-    assert_eq!(a.decided_findings[0].decision, Some(serde_json::Number::from(2)));
-    assert!(to_jq_json(&a.decided_findings[0]).contains("\"severity\":\"warning\",\"decision\":2,\"message\""));
+    assert_eq!(
+        a.decided_findings[0].decision,
+        Some(serde_json::Number::from(2))
+    );
+    assert!(to_jq_json(&a.decided_findings[0])
+        .contains("\"severity\":\"warning\",\"decision\":2,\"message\""));
 }
 
 #[test]
 fn security_critical_and_out_of_range_tags_still_block() {
-    let a = agg(vec![decisions(2), rev("review-security", false, json!([tagged("warning", json!(1))]))]);
+    let a = agg(vec![
+        decisions(2),
+        rev(
+            "review-security",
+            false,
+            json!([tagged("warning", json!(1))]),
+        ),
+    ]);
     assert!(!a.overall_approved);
-    let a = agg(vec![decisions(2), rev("review-architecture", false, json!([tagged("critical", json!(1))]))]);
+    let a = agg(vec![
+        decisions(2),
+        rev(
+            "review-architecture",
+            false,
+            json!([tagged("critical", json!(1))]),
+        ),
+    ]);
     assert!(!a.overall_approved);
-    let a = agg(vec![decisions(2), rev("review-architecture", false, json!([tagged("warning", json!(3))]))]);
+    let a = agg(vec![
+        decisions(2),
+        rev(
+            "review-architecture",
+            false,
+            json!([tagged("warning", json!(3))]),
+        ),
+    ]);
     assert!(!a.overall_approved);
-    let a = agg(vec![rev("review-architecture", false, json!([tagged("warning", json!(1))]))]);
+    let a = agg(vec![rev(
+        "review-architecture",
+        false,
+        json!([tagged("warning", json!(1))]),
+    )]);
     assert!(!a.overall_approved);
-    let a = agg(vec![decisions(2), rev("review-architecture", false, json!([tagged("warning", json!(1.5))]))]);
+    let a = agg(vec![
+        decisions(2),
+        rev(
+            "review-architecture",
+            false,
+            json!([tagged("warning", json!(1.5))]),
+        ),
+    ]);
     assert!(!a.overall_approved);
     // A blocking finding never carries its decision tag.
     assert!(a.blocking_findings[0].decision.is_none());
@@ -363,7 +457,11 @@ fn off_diff_ties_keep_the_later_finding_and_sort_by_file_then_line() {
         rev_off("review-architecture", true, json!([]), one),
         rev_off("review-performance", true, json!([]), two),
     ]);
-    let titles: Vec<&str> = a.off_diff_findings.iter().map(|f| f.title.as_str()).collect();
+    let titles: Vec<&str> = a
+        .off_diff_findings
+        .iter()
+        .map(|f| f.title.as_str())
+        .collect();
     assert_eq!(titles, vec!["2", "3"]);
 }
 
@@ -372,19 +470,36 @@ fn off_diff_ties_keep_the_later_finding_and_sort_by_file_then_line() {
 #[test]
 fn warnings_block_false_lists_warnings_apart_and_approves() {
     let entries = vec![
-        rev("review-architecture", false, json!([finding("a.rs", 1, "warning")])),
-        rev("review-performance", false, json!([finding("b.rs", 1, "critical")])),
+        rev(
+            "review-architecture",
+            false,
+            json!([finding("a.rs", 1, "warning")]),
+        ),
+        rev(
+            "review-performance",
+            false,
+            json!([finding("b.rs", 1, "critical")]),
+        ),
         rev("review-error-handling", false, json!([])),
     ];
     let a = aggregate(&entries, false).unwrap();
     assert!(!a.overall_approved);
-    let blocking: Vec<&str> = a.blocking_findings.iter().map(|f| f.reviewer.as_str()).collect();
+    let blocking: Vec<&str> = a
+        .blocking_findings
+        .iter()
+        .map(|f| f.reviewer.as_str())
+        .collect();
     assert_eq!(blocking, vec!["Error Handling", "Performance"]);
     assert_eq!(a.nonblocking_warnings.len(), 1);
-    assert_eq!(a.nonblocking_warnings[0].labels, Some(vec!["refactor".to_string()]));
+    assert_eq!(
+        a.nonblocking_warnings[0].labels,
+        Some(vec!["refactor".to_string()])
+    );
     let a = aggregate(&entries[..1], false).unwrap();
     assert!(a.overall_approved);
-    assert!(a.summary.starts_with("No blocking findings; 1 warning(s) listed as not blocking"));
+    assert!(a
+        .summary
+        .starts_with("No blocking findings; 1 warning(s) listed as not blocking"));
 }
 
 // --- merge ----------------------------------------------------------------------------------
@@ -403,8 +518,13 @@ fn findings_sharing_a_symbol_nearby_merge_with_security_leading() {
     let f = &a.blocking_findings[0];
     assert_eq!(f.reviewer, "Security");
     assert_eq!(f.also_raised_by, Some(vec!["Architecture".to_string()]));
-    assert!(f.message.contains(" Also raised by Architecture at src/a.rs:10: m"));
-    assert_eq!(a.summary, "1 blocking finding(s) from Architecture, Security.");
+    assert!(f
+        .message
+        .contains(" Also raised by Architecture at src/a.rs:10: m"));
+    assert_eq!(
+        a.summary,
+        "1 blocking finding(s) from Architecture, Security."
+    );
 }
 
 #[test]
@@ -423,10 +543,14 @@ fn far_apart_or_unrelated_findings_stay_separate() {
 #[test]
 fn code_symbols_keep_identifiers_and_path_tails() {
     let s = code_symbols("Call conductor_core::pipeline::verifyPlan and the HashMap, not words");
-    let want: BTreeSet<String> = ["HashMap", "conductor_core::pipeline::verifyPlan", "verifyPlan"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let want: BTreeSet<String> = [
+        "HashMap",
+        "conductor_core::pipeline::verifyPlan",
+        "verifyPlan",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     assert_eq!(s, want);
 }
 
@@ -468,7 +592,9 @@ fn an_unanswered_previous_finding_is_carried_as_blocking() {
         f.message,
         "Still open from the previous review (abcdef01): neither fixed nor answered. old"
     );
-    assert!(a.summary.ends_with(" 1 finding(s) from the previous review are still open."));
+    assert!(a
+        .summary
+        .ends_with(" 1 finding(s) from the previous review are still open."));
 }
 
 #[test]
@@ -479,7 +605,9 @@ fn a_fixed_previous_finding_needs_a_changed_file() {
         check("fixed", ""),
     ]);
     assert!(a.overall_approved);
-    assert!(a.summary.contains("1 finding(s) from the previous review were fixed or answered."));
+    assert!(a
+        .summary
+        .contains("1 finding(s) from the previous review were fixed or answered."));
     let a = agg(vec![
         rev("review-architecture", true, json!([])),
         prev_round(json!(null), json!({})),
@@ -491,7 +619,11 @@ fn a_fixed_previous_finding_needs_a_changed_file() {
 #[test]
 fn a_previous_finding_raised_again_is_covered() {
     let a = agg(vec![
-        rev("review-architecture", false, json!([finding("src/a.rs", 9, "warning")])),
+        rev(
+            "review-architecture",
+            false,
+            json!([finding("src/a.rs", 9, "warning")]),
+        ),
         prev_round(json!(false), json!({})),
     ]);
     assert_eq!(a.blocking_findings.len(), 1);
@@ -509,7 +641,10 @@ fn unverified_is_listed_only_when_the_reviewer_looked_again() {
     let u = &a.unverified_findings[0];
     assert_eq!(u.reason, "diff [cut off] here");
     assert_eq!(u.last_change.as_deref(), Some("1234567"));
-    assert_eq!(u.message, "May be fixed in 1234567; not re-raised by Architecture. old");
+    assert_eq!(
+        u.message,
+        "May be fixed in 1234567; not re-raised by Architecture. old"
+    );
 
     // The raising reviewer didn't run: not confirmed, blocking.
     let a = agg(vec![
@@ -605,8 +740,8 @@ fn reviewer_table_matches_lib_reviewers() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../.conductor/scripts/lib-reviewers.sh");
     let script = std::fs::read_to_string(&path).expect("lib-reviewers.sh is readable");
-    let row = Regex::new(r#""([a-z-]+)":\s*\{name:\s*"([^"]+)",\s*labels:\s*\[([^\]]*)\]\}"#)
-        .unwrap();
+    let row =
+        Regex::new(r#""([a-z-]+)":\s*\{name:\s*"([^"]+)",\s*labels:\s*\[([^\]]*)\]\}"#).unwrap();
     let mut shell: Vec<(String, String, Vec<String>)> = row
         .captures_iter(&script)
         .map(|c| {

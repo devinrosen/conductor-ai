@@ -166,7 +166,9 @@ pub fn text(o: &Object, key: &str) -> String {
 
 /// `(.key // 0) | tonumber? // 0`.
 pub fn number(o: &Object, key: &str) -> Number {
-    field(o, key).and_then(tonumber).unwrap_or_else(|| Number::from(0))
+    field(o, key)
+        .and_then(tonumber)
+        .unwrap_or_else(|| Number::from(0))
 }
 
 /// jq's `tonumber?`: a number as is, a numeric string parsed, `None` otherwise.

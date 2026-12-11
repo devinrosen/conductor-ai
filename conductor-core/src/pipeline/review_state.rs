@@ -47,7 +47,9 @@ pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
 };
 
-use model::{alt, field, iter_values, num, number, objects, prefix_chars, text, tonumber, tostring};
+use model::{
+    alt, field, iter_values, num, number, objects, prefix_chars, text, tonumber, tostring,
+};
 
 /// The error when `prior_contexts` can't be read.
 pub const NOT_AN_ARRAY: &str = "PRIOR_CONTEXTS is empty or not a JSON array";
@@ -60,7 +62,10 @@ const MERGE_WINDOW: f64 = 10.0;
 /// The output of `conductor pipeline review-state --format json`: the aggregate as one line
 /// of JSON and exit status 0, or the fail-closed error aggregate and exit status 1 (the
 /// error message is the third value, for stderr).
-pub fn review_state_json(prior_contexts: &str, warnings_block: bool) -> (String, i32, Option<String>) {
+pub fn review_state_json(
+    prior_contexts: &str,
+    warnings_block: bool,
+) -> (String, i32, Option<String>) {
     match aggregate_text(prior_contexts, warnings_block) {
         Ok(agg) => (to_jq_json(&agg), 0, None),
         Err(msg) => (to_jq_json(&AggregateError::new(&msg)), 1, Some(msg)),
@@ -204,9 +209,12 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
     let mut decided = Vec::new();
     let mut blocking_all = Vec::new();
     for w in &reviewer_findings {
-        let decidable = w.f.decision.as_ref().is_some_and(|d| num(d) <= decision_count)
-            && w.f.reviewer != "Security"
-            && w.f.severity != "critical";
+        let decidable =
+            w.f.decision
+                .as_ref()
+                .is_some_and(|d| num(d) <= decision_count)
+                && w.f.reviewer != "Security"
+                && w.f.severity != "critical";
         if decidable {
             decided.push(w.f.clone());
         } else {
@@ -234,7 +242,8 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             let rv = alt(a.get("reviewer"))
                 .cloned()
                 .unwrap_or(Value::String(String::new()));
-            let rv_ok = rv == Value::String(b.f.reviewer.clone()) || rv == Value::String(b_step.clone());
+            let rv_ok =
+                rv == Value::String(b.f.reviewer.clone()) || rv == Value::String(b_step.clone());
             rv_ok && text(a, "file") == b.f.file && num(&number(a, "line")) == num(&b.f.line)
         });
         match a {
@@ -259,7 +268,10 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
 
     // Blocking findings of the previous review that no reviewer repeated (#3587).
     let pf = parsed_of("fetch-previous-round").unwrap_or_default();
-    let prev: Vec<&Object> = match (field(&pf, "previous_available"), pf.get("previous_blocking")) {
+    let prev: Vec<&Object> = match (
+        field(&pf, "previous_available"),
+        pf.get("previous_blocking"),
+    ) {
         (Some(Value::String(s)), Some(Value::Array(list))) if s == "true" => list
             .iter()
             .filter_map(Value::as_object)
@@ -306,7 +318,9 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             if file_changed
                 && f.reviewer != "Security"
                 && f.severity != "critical"
-                && fresh.iter().any(|r| r.name == f.reviewer && r.out.is_some())
+                && fresh
+                    .iter()
+                    .any(|r| r.name == f.reviewer && r.out.is_some())
             {
                 PrevState::Unverified
             } else {
@@ -406,7 +420,10 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
 
     // [review] warnings_block = false (#3722): warnings stop blocking, after the merge.
     let (blocking, nonblocking): (Vec<Finding>, Vec<Finding>) = if warnings_block {
-        (blocking_merged.into_iter().map(|w| w.f).collect(), Vec::new())
+        (
+            blocking_merged.into_iter().map(|w| w.f).collect(),
+            Vec::new(),
+        )
     } else {
         let mut blocking = Vec::new();
         let mut nonblocking = Vec::new();
@@ -440,7 +457,12 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
     let off_diff = off_diff_findings(&revs);
 
     let approved = blocking.is_empty();
-    let mut markers = vec![if approved { "approved" } else { "has_review_issues" }.to_string()];
+    let mut markers = vec![if approved {
+        "approved"
+    } else {
+        "has_review_issues"
+    }
+    .to_string()];
     if !blocking.is_empty() {
         markers.push("has_blocking_findings".to_string());
     }
@@ -468,7 +490,10 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             "All reviewers approved.".to_string()
         };
         if !answered.is_empty() {
-            s += &format!(" {} finding(s) were already answered on the PR.", answered.len());
+            s += &format!(
+                " {} finding(s) were already answered on the PR.",
+                answered.len()
+            );
         }
         if !decided.is_empty() {
             s += &format!(
@@ -610,7 +635,13 @@ fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
             }
             _ => None,
         };
-        let mut f = Finding::new(&v.name, &text(o, "file"), number(o, "line"), &severity, message);
+        let mut f = Finding::new(
+            &v.name,
+            &text(o, "file"),
+            number(o, "line"),
+            &severity,
+            message,
+        );
         f.decision = decision;
         found.push(Work {
             f,
@@ -708,7 +739,11 @@ fn merge_findings(items: Vec<Work>) -> Vec<Work> {
                     )
                 })
                 .expect("a group is never empty");
-            let others: Vec<&Work> = g.iter().filter(|&&i| i != lead).map(|&i| &items[i]).collect();
+            let others: Vec<&Work> = g
+                .iter()
+                .filter(|&&i| i != lead)
+                .map(|&i| &items[i])
+                .collect();
             let also: BTreeSet<&str> = others
                 .iter()
                 .map(|w| w.f.reviewer.as_str())
@@ -768,9 +803,11 @@ fn off_diff_findings(revs: &[Rev]) -> Vec<OffDiffFinding> {
     }
     // Stable, like jq's group_by.
     all.sort_by(|a, b| {
-        a.file
-            .cmp(&b.file)
-            .then(num(&a.line).partial_cmp(&num(&b.line)).unwrap_or(std::cmp::Ordering::Equal))
+        a.file.cmp(&b.file).then(
+            num(&a.line)
+                .partial_cmp(&num(&b.line))
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
     });
     let mut out: Vec<OffDiffFinding> = Vec::new();
     let mut last_key: Option<(String, f64)> = None;
