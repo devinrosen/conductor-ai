@@ -233,6 +233,21 @@ fn severity_ranks_and_person_rule() {
     assert!(Severity::Critical.rank() > Severity::Warning.rank());
     assert_eq!(Severity::parse("critical"), Some(Severity::Critical));
     assert_eq!(Severity::parse("suggestion"), None);
+    // A JSON severity value: only the string "critical" is critical.
+    assert_eq!(
+        Severity::of_value(Some(&json!("critical"))),
+        Severity::Critical
+    );
+    assert_eq!(
+        Severity::of_value(Some(&json!("warning"))),
+        Severity::Warning
+    );
+    assert_eq!(
+        Severity::of_value(Some(&json!("CRITICAL"))),
+        Severity::Warning
+    );
+    assert_eq!(Severity::of_value(Some(&json!(true))), Severity::Warning);
+    assert_eq!(Severity::of_value(None), Severity::Warning);
     assert!(needs_person(SECURITY_REVIEWER, Severity::Warning));
     assert!(needs_person("Architecture", Severity::Critical));
     assert!(!needs_person("Architecture", Severity::Warning));

@@ -124,6 +124,14 @@ impl Severity {
         }
     }
 
+    /// A JSON `severity` value: `critical` when it is the string `"critical"`, otherwise
+    /// `warning` (missing, another string or another type), as the jq read it.
+    pub fn of_value(value: Option<&Value>) -> Self {
+        Self::from_critical(
+            value.and_then(Value::as_str).and_then(Self::parse) == Some(Severity::Critical),
+        )
+    }
+
     /// `critical` and `warning` read; anything else is `None`.
     pub fn parse(s: &str) -> Option<Self> {
         match s {

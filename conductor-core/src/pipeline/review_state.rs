@@ -297,9 +297,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             &text(p, "reviewer"),
             &text(p, "file"),
             number(p, "line"),
-            Severity::from_critical(
-                field(p, "severity") == Some(&Value::String("critical".into())),
-            ),
+            Severity::of_value(field(p, "severity")),
             text(p, "message"),
         );
         let s = prev_status.iter().copied().find(|o| matches_prev(o, &f));
@@ -767,7 +765,7 @@ fn off_diff_findings(revs: &[Rev]) -> Vec<OffDiffFinding> {
         let Some(out) = &v.out else { continue };
         for raw in iter_values(alt(Some(&out.off_diff_findings))) {
             let Some(o) = raw.as_object() else { continue };
-            let critical = o.get("severity") == Some(&Value::String("critical".into()));
+            let critical = Severity::of_value(o.get("severity")).is_critical();
             let mut labels = v.labels.clone();
             if critical {
                 labels.push("bug".to_string());
