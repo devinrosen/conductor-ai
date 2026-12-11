@@ -1,4 +1,5 @@
-//! Read-only walk from a failed run down to the step that actually failed.
+//! Read-only walk from a failed (or stopped) run down to the step that actually failed
+//! (or stopped it).
 //!
 //! runkon-flow records `Sub-workflow 'X' failed` on a failed `call workflow` step and
 //! stores the child run ID in `child_run_id`. The real cause sits one or more levels
@@ -12,7 +13,7 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::text_util::cap_with_suffix;
-use crate::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus};
+use crate::workflow::{FailedOrStopped, WorkflowRun, WorkflowRunStep, WorkflowStepStatus};
 
 use super::queries::{get_last_failed_step, get_workflow_run_unenriched};
 
@@ -42,6 +43,22 @@ pub fn is_workflow_call_step(step: &WorkflowRunStep) -> bool {
     step.role == WORKFLOW_ROLE
 }
 
+/// Reason recorded for a stopped run or step that carries none.
+pub(super) const DEFAULT_STOP_REASON: &str = "stopped";
+
+/// The first candidate that is not blank, trimmed. The one place the stop-reason fallback
+/// chains (run list, failure chain, `workflow wait`) decide what counts as a reason; each
+/// caller supplies its own default.
+pub(super) fn first_nonempty<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<&'a str> {
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|r| !r.is_empty())
+}
+
 fn one_line(text: &str) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     cap_with_suffix(&joined, MAX_ERROR_LEN, "…")
@@ -56,9 +73,8 @@ fn step_error_text(step: &WorkflowRunStep) -> String {
         .unwrap_or_else(|| NO_ERROR.to_string())
 }
 
-/// Follow the last failed step of `run_id` and, through `call workflow` steps, of its child
-/// runs, calling `visit` once per run with that run's last failed step (`None` when it has
-/// none). Stops at a leaf, a run already in `seen`, or after `max_depth` runs.
+/// Follow the last failed or stopped step of `run_id` and, through `call workflow` steps, of
+/// its child runs, calling `visit` once per run with that step (`None` when it has none). Stops at a leaf, a run already in `seen`, or after `max_depth` runs.
 ///
 /// The single traversal behind [`run_failure_chain`] and [`run_stop_reason`], so their
 /// depth limit and cycle guard cannot drift.
@@ -130,15 +146,17 @@ fn walk(
     })
 }
 
-/// Prefix of the stderr line a script writes to stop a run on purpose (#3611).
+/// Prefix of the stderr line older pipeline bases' scripts write to stop a run on purpose
+/// (#3611): the legacy form of runkon's `FLOW_STOP:` (`runkon_flow::constants::STOP_MARKER`).
 ///
-/// The line must be the script's last stderr line, so it survives the engine's stderr tail
-/// cap. The step still fails and the run still ends `failed`; conductor reads the marker to
-/// show the run as stopped, with the text after the prefix as the reason.
-pub const STOP_MARKER: &str = "conductor-stop: ";
+/// runkon doesn't know this prefix, so a script that writes it still fails its step and the
+/// run ends `failed`. conductor reads the marker on such runs to show them as stopped, with
+/// the text after the prefix as the reason, because repos pinned to a pipeline base older
+/// than 0.28.0 still write it. It is never translated into a real `stopped` status (#3747).
+pub const LEGACY_STOP_MARKER: &str = "conductor-stop: ";
 
 /// The reason on the last non-empty line of `text`, when that line starts with
-/// [`STOP_MARKER`].
+/// [`LEGACY_STOP_MARKER`].
 ///
 /// A failed script step's text is the engine's `Script '…' exited with code N` line
 /// followed by the stderr tail, so the marker sits on a line of its own. A marker line
@@ -149,18 +167,20 @@ pub fn stop_reason_in(text: &str) -> Option<String> {
         .rev()
         .map(str::trim)
         .find(|line| !line.is_empty())?
-        .strip_prefix(STOP_MARKER)
+        .strip_prefix(LEGACY_STOP_MARKER)
         .map(str::trim)
         .filter(|r| !r.is_empty())
         .map(String::from)
 }
 
-/// Why the deepest failed step of a run was a deliberate stop, or `None` when the run is
-/// not `failed` or ended on an error.
+/// Why the deepest failed or stopped step of a run was a deliberate stop, or `None` when
+/// the run ended on an error.
 ///
 /// Follows `call workflow` steps into child runs like [`run_failure_chain`], then reads the
-/// leaf step's raw error:
-/// - a script step whose error has a `conductor-stop:` line gives that line's reason;
+/// leaf step:
+/// - a `stopped` step (runkon's `FLOW_STOP:` or a stopped child) gives its recorded reason;
+/// - a failed script step whose error has a legacy `conductor-stop:` line gives that
+///   line's reason;
 /// - a gate step a person rejected gives `rejected at <gate>: <feedback>`, or
 ///   `rejected at <gate>` with no feedback.
 ///
@@ -187,6 +207,14 @@ fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
 }
 
 fn step_stop_reason(step: &WorkflowRunStep) -> Option<String> {
+    if step.status == WorkflowStepStatus::Stopped {
+        // runkon records the stop reason as the step's error (and result text).
+        return Some(
+            first_nonempty([step.step_error.as_deref(), step.result_text.as_deref()])
+                .map(one_line)
+                .unwrap_or_else(|| DEFAULT_STOP_REASON.to_string()),
+        );
+    }
     if step.gate_type.is_some() {
         // runkon records a rejection as a failed gate step with the rejecter in
         // `gate_approved_by`; a timed-out or cancelled gate has none. Only a person's
@@ -241,17 +269,17 @@ pub fn child_failure_chain(conn: &Connection, step: &WorkflowRunStep) -> Result<
     Ok(chain)
 }
 
-/// Chain below a failed `call workflow` step, reusing `known` (the chain already walked
-/// from the step's own run) when its first link is this step, so a render walks each
-/// child run once.
+/// Chain below a failed or stopped `call workflow` step, reusing `known` (the chain already
+/// walked from the step's own run) when its first link is this step, so a render walks
+/// each child run once.
 ///
-/// Empty for steps that are not failed `call workflow` steps.
+/// Empty for steps that are not failed or stopped `call workflow` steps.
 pub fn failed_call_step_chain(
     conn: &Connection,
     step: &WorkflowRunStep,
     known: &[FailureLink],
 ) -> Result<Vec<FailureLink>> {
-    if step.status != WorkflowStepStatus::Failed || !is_workflow_call_step(step) {
+    if !step.status.is_failed_or_stopped() || !is_workflow_call_step(step) {
         return Ok(Vec::new());
     }
     if let (Some(first), Some(child)) = (known.first(), step.child_run_id.as_deref()) {
@@ -273,9 +301,10 @@ pub fn chain_or_empty(run_id: &str, chain: Result<Vec<FailureLink>>) -> Vec<Fail
     })
 }
 
-/// Chain for a run, empty unless the run is `Failed`. Lookup errors are logged.
+/// Chain for a run, empty unless the run is `Failed` or `Stopped` (a stopped run's chain
+/// leads to the step that stopped it). Lookup errors are logged.
 pub fn run_chain_if_failed(conn: &Connection, run: &WorkflowRun) -> Vec<FailureLink> {
-    if run.status != WorkflowRunStatus::Failed {
+    if !run.status.is_failed_or_stopped() {
         return Vec::new();
     }
     chain_or_empty(&run.id, run_failure_chain(conn, &run.id))
@@ -336,6 +365,28 @@ pub fn format_failure_cause(chain: &[FailureLink]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::workflow::{get_workflow_run, get_workflow_steps};
+
+    #[test]
+    fn first_nonempty_trims_and_skips_blank_candidates() {
+        assert_eq!(
+            first_nonempty([None, Some("  \n"), Some("  why \n"), Some("later")]),
+            Some("why")
+        );
+        assert_eq!(first_nonempty([None, Some(" ")]), None);
+        assert_eq!(first_nonempty([]), None);
+    }
+
+    #[test]
+    fn failed_or_stopped_covers_exactly_failed_and_stopped() {
+        use crate::workflow::{FailedOrStopped, WorkflowRunStatus as R};
+        assert!(R::Failed.is_failed_or_stopped());
+        assert!(R::Stopped.is_failed_or_stopped());
+        assert!(!R::Completed.is_failed_or_stopped());
+        assert!(!R::Cancelled.is_failed_or_stopped());
+        assert!(WorkflowStepStatus::Failed.is_failed_or_stopped());
+        assert!(WorkflowStepStatus::Stopped.is_failed_or_stopped());
+        assert!(!WorkflowStepStatus::Completed.is_failed_or_stopped());
+    }
 
     fn setup() -> Connection {
         let conn = crate::test_helpers::setup_db();
@@ -880,6 +931,67 @@ mod tests {
         assert_eq!(
             run_stop_reason(&conn, "r1").as_deref(),
             Some("not merged: check failing")
+        );
+    }
+
+    #[test]
+    fn a_stopped_run_follows_its_stopped_call_step_to_the_stopping_step() {
+        // runkon 0.15: the stopping step and the parent's call step are `stopped` (#3747).
+        let conn = setup();
+        insert_run(&conn, "r1", "parent", "stopped", Some("not merged: stale"));
+        insert_run(&conn, "r2", "child", "stopped", Some("not merged: stale"));
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "s1",
+            "r1",
+            "workflow:child",
+            "workflow",
+            "stopped",
+            0,
+            "2026-01-01T00:00:01Z",
+            Some("r2"),
+            Some("not merged: stale"),
+        );
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "s2",
+            "r2",
+            "check-pr-ready",
+            "script",
+            "stopped",
+            0,
+            "2026-01-01T00:00:02Z",
+            None,
+            Some("not merged: stale"),
+        );
+        assert_eq!(
+            run_stop_reason(&conn, "r1").as_deref(),
+            Some("not merged: stale")
+        );
+        assert_eq!(
+            get_run(&conn, "r1").stop_reason.as_deref(),
+            Some("not merged: stale")
+        );
+        let chain = run_chain_if_failed(&conn, &get_run(&conn, "r1"));
+        assert_eq!(
+            chain
+                .iter()
+                .map(|l| l.step_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["workflow:child", "check-pr-ready"]
+        );
+        let call = top_step(&conn, "r1");
+        assert_eq!(failed_call_step_chain(&conn, &call, &[]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_stopped_run_without_a_step_uses_its_error() {
+        // A DSL `stop` records no step row.
+        let conn = setup();
+        insert_run(&conn, "r1", "wf", "stopped", Some("nothing to merge"));
+        assert_eq!(
+            get_run(&conn, "r1").stop_reason.as_deref(),
+            Some("nothing to merge")
         );
     }
 

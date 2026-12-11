@@ -30,6 +30,22 @@ pub const REGRESSION_FAILURE_RATE_THRESHOLD_PP: f64 = 5.0;
 pub(super) static STEP_COLUMNS_WITH_PREFIX: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::db::prefix_columns(STEP_COLUMNS, "s."));
 
+/// SQL list of the run statuses that count as ended for run statistics: a `stopped` run
+/// ended on purpose, so it is counted, never as a failure. `cancelled` is left out on
+/// purpose (the run did not finish its work). Interpolate inside `IN ( … )`.
+pub const ENDED_RUN_STATUSES_SQL: &str = "'completed', 'failed', 'stopped'";
+
+/// SQL list of every terminal run status. Interpolate inside `IN ( … )` / `NOT IN ( … )`.
+pub const TERMINAL_RUN_STATUSES_SQL: &str = "'completed', 'failed', 'cancelled', 'stopped'";
+
+/// SQL list of the statuses of a run or step that ended badly or on purpose.
+/// Interpolate inside `IN ( … )`.
+pub const FAILED_OR_STOPPED_SQL: &str = "'failed', 'stopped'";
+
+/// SQL list of the step statuses that mark a run as having a failing step.
+/// Interpolate inside `IN ( … )`.
+pub const FAILING_STEP_STATUSES_SQL: &str = "'failed', 'timed_out', 'stopped'";
+
 #[cfg(test)]
 mod tests {
     use super::*;

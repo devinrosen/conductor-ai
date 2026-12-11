@@ -1467,6 +1467,11 @@ pub fn handle_workflow(
                     );
                     if result.all_succeeded {
                         println!("Workflow resumed and completed successfully.");
+                    } else if let Some(reason) =
+                        conductor_core::workflow::result_stop_reason(&result)
+                    {
+                        eprintln!("Workflow resumed and stopped: {reason}");
+                        std::process::exit(1);
                     } else {
                         eprintln!("Workflow resumed but finished with failures.");
                         std::process::exit(1);
@@ -1544,7 +1549,7 @@ pub fn handle_workflow(
             status,
             dry_run,
         } => {
-            const ALLOWED: &[&str] = &["completed", "failed", "cancelled"];
+            const ALLOWED: &[&str] = &["completed", "failed", "cancelled", "stopped"];
             let status_val = status.as_deref().unwrap_or("all");
             let statuses: Vec<&str> = if status_val == "all" {
                 ALLOWED.to_vec()
@@ -1552,7 +1557,7 @@ pub fn handle_workflow(
                 vec![status_val]
             } else {
                 anyhow::bail!(
-                    "Unknown status '{status_val}'. Allowed values: completed, failed, cancelled, all"
+                    "Unknown status '{status_val}'. Allowed values: completed, failed, cancelled, stopped, all"
                 );
             };
 
@@ -2219,12 +2224,16 @@ fn smoke_one(
                 kind: kind.to_string(),
             });
         }
-        SmokeResult::Passed { stopped_at: None } => {
-            report.human_lines.push(format!(
+        SmokeResult::Passed { stopped_at: None } => match &outcome.stop_reason {
+            Some(reason) => report.human_lines.push(format!(
+                "SMOKE PASS  {}  stopped on purpose before an agent step: {reason}{run}",
+                workflow.name
+            )),
+            None => report.human_lines.push(format!(
                 "SMOKE PASS  {}  ran to completion, no agent step{run}",
                 workflow.name
-            ));
-        }
+            )),
+        },
         SmokeResult::Failed { step, error } => {
             let at = step
                 .as_ref()

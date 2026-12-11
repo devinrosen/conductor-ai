@@ -240,8 +240,8 @@ export interface WorkflowRun {
   workflow_title?: string | null;
   worktree_id: string | null;
   parent_run_id: string;
-  status: "pending" | "running" | "completed" | "failed" | "cancelled" | "waiting";
-  /** Set on a failed run that stopped on purpose (a refusal or a rejected gate). */
+  status: "pending" | "running" | "completed" | "failed" | "cancelled" | "waiting" | "stopped";
+  /** Set on a run that stopped on purpose (`stopped`, or a legacy failed run: a refusal or a rejected gate). */
   stop_reason?: string | null;
   dry_run: boolean;
   trigger: string;
@@ -288,7 +288,7 @@ export interface WorkflowRunStep {
   step_name: string;
   role: string;
   can_commit: boolean;
-  status: "pending" | "running" | "completed" | "failed" | "skipped" | "waiting";
+  status: "pending" | "running" | "completed" | "failed" | "skipped" | "waiting" | "stopped";
   child_run_id: string | null;
   position: number;
   iteration: number;
@@ -498,16 +498,17 @@ export interface Condition {
 
 export type WorkflowNode =
   | { type: "call"; agent: AgentRef; retries: number; on_fail: AgentRef | null; output: string | null; with: string[]; bot_name: string | null }
-  | { type: "call_workflow"; workflow: string; inputs: Record<string, string>; retries: number; on_fail: AgentRef | null; bot_name: string | null }
+  | { type: "call_workflow"; workflow: string; inputs: Record<string, string>; retries: number; on_fail: AgentRef | null; bot_name: string | null; on_child_stop?: "stop" | "continue" }
   | { type: "if"; condition: Condition; body: WorkflowNode[] }
   | { type: "unless"; condition: Condition; body: WorkflowNode[] }
-  | { type: "while"; step: string; marker: string; max_iterations: number; stuck_after: number | null; on_max_iter: "fail" | "continue"; body: WorkflowNode[] }
-  | { type: "do_while"; step: string; marker: string; max_iterations: number; stuck_after: number | null; on_max_iter: "fail" | "continue"; body: WorkflowNode[] }
+  | { type: "while"; step: string; marker: string; max_iterations: number; stuck_after: number | null; on_max_iter: "fail" | "continue"; max_cost_usd?: string | null; on_max_cost?: "fail" | "continue" | null; body: WorkflowNode[] }
+  | { type: "do_while"; step: string; marker: string; max_iterations: number; stuck_after: number | null; on_max_iter: "fail" | "continue"; max_cost_usd?: string | null; on_max_cost?: "fail" | "continue" | null; body: WorkflowNode[] }
   | { type: "do"; output: string | null; with: string[]; body: WorkflowNode[] }
   | { type: "parallel"; fail_fast: boolean; min_success: number | null; calls: AgentRef[]; output: string | null }
   | { type: "gate"; name: string; gate_type: string; prompt: string | null; min_approvals: number; timeout_secs: number; on_timeout: "fail" | "continue" }
   | { type: "always"; body: WorkflowNode[] }
-  | { type: "script"; name: string; run: string; timeout: number | null; retries: number };
+  | { type: "script"; name: string; run: string; timeout: number | null; retries: number }
+  | { type: "stop"; reason: string };
 
 export interface RunWorkflowRequest {
   name: string;

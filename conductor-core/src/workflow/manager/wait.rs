@@ -42,11 +42,12 @@ use serde::Serialize;
 use crate::error::{ConductorError, Result};
 use crate::workflow::{ConductorWorkflowRun, WorkflowRunStatus, WorkflowStepStatus};
 
-use crate::workflow::constants::STEP_COLUMNS_WITH_PREFIX;
+use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
 use crate::workflow::helpers::{gate_step_sql, gate_type_or_name, parse_gate_options};
 
 use super::failure_chain::{
-    chain_or_empty, failed_call_step_chain, format_failure_cause, is_workflow_call_step,
+    chain_or_empty, failed_call_step_chain, first_nonempty, format_failure_cause,
+    is_workflow_call_step,
 };
 use super::helpers::waiting_gate_step_row_mapper;
 use super::lease::{engine_lease_ttl_secs, lease_confirm_window};
@@ -67,8 +68,10 @@ const MAX_STEP_PATH_DEPTH: usize = 8;
 pub enum WaitOutcome {
     Completed,
     Failed,
-    /// The run failed on purpose: a script wrote the `conductor-stop:` marker or a person
-    /// rejected a gate (#3611). The stored status is still `failed`.
+    /// The run stopped on purpose. Either its status is `stopped` (a script wrote
+    /// `FLOW_STOP: <reason>`, the workflow ran `stop "reason"`, or a child stopped, #3747),
+    /// or it is `failed` and its deepest failed step is a legacy `conductor-stop:` line or a
+    /// person's gate rejection (#3611).
     Stopped,
     Cancelled,
     Timeout,
@@ -313,7 +316,7 @@ fn run_tree_liveness(conn: &Connection, run_id: &str) -> Result<Liveness> {
          SELECT COUNT(*) FROM workflow_runs
          WHERE id IN (SELECT id FROM tree)
            AND id != :root
-           AND status NOT IN ('completed', 'failed', 'cancelled')
+           AND status NOT IN ({TERMINAL_RUN_STATUSES_SQL})
            AND lease_until IS NOT NULL
            AND datetime(lease_until) > datetime('now')"
         ),
@@ -481,7 +484,7 @@ fn waiting_gates_in_tree(conn: &Connection, run_id: &str) -> Result<Vec<WaitGate
            AND {gate}
            AND s.status = 'waiting'
            AND s.gate_approved_at IS NULL
-           AND r.status NOT IN ('completed', 'failed', 'cancelled')
+           AND r.status NOT IN ({TERMINAL_RUN_STATUSES_SQL})
          ORDER BY datetime(s.started_at), s.position",
         cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
         gate = gate_step_sql("s"),
@@ -543,6 +546,7 @@ fn evaluate(
         let outcome = match status {
             WorkflowRunStatus::Completed => WaitOutcome::Completed,
             WorkflowRunStatus::Cancelled => WaitOutcome::Cancelled,
+            WorkflowRunStatus::Stopped => WaitOutcome::Stopped,
             _ if run.stop_reason.is_some() => WaitOutcome::Stopped,
             _ => WaitOutcome::Failed,
         };
@@ -591,6 +595,12 @@ pub enum RunClass {
         reason: String,
     },
     Cancelled,
+    /// The run ended `stopped` on purpose (#3747), with its reason. Never a usage-limit
+    /// wait, so no resume is pending. A legacy `conductor-stop:` run is still
+    /// [`RunClass::Failed`], with the marker's reason.
+    Stopped {
+        reason: String,
+    },
     /// The run row doesn't exist (deleted).
     Missing,
 }
@@ -643,16 +653,21 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
         return Ok(match run.status {
             WorkflowRunStatus::Completed => RunClass::Completed,
             WorkflowRunStatus::Cancelled => RunClass::Cancelled,
+            WorkflowRunStatus::Stopped => RunClass::Stopped {
+                reason: first_nonempty([run.stop_reason.as_deref()])
+                    .unwrap_or("the run stopped")
+                    .to_string(),
+            },
             _ => {
                 let pending_resume = resume_pending(conn, &run)?;
                 // A deliberate stop's own reason is the best one to park or report with.
-                let reason = run
-                    .stop_reason
-                    .clone()
-                    .or_else(|| run.error.clone())
-                    .or_else(|| run.result_summary.clone())
-                    .filter(|r| !r.trim().is_empty())
-                    .unwrap_or_else(|| "the run failed".to_string());
+                let reason = first_nonempty([
+                    run.stop_reason.as_deref(),
+                    run.error.as_deref(),
+                    run.result_summary.as_deref(),
+                ])
+                .unwrap_or("the run failed")
+                .to_string();
                 RunClass::Failed {
                     pending_resume,
                     reason,
@@ -999,6 +1014,7 @@ mod tests {
             ("a", "completed", WaitOutcome::Completed),
             ("b", "failed", WaitOutcome::Failed),
             ("c", "cancelled", WaitOutcome::Cancelled),
+            ("d", "stopped", WaitOutcome::Stopped),
         ] {
             insert_run(&conn, id, None, status, None, "-1 hours");
             assert_eq!(eval(&conn, id).unwrap().outcome, want);
@@ -1006,6 +1022,7 @@ mod tests {
         assert_eq!(WaitOutcome::Completed.exit_code(), 0);
         assert_eq!(WaitOutcome::Failed.exit_code(), 1);
         assert_eq!(WaitOutcome::Cancelled.exit_code(), 1);
+        assert_eq!(WaitOutcome::Stopped.exit_code(), 1);
         assert_eq!(WaitOutcome::Timeout.exit_code(), 2);
         assert_eq!(WaitOutcome::Stalled.exit_code(), 3);
     }
@@ -1417,7 +1434,48 @@ mod tests {
     }
 
     #[test]
-    fn stopped_run_reports_the_stop_outcome_and_reason() {
+    fn a_stopped_run_reports_the_stop_outcome_and_its_error_as_reason() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "stopped", None, "-1 minutes");
+        conn.execute(
+            "UPDATE workflow_runs SET error = 'not merged: review is stale' WHERE id = 'r'",
+            [],
+        )
+        .unwrap();
+        let s = eval(&conn, "r").unwrap();
+        assert_eq!(s.outcome, WaitOutcome::Stopped);
+        assert_eq!(s.outcome.exit_code(), 1);
+        assert_eq!(s.status, "stopped");
+        assert_eq!(
+            s.stop_reason.as_deref(),
+            Some("not merged: review is stale")
+        );
+        assert_eq!(
+            classify_run(&conn, "r").unwrap(),
+            RunClass::Stopped {
+                reason: "not merged: review is stale".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_stopped_child_does_not_keep_the_tree_live() {
+        let conn = setup();
+        insert_run(&conn, "p", None, "stopped", None, "-1 minutes");
+        // A stopped child whose lease hasn't expired yet is still over.
+        insert_run(
+            &conn,
+            "c",
+            Some("p"),
+            "stopped",
+            Some("+60 seconds"),
+            "-1 minutes",
+        );
+        assert_eq!(eval(&conn, "p").unwrap().outcome, WaitOutcome::Stopped);
+    }
+
+    #[test]
+    fn legacy_stopped_run_reports_the_stop_outcome_and_reason() {
         let conn = failed_run_with_step_text(
             "r",
             Some("Script 'x' exited with code 1\nconductor-stop: not merged: review is stale"),

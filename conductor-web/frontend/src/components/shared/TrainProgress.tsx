@@ -3,12 +3,12 @@
  *
  * Shows steps as stations along a horizontal track with a train icon
  * at the currently active step. Completed stations are green, pending
- * are gray, failed are red.
+ * are gray, failed are red, stopped (ended on purpose) are amber.
  */
 
 interface StepInfo {
   name: string;
-  status: "pending" | "running" | "completed" | "failed" | "skipped" | "waiting";
+  status: "pending" | "running" | "completed" | "failed" | "stopped" | "skipped" | "waiting";
 }
 
 const statusColor: Record<string, string> = {
@@ -16,6 +16,7 @@ const statusColor: Record<string, string> = {
   running: "var(--color-indigo-500, #2B5EA7)",
   waiting: "var(--color-amber-500, #FF9500)",
   failed: "var(--color-red-500, #D73020)",
+  stopped: "var(--color-amber-500, #FF9500)",
   skipped: "var(--color-gray-500, #4A5568)",
   pending: "var(--color-gray-500, #4A5568)",
 };

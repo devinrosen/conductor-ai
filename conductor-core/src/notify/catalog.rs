@@ -382,7 +382,7 @@ pub const EVENTS: &[EventSpec] = &[
         name: WORKFLOW_RUN_STOPPED,
         label: "Workflow stopped",
         description:
-            "A workflow run stopped on purpose (a script's refusal or a rejected gate), with its reason",
+            "A workflow run stopped on purpose (a script's FLOW_STOP: refusal, a stop statement, a stopped child or a rejected gate), with its reason",
         is_workflow: true,
         fields: WORKFLOW_STOPPED_FIELDS,
     },

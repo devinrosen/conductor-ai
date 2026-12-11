@@ -21,7 +21,7 @@ impl ItemProvider for WorkflowRunsProvider {
             if status == "running" || status == "paused" {
                 return Err(ConductorError::Workflow(format!(
                     "filter.status = '{}' is not a terminal status — \
-                     only completed, failed, or cancelled are allowed",
+                     only completed, failed, cancelled or stopped are allowed",
                     status
                 )));
             }
@@ -38,7 +38,7 @@ impl ItemProvider for WorkflowRunsProvider {
         let status_filter = filter.get("status").map(|s| s.as_str()).unwrap_or("");
         let workflow_name_filter = filter.get("workflow_name").map(|s| s.as_str());
 
-        let terminal_statuses = ["completed", "failed", "cancelled"];
+        let terminal_statuses = ["completed", "failed", "cancelled", "stopped"];
         let statuses: Vec<&str> = if status_filter.is_empty() {
             terminal_statuses.to_vec()
         } else {

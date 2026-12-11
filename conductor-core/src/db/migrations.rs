@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 98;
+pub const LATEST_SCHEMA_VERSION: u32 = 99;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1558,7 +1558,191 @@ pub fn run(conn: &Connection) -> Result<()> {
         bump_version(conn, 98)?;
     }
 
+    // 099: widen workflow_runs.status and workflow_run_steps.status to admit 'stopped', and
+    // workflow_run_steps.role to admit 'loop' (#3747). runkon 0.15.0-alpha writes a run or
+    // step that stopped on purpose as `stopped`, and a loop that leaves on its cost ceiling
+    // with `on_max_cost = continue` records a `loop` step row. runkon's own v3 rebuild only
+    // touches tables holding its exact DDL, so conductor widens its tables here. The stored
+    // CREATE SQL is edited in place, so host columns, indexes and triggers are kept.
+    if version < 99 {
+        widen_check_in(
+            conn,
+            "workflow_runs",
+            &[("status", "stopped")],
+            "workflow_runs.status (#3747)",
+        )?;
+        widen_check_in(
+            conn,
+            "workflow_run_steps",
+            &[("status", "stopped"), ("role", "loop")],
+            "workflow_run_steps.status and role (#3747)",
+        )?;
+        bump_version(conn, 99)?;
+    }
+
     Ok(())
+}
+
+/// Find the `IN (...)` list of a `CHECK (<column> IN (...))` constraint in `sql` and
+/// return the byte offset of its closing `)` plus the list's text. Whitespace between
+/// the tokens may vary (a database migrated through older releases keeps the DDL it
+/// was written with), and the column name must match as a whole word.
+fn find_check_in_list<'a>(sql: &'a str, column: &str) -> Option<(usize, &'a str)> {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("check") {
+        let start = from + pos;
+        from = start + 5;
+        let mut i = skip_ws(start + 5);
+        if bytes.get(i) != Some(&b'(') {
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if !lower[i..].starts_with(column) {
+            continue;
+        }
+        i += column.len();
+        if bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            continue;
+        }
+        i = skip_ws(i);
+        if !lower[i..].starts_with("in") {
+            continue;
+        }
+        i = skip_ws(i + 2);
+        if bytes.get(i) != Some(&b'(') {
+            continue;
+        }
+        let list_start = i + 1;
+        let close = list_start + lower[list_start..].find(')')?;
+        return Some((close, &sql[list_start..close]));
+    }
+    None
+}
+
+/// Return `sql` with `'value'` appended to the `CHECK (<column> IN (...))` list, or
+/// `None` when the list already holds it or the table has no such CHECK (a partial
+/// test schema, which admits any value already).
+fn add_to_check_in(sql: &str, column: &str, value: &str) -> Option<String> {
+    let (close, list) = find_check_in_list(sql, column)?;
+    if list.contains(&format!("'{value}'")) {
+        return None;
+    }
+    Some(format!("{},'{value}'{}", &sql[..close], &sql[close..]))
+}
+
+/// Rebuild `table` from its stored CREATE SQL with each `(column, value)` added to that
+/// column's `CHECK (... IN (...))` list. Does nothing when the table is missing or has
+/// no such CHECK (partial test schemas) or every value is already admitted, so a re-run
+/// is a no-op.
+///
+/// The rebuild runs with foreign keys off and `legacy_alter_table` on, so the RENAME
+/// doesn't re-parse triggers and views elsewhere that name `table` while it is briefly
+/// absent, and other tables' foreign keys keep pointing at it by name. The table's own
+/// indexes and triggers are read from `sqlite_master` first and replayed afterwards,
+/// and a rebuild that adds a foreign key violation is rolled back.
+fn widen_check_in(
+    conn: &Connection,
+    table: &str,
+    additions: &[(&str, &str)],
+    what: &str,
+) -> Result<()> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let mut new_sql = stored.clone();
+    let mut changed = false;
+    for (column, value) in additions {
+        if let Some(widened) = add_to_check_in(&new_sql, column, value) {
+            new_sql = widened;
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let new_table = format!("{table}_new");
+    let header = new_sql.find(table).ok_or_else(|| {
+        ConductorError::Schema(format!("{table} CREATE statement has no table name"))
+    })?;
+    let new_sql = format!(
+        "{}{new_table}{}",
+        &new_sql[..header],
+        &new_sql[header + table.len()..]
+    );
+
+    let legacy_was_on: bool = conn.query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))?;
+    with_foreign_keys_off(conn, || {
+        conn.execute_batch("PRAGMA legacy_alter_table = ON;")?;
+        let result = (|| -> Result<()> {
+            let tx = conn.unchecked_transaction()?;
+            let fk_violations = |c: &Connection| -> Result<i64> {
+                Ok(
+                    c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            };
+            // Violations that predate the rebuild are left alone; only new ones fail it.
+            let before = fk_violations(&tx)?;
+            let dependents: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT sql FROM sqlite_master WHERE tbl_name = ?1 \
+                     AND type IN ('index','trigger') AND sql IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([table], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            tx.execute_batch(&new_sql)?;
+            // Table names are fixed above, never user input.
+            tx.execute_batch(&format!(
+                "INSERT INTO {new_table} SELECT * FROM {table};
+                 DROP TABLE {table};
+                 ALTER TABLE {new_table} RENAME TO {table};"
+            ))?;
+            for sql in &dependents {
+                tx.execute_batch(sql)?;
+            }
+            let after = fk_violations(&tx)?;
+            if after > before {
+                return Err(ConductorError::Schema(format!(
+                    "widening {what} added {} foreign key violation(s); rolled back",
+                    after - before
+                )));
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let restore = conn.execute_batch(&format!(
+            "PRAGMA legacy_alter_table = {};",
+            if legacy_was_on { "ON" } else { "OFF" }
+        ));
+        match (result, restore) {
+            (Err(e), _) => Err(e),
+            (Ok(()), r) => r.map_err(Into::into),
+        }
+    })
 }
 
 /// Run all schema migrations in compatibility mode.
@@ -3784,5 +3968,195 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("097 must tolerate existing columns");
+    }
+
+    /// Turns a database migrated to the latest version back into version 98's shape:
+    /// the status CHECKs without 'stopped' and the role CHECK without 'loop'. Reopens
+    /// the file so the edited schema is read.
+    fn downgrade_to_098(path: &std::path::Path) -> Connection {
+        {
+            let conn = Connection::open(path).unwrap();
+            let cookie: i64 = conn
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master
+                   SET sql = replace(replace(sql, ',''stopped''', ''), ',''loop''', '')
+                   WHERE type = 'table' AND name IN ('workflow_runs', 'workflow_run_steps');
+                 PRAGMA schema_version = {};
+                 PRAGMA writable_schema = OFF;
+                 UPDATE _conductor_meta SET value = '98' WHERE key = 'schema_version';",
+                cookie + 1
+            ))
+            .unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn
+    }
+
+    fn table_sql(conn: &Connection, table: &str) -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn test_find_check_in_list_tolerates_whitespace_and_matches_whole_column() {
+        let sql = "CREATE TABLE t (substatus TEXT CHECK (substatus IN ('x')), \
+                   status TEXT CHECK(status   IN(\n'a','b')), \
+                   role TEXT NOT NULL CHECK ( role IN ( 'actor' ) ))";
+        assert_eq!(find_check_in_list(sql, "status").unwrap().1, "\n'a','b'");
+        assert_eq!(find_check_in_list(sql, "role").unwrap().1, " 'actor' ");
+        assert!(find_check_in_list(sql, "trigger").is_none());
+
+        let widened = add_to_check_in(sql, "status", "stopped").unwrap();
+        assert!(widened.contains("IN(\n'a','b','stopped')"));
+        assert!(widened.contains("CHECK (substatus IN ('x'))"));
+        assert!(add_to_check_in(&widened, "status", "stopped").is_none());
+        assert!(add_to_check_in(sql, "trigger", "x").is_none());
+    }
+
+    #[test]
+    fn test_migration_099_admits_stopped_runs_and_steps_and_loop_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            run(&conn).unwrap();
+        }
+        let conn = downgrade_to_098(&path);
+        assert!(!table_sql(&conn, "workflow_runs").contains("'stopped'"));
+        assert!(!table_sql(&conn, "workflow_run_steps").contains("'loop'"));
+
+        crate::test_helpers::insert_test_repo(&conn, "r", "r", "/tmp/r");
+        conn.execute_batch(
+            "INSERT INTO agent_runs (id, prompt, started_at) VALUES ('ar1', 'p', 'now');
+             INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status, started_at,
+                                        repo_id, pipeline_base_version, usage_admission)
+                 VALUES ('w1', 'flow', 'ar1', 'failed', 'now', 'r', '0.27.7', 'admitted');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, position, status)
+                 VALUES ('s1', 'w1', 'check', 'script', 0, 'failed');",
+        )
+        .unwrap();
+        // At version 98 the CHECKs refuse the new values.
+        assert!(conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'stopped' WHERE id = 'w1'",
+                []
+            )
+            .is_err());
+        let index_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+                         AND tbl_name IN ('workflow_runs', 'workflow_run_steps') AND sql IS NOT NULL";
+        let trigger_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'";
+        let indexes_before = count(&conn, index_sql);
+        let triggers_before = count(&conn, trigger_sql);
+
+        run(&conn).unwrap();
+        assert_eq!(read_schema_version(&conn).unwrap(), 99);
+        const { assert!(LATEST_SCHEMA_VERSION >= 99) };
+
+        // Rows and host columns survive.
+        let (base, admission): (String, String) = conn
+            .query_row(
+                "SELECT pipeline_base_version, usage_admission FROM workflow_runs WHERE id = 'w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((base.as_str(), admission.as_str()), ("0.27.7", "admitted"));
+
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'stopped' WHERE id = 'w1'",
+            [],
+        )
+        .expect("a stopped run must satisfy the CHECK");
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'stopped' WHERE id = 's1'",
+            [],
+        )
+        .expect("a stopped step must satisfy the CHECK");
+        conn.execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, position, status)
+             VALUES ('s2', 'w1', 'review.over_budget:over_budget', 'loop', 1, 'completed')",
+            [],
+        )
+        .expect("a loop step row must satisfy the role CHECK");
+        assert!(conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'bogus' WHERE id = 'w1'",
+                []
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "UPDATE workflow_run_steps SET status = 'bogus' WHERE id = 's1'",
+                []
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "UPDATE workflow_run_steps SET role = 'bogus' WHERE id = 's1'",
+                []
+            )
+            .is_err());
+
+        // Indexes and triggers are kept, and the foreign keys still resolve.
+        assert_eq!(count(&conn, index_sql), indexes_before);
+        assert_eq!(count(&conn, trigger_sql), triggers_before);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0
+        );
+        assert!(conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, position)
+                 VALUES ('s3', 'missing', 'x', 'script', 2)",
+                [],
+            )
+            .is_err());
+
+        // A second run is a no-op.
+        let sql_before = table_sql(&conn, "workflow_run_steps");
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '98' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("099 must tolerate already-widened CHECKs");
+        assert_eq!(table_sql(&conn, "workflow_run_steps"), sql_before);
+
+        // Deleting the parent agent run still removes the workflow run and its steps.
+        conn.execute("DELETE FROM agent_runs WHERE id = 'ar1'", [])
+            .unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT (SELECT COUNT(*) FROM workflow_runs) \
+                 + (SELECT COUNT(*) FROM workflow_run_steps)"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn test_migration_099_skips_missing_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE _conductor_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO _conductor_meta VALUES ('schema_version', '98');",
+        )
+        .unwrap();
+        run(&conn).unwrap();
+        assert_eq!(read_schema_version(&conn).unwrap(), 99);
+        assert!(!table_exists(&conn, "workflow_runs").unwrap());
     }
 }

@@ -23,7 +23,7 @@ Contents: [Workflow file](#workflow-file) · [Steps and names](#steps-and-names)
 [parallel](#parallel) · [foreach](#foreach) · [always](#always) ·
 [output and schemas](#output-and-schemas) · [Markers](#markers) ·
 [FLOW_OUTPUT](#flow_output) · [Template variables](#template-variables) ·
-[Resume](#resume) · [Dry run](#dry-run) · [Checklist](#checklist)
+[Stopping a run on purpose](#stopping-a-run-on-purpose) · [Resume](#resume) · [Dry run](#dry-run) · [Checklist](#checklist)
 
 ---
 
@@ -101,6 +101,7 @@ call workflow test-coverage { inputs { pr_url = "{{pr_url}}" } }
 - The child needs every `required` input; its `default`s fill the rest. Values support `{{variable}}`.
 - The child's **final** step's markers and context become the step's output in the parent: `if rebase-worktree.pulled_new_commits` reads the child's last markers, under the step name `rebase-worktree`. A marker that only a non-final child step emits (rebase-worktree's `has_conflicts` comes from `check-mergeability`; when it is emitted, `sync-with-base` always runs after it (and `push` unless the branch is already up to date), so it is not the last step) is not visible under the child's name; read it by the child step's name instead (`if check-mergeability.has_conflicts`) (#3536).
 - The step is not opaque. The parent also receives every child step's result, so `if <child-step>.marker` works (iterate-pr relies on this for `review-aggregator`), and every child context entry, which shows up in `prior_contexts`, `prior_output` and exported variables (`record_child_success` in `executors/call_workflow.rs`).
+- A child that [stopped on purpose](#stopping-a-run-on-purpose) stops the parent with the child's reason, and the call step is recorded `stopped`. `on_child_stop = continue` instead records the step `skipped`, with the child's reason in its result text, and the parent goes on: `call workflow verify-and-merge { on_child_stop = continue }`. A stopped child is never retried and `on_fail` doesn't apply to it (runkon 0.15.0-alpha, #3747).
 - A child failure fails the parent step; `retries` re-runs the whole child, then `on_fail` applies. A child that has to tell its caller the work failed should **fail**, as verify.wf does through `fail-verify`, rather than emit a marker the caller branches on: a failure works whatever the child's last step is, so a repo's replacement of the child needs no marker of its own.
 - The call also appends its **own** summary entry to the parent's `prior_contexts`, after the child's entries, under the child workflow's name (`verify` for `call workflow verify`), with the child's final context and **no `structured_output`**. A script that takes the last `prior_contexts` entry for a name a child step shares (pr-body.sh and `verify`) must skip that entry, by preferring the last one with structured output. In `step_results` the child's name first maps to the child's final markers, and then each child step's result is stored over it, so a child step named like its workflow wins for `if <name>.<marker>`.
 - A gate inside a child blocks the parent, shown as a gate on the parent.
@@ -166,8 +167,8 @@ Rules, from `executors/script.rs` and `prompt_builder.rs`:
 - Without a FLOW_OUTPUT block, the step has no markers and its context is stdout truncated to 2000 characters.
 - With a block that does not parse (invalid JSON, a missing end marker, the one-line form `<<<FLOW_OUTPUT>>> {...}`), the **script step fails**. Agents are more lenient (see [FLOW_OUTPUT](#flow_output)).
 - Extra top-level string fields in the structured output of any step (schema'd agents, scripts, child-workflow steps) become `{{name}}` variables for later steps: `{"markers": [], "context": "", "review_scope": "full"}` makes `{{review_scope}}`. Only `repo_path`, `worktree_id`, `ticket_id`, `repo_id` and `workflow_run_id` are protected; a script can overwrite `ticket_title`, `pr_number`, `feature_base_branch`, `worktree_branch` and user inputs. Exported variables persist across loop iterations, so every branch of a script should emit the field, or a stale value from the previous iteration is read.
-- A non-zero exit fails the step.
-- A script that stops the run **on purpose** (a refusal, not an error) writes `conductor-stop: <reason>` as its **last** stderr line and exits non-zero. See [Stopping a run on purpose](#stopping-a-run-on-purpose).
+- A non-zero exit fails the step, unless the last non-empty stderr line is `FLOW_STOP: <reason>`.
+- A script that stops the run **on purpose** (a refusal, not an error) writes `FLOW_STOP: <reason>` as its **last** non-empty stderr line and exits non-zero. The step is recorded `stopped`, not `failed`, and is never retried; `on_fail` doesn't apply. See [Stopping a run on purpose](#stopping-a-run-on-purpose).
 
 ## gate
 
@@ -231,12 +232,17 @@ do { max_iterations = 5  ... call verify } while verify.has_failures
 | `max_iterations` | **Required.** Hard cap |
 | `stuck_after = N` | Optional. Fail if the condition's step's marker set is identical for N consecutive iterations |
 | `on_max_iter` | `fail` (default) or `continue` when the cap is reached |
+| `max_cost_usd` | Optional. A cost ceiling in US dollars on what the loop spends: `8`, `"7.50"` or an input template such as `"{{budget}}"`, resolved when the loop starts; an empty value means no ceiling |
+| `on_max_cost` | `fail` or `continue` when the spend reaches `max_cost_usd`; defaults to the loop's `on_max_iter` |
 
 - `while` evaluates its condition before each iteration; `do {} while` always runs once and evaluates after.
 - The condition obeys the latest-result rule above. In `do { ... } while verify.has_failures` the condition reads `verify` from the iteration that just ended, so `verify` must run in every iteration.
 - A loop needs an exit marker that something can actually emit.
 - `prior_contexts` includes entries from every iteration.
 - A `do` without `while` is a [grouping block](#do), not a loop.
+- **Cost ceiling** (runkon 0.15.0-alpha, #3747): `while review.has_issues { max_iterations = 5  max_cost_usd = 8  on_max_cost = continue  ... }`. The spend counts every step in the loop, child runs included; a step that reports no cost adds nothing. It is checked at each iteration boundary, never mid-step, so the iteration that crosses the ceiling finishes and can overshoot it; the next one doesn't start.
+- With `on_max_cost = fail` the run fails with a reason giving the ceiling and the spend. With `continue` the loop ends, the loop's condition step gets the `over_budget` marker (so `if review.over_budget { … }` can follow), and a completed step row named `<step>.<marker>:over_budget` with role `loop` is recorded so a resumed run doesn't enter the loop again.
+- Like `max_iterations`, a resumed loop that failed on its ceiling starts a fresh budget: only the steps that run again count. The workflow-level `max_cost_usd` header key is a separate thing.
 
 ## do
 
@@ -287,7 +293,7 @@ foreach sprint-work { over = tickets  scope = { ticket_id = "{{inputs.root_ticke
 
 ## always
 
-Runs after the body whatever its outcome. It sees `{{workflow_status}}` (`completed` or `failed`). A failure inside `always` is logged but does not change the run's status.
+Runs after the body whatever its outcome. It sees `{{workflow_status}}` (`completed`, `failed` or `stopped`). A failure inside `always` is logged but does not change the run's status.
 
 ```
 always { call notify-result }
@@ -317,7 +323,7 @@ markers:
 
 A marker is a string in a step's `markers` array. It is the only thing `if`, `unless`, `while` and `do {} while` test.
 
-- Sources: the `markers` array in the step's FLOW_OUTPUT; a schema's `markers:` rules (agents only; a `markers` array a schema'd agent prints is ignored, and with no `markers:` rules the default markers apply); the union of a `parallel` block (not addressable by name); a child workflow's last step.
+- Sources: the `markers` array in the step's FLOW_OUTPUT; a schema's `markers:` rules (agents only; a `markers` array a schema'd agent prints is ignored, and with no `markers:` rules the default markers apply); the union of a `parallel` block (not addressable by name); a child workflow's last step; the engine's own markers: `rejected` on a gate with `on_reject = continue`, and `over_budget` on a loop's condition step when the loop left on its [cost ceiling](#loops) with `on_max_cost = continue`.
 - A marker not emitted by any step is read as false, not as an error. Grep the producer when you add a condition.
 - Text in an agent's prose never counts. The engine does not scan output text.
 - A condition only sees the latest result per step name ([if / unless](#if--unless)).
@@ -365,7 +371,7 @@ The user answered at the gate: {{gate_feedback}}
 | `{{<gate>.feedback}}` | One gate's feedback or joined selections, by gate name (`{{human_review.feedback}}`); empty when that gate had none |
 | `{{dry_run}}` | `"true"` or `"false"` |
 | `{{workflow_run_id}}` | ULID of the run |
-| `{{workflow_status}}` | In `always`: `completed` or `failed` |
+| `{{workflow_status}}` | In `always`: `completed`, `failed` or `stopped` |
 | `{{failed_step}}`, `{{failure_reason}}`, `{{retry_count}}` | In an `on_fail` agent only |
 | `{{ticket_id}}`, `{{ticket_title}}`, `{{ticket_body}}`, `{{ticket_url}}`, `{{ticket_source_id}}`, `{{ticket_source_type}}`, `{{ticket_raw_json}}` | The run's target ticket |
 | `{{repo_id}}`, `{{repo_name}}`, `{{repo_path}}` | The registered repo |
@@ -382,13 +388,24 @@ The user answered at the gate: {{gate_feedback}}
 
 ## Stopping a run on purpose
 
-A run that ends because a script or a person decided not to go on is not a crash, and conductor shows it differently (#3611). There is no engine statement for it: the step fails as usual and conductor reads the cause when it reads the run.
+A run that ends because a workflow, a script or a person decided not to go on is not a crash (#3611). Since runkon 0.15.0-alpha (#3747) the engine has a stop outcome of its own: the run ends with status `stopped` and the reason in its `error`.
 
-- A **script** stops the run by writing `conductor-stop: <reason>` as its last stderr line and exiting non-zero. It must be the last line so the 2000-character stderr tail kept in the step error still holds it. Only the last non-empty line of the step error is checked: a marker anywhere else is ignored and the run shows as failed.
-- A **gate a person rejected** (without `on_reject = continue`) counts as a stop, with the reason `rejected at <gate>: <feedback>` (or `rejected at <gate>` without feedback). A gate that timed out does not, and neither does a gate its resolver rejected (`pr_checks` on red CI, `pr_approval` with changes requested, recorded as `gate_resolver:<type>`): those stay failed.
-- The reason is read from the deepest failed step, following `call workflow` steps into child runs, so a parent shows the child's stop.
-- The stored status stays `failed`, so resume works as for any failed run, a stopped child still fails its parent, and an older conductor sees an ordinary failure. Conductor derives `stop_reason` on the run, and shows it as outcome `stopped` in `workflow wait` (exit code 1, as for failed), in run lists in the CLI, MCP, TUI and web, and as the `workflow_run.stopped` notification instead of `workflow_run.failed`.
-- A script error, a crash, a timeout, a usage-limit failure and a gate timeout have no marker and still show as failed.
+```
+if check-pr-ready.not_ready {
+  stop "PR {{pr_number}} isn't ready to merge"
+}
+```
+
+- A **`stop "reason"` statement** ends the run on purpose. `{{var}}` placeholders in the reason are substituted. Nest it in `if` / `unless` to make it conditional. It isn't allowed inside `always`.
+- A **script** stops the run by exiting non-zero with `FLOW_STOP: <reason>` as the **last non-empty line of its stderr**. Only that line is checked: a marker anywhere else is ignored, and a plain non-zero exit still fails the step. Nothing may print to stderr after the marker.
+- The stopping script step is recorded `stopped`, is never retried and ignores `on_fail`. The run unwinds, `always` runs with `workflow_status = "stopped"`, and the run ends `stopped` with the reason as its `error`.
+- **A stop after a failure still fails.** If a step already failed earlier in the run (for example under `on_fail = continue`), a later stop ends the run `failed`.
+- **Child runs:** a `call workflow` whose child stopped stops the parent with the child's reason, and the call step is recorded `stopped`. With `on_child_stop = continue` the step is recorded `skipped`, with the child's reason in its result text, and the parent goes on. See [call workflow](#call-workflow).
+- **Resume** of a stopped run re-runs the stopping script step, as for a failed one, so a stop can mean "fix the cause, then resume". Resuming a parent resumes its stopped child (conductor's `find_resumable_child_run` returns stopped children) and re-runs the stopping step inside it. A `stop` statement records no step row, so a resume evaluates its condition again against the restored markers and stops again while the condition still holds: to fix the cause and resume, stop from a script instead.
+- **In conductor**, `stopped` is terminal, neither success nor failure. `conductor workflow wait` reports outcome `stopped` (exit code 1), run lists in the CLI, MCP, TUI and web show it as stopped, notifications fire `workflow_run.stopped` (gated by the failure setting) with the reason, a workflow's `on_fail` hooks fire, the milestone queue parks the item with the reason (no retry), and the agent run that drives the workflow ends `cancelled` with `Workflow '<name>' stopped: <reason>`.
+- **Shown as stopped, stored as failed.** A gate a person rejected (without `on_reject = continue`) stays a failure in the engine, but conductor derives a `stop_reason` from it, `rejected at <gate>: <feedback>` (or `rejected at <gate>` without feedback), and shows the run as stopped. A gate that timed out does not count, and neither does a gate its resolver rejected (`pr_checks` on red CI, `pr_approval` with changes requested, recorded as `gate_resolver:<type>`). The same holds for the legacy `conductor-stop: <reason>` last stderr line written by scripts of a pipeline base older than 0.28.0: it is not translated, the run stays `failed`, fails its parent and resumes like any failure, and conductor still shows it as stopped. The derived reason comes from the deepest failed step, following `call workflow` steps into child runs.
+- Base and binary ship together: a conductor older than 0.28.0 running a 0.28.0 pipeline base (whose scripts write `FLOW_STOP:`) shows those refusals as plain failures.
+- A script error, a crash, a timeout, a usage-limit failure and a gate timeout have no marker and stay failed.
 
 ## Resume
 
@@ -396,7 +413,8 @@ A run that ends because a script or a person decided not to go on is not a crash
 
 - Completed steps are recorded by `(name, iteration)` and are skipped, their markers, context, gate feedback and gate selections (per gate) restored from the database. Cost is not restored (`restore_step_row` builds empty metadata). The n-th occurrence of a name matches the n-th saved row (runkon 0.7.2 and later), so a repeated name no longer skips the wrong step, though it still makes conditions ambiguous. Steps nested in `if`, `unless` or `do` have iteration 0, so the iteration part of the key doesn't distinguish them. A branch that is not taken consumes no occurrence slot, because its steps never reach the skip check (runkon-flow `src/engine.rs` `ResumeContext`, `src/executors/control_flow.rs` `execute_if`/`execute_unless`). So the same name in two mutually exclusive branches, gated on a marker that resume restores, is safe: only the branch taken counts.
 - Steps skipped by a condition are re-evaluated on resume, not treated as completed.
-- A step that failed, or was running, runs again. A step whose effect (push, PR create, comment, commit) happened but was not recorded complete **runs again**: make those effects idempotent.
+- A step that failed, stopped (a script that wrote `FLOW_STOP:`) or was running, runs again. A resumed parent resumes its stopped child. A `stop` statement has no row, so its condition is evaluated again ([Stopping a run on purpose](#stopping-a-run-on-purpose)).
+- A loop that left on its cost ceiling with `on_max_cost = continue` has a completed `<step>.<marker>:over_budget` row, so a resume doesn't enter it again; a loop that failed on its ceiling starts a fresh budget ([Loops](#loops)). A step whose effect (push, PR create, comment, commit) happened but was not recorded complete **runs again**: make those effects idempotent.
 - `--from-step NAME` re-runs NAME and every later step; `--restart` re-runs everything. The earlier attempt stays as history at the same positions: failed rows are kept, interrupted `running` rows become `failed`, and completed rows that are re-run become `skipped` with a "superseded" note. No row is left `pending` or `running` once the resumed run completes.
 - Running subprocesses of the old run are terminated on resume.
 - The snapshot is the definition at run start, so editing the `.wf` does not change a run in flight.

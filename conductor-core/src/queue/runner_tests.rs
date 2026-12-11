@@ -938,6 +938,30 @@ impl Fixture {
         item.merge_run_id.unwrap()
     }
 
+    /// End a run as `stopped` on purpose (#3747): the run's `error` and the stopping script
+    /// step's error are the reason, as runkon records a `FLOW_STOP:` line.
+    fn stop_run(&self, run_id: &str, step: &str, reason: &str) {
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'stopped', error = ?2, ended_at = ?3 \
+                 WHERE id = ?1",
+                rusqlite::params![run_id, reason, Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        crate::test_helpers::insert_test_wf_step(
+            &self.conn,
+            &format!("{run_id}-{step}"),
+            run_id,
+            step,
+            "script",
+            "stopped",
+            0,
+            "2026-01-01T00:00:01Z",
+            None,
+            Some(reason),
+        );
+    }
+
     /// End a merge run as failed, with the failed step's text.
     fn fail_merge(&self, run_id: &str, text: &str) {
         self.conn
@@ -1052,6 +1076,59 @@ fn a_refused_merge_parks_the_item_with_the_refusal_and_notifies() {
 fn a_stopped_merge_run_parks_with_its_stop_reason() {
     let f = Fixture::new(1);
     let run = f.to_merging(1);
+    f.stop_run(
+        &run,
+        "check-pr-ready",
+        "not merged: required checks failing: Test",
+    );
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(
+        item.parked_reason.as_deref(),
+        Some("verify-and-merge: not merged: required checks failing: Test")
+    );
+    assert_eq!(item.sign_off, None);
+}
+
+#[test]
+fn a_stopped_sign_off_refusal_still_asks_for_sign_off() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.stop_run(
+        &run,
+        "check-pr-ready",
+        "not merged: review pipeline changed; a person must approve the PR on GitHub",
+    );
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(f.item(1).sign_off, Some(SignOff::Needed));
+}
+
+#[test]
+fn a_stopped_start_run_parks_its_item_with_the_reason() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.stop_run(&run, "check-ready", "nothing to do");
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(item.parked_from, Some(ParkedFrom::Run));
+    assert_eq!(
+        item.parked_reason.as_deref(),
+        Some("stopped at check-ready: nothing to do")
+    );
+    // Parked, never retried on its own: another tick leaves it parked.
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(f.item(1).workflow_run_id.as_deref(), Some(run.as_str()));
+}
+
+#[test]
+fn a_legacy_stopped_merge_run_parks_with_its_stop_reason() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
     f.fail_merge(
         &run,
         "Script 'check-pr-ready' exited with code 1\nconductor-stop: not merged: required checks failing: Test",
@@ -1067,7 +1144,7 @@ fn a_stopped_merge_run_parks_with_its_stop_reason() {
 }
 
 #[test]
-fn a_stopped_sign_off_refusal_still_asks_for_sign_off() {
+fn a_legacy_stopped_sign_off_refusal_still_asks_for_sign_off() {
     let f = Fixture::new(1);
     let run = f.to_merging(1);
     f.fail_merge(

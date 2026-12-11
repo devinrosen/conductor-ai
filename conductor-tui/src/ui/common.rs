@@ -237,6 +237,7 @@ pub fn worktree_list_item_with_prefix(
             WorkflowRunStatus::Running => Some(("⚙", state.theme.label_accent)),
             WorkflowRunStatus::Waiting => Some(("⏸", state.theme.status_waiting)),
             WorkflowRunStatus::Completed => Some(("✓", state.theme.label_secondary)),
+            WorkflowRunStatus::Stopped => Some(("■", state.theme.label_warning)),
             WorkflowRunStatus::Failed if wf.stop_reason.is_some() => {
                 Some(("■", state.theme.label_warning))
             }

@@ -15,6 +15,8 @@ mod pipeline_markers;
 mod replaceable_verify;
 mod resumption;
 mod smoke;
+#[cfg(unix)]
+mod stop;
 mod types;
 
 pub(super) fn completed_keys_from_steps(

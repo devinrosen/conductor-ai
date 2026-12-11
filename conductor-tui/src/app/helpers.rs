@@ -267,6 +267,8 @@ pub(super) fn send_workflow_result(
             Ok(res) => {
                 let msg = if res.all_succeeded {
                     format!("Workflow '{workflow_name}'{on_label} completed successfully")
+                } else if let Some(reason) = conductor_core::workflow::result_stop_reason(&res) {
+                    format!("Workflow '{workflow_name}'{on_label} stopped: {reason}")
                 } else {
                     format!("Workflow '{workflow_name}'{on_label} completed with failures")
                 };

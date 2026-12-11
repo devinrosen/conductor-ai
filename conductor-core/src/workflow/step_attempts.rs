@@ -137,6 +137,8 @@ fn collect_names(def: &WorkflowDef) -> HashMap<String, NameInfo> {
                 WorkflowNode::ForEach(n) => out.entry(n.name.clone()).or_default().add(0, loop_max),
                 WorkflowNode::While(n) => walk(&n.body, Some(n.max_iterations), out),
                 WorkflowNode::DoWhile(n) => walk(&n.body, Some(n.max_iterations), out),
+                // A DSL `stop` records no step row.
+                WorkflowNode::Stop(_) => {}
                 WorkflowNode::If(_)
                 | WorkflowNode::Unless(_)
                 | WorkflowNode::Do(_)

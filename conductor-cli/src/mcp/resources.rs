@@ -396,8 +396,9 @@ pub(crate) fn format_run_summary_line_with_repo(
     )
 }
 
-/// `outcome: stopped` and `stop_reason: <reason>` for a failed run that ended on purpose
-/// (a refusal or a rejected gate, #3611). Its stored `status:` stays `failed`.
+/// `outcome: stopped` and `stop_reason: <reason>` for a run that ended on purpose: a
+/// `stopped` run (#3747), or a failed run with a legacy `conductor-stop:` refusal or a
+/// rejected gate (#3611), whose stored `status:` stays `failed`.
 fn push_stop_lines(out: &mut String, run: &conductor_core::workflow::ConductorWorkflowRun) {
     if let Some(reason) = run.stop_reason.as_deref() {
         out.push_str(&format!("outcome: stopped\nstop_reason: {reason}\n"));

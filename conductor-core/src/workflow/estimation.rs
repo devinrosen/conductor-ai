@@ -184,6 +184,7 @@ pub fn live_remaining_estimate(
             WorkflowStepStatus::Completed
             | WorkflowStepStatus::Skipped
             | WorkflowStepStatus::Failed
+            | WorkflowStepStatus::Stopped
             | WorkflowStepStatus::TimedOut => continue,
 
             WorkflowStepStatus::Running => {
