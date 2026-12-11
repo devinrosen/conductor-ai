@@ -108,6 +108,36 @@ fn fire_notification_via_state(state: &AppState, args: &WorkflowNotificationArgs
 
 // ── Response types ────────────────────────────────────────────────────
 
+/// A run step plus its "attempt x of up to y" label, for the steps endpoint. Flattened,
+/// so the JSON is the plain step with the attempt fields added only for a step that can
+/// run more than once (a written-out repeat, a loop iteration or a retry).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct WorkflowRunStepView {
+    #[serde(flatten)]
+    step: WorkflowRunStep,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_attempts: Option<u32>,
+    /// Set when the step is a retry of a repeat or loop attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_retry_attempts: Option<u32>,
+}
+
+impl WorkflowRunStepView {
+    fn new(step: WorkflowRunStep, attempt: Option<&conductor_core::workflow::StepAttempt>) -> Self {
+        Self {
+            step,
+            attempt: attempt.map(|a| a.attempt),
+            max_attempts: attempt.map(|a| a.max_attempts),
+            retry_attempt: attempt.and_then(|a| a.retry).map(|r| r.attempt),
+            max_retry_attempts: attempt.and_then(|a| a.retry).map(|r| r.max_attempts),
+        }
+    }
+}
+
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
 /// Preserves the exact JSON shape the frontend expects (active_steps is omitted when empty).
 #[derive(Serialize, utoipa::ToSchema)]
@@ -1352,7 +1382,7 @@ pub async fn get_workflow_run(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
     responses(
-        (status = 200, description = "List of workflow run steps", body = Vec<WorkflowRunStep>),
+        (status = 200, description = "List of workflow run steps", body = Vec<WorkflowRunStepView>),
         (status = 404, description = "Workflow run not found"),
     ),
     tag = "workflows",
@@ -1361,10 +1391,30 @@ pub async fn get_workflow_run(
 pub async fn get_workflow_steps(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<WorkflowRunStep>>, ApiError> {
-    let db = state.db.lock().await;
-    let steps = conductor_core::workflow::get_workflow_steps(&db, &id)?;
-    Ok(Json(steps))
+) -> Result<Json<Vec<WorkflowRunStepView>>, ApiError> {
+    let (steps, snapshot) = {
+        let db = state.db.lock().await;
+        let steps = conductor_core::workflow::get_workflow_steps(&db, &id)?;
+        // A failed snapshot read leaves the steps unlabelled rather than failing the request.
+        let snapshot =
+            conductor_core::workflow::run_definition_snapshot(&db, &id).unwrap_or_else(|e| {
+                tracing::warn!("run {id}: step attempt labels failed: {e}");
+                None
+            });
+        (steps, snapshot)
+    };
+    // The definition parse happens after the DB lock is released.
+    let attempts = snapshot
+        .map(|snap| conductor_core::workflow::step_attempts_from_snapshot(&id, &snap, &steps))
+        .unwrap_or_default();
+    let views = steps
+        .into_iter()
+        .map(|s| {
+            let attempt = attempts.get(&s.id);
+            WorkflowRunStepView::new(s, attempt)
+        })
+        .collect();
+    Ok(Json(views))
 }
 
 #[utoipa::path(
@@ -2142,6 +2192,49 @@ pub async fn instantiate_template(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn step_for_view() -> WorkflowRunStep {
+        WorkflowRunStep {
+            id: "s1".into(),
+            workflow_run_id: "r1".into(),
+            step_name: "verify".into(),
+            role: "actor".into(),
+            status: WorkflowStepStatus::Completed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn step_view_serializes_attempt_fields_only_for_a_repeating_step() {
+        use conductor_core::workflow::{AttemptKind, RetryAttempt, StepAttempt};
+        let attempt = StepAttempt {
+            attempt: 2,
+            max_attempts: 3,
+            kind: AttemptKind::Repeat,
+            retry: Some(RetryAttempt {
+                attempt: 2,
+                max_attempts: 2,
+            }),
+        };
+        let with = serde_json::to_value(WorkflowRunStepView::new(step_for_view(), Some(&attempt)))
+            .unwrap();
+        assert_eq!(with["attempt"], 2);
+        assert_eq!(with["max_attempts"], 3);
+        assert_eq!(with["retry_attempt"], 2);
+        assert_eq!(with["max_retry_attempts"], 2);
+        assert_eq!(with["step_name"], "verify", "the step stays flattened");
+
+        let without =
+            serde_json::to_value(WorkflowRunStepView::new(step_for_view(), None)).unwrap();
+        for key in [
+            "attempt",
+            "max_attempts",
+            "retry_attempt",
+            "max_retry_attempts",
+        ] {
+            assert!(without.get(key).is_none(), "{key} must be omitted");
+        }
+    }
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

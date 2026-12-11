@@ -7,8 +7,8 @@ use conductor_core::repo::Repo;
 use conductor_core::session::takeover::TakeoverLink;
 use conductor_core::tickets::{Ticket, TicketDependencies, TicketLabel};
 use conductor_core::workflow::{
-    ConductorWorkflowRun, FanOutItemRow, InputDecl, LiveEstimate, WorkflowDef, WorkflowRunStep,
-    WorkflowStepSummary,
+    ConductorWorkflowRun, FanOutItemRow, InputDecl, LiveEstimate, StepAttempt, WorkflowDef,
+    WorkflowRunStep, WorkflowStepSummary,
 };
 use conductor_core::worktree::Worktree;
 
@@ -53,6 +53,8 @@ pub struct DataCache {
     pub latest_workflow_runs_by_worktree: HashMap<String, ConductorWorkflowRun>,
     /// Currently-running step summary per workflow_run_id, for inline step indicators.
     pub workflow_step_summaries: HashMap<String, WorkflowStepSummary>,
+    /// Attempt of the currently-running step per root workflow_run_id, when it can repeat.
+    pub workflow_current_step_attempts: HashMap<String, StepAttempt>,
     /// Active root workflow runs with no associated worktree (repo/ticket-targeted).
     pub active_non_worktree_workflow_runs: Vec<ConductorWorkflowRun>,
     /// Workflow definitions for the currently viewed worktree
@@ -64,6 +66,9 @@ pub struct DataCache {
     pub workflow_runs: Vec<ConductorWorkflowRun>,
     /// Steps for the currently viewed workflow run
     pub workflow_steps: Vec<WorkflowRunStep>,
+    /// "attempt x of up to y" for `workflow_steps`, keyed by step id. Computed from the
+    /// full step list before loop iterations are collapsed.
+    pub workflow_step_attempts: HashMap<String, StepAttempt>,
     /// Agent events for the currently selected workflow step's child_run_id
     pub step_agent_events: Vec<AgentRunEvent>,
     /// Agent run metadata for the currently selected step's child_run_id

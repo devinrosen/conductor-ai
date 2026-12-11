@@ -313,6 +313,13 @@ export interface WorkflowRunStep {
   fan_out_failed?: number;
   fan_out_skipped?: number;
   step_error?: string | null;
+  /** Which attempt of a step that can run more than once this is (absent for run-once steps). */
+  attempt?: number;
+  /** The most attempts the step can have; a maximum, not a promise. */
+  max_attempts?: number;
+  /** Set when the step is a retry of a repeat or loop attempt. */
+  retry_attempt?: number;
+  max_retry_attempts?: number;
 }
 
 export interface FanOutItem {

@@ -1231,20 +1231,27 @@ fn get_active_chains_for_runs_batch(
     Ok(map)
 }
 
+/// The first running step of a leaf run.
+struct RunningStep {
+    step_id: String,
+    step_name: String,
+    iteration: i64,
+}
+
 /// Batch-fetch the first running step for each of the given leaf run IDs.
 ///
-/// Returns a map from `leaf_run_id` to `(step_name, iteration)`. The first running step
+/// Returns a map from `leaf_run_id` to its [`RunningStep`]. The first running step
 /// by ascending position is returned per run, matching the per-leaf `LIMIT 1` semantics.
 fn get_running_steps_for_leaf_runs(
     conn: &Connection,
     leaf_ids: &[String],
-) -> Result<HashMap<String, (String, i64)>> {
+) -> Result<HashMap<String, RunningStep>> {
     if leaf_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let placeholders = sql_placeholders(leaf_ids.len());
     let sql = format!(
-        "SELECT workflow_run_id, step_name, iteration \
+        "SELECT id, workflow_run_id, step_name, iteration \
              FROM workflow_run_steps \
              WHERE workflow_run_id IN ({placeholders}) AND status = 'running' \
              ORDER BY workflow_run_id, position ASC"
@@ -1255,11 +1262,15 @@ fn get_running_steps_for_leaf_runs(
         .collect();
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
-    let mut map: HashMap<String, (String, i64)> = HashMap::new();
+    let mut map: HashMap<String, RunningStep> = HashMap::new();
     while let Some(row) = rows.next()? {
         let run_id: String = row.get("workflow_run_id")?;
         // Take only the first (lowest-position) row per run_id.
         map.entry(run_id).or_insert_with(|| {
+            let step_id: String = row.get("id").unwrap_or_else(|e| {
+                tracing::warn!("row.get('id') failed: {e}");
+                String::new()
+            });
             let step_name: String = row.get("step_name").unwrap_or_else(|e| {
                 tracing::warn!("row.get('step_name') failed: {e}");
                 String::new()
@@ -1268,7 +1279,11 @@ fn get_running_steps_for_leaf_runs(
                 tracing::warn!("row.get('iteration') failed: {e}");
                 0
             });
-            (step_name, iteration)
+            RunningStep {
+                step_id,
+                step_name,
+                iteration,
+            }
         });
     }
     Ok(map)
@@ -1289,8 +1304,32 @@ pub fn get_step_summaries_for_runs(
     conn: &Connection,
     run_ids: &[&str],
 ) -> Result<HashMap<String, WorkflowStepSummary>> {
+    step_summaries_impl(conn, run_ids, false).map(|(summaries, _)| summaries)
+}
+
+/// [`get_step_summaries_for_runs`] plus the attempt label of each root's running step (see
+/// [`get_current_step_attempts_for_runs`]), resolving the active chains and running steps
+/// once instead of once per function.
+pub fn get_step_summaries_and_attempts_for_runs(
+    conn: &Connection,
+    run_ids: &[&str],
+) -> Result<(
+    HashMap<String, WorkflowStepSummary>,
+    HashMap<String, crate::workflow::StepAttempt>,
+)> {
+    step_summaries_impl(conn, run_ids, true)
+}
+
+type StepSummaries = HashMap<String, WorkflowStepSummary>;
+type StepAttempts = HashMap<String, crate::workflow::StepAttempt>;
+
+fn step_summaries_impl(
+    conn: &Connection,
+    run_ids: &[&str],
+    with_attempts: bool,
+) -> Result<(StepSummaries, StepAttempts)> {
     if run_ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     }
 
     // 1. Fetch workflow names for the root runs (single query).
@@ -1314,13 +1353,7 @@ pub fn get_step_summaries_for_runs(
     // Derive the leaf run ID per root (deepest child, or root itself).
     let leaf_ids: Vec<String> = run_ids
         .iter()
-        .map(|root_id| {
-            chains_map
-                .get(*root_id)
-                .and_then(|chain| chain.last())
-                .map(|(id, _)| id.clone())
-                .unwrap_or_else(|| root_id.to_string())
-        })
+        .map(|root_id| leaf_run_id(&chains_map, root_id).to_string())
         .collect();
 
     // 3. Batch-fetch the running step for all leaf runs (single query).
@@ -1328,6 +1361,9 @@ pub fn get_step_summaries_for_runs(
 
     // Re-assemble WorkflowStepSummary entries.
     let mut map: HashMap<String, WorkflowStepSummary> = HashMap::new();
+    let mut attempts_map: StepAttempts = HashMap::new();
+    // Each leaf run's labels, computed once however many roots share it.
+    let mut by_leaf: HashMap<String, StepAttempts> = HashMap::new();
     for root_id in run_ids {
         let Some(root_name) = root_names.get(*root_id) else {
             continue;
@@ -1335,12 +1371,31 @@ pub fn get_step_summaries_for_runs(
 
         let child_chain = chains_map.get(*root_id).map(Vec::as_slice).unwrap_or(&[]);
 
-        let leaf_id = child_chain
-            .last()
-            .map(|(id, _)| id.as_str())
-            .unwrap_or(root_id);
+        let leaf_id = leaf_run_id(&chains_map, root_id);
 
-        if let Some((step_name, iteration)) = steps_map.get(leaf_id) {
+        if let Some(RunningStep {
+            step_name,
+            step_id,
+            iteration,
+            ..
+        }) = steps_map.get(leaf_id)
+        {
+            if with_attempts {
+                let attempts = match by_leaf.entry(leaf_id.to_string()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        // Best effort: a failed label lookup leaves this leaf unlabelled
+                        // and must not discard the step summaries.
+                        let attempts =
+                            crate::workflow::step_attempts_for_run_or_empty(conn, e.key());
+                        e.insert(attempts)
+                    }
+                };
+                if let Some(a) = attempts.get(step_id) {
+                    attempts_map.insert(root_id.to_string(), *a);
+                }
+            }
+
             // For single-level (no children), expose an empty vec to keep
             // existing rendering unchanged. Otherwise build:
             // root_name + child names excluding the leaf (which owns the step).
@@ -1367,7 +1422,33 @@ pub fn get_step_summaries_for_runs(
             );
         }
     }
-    Ok(map)
+    Ok((map, attempts_map))
+}
+
+/// The run that owns the current step of `root_id`: the deepest active child run in
+/// `chains` (as from [`get_active_chains_for_runs_batch`]), else the root itself.
+fn leaf_run_id<'a>(
+    chains: &'a HashMap<String, Vec<(String, String)>>,
+    root_id: &'a str,
+) -> &'a str {
+    chains
+        .get(root_id)
+        .and_then(|chain| chain.last())
+        .map(|(id, _)| id.as_str())
+        .unwrap_or(root_id)
+}
+
+/// The attempt label of the currently-running step for each of the given (root) run IDs.
+///
+/// Resolves the running step the same way as [`get_step_summaries_for_runs`] (the deepest
+/// active child run, else the root) and labels it from that run's own definition and rows
+/// (see [`crate::workflow::step_attempts_for_run`]). Keyed by root run id; a root whose
+/// running step can run only once, or that has no running step, is absent.
+pub fn get_current_step_attempts_for_runs(
+    conn: &Connection,
+    run_ids: &[&str],
+) -> Result<HashMap<String, crate::workflow::StepAttempt>> {
+    step_summaries_impl(conn, run_ids, true).map(|(_, attempts)| attempts)
 }
 
 /// Lightweight cancellation check — queries only the status column.
