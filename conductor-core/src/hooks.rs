@@ -96,7 +96,11 @@ pub fn hooks_for(
 
     match status {
         WorkflowRunStatus::Completed => entry.on_complete.iter().cloned().collect(),
-        WorkflowRunStatus::Failed => entry.on_fail.iter().cloned().collect(),
+        // A deliberate stop fires `on_fail`, as a `conductor-stop:` run (status `failed`) did
+        // before runkon had a stopped status (#3747).
+        WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped => {
+            entry.on_fail.iter().cloned().collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -178,6 +182,8 @@ key = "value"
         let config = HooksConfig { hooks };
 
         let result = hooks_for(&config, "my-wf", &WorkflowRunStatus::Failed);
+        assert_eq!(result, vec!["post-fail"]);
+        let result = hooks_for(&config, "my-wf", &WorkflowRunStatus::Stopped);
         assert_eq!(result, vec!["post-fail"]);
     }
 

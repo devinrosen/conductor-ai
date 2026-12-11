@@ -221,7 +221,7 @@ export function RepoDetailPage() {
   // Fetch active workflow runs for this repo to show running indicators on tickets
   const { data: activeWorkflowRuns, refetch: refetchWorkflowRuns } = useApi(
     () =>
-      api.listAllWorkflowRuns(["running", "pending", "waiting", "failed", "completed"], {
+      api.listAllWorkflowRuns(["running", "pending", "waiting", "failed", "stopped", "completed"], {
         repo: repoId,
         limit: 500,
       }),
@@ -245,7 +245,7 @@ export function RepoDetailPage() {
   }, [worktrees]);
 
   // Map worktree_id -> workflow run (for both worktree table and ticket indicators)
-  // Prefers: running/pending/waiting > completed > failed (most recent wins within tier)
+  // Prefers: running/pending/waiting > completed > failed/stopped (most recent wins within tier)
   const workflowRunByWorktreeId = useMemo(() => {
     const m = new Map<string, WorkflowRun>();
     if (!activeWorkflowRuns) return m;
@@ -472,7 +472,7 @@ export function RepoDetailPage() {
           depth={depth}
           blocked={ticketTree?.blocked.has(t.id) ?? false}
           unlocked={ticketTree?.unlocked.has(t.id) ?? false}
-          workflowStatus={(wfRun?.status as "running" | "pending" | "waiting" | "failed" | "completed") ?? null}
+          workflowStatus={(wfRun?.status as "running" | "pending" | "waiting" | "failed" | "stopped" | "completed") ?? null}
           workflowRun={wfRun ?? null}
           onStartWorkflow={handleStartTicketToPr}
           onResumeWorkflow={handleResumeWorkflow}

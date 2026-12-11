@@ -1723,6 +1723,19 @@ fn test_find_resumable_child_run_returns_failed() {
 }
 
 #[test]
+fn test_find_resumable_child_run_returns_stopped() {
+    let conn = setup_db();
+    insert_workflow_run(&conn, "parent1", "parent-wf", "stopped", None);
+    insert_workflow_run(&conn, "child1", "child-wf", "stopped", Some("parent1"));
+    let result = crate::workflow::find_resumable_child_run(&conn, "parent1", "child-wf").unwrap();
+    assert_eq!(
+        result.map(|r| r.id).as_deref(),
+        Some("child1"),
+        "a stopped child is resumed, so the parent's resume re-runs its stopping step"
+    );
+}
+
+#[test]
 fn test_find_resumable_child_run_ignores_completed() {
     let conn = setup_db();
     insert_workflow_run(&conn, "parent1", "parent-wf", "failed", None);

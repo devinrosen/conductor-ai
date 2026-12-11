@@ -835,7 +835,28 @@ fn failed_workflow_event_carries_cause_and_merged_error() {
 }
 
 #[test]
-fn stopped_workflow_event_says_stopped_with_the_reason() {
+fn a_stopped_run_is_a_stopped_event_with_its_error_as_reason() {
+    // A `stopped` run (#3747) needs no step row: a DSL `stop` writes none.
+    let conn = crate::test_helpers::setup_db();
+    crate::test_helpers::insert_test_wf_run(
+        &conn,
+        "r1",
+        "parent",
+        "stopped",
+        Some("not merged: review is stale"),
+    );
+    let event = workflow_event_for(&conn, false);
+    assert_eq!(event.kind, crate::notify::catalog::WORKFLOW_RUN_STOPPED);
+    assert!(event.title.contains("Workflow Stopped"));
+    assert_eq!(
+        event.fields.get("reason").map(String::as_str),
+        Some("not merged: review is stale")
+    );
+    assert!(!event.fields.contains_key("cause"));
+}
+
+#[test]
+fn legacy_stopped_workflow_event_says_stopped_with_the_reason() {
     let conn = crate::test_helpers::setup_db();
     crate::test_helpers::insert_test_wf_run(&conn, "r1", "parent", "failed", None);
     crate::test_helpers::insert_test_wf_step(

@@ -22,11 +22,12 @@ source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
 
-# A deliberate refusal: the PR is left as it is. The `conductor-stop:` marker (as the last stderr
-# line) makes conductor show the run as stopped, with this reason, instead of failed. Both helpers
+# A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
+# line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
+# of failed (#3747; older conductors read the `conductor-stop:` form). Both helpers
 # flatten their message to one line, so embedded command output can neither push the marker off
 # the last line nor put a line of its own that starts with it.
-refuse() { printf 'conductor-stop: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 # An error (a failed gh/git call, a bad input): no marker, so the run still shows as failed.
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 

@@ -84,6 +84,9 @@ pub(crate) fn report_workflow_result(result: conductor_core::workflow::WorkflowR
     );
     if result.all_succeeded {
         println!("Workflow completed successfully.");
+    } else if let Some(reason) = conductor_core::workflow::result_stop_reason(&result) {
+        eprintln!("Workflow stopped: {reason}");
+        std::process::exit(1);
     } else {
         eprintln!("Workflow finished with failures.");
         std::process::exit(1);

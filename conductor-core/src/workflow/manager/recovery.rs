@@ -13,7 +13,9 @@ use crate::error::Result;
 use super::helpers::row_to_workflow_run;
 use super::lease::ExpiredLeases;
 
-use crate::workflow::constants::{CONDUCTOR_METRICS_COLUMNS, RUN_COLUMNS};
+use crate::workflow::constants::{
+    CONDUCTOR_METRICS_COLUMNS, FAILED_OR_STOPPED_SQL, FAILING_STEP_STATUSES_SQL, RUN_COLUMNS,
+};
 use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
 use crate::workflow::types::StepKey;
 use crate::workflow::WorkflowRun;
@@ -808,7 +810,7 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
                  EXISTS ( \
                    SELECT 1 FROM workflow_run_steps wrs3 \
                    WHERE wrs3.workflow_run_id = wr.id \
-                     AND wrs3.status IN ('failed', 'timed_out') \
+                     AND wrs3.status IN ({FAILING_STEP_STATUSES_SQL}) \
                  ) AS has_failure \
                FROM workflow_runs wr \
                WHERE wr.status = 'running' \
@@ -900,7 +902,10 @@ pub(crate) fn reap_finalization_stuck_workflow_runs_gated(
 }
 
 /// Find the newest child run of `parent_workflow_run_id` named
-/// `child_workflow_name` that can be resumed (`failed`, `pending`, `waiting`).
+/// `child_workflow_name` that can be resumed (`failed`, `stopped`, `pending`, `waiting`).
+///
+/// A `stopped` child counts (#3747), so resuming a parent that a child stopped reaches the
+/// child's stopping step and re-runs it, instead of starting the child over.
 ///
 /// This is a pure query; `ConductorChildWorkflowRunner` decides whether to use it.
 pub fn find_resumable_child_run(
@@ -914,7 +919,7 @@ pub fn find_resumable_child_run(
                 "SELECT {RUN_COLUMNS}{CONDUCTOR_METRICS_COLUMNS} FROM workflow_runs \
                      WHERE parent_workflow_run_id = :parent_workflow_run_id \
                        AND workflow_name = :child_workflow_name \
-                       AND status IN ('failed', 'pending', 'waiting') \
+                       AND status IN ({FAILED_OR_STOPPED_SQL}, 'pending', 'waiting') \
                      ORDER BY started_at DESC \
                      LIMIT 1"
             ),
@@ -1182,7 +1187,7 @@ pub fn purge_count(conn: &Connection, repo_id: Option<&str>, statuses: &[&str]) 
 
 pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -> Result<usize> {
     let count = conn.execute(
-            "UPDATE workflow_runs \
+            &format!("UPDATE workflow_runs \
              SET status = 'needs_resume' \
              WHERE status = 'failed' \
                AND error = 'parent agent run reached terminal state without completing the workflow' \
@@ -1190,8 +1195,8 @@ pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -
                AND NOT EXISTS ( \
                  SELECT 1 FROM workflow_run_steps \
                  WHERE workflow_run_id = workflow_runs.id \
-                   AND status IN ('failed', 'timed_out') \
-               )",
+                   AND status IN ({FAILING_STEP_STATUSES_SQL}) \
+               )"),
             named_params![":limit": auto_resume_limit],
         )?;
 

@@ -722,8 +722,9 @@ fn cancellation_reason_text(result: &WorkflowResult, workflow_name: &str) -> Opt
 }
 
 /// End the agent run driving a workflow run once the engine returns: `completed`
-/// when every step succeeded, `cancelled` for a smoke stop or an engine cancel
-/// (see [`cancellation_reason_text`]), `failed` otherwise.
+/// when every step succeeded, `cancelled` for a smoke stop, a deliberate stop
+/// (`RunStopCause`, #3747) or an engine cancel (see [`cancellation_reason_text`]),
+/// `failed` otherwise.
 fn finalize_driver(
     agent_mgr: &AgentManager,
     parent_run_id: &str,
@@ -761,6 +762,14 @@ fn finalize_driver(
     } else if let Some(point) = smoke_stop {
         // A smoke stopped on purpose: the run didn't fail.
         cancel_smoke_driver(agent_mgr, parent_run_id, &point.reason());
+    } else if let Some(cause) = rk_result.extensions.get::<runkon_flow::RunStopCause>() {
+        // The run stopped on purpose (#3747). agent_runs has no `stopped` status, and
+        // `failed` would count a deliberate stop as a failure, so the driving agent run
+        // is cancelled with the reason.
+        let reason = format!("Workflow '{workflow_name}' stopped: {}", cause.reason);
+        if let Err(e) = agent_mgr.update_run_cancelled_with_reason(parent_run_id, &reason) {
+            tracing::warn!("Failed to mark parent run {parent_run_id} cancelled: {e}");
+        }
     } else if let Some(reason) = cancellation_reason_text(rk_result, workflow_name) {
         // The engine cancelled the run (user cancel, timeout, ...): the driving
         // agent run is cancelled, not failed.
@@ -2279,6 +2288,21 @@ mod tests {
     }
 
     #[test]
+    fn finalize_driver_cancels_a_stopped_run_with_its_reason() {
+        let mut result = result_with_cause(None);
+        result.extensions.insert(runkon_flow::RunStopCause {
+            step_name: Some("check".into()),
+            reason: "not merged: stale".into(),
+        });
+        let (status, text) = finalize(&result, None);
+        assert_eq!(status, "cancelled");
+        assert_eq!(
+            text.as_deref(),
+            Some("Workflow 'w' stopped: not merged: stale")
+        );
+    }
+
+    #[test]
     fn finalize_driver_fails_a_run_without_a_cause() {
         let (status, text) = finalize(&result_with_cause(None), None);
         assert_eq!(status, "failed");
@@ -2740,6 +2764,13 @@ mod tests {
         // Cancelling falls through to Ok(()) — partial cancellation can be resumed.
         validate_resume_preconditions(&WorkflowRunStatus::Cancelling, false, None)
             .expect("Cancelling should be resumable");
+    }
+
+    #[test]
+    fn validate_resume_stopped_ok() {
+        // A stopped run resumes like a failed one: the stopping step runs again (#3747).
+        validate_resume_preconditions(&WorkflowRunStatus::Stopped, false, None)
+            .expect("Stopped should be resumable");
     }
 
     #[test]

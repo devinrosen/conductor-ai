@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use conductor_core::github::GithubPr;
 use conductor_core::repo::Repo;
 use conductor_core::tickets::Ticket;
-use conductor_core::workflow::{PendingGateRow, WorkflowRunStatus};
+use conductor_core::workflow::{FailedOrStopped, PendingGateRow, WorkflowRunStatus};
 use conductor_core::worktree::Worktree;
 use ratatui::widgets::ListState;
 
@@ -1245,16 +1245,8 @@ impl AppState {
             let is_leaf = !parent_ids.contains(run.id.as_str());
 
             // Root-run only: collapse terminal runs so the list stays tidy
-            if run.parent_workflow_run_id.is_none() {
-                let is_terminal = matches!(
-                    run.status,
-                    WorkflowRunStatus::Completed
-                        | WorkflowRunStatus::Failed
-                        | WorkflowRunStatus::Cancelled
-                );
-                if is_terminal {
-                    self.collapsed_workflow_run_ids.insert(run.id.clone());
-                }
+            if run.parent_workflow_run_id.is_none() && run.status.is_terminal() {
+                self.collapsed_workflow_run_ids.insert(run.id.clone());
             }
 
             // All depths: auto-expand running leaf runs to show their steps
@@ -1362,13 +1354,13 @@ impl AppState {
         self.data.tickets.get(self.ticket_index)
     }
 
-    /// Returns true if the selected workflow run has failed with a non-empty error field.
+    /// Returns true if the selected workflow run has failed or stopped with a non-empty error field.
     pub fn selected_run_has_error(&self) -> bool {
         self.selected_workflow_run_id
             .as_ref()
             .and_then(|id| self.data.workflow_runs.iter().find(|r| &r.id == id))
             .map(|run| {
-                run.status == WorkflowRunStatus::Failed
+                run.status.is_failed_or_stopped()
                     && run.error.as_ref().is_some_and(|s| !s.is_empty())
             })
             .unwrap_or(false)

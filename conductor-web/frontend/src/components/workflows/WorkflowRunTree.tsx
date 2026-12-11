@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import type { WorkflowRun, WorkflowRunStep, Repo } from "../../api/types";
+import { StatusIcon } from "../shared/StatusIcon";
 import { api } from "../../api/client";
 import { StatusPulseBadge, PULSE_STATUSES } from "../shared/StatusPulseBadge";
 import { TimeAgo } from "../shared/TimeAgo";
@@ -78,41 +79,6 @@ function WorkflowIcon({ color }: { color?: string }) {
   );
 }
 
-function StatusIcon({ status }: { status: string }) {
-  if (status === "completed") {
-    return (
-      <svg className="w-4 h-4 text-green-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z" />
-      </svg>
-    );
-  }
-  if (status === "failed" || status === "cancelled") {
-    return (
-      <svg className="w-4 h-4 text-red-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z" />
-      </svg>
-    );
-  }
-  if (status === "running" || status === "waiting" || status === "pending") {
-    return (
-      <span className="relative flex w-4 h-4 shrink-0">
-        <span className="absolute inset-0.5 rounded-full bg-amber-400/30 animate-ping" style={{ animationDuration: "2s" }} />
-        <span className="relative inline-flex w-4 h-4 items-center justify-center">
-          <span className="w-2 h-2 rounded-full bg-amber-500" />
-        </span>
-      </span>
-    );
-  }
-  if (status === "skipped") {
-    return (
-      <svg className="w-4 h-4 text-gray-400 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M1.5 4.5a.75.75 0 0 1 1.28-.53l4.72 4.72 4.72-4.72a.75.75 0 1 1 1.06 1.06l-5.25 5.25a.75.75 0 0 1-1.06 0L1.72 5.03a.75.75 0 0 1-.22-.53Z" />
-      </svg>
-    );
-  }
-  return <span className="w-4 h-4 rounded-full border-2 border-gray-300 shrink-0" />;
-}
-
 function Chevron({ open }: { open: boolean }) {
   return (
     <svg
@@ -186,14 +152,15 @@ const RunRow = memo(function RunRow({
   );
 
   const isActive = run.status === "running" || run.status === "waiting";
-  const isFailed = run.status === "failed";
+  // A stopped run can be resumed like a failed one (it re-runs the stopping step).
+  const isResumable = run.status === "failed" || run.status === "stopped";
   const ms = runDurationMs(run);
   const progress = formatWorkflowProgress(run);
 
   return (
     <div className={`flex items-center justify-between gap-2 px-3 py-2 mb-0.5 ${indent ? "ml-6" : ""}`}>
       <div className="flex items-center gap-2 min-w-0 flex-1">
-        <StatusIcon status={run.status} />
+        <StatusIcon status={run.status} pendingAnimated />
         {nameEl}
         {progress && (
           <span className="text-[11px] text-gray-400 truncate shrink-0">{progress}</span>
@@ -224,7 +191,7 @@ const RunRow = memo(function RunRow({
             Cancel
           </button>
         )}
-        {isFailed && onResume && (
+        {isResumable && onResume && (
           <button
             onClick={(e) => { e.preventDefault(); onResume(run.id); }}
             className="px-2 py-0.5 text-xs bg-amber-100 text-amber-700 rounded hover:bg-amber-200"
@@ -270,7 +237,7 @@ function ChildRunWithSteps({ run, ctxMap, onCancel }: {
       >
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <Chevron open={expanded} />
-          <StatusIcon status={run.status} />
+          <StatusIcon status={run.status} pendingAnimated />
           {ctx ? (
             <Link
               to={`/repos/${ctx.repoId}/worktrees/${ctx.worktreeId}/workflows/runs/${run.id}`}
@@ -317,7 +284,7 @@ function ChildRunWithSteps({ run, ctxMap, onCancel }: {
               return (
                 <div key={step.id} className="flex items-center justify-between gap-2 py-0.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    <StatusIcon status={step.status} />
+                    <StatusIcon status={step.status} pendingAnimated />
                     <span className="text-xs">{step.step_name}</span>
                     {step.role && step.role !== "workflow" && (
                       <span className="text-[10px] px-1 py-0.5 bg-gray-100 text-gray-500 rounded">{step.role}</span>
@@ -349,6 +316,7 @@ function ChildRuns({ children, ctxMap, toggle, isOpen, onCancel, color }: {
 
   const allDone = children.every((c) => c.status === "completed");
   const anyFailed = children.some((c) => c.status === "failed");
+  const anyStopped = children.some((c) => c.status === "stopped");
   const anyActive = children.some((c) => c.status === "running" || c.status === "waiting");
 
   return (
@@ -363,8 +331,8 @@ function ChildRuns({ children, ctxMap, toggle, isOpen, onCancel, color }: {
           {children.length} sub-workflow{children.length !== 1 ? "s" : ""}
         </span>
         {!isOpen && (
-          <span className={`ml-0.5 ${anyFailed ? "text-red-500" : anyActive ? "text-amber-500" : allDone ? "text-green-500" : "text-gray-400"}`}>
-            {anyFailed ? "— failed" : anyActive ? "— running" : allDone ? "— done" : ""}
+          <span className={`ml-0.5 ${anyFailed ? "text-red-500" : anyActive ? "text-amber-500" : anyStopped ? "text-amber-600" : allDone ? "text-green-500" : "text-gray-400"}`}>
+            {anyFailed ? "— failed" : anyActive ? "— running" : anyStopped ? "— stopped" : allDone ? "— done" : ""}
           </span>
         )}
       </button>

@@ -204,13 +204,14 @@ pub(super) fn push_steps_for_run(
 }
 
 /// Derive a single aggregate status for a parallel group from its members.
-/// Priority: running > waiting > failed > completed > skipped > pending.
+/// Priority: running > waiting > failed > stopped > completed > skipped > pending.
 fn derive_parallel_group_status(members: &[&&conductor_core::workflow::WorkflowRunStep]) -> String {
     let statuses: Vec<String> = members.iter().map(|s| s.status.to_string()).collect();
     for s in &[
         "running",
         "waiting",
         "failed",
+        "stopped",
         "completed",
         "skipped",
         "pending",

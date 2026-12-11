@@ -22,7 +22,14 @@ const NODE_ICONS: Record<string, { icon: string; color: string }> = {
   parallel: { icon: "\u2551", color: "text-cyan-600" },
   always: { icon: "always", color: "text-orange-600" },
   script: { icon: "$", color: "text-gray-500" },
+  stop: { icon: "stop", color: "text-amber-600" },
 };
+
+/** A loop's cost ceiling (`max_cost_usd`, plus `on_max_cost` when set), or null. */
+function loopCostAnnotation(maxCostUsd?: string | null, onMaxCost?: string | null): string | null {
+  if (maxCostUsd == null) return null;
+  return onMaxCost ? `max_cost_usd: ${maxCostUsd}, on_max_cost: ${onMaxCost}` : `max_cost_usd: ${maxCostUsd}`;
+}
 
 function NodeLine({ node, depth }: { node: WorkflowNode; depth: number }) {
   const style = NODE_ICONS[node.type] ?? { icon: "?", color: "text-gray-400" };
@@ -42,7 +49,12 @@ function NodeLine({ node, depth }: { node: WorkflowNode; depth: number }) {
       break;
     case "call_workflow":
       label = node.workflow;
-      if (node.retries > 0) annotation = `retries: ${node.retries}`;
+      {
+        const notes: string[] = [];
+        if (node.retries > 0) notes.push(`retries: ${node.retries}`);
+        if (node.on_child_stop === "continue") notes.push("on_child_stop = continue");
+        if (notes.length > 0) annotation = notes.join(", ");
+      }
       break;
     case "gate":
       label = `${node.name} (${node.gate_type})`;
@@ -58,10 +70,12 @@ function NodeLine({ node, depth }: { node: WorkflowNode; depth: number }) {
       break;
     case "while":
       label = `${node.step}.${node.marker} (max ${node.max_iterations})`;
+      annotation = loopCostAnnotation(node.max_cost_usd, node.on_max_cost);
       children = node.body;
       break;
     case "do_while":
       label = `${node.step}.${node.marker} (max ${node.max_iterations})`;
+      annotation = loopCostAnnotation(node.max_cost_usd, node.on_max_cost);
       children = node.body;
       break;
     case "do":
@@ -80,6 +94,9 @@ function NodeLine({ node, depth }: { node: WorkflowNode; depth: number }) {
       label = `${node.name}: ${node.run}`;
       if (node.retries > 0) annotation = `retries: ${node.retries}`;
       break;
+    case "stop":
+      label = `"${node.reason}"`;
+      break;
     default:
       label = "unknown";
   }
@@ -90,7 +107,7 @@ function NodeLine({ node, depth }: { node: WorkflowNode; depth: number }) {
         <span className={`font-mono text-xs font-bold shrink-0 ${style.color}`}>
           {style.icon}
         </span>
-        <span className="text-sm text-gray-800">
+        <span className={`text-sm ${node.type === "stop" ? "text-amber-700" : "text-gray-800"}`}>
           {label}
         </span>
         {annotation && (

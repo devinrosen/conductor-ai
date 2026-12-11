@@ -487,7 +487,7 @@ export function WorkflowsPage() {
                             Cancel
                           </button>
                         )}
-                        {run.status === "failed" && (
+                        {(run.status === "failed" || run.status === "stopped") && (
                           <button
                             onClick={() => handleResumeWorkflow(run.id)}
                             className="px-2 py-0.5 text-xs bg-amber-100 text-amber-700 rounded hover:bg-amber-200"

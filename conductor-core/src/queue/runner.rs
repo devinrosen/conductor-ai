@@ -677,6 +677,16 @@ fn watch_item(
             };
             park_run(&reason, step.as_deref())
         }
+        // A deliberate stop (#3747) parks the item with its reason. It is never a
+        // usage-limit wait, so nothing resumes it on its own.
+        RunClass::Stopped { reason } => {
+            let step = find_failed_step(conn, run_id, 0);
+            let reason = match &step {
+                Some(step) => format!("stopped at {step}: {reason}"),
+                None => format!("the run stopped: {reason}"),
+            };
+            park_run(&reason, step.as_deref())
+        }
         RunClass::Cancelled => park_run("the run was cancelled", None),
         RunClass::Missing => park_run("the run no longer exists", None),
     }
@@ -952,10 +962,13 @@ fn watch_merging(
             pending_resume: true,
             ..
         } => Ok(false),
+        // A refusal stops the run (`FLOW_STOP:`, #3747); a legacy `conductor-stop:` refusal
+        // or an error fails it. Both park the item, and the sign-off refusal asks for one.
         RunClass::Failed {
             pending_resume: false,
             reason,
-        } => {
+        }
+        | RunClass::Stopped { reason } => {
             let refusal = failed_step_message(conn, run_id).unwrap_or(reason);
             if refusal.contains(SIGN_OFF_REFUSAL) {
                 let reason = format!(

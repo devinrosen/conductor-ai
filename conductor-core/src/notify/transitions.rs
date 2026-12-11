@@ -40,9 +40,10 @@ pub fn detect_workflow_terminal_transitions<'a>(
             continue;
         }
 
+        // A stopped run (#3747) is terminal; the event builder reads its stop reason.
         let now_terminal = matches!(
             run.status,
-            WorkflowRunStatus::Completed | WorkflowRunStatus::Failed
+            WorkflowRunStatus::Completed | WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
         );
         if *initialized {
             let prev_status = seen.get(&run.id);
