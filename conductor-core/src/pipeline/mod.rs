@@ -11,6 +11,7 @@ pub mod isolation;
 pub mod models;
 pub mod pin;
 pub mod resolve;
+pub mod smoke;
 
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, default_release_url, ensure_base,
@@ -44,6 +45,7 @@ pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
+pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
