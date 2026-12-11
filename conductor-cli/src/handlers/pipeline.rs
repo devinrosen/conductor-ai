@@ -1314,6 +1314,7 @@ mod tests {
         let mut r = smoke_report();
         r.repos[0].smokes[0].status = pipeline::CheckStatus::Fail;
         r.repos[0].smokes[0].run_id = None;
+        r.repos[0].smokes[0].error = Some("boom".into());
         let text = render_smoke_text(&r);
         assert!(
             text.starts_with("Unreleased pipeline base 0.27.7 (0123456789ab) from /tmp/base\n"),
