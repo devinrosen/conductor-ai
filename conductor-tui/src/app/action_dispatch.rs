@@ -884,6 +884,7 @@ impl App {
                     .collect();
                 self.state.data.workflow_runs = payload.workflow_runs;
                 self.state.data.workflow_steps = collapse_loop_iterations(payload.workflow_steps);
+                self.state.data.workflow_step_attempts = payload.workflow_step_attempts;
                 self.state.data.step_agent_events = payload.step_agent_events;
                 self.state.data.step_agent_run = payload.step_agent_run;
                 self.state.data.workflow_run_steps = payload.all_run_steps;
@@ -1027,6 +1028,8 @@ impl App {
                 self.state.data.latest_workflow_runs_by_worktree =
                     payload.latest_workflow_runs_by_worktree;
                 self.state.data.workflow_step_summaries = payload.workflow_step_summaries;
+                self.state.data.workflow_current_step_attempts =
+                    payload.workflow_current_step_attempts;
                 self.state.data.active_non_worktree_workflow_runs =
                     payload.active_non_worktree_workflow_runs;
                 self.state.data.live_turns_by_worktree = payload.live_turns_by_worktree;

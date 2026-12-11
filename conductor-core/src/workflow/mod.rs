@@ -36,6 +36,7 @@ mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
 mod smoke;
+mod step_attempts;
 mod step_log;
 pub(crate) mod types;
 
@@ -98,14 +99,15 @@ pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
     get_active_steps_for_runs, get_all_pending_gates, get_completed_run_durations,
-    get_completed_step_durations, get_gate_analytics, get_plan_estimates_for_runs,
-    get_progress_steps_for_runs, get_run_metrics, get_step_by_id, get_step_failure_heatmap,
-    get_step_retry_analytics, get_step_summaries_for_runs, get_step_token_heatmap,
-    get_steps_for_runs, get_workflow_failure_rate_trend, get_workflow_percentiles,
-    get_workflow_regression_signals, get_workflow_run, get_workflow_run_ids_for_agent_runs,
-    get_workflow_run_status, get_workflow_spike_baseline, get_workflow_steps,
-    get_workflow_token_aggregates, get_workflow_token_trend, is_run_cancelled,
-    is_workflow_cancelled, list_active_non_worktree_workflow_runs, list_active_workflow_runs,
+    get_completed_step_durations, get_current_step_attempts_for_runs, get_gate_analytics,
+    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_run_metrics, get_step_by_id,
+    get_step_failure_heatmap, get_step_retry_analytics, get_step_summaries_and_attempts_for_runs,
+    get_step_summaries_for_runs, get_step_token_heatmap, get_steps_for_runs,
+    get_workflow_failure_rate_trend, get_workflow_percentiles, get_workflow_regression_signals,
+    get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
+    get_workflow_spike_baseline, get_workflow_steps, get_workflow_token_aggregates,
+    get_workflow_token_trend, is_run_cancelled, is_workflow_cancelled,
+    list_active_non_worktree_workflow_runs, list_active_workflow_runs,
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
     list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
     list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status,
@@ -158,6 +160,11 @@ pub(crate) use smoke::find_failed_step;
 pub use smoke::{
     failed_step_message, smoke_run_workflow, SmokeOutcome, SmokeResult, SmokeStop, SmokeStopKind,
     SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
+};
+pub use step_attempts::{
+    compute_step_attempts, run_definition_snapshot, step_attempts_for_run,
+    step_attempts_for_run_or_empty, step_attempts_for_steps, step_attempts_from_snapshot,
+    step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
 pub use step_log::{
     render_step_log, resolve_step_log_target, StepLogMode, StepLogSource, StepLogTarget,

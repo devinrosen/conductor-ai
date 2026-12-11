@@ -1,4 +1,4 @@
-import type { WorkflowRun } from "../api/types";
+import type { WorkflowRun, WorkflowRunStep } from "../api/types";
 import { formatDuration } from "./agentStats";
 
 /** Format step progress like "Step 3/7" or just the step name if totals are missing. */
@@ -18,6 +18,24 @@ export function formatIteration(run: WorkflowRun): string | null {
     return `iter ${iter}/${run.max_iterations}`;
   }
   return `iter ${iter}`;
+}
+
+/**
+ * "attempt x of up to y" labels for a step that can run more than once, or null for a
+ * run-once step. `short` is "2/3" (plus " · retry 2/2"), `long` is "2 of up to 3"
+ * (plus ", retry 2 of 2").
+ */
+export function attemptLabel(
+  step: Pick<WorkflowRunStep, "attempt" | "max_attempts" | "retry_attempt" | "max_retry_attempts">,
+): { short: string; long: string } | null {
+  if (step.attempt == null || step.max_attempts == null) return null;
+  let short = `${step.attempt}/${step.max_attempts}`;
+  let long = `${step.attempt} of up to ${step.max_attempts}`;
+  if (step.retry_attempt != null && step.max_retry_attempts != null) {
+    short += ` · retry ${step.retry_attempt}/${step.max_retry_attempts}`;
+    long += `, retry ${step.retry_attempt} of ${step.max_retry_attempts}`;
+  }
+  return { short, long };
 }
 
 /** Clean step name for display — strip "workflow:" prefix (redundant sub-workflow calls). */

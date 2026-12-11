@@ -11,6 +11,7 @@ import { StepDetailPanel } from "../components/workflows/StepDetailPanel";
 import { ForeachProgressPanel } from "../components/workflows/ForeachProgressPanel";
 import { StatusBadge } from "../components/shared/StatusBadge";
 import { getWorkflowDisplayName } from "../utils/workflow";
+import { attemptLabel } from "../utils/workflowProgress";
 
 function StepStatusIcon({ status }: { status: string }) {
   if (status === "completed") {
@@ -361,6 +362,7 @@ export function WorkflowRunDetailPage() {
                   if (!step.markers_out) return [];
                   try { return JSON.parse(step.markers_out); } catch { return []; }
                 })();
+                const stepAttempt = attemptLabel(step);
 
                 return (
                 <div
@@ -382,15 +384,26 @@ export function WorkflowRunDetailPage() {
                           {step.role}
                         </span>
                       )}
-                      {step.iteration > 0 && (
-                        <span className="text-xs text-gray-400">
-                          iter {step.iteration}
+                      {stepAttempt ? (
+                        <span
+                          className="text-xs px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded"
+                          title={`attempt ${stepAttempt.long}`}
+                        >
+                          attempt {stepAttempt.short}
                         </span>
-                      )}
-                      {step.retry_count > 0 && (
-                        <span className="text-xs text-yellow-600">
-                          {step.retry_count} retr{step.retry_count === 1 ? "y" : "ies"}
-                        </span>
+                      ) : (
+                        <>
+                          {step.iteration > 0 && (
+                            <span className="text-xs text-gray-400">
+                              iter {step.iteration}
+                            </span>
+                          )}
+                          {step.retry_count > 0 && (
+                            <span className="text-xs text-yellow-600">
+                              {step.retry_count} retr{step.retry_count === 1 ? "y" : "ies"}
+                            </span>
+                          )}
+                        </>
                       )}
                       {parsedMarkers.map((m) => (
                         <span key={m} className="text-[10px] px-1.5 py-0.5 bg-indigo-50 text-indigo-600 rounded-full font-medium">

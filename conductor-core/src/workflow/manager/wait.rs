@@ -162,6 +162,13 @@ pub struct WaitStepSummary {
     pub context_out: Option<String>,
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
+    /// Which attempt of a step that can run more than once this is (a written-out repeat,
+    /// a loop iteration or a retry). Absent for a step that can run only once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// The most attempts the step can have; a maximum, not a promise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
 }
 
 /// A gate waiting for a person, as reported by a [`WaitOutcome::GateWaiting`] wait.
@@ -358,6 +365,10 @@ fn last_step_summary(conn: &Connection, run_id: &str) -> Result<Option<WaitStepS
         run_id,
         failed_call_step_chain(conn, s, &[]),
     ));
+    // Like the cause, a broken attempt lookup must not hide the wait result.
+    let attempt = crate::workflow::step_attempts_or_empty(conn, run_id, &steps)
+        .get(&s.id)
+        .copied();
     Ok(Some(WaitStepSummary {
         step_name: s.step_name.clone(),
         status: s.status.to_string(),
@@ -368,6 +379,8 @@ fn last_step_summary(conn: &Connection, run_id: &str) -> Result<Option<WaitStepS
         context_out: s.context_out.clone(),
         started_at: s.started_at.clone(),
         ended_at: s.ended_at.clone(),
+        attempt: attempt.map(|a| a.attempt),
+        max_attempts: attempt.map(|a| a.max_attempts),
     }))
 }
 
@@ -808,8 +821,12 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
         out.push_str(&format!("error: {err}\n"));
     }
     if let Some(step) = &s.last_step {
+        let attempt = match (step.attempt, step.max_attempts) {
+            (Some(x), Some(y)) => format!(", attempt {x} of up to {y}"),
+            _ => String::new(),
+        };
         out.push_str(&format!(
-            "last step: {} [{}] (iteration {})\n",
+            "last step: {} [{}] (iteration {}{attempt})\n",
             step.step_name, step.status, step.iteration
         ));
         if let Some(e) = &step.step_error {
@@ -1449,6 +1466,8 @@ mod tests {
                 context_out: Some("partial".into()),
                 started_at: None,
                 ended_at: None,
+                attempt: None,
+                max_attempts: None,
             }),
             ..summary(WaitOutcome::Failed)
         });
@@ -1459,6 +1478,76 @@ mod tests {
         assert!(text.contains("  cause: inner: exited 1\n"));
         assert!(text.contains("  context: partial\n"));
         assert!(!text.contains("hint:"));
+    }
+
+    fn set_snapshot(conn: &Connection, run_id: &str, wf: &str) {
+        let def = runkon_flow::dsl::parse_workflow_str(wf, "t.wf").unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET definition_snapshot = :s WHERE id = :id",
+            named_params![":s": serde_json::to_string(&def).unwrap(), ":id": run_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn last_step_carries_attempt_for_a_repeated_step() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "completed", None, "-1 hours");
+        set_snapshot(
+            &conn,
+            "r",
+            "workflow wf {\n  script verify {\n    run = \"v.sh\"\n  }\n  script fix {\n    run = \"f.sh\"\n  }\n  script verify {\n    run = \"v.sh\"\n  }\n  script verify {\n    run = \"v.sh\"\n  }\n}\n",
+        );
+        insert_step(
+            &conn,
+            "s1",
+            "r",
+            "verify",
+            "-3 minutes",
+            Some("-150 seconds"),
+        );
+        insert_step(&conn, "s2", "r", "fix", "-2 minutes", Some("-90 seconds"));
+        insert_step(
+            &conn,
+            "s3",
+            "r",
+            "verify",
+            "-1 minutes",
+            Some("-30 seconds"),
+        );
+        set_step(&conn, "s2", "completed", 1, None);
+        set_step(&conn, "s3", "completed", 2, None);
+
+        let s = eval(&conn, "r").unwrap();
+        let last = s.last_step.as_ref().unwrap();
+        assert_eq!(last.step_name, "verify");
+        assert_eq!((last.attempt, last.max_attempts), (Some(2), Some(3)));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["last_step"]["attempt"], 2);
+        assert_eq!(json["last_step"]["max_attempts"], 3);
+        assert!(format_wait_summary(&s)
+            .contains("last step: verify [completed] (iteration 0, attempt 2 of up to 3)"));
+    }
+
+    #[test]
+    fn last_step_omits_attempt_for_a_run_once_step() {
+        let conn = setup();
+        insert_run(&conn, "r", None, "completed", None, "-1 hours");
+        set_snapshot(
+            &conn,
+            "r",
+            "workflow wf {\n  script build {\n    run = \"b.sh\"\n  }\n}\n",
+        );
+        insert_step(&conn, "s1", "r", "build", "-3 minutes", Some("-2 minutes"));
+
+        let s = eval(&conn, "r").unwrap();
+        let last = s.last_step.as_ref().unwrap();
+        assert_eq!((last.attempt, last.max_attempts), (None, None));
+        let json = serde_json::to_value(&s).unwrap();
+        let step = json["last_step"].as_object().unwrap();
+        assert!(!step.contains_key("attempt"));
+        assert!(!step.contains_key("max_attempts"));
+        assert!(!format_wait_summary(&s).contains("attempt"));
     }
 
     #[test]
