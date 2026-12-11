@@ -43,7 +43,7 @@ use runkon_flow::traits::run_context::RunContext;
 
 use crate::error::ConductorError;
 use crate::workflow::types::{RunIdSlot, WorkflowExecStandalone};
-use crate::workflow::WorkflowRunStatus;
+use crate::workflow::{FailedOrStopped, WorkflowRunStatus};
 
 /// What kind of step a smoke run stopped at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,10 +382,7 @@ fn deepest_failed_step(
     }
     if let Ok(children) = crate::workflow::list_child_workflow_runs(conn, run_id) {
         for child in children.iter().rev() {
-            if matches!(
-                child.status,
-                WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
-            ) {
+            if child.status.is_failed_or_stopped() {
                 if let Some((step, mut path)) = deepest_failed_step(conn, &child.id, depth + 1) {
                     path.push(child.workflow_name.clone());
                     return Some((step, path));

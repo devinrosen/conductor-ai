@@ -13,7 +13,7 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::text_util::cap_with_suffix;
-use crate::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus};
+use crate::workflow::{FailedOrStopped, WorkflowRun, WorkflowRunStep, WorkflowStepStatus};
 
 use super::queries::{get_last_failed_step, get_workflow_run_unenriched};
 
@@ -41,6 +41,22 @@ pub struct FailureLink {
 /// True when the step is a `call workflow` step (its `child_run_id` is a workflow run ID).
 pub fn is_workflow_call_step(step: &WorkflowRunStep) -> bool {
     step.role == WORKFLOW_ROLE
+}
+
+/// Reason recorded for a stopped run or step that carries none.
+pub(super) const DEFAULT_STOP_REASON: &str = "stopped";
+
+/// The first candidate that is not blank, trimmed. The one place the stop-reason fallback
+/// chains (run list, failure chain, `workflow wait`) decide what counts as a reason; each
+/// caller supplies its own default.
+pub(super) fn first_nonempty<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<&'a str> {
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|r| !r.is_empty())
 }
 
 fn one_line(text: &str) -> String {
@@ -193,13 +209,11 @@ fn find_stop_reason(conn: &Connection, run_id: &str) -> Result<Option<String>> {
 fn step_stop_reason(step: &WorkflowRunStep) -> Option<String> {
     if step.status == WorkflowStepStatus::Stopped {
         // runkon records the stop reason as the step's error (and result text).
-        return [step.step_error.as_deref(), step.result_text.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|r| !r.is_empty())
-            .map(one_line)
-            .or_else(|| Some("stopped".to_string()));
+        return Some(
+            first_nonempty([step.step_error.as_deref(), step.result_text.as_deref()])
+                .map(one_line)
+                .unwrap_or_else(|| DEFAULT_STOP_REASON.to_string()),
+        );
     }
     if step.gate_type.is_some() {
         // runkon records a rejection as a failed gate step with the rejecter in
@@ -265,11 +279,7 @@ pub fn failed_call_step_chain(
     step: &WorkflowRunStep,
     known: &[FailureLink],
 ) -> Result<Vec<FailureLink>> {
-    if !matches!(
-        step.status,
-        WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
-    ) || !is_workflow_call_step(step)
-    {
+    if !step.status.is_failed_or_stopped() || !is_workflow_call_step(step) {
         return Ok(Vec::new());
     }
     if let (Some(first), Some(child)) = (known.first(), step.child_run_id.as_deref()) {
@@ -294,10 +304,7 @@ pub fn chain_or_empty(run_id: &str, chain: Result<Vec<FailureLink>>) -> Vec<Fail
 /// Chain for a run, empty unless the run is `Failed` or `Stopped` (a stopped run's chain
 /// leads to the step that stopped it). Lookup errors are logged.
 pub fn run_chain_if_failed(conn: &Connection, run: &WorkflowRun) -> Vec<FailureLink> {
-    if !matches!(
-        run.status,
-        WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
-    ) {
+    if !run.status.is_failed_or_stopped() {
         return Vec::new();
     }
     chain_or_empty(&run.id, run_failure_chain(conn, &run.id))
@@ -358,6 +365,28 @@ pub fn format_failure_cause(chain: &[FailureLink]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::workflow::{get_workflow_run, get_workflow_steps};
+
+    #[test]
+    fn first_nonempty_trims_and_skips_blank_candidates() {
+        assert_eq!(
+            first_nonempty([None, Some("  \n"), Some("  why \n"), Some("later")]),
+            Some("why")
+        );
+        assert_eq!(first_nonempty([None, Some(" ")]), None);
+        assert_eq!(first_nonempty([]), None);
+    }
+
+    #[test]
+    fn failed_or_stopped_covers_exactly_failed_and_stopped() {
+        use crate::workflow::{FailedOrStopped, WorkflowRunStatus as R};
+        assert!(R::Failed.is_failed_or_stopped());
+        assert!(R::Stopped.is_failed_or_stopped());
+        assert!(!R::Completed.is_failed_or_stopped());
+        assert!(!R::Cancelled.is_failed_or_stopped());
+        assert!(WorkflowStepStatus::Failed.is_failed_or_stopped());
+        assert!(WorkflowStepStatus::Stopped.is_failed_or_stopped());
+        assert!(!WorkflowStepStatus::Completed.is_failed_or_stopped());
+    }
 
     fn setup() -> Connection {
         let conn = crate::test_helpers::setup_db();

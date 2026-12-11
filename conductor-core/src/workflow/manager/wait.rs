@@ -42,11 +42,12 @@ use serde::Serialize;
 use crate::error::{ConductorError, Result};
 use crate::workflow::{ConductorWorkflowRun, WorkflowRunStatus, WorkflowStepStatus};
 
-use crate::workflow::constants::STEP_COLUMNS_WITH_PREFIX;
+use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
 use crate::workflow::helpers::{gate_step_sql, gate_type_or_name, parse_gate_options};
 
 use super::failure_chain::{
-    chain_or_empty, failed_call_step_chain, format_failure_cause, is_workflow_call_step,
+    chain_or_empty, failed_call_step_chain, first_nonempty, format_failure_cause,
+    is_workflow_call_step,
 };
 use super::helpers::waiting_gate_step_row_mapper;
 use super::lease::{engine_lease_ttl_secs, lease_confirm_window};
@@ -315,7 +316,7 @@ fn run_tree_liveness(conn: &Connection, run_id: &str) -> Result<Liveness> {
          SELECT COUNT(*) FROM workflow_runs
          WHERE id IN (SELECT id FROM tree)
            AND id != :root
-           AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped')
+           AND status NOT IN ({TERMINAL_RUN_STATUSES_SQL})
            AND lease_until IS NOT NULL
            AND datetime(lease_until) > datetime('now')"
         ),
@@ -483,7 +484,7 @@ fn waiting_gates_in_tree(conn: &Connection, run_id: &str) -> Result<Vec<WaitGate
            AND {gate}
            AND s.status = 'waiting'
            AND s.gate_approved_at IS NULL
-           AND r.status NOT IN ('completed', 'failed', 'cancelled', 'stopped')
+           AND r.status NOT IN ({TERMINAL_RUN_STATUSES_SQL})
          ORDER BY datetime(s.started_at), s.position",
         cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
         gate = gate_step_sql("s"),
@@ -653,22 +654,20 @@ pub fn classify_run(conn: &Connection, run_id: &str) -> Result<RunClass> {
             WorkflowRunStatus::Completed => RunClass::Completed,
             WorkflowRunStatus::Cancelled => RunClass::Cancelled,
             WorkflowRunStatus::Stopped => RunClass::Stopped {
-                reason: run
-                    .stop_reason
-                    .clone()
-                    .filter(|r| !r.trim().is_empty())
-                    .unwrap_or_else(|| "the run stopped".to_string()),
+                reason: first_nonempty([run.stop_reason.as_deref()])
+                    .unwrap_or("the run stopped")
+                    .to_string(),
             },
             _ => {
                 let pending_resume = resume_pending(conn, &run)?;
                 // A deliberate stop's own reason is the best one to park or report with.
-                let reason = run
-                    .stop_reason
-                    .clone()
-                    .or_else(|| run.error.clone())
-                    .or_else(|| run.result_summary.clone())
-                    .filter(|r| !r.trim().is_empty())
-                    .unwrap_or_else(|| "the run failed".to_string());
+                let reason = first_nonempty([
+                    run.stop_reason.as_deref(),
+                    run.error.as_deref(),
+                    run.result_summary.as_deref(),
+                ])
+                .unwrap_or("the run failed")
+                .to_string();
                 RunClass::Failed {
                     pending_resume,
                     reason,

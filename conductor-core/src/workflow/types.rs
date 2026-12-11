@@ -29,6 +29,25 @@ pub struct ConductorWorkflowRun {
     pub stop_reason: Option<String>,
 }
 
+/// The one definition of "ended badly or on purpose" for a run or step status: `failed` or
+/// `stopped`. Surfaces that show a cause (failure chains, stop reasons, the TUI) ask this
+/// instead of spelling the pair out, so a new status is added in one place (#3747).
+pub trait FailedOrStopped {
+    fn is_failed_or_stopped(&self) -> bool;
+}
+
+impl FailedOrStopped for runkon_flow::status::WorkflowRunStatus {
+    fn is_failed_or_stopped(&self) -> bool {
+        matches!(self, Self::Failed | Self::Stopped)
+    }
+}
+
+impl FailedOrStopped for runkon_flow::status::WorkflowStepStatus {
+    fn is_failed_or_stopped(&self) -> bool {
+        matches!(self, Self::Failed | Self::Stopped)
+    }
+}
+
 /// A usage-limit failure waiting for its window to reset.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

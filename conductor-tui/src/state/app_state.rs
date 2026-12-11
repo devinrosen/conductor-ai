@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use conductor_core::github::GithubPr;
 use conductor_core::repo::Repo;
 use conductor_core::tickets::Ticket;
-use conductor_core::workflow::{PendingGateRow, WorkflowRunStatus};
+use conductor_core::workflow::{FailedOrStopped, PendingGateRow, WorkflowRunStatus};
 use conductor_core::worktree::Worktree;
 use ratatui::widgets::ListState;
 
@@ -1360,10 +1360,8 @@ impl AppState {
             .as_ref()
             .and_then(|id| self.data.workflow_runs.iter().find(|r| &r.id == id))
             .map(|run| {
-                matches!(
-                    run.status,
-                    WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
-                ) && run.error.as_ref().is_some_and(|s| !s.is_empty())
+                run.status.is_failed_or_stopped()
+                    && run.error.as_ref().is_some_and(|s| !s.is_empty())
             })
             .unwrap_or(false)
     }

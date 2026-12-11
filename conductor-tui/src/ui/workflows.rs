@@ -9,7 +9,7 @@ use ratatui::Frame;
 use conductor_core::workflow::InputType;
 use conductor_core::workflow::WorkflowNode;
 use conductor_core::workflow::{
-    ConductorWorkflowRun, WorkflowDef, WorkflowRunStatus, WorkflowRunStep,
+    ConductorWorkflowRun, FailedOrStopped, WorkflowDef, WorkflowRunStatus, WorkflowRunStep,
 };
 
 use super::common::{
@@ -1456,12 +1456,11 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
                     Span::styled(" Summary:  ", label_style),
                     Span::styled("—", Style::default().fg(state.theme.label_secondary)),
                 ])
-            } else if let Some(reason) = run.stop_reason.as_ref().filter(|_| {
-                matches!(
-                    run.status,
-                    WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
-                )
-            }) {
+            } else if let Some(reason) = run
+                .stop_reason
+                .as_ref()
+                .filter(|_| run.status.is_failed_or_stopped())
+            {
                 Line::from(vec![
                     Span::styled(
                         " Stopped:  ",
@@ -2224,10 +2223,7 @@ fn failure_snippet_span(
     theme: &Theme,
     width: usize,
 ) -> Option<Span<'static>> {
-    if !matches!(
-        run.status,
-        WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
-    ) {
+    if !run.status.is_failed_or_stopped() {
         return None;
     }
     if let Some(reason) = &run.stop_reason {

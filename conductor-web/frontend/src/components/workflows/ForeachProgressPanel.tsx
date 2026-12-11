@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { Link } from "react-router";
 import { api } from "../../api/client";
 import type { WorkflowRunStep, FanOutItem } from "../../api/types";
+import { StatusIcon } from "../shared/StatusIcon";
 
 interface ForeachProgressPanelProps {
   step: WorkflowRunStep;
@@ -9,42 +10,6 @@ interface ForeachProgressPanelProps {
   repoId: string;
   worktreeId: string;
   isRunActive: boolean;
-}
-
-function ItemStatusIcon({ status }: { status: FanOutItem["status"] }) {
-  if (status === "completed") {
-    return (
-      <svg className="w-3.5 h-3.5 text-green-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z" />
-      </svg>
-    );
-  }
-  if (status === "failed") {
-    return (
-      <svg className="w-3.5 h-3.5 text-red-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z" />
-      </svg>
-    );
-  }
-  if (status === "running") {
-    return (
-      <span className="relative flex w-3.5 h-3.5 shrink-0">
-        <span className="absolute inset-0.5 rounded-full bg-amber-400/30 animate-ping" style={{ animationDuration: "2s" }} />
-        <span className="relative inline-flex w-3.5 h-3.5 items-center justify-center">
-          <span className="w-2 h-2 rounded-full bg-amber-500" />
-        </span>
-      </span>
-    );
-  }
-  if (status === "skipped") {
-    return (
-      <svg className="w-3.5 h-3.5 text-gray-400 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M1.5 4.5a.75.75 0 0 1 1.28-.53l4.72 4.72 4.72-4.72a.75.75 0 1 1 1.06 1.06l-5.25 5.25a.75.75 0 0 1-1.06 0L1.72 5.03a.75.75 0 0 1-.22-.53Z" />
-      </svg>
-    );
-  }
-  // pending
-  return <span className="w-3.5 h-3.5 rounded-full border-2 border-gray-300 shrink-0" />;
 }
 
 function ItemStatusBadge({ status }: { status: FanOutItem["status"] }) {
@@ -159,7 +124,7 @@ export function ForeachProgressPanel({
               {items.map((item) => (
                 <div key={item.id} className="flex items-center justify-between gap-2 px-3 py-1.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    <ItemStatusIcon status={item.status} />
+                    <StatusIcon status={item.status} size="sm" />
                     <span className="text-xs text-gray-700 truncate">{item.item_ref}</span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">

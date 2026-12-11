@@ -10,51 +10,9 @@ import { formatDuration, liveElapsedMs } from "../utils/agentStats";
 import { StepDetailPanel } from "../components/workflows/StepDetailPanel";
 import { ForeachProgressPanel } from "../components/workflows/ForeachProgressPanel";
 import { StatusBadge } from "../components/shared/StatusBadge";
+import { StatusIcon } from "../components/shared/StatusIcon";
 import { getWorkflowDisplayName } from "../utils/workflow";
 import { attemptLabel } from "../utils/workflowProgress";
-
-function StepStatusIcon({ status }: { status: string }) {
-  if (status === "completed") {
-    return (
-      <svg className="w-4 h-4 text-green-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z" />
-      </svg>
-    );
-  }
-  if (status === "failed" || status === "cancelled") {
-    return (
-      <svg className="w-4 h-4 text-red-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z" />
-      </svg>
-    );
-  }
-  if (status === "stopped") {
-    return (
-      <svg className="w-4 h-4 text-amber-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <rect x="4" y="4" width="8" height="8" rx="1" />
-      </svg>
-    );
-  }
-  if (status === "running" || status === "waiting") {
-    return (
-      <span className="relative flex w-4 h-4 shrink-0">
-        <span className="absolute inset-0.5 rounded-full bg-amber-400/30 animate-ping" style={{ animationDuration: "2s" }} />
-        <span className="relative inline-flex w-4 h-4 items-center justify-center">
-          <span className="w-2 h-2 rounded-full bg-amber-500" />
-        </span>
-      </span>
-    );
-  }
-  if (status === "skipped") {
-    return (
-      <svg className="w-4 h-4 text-gray-400 shrink-0" viewBox="0 0 16 16" fill="currentColor">
-        <path d="M1.5 4.5a.75.75 0 0 1 1.28-.53l4.72 4.72 4.72-4.72a.75.75 0 1 1 1.06 1.06l-5.25 5.25a.75.75 0 0 1-1.06 0L1.72 5.03a.75.75 0 0 1-.22-.53Z" />
-      </svg>
-    );
-  }
-  // pending
-  return <span className="w-4 h-4 rounded-full border-2 border-gray-300 shrink-0" />;
-}
 
 interface GateOption {
   value: string;
@@ -382,7 +340,7 @@ export function WorkflowRunDetailPage() {
                 >
                   <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <StepStatusIcon status={step.status} />
+                      <StatusIcon status={step.status} />
                       <span className="text-sm">
                         {step.step_name.replace(/^workflow:/, "")}
                       </span>
@@ -518,7 +476,7 @@ export function WorkflowRunDetailPage() {
                               return (
                                 <div key={child.id} className="flex items-center justify-between gap-2 py-0.5">
                                   <div className="flex items-center gap-2 min-w-0">
-                                    <StepStatusIcon status={child.status} />
+                                    <StatusIcon status={child.status} />
                                     <span className="text-xs text-gray-700">{child.step_name.replace(/^workflow:/, "")}</span>
                                     {showChildRole && child.role && (
                                       <span className="text-[10px] px-1 py-0.5 bg-gray-100 text-gray-500 rounded">{child.role}</span>
