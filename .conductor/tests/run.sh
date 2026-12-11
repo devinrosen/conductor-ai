@@ -75,7 +75,8 @@ fi
 export RUN_JOBS="$jobs"
 
 # A run inside a workflow step must behave like a local one.
-for v in $(env | sed -n 's/^\(\(CONDUCTOR\|FLOW\)_[A-Za-z0-9_]*\)=.*/\1/p'); do
+# (compgen, not a sed alternation: BSD sed on macOS doesn't take `\|` and would unset nothing.)
+for v in $(compgen -e | grep -E '^(CONDUCTOR|FLOW)_[A-Za-z0-9_]*$' || true); do
   unset "$v"
 done
 unset BASE_BRANCH SCOPE SINCE PRIOR_CONTEXTS PRIOR_OUTPUT FMT_FIX_ALLOW_FAILURE
