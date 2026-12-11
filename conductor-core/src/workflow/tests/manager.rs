@@ -2537,6 +2537,27 @@ fn test_get_current_step_attempts_labels_the_running_child_step_by_root() {
 }
 
 #[test]
+fn test_summaries_and_attempts_keep_summaries_when_label_lookup_fails() {
+    let conn = setup_db();
+    insert_workflow_run(&conn, "root1", "root-wf", "running", None);
+    conn.execute(
+        "INSERT INTO workflow_run_steps \
+         (id, workflow_run_id, step_name, role, position, status, iteration) \
+         VALUES ('run1', 'root1', 'build', 'actor', 0, 'running', 0)",
+        [],
+    )
+    .unwrap();
+    // The label lookup reads definition_snapshot; the summary queries never do.
+    conn.execute("ALTER TABLE workflow_runs DROP COLUMN definition_snapshot", [])
+        .unwrap();
+
+    let (summaries, attempts) =
+        crate::workflow::get_step_summaries_and_attempts_for_runs(&conn, &["root1"]).unwrap();
+    assert_eq!(summaries["root1"].step_name, "build");
+    assert!(attempts.is_empty(), "labels are skipped, not an error");
+}
+
+#[test]
 fn test_get_step_summaries_no_running_step() {
     let conn = setup_db();
     insert_workflow_run(&conn, "root1", "root-wf", "running", None);
