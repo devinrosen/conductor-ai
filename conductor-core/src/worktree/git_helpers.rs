@@ -705,7 +705,7 @@ pub(crate) fn live_run_in_worktree(
     let wf: Option<(String, String, String)> = conn
         .query_row(
             "SELECT id, workflow_name, status FROM workflow_runs
-             WHERE worktree_id = :id AND status NOT IN ('completed', 'failed', 'cancelled')
+             WHERE worktree_id = :id AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped')
              ORDER BY (parent_workflow_run_id IS NULL) DESC, started_at DESC
              LIMIT 1",
             rusqlite::named_params! { ":id": worktree_id },

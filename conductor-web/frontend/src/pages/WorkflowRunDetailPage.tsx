@@ -28,6 +28,13 @@ function StepStatusIcon({ status }: { status: string }) {
       </svg>
     );
   }
+  if (status === "stopped") {
+    return (
+      <svg className="w-4 h-4 text-amber-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
+        <rect x="4" y="4" width="8" height="8" rx="1" />
+      </svg>
+    );
+  }
   if (status === "running" || status === "waiting") {
     return (
       <span className="relative flex w-4 h-4 shrink-0">
@@ -448,6 +455,13 @@ export function WorkflowRunDetailPage() {
                     </div>
                   )}
 
+                  {/* Stopped step reason — the step ended the run on purpose, not a failure */}
+                  {step.status === "stopped" && step.result_text && (
+                    <div className="ml-9 mt-2 px-3 py-2 text-xs bg-amber-50 border border-amber-200 rounded-md text-amber-700 whitespace-pre-wrap font-mono">
+                      {step.result_text}
+                    </div>
+                  )}
+
                   {/* Schema validation error — shown when step_error is set */}
                   {step.step_error && (
                     <div className="ml-9 mt-2 px-3 py-2 text-xs bg-orange-50 border border-orange-200 rounded-md text-orange-700">
@@ -525,6 +539,20 @@ export function WorkflowRunDetailPage() {
                 );
               });
               })()}
+            </div>
+          </div>
+        )}
+
+        {/* Stop reason — a run that ended on purpose (not a failure) */}
+        {run.status === "stopped" && (run.result_summary || run.stop_reason) && (
+          <div className="mt-4">
+            <h3 className="text-sm font-semibold uppercase tracking-wider text-gray-400 mb-3">
+              Stopped
+            </h3>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-4">
+              <p className="text-sm text-amber-800 whitespace-pre-wrap">
+                {run.result_summary || run.stop_reason}
+              </p>
             </div>
           </div>
         )}

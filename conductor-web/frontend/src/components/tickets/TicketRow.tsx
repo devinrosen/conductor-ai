@@ -16,7 +16,7 @@ interface TicketRowProps {
   depth?: number;
   blocked?: boolean;
   unlocked?: boolean;
-  workflowStatus?: "running" | "pending" | "waiting" | "failed" | "completed" | null;
+  workflowStatus?: "running" | "pending" | "waiting" | "failed" | "stopped" | "completed" | null;
   workflowRun?: WorkflowRun | null;
   onStartWorkflow?: (ticket: Ticket) => void;
   onResumeWorkflow?: (runId: string) => void;
@@ -185,13 +185,13 @@ export function TicketRow({
             </svg>
             PR Approved by 🚂
           </span>
-        ) : workflowStatus === "failed" ? (
+        ) : workflowStatus === "failed" || workflowStatus === "stopped" ? (
           <div className="flex items-start gap-1.5">
-            <svg className="w-3.5 h-3.5 shrink-0 text-red-500 mt-0.5" viewBox="0 0 20 20" fill="currentColor">
+            <svg className={`w-3.5 h-3.5 shrink-0 ${workflowStatus === "stopped" ? "text-amber-500" : "text-red-500"} mt-0.5`} viewBox="0 0 20 20" fill="currentColor">
               <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
             </svg>
             <div className="min-w-0">
-              <span className="text-gray-700 dark:text-gray-200 block">Failed</span>
+              <span className="text-gray-700 dark:text-gray-200 block">{workflowStatus === "stopped" ? "Stopped" : "Failed"}</span>
               {progressText && (
                 <span className="text-[11px] text-gray-500 block">{progressText}</span>
               )}

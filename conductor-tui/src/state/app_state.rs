@@ -1246,13 +1246,7 @@ impl AppState {
 
             // Root-run only: collapse terminal runs so the list stays tidy
             if run.parent_workflow_run_id.is_none() {
-                let is_terminal = matches!(
-                    run.status,
-                    WorkflowRunStatus::Completed
-                        | WorkflowRunStatus::Failed
-                        | WorkflowRunStatus::Cancelled
-                );
-                if is_terminal {
+                if run.status.is_terminal() {
                     self.collapsed_workflow_run_ids.insert(run.id.clone());
                 }
             }
@@ -1362,14 +1356,16 @@ impl AppState {
         self.data.tickets.get(self.ticket_index)
     }
 
-    /// Returns true if the selected workflow run has failed with a non-empty error field.
+    /// Returns true if the selected workflow run has failed or stopped with a non-empty error field.
     pub fn selected_run_has_error(&self) -> bool {
         self.selected_workflow_run_id
             .as_ref()
             .and_then(|id| self.data.workflow_runs.iter().find(|r| &r.id == id))
             .map(|run| {
-                run.status == WorkflowRunStatus::Failed
-                    && run.error.as_ref().is_some_and(|s| !s.is_empty())
+                matches!(
+                    run.status,
+                    WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+                ) && run.error.as_ref().is_some_and(|s| !s.is_empty())
             })
             .unwrap_or(false)
     }

@@ -55,7 +55,7 @@ flowchart TD
 
 The `EVENTS` registry in `conductor-core/src/notify/catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. The hook × event matrix UI uses the non-threshold events; `workflow_run.cost_spike`, `workflow_run.duration_spike`, and `gate.pending_too_long` require threshold filter fields and are excluded from it.
 
-A failed run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.failed` (#3611): a script that wrote a final `conductor-stop: <reason>` stderr line, or a gate a person rejected. It is gated by the same failure setting, but a hook that lists only `workflow_run.failed` doesn't see it; list `workflow_run.stopped` too, or use `workflow_run.*`.
+A run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.failed`. That is a run with status `stopped` (#3747): a script that exited non-zero with a final `FLOW_STOP: <reason>` stderr line, a workflow's `stop "reason"` statement, or a `call workflow` child that stopped; the reason is the run's error. A `failed` run that stopped the older way still maps to it too (#3611): a script of a pipeline base older than 0.28.0 that wrote a final `conductor-stop: <reason>` line, or a gate a person rejected. It is gated by the same failure setting, but a hook that lists only `workflow_run.failed` doesn't see it; list `workflow_run.stopped` too, or use `workflow_run.*`.
 
 ---
 
@@ -335,7 +335,7 @@ A workflow run failed. (supports `:root`)
 
 #### `workflow_run.stopped`
 
-A workflow run stopped on purpose (a script's refusal or a rejected gate), with its reason. (supports `:root`)
+A workflow run stopped on purpose (a script's FLOW_STOP: refusal, a stop statement, a stopped child or a rejected gate), with its reason. (supports `:root`)
 
 | Variable | Always set | Description |
 |---|---|---|

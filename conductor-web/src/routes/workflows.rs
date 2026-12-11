@@ -24,6 +24,18 @@ use crate::events::ConductorEvent;
 use crate::notify::{fire_workflow_notification, NotificationCtx, WorkflowNotificationArgs};
 use crate::state::AppState;
 
+/// The status a finished run is announced with: `completed`, `stopped` for a run that
+/// stopped on purpose (#3747), else `failed`.
+fn emit_status_for(res: &conductor_core::workflow::WorkflowResult) -> &'static str {
+    if res.all_succeeded {
+        "completed"
+    } else if conductor_core::workflow::result_stop_reason(res).is_some() {
+        "stopped"
+    } else {
+        "failed"
+    }
+}
+
 /// Parse granularity from query parameter with default fallback.
 /// Returns a parsed TimeGranularity or an error for invalid values.
 fn parse_granularity(granularity: Option<String>) -> Result<TimeGranularity, ApiError> {
@@ -691,7 +703,7 @@ pub async fn run_workflow(
                 (
                     res.workflow_run_id.clone(),
                     succeeded,
-                    if succeeded { "completed" } else { "failed" },
+                    emit_status_for(res),
                     params.worktree_id.clone(),
                 )
             }
@@ -945,7 +957,7 @@ pub async fn post_workflow_run(
                     succeeded,
                     res.workflow_run_id.clone(),
                     wt_id_clone.clone(),
-                    if succeeded { "completed" } else { "failed" },
+                    emit_status_for(res),
                 )
             }
             Err(_) => {
@@ -1946,7 +1958,7 @@ pub async fn resume_workflow_endpoint(
                         succeeded,
                         Some(res.workflow_run_id.clone()),
                         run_worktree_id.clone(),
-                        Some(if succeeded { "completed" } else { "failed" }),
+                        Some(emit_status_for(res)),
                     )
                 }
                 Err(_) => (params.workflow_run_id.clone(), false, None, None, None),

@@ -14,11 +14,11 @@ const colors: Record<string, string> = {
 };
 
 /**
- * A failed workflow run that stopped on purpose (`stopReason` set) shows as "stopped",
- * with the reason as a tooltip, so it doesn't look like a crash.
+ * A `stopped` workflow run, or a legacy failed run that stopped on purpose (`stopReason`
+ * set), shows as "stopped", with the reason as a tooltip, so it doesn't look like a crash.
  */
 export function StatusBadge({ status, stopReason }: { status: string; stopReason?: string | null }) {
-  const stopped = status === "failed" && !!stopReason;
+  const stopped = status === "stopped" || (status === "failed" && !!stopReason);
   const label = stopped ? "stopped" : status;
   const color = colors[label] ?? "bg-gray-100 text-gray-600";
   return (

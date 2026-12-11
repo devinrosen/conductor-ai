@@ -588,6 +588,13 @@ pub(crate) fn build_def_step_lines<'a>(
                         format!("{}.{}", n.step, n.marker),
                         Style::default().fg(theme.label_secondary),
                     ),
+                    Span::styled(
+                        crate::ui::workflow_def_detail::loop_cost_label(
+                            n.max_cost_usd.as_deref(),
+                            n.on_max_cost.as_ref(),
+                        ),
+                        Style::default().fg(theme.label_secondary),
+                    ),
                 ])));
                 items.extend(build_def_step_lines(
                     &n.body,
@@ -605,6 +612,13 @@ pub(crate) fn build_def_step_lines<'a>(
                     Span::styled("[do]    ", Style::default().fg(theme.label_accent)),
                     Span::styled(
                         format!("while {}.{}", n.step, n.marker),
+                        Style::default().fg(theme.label_secondary),
+                    ),
+                    Span::styled(
+                        crate::ui::workflow_def_detail::loop_cost_label(
+                            n.max_cost_usd.as_deref(),
+                            n.on_max_cost.as_ref(),
+                        ),
                         Style::default().fg(theme.label_secondary),
                     ),
                 ])));
@@ -641,6 +655,16 @@ pub(crate) fn build_def_step_lines<'a>(
                     Span::styled(
                         s.name.clone(),
                         Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                ])));
+            }
+            WorkflowNode::Stop(n) => {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw(indent.clone()),
+                    Span::styled("[stop]  ", Style::default().fg(theme.label_warning)),
+                    Span::styled(
+                        format!("\"{}\"", n.reason),
+                        Style::default().fg(theme.label_warning),
                     ),
                 ])));
             }
@@ -839,7 +863,7 @@ pub(crate) fn get_def_step_node_at(
                     return Some(r);
                 }
             }
-            WorkflowNode::Script(_) => {
+            WorkflowNode::Script(_) | WorkflowNode::Stop(_) => {
                 if *counter == target {
                     return None;
                 }
@@ -1432,11 +1456,12 @@ pub fn render_run_detail(frame: &mut Frame, area: Rect, state: &AppState) {
                     Span::styled(" Summary:  ", label_style),
                     Span::styled("—", Style::default().fg(state.theme.label_secondary)),
                 ])
-            } else if let Some(reason) = run
-                .stop_reason
-                .as_ref()
-                .filter(|_| run.status == WorkflowRunStatus::Failed)
-            {
+            } else if let Some(reason) = run.stop_reason.as_ref().filter(|_| {
+                matches!(
+                    run.status,
+                    WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+                )
+            }) {
                 Line::from(vec![
                     Span::styled(
                         " Stopped:  ",
@@ -2134,6 +2159,7 @@ fn status_display(status: &str, theme: &Theme) -> (&'static str, Color) {
         "cancelled" => ("⊘", theme.status_cancelled),
         "waiting" => ("⏸", theme.status_waiting),
         "skipped" => ("⊘", theme.label_secondary),
+        "stopped" => ("■", theme.label_warning),
         _ => ("?", theme.label_primary),
     }
 }
@@ -2189,15 +2215,19 @@ fn ordinal_suffix(n: i64) -> &'static str {
 }
 
 /// Appends the "⏲ resume time" span for a run failed by a usage limit.
-/// The snippet after a failed run's name in a run list: `stopped: <reason>` in the warning
-/// colour for a deliberate stop (a refusal, a rejected gate), else the first line of the
-/// error in the error colour. `None` for a run that did not fail or has neither.
+/// The snippet after a failed or stopped run's name in a run list: `stopped: <reason>` in
+/// the warning colour for a deliberate stop (a `stopped` run, a legacy refusal, a rejected
+/// gate), else the first line of the error in the error colour. `None` for a run that did
+/// not fail or stop, or has neither.
 fn failure_snippet_span(
     run: &ConductorWorkflowRun,
     theme: &Theme,
     width: usize,
 ) -> Option<Span<'static>> {
-    if run.status != WorkflowRunStatus::Failed {
+    if !matches!(
+        run.status,
+        WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+    ) {
         return None;
     }
     if let Some(reason) = &run.stop_reason {
@@ -2279,6 +2309,7 @@ mod tests {
             on_fail: None,
             as_identity: None,
             optional: false,
+            on_child_stop: Default::default(),
         })
     }
 

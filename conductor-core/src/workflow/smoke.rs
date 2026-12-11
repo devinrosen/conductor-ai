@@ -260,6 +260,9 @@ pub struct SmokeOutcome {
     /// The recorded run's ID, once the run row was created.
     pub run_id: Option<String>,
     pub result: SmokeResult,
+    /// The reason the run stopped on purpose (`stop "reason"` or a stopped child, #3747).
+    /// A stop is a deliberate end, so such a smoke is `Passed { stopped_at: None }`.
+    pub stop_reason: Option<String>,
     /// Script steps whose `env` uses a declared input that has no value.
     pub env_warnings: Vec<UnresolvedEnvInput>,
     /// Reasons the env scan could not complete (database or snapshot errors).
@@ -366,9 +369,9 @@ impl SmokeOutcome {
     }
 }
 
-/// The deepest failed step of a run, with the names of the child workflows it sits in
-/// (innermost first): a failed child run's step wins over the parent's `call workflow` step
-/// that merely reports it.
+/// The deepest failed or stopped step of a run, with the names of the child workflows it
+/// sits in (innermost first): a failed or stopped child run's step wins over the parent's
+/// `call workflow` step that merely reports it.
 fn deepest_failed_step(
     conn: &rusqlite::Connection,
     run_id: &str,
@@ -379,7 +382,10 @@ fn deepest_failed_step(
     }
     if let Ok(children) = crate::workflow::list_child_workflow_runs(conn, run_id) {
         for child in children.iter().rev() {
-            if child.status == WorkflowRunStatus::Failed {
+            if matches!(
+                child.status,
+                WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+            ) {
                 if let Some((step, mut path)) = deepest_failed_step(conn, &child.id, depth + 1) {
                     path.push(child.workflow_name.clone());
                     return Some((step, path));
@@ -405,9 +411,11 @@ pub(crate) fn find_failed_step(
     })
 }
 
-/// The one-line reason the deepest failed step of a run recorded: its `result_text` without
-/// the `Script '...' exited with code N` line the engine adds, the remaining lines joined
-/// with `; `. `None` when the run has no failed step or the step recorded no text.
+/// The one-line reason the deepest failed or stopped step of a run recorded: its
+/// `result_text` without the `Script '...' exited with code N` line the engine adds, the
+/// remaining lines joined with `; `. A stopped step's text is its stop reason, and a legacy
+/// `conductor-stop:` prefix is dropped. `None` when the run has no failed or stopped step or
+/// the step recorded no text.
 pub fn failed_step_message(conn: &rusqlite::Connection, run_id: &str) -> Option<String> {
     let (step, _) = deepest_failed_step(conn, run_id, 0)?;
     let text = step.result_text?;
@@ -416,7 +424,12 @@ pub fn failed_step_message(conn: &rusqlite::Connection, run_id: &str) -> Option<
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .filter(|l| !(l.starts_with("Script ") && l.contains(" exited with code ")))
-        .map(|l| l.strip_prefix(crate::workflow::STOP_MARKER).unwrap_or(l))
+        .map(|l| {
+            l.strip_prefix(crate::workflow::LEGACY_STOP_MARKER)
+                .or_else(|| l.strip_prefix(runkon_flow::constants::STOP_MARKER))
+                .map(str::trim)
+                .unwrap_or(l)
+        })
         .collect();
     (!lines.is_empty()).then(|| lines.join("; "))
 }
@@ -498,9 +511,12 @@ fn cancel_smoke_descendants(
     let children = crate::workflow::list_child_workflow_runs(conn, run_id)
         .map_err(|e| format!("failed to list child runs of smoke run {run_id}: {e}"))?;
     for child in children {
+        // A child that stopped on purpose ended deliberately; it is left as it is.
         if !matches!(
             child.status,
-            WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled
+            WorkflowRunStatus::Completed
+                | WorkflowRunStatus::Cancelled
+                | WorkflowRunStatus::Stopped
         ) {
             tracing::warn!(
                 "engine left smoke child run {} {}; runkon#209/#218 should have cancelled it",
@@ -576,6 +592,7 @@ pub fn smoke_run_workflow(mut params: WorkflowExecStandalone) -> SmokeOutcome {
         },
     };
 
+    let mut stop_reason = None;
     let result = match (run, stopped_at) {
         (Ok(_) | Err(ConductorError::WorkflowCancelled), Some(point)) => {
             match (conn.as_ref(), run_id.as_deref()) {
@@ -600,6 +617,12 @@ pub fn smoke_run_workflow(mut params: WorkflowExecStandalone) -> SmokeOutcome {
             }
         }
         (Ok(result), None) if result.all_succeeded => SmokeResult::Passed { stopped_at: None },
+        // A deliberate stop (`stop "reason"` or a stopped child) is the workflow's own end,
+        // not an engine failure.
+        (Ok(result), None) if crate::workflow::result_stop_reason(&result).is_some() => {
+            stop_reason = crate::workflow::result_stop_reason(&result);
+            SmokeResult::Passed { stopped_at: None }
+        }
         (Ok(_), None) => fail(format!("workflow '{workflow_name}' did not succeed")),
         (Err(ConductorError::WorkflowCancelled), None) => fail(format!(
             "workflow '{workflow_name}' was cancelled before an agent or gate step"
@@ -610,6 +633,7 @@ pub fn smoke_run_workflow(mut params: WorkflowExecStandalone) -> SmokeOutcome {
     SmokeOutcome {
         run_id,
         result,
+        stop_reason,
         env_warnings,
         env_scan_errors,
     }

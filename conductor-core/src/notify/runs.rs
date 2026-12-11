@@ -124,9 +124,9 @@ pub(crate) fn merge_error_and_cause(error: Option<&str>, cause: Option<&str>) ->
 
 /// Fire a notification for a workflow run that reached a terminal state.
 ///
-/// Deduped on `(run_id, "completed"|"failed"|"stopped")` via SQLite. A failed run that
-/// stopped on purpose (see [`crate::workflow::run_stop_reason`]) is a `stopped` event, gated
-/// like a failure.
+/// Deduped on `(run_id, "completed"|"failed"|"stopped")` via SQLite. A `stopped` run
+/// (#3747), or a failed run that stopped on purpose the legacy way (see
+/// [`crate::workflow::run_stop_reason`]), is a `stopped` event, gated like a failure.
 pub fn fire_workflow_notification(
     ctx: &NotificationCtx<'_>,
     params: &WorkflowNotificationArgs<'_>,
@@ -195,10 +195,28 @@ impl<'a> RunOutcome<'a> {
     }
 }
 
+/// Why a run that didn't succeed stopped on purpose, or `None` when it failed.
+///
+/// Reads the run's `stop_reason`, which is set on a `stopped` run (#3747, from its `error`,
+/// so a DSL `stop` without a step row counts too) and on a `failed` run whose deepest failed
+/// step is a legacy `conductor-stop:` line or a person's gate rejection. A run that can't be
+/// read falls back to the derived reason.
+fn terminal_stop_reason(conn: &rusqlite::Connection, run_id: &str) -> Option<String> {
+    match crate::workflow::get_workflow_run(conn, run_id) {
+        Ok(Some(run)) => run.stop_reason,
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(run_id, error = %e, "run lookup for the stop reason failed");
+            crate::workflow::run_stop_reason(conn, run_id)
+        }
+    }
+}
+
 /// Title and body of a web push for a terminal workflow run.
 ///
-/// `stop_reason` is the run's `stop_reason` (set only on a failed run that stopped on
-/// purpose); it picks "Stopped" over "Failed", so a host never decides that itself.
+/// `stop_reason` is the run's `stop_reason` (set on a `stopped` run and on a failed run that
+/// stopped on purpose the legacy way); it picks "Stopped" over "Failed", so a host never
+/// decides that itself.
 pub fn workflow_push_text(
     succeeded: bool,
     workflow_name: &str,
@@ -259,7 +277,7 @@ pub(crate) fn workflow_event(
     let stop_reason = if params.succeeded {
         None
     } else {
-        crate::workflow::run_stop_reason(ctx.conn, params.run_id)
+        terminal_stop_reason(ctx.conn, params.run_id)
     };
     let outcome = RunOutcome::new(params.succeeded, stop_reason.as_deref());
     match outcome {

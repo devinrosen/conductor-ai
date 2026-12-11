@@ -72,16 +72,23 @@ export function WorktreeRow({
 }) {
   const isRunning = workflowRun?.status === "running" || workflowRun?.status === "pending";
   const isWaiting = workflowRun?.status === "waiting";
+  // A stopped run (#3747) ended on purpose: amber, resumable, never counted as failed.
+  const isStopped = workflowRun?.status === "stopped";
   const isFailed = workflowRun?.status === "failed";
   const isCompleted = workflowRun?.status === "completed";
   const isActive = isRunning || isWaiting;
-  const hasWorkflow = isActive || isFailed || isCompleted;
+  const hasWorkflow = isActive || isFailed || isStopped || isCompleted;
 
-  // Truncated failure reason from result_summary
-  const failReason = isFailed && workflowRun?.result_summary
-    ? workflowRun.result_summary.length > 80
-      ? workflowRun.result_summary.slice(0, 80) + "\u2026"
-      : workflowRun.result_summary
+  // Truncated failure or stop reason from result_summary / stop_reason
+  const endReasonFull = isStopped
+    ? workflowRun?.stop_reason ?? workflowRun?.result_summary ?? null
+    : isFailed
+      ? workflowRun?.result_summary ?? null
+      : null;
+  const failReason = endReasonFull
+    ? endReasonFull.length > 80
+      ? endReasonFull.slice(0, 80) + "\u2026"
+      : endReasonFull
     : null;
   // Get the deepest active substep name from active_steps
   const activeStep = workflowRun?.active_steps?.find(
@@ -105,8 +112,8 @@ export function WorktreeRow({
     </span>
   ) : isWaiting ? (
     <span className="inline-flex h-2 w-2 rounded-full bg-blue-400 shrink-0" />
-  ) : isFailed ? (
-    <svg className="w-3.5 h-3.5 shrink-0 text-red-500" viewBox="0 0 20 20" fill="currentColor">
+  ) : isFailed || isStopped ? (
+    <svg className={`w-3.5 h-3.5 shrink-0 ${isStopped ? "text-amber-500" : "text-red-500"}`} viewBox="0 0 20 20" fill="currentColor">
       <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-8-5a.75.75 0 01.75.75v4.5a.75.75 0 01-1.5 0v-4.5A.75.75 0 0110 5zm0 10a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
     </svg>
   ) : null;
@@ -173,7 +180,7 @@ export function WorktreeRow({
                 <span className="text-[10px] text-gray-500 block truncate max-w-[180px]">{displaySubstep}</span>
               )}
               {failReason && (
-                <span className="block text-[10px] text-red-400 mt-0.5 truncate max-w-[180px]" title={workflowRun!.result_summary ?? undefined}>
+                <span className={`block text-[10px] ${isStopped ? "text-amber-400" : "text-red-400"} mt-0.5 truncate max-w-[180px]`} title={endReasonFull ?? undefined}>
                   {failReason}
                 </span>
               )}
@@ -193,7 +200,7 @@ export function WorktreeRow({
       </td>
       {/* Resume */}
       <td className="pl-2 py-2 w-6">
-        {isFailed && onResume && (
+        {(isFailed || isStopped) && onResume && (
           isResuming ? (
             <svg className="w-4 h-4 animate-spin text-amber-500" viewBox="0 0 24 24" fill="none" aria-label="Resuming">
               <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />

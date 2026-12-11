@@ -89,7 +89,7 @@ export function StepDetailPanel({ step, worktreeId, onClose, stepEstimate }: Ste
               <span className="text-gray-700 font-mono tabular-nums">{formatDuration(stepDurationMs)}</span>
             </>
           )}
-          {stepEstimate && step.status !== "completed" && step.status !== "failed" && (
+          {stepEstimate && step.status !== "completed" && step.status !== "failed" && step.status !== "stopped" && (
             <>
               <span className="text-gray-400">Est. remaining</span>
               <span className="text-gray-700 font-mono tabular-nums">
@@ -122,7 +122,9 @@ export function StepDetailPanel({ step, worktreeId, onClose, stepEstimate }: Ste
             <pre className={`text-xs px-3 py-2 rounded-md border whitespace-pre-wrap font-mono overflow-x-auto ${
               step.status === "failed"
                 ? "bg-red-50 border-red-200 text-red-700"
-                : "bg-gray-50 border-gray-200 text-gray-700"
+                : step.status === "stopped"
+                  ? "bg-amber-50 border-amber-200 text-amber-700"
+                  : "bg-gray-50 border-gray-200 text-gray-700"
             }`}>
               {step.result_text}
             </pre>

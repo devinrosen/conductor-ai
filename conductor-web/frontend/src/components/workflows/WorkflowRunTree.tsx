@@ -93,6 +93,13 @@ function StatusIcon({ status }: { status: string }) {
       </svg>
     );
   }
+  if (status === "stopped") {
+    return (
+      <svg className="w-4 h-4 text-amber-500 shrink-0" viewBox="0 0 16 16" fill="currentColor">
+        <rect x="4" y="4" width="8" height="8" rx="1" />
+      </svg>
+    );
+  }
   if (status === "running" || status === "waiting" || status === "pending") {
     return (
       <span className="relative flex w-4 h-4 shrink-0">
@@ -186,7 +193,8 @@ const RunRow = memo(function RunRow({
   );
 
   const isActive = run.status === "running" || run.status === "waiting";
-  const isFailed = run.status === "failed";
+  // A stopped run can be resumed like a failed one (it re-runs the stopping step).
+  const isResumable = run.status === "failed" || run.status === "stopped";
   const ms = runDurationMs(run);
   const progress = formatWorkflowProgress(run);
 
@@ -224,7 +232,7 @@ const RunRow = memo(function RunRow({
             Cancel
           </button>
         )}
-        {isFailed && onResume && (
+        {isResumable && onResume && (
           <button
             onClick={(e) => { e.preventDefault(); onResume(run.id); }}
             className="px-2 py-0.5 text-xs bg-amber-100 text-amber-700 rounded hover:bg-amber-200"
@@ -349,6 +357,7 @@ function ChildRuns({ children, ctxMap, toggle, isOpen, onCancel, color }: {
 
   const allDone = children.every((c) => c.status === "completed");
   const anyFailed = children.some((c) => c.status === "failed");
+  const anyStopped = children.some((c) => c.status === "stopped");
   const anyActive = children.some((c) => c.status === "running" || c.status === "waiting");
 
   return (
@@ -363,8 +372,8 @@ function ChildRuns({ children, ctxMap, toggle, isOpen, onCancel, color }: {
           {children.length} sub-workflow{children.length !== 1 ? "s" : ""}
         </span>
         {!isOpen && (
-          <span className={`ml-0.5 ${anyFailed ? "text-red-500" : anyActive ? "text-amber-500" : allDone ? "text-green-500" : "text-gray-400"}`}>
-            {anyFailed ? "— failed" : anyActive ? "— running" : allDone ? "— done" : ""}
+          <span className={`ml-0.5 ${anyFailed ? "text-red-500" : anyActive ? "text-amber-500" : anyStopped ? "text-amber-600" : allDone ? "text-green-500" : "text-gray-400"}`}>
+            {anyFailed ? "— failed" : anyActive ? "— running" : anyStopped ? "— stopped" : allDone ? "— done" : ""}
           </span>
         )}
       </button>

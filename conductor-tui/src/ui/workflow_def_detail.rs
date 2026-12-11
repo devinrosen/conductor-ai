@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use std::collections::HashSet;
 
-use conductor_core::workflow::{AgentRef, OnFail, WorkflowDef, WorkflowNode};
+use conductor_core::workflow::{AgentRef, OnChildStop, OnFail, OnMaxIter, WorkflowDef, WorkflowNode};
 
 use crate::state::AppState;
 use crate::ui::helpers::format_condition;
@@ -237,6 +237,21 @@ fn render_steps(frame: &mut Frame, area: Rect, def: &WorkflowDef, state: &AppSta
     frame.render_widget(list, area);
 }
 
+/// The `max_cost_usd` / `on_max_cost` part of a loop's line, or empty without a ceiling.
+pub(crate) fn loop_cost_label(
+    max_cost_usd: Option<&str>,
+    on_max_cost: Option<&OnMaxIter>,
+) -> String {
+    let Some(max) = max_cost_usd else {
+        return String::new();
+    };
+    match on_max_cost {
+        Some(OnMaxIter::Continue) => format!("  max_cost_usd={max} on_max_cost=continue"),
+        Some(OnMaxIter::Fail) => format!("  max_cost_usd={max} on_max_cost=fail"),
+        None => format!("  max_cost_usd={max}"),
+    }
+}
+
 /// Recursively build ListItems for a slice of WorkflowNodes, indented by `depth`.
 /// `workflow_defs` is used to inline-expand `CallWorkflow` nodes (always-expanded in this view).
 /// `seen` guards against infinite recursion from cyclic workflow references.
@@ -295,6 +310,12 @@ fn build_node_lines(
                 if c.retries > 0 {
                     spans.push(Span::styled(
                         format!("  retries={}", c.retries),
+                        Style::default().fg(theme.label_secondary),
+                    ));
+                }
+                if c.on_child_stop == OnChildStop::Continue {
+                    spans.push(Span::styled(
+                        "  on_child_stop=continue",
                         Style::default().fg(theme.label_secondary),
                     ));
                 }
@@ -396,6 +417,10 @@ fn build_node_lines(
                         format!("  max={}", n.max_iterations),
                         Style::default().fg(theme.label_secondary),
                     ),
+                    Span::styled(
+                        loop_cost_label(n.max_cost_usd.as_deref(), n.on_max_cost.as_ref()),
+                        Style::default().fg(theme.label_secondary),
+                    ),
                 ])));
                 build_node_lines(&n.body, depth + 1, items, theme, workflow_defs, seen);
             }
@@ -424,6 +449,10 @@ fn build_node_lines(
                     ),
                     Span::styled(
                         format!("  max={}", n.max_iterations),
+                        Style::default().fg(theme.label_secondary),
+                    ),
+                    Span::styled(
+                        loop_cost_label(n.max_cost_usd.as_deref(), n.on_max_cost.as_ref()),
                         Style::default().fg(theme.label_secondary),
                     ),
                 ])));
@@ -510,6 +539,21 @@ fn build_node_lines(
                     ));
                 }
                 items.push(ListItem::new(Line::from(spans)));
+            }
+            WorkflowNode::Stop(n) => {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw(indent.clone()),
+                    Span::styled(
+                        "stop ",
+                        Style::default()
+                            .fg(theme.label_warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("\"{}\"", n.reason),
+                        Style::default().fg(theme.label_warning),
+                    ),
+                ])));
             }
             WorkflowNode::Always(a) => {
                 items.push(ListItem::new(Line::from(vec![

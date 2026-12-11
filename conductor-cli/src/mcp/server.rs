@@ -355,6 +355,7 @@ mod tests {
         assert!(is_terminal(Some("completed")));
         assert!(is_terminal(Some("failed")));
         assert!(is_terminal(Some("cancelled")));
+        assert!(is_terminal(Some("stopped")));
     }
 
     #[test]

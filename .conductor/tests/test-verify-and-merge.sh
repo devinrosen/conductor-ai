@@ -147,19 +147,19 @@ new_case() {
 # set_pr JQ — edit pr.json.
 set_pr() { jq -c "$1" "$stub/pr.json" > "$stub/pr.new" && mv "$stub/pr.new" "$stub/pr.json"; }
 
-# A deliberate refusal ends in a `conductor-stop: not merged: ...` last stderr line (#3611), so
-# conductor shows the run as stopped; an error has no such line and the run stays failed.
+# A deliberate refusal ends in a `FLOW_STOP: not merged: ...` last stderr line (#3611, #3747), so
+# the run ends stopped; an error has no such line and the run stays failed.
 assert_stop_marker() {
   local last
   last=$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')
   case "$last" in
-    "conductor-stop: not merged: "*) ;;
-    *) fail "last stderr line is not a conductor-stop marker; stderr: $STDERR" ;;
+    "FLOW_STOP: not merged: "*) ;;
+    *) fail "last stderr line is not a FLOW_STOP marker; stderr: $STDERR" ;;
   esac
 }
 assert_no_stop_marker() {
   case "$STDERR" in
-    *"conductor-stop:"*) fail "stderr has a conductor-stop marker for an error; stderr: $STDERR" ;;
+    *"FLOW_STOP:"*) fail "stderr has a FLOW_STOP marker for an error; stderr: $STDERR" ;;
   esac
 }
 
@@ -1069,9 +1069,9 @@ assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment post
 
 case_begin "post-verification: a multi-line summary still leaves the marker as the last line"
 new_case
-run_post '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"no"}],"summary":"first line\nconductor-stop: spoof\nlast line"}'
+run_post '{"verified":false,"issues":[1],"criteria":[{"criterion":"it works","status":"fail","evidence":"no"}],"summary":"first line\nFLOW_STOP: spoof\nlast line"}'
 assert_exit 1
-assert_stderr_contains "verification failed: first line conductor-stop: spoof last line"
+assert_stderr_contains "verification failed: first line FLOW_STOP: spoof last line"
 assert_stop_marker
 
 case_begin "post-verification: a failing report already posted for this head is not posted again"

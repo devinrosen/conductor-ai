@@ -654,7 +654,7 @@ pub enum WorkflowCommands {
         /// Only purge runs for this repo slug
         #[arg(long)]
         repo: Option<String>,
-        /// Filter by status: completed, failed, cancelled, all (default: all terminal)
+        /// Filter by status: completed, failed, cancelled, stopped, all (default: all terminal)
         #[arg(long)]
         status: Option<String>,
         /// Print what would be deleted without deleting

@@ -287,10 +287,7 @@ pub fn update_workflow_status(
     }
 
     let now = Utc::now().to_rfc3339();
-    let is_terminal = matches!(
-        status,
-        WorkflowRunStatus::Completed | WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled
-    );
+    let is_terminal = status.is_terminal();
     let ended_at = if is_terminal {
         Some(now.as_str())
     } else {
@@ -374,10 +371,7 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         }
     }
 
-    if matches!(
-        run.status,
-        WorkflowRunStatus::Completed | WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled
-    ) {
+    if run.status.is_terminal() {
         return Err(ConductorError::Workflow(format!(
             "Run {run_id} is already in terminal state: {}",
             run.status
@@ -394,13 +388,7 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
     let agent_mgr = AgentManager::new(conn);
     if let Ok(steps) = super::queries::get_workflow_steps(conn, run_id) {
         for step in steps {
-            if matches!(
-                step.status,
-                WorkflowStepStatus::Completed
-                    | WorkflowStepStatus::Failed
-                    | WorkflowStepStatus::Skipped
-                    | WorkflowStepStatus::TimedOut
-            ) {
+            if step.status.is_terminal() {
                 continue;
             }
             if let Some(ref child_id) = step.child_run_id {

@@ -76,7 +76,7 @@ pub use manager::failure_chain::{
     chain_or_empty, child_failure_chain, failed_call_step_chain, format_failure_cause,
     is_workflow_call_step, render_failure_tree, render_step_failure_tree, run_chain_if_failed,
     run_failure_cause, run_failure_chain, run_stop_reason, stop_reason_in, FailureLink,
-    STOP_MARKER,
+    LEGACY_STOP_MARKER,
 };
 pub use manager::fan_out::{
     cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items,
@@ -187,9 +187,10 @@ pub use runkon_flow::dsl::{
     collect_agent_names, collect_workflow_refs, default_skills_dir, detect_workflow_cycles,
     make_script_resolver, parse_workflow_str, resolve_script_path, validate_script_steps,
     validate_workflow_semantics, AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition,
-    DoNode, DoWhileNode, GateNode, IfNode, InputDecl, InputType, OnFail, ParallelNode, UnlessNode,
-    ValidationContext, ValidationError, ValidationReport, WhileNode, WorkflowDef, WorkflowNode,
-    WorkflowTrigger, WorkflowWarning, MAX_WORKFLOW_DEPTH,
+    DoNode, DoWhileNode, GateNode, IfNode, InputDecl, InputType, OnChildStop, OnFail, OnMaxIter,
+    ParallelNode, StopNode, UnlessNode, ValidationContext, ValidationError, ValidationReport,
+    WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger, WorkflowWarning,
+    LOOP_OVER_BUDGET_MARKER, MAX_WORKFLOW_DEPTH,
 };
 
 // Re-export unified runkon-flow types so downstream crates can import them from
@@ -202,6 +203,15 @@ pub use runkon_flow::types::{
 };
 
 use crate::agent_config::AgentSpec;
+
+/// Why a run stopped on purpose (#3747): the reason in the `RunStopCause` runkon puts in
+/// the result of a run that ended `stopped`. `None` for any other result.
+pub fn result_stop_reason(result: &WorkflowResult) -> Option<String> {
+    result
+        .extensions
+        .get::<runkon_flow::RunStopCause>()
+        .map(|c| c.reason.clone())
+}
 
 /// Convert a DSL `AgentRef` to the `agent_config` layer's `AgentSpec`.
 ///

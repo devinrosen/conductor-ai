@@ -98,9 +98,10 @@ const N_RECENT_COMPLETED_RUNS_SUBQUERY: &str = "SELECT id FROM workflow_runs \
              WHERE workflow_name = ?1 AND status = 'completed' \
              ORDER BY started_at DESC LIMIT ?2";
 
-/// Common subquery to get N most recent terminal runs (completed or failed) for a workflow.
+/// Common subquery to get N most recent ended runs (completed, failed or stopped) for a
+/// workflow. A stopped run counts as ended, never as failed.
 const N_RECENT_TERMINAL_RUNS_SUBQUERY: &str = "SELECT id FROM workflow_runs \
-             WHERE workflow_name = ?1 AND status IN ('completed', 'failed') \
+             WHERE workflow_name = ?1 AND status IN ('completed', 'failed', 'stopped') \
              ORDER BY started_at DESC LIMIT ?2";
 
 /// Returns counts of active workflow runs (pending / running / waiting) per repo_id.
@@ -165,19 +166,40 @@ pub fn get_workflow_run_status(conn: &Connection, run_id: &str) -> Result<Option
         .optional()?)
 }
 
-/// Set `stop_reason` on a `Failed` run whose deepest failed step is a deliberate stop
-/// (see [`super::failure_chain::run_stop_reason`]). Other runs are left as they are.
+/// Set `stop_reason`, the one field every surface reads to show a run as stopped:
+/// - on a `Stopped` run, from the run's `error` (where runkon stores the reason), else the
+///   deepest stopped step's reason, else `"stopped"`;
+/// - on a `Failed` run whose deepest failed step is a deliberate stop (a legacy
+///   `conductor-stop:` line or a person's gate rejection, see
+///   [`super::failure_chain::run_stop_reason`]).
+///
+/// Other runs are left as they are.
 pub(super) fn fill_stop_reason(conn: &Connection, run: &mut ConductorWorkflowRun) {
-    if run.status == WorkflowRunStatus::Failed {
-        run.stop_reason = super::failure_chain::run_stop_reason(conn, &run.id);
+    match run.status {
+        WorkflowRunStatus::Stopped => {
+            run.stop_reason = run
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(String::from)
+                .or_else(|| super::failure_chain::run_stop_reason(conn, &run.id))
+                .or_else(|| Some("stopped".to_string()));
+        }
+        WorkflowRunStatus::Failed => {
+            run.stop_reason = super::failure_chain::run_stop_reason(conn, &run.id);
+        }
+        _ => {}
     }
 }
 
-/// Run a list query that selects run rows and fill `stop_reason` on each `Failed` one.
+/// Run a list query that selects run rows and fill `stop_reason` on each `Failed` or
+/// `Stopped` one.
 ///
 /// Every run-list query goes through here so none can forget the enrichment. Each `Failed`
 /// row costs a last-failed-step lookup plus one per child run below it (at most
-/// `MAX_DEPTH`), on every poll of the TUI and web lists; non-failed rows cost nothing.
+/// `MAX_DEPTH`), on every poll of the TUI and web lists; a `Stopped` row reads its own
+/// `error` and other rows cost nothing.
 fn query_runs<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
@@ -344,8 +366,12 @@ pub fn get_workflow_steps(
     )
 }
 
-/// The failed step to blame for a run: latest `started_at`, then highest `position`
-/// (so the last retry attempt wins). `None` when no step failed.
+/// The failed or stopped step to blame for a run: latest `started_at`, then highest
+/// `position` (so the last retry attempt wins). `None` when no step failed or stopped.
+///
+/// A `stopped` step counts so the failure chain, stop reasons and the queue's step
+/// lookups reach the step that stopped a run, and follow a stopped `call workflow` step
+/// into its child.
 pub fn get_last_failed_step(
     conn: &Connection,
     workflow_run_id: &str,
@@ -354,7 +380,7 @@ pub fn get_last_failed_step(
         conn,
         &format!(
             "{} \
-                 WHERE s.workflow_run_id = :workflow_run_id AND s.status = 'failed' \
+                 WHERE s.workflow_run_id = :workflow_run_id AND s.status IN ('failed', 'stopped') \
                  ORDER BY s.started_at DESC, s.position DESC \
                  LIMIT 1",
             *STEP_SELECT_EXPANDED
@@ -651,13 +677,14 @@ pub fn list_all_workflow_runs(
 
 /// Every [`WorkflowRunStatus`], for a list with no status filter. `all_run_statuses_is_exhaustive`
 /// stops compiling when runkon-flow adds a variant, so this can't silently fall behind.
-const ALL_RUN_STATUSES: [WorkflowRunStatus; 8] = [
+const ALL_RUN_STATUSES: [WorkflowRunStatus; 9] = [
     WorkflowRunStatus::Pending,
     WorkflowRunStatus::Running,
     WorkflowRunStatus::Completed,
     WorkflowRunStatus::Failed,
     WorkflowRunStatus::Cancelled,
     WorkflowRunStatus::Waiting,
+    WorkflowRunStatus::Stopped,
     WorkflowRunStatus::NeedsResume,
     WorkflowRunStatus::Cancelling,
 ];
@@ -672,6 +699,7 @@ fn all_run_statuses_is_exhaustive(s: WorkflowRunStatus) {
         | WorkflowRunStatus::Failed
         | WorkflowRunStatus::Cancelled
         | WorkflowRunStatus::Waiting
+        | WorkflowRunStatus::Stopped
         | WorkflowRunStatus::NeedsResume
         | WorkflowRunStatus::Cancelling => {}
     }
@@ -830,7 +858,7 @@ pub fn list_active_non_worktree_workflow_runs(
                    AND (\
                        status IN ('running', 'waiting') \
                        OR (\
-                           status IN ('completed', 'failed', 'cancelled') \
+                           status IN ('completed', 'failed', 'cancelled', 'stopped') \
                            AND ended_at >= datetime('now', '-60 seconds')\
                        )\
                    ) \
@@ -1611,7 +1639,7 @@ pub fn get_workflow_token_aggregates(
                     COALESCE(CAST(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS REAL) / NULLIF(COUNT(*), 0) * 100.0, 0.0) AS success_rate, \
                     MAX(workflow_title) AS workflow_title \
              FROM workflow_runs \
-             WHERE status IN ('completed', 'failed') \
+             WHERE status IN ('completed', 'failed', 'stopped') \
                AND (:repo_id IS NULL OR repo_id = :repo_id) \
              GROUP BY workflow_name \
              ORDER BY avg_input + avg_output DESC, run_count DESC",
@@ -1713,7 +1741,7 @@ pub fn get_workflow_failure_rate_trend(
                     SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed_runs, \
                     COALESCE(CAST(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS REAL) / NULLIF(COUNT(*), 0) * 100.0, 0.0) AS success_rate \
              FROM workflow_runs \
-             WHERE workflow_name = :workflow_name AND status IN ('completed', 'failed') \
+             WHERE workflow_name = :workflow_name AND status IN ('completed', 'failed', 'stopped') \
              GROUP BY period \
              ORDER BY period DESC \
              LIMIT 30"
@@ -1746,7 +1774,7 @@ pub fn get_step_failure_heatmap(
              FROM workflow_runs wr \
              JOIN workflow_run_steps wrs ON wrs.workflow_run_id = wr.id \
              WHERE wr.workflow_name = ?1 \
-               AND wr.status IN ('completed', 'failed') \
+               AND wr.status IN ('completed', 'failed', 'stopped') \
                AND wrs.status IN ('completed', 'failed') \
                AND wr.id IN ( \
                  {} \
@@ -1792,7 +1820,7 @@ pub fn get_step_retry_analytics(
              FROM workflow_runs wr \
              JOIN workflow_run_steps wrs ON wrs.workflow_run_id = wr.id \
              WHERE wr.workflow_name = ?1 \
-               AND wr.status IN ('completed', 'failed') \
+               AND wr.status IN ('completed', 'failed', 'stopped') \
                AND wrs.status IN ('completed', 'failed') \
                AND wr.id IN ( \
                  {} \
@@ -2018,7 +2046,7 @@ pub fn get_workflow_regression_signals(
                  ROW_NUMBER() OVER (PARTITION BY workflow_name ORDER BY total_cost_usd)   AS rn_cost,
                  COUNT(*) OVER (PARTITION BY workflow_name)                               AS cnt
                FROM workflow_runs
-               WHERE status IN ('completed', 'failed')
+               WHERE status IN ('completed', 'failed', 'stopped')
                  AND started_at >= datetime('now', '-' || :recent_days || ' days')
              ),
              recent AS (
@@ -2045,7 +2073,7 @@ pub fn get_workflow_regression_signals(
                  ROW_NUMBER() OVER (PARTITION BY workflow_name ORDER BY total_cost_usd)   AS rn_cost,
                  COUNT(*) OVER (PARTITION BY workflow_name)                               AS cnt
                FROM workflow_runs
-               WHERE status IN ('completed', 'failed')
+               WHERE status IN ('completed', 'failed', 'stopped')
                  AND started_at >= datetime('now', '-' || (:recent_days + :baseline_days) || ' days')
                  AND started_at <  datetime('now', '-' || :recent_days || ' days')
              ),
