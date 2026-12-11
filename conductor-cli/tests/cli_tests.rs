@@ -2966,13 +2966,23 @@ fn pipeline_fetch_errors_are_clear() {
 /// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
 /// leaves it (the manifest and the checksum marker), so no test needs the network.
 fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {
+    install_pipeline_base_fixture_with(home, version, None, files);
+}
+
+/// [`install_pipeline_base_fixture`] whose manifest names `min_conductor` when given.
+fn install_pipeline_base_fixture_with(
+    home: &std::path::Path,
+    version: &str,
+    min_conductor: Option<&str>,
+    files: &[(&str, &str)],
+) {
     use std::os::unix::fs::PermissionsExt;
     let dir = home.join("pipeline-base").join(version);
-    write_fixture(
-        &dir,
-        ".conductor/pipeline-base.toml",
-        format!("version = \"{version}\"\ncommit = \"fixture\"\n"),
-    );
+    let mut manifest = format!("version = \"{version}\"\ncommit = \"fixture\"\n");
+    if let Some(min) = min_conductor {
+        manifest.push_str(&format!("min_conductor = \"{min}\"\n"));
+    }
+    write_fixture(&dir, ".conductor/pipeline-base.toml", manifest);
     write_fixture(&dir, ".sha256", format!("{}\n", "ab".repeat(32)));
     for (rel, content) in files {
         write_fixture(&dir, &format!(".conductor/{rel}"), content);
@@ -3008,6 +3018,130 @@ fn pin_only_repo(version: &str) -> tempfile::TempDir {
     );
     install_pipeline_base_fixture(dir.path(), version, &pipeline_base_fixture_files());
     dir
+}
+
+/// A pin-only repo whose cached base asks for conductor 999.0.0 (#3704).
+fn pin_only_repo_needing_a_newer_conductor(version: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        ".conductor/pipeline.toml",
+        format!("base = \"{version}\"\n"),
+    );
+    install_pipeline_base_fixture_with(
+        dir.path(),
+        version,
+        Some("999.0.0"),
+        &pipeline_base_fixture_files(),
+    );
+    dir
+}
+
+/// The refusal names both versions and the upgrade step.
+fn min_conductor_refusal() -> impl predicates::Predicate<str> {
+    predicate::str::contains("needs conductor 999.0.0")
+        .and(predicate::str::contains(env!("CARGO_PKG_VERSION")))
+        .and(predicate::str::contains("./install-cli.sh"))
+}
+
+fn workflow_run_count(home: &std::path::Path) -> i64 {
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_run_refuses_a_base_needing_a_newer_conductor() {
+    let dir = pin_only_repo_needing_a_newer_conductor("8.1.1");
+    register_worktree_fixture(dir.path(), dir.path());
+    conductor_cmd(dir.path())
+        .args(["workflow", "run", "base-only", "r", "wt"])
+        .assert()
+        .failure()
+        .stderr(min_conductor_refusal());
+    assert_eq!(workflow_run_count(dir.path()), 0, "no run row");
+}
+
+#[test]
+fn workflow_validate_refuses_a_base_needing_a_newer_conductor() {
+    let dir = pin_only_repo_needing_a_newer_conductor("8.1.2");
+    for extra in [
+        &["base-only"][..],
+        &["base-only", "--dry-run"][..],
+        &["--all"][..],
+    ] {
+        conductor_cmd(dir.path())
+            .args(smoke_args(&dir, extra))
+            .assert()
+            .failure()
+            .stderr(min_conductor_refusal());
+    }
+    assert_eq!(workflow_run_count(dir.path()), 0, "no smoke run row");
+}
+
+#[test]
+fn pipeline_fetch_caches_but_refuses_a_base_needing_a_newer_conductor() {
+    let dir = pin_only_repo_needing_a_newer_conductor("8.1.3");
+    conductor_cmd(dir.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "fetch", "8.1.3"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(min_conductor_refusal().and(predicate::str::contains("cached at")));
+    assert!(dir
+        .path()
+        .join("pipeline-base/8.1.3/.conductor/pipeline-base.toml")
+        .is_file());
+}
+
+#[test]
+fn pipeline_bump_refuses_a_base_needing_a_newer_conductor_before_the_worktree() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    write_fixture(
+        checkout.path(),
+        ".conductor/pipeline.toml",
+        "base = \"8.1.0\"\n",
+    );
+    install_pipeline_base_fixture_with(
+        home.path(),
+        "8.1.4",
+        Some("999.0.0"),
+        &pipeline_base_fixture_files(),
+    );
+    {
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        conductor_core::repo::RepoManager::new(&conn, &conductor_core::config::Config::default())
+            .register(
+                "r",
+                checkout.path().to_str().unwrap(),
+                "https://github.com/example/r.git",
+                None,
+            )
+            .unwrap();
+    }
+    for dry_run in [false, true] {
+        let mut args = vec!["pipeline", "bump", "8.1.4", "--repo", "r"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        conductor_cmd(home.path())
+            .args(&args)
+            .assert()
+            .failure()
+            .stderr(min_conductor_refusal());
+    }
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let worktrees: i64 = conn
+        .query_row("SELECT COUNT(*) FROM worktrees", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(worktrees, 0, "no worktree row");
+    assert!(
+        !home.path().join("workspaces").join("r").exists(),
+        "no worktree directory"
+    );
 }
 
 #[test]

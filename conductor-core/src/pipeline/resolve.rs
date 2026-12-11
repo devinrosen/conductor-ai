@@ -24,8 +24,9 @@ use std::sync::{Mutex, OnceLock};
 use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
 use super::base::{
-    base_cache_root, base_dir_override, cached_base, check_local_base, default_release_url,
-    fetch_base, http_download, local_base, Downloader, FetchedBase, BASE_DIR_ENV,
+    base_cache_root, base_dir_override, cached_base, check_local_base, check_min_conductor,
+    default_release_url, fetch_base, http_download, local_base, Downloader, FetchedBase,
+    BASE_DIR_ENV,
 };
 use super::pin::{compare_versions, read_pin};
 use super::read_repo_tree;
@@ -370,7 +371,11 @@ impl RunPipeline {
         Self::build(base, working_dir, repo_path)
     }
 
+    /// Every run-path constructor ends here, so a base that needs a newer conductor is
+    /// refused at run start, for a child run, on resume and when following a new pin, before
+    /// any step runs (#3704).
     fn build(base: FetchedBase, working_dir: &Path, repo_path: &Path) -> Result<Self> {
+        check_min_conductor(&base)?;
         let base: ResolvedBase = base.into();
         let fallback = FallbackRoots::new([base.path.clone()])
             .map_err(|e| ConductorError::Workflow(format!("pipeline base unusable: {e}")))?;
@@ -825,16 +830,38 @@ fn keys_of(root: &Path) -> Result<BTreeSet<String>> {
 /// are executable. Returns the SHA-256 recorded in the cache's marker.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn install_fixture_base(cache_root: &Path, version: &str, files: &[(&str, &str)]) -> String {
+    install_fixture_base_with(cache_root, version, None, files)
+}
+
+/// [`install_fixture_base`] whose manifest asks for conductor `min_conductor` or later.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn install_fixture_base_requiring(
+    cache_root: &Path,
+    version: &str,
+    min_conductor: &str,
+    files: &[(&str, &str)],
+) -> String {
+    install_fixture_base_with(cache_root, version, Some(min_conductor), files)
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn install_fixture_base_with(
+    cache_root: &Path,
+    version: &str,
+    min_conductor: Option<&str>,
+    files: &[(&str, &str)],
+) -> String {
     let dir = cache_root.join(version);
     let write = |rel: &str, content: &str| {
         let path = dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     };
-    write(
-        ".conductor/pipeline-base.toml",
-        &format!("version = \"{version}\"\ncommit = \"fixture\"\n"),
-    );
+    let mut manifest = format!("version = \"{version}\"\ncommit = \"fixture\"\n");
+    if let Some(min) = min_conductor {
+        manifest.push_str(&format!("min_conductor = \"{min}\"\n"));
+    }
+    write(".conductor/pipeline-base.toml", &manifest);
     let mut material = version.to_string();
     for (rel, content) in files {
         write(&format!(".conductor/{rel}"), content);
@@ -1049,6 +1076,78 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("changed since this run started"), "{err}");
+    }
+
+    #[test]
+    fn a_base_needing_a_newer_conductor_refuses_the_run() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base_requiring(
+            cache.path(),
+            "9.9.9",
+            "999.0.0",
+            &[("workflows/a.wf", "a")],
+        );
+        let wt = repo(Some("9.9.9"), &[]);
+        let err = RunPipeline::resolve_in(
+            wt.path(),
+            wt.path(),
+            FetchPolicy::CacheOnly,
+            cache.path(),
+            "http://unused",
+            &no_download,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs conductor 999.0.0"), "{err}");
+        assert!(err.contains(crate::build_info::VERSION), "{err}");
+    }
+
+    #[test]
+    fn a_base_needing_a_newer_conductor_refuses_a_resume() {
+        let cache = tempfile::tempdir().unwrap();
+        let sha = install_fixture_base_requiring(
+            cache.path(),
+            "9.9.9",
+            "999.0.0",
+            &[("workflows/a.wf", "a")],
+        );
+        let wt = repo(None, &[]);
+        let err = RunPipeline::from_recorded_with(
+            None,
+            Some("9.9.9"),
+            Some(&sha),
+            wt.path(),
+            wt.path(),
+            FetchPolicy::CacheOnly,
+            cache.path(),
+            "http://unused",
+            &no_download,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs conductor 999.0.0"), "{err}");
+    }
+
+    #[test]
+    fn a_base_needing_this_conductor_or_older_is_accepted() {
+        let cache = tempfile::tempdir().unwrap();
+        install_fixture_base_requiring(
+            cache.path(),
+            "9.9.9",
+            crate::build_info::VERSION,
+            &[("workflows/a.wf", "a")],
+        );
+        let wt = repo(Some("9.9.9"), &[]);
+        let rp = RunPipeline::resolve_in(
+            wt.path(),
+            wt.path(),
+            FetchPolicy::CacheOnly,
+            cache.path(),
+            "http://unused",
+            &no_download,
+        )
+        .unwrap();
+        assert_eq!(rp.base_version(), Some("9.9.9"));
     }
 
     #[test]

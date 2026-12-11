@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use super::base::{fetch_base, Downloader, FetchedBase};
+use super::base::{check_min_conductor, fetch_base, Downloader, FetchedBase};
 use super::pin::{
     compare_versions, pin_path, read_pin, read_pin_at_ref, rewrite_pin, validate_version,
 };
@@ -1017,6 +1017,8 @@ fn fetch_bases(
         false,
         deps.download,
     )?;
+    // Only the new base is checked: the old one is just compared against.
+    check_min_conductor(&new)?;
     let (old, old_error) = match from {
         Some(f) => match fetch_base(&deps.cache_root, f, &deps.release_url, false, deps.download) {
             Ok(o) => (Some(o), None),
@@ -1307,6 +1309,16 @@ pub fn run_bump(
                 .into(),
         ));
     }
+    // Refuse a base this conductor can't run before anything touches the repo: no git
+    // fetch, no worktree (#3704). The fetch also warms the cache for the later steps.
+    let new_base = fetch_base(
+        &deps.cache_root,
+        &opts.version,
+        &deps.release_url,
+        false,
+        deps.download,
+    )?;
+    check_min_conductor(&new_base)?;
     let base_branch = opts
         .from_branch
         .clone()
@@ -1497,7 +1509,7 @@ fn fetch_base_branch(main_checkout: &Path, base_branch: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::resolve::install_fixture_base;
+    use crate::pipeline::resolve::{install_fixture_base, install_fixture_base_requiring};
     use crate::test_helpers::{git_fixture, write_fixture};
     use std::cell::{Cell, RefCell};
 
@@ -1557,6 +1569,7 @@ mod tests {
             version: version.into(),
             sha256,
             commit: "fixture".into(),
+            min_conductor: None,
             fetched: false,
         }
     }
@@ -2889,8 +2902,30 @@ mod tests {
     #[test]
     fn run_bump_refuses_an_older_version() {
         let f = fixture();
+        // The target is fetched and checked before the pin is compared.
+        install_fixture_base(&f.cache, "0.24.0", &[]);
         let err = run_bump_on(&f, "0.24.0", false).unwrap_err().to_string();
         assert!(err.contains("refusing to go back"), "{err}");
+    }
+
+    #[test]
+    fn run_bump_refuses_a_base_needing_a_newer_conductor_before_any_git_work() {
+        let f = fixture();
+        install_fixture_base_requiring(&f.cache, "0.27.0", "999.0.0", &[]);
+        // An origin that can't be fetched: the refusal must come before `pin_before`.
+        let missing = f._root.path().join("missing.git");
+        git_fixture(
+            &f.wt,
+            &["remote", "add", "origin", &missing.display().to_string()],
+        );
+        let head_before = head_of(&f.wt, "HEAD");
+        for dry_run in [true, false] {
+            let err = run_bump_on(&f, "0.27.0", dry_run).unwrap_err().to_string();
+            assert!(err.contains("needs conductor 999.0.0"), "{err}");
+            assert!(err.contains(crate::build_info::VERSION), "{err}");
+        }
+        assert_eq!(head_of(&f.wt, "HEAD"), head_before);
+        assert_eq!(read_pin(&f.wt).unwrap().as_deref(), Some("0.25.0"));
     }
 
     #[test]

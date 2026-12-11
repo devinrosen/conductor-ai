@@ -5,6 +5,11 @@
 # schemas,tests} except the paths in `exclude`. scripts/release/bump.sh keeps `version`
 # equal to the workspace version in Cargo.toml.
 version = "0.28.0"
+# Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
+# subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
+# fails when it is above `version`; conductor refuses a base that needs a newer conductor
+# (pipeline/README.md, #3704).
+# min_conductor = "0.29.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
