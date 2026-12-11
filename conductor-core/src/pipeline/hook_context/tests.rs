@@ -227,7 +227,10 @@ fn pr_created_follows_the_last_push_and_pr() {
     );
     assert_eq!(run(vec![push(json!([]))]).hook_pr_created, "false");
     // A string markers value reads as no marker, as in the recorded jq output.
-    assert_eq!(run(vec![push(json!("pr_created"))]).hook_pr_created, "false");
+    assert_eq!(
+        run(vec![push(json!("pr_created"))]).hook_pr_created,
+        "false"
+    );
     // A markers value of any other type reads as no marker.
     assert_eq!(run(vec![push(json!(5))]).hook_pr_created, "false");
     assert_eq!(
