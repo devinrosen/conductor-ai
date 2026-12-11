@@ -5,7 +5,8 @@ use conductor_core::pipeline::{self, DriftReport};
 use rusqlite::Connection;
 
 use crate::commands::{
-    HookContextFormat, PipelineCommands, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
+    CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg, ReviewStateFormat,
+    VerifyConfigFormat, VerifyPlanFormat,
 };
 
 /// Run a `pipeline` subcommand and return the process exit code.
@@ -76,6 +77,23 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
                 head_sha,
             },
             format,
+        ),
+        PipelineCommands::CommitMessage {
+            pr_json,
+            pr_number,
+            issues,
+            format,
+        } => handle_commit_message(&pr_json, pr_number, issues, format),
+        PipelineCommands::PrBody {
+            input,
+            section,
+            replace_in,
+            section_file,
+        } => handle_pr_body(
+            input.as_deref(),
+            section,
+            replace_in.as_deref(),
+            section_file.as_deref(),
         ),
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {
             bail!(
@@ -772,6 +790,131 @@ pub fn handle_hook_context(
     };
     println!("{out}");
     Ok(0)
+}
+
+/// Read a file, or stdin for `-`.
+fn read_input(path: &Path, what: &str) -> Result<String> {
+    if path == Path::new("-") {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+            .with_context(|| format!("could not read {what} from stdin"))?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(path).with_context(|| format!("could not read {}", path.display()))
+    }
+}
+
+/// An environment value as the pipeline scripts read it: unset, or a `{{...}}` placeholder the
+/// engine left literal, counts as "".
+fn env_or_empty(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(v) if !v.contains("{{") => v,
+        _ => String::new(),
+    }
+}
+
+/// Print the squash commit message (#3708). Exit 0, or 1 with the reason on stderr. Needs no
+/// database and no config.
+pub fn handle_commit_message(
+    pr_json: &Path,
+    pr_number: Option<String>,
+    issues: Option<String>,
+    format: CommitMessageFormat,
+) -> Result<i32> {
+    let pr_number = pr_number.unwrap_or_else(|| env_or_empty("PR_NUMBER"));
+    if pr_number.is_empty() || !pr_number.bytes().all(|b| b.is_ascii_digit()) {
+        eprintln!("commit-message: no valid PR number");
+        return Ok(1);
+    }
+    let issues = match issues {
+        Some(i) if i.contains("{{") => String::new(),
+        Some(i) => i,
+        None => env_or_empty("LINKED_ISSUES"),
+    };
+    let text = read_input(pr_json, "the PR JSON")?;
+    let pr = match pipeline::PrSnapshot::from_json(&text) {
+        Ok(pr) => pr,
+        Err(e) => {
+            eprintln!("commit-message: {e}");
+            return Ok(1);
+        }
+    };
+    let msg = pipeline::commit_message(&pr, &pr_number, &issues);
+    match format {
+        CommitMessageFormat::Json => println!("{}", serde_json::to_string(&msg)?),
+        CommitMessageFormat::Text => print!("Subject: {}\nBody:\n{}", msg.subject, msg.body),
+    }
+    Ok(0)
+}
+
+/// Print the PR description, one section of it, or a PR body with its `## Smokes` section
+/// replaced (#3708). Exit codes as pr-body.sh documents them. Needs no database and no config.
+pub fn handle_pr_body(
+    input: Option<&Path>,
+    section: Option<PrBodySectionArg>,
+    replace_in: Option<&Path>,
+    section_file: Option<&Path>,
+) -> Result<i32> {
+    let section = match section {
+        Some(PrBodySectionArg::Full) => pipeline::PrBodySection::Full,
+        Some(PrBodySectionArg::Smokes) => pipeline::PrBodySection::Smokes,
+        Some(PrBodySectionArg::Decisions) => pipeline::PrBodySection::Decisions,
+        None => pipeline::PrBodySection::from_env_value(
+            &std::env::var("PR_BODY_SECTION").unwrap_or_default(),
+        ),
+    };
+
+    if let Some(body_file) = replace_in {
+        if section != pipeline::PrBodySection::Smokes {
+            eprintln!("pr-body: --replace-in needs --section smokes");
+            return Ok(1);
+        }
+        let body = read_input(body_file, "the PR body")?;
+        let rendered = match section_file {
+            Some(f) => read_input(f, "the Smokes section")?,
+            None => match build_pr_body(input, section)? {
+                Ok(text) => text.unwrap_or_default(),
+                Err(code) => return Ok(code),
+            },
+        };
+        let rendered = rendered.trim_end_matches('\n');
+        if rendered.is_empty() {
+            println!("{}", body.trim_end_matches('\n'));
+        } else {
+            print!("{}", pipeline::replace_smokes_section(&body, rendered));
+        }
+        return Ok(0);
+    }
+
+    match build_pr_body(input, section)? {
+        Ok(Some(text)) => println!("{text}"),
+        Ok(None) => {}
+        Err(code) => return Ok(code),
+    }
+    Ok(0)
+}
+
+/// The text for `section`, or the exit code with the reason already on stderr (none for
+/// unusable prior contexts, as pr-body.sh exited 1 silently).
+fn build_pr_body(
+    input: Option<&Path>,
+    section: pipeline::PrBodySection,
+) -> Result<std::result::Result<Option<String>, i32>> {
+    let prior = read_prior_contexts(input)?;
+    // Unset and the literal placeholder both mean the plan gate never ran; set but empty means
+    // the defaults were kept.
+    let feedback = std::env::var_os("PLAN_GATE_FEEDBACK")
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|v| v != "{{human_review.feedback}}");
+    let built = match pipeline::pr_body(&prior, feedback.as_deref(), section) {
+        Ok(text) => Ok(text),
+        Err(pipeline::PrBodyError::Unusable) => Err(1),
+        Err(pipeline::PrBodyError::Parse(m)) => {
+            eprintln!("pr-body: {m}");
+            Err(1)
+        }
+    };
+    Ok(built)
 }
 
 /// Fetch a pipeline base into the cache. The version is the argument, else the pin of

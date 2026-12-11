@@ -5,6 +5,10 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+# The built body comes from pr-body.sh, a wrapper around `conductor pipeline pr-body` (#3708).
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
+
 OLDEST="feat(x): oldest subject"
 URL="https://github.com/o/r/pull/7"
 

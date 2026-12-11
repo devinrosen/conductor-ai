@@ -10,7 +10,9 @@
 # The commit subject is "<title> (#PR)"; the body is the PR's Summary section minus
 # sentences naming a local path (a /Users/ or /home/ directory, a .git/worktrees/ path or
 # a PLAN.md path, #3422) and HTML comments (the summary-head marker, #3471), a Closes line per linked issue and the commits' Co-Authored-By
-# and Claude-Session trailers, deduplicated.
+# and Claude-Session trailers, deduplicated. Since #3708 `conductor pipeline commit-message`
+# (conductor-core's pipeline::commit_message, conductor 0.29.0 or later) builds both from the
+# PR JSON this script reads; when it can't (an older conductor), nothing is merged.
 # --match-head-commit means a push after verification is never merged. Just before the
 # merge it reads the head's required checks again (lib-pr-checks.sh) and refuses when one is
 # failing, cancelled or still running, so checks that registered late are never merged
@@ -30,6 +32,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-pr-checks.sh
 source "$(lib_path lib-pr-checks.sh)"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -67,50 +71,25 @@ if [ "${DRY_RUN:-}" != "true" ]; then
   esac
 fi
 
-SUBJECT="$(echo "${PR}" | jq -r '.title') (#${PR_NUMBER})"
-
 # The "## Summary" section pr-body.sh writes, else the first paragraph. update-pr-summary.sh
 # refreshes it before this step when review or hand fixes changed the code (#3471).
-SUMMARY=$(echo "${PR}" | jq -r '.body // ""' | tr -d '\r' | awk '
-  /^## Summary[[:space:]]*$/ { s = 1; next }
-  s && /^## / { exit }
-  s { print }' | sed -e '/./,$!d')
-if [ -z "${SUMMARY}" ]; then
-  SUMMARY=$(echo "${PR}" | jq -r '.body // ""' | tr -d '\r' | awk 'NF { p = 1 } p && !NF { exit } p { print }')
-fi
-# Drop single-line HTML comments, such as the <!-- conductor-summary-head: SHA --> marker.
-SUMMARY=$(printf '%s\n' "${SUMMARY}" | sed -e 's/<!--.*-->//g' | sed -e '/./,$!d')
-# Drop sentences that name a machine-local path (POSIX awk: BSD awk has no \s or gensub).
-SUMMARY=$(printf '%s\n' "${SUMMARY}" | awk '
-  function names_local_path(t) {
-    return t ~ /(^|[[:space:](`"])\/(Users|home)\/[^[:space:]\/]+\// \
-      || t ~ /\.git\/worktrees\// \
-      || t ~ /\/[^[:space:]]*PLAN\.md([^[:alnum:]_]|$)/
-  }
-  {
-    if ($0 !~ /[^[:space:]]/) { print ""; next }
-    line = $0; out = ""
-    while (length(line) > 0) {
-      if (match(line, /[.!?][[:space:]]+/)) {
-        seg = substr(line, 1, RSTART); line = substr(line, RSTART + RLENGTH)
-      } else { seg = line; line = "" }
-      if (!names_local_path(seg)) out = (out == "" ? seg : out " " seg)
-    }
-    if (out != "") print out
-  }' | sed -e '/./,$!d' | awk 'BEGIN { RS = "" } { sub(/[[:space:]]+$/, ""); print }')
-
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/squash_body.XXXXXX")
-TRAILER_SRC=$(mktemp "${TMPDIR:-/tmp}/squash_trailers.XXXXXX")
-trap 'rm -f "${BODY_FILE}" "${TRAILER_SRC}"' EXIT
-{
-  [ -z "${SUMMARY}" ] || printf '%s\n\n' "${SUMMARY}"
-  for n in ${ISSUES}; do printf 'Closes #%s\n' "${n}"; done
-  [ -z "${ISSUES}" ] || printf '\n'
-  echo "${PR}" | jq -r '[.commits[].messageBody // empty] | join("\n")' | tr -d '\r' \
-    > "${TRAILER_SRC}"
-  grep -iE '^Co-Authored-By:' "${TRAILER_SRC}" | awk '!seen[tolower($0)]++' || true
-  grep -iE '^Claude-Session:' "${TRAILER_SRC}" | awk '!seen[tolower($0)]++' || true
-} > "${BODY_FILE}"
+PR_FILE=$(mktemp "${TMPDIR:-/tmp}/squash_pr.XXXXXX")
+trap 'rm -f "${BODY_FILE}" "${PR_FILE}"' EXIT
+printf '%s\n' "${PR}" > "${PR_FILE}"
+if ! pipeline_conductor pipeline commit-message --pr-json "${PR_FILE}" \
+     --pr-number "${PR_NUMBER}" --issues="${ISSUES}" --format json; then
+  if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then
+    fail "could not create a temp file for the commit message"
+  elif pipeline_conductor_unavailable; then
+    fail "\`${PC_CMD_TEXT}\` has no \`pipeline commit-message\` (conductor older than 0.29.0); run ./install-cli.sh"
+  fi
+  fail "could not build the commit message for PR #${PR_NUMBER} (exit ${PC_RC}): $(printf '%s' "${PC_ERR}" | tail -n 3)"
+fi
+SUBJECT=$(printf '%s' "${PC_OUT}" | jq -r '.subject') \
+  && printf '%s' "${PC_OUT}" | jq -j '.body' > "${BODY_FILE}" \
+  && [ -n "${SUBJECT}" ] && [ "${SUBJECT}" != "null" ] \
+  || fail "could not read the commit message for PR #${PR_NUMBER}"
 
 if [ "${DRY_RUN:-}" = "true" ]; then
   echo "[dry run] would squash-merge PR #${PR_NUMBER} at ${HEAD_SHA} with:"

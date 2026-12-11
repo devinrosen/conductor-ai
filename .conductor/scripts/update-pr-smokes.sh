@@ -7,14 +7,21 @@
 # inserts it before `## Risks and open questions`, else before a trailing `Closes #N` line,
 # else at the end. A verify entry with no smokes leaves the body alone.
 #
-# Env: PR_NUMBER, PRIOR_CONTEXTS. Never fails the run: a gh error warns on stderr and
-# exits 0 (the smokes are in verify's step output either way).
+# Since #3708 the splice is `conductor pipeline pr-body --section smokes --replace-in`
+# (conductor-core's pipeline::pr_body::replace_smokes_section, conductor 0.29.0 or later),
+# given the section pr-body.sh rendered, so a repo override of pr-body.sh still decides the
+# text. Every other line of the body is kept as it was.
+#
+# Env: PR_NUMBER, PRIOR_CONTEXTS. Never fails the run: a gh error, or a conductor that can't
+# splice, warns on stderr and exits 0 (the smokes are in verify's step output either way).
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-gh-retry.sh
 source "$(lib_path lib-gh-retry.sh)" || exit 1
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 
 emit() {
   jq -cn --arg context "$1" '{markers: [], context: $context}' \
@@ -52,37 +59,32 @@ if ! body=$(gh_retry gh pr view "${pr}" --json body --jq .body); then
   exit 0
 fi
 
-# Drop an existing ## Smokes section (heading to the next ## heading or the end).
-rest=$(printf '%s\n' "${body}" | awk '
-  /^## Smokes[[:space:]]*$/ { skip = 1; next }
-  skip && /^## / { skip = 0 }
-  !skip { print }')
-# awk leaves the blank line that preceded the removed section; squeeze runs of them.
-rest=$(printf '%s\n' "${rest}" | cat -s)
-
-new_body=$(SECTION="${section}" awk '
-  BEGIN { sec = ENVIRON["SECTION"]; n = 0 }
-  { line[n++] = $0 }
-  END {
-    at = -1
-    for (i = 0; i < n; i++) if (line[i] ~ /^## Risks and open questions/) { at = i; break }
-    if (at < 0) {
-      last = n - 1
-      while (last >= 0 && line[last] ~ /^[[:space:]]*$/) last--
-      if (last >= 0 && line[last] ~ /^(Closes|Fixes|Resolves) #[0-9]+/) at = last
-    }
-    if (at < 0) {
-      for (i = 0; i < n; i++) print line[i]
-      print ""; print sec
-    } else {
-      for (i = 0; i < at; i++) print line[i]
-      print sec; print ""
-      for (i = at; i < n; i++) print line[i]
-    }
-  }' <<< "${rest}")
-
 body_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-body.XXXXXX")
-trap 'rm -f "${body_file}"' EXIT
+section_file=$(mktemp "${TMPDIR:-/tmp}/pr-smokes-section.XXXXXX")
+trap 'rm -f "${body_file}" "${section_file}"' EXIT
+printf '%s\n' "${body}" > "${body_file}"
+printf '%s\n' "${section}" > "${section_file}"
+if ! pipeline_conductor pipeline pr-body --section smokes --replace-in "${body_file}" \
+     --section-file "${section_file}"; then
+  if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then
+    why="could not create a temp file"
+  elif pipeline_conductor_unavailable; then
+    why="\`${PC_CMD_TEXT}\` has no \`pipeline pr-body\` (conductor older than 0.29.0); run ./install-cli.sh"
+  else
+    why="\`${PC_CMD_TEXT} pipeline pr-body --replace-in\` failed (exit ${PC_RC}): $(printf '%s' "${PC_ERR}" | tail -n 3)"
+  fi
+  echo "WARNING: could not put the smokes in the body of PR #${pr}: ${why}" >&2
+  emit "Could not update PR #${pr}; PR body not updated."
+  exit 0
+fi
+if [ -z "${PC_OUT}" ]; then
+  echo "WARNING: could not put the smokes in the body of PR #${pr}: \`${PC_CMD_TEXT} pipeline pr-body --replace-in\` printed an empty body${PC_ERR:+: $(printf '%s' "${PC_ERR}" | tail -n 3)}" >&2
+  emit "Could not update PR #${pr}; PR body not updated."
+  exit 0
+fi
+[ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
+new_body="${PC_OUT}"
+
 printf '%s\n' "${new_body}" > "${body_file}"
 if gh_retry gh pr edit "${pr}" --body-file "${body_file}" >/dev/null; then
   emit "Updated the ## Smokes section of PR #${pr}."
