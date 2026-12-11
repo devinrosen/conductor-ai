@@ -20,6 +20,8 @@ pub use workflow_rows::*;
 // max_iter_by_step_name is already pub(crate) in workflow_rows and re-exported
 // via the wildcard `pub use workflow_rows::*` above won't re-export pub(crate),
 // so we need an explicit re-export.
+#[cfg(test)]
+pub(crate) use search::{match_ranges_calls, reset_match_ranges_calls};
 #[allow(unused_imports)]
 pub(crate) use workflow_rows::max_iter_by_step_name;
 

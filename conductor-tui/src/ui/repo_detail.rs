@@ -6,7 +6,9 @@ use ratatui::Frame;
 
 use conductor_core::github::GithubPr;
 
-use super::common::{highlight_matches, reserve_search_bar, search_title_suffix};
+use super::common::{
+    highlight_matches, list_visible_window, reserve_search_bar, search_title_suffix, visible_query,
+};
 use super::helpers::{shorten_paths, visual_idx_with_headers};
 use crate::state::{AppState, ColumnFocus, RepoDetailFocus, SearchPane, TreePosition, VisualRow};
 
@@ -643,8 +645,21 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
         .map(|r| r.local_path.as_str())
         .unwrap_or("");
 
+    // Only the rows ratatui will draw get find highlights (#3714). The borrow
+    // ends here, before render_stateful_widget takes borrow_mut.
+    let rows = state.data.repo_agent_visual_rows();
+    let window = {
+        let list_state = state.repo_agent_list_state.borrow();
+        list_visible_window(
+            rows.len(),
+            list_state.selected(),
+            list_state.offset(),
+            pane_layout[1].height as usize,
+        )
+    };
+
     let mut items: Vec<ListItem> = Vec::new();
-    for row in state.data.repo_agent_visual_rows() {
+    for (idx, row) in rows.into_iter().enumerate() {
         match row {
             VisualRow::RunSeparator(run_num, model, started_at) => {
                 let ts = started_at
@@ -664,8 +679,12 @@ fn render_repo_agent_activity(frame: &mut Frame, area: Rect, state: &AppState) {
             VisualRow::Event(ev) => {
                 let style = event_style(&ev.kind, &state.theme);
                 let display_text = shorten_paths(&ev.summary, repo_path, state.home_dir.as_deref());
-                let mut spans =
-                    highlight_matches(display_text, find_query.as_deref(), style, &state.theme);
+                let mut spans = highlight_matches(
+                    display_text,
+                    visible_query(find_query.as_deref(), &window, idx),
+                    style,
+                    &state.theme,
+                );
                 if let Some(dur) = ev.duration_ms() {
                     if dur >= 100 {
                         let dur_s = dur as f64 / 1000.0;

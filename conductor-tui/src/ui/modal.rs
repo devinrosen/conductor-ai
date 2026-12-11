@@ -1534,20 +1534,6 @@ pub fn render_event_detail(
     let popup = centered_rect(85, 85, area);
     frame.render_widget(Clear, popup);
 
-    // Find (#3658): highlight every match of the event detail search.
-    let find_query = search.query_lower();
-    let lines: Vec<Line> = body
-        .lines()
-        .map(|l| {
-            Line::from(super::common::highlight_matches(
-                l.to_string(),
-                find_query.as_deref(),
-                Style::default(),
-                theme,
-            ))
-        })
-        .collect();
-
     let hint = format!(
         " j/k=scroll  h/l=pan  g/G=top/bot  /=find  n/N=next/prev  q/Esc=close  (line {}/{})",
         scroll_offset + 1,
@@ -1575,6 +1561,25 @@ pub fn render_event_detail(
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
+
+    // Find (#3658): highlight every match of the event detail search, but only
+    // on the lines the body shows (#3714). The paragraph doesn't wrap, so line
+    // `i` is drawn iff it lies in `scroll_offset..scroll_offset + height`.
+    let find_query = search.query_lower();
+    let start = scroll_offset as usize;
+    let window = start..start + chunks[0].height as usize;
+    let lines: Vec<Line> = body
+        .lines()
+        .enumerate()
+        .map(|(idx, l)| {
+            Line::from(super::common::highlight_matches(
+                l.to_string(),
+                super::common::visible_query(find_query.as_deref(), &window, idx),
+                Style::default(),
+                theme,
+            ))
+        })
+        .collect();
 
     let body_widget = Paragraph::new(lines).scroll((scroll_offset, horizontal_offset));
     frame.render_widget(body_widget, chunks[0]);
@@ -1872,4 +1877,50 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     Layout::horizontal([Constraint::Percentage(percent_x)])
         .flex(Flex::Center)
         .split(vertical[0])[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// With a find query on a long body, only the lines on screen run
+    /// `match_ranges`, and those still show the match style (#3714).
+    #[test]
+    fn event_detail_highlights_only_visible_lines() {
+        let theme = Theme::default();
+        let body: String = (0..500)
+            .map(|i| format!("line {i} — needle “quoted”\n"))
+            .collect();
+        let search = crate::state::SearchState {
+            editing: false,
+            query: "needle".into(),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+
+        crate::state::reset_match_ranges_calls();
+        terminal
+            .draw(|f| {
+                render_event_detail(f, f.area(), "Event", &body, 500, 200, 0, &search, &theme)
+            })
+            .unwrap();
+        let calls = crate::state::match_ranges_calls();
+        assert!(calls > 0, "visible lines must still be highlighted");
+        assert!(
+            calls <= 40,
+            "match_ranges ran {calls} times for a 40-row screen"
+        );
+
+        let buf = terminal.backend().buffer();
+        let highlighted = buf
+            .content()
+            .iter()
+            .filter(|c| c.bg == theme.label_warning)
+            .count();
+        assert!(
+            highlighted >= "needle".len(),
+            "a visible match carries the find-match style"
+        );
+    }
 }

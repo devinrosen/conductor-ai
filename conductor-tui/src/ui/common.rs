@@ -1,6 +1,8 @@
 use conductor_core::tickets::TicketLabel;
 use conductor_core::workflow::GateType;
 use conductor_core::worktree::{Worktree, WorktreeStatus};
+use std::ops::Range;
+
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -579,6 +581,44 @@ pub fn search_match_style(theme: &Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// The rows of a `List` of `len` single-line items that ratatui draws in a
+/// viewport `height` rows tall, given the list state's `selected` and `offset`.
+/// Reproduces ratatui 0.29's `List` scrolling (no scroll padding): offset and
+/// selection are clamped to the last item, then the window moves just enough
+/// to keep the selection visible. Find highlighting is built only for these
+/// rows (#3714).
+pub fn list_visible_window(
+    len: usize,
+    selected: Option<usize>,
+    offset: usize,
+    height: usize,
+) -> Range<usize> {
+    if len == 0 || height == 0 {
+        return 0..0;
+    }
+    let mut first = offset.min(len - 1);
+    // ratatui treats no selection as row 0 when scrolling, so an offset past
+    // row 0 snaps back to it.
+    let sel = selected.unwrap_or(0).min(len - 1);
+    if sel >= first + height {
+        first = sel + 1 - height;
+    }
+    if sel < first {
+        first = sel;
+    }
+    first..(first + height).min(len)
+}
+
+/// `query_lower` for row `idx` when it is inside the visible `window`, else
+/// `None`, so off-screen rows skip `match_ranges` entirely.
+pub fn visible_query<'a>(
+    query_lower: Option<&'a str>,
+    window: &Range<usize>,
+    idx: usize,
+) -> Option<&'a str> {
+    query_lower.filter(|_| window.contains(&idx))
+}
+
 /// Split `text` into spans with `base` style, marking every case-insensitive
 /// match of `query_lower` with the find-match style.
 pub fn highlight_matches(
@@ -612,6 +652,102 @@ pub fn highlight_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── list_visible_window (#3714) ─────────────────────────────────────────
+
+    /// The window ratatui's `List` actually draws for these inputs.
+    fn ratatui_window(
+        len: usize,
+        selected: Option<usize>,
+        offset: usize,
+        height: usize,
+    ) -> Range<usize> {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{List, ListState};
+        use ratatui::Terminal;
+
+        let mut terminal = Terminal::new(TestBackend::new(20, height as u16)).unwrap();
+        let items: Vec<ListItem> = (0..len).map(|i| ListItem::new(format!("{i}"))).collect();
+        let mut state = ListState::default().with_offset(offset);
+        state.select(selected);
+        terminal
+            .draw(|f| f.render_stateful_widget(List::new(items), f.area(), &mut state))
+            .unwrap();
+        state.offset()..(state.offset() + height).min(len)
+    }
+
+    #[test]
+    fn list_visible_window_matches_ratatui_list_rendering() {
+        for len in [1usize, 2, 5, 50] {
+            for height in [1usize, 3, 10] {
+                for offset in [0, 1, len / 2, len.saturating_sub(1), len + 3] {
+                    for selected in [None, Some(0), Some(len / 2), Some(len - 1), Some(len + 2)] {
+                        assert_eq!(
+                            list_visible_window(len, selected, offset, height),
+                            ratatui_window(len, selected, offset, height),
+                            "len={len} height={height} offset={offset} selected={selected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn list_visible_window_edge_cases() {
+        assert_eq!(list_visible_window(0, Some(3), 2, 10), 0..0);
+        assert_eq!(list_visible_window(10, Some(3), 0, 0), 0..0);
+        // Shorter than the viewport: every row.
+        assert_eq!(list_visible_window(4, Some(2), 0, 10), 0..4);
+        // Selection below the viewport scrolls down to it.
+        assert_eq!(list_visible_window(100, Some(40), 0, 10), 31..41);
+        // Selection above the offset scrolls up to it.
+        assert_eq!(list_visible_window(100, Some(5), 20, 10), 5..15);
+    }
+
+    #[test]
+    fn visible_query_only_inside_window() {
+        let window = 10..20;
+        assert_eq!(visible_query(Some("q"), &window, 10), Some("q"));
+        assert_eq!(visible_query(Some("q"), &window, 19), Some("q"));
+        assert_eq!(visible_query(Some("q"), &window, 20), None);
+        assert_eq!(visible_query(Some("q"), &window, 3), None);
+        assert_eq!(visible_query(None, &window, 12), None);
+    }
+
+    #[test]
+    fn off_screen_row_is_one_plain_span_and_skips_match_ranges() {
+        let theme = Theme::default();
+        let base = Style::default();
+        let text = "a match — here".to_string();
+        let window = 0..5;
+
+        crate::state::reset_match_ranges_calls();
+        let off = highlight_matches(
+            text.clone(),
+            visible_query(Some("match"), &window, 7),
+            base,
+            &theme,
+        );
+        assert_eq!(crate::state::match_ranges_calls(), 0);
+        assert_eq!(off, vec![Span::styled(text.clone(), base)]);
+
+        let on = highlight_matches(
+            text.clone(),
+            visible_query(Some("match"), &window, 2),
+            base,
+            &theme,
+        );
+        assert_eq!(crate::state::match_ranges_calls(), 1);
+        let hit: Vec<_> = on
+            .iter()
+            .filter(|s| s.style == base.patch(search_match_style(&theme)))
+            .collect();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].content, "match");
+        let joined: String = on.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, text);
+    }
 
     #[test]
     fn stale_footer_warning_messages() {
