@@ -34,7 +34,10 @@ fn ws_str(e: &Env) -> String {
 }
 
 fn write_script(e: &Env, name: &str, body: &str) {
-    let path = e.ws.path().join(".conductor/scripts").join(format!("{name}.sh"));
+    let path =
+        e.ws.path()
+            .join(".conductor/scripts")
+            .join(format!("{name}.sh"));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();

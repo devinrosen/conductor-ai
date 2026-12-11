@@ -1464,7 +1464,14 @@ mod tests {
         let conn = setup();
         insert_run(&conn, "p", None, "stopped", None, "-1 minutes");
         // A stopped child whose lease hasn't expired yet is still over.
-        insert_run(&conn, "c", Some("p"), "stopped", Some("+60 seconds"), "-1 minutes");
+        insert_run(
+            &conn,
+            "c",
+            Some("p"),
+            "stopped",
+            Some("+60 seconds"),
+            "-1 minutes",
+        );
         assert_eq!(eval(&conn, "p").unwrap().outcome, WaitOutcome::Stopped);
     }
 

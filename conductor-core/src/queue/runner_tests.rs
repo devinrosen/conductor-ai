@@ -1076,7 +1076,11 @@ fn a_refused_merge_parks_the_item_with_the_refusal_and_notifies() {
 fn a_stopped_merge_run_parks_with_its_stop_reason() {
     let f = Fixture::new(1);
     let run = f.to_merging(1);
-    f.stop_run(&run, "check-pr-ready", "not merged: required checks failing: Test");
+    f.stop_run(
+        &run,
+        "check-pr-ready",
+        "not merged: required checks failing: Test",
+    );
     f.tick();
     let item = f.item(1);
     assert_eq!(item.state, QueueState::Parked);

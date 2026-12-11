@@ -762,10 +762,7 @@ fn finalize_driver(
     } else if let Some(point) = smoke_stop {
         // A smoke stopped on purpose: the run didn't fail.
         cancel_smoke_driver(agent_mgr, parent_run_id, &point.reason());
-    } else if let Some(cause) = rk_result
-        .extensions
-        .get::<runkon_flow::RunStopCause>()
-    {
+    } else if let Some(cause) = rk_result.extensions.get::<runkon_flow::RunStopCause>() {
         // The run stopped on purpose (#3747). agent_runs has no `stopped` status, and
         // `failed` would count a deliberate stop as a failure, so the driving agent run
         // is cancelled with the reason.

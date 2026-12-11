@@ -6,7 +6,9 @@ use ratatui::Frame;
 
 use std::collections::HashSet;
 
-use conductor_core::workflow::{AgentRef, OnChildStop, OnFail, OnMaxIter, WorkflowDef, WorkflowNode};
+use conductor_core::workflow::{
+    AgentRef, OnChildStop, OnFail, OnMaxIter, WorkflowDef, WorkflowNode,
+};
 
 use crate::state::AppState;
 use crate::ui::helpers::format_condition;

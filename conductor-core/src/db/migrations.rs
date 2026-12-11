@@ -1698,9 +1698,11 @@ fn widen_check_in(
         let result = (|| -> Result<()> {
             let tx = conn.unchecked_transaction()?;
             let fk_violations = |c: &Connection| -> Result<i64> {
-                Ok(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-                    r.get(0)
-                })?)
+                Ok(
+                    c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                        r.get(0)
+                    })?,
+                )
             };
             // Violations that predate the rebuild are left alone; only new ones fail it.
             let before = fk_violations(&tx)?;
@@ -4047,7 +4049,10 @@ mod tests {
         .unwrap();
         // At version 98 the CHECKs refuse the new values.
         assert!(conn
-            .execute("UPDATE workflow_runs SET status = 'stopped' WHERE id = 'w1'", [])
+            .execute(
+                "UPDATE workflow_runs SET status = 'stopped' WHERE id = 'w1'",
+                []
+            )
             .is_err());
         let index_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
                          AND tbl_name IN ('workflow_runs', 'workflow_run_steps') AND sql IS NOT NULL";
@@ -4086,7 +4091,10 @@ mod tests {
         )
         .expect("a loop step row must satisfy the role CHECK");
         assert!(conn
-            .execute("UPDATE workflow_runs SET status = 'bogus' WHERE id = 'w1'", [])
+            .execute(
+                "UPDATE workflow_runs SET status = 'bogus' WHERE id = 'w1'",
+                []
+            )
             .is_err());
         assert!(conn
             .execute(

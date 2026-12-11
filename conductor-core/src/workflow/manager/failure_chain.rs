@@ -945,7 +945,10 @@ mod tests {
         );
         let chain = run_chain_if_failed(&conn, &get_run(&conn, "r1"));
         assert_eq!(
-            chain.iter().map(|l| l.step_name.as_str()).collect::<Vec<_>>(),
+            chain
+                .iter()
+                .map(|l| l.step_name.as_str())
+                .collect::<Vec<_>>(),
             vec!["workflow:child", "check-pr-ready"]
         );
         let call = top_step(&conn, "r1");
