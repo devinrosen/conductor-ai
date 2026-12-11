@@ -4,6 +4,10 @@
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
+# update-pr-smokes.sh renders and splices through `conductor pipeline pr-body` (#3708).
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
+
 # --- smoke-workflows.sh ----------------------------------------------------------
 
 # new_repo — a scratch repo with workflows: child (called by parent, in two call
@@ -493,6 +497,26 @@ touch "$GH_DIR/fail_edit"
 run_script update-pr-smokes.sh PR_NUMBER=7 "PRIOR_CONTEXTS=[$SMOKE_VERIFY]" "PATH=$GH_DIR/bin:$PATH" GH_RETRY_DELAYS=""
 assert_exit 0
 assert_stderr_contains "could not update"
+
+case_begin "update-pr-smokes: a conductor that can't splice warns, exits 0 and edits nothing (#3708)"
+printf '%s\n' "## Summary" > "$GH_DIR/body.md"
+rm -f "$GH_DIR/calls" "$GH_DIR/edited.md" "$GH_DIR/fail_edit"
+SPLICE_DIR=$(scratch_dir)
+cat > "$SPLICE_DIR/conductor" <<STUB
+#!/usr/bin/env bash
+case " \$* " in
+  *" --replace-in "*) echo "splice stub: boom" >&2; exit 3 ;;
+esac
+exec ${VERIFY_CONFIG_CONDUCTOR} "\$@"
+STUB
+chmod +x "$SPLICE_DIR/conductor"
+run_script update-pr-smokes.sh PR_NUMBER=7 "PRIOR_CONTEXTS=[$SMOKE_VERIFY]" "PATH=$GH_DIR/bin:$PATH" GH_RETRY_DELAYS="" \
+  "VERIFY_CONFIG_CONDUCTOR=$SPLICE_DIR/conductor"
+assert_exit 0
+assert_stderr_contains "could not put the smokes in the body of PR #7"
+assert_stderr_contains "splice stub: boom"
+assert_stdout_contains "PR body not updated"
+[ ! -e "$GH_DIR/edited.md" ] || fail "the body was edited: $(cat "$GH_DIR/edited.md")"
 
 case_begin "update-pr-smokes: a pr-body.sh failure warns and is not reported as no smokes"
 printf '%s\n' "## Summary" > "$GH_DIR/body.md"

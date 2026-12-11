@@ -678,6 +678,25 @@ naming `./install-cli.sh`. The reviewer table lives in `lib-reviewers.sh` and in
 Rust test keeps them equal. A repo can still override `aggregate-reviews.sh`, as long as it emits
 the same fields.
 
+**Where the commit message and PR body are built (#3708).** The text the pipeline writes onto
+GitHub is built in conductor-core, and the scripts keep every `gh` call:
+
+- `pr-body.sh` (ticket-to-pr, iterate-pr and quick-fix-pr's PR description) runs `conductor
+  pipeline pr-body` (`pipeline::pr_body`), which reads `PRIOR_CONTEXTS`, `PLAN_GATE_FEEDBACK` and
+  `PR_BODY_SECTION` from the environment, with the same output and exit status as before. With an
+  older conductor it exits 1 with one line on stderr, so `push-and-pr.sh` falls back to `--fill`.
+- `update-pr-smokes.sh` renders the `## Smokes` section through `pr-body.sh` (so an override of
+  it still decides the text) and splices it into the PR body with `conductor pipeline pr-body
+  --section smokes --replace-in <body file> --section-file <section file>`; every other line of
+  the body is kept. A failure warns and leaves the PR alone, as before.
+- `squash-merge.sh` (verify-and-merge) reads the PR, then gets the subject and body from
+  `conductor pipeline commit-message --pr-json <file> --pr-number N --issues "…"`
+  (`pipeline::commit_message`) as one line of JSON. When the command can't build it (an older
+  conductor), nothing is merged.
+
+The Rust tests replay the old scripts' recorded outputs byte for byte, including one quirk kept
+for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
+
 **Disputed-only re-review (#3720).** After a pushback-only cycle (triage pushed back on every
 remaining finding, nothing to address), `iterate-pr` and `quick-fix-pr` re-run `review-pr` so the
 aggregator sees the replies. Their `disputed-reviewers` step passes it `only_reviewers`: the step

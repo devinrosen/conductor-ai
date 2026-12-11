@@ -7,13 +7,16 @@
 pub mod base;
 pub mod bump;
 pub mod cache_ttl;
+pub mod commit_message;
 pub mod hook_context;
 pub mod isolation;
 pub mod models;
 pub mod pin;
+pub mod pr_body;
 pub mod resolve;
 pub mod review_state;
 pub mod smoke;
+pub mod text_scrub;
 pub mod verify_config;
 pub mod verify_plan;
 
@@ -31,6 +34,7 @@ pub use cache_ttl::{
     brief_cache_ttl, cache_ttl_env, resolve_step_cache_ttl, role_default_cache_ttl, CacheTtl,
     CacheTtlSource, StepCacheTtl, SHORT_CACHE_ENV,
 };
+pub use commit_message::{commit_message, CommitMessage, PrSnapshot};
 pub use hook_context::{hook_context_json, HookContext, HookInputs};
 pub use isolation::{
     resolve_agent_isolation, AgentIsolation, IsolationSource, AGENT_ISOLATION_ARGS,
@@ -46,6 +50,7 @@ pub use pin::{
     read_model_overrides, read_pin, read_pin_at_ref, read_pipeline_toml, rewrite_pin,
     validate_version, AgentsConfig, PipelineToml, ReviewConfig, ReviewDelivery,
 };
+pub use pr_body::{pr_body, replace_smokes_section, PrBodyError, Section as PrBodySection};
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,

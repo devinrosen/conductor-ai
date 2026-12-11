@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
 # check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh and squash-merge.sh end to end against a stub gh (#3407).
+#
+# Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
+# (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
+# file had before (local paths, trailers, the summary-head marker), byte for byte against the
+# message they recorded (conductor-core/src/pipeline/commit_message/testdata/). The squash-merge
+# cases here are the wrapper: the gh flow, one body end to end, and no merge when the command
+# can't build the message. run.sh exports a real conductor as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
+
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   pr.json       what `gh pr view` prints (merged: state/mergeCommit are overridden once `gh pr merge` ran)
@@ -1225,26 +1235,13 @@ run_merge
 assert_exit 0
 assert_marker merged
 assert_eq "yes" "$(grep -q -- "--squash --match-head-commit $head --subject fix: a thing (#7)" "$stub/merge" && echo yes || echo no)" "merge arguments"
-assert_eq "yes" "$(grep -q '^Does a thing\.$' "$stub/merge.body" && echo yes || echo no)" "summary in the body"
-assert_eq "no" "$(grep -q 'Test plan' "$stub/merge.body" && echo yes || echo no)" "only the Summary section"
-assert_eq "yes" "$(grep -q '^Closes #1$' "$stub/merge.body" && grep -q '^Closes #2$' "$stub/merge.body" && echo yes || echo no)" "Closes lines"
-assert_eq "2" "$(grep -ci '^Co-Authored-By:' "$stub/merge.body")" "deduplicated trailers"
+# The body file, byte for byte (the Summary paragraph keeps the body's Closes lines, as the
+# awk version did).
+assert_eq "$(printf 'Does a thing.\nCloses #1\nfixes #2\nCloses other/repo#3\n\nCloses #1\nCloses #2\n\nCo-Authored-By: Claude <c@x>\nCo-Authored-By: Pat <p@x>\n' | od -c)" \
+  "$(od -c < "$stub/merge.body")" "commit body"
 assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues the merge already closed are left alone"
 assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
 assert_stdout_contains "still here"
-
-case_begin "squash-merge: a local plan path is dropped and Claude-Session trailers are kept"
-new_case
-echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
-set_pr '.body = "## Summary\n\nDoes a thing. Plan at /Users/someone/src/repo/.git/worktrees/fix-x/PLAN.md.\nPlan written to /home/u/r/.git/worktrees/y/PLAN.md.\n\n## Test plan\n\nnone"
-  | .commits = [{messageBody: "Co-Authored-By: Pat <p@x>\nClaude-Session: https://claude.ai/code/session_A"}, {messageBody: "claude-session: https://claude.ai/code/session_A\nClaude-Session: https://claude.ai/code/session_B"}]'
-run_merge
-assert_exit 0
-assert_eq "yes" "$(grep -q '^Does a thing\.$' "$stub/merge.body" && echo yes || echo no)" "summary kept"
-assert_eq "no" "$(grep -qE '/Users/|/home/|PLAN\.md|worktrees' "$stub/merge.body" && echo yes || echo no)" "local path in the body"
-assert_eq "2" "$(grep -ci '^Claude-Session:' "$stub/merge.body")" "deduplicated session trailers"
-assert_eq "1" "$(grep -ci '^Co-Authored-By:' "$stub/merge.body")" "co-authored-by trailers"
-assert_eq "no" "$(grep -q '^$' <(sed -n '1,2p' "$stub/merge.body" | sed -n '2p'; true) && echo no || echo yes)" "stray blank after summary"
 
 case_begin "squash-merge: an issue still open after polling is closed by hand"
 new_case
@@ -1324,6 +1321,23 @@ run_merge DRY_RUN=true
 assert_exit 0
 assert_stdout_contains "Subject: fix: a thing (#7)"
 assert_stdout_contains "Closes #1"
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+
+case_begin "squash-merge: a conductor that can't build the message merges nothing, with no stop marker"
+new_case
+old_conductor=$(scratch_dir)
+printf '#!/usr/bin/env bash\necho "error: unrecognized subcommand '"'"'commit-message'"'"'" >&2\nexit 2\n' > "$old_conductor/conductor"
+chmod +x "$old_conductor/conductor"
+run_merge VERIFY_CONFIG_CONDUCTOR="$old_conductor/conductor"
+assert_exit 1
+assert_stderr_contains "has no \`pipeline commit-message\` (conductor older than 0.29.0)"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+printf '#!/usr/bin/env bash\necho "boom" >&2\nexit 3\n' > "$old_conductor/conductor"
+run_merge VERIFY_CONFIG_CONDUCTOR="$old_conductor/conductor"
+assert_exit 1
+assert_stderr_contains "could not build the commit message for PR #7 (exit 3): boom"
+assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
 
 case_begin "squash-merge: a required check still pending on the head is refused (#3642)"
@@ -1497,14 +1511,5 @@ run_merge
 assert_exit 0
 assert_eq "yes" "$(grep -q '^Does a different thing, in a new place\.$' "$stub/merge.body" && echo yes || echo no)" "rewrite in the commit"
 assert_eq "no" "$(grep -q 'conductor-summary-head' "$stub/merge.body" && echo yes || echo no)" "marker in the commit"
-
-case_begin "squash-merge: a trailing marker comment is not in the commit"
-new_case
-echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
-set_pr '.body = "## Summary\n\nDoes a thing. <!-- conductor-summary-head: abcdef1 -->\n\n<!-- conductor-summary-head: abcdef1 -->"'
-run_merge
-assert_exit 0
-assert_eq "yes" "$(grep -q '^Does a thing\.$' "$stub/merge.body" && echo yes || echo no)" "summary kept"
-assert_eq "no" "$(grep -q '<!--' "$stub/merge.body" && echo yes || echo no)" "comment in the commit"
 
 finish

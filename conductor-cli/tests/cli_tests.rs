@@ -3191,6 +3191,193 @@ fn pipeline_verify_plan_unknown_diff_and_config_errors() {
         .stderr(predicate::str::contains(".conductor/verify.toml:1:"));
 }
 
+#[test]
+fn pipeline_commit_message_prints_the_subject_and_body() {
+    let home = tempfile::tempdir().unwrap();
+    let pr = serde_json::json!({
+        "title": "fix: a thing",
+        "body": "## Summary\n\nDoes a thing. Plan at /Users/me/r/PLAN.md.\n\n<!-- conductor-summary-head: abc -->\n\n## Test plan\n\nnone",
+        "commits": [
+            {"messageBody": "Co-Authored-By: Pat <p@x>\nco-authored-by: pat <P@X>"},
+            {"messageBody": "Claude-Session: s1"}
+        ]
+    })
+    .to_string();
+    let out = conductor_cmd(home.path())
+        .args(["pipeline", "commit-message", "--pr-json", "-", "--pr-number", "7"])
+        .args(["--issues", "1 2"])
+        .spawn_with_stdin(&pr);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["subject"], "fix: a thing (#7)");
+    assert_eq!(
+        v["body"],
+        "Does a thing.\n\nCloses #1\nCloses #2\n\nCo-Authored-By: Pat <p@x>\nClaude-Session: s1\n"
+    );
+
+    // The number and issues from the environment (a placeholder counts as none), as text.
+    let out = conductor_cmd(home.path())
+        .env("PR_NUMBER", "9")
+        .env("LINKED_ISSUES", "{{linked_issues}}")
+        .args(["pipeline", "commit-message", "--pr-json", "-", "--format", "text"])
+        .spawn_with_stdin(&pr);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Subject: fix: a thing (#9)\nBody:\nDoes a thing.\n\nCo-Authored-By: Pat <p@x>\nClaude-Session: s1\n"
+    );
+
+    // Unreadable PR JSON or no PR number: exit 1 with the reason.
+    conductor_cmd(home.path())
+        .args(["pipeline", "commit-message", "--pr-json", "-", "--pr-number", "7"])
+        .spawn_with_stdin("not json")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("could not be parsed"));
+    conductor_cmd(home.path())
+        .args(["pipeline", "commit-message", "--pr-json", "-"])
+        .spawn_with_stdin(&pr)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no valid PR number"));
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn pipeline_pr_body_prints_the_description_and_keeps_the_exit_contract() {
+    let home = tempfile::tempdir().unwrap();
+    let plan = serde_json::json!({"summary": "Plan summary.", "risks": ["A risk"],
+        "decisions": [{"question": "Q?", "default": "D"}]});
+    let verify = serde_json::json!({"passed": true, "checks": [],
+        "smokes": [{"workflow": "child", "reason": "changed", "status": "pass", "run_id": "01NEW"}]});
+    let prior = serde_json::json!([
+        {"step": "plan", "context": "x", "structured_output": plan.to_string()},
+        {"step": "implement", "context": "Did it. Nothing was built or tested here."},
+        {"step": "verify", "context": "PASS", "structured_output": verify.to_string()}
+    ])
+    .to_string();
+
+    // The whole body; the gate never ran (PLAN_GATE_FEEDBACK unset), so no Decisions.
+    let out = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", &prior)
+        .args(["pipeline", "pr-body"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "## Summary\n\nPlan summary.\n\n## Implementation\n\nDid it.\n\n## Verification\n\nPASS\n\n\
+         ## Smokes\n\n`conductor workflow validate --dry-run` from this branch's worktree:\n\n\
+         - `child` (changed): pass, run `01NEW`\n\n## Risks and open questions\n\n- A risk\n"
+    );
+
+    // Set but empty: the defaults were kept. PR_BODY_SECTION picks the section.
+    let out = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", &prior)
+        .env("PLAN_GATE_FEEDBACK", "")
+        .env("PR_BODY_SECTION", "decisions")
+        .args(["pipeline", "pr-body"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "The plan gate settled these before implementation:\n\n1. Q?\n   - Default: D\n\n\
+         Answer at the gate: kept the defaults.\n"
+    );
+
+    // Empty or a bare template: exit 1, nothing on stderr. Not JSON: exit 1 with the reason.
+    for value in ["", "  {{prior_contexts}}\n"] {
+        conductor_cmd(home.path())
+            .env("PRIOR_CONTEXTS", value)
+            .args(["pipeline", "pr-body"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("");
+    }
+    conductor_cmd(home.path())
+        .args(["pipeline", "pr-body", "--input", "-"])
+        .spawn_with_stdin("not json")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not JSON"));
+    // Nothing to write: exit 0, no output.
+    conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", "[]")
+        .args(["pipeline", "pr-body"])
+        .assert()
+        .code(0)
+        .stdout("");
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn pipeline_pr_body_replaces_the_smokes_section_of_a_body() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let body = dir.path().join("body.md");
+    std::fs::write(
+        &body,
+        "## Summary\n\ns\n\n## Smokes\n\n- old\n\n## Risks and open questions\n\n- r\n",
+    )
+    .unwrap();
+    let section = dir.path().join("section.md");
+    std::fs::write(&section, "## Smokes\n\n- new\n").unwrap();
+    let out = conductor_cmd(home.path())
+        .args(["pipeline", "pr-body", "--section", "smokes", "--replace-in"])
+        .arg(&body)
+        .arg("--section-file")
+        .arg(&section)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "## Summary\n\ns\n\n## Smokes\n\n- new\n\n## Risks and open questions\n\n- r\n"
+    );
+
+    // Built from the prior contexts when no section file is given; none leaves the body as
+    // it is.
+    let verify = serde_json::json!({"passed": true,
+        "smokes": [{"workflow": "w", "status": "pass"}]});
+    let prior = serde_json::json!([
+        {"step": "verify", "context": "PASS", "structured_output": verify.to_string()}
+    ])
+    .to_string();
+    std::fs::write(&body, "## Summary\n\ns\n\nCloses #1\n").unwrap();
+    let out = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", &prior)
+        .args(["pipeline", "pr-body", "--section", "smokes", "--replace-in"])
+        .arg(&body)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "## Summary\n\ns\n\n## Smokes\n\n`conductor workflow validate --dry-run` from this \
+         branch's worktree:\n\n- `w`: pass\n\nCloses #1\n"
+    );
+    let out = conductor_cmd(home.path())
+        .env("PRIOR_CONTEXTS", "[]")
+        .args(["pipeline", "pr-body", "--section", "smokes", "--replace-in"])
+        .arg(&body)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "## Summary\n\ns\n\nCloses #1\n"
+    );
+
+    // --replace-in is for the Smokes section only.
+    conductor_cmd(home.path())
+        .args(["pipeline", "pr-body", "--section", "full", "--replace-in"])
+        .arg(&body)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--section smokes"));
+}
+
 /// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
 /// leaves it (the manifest and the checksum marker), so no test needs the network.
 fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {
