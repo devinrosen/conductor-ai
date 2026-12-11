@@ -3064,6 +3064,133 @@ fn pipeline_verify_config_errors_name_the_file_and_line() {
         .code(2);
 }
 
+#[test]
+fn pipeline_verify_plan_prints_the_plan_from_paths() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    // Configured crates: no cargo metadata (cargo isn't on the pinned PATH).
+    write_fixture(
+        repo.path(),
+        ".conductor/verify.toml",
+        "crates = [\"core\", \"cli\"]\ntemplates = \"tpl\"\n",
+    );
+    write_fixture(
+        repo.path(),
+        ".conductor/workflows/child.wf",
+        "workflow child {\n}\n",
+    );
+    write_fixture(
+        repo.path(),
+        ".conductor/workflows/parent.wf",
+        "workflow parent {\n  call workflow child\n}\n",
+    );
+
+    let out = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "verify-plan", "--paths", "-"])
+        .spawn_with_stdin("cli/src/main.rs\n.conductor/workflows/child.wf\nREADME.md\n");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // No cargo metadata: each configured crate's dir is its name, with a warning.
+    assert_eq!(v["crates"], serde_json::json!(["cli"]));
+    assert_eq!(v["all_crates"], serde_json::json!(["core", "cli"]));
+    assert_eq!(v["build"], true);
+    assert_eq!(v["validate"], true);
+    assert_eq!(v["smoke"], true);
+    assert_eq!(v["script_tests"], false);
+    assert_eq!(v["unknown_diff"], false);
+    assert_eq!(v["skip"], serde_json::Value::Null);
+    assert_eq!(v["merge_base"], serde_json::Value::Null);
+    assert_eq!(
+        v["smokes"],
+        serde_json::json!([
+            {"workflow": "child", "reason": "changed"},
+            {"workflow": "parent", "reason": "calls child"}
+        ])
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("WARNING: cargo metadata failed"),
+        "{stderr}"
+    );
+
+    // --smokes-only: the targets alone, and no cargo warning.
+    let out = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "verify-plan", "--paths", "-", "--smokes-only"])
+        .spawn_with_stdin("tpl/child.wft\ntpl/orphan.wft\n");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["smokes"][0]["workflow"], "child");
+    assert_eq!(v["smokes"][1]["reason"], "calls child");
+    assert_eq!(v["smoke_skips"][0]["workflow"], "template orphan");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+/// Run a command with `input` on its stdin and collect its output.
+trait SpawnWithStdin {
+    fn spawn_with_stdin(&mut self, input: &str) -> std::process::Output;
+}
+
+impl SpawnWithStdin for std::process::Command {
+    fn spawn_with_stdin(&mut self, input: &str) -> std::process::Output {
+        use std::io::Write;
+        let mut child = self
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+}
+
+#[test]
+fn pipeline_verify_plan_unknown_diff_and_config_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    write_fixture(
+        repo.path(),
+        ".conductor/verify.toml",
+        "[commands]\ntest = [\"make test\"]\n",
+    );
+    git_fixture(repo.path(), &["init", "-q"]);
+    git_fixture(repo.path(), &["add", "-A"]);
+    git_fixture(repo.path(), &["commit", "-q", "-m", "init"]);
+    // A base that doesn't exist: exit 0, every check, with the warning.
+    let out = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "verify-plan", "--base", "no-such-branch"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["unknown_diff"], true);
+    assert_eq!(v["command_mode"], true);
+    assert_eq!(v["commands"], true);
+    assert_eq!(v["validate"], true);
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("WARNING: could not find the merge base with no-such-branch"));
+
+    // A config error: exit 1 with the message, nothing on stdout.
+    write_fixture(repo.path(), ".conductor/verify.toml", "verbose = 1\n");
+    conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "verify-plan", "--paths", "-"])
+        .spawn_with_stdin("")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains(".conductor/verify.toml:1:"));
+}
+
 /// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
 /// leaves it (the manifest and the checksum marker), so no test needs the network.
 fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {

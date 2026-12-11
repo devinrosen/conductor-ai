@@ -1,0 +1,639 @@
+//! The decisions test-verify.sh and test-smoke-workflows.sh covered with scratch git repos
+//! before #3706, over plain path lists.
+
+use super::*;
+use crate::pipeline::verify_config::{CommandSettings, KeyList};
+
+fn paths(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn crates() -> Vec<CrateDir> {
+    vec![
+        CrateDir::new("conductor-core", "conductor-core"),
+        CrateDir::new("conductor-cli", "conductor-cli"),
+        CrateDir::new("conductor-web", "conductor-web"),
+    ]
+}
+
+fn cfg() -> VerifyConfig {
+    VerifyConfig {
+        config_file: ".conductor/verify.toml".to_string(),
+        ..VerifyConfig::default()
+    }
+}
+
+fn cfg_templates(dir: &str) -> VerifyConfig {
+    VerifyConfig {
+        templates: dir.to_string(),
+        ..cfg()
+    }
+}
+
+fn cmd_cfg() -> VerifyConfig {
+    VerifyConfig {
+        commands: Some(CommandSettings {
+            build: "make".to_string(),
+            test: vec!["make test".to_string()],
+            ..CommandSettings::default()
+        }),
+        ..cfg()
+    }
+}
+
+fn wf_file(stem: &str, name: &str, callees: &[&str]) -> WorkflowFile {
+    WorkflowFile {
+        stem: stem.to_string(),
+        name: name.to_string(),
+        callees: paths(callees),
+    }
+}
+
+/// child (called by parent), parent (called by grand), grand, child-x (called by other),
+/// other.
+fn index() -> WorkflowIndex {
+    WorkflowIndex {
+        files: vec![
+            wf_file("child", "child", &[]),
+            wf_file("child-x", "child-x", &[]),
+            wf_file("grand", "grand", &["parent"]),
+            wf_file("other", "other", &["child-x"]),
+            wf_file("parent", "parent", &["child"]),
+        ],
+    }
+}
+
+fn plan(changed: &[&str], cfg: &VerifyConfig) -> VerifyPlan {
+    decide(Some(&paths(changed)), cfg, &crates(), &index())
+}
+
+/// `name reason` lines, as `SMOKE_DETECT_ONLY` prints them.
+fn lines(targets: &[SmokeTarget]) -> Vec<String> {
+    targets
+        .iter()
+        .map(|t| format!("{} {}", t.workflow, t.reason))
+        .collect()
+}
+
+// --- decide ------------------------------------------------------------------------------
+
+#[test]
+fn empty_diff_skips_every_check() {
+    let p = plan(&[], &cfg());
+    assert_eq!(p.skip.as_deref(), Some(SKIP_CARGO));
+    assert!(!p.build && !p.validate && !p.smoke && !p.script_tests);
+    assert!(p.crates.is_empty());
+    assert!(!p.unknown_diff);
+    // Blank lines are not paths.
+    assert_eq!(plan(&["", ""], &cfg()).skip.as_deref(), Some(SKIP_CARGO));
+    // Command mode has its own message.
+    assert_eq!(plan(&[], &cmd_cfg()).skip.as_deref(), Some(SKIP_COMMANDS));
+}
+
+#[test]
+fn untracked_files_count_like_changed_ones() {
+    // decide sees the diff and the untracked files as one list.
+    let p = plan(&["README.md", "conductor-cli/src/new_file.rs"], &cfg());
+    assert_eq!(p.skip, None);
+    assert_eq!(p.crates, paths(&["conductor-cli"]));
+    assert_eq!(
+        p.changed,
+        paths(&["README.md", "conductor-cli/src/new_file.rs"])
+    );
+}
+
+#[test]
+fn changed_paths_lists_the_diff_and_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "init"]);
+    git(&["checkout", "-q", "-b", "feature"]);
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "x").unwrap();
+    git(&["add", "src/lib.rs"]);
+    git(&["commit", "-q", "-m", "lib"]);
+    std::fs::write(root.join("new.md"), "u").unwrap();
+
+    let (mb, changed) = changed_paths(root, "main").unwrap();
+    assert_eq!(mb.len(), 40, "{mb}");
+    assert_eq!(changed, paths(&["src/lib.rs", "new.md"]));
+
+    // A base that doesn't exist: the warning verify printed, and the caller plans everything.
+    let e = changed_paths(root, "no-such-branch").unwrap_err();
+    assert!(
+        e.starts_with("could not find the merge base with no-such-branch: "),
+        "{e}"
+    );
+    assert!(e.ends_with("; checking every crate"), "{e}");
+    // Both merge-base attempts are reported, with the repo path.
+    assert!(e.contains("origin/no-such-branch"), "{e}");
+    assert!(e.contains(&root.display().to_string()), "{e}");
+}
+
+#[test]
+fn markdown_only_skips_in_both_modes() {
+    assert_eq!(
+        plan(&["README.md", "docs/x.md"], &cfg()).skip.as_deref(),
+        Some(SKIP_CARGO)
+    );
+    assert_eq!(
+        plan(&["README.md", "docs/x.md"], &cmd_cfg())
+            .skip
+            .as_deref(),
+        Some(SKIP_COMMANDS)
+    );
+    // Frontend files are not Rust either.
+    assert_eq!(
+        plan(&["conductor-web/frontend/src/App.tsx"], &cfg())
+            .skip
+            .as_deref(),
+        Some(SKIP_CARGO)
+    );
+}
+
+#[test]
+fn conductor_only_validates_and_builds_without_crates() {
+    let p = plan(&[".conductor/prompts/x.md"], &cfg());
+    assert_eq!(p.skip, None);
+    assert!(p.build && p.validate);
+    assert!(!p.script_tests && !p.smoke);
+    assert!(p.crates.is_empty());
+
+    // verify.toml and pipeline.toml are pipeline files too (#3578).
+    assert!(plan(&[".conductor/verify.toml"], &cfg()).validate);
+    assert!(plan(&[".conductor/pipeline.toml"], &cfg()).validate);
+
+    // The script tests: .conductor/scripts/ and .conductor/tests/ only.
+    assert!(plan(&[".conductor/scripts/verify.sh"], &cfg()).script_tests);
+    assert!(plan(&[".conductor/tests/test-x.sh"], &cfg()).script_tests);
+    assert!(!plan(&[".conductor/agents/x.md"], &cfg()).script_tests);
+    assert!(!plan(&["x/.conductor/scripts/y.sh"], &cfg()).script_tests);
+}
+
+#[test]
+fn a_changed_workflow_smokes_it_and_its_callers() {
+    let p = plan(&[".conductor/workflows/child.wf"], &cfg());
+    assert!(p.validate && p.smoke);
+    assert_eq!(
+        lines(&p.smokes),
+        [
+            "child changed",
+            "parent calls child",
+            "grand calls parent, which calls child"
+        ]
+    );
+    assert!(p.smoke_skips.is_empty());
+}
+
+#[test]
+fn a_changed_template_smokes_its_workflow_and_callers() {
+    let templates_cfg = cfg_templates("conductor-core/templates");
+    let p = plan(&["conductor-core/templates/child.wft"], &templates_cfg);
+    assert!(p.validate && p.smoke);
+    assert_eq!(
+        lines(&p.smokes),
+        [
+            "child changed",
+            "parent calls child",
+            "grand calls parent, which calls child"
+        ]
+    );
+    // A template with no workflow of its name is skipped by name.
+    let p = plan(&["conductor-core/templates/orphan.wft"], &templates_cfg);
+    assert!(p.smoke && p.smokes.is_empty());
+    assert_eq!(
+        p.smoke_skips,
+        [SmokeSkip {
+            workflow: "template orphan".to_string(),
+            detail:
+                "template orphan has no workflow in this repo (covered by validate --templates)"
+                    .to_string(),
+        }]
+    );
+    // Without a templates directory a .wft is no pipeline file.
+    let p = plan(&["conductor-core/templates/child.wft"], &cfg());
+    assert_eq!(p.skip.as_deref(), Some(SKIP_CARGO));
+}
+
+#[test]
+fn nested_and_deleted_workflows_do_not_smoke() {
+    let p = plan(
+        &[
+            ".conductor/workflows/sub/child.wf",
+            ".conductor/workflows/child.wf.bak",
+        ],
+        &cfg(),
+    );
+    assert!(p.validate);
+    assert!(!p.smoke);
+    // A deleted workflow (not in the index) triggers the smokes but has no target.
+    let p = plan(&[".conductor/workflows/gone.wf"], &cfg());
+    assert!(p.smoke);
+    assert!(p.smokes.is_empty());
+    // A nested template does not trigger either.
+    let p = plan(&["tpl/sub/child.wft"], &cfg_templates("tpl"));
+    assert!(p.validate && !p.smoke);
+}
+
+#[test]
+fn a_templates_directory_with_regex_metacharacters_matches_literally() {
+    let dir = "a+b.(x)[1]";
+    let cfg = cfg_templates(dir);
+    let p = plan(&["a+b.(x)[1]/child.wft"], &cfg);
+    assert!(p.validate && p.smoke);
+    assert_eq!(lines(&p.smokes)[0], "child changed");
+    // What the unescaped regex would have matched.
+    for other in [
+        "aab.(x)[1]/child.wft",
+        "abb.x1/child.wft",
+        "a+bX(x)[1]/child.wft",
+    ] {
+        let p = plan(&[other], &cfg);
+        assert_eq!(p.skip.as_deref(), Some(SKIP_CARGO), "{other}");
+    }
+    // A sibling whose name starts with the directory's.
+    assert_eq!(
+        plan(&["a+b.(x)[1]x/child.wft"], &cfg).skip.as_deref(),
+        Some(SKIP_CARGO)
+    );
+}
+
+#[test]
+fn path_crates_select_their_crates() {
+    let cfg = VerifyConfig {
+        path_crates: vec![
+            KeyList {
+                key: ".conductor".to_string(),
+                values: paths(&["conductor-cli"]),
+            },
+            KeyList {
+                key: "pipeline/base.toml".to_string(),
+                values: paths(&["conductor-core"]),
+            },
+        ],
+        ..cfg()
+    };
+    // A prefix key.
+    let p = plan(&[".conductor/scripts/x.sh"], &cfg);
+    assert_eq!(p.crates, paths(&["conductor-cli"]));
+    // An exact key, on a path no other rule picks up.
+    let p = plan(&["pipeline/base.toml"], &cfg);
+    assert_eq!(p.skip, None);
+    assert_eq!(p.crates, paths(&["conductor-core"]));
+    // Not a prefix of `.conductorx/` or `pipeline/base.toml.bak`.
+    assert_eq!(
+        plan(&["pipeline/base.toml.bak", ".conductorx/a"], &cfg)
+            .skip
+            .as_deref(),
+        Some(SKIP_CARGO)
+    );
+    // Combined with a Rust change: config order, each once.
+    let p = plan(&["pipeline/base.toml", "conductor-web/src/main.rs"], &cfg);
+    assert_eq!(p.crates, paths(&["conductor-core", "conductor-web"]));
+}
+
+#[test]
+fn root_cargo_files_select_every_crate() {
+    for f in ["Cargo.toml", "Cargo.lock"] {
+        let p = plan(&[f], &cfg());
+        assert_eq!(
+            p.crates,
+            paths(&["conductor-core", "conductor-cli", "conductor-web"])
+        );
+    }
+    // A crate's own Cargo.toml selects that crate; build.rs is Rust.
+    assert_eq!(
+        plan(&["conductor-web/Cargo.toml"], &cfg()).crates,
+        paths(&["conductor-web"])
+    );
+    assert_eq!(
+        plan(&["conductor-core/build.rs"], &cfg()).crates,
+        paths(&["conductor-core"])
+    );
+    // A Rust file outside every crate: checked by build, no crate.
+    let p = plan(&["tools/x.rs"], &cfg());
+    assert_eq!(p.skip, None);
+    assert!(p.build && p.crates.is_empty());
+}
+
+#[test]
+fn the_longest_crate_dir_wins_and_a_root_package_matches_everything() {
+    let crates = vec![
+        CrateDir::new("root", "."),
+        CrateDir::new("outer", "crates/outer"),
+        CrateDir::new("inner", "crates/outer/inner"),
+    ];
+    assert_eq!(
+        crate_of("crates/outer/inner/src/a.rs", &crates),
+        Some("inner")
+    );
+    assert_eq!(crate_of("crates/outer/src/a.rs", &crates), Some("outer"));
+    assert_eq!(crate_of("crates/outer-2/src/a.rs", &crates), Some("root"));
+    assert_eq!(crate_of("src/main.rs", &crates), Some("root"));
+    assert_eq!(crate_of("src/main.rs", &crates[1..]), None);
+
+    let p = decide(
+        Some(&paths(&["crates/outer/inner/src/a.rs", "src/main.rs"])),
+        &cfg(),
+        &crates,
+        &index(),
+    );
+    assert_eq!(p.crates, paths(&["root", "inner"]));
+}
+
+#[test]
+fn command_mode_runs_the_commands_for_code_changes() {
+    let p = plan(&["Sources/App.swift", "README.md"], &cmd_cfg());
+    assert!(p.command_mode && p.commands);
+    assert!(!p.build && !p.validate);
+    assert!(p.crates.is_empty());
+    assert_eq!(p.skip, None);
+
+    // A pipeline-only change validates without the commands.
+    let p = plan(&[".conductor/workflows/child.wf"], &cmd_cfg());
+    assert!(!p.commands && p.validate && p.smoke);
+    assert_eq!(p.skip, None);
+
+    // Rust files are just code here: no crates.
+    let p = plan(&["src/main.rs"], &cmd_cfg());
+    assert!(p.commands && p.crates.is_empty());
+}
+
+#[test]
+fn a_failed_diff_checks_everything() {
+    let p = decide(None, &cfg(), &crates(), &index());
+    assert!(p.unknown_diff);
+    assert_eq!(p.skip, None);
+    assert!(p.build && p.validate && p.script_tests);
+    assert!(!p.commands);
+    assert!(!p.smoke && p.smokes.is_empty());
+    assert_eq!(
+        p.crates,
+        paths(&["conductor-core", "conductor-cli", "conductor-web"])
+    );
+
+    let p = decide(None, &cmd_cfg(), &[], &index());
+    assert!(p.unknown_diff && p.commands && p.validate && p.script_tests);
+    assert!(!p.build);
+}
+
+// --- smoke targets -----------------------------------------------------------------------
+
+#[test]
+fn the_caller_walk_handles_loops_self_calls_and_the_shortest_chain() {
+    // A loop: child calls grand, grand calls parent, parent calls child.
+    let wf = WorkflowIndex {
+        files: vec![
+            wf_file("child", "child", &["grand", "child"]),
+            wf_file("grand", "grand", &["parent"]),
+            wf_file("parent", "parent", &["child"]),
+        ],
+    };
+    let (t, _) = smoke_targets(&paths(&[".conductor/workflows/parent.wf"]), "", &wf);
+    assert_eq!(
+        lines(&t),
+        [
+            "parent changed",
+            "grand calls parent",
+            "child calls grand, which calls parent"
+        ]
+    );
+
+    // Reached two ways: listed once, with the shortest chain.
+    let mut wf = index();
+    wf.files.push(wf_file("top", "top", &["child", "parent"]));
+    let (t, _) = smoke_targets(&paths(&[".conductor/workflows/child.wf"]), "", &wf);
+    assert_eq!(
+        lines(&t),
+        [
+            "child changed",
+            "parent calls child",
+            "top calls child",
+            "grand calls parent, which calls child"
+        ]
+    );
+
+    // Two levels below two top-level workflows: the frontier is sorted.
+    let mut wf = index();
+    wf.files.push(wf_file("top-b", "top-b", &["grand"]));
+    wf.files.push(wf_file("top-a", "top-a", &["grand"]));
+    let (t, _) = smoke_targets(&paths(&[".conductor/workflows/parent.wf"]), "", &wf);
+    assert_eq!(
+        lines(&t),
+        [
+            "parent changed",
+            "grand calls parent",
+            "top-a calls grand, which calls parent",
+            "top-b calls grand, which calls parent"
+        ]
+    );
+}
+
+#[test]
+fn changed_workflows_are_listed_once_under_their_name() {
+    let mut wf = index();
+    wf.files.push(wf_file("stem", "real-name", &[]));
+    let (t, _) = smoke_targets(
+        &paths(&[
+            ".conductor/workflows/parent.wf",
+            ".conductor/workflows/child.wf",
+            ".conductor/workflows/child.wf",
+            ".conductor/workflows/stem.wf",
+        ]),
+        "",
+        &wf,
+    );
+    assert_eq!(
+        lines(&t),
+        [
+            "child changed",
+            "parent changed",
+            "real-name changed",
+            "grand calls parent"
+        ]
+    );
+}
+
+#[test]
+fn call_lines_match_whole_names_only() {
+    assert_eq!(call_line_callee("    call workflow child"), Some("child"));
+    assert_eq!(call_line_callee("call workflow child {"), Some("child"));
+    assert_eq!(call_line_callee("\tcall\tworkflow  child{"), Some("child"));
+    assert_eq!(
+        call_line_callee("call workflow child { optional = true }"),
+        Some("child")
+    );
+    assert_eq!(call_line_callee("call workflow child-x"), Some("child-x"));
+    assert_eq!(call_line_callee("call workflow child,"), None);
+    assert_eq!(call_line_callee("call workflowchild"), None);
+    assert_eq!(call_line_callee("# call workflow child"), None);
+    assert_eq!(call_line_callee("call agent child"), None);
+
+    assert_eq!(
+        workflow_line_name("workflow real-name {"),
+        Some("real-name")
+    );
+    assert_eq!(workflow_line_name("  workflow a.b_c"), Some("a.b_c"));
+    assert_eq!(workflow_line_name("workflows x"), None);
+
+    let f = parse_workflow_file(
+        "parent",
+        "// header\nworkflow parent {\n  do {\n    call workflow child\n    call workflow child {\n    }\n    call workflow parent\n  }\n}\n",
+    );
+    assert_eq!(f.name, "parent");
+    assert_eq!(f.callees, paths(&["child", "parent"]));
+    // The self-call is no edge.
+    let wf = WorkflowIndex { files: vec![f] };
+    assert_eq!(
+        call_edges(&wf),
+        [("parent".to_string(), "child".to_string())]
+    );
+    // No workflow line: the stem.
+    assert_eq!(parse_workflow_file("s", "do {}\n").name, "s");
+}
+
+#[test]
+fn workflow_index_reads_top_level_workflow_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf = dir.path().join(".conductor/workflows");
+    std::fs::create_dir_all(wf.join("sub")).unwrap();
+    std::fs::write(wf.join("a.wf"), "workflow alpha {\n call workflow b\n}\n").unwrap();
+    std::fs::write(wf.join("b.wf"), "workflow b {}\n").unwrap();
+    std::fs::write(wf.join("sub/c.wf"), "workflow c {}\n").unwrap();
+    std::fs::write(wf.join("notes.md"), "x").unwrap();
+    let (idx, warnings) = workflow_index(dir.path());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        idx.files,
+        [wf_file("a", "alpha", &["b"]), wf_file("b", "b", &[]),]
+    );
+    // A missing directory is an empty index without a warning.
+    assert_eq!(
+        workflow_index(&dir.path().join("none")),
+        (WorkflowIndex::default(), Vec::new())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_index_warns_about_an_unreadable_workflow_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let wf = dir.path().join(".conductor/workflows");
+    std::fs::create_dir_all(&wf).unwrap();
+    std::fs::write(wf.join("a.wf"), "workflow a {}\n").unwrap();
+    let bad = wf.join("b.wf");
+    std::fs::write(&bad, "workflow b {}\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&bad).is_ok() {
+        return; // running as root: permissions don't apply
+    }
+    let (idx, warnings) = workflow_index(dir.path());
+    assert_eq!(idx.files, [wf_file("a", "a", &[])]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("b.wf"), "{warnings:?}");
+    assert!(
+        warnings[0].contains("callers may be missed"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn git_errors_name_the_command_repo_and_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = git(dir.path(), &["rev-parse", "--verify", "no-such-ref"]).unwrap_err();
+    assert!(e.contains("git rev-parse --verify no-such-ref"), "{e}");
+    assert!(e.contains(&dir.path().display().to_string()), "{e}");
+}
+
+// --- resolve_crates ----------------------------------------------------------------------
+
+const META: &str = r#"{"workspace_root":"/r","packages":[
+  {"name":"app","manifest_path":"/r/Cargo.toml"},
+  {"name":"core","manifest_path":"/r/crates/core/Cargo.toml"}
+]}"#;
+
+#[test]
+fn resolve_crates_uses_the_members_or_the_configured_list() {
+    let (c, w) = resolve_crates(&cfg(), || Ok(META.to_string())).unwrap();
+    assert_eq!(
+        c,
+        [
+            CrateDir::new("app", "."),
+            CrateDir::new("core", "crates/core")
+        ]
+    );
+    assert!(w.is_empty());
+
+    let configured = VerifyConfig {
+        crates: Some(paths(&["core"])),
+        ..cfg()
+    };
+    let (c, _) = resolve_crates(&configured, || Ok(META.to_string())).unwrap();
+    assert_eq!(c, [CrateDir::new("core", "crates/core")]);
+
+    // Command mode runs no cargo.
+    let (c, _) = resolve_crates(&cmd_cfg(), || panic!("no cargo in command mode")).unwrap();
+    assert!(c.is_empty());
+}
+
+#[test]
+fn resolve_crates_errors_and_fallbacks() {
+    let configured = VerifyConfig {
+        crates: Some(paths(&["core", "nope"])),
+        ..cfg()
+    };
+    let e = resolve_crates(&configured, || Ok(META.to_string())).unwrap_err();
+    assert_eq!(
+        e,
+        ".conductor/verify.toml: crate `nope` is not a workspace member (cargo metadata lists: app core)"
+    );
+
+    // A failed cargo metadata with a list: each dir is the name, with a warning.
+    let (c, w) = resolve_crates(&configured, || Err("boom\n".to_string())).unwrap();
+    assert_eq!(
+        c,
+        [CrateDir::new("core", "core"), CrateDir::new("nope", "nope")]
+    );
+    assert_eq!(w.len(), 1);
+    assert!(w[0].starts_with("cargo metadata failed; assuming"), "{w:?}");
+    assert!(w[0].ends_with(": boom"), "{w:?}");
+
+    // Without a list it fails closed.
+    let e = resolve_crates(&cfg(), || Err("boom".to_string())).unwrap_err();
+    assert!(
+        e.starts_with("cargo metadata failed, so the workspace crates are unknown"),
+        "{e}"
+    );
+    let e = resolve_crates(&cfg(), || Ok("not json".to_string())).unwrap_err();
+    assert!(e.starts_with("cargo metadata failed"), "{e}");
+
+    // A [path_crates] crate that is not a member.
+    let pc = VerifyConfig {
+        path_crates: vec![KeyList {
+            key: ".conductor".to_string(),
+            values: paths(&["ghost"]),
+        }],
+        ..cfg()
+    };
+    let e = resolve_crates(&pc, || Ok(META.to_string())).unwrap_err();
+    assert_eq!(
+        e,
+        ".conductor/verify.toml: [path_crates] \".conductor\" lists `ghost`, which is not a checked crate (checked: app core)"
+    );
+}

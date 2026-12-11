@@ -110,6 +110,9 @@
 #   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a
 #                         root package), in `crates` order or cargo's order
 # vc_crate_of PATH prints the crate a changed file belongs to (longest dir prefix).
+# vc_plan (verify.sh) and vc_smoke_targets (smoke-workflows.sh) set VC_PLAN, the JSON of
+# `conductor pipeline verify-plan` (#3706): which checks verify runs and which workflows
+# it smokes, decided in conductor-core's pipeline::verify_plan.
 
 _VC_TAB=$'\t'
 
@@ -126,6 +129,44 @@ _vc_parser_command() {
     read -ra _VC_PARSER <<< "${VERIFY_CONFIG_CONDUCTOR}"
   fi
   [ "${#_VC_PARSER[@]}" -gt 0 ] || _VC_PARSER=(conductor)
+}
+
+# _vc_run_parser ARGS... — run `<parser conductor> ARGS...` (_vc_parser_command) and set
+# _VC_OUT (stdout), _VC_ERR (stderr), _VC_RC (exit status) and _VC_CMD_TEXT (the command
+# as text). When the installed conductor predates the subcommand (`unrecognized
+# subcommand`), it tries the fallback binaries: VERIFY_CONFIG_CONDUCTOR_FALLBACK, a
+# space-separated list of conductor binaries (default: a cargo build of the current
+# directory, `$CARGO_TARGET_DIR/debug/conductor` then `target/debug/conductor`). Only when
+# VERIFY_CONFIG_CONDUCTOR is unset; never the file's own `conductor` key. Succeeds when the
+# command did. _VC_TMPFAIL is 1 when no temp file could be made (then nothing ran).
+_vc_run_parser() {
+  _VC_OUT=""
+  _VC_ERR=""
+  _VC_RC=0
+  _VC_TMPFAIL=0
+  _vc_parser_command
+  _VC_CMD_TEXT="${_VC_PARSER[*]}"
+  local errf cand fallbacks
+  errf=$(mktemp "${TMPDIR:-/tmp}/vc-parser-err.XXXXXX") || {
+    _VC_RC=2
+    _VC_TMPFAIL=1
+    return 2
+  }
+  _VC_OUT=$("${_VC_PARSER[@]}" "$@" 2>"${errf}") || _VC_RC=$?
+  _VC_ERR=$(cat "${errf}" 2>/dev/null)
+  if [ "${_VC_RC}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+     && case "${_VC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
+    fallbacks="${VERIFY_CONFIG_CONDUCTOR_FALLBACK-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR}/debug/conductor }target/debug/conductor}"
+    for cand in ${fallbacks}; do
+      [ -x "${cand}" ] || continue
+      _VC_RC=0
+      _VC_OUT=$("${cand}" "$@" 2>"${errf}") || _VC_RC=$?
+      _VC_ERR=$(cat "${errf}" 2>/dev/null)
+      [ "${_VC_RC}" -eq 0 ] && break
+    done
+  fi
+  rm -f "${errf}"
+  [ "${_VC_RC}" -eq 0 ]
 }
 
 # vc_load — read the config into the VC_* variables. Returns 1 with VC_ERROR set on a
@@ -165,33 +206,13 @@ vc_load() {
   local file="${VERIFY_CONFIG:-.conductor/verify.toml}"
   [ -f "${file}" ] || return 0
 
-  local out err errf rc=0 cmd_text
-  _vc_parser_command
-  cmd_text="${_VC_PARSER[*]}"
-  errf=$(mktemp "${TMPDIR:-/tmp}/vc-load-err.XXXXXX") || {
+  local out err rc cmd_text
+  if ! _vc_run_parser pipeline verify-config --file "${file}" --format sh \
+     && [ "${_VC_TMPFAIL}" -eq 1 ]; then
     VC_ERROR="${file}: could not create a temp file to read it"
     return 1
-  }
-  out=$("${_VC_PARSER[@]}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
-  err=$(cat "${errf}" 2>/dev/null)
-  # The installed conductor predates the subcommand: try the fallback binaries, if any.
-  # VERIFY_CONFIG_CONDUCTOR_FALLBACK is a space-separated list of conductor binaries
-  # (default: a cargo build of the current directory, `$CARGO_TARGET_DIR/debug/conductor`
-  # then `target/debug/conductor`). Only when VERIFY_CONFIG_CONDUCTOR is unset; never the
-  # file's own `conductor` key.
-  if [ "${rc}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
-     && case "${err}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
-    local cand fallbacks
-    fallbacks="${VERIFY_CONFIG_CONDUCTOR_FALLBACK-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR}/debug/conductor }target/debug/conductor}"
-    for cand in ${fallbacks}; do
-      [ -x "${cand}" ] || continue
-      rc=0
-      out=$("${cand}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
-      err=$(cat "${errf}" 2>/dev/null)
-      [ "${rc}" -eq 0 ] && break
-    done
   fi
-  rm -f "${errf}"
+  out="${_VC_OUT}" err="${_VC_ERR}" rc="${_VC_RC}" cmd_text="${_VC_CMD_TEXT}"
 
   if [ "${rc}" -eq 0 ]; then
     case "${out}" in
@@ -221,6 +242,65 @@ vc_load() {
     VC_ERROR="${file}: \`${cmd_text} pipeline verify-config\` failed (exit ${rc})"
   fi
   return 1
+}
+
+# vc_plan [ARGS...] — ask `conductor pipeline verify-plan --file <config> --format json
+# ARGS...` which checks verify runs (#3706), with the parser conductor (never the file's
+# own `conductor` key: the plan is made before anything is built, from a file under
+# review). Sets VC_PLAN to the JSON and passes the command's warnings on to stderr.
+# Returns 1 with VC_ERROR set on a config or crate error; VC_PLAN_UNAVAILABLE is then 1
+# when no parser conductor has the subcommand (conductor older than 0.29.0).
+vc_plan() {
+  VC_PLAN=""
+  VC_ERROR=""
+  VC_PLAN_UNAVAILABLE=0
+  local file="${VERIFY_CONFIG:-.conductor/verify.toml}"
+  if _vc_run_parser pipeline verify-plan --file "${file}" --format json "$@"; then
+    [ -z "${_VC_ERR}" ] || printf '%s\n' "${_VC_ERR}" >&2
+    if jq -e 'type == "object"' > /dev/null 2>&1 <<< "${_VC_OUT}"; then
+      VC_PLAN="${_VC_OUT}"
+      return 0
+    fi
+    VC_ERROR="\`${_VC_CMD_TEXT} pipeline verify-plan\` printed no plan"
+    return 1
+  fi
+  if [ "${_VC_TMPFAIL}" -eq 1 ]; then
+    VC_ERROR="could not create a temp file to run \`pipeline verify-plan\`"
+    return 1
+  fi
+  case "${_VC_ERR}" in
+    *"unrecognized subcommand"*)
+      VC_PLAN_UNAVAILABLE=1
+      VC_ERROR="\`${_VC_CMD_TEXT}\` has no \`pipeline verify-plan\` (conductor older than 0.29.0); run ./install-cli.sh, or point VERIFY_CONFIG_CONDUCTOR at a newer conductor"
+      return 1
+      ;;
+  esac
+  if [ "${_VC_RC}" -eq 126 ] || [ "${_VC_RC}" -eq 127 ]; then
+    VC_PLAN_UNAVAILABLE=1
+    VC_ERROR="\`${_VC_CMD_TEXT}\` could not be run (exit ${_VC_RC}) to make the verify plan: $(printf '%s' "${_VC_ERR}" | tail -n 3)"
+    return 1
+  fi
+  if [ -n "${_VC_ERR}" ]; then
+    VC_ERROR=$(printf '%s\n' "${_VC_ERR}" | sed '/^[[:space:]]*$/d' | tail -n 20)
+  else
+    VC_ERROR="\`${_VC_CMD_TEXT} pipeline verify-plan\` failed (exit ${_VC_RC})"
+  fi
+  return 1
+}
+
+# vc_smoke_targets — the smoke targets for the changed paths on stdin (one per line):
+# VC_PLAN is `{smokes: [{workflow, reason}], smoke_skips: [{workflow, detail}]}` from
+# `pipeline verify-plan --smokes-only`. Returns 1 with VC_ERROR set, as vc_plan.
+vc_smoke_targets() {
+  local pathsf rc=0
+  pathsf=$(mktemp "${TMPDIR:-/tmp}/vc-paths.XXXXXX") || {
+    VC_ERROR="could not create a temp file for the changed paths"
+    return 1
+  }
+  cat > "${pathsf}"
+  vc_plan --paths "${pathsf}" --smokes-only || rc=$?
+  rm -f "${pathsf}"
+  return "${rc}"
 }
 
 # vc_resolve_crates — set VC_CRATES (`name<TAB>dir` lines) from `cargo metadata --no-deps`

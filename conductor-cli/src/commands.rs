@@ -1240,6 +1240,46 @@ pub enum PipelineCommands {
         #[arg(long, value_enum, default_value_t = VerifyConfigFormat::Sh)]
         format: VerifyConfigFormat,
     },
+    /// Decide which checks the pipeline's verify.sh runs for the current change and print
+    /// the plan as JSON (#3706).
+    ///
+    /// The changed files are the diff against the merge base with the base branch plus the
+    /// untracked files (or `--paths`). The plan names the crates to test and lint, whether
+    /// `cargo build`, `workflow validate`, the dry-run smokes (with the workflows and their
+    /// callers), the pipeline script tests and the `[commands]` run, or the message when
+    /// nothing needs checking. A failed diff is not an error: the plan has
+    /// `"unknown_diff": true` and checks everything. Warnings go to stderr. Reads no
+    /// database and no conductor config.
+    ///
+    /// Exit status: 0, or 1 on a verify.toml error or when the crates can't be resolved,
+    /// printed on stderr.
+    VerifyPlan {
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// The verify.toml to read instead of <repo>/.conductor/verify.toml, named as given
+        #[arg(long, value_name = "PATH")]
+        file: Option<std::path::PathBuf>,
+        /// The base branch (default: $FEATURE_BASE_BRANCH, else main)
+        #[arg(long, value_name = "REF")]
+        base: Option<String>,
+        /// Read the changed paths, one per line, from FILE (`-`: stdin) instead of git
+        #[arg(long, value_name = "FILE")]
+        paths: Option<std::path::PathBuf>,
+        /// Print only the smoke targets ({smokes, smoke_skips}); resolves no crates
+        #[arg(long)]
+        smokes_only: bool,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = VerifyPlanFormat::Json)]
+        format: VerifyPlanFormat,
+    },
+}
+
+/// The output of `pipeline verify-plan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerifyPlanFormat {
+    /// The plan as one line of JSON
+    Json,
 }
 
 /// The output of `pipeline verify-config`.
