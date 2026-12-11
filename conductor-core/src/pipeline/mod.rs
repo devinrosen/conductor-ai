@@ -12,6 +12,7 @@ pub mod models;
 pub mod pin;
 pub mod resolve;
 pub mod smoke;
+pub mod verify_config;
 
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
@@ -46,6 +47,9 @@ pub use resolve::{
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
+pub use verify_config::{
+    load_verify_config, parse_verify_config, VerifyConfig, VerifyConfigError, VERIFY_CONFIG_PATH,
+};
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

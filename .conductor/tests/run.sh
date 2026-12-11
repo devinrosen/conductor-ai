@@ -11,7 +11,8 @@
 # With --repo, CONDUCTOR_PIPELINE_BASE is this run.sh's own .conductor and CONDUCTOR_PIPELINE_REPO is
 # DIR/.conductor, so repo tests load lib.sh from the base and repo scripts load base libraries
 # through lib_path.
-# Plain bash (3.2 compatible), jq, git and rustfmt; no other dependencies.
+# Plain bash (3.2 compatible), jq, git and rustfmt, plus a conductor 0.29.0 or later for vc_load
+# (VERIFY_CONFIG_CONDUCTOR, below; in conductor-ai run.sh builds it with cargo).
 set -uo pipefail
 
 usage() {
@@ -80,6 +81,29 @@ done
 unset BASE_BRANCH SCOPE SINCE PRIOR_CONTEXTS PRIOR_OUTPUT FMT_FIX_ALLOW_FAILURE
 if [ "$repo_mode" -eq 1 ]; then
   export CONDUCTOR_PIPELINE_BASE="$OWN_CONDUCTOR_DIR" CONDUCTOR_PIPELINE_REPO="$REPO_ROOT/.conductor"
+fi
+
+# vc_load (lib-verify-config.sh) reads .conductor/verify.toml with `conductor pipeline
+# verify-config` (#3705). The tests put stub `conductor` and `cargo` commands first on PATH,
+# so a real one is resolved here, once, and exported as an absolute VERIFY_CONFIG_CONDUCTOR:
+# the caller's, else in conductor-ai this checkout's build (`cargo build --bin conductor`),
+# else the installed `conductor`. A nested run.sh (test-pipeline-base.sh) inherits it.
+if [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
+  if [ "$repo_mode" -eq 0 ] && [ -f "$REPO_ROOT/conductor-cli/Cargo.toml" ]; then
+    if (cd "$REPO_ROOT" && cargo build -q --bin conductor); then
+      vc_target=$(cd "$REPO_ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.target_directory')
+      VERIFY_CONFIG_CONDUCTOR="$vc_target/debug/conductor"
+    else
+      echo "warning: cargo build --bin conductor failed; the tests that load a verify.toml will fail" >&2
+    fi
+  else
+    VERIFY_CONFIG_CONDUCTOR=$(command -v conductor 2>/dev/null || true)
+  fi
+fi
+if [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
+  export VERIFY_CONFIG_CONDUCTOR
+else
+  echo "warning: no conductor found for VERIFY_CONFIG_CONDUCTOR; the tests that load a verify.toml will fail" >&2
 fi
 
 # The whole run works in its own temp dir (#3687), and each test file in its own slot of it,

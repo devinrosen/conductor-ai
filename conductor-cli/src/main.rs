@@ -55,9 +55,10 @@ fn main() -> Result<()> {
         return handlers::workflow::handle_static_validate(command);
     }
 
-    // `pipeline drift` needs no database unless `--repo` names a slug: dispatch before
-    // `Conductor::open()` so it runs in CI and never migrates the real database. `pipeline
-    // bump` and `pipeline smoke` create worktrees, so they take the normal path below.
+    // `pipeline drift` needs no database unless `--repo` names a slug, and `pipeline
+    // verify-config` never does (the pipeline scripts call it on every vc_load): dispatch
+    // before `Conductor::open()` so they run in CI and never migrate the real database.
+    // `pipeline bump` and `pipeline smoke` create worktrees, so they take the normal path below.
     if matches!(
         &cli.command,
         Commands::Pipeline { command }

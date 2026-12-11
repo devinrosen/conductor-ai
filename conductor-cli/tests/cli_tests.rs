@@ -2963,6 +2963,107 @@ fn pipeline_fetch_errors_are_clear() {
         .stderr(predicate::str::contains("bogus"));
 }
 
+#[test]
+fn pipeline_verify_config_prints_shell_and_json() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    write_fixture(
+        repo.path(),
+        ".conductor/verify.toml",
+        "conductor = \"my-conductor --x\"\ntemplates = \"tpl/\"\n\n[features]\nalpha = [\"f1\", \"f2\"]\n",
+    );
+
+    // --format sh (the default) from the repo's directory.
+    let out = conductor_cmd(home.path())
+        .current_dir(repo.path())
+        .args(["pipeline", "verify-config"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sh = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(
+        sh.starts_with("VC_CONDUCTOR=('my-conductor' '--x')\n"),
+        "{sh}"
+    );
+    assert!(
+        sh.contains("\nVC_CONFIG_FILE='.conductor/verify.toml'\n"),
+        "{sh}"
+    );
+    assert!(sh.contains("\nVC_TEMPLATES='tpl'\n"), "{sh}");
+    assert!(
+        sh.contains("\nVC_FEATURES='alpha\tf1\nalpha\tf2'\n"),
+        "{sh}"
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+
+    // --repo names the directory; --format json.
+    let out = conductor_cmd(home.path())
+        .args(["pipeline", "verify-config", "--format", "json", "--repo"])
+        .arg(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["conductor"], serde_json::json!(["my-conductor", "--x"]));
+    assert_eq!(v["features"][0]["key"], "alpha");
+    assert_eq!(v["features"][0]["values"], serde_json::json!(["f1", "f2"]));
+    assert!(v["config_file"]
+        .as_str()
+        .unwrap()
+        .ends_with(".conductor/verify.toml"));
+
+    // No file: the defaults, with an empty VC_CONFIG_FILE.
+    let empty = tempfile::tempdir().unwrap();
+    conductor_cmd(home.path())
+        .current_dir(empty.path())
+        .args(["pipeline", "verify-config", "--format", "sh"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::starts_with("VC_CONDUCTOR=('conductor')\n")
+                .and(predicate::str::contains("\nVC_CONFIG_FILE=''\n")),
+        );
+    // It never creates the conductor home's database.
+    assert!(!home.path().join("conductor.db").exists());
+}
+
+#[test]
+fn pipeline_verify_config_errors_name_the_file_and_line() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(
+        dir.path(),
+        "custom.toml",
+        "crates = [\"a\"]\nverbose = \"yes\"\n",
+    );
+    conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "verify-config", "--file", "custom.toml"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("custom.toml:2: unknown key `verbose`\n");
+
+    write_fixture(
+        dir.path(),
+        "custom.toml",
+        "[review]\nnot_code_globs = [\"docs/**\"]\n",
+    );
+    conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "verify-config", "--file", "custom.toml"])
+        .assert()
+        .code(1)
+        .stderr("custom.toml: [review] `not_code_globs` needs code = \"all-except\"\n");
+
+    // --file and --repo are exclusive.
+    conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["pipeline", "verify-config", "--file", "x", "--repo", "."])
+        .assert()
+        .code(2);
+}
+
 /// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
 /// leaves it (the manifest and the checksum marker), so no test needs the network.
 fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {

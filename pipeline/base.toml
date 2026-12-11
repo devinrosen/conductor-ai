@@ -8,7 +8,9 @@ version = "0.28.0"
 # Optional: the oldest conductor that can run this base, when its scripts call a `conductor`
 # subcommand older binaries lack. package-base.sh copies it into the packaged manifest and
 # fails when it is above `version`; conductor refuses a base that needs a newer conductor
-# (pipeline/README.md, #3704).
+# (pipeline/README.md, #3704). The 0.29.0 release commit sets it to "0.29.0": from then on
+# lib-verify-config.sh reads verify.toml with `conductor pipeline verify-config` (#3705). It
+# stays commented until `version` reaches 0.29.0, since it may not be above `version`.
 # min_conductor = "0.29.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
