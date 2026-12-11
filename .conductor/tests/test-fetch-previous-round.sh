@@ -284,4 +284,92 @@ run_prev2
 assert_exit 0
 assert_jq '.previous_blocking[0].head_excerpt == "(file not present at HEAD)" and .previous_blocking[0].file_changed == true'
 
+# --- evidence for a fix outside the cited lines (#3749) ---
+# A: the cited files. B: moves helper_two out of src/a.rs into a new src/moved.rs (a.rs only
+# shrinks), changes src/aa_lib.rs and src/c.rs, adds tests/c_test.rs, and grows src/big.rs
+# past the old 4000-byte diff cap.
+R3=$(scratch_repo)
+commit_file "$R3" src/a.rs $'fn helper_one() {\n  one();\n}\n\nfn helper_two() {\n  two();\n}' "A1"
+commit_file "$R3" src/aa_lib.rs "fn lib() {}" "A2"
+commit_file "$R3" src/c.rs "fn c() {}" "A3"
+commit_file "$R3" src/big.rs "fn big() {}" "A4"
+A3_SHA=$(git -C "$R3" rev-parse HEAD)
+printf '%s\n' 'fn helper_one() {' '  one();' '}' > "$R3/src/a.rs"
+printf '%s\n' 'fn helper_two() {' '  two();' '}' > "$R3/src/moved.rs"
+printf '%s\n' 'fn lib() { 1 }' > "$R3/src/aa_lib.rs"
+printf '%s\n' 'fn c() { 2 }' > "$R3/src/c.rs"
+mkdir -p "$R3/tests"
+printf '%s\n' '#[test]' 'fn c_returns_two() { assert_eq!(c(), 2); }' > "$R3/tests/c_test.rs"
+awk 'BEGIN { for (i = 0; i < 180; i++) printf "fn big_%03d() { let _x = %05d; }\n", i, i }' > "$R3/src/big.rs"
+git -C "$R3" add -A && git -C "$R3" commit -q -m "B: move helper_two, add a test"
+B3_SHA=$(git -C "$R3" rev-parse HEAD)
+run_prev3() {
+  pushd "$R3" >/dev/null || die "cd failed"
+  run_script fetch-previous-round.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS="$BOT" "$@"
+  popd >/dev/null || die "cd failed"
+}
+at_a3() { # FINDINGS_JSON
+  new_case "$(REVIEW_COMMIT="$A3_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$1")")")"
+}
+
+case_begin "moved code: the cited file only shrinks, the new file is in other_files and related_diff"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"helper_two belongs elsewhere"}]'
+run_prev3
+assert_exit 0
+assert_jq '.previous_blocking[0] | .file_changed == true and .diff_truncated == false and (.diff | contains("-fn helper_two()"))'
+assert_jq '.previous_blocking[0].last_change == "'"$(git -C "$R3" rev-parse --short "$B3_SHA")"'"'
+assert_jq '.previous_blocking[0].other_files | contains("src/moved.rs") and contains("src/aa_lib.rs") and (test("src/a\\.rs +\\|") | not)'
+assert_jq '.previous_blocking[0].related_diff | contains("+fn helper_two() {")'
+# Added files come first for a finding that isn't Test Coverage.
+assert_jq '.previous_blocking[0].related_diff | startswith("diff --git a/src/moved.rs b/src/moved.rs")'
+
+case_begin "a Test Coverage finding: test files come first in related_diff"
+at_a3 '[{"file":"src/c.rs","line":1,"severity":"warning","reviewer":"Test Coverage","message":"c has no test"}]'
+run_prev3
+assert_exit 0
+assert_jq '.previous_blocking[0].related_diff | startswith("diff --git a/tests/c_test.rs b/tests/c_test.rs") and contains("c_returns_two")'
+
+case_begin "a 6000-byte diff is no longer truncated"
+at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+run_prev3
+assert_exit 0
+assert_jq '.previous_blocking[0] | .diff_truncated == false and (.diff | length) > 6000 and (.diff | contains("[truncated]") | not) and (.diff | contains("big_179"))'
+
+case_begin "findings on the same file and base share one copy of the evidence"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"m"},
+        {"file":"src/a.rs","line":1,"severity":"warning","reviewer":"DRY Abstraction","message":"n"}]'
+run_prev3
+assert_exit 0
+assert_jq '.previous_blocking[1] | .diff == "(same as the finding at src/a.rs:5 above, with its other_files and related_diff)"
+  and .diff_truncated == false and (has("related_diff") | not) and (has("other_files") | not) and .file_changed == true'
+
+case_begin "the total evidence budget: a later finding's diff is cut or left out, and marked"
+at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"},
+        {"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"n"}]'
+run_prev3 PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS=200
+assert_exit 0
+assert_jq '.previous_blocking[0] | .diff_truncated == true and (.diff | endswith("[truncated]")) and (has("other_files") | not) and (has("related_diff") | not)'
+assert_jq '.previous_blocking[1] | .file_changed == true and .diff_truncated == true and (has("diff") | not) and (.head_excerpt | length) > 0'
+
+case_begin "the cited file's diff cap can be lowered: the diff is cut and marked"
+at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+run_prev3 PREV_ROUND_MAX_DIFF_CHARS=500
+assert_exit 0
+assert_jq '.previous_blocking[0] | .diff_truncated == true and (.diff | endswith("[truncated]")) and (.diff | length) < 600 and (.other_files | contains("src/moved.rs"))'
+
+case_begin "no scratch dir: a warning on stderr, and the cited file's capped diff is still sent"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"helper_two belongs elsewhere"}]'
+printf '#!/bin/sh\nexit 1\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
+run_prev3
+rm -f "$stub/bin/mktemp"
+assert_exit 0
+assert_stderr_contains "could not create a scratch dir"
+assert_jq '.previous_blocking[0] | .file_changed == true and .diff_truncated == false and (.diff | contains("-fn helper_two()"))'
+at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+printf '#!/bin/sh\nexit 1\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
+run_prev3 PREV_ROUND_MAX_DIFF_CHARS=500
+rm -f "$stub/bin/mktemp"
+assert_exit 0
+assert_jq '.previous_blocking[0] | .diff_truncated == true and (.diff | endswith("[truncated]")) and (.diff | length) < 600'
+
 finish

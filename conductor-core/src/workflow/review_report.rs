@@ -561,12 +561,18 @@ pub fn format_review_report(r: &ReviewReport) -> String {
         if let Some(summary) = review.get("summary").and_then(Value::as_str) {
             let _ = writeln!(out, "\nSummary: {summary}");
         }
-        for (key, title) in [
-            ("blocking_findings", "Blocking findings"),
-            ("answered_findings", "Answered findings"),
-            ("off_diff_findings", "Off-diff findings"),
+        // (key, title, shown only when non-empty)
+        for (key, title, optional) in [
+            ("blocking_findings", "Blocking findings", false),
+            ("answered_findings", "Answered findings", false),
+            // Previous-round findings reply-check couldn't confirm fixed (#3749).
+            ("unverified_findings", "Possibly fixed, not re-raised", true),
+            ("off_diff_findings", "Off-diff findings", false),
         ] {
             let items = finding_list(review, key);
+            if optional && items.is_empty() {
+                continue;
+            }
             let _ = writeln!(out, "\n{title} ({}):", items.len());
             for f in &items {
                 let _ = writeln!(out, "{}", format_finding(f));
@@ -1129,5 +1135,23 @@ mod tests {
         assert!(text.contains("high a.rs:3 (Security) — bad"), "{text}");
         assert!(text.contains("skipped: review-db"), "{text}");
         assert!(text.contains("pullrequestreview-42"), "{text}");
+        assert!(!text.contains("Possibly fixed, not re-raised"), "{text}");
+    }
+
+    #[test]
+    fn format_lists_unverified_findings_when_present() {
+        let conn = db();
+        full_fixture(&conn, r#"{"pr_number":"7","scope":"full","since":""}"#);
+        let mut r = load_review_report(&conn, "R").unwrap();
+        r.review.as_mut().unwrap()["unverified_findings"] = serde_json::json!([{
+            "severity": "warning", "file": "b.rs", "line": 9, "reviewer": "Test Coverage",
+            "message": "May be fixed in abc1234; not re-raised by Test Coverage. no test"
+        }]);
+        let text = format_review_report(&r);
+        assert!(
+            text.contains("Possibly fixed, not re-raised (1):"),
+            "{text}"
+        );
+        assert!(text.contains("b.rs:9 (Test Coverage)"), "{text}");
     }
 }

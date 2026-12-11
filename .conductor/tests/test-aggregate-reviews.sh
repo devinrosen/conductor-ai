@@ -654,4 +654,64 @@ assert_stderr_contains "warnings_block must be true or false"
 assert_jq '.nonblocking_warnings == []'
 cd "$wb_prev" || die "cd failed"
 
+# --- unverified previous findings (#3749) ------------------------------------
+# The raising reviewer (Test Coverage) runs this round and approves, so it didn't raise it again.
+TC_RAN=$(rev review-test-coverage true '[]')
+uv_check() { # REVIEWER FILE LINE [REASON]
+  jq -cn --arg rv "$1" --arg f "$2" --argjson l "$3" --arg why "${4:-the diff is truncated before the tests}" \
+    '{step: "review-reply-check", iteration: 0, context: "", markers: [],
+      structured_output: ({answered: [], previous: [{reviewer: $rv, file: $f, line: $l, status: "unverified", reason: $why}], summary: "s"} | tojson)}'
+}
+
+case_begin "unverified: file changed, the raising reviewer re-ran and didn't re-raise it: a note, not blocking"
+uv=$(pfinding "Test Coverage" src/t.rs 40 warning true | jq -c '. + {last_change: "abc1234"}')
+carry "$TC_RAN" "$(prev_entry $PH true "[$uv]")" "$(uv_check review-test-coverage src/t.rs 40)"
+assert_exit 0
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.unverified_findings | length) == 1'
+assert_jq '.unverified_findings[0] | .reviewer == "Test Coverage" and .last_change == "abc1234" and .carried_from == "01234567"
+  and (.message | startswith("May be fixed in abc1234; not re-raised by Test Coverage. no test"))
+  and (.reason | contains("truncated"))'
+assert_jq '.summary | contains("may be fixed (not re-raised, not confirmed)")'
+
+case_begin "unverified with file_changed false or null: blocks, not confirmed fixed"
+for fc in false null; do
+  uvf=$(pfinding "Test Coverage" src/t.rs 40 warning "$fc")
+  carry "$TC_RAN" "$(prev_entry $PH true "[$uvf]")" "$(uv_check "Test Coverage" src/t.rs 40)"
+  assert_exit 0
+  assert_no_marker approved
+  assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | startswith("Still open from the previous review (01234567): not confirmed fixed (the diff is truncated before the tests). no test"))'
+done
+
+case_begin "unverified when the raising reviewer didn't run this round: blocks"
+carry "$(prev_entry $PH true "[$uv]")" "$(uv_check review-test-coverage src/t.rs 40)"
+assert_exit 0
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("not confirmed fixed"))'
+
+case_begin "unverified when the raising reviewer was only carried by select-reviewers: blocks"
+carry "$(select_entry '["Test Coverage"]')" "$(prev_entry $PH true "[$uv]")" "$(uv_check review-test-coverage src/t.rs 40)"
+assert_exit 0
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings | length) == 1'
+
+case_begin "unverified when the raising reviewer's output is unreadable: blocks"
+carry "$(jq -cn '{step: "review-test-coverage", iteration: 0, context: "not json", markers: [], structured_output: null}')" \
+  "$(prev_entry $PH true "[$uv]")" "$(uv_check review-test-coverage src/t.rs 40)"
+assert_exit 0
+assert_jq '(.unverified_findings | length) == 0 and any(.blocking_findings[]; .file == "src/t.rs" and (.message | contains("not confirmed fixed")))'
+
+case_begin "unverified: an earlier carry prefix is replaced, not stacked, and the origin kept"
+olduv=$(pfinding "Test Coverage" src/t.rs 40 warning true abcdef01)
+carry "$(prev_entry $PH true "[$olduv]")" "$(uv_check review-test-coverage src/t.rs 40 'cut off (see the end).')"
+assert_exit 0
+assert_jq '.blocking_findings[0] | .carried_from == "abcdef01"
+  and (.message == "Still open from the previous review (abcdef01): not confirmed fixed (cut off [see the end].). no test for the parse-error branch")'
+# A second round over that message replaces the unconfirmed prefix with the open one.
+again=$(jq -cn --arg m "Still open from the previous review (abcdef01): not confirmed fixed (cut off [see the end].). no test for the parse-error branch" \
+  '{reviewer: "Test Coverage", file: "src/t.rs", line: 40, severity: "warning", message: $m, file_changed: false, carried_from: "abcdef01"}')
+carry "$(prev_entry $PH true "[$again]")"
+assert_exit 0
+assert_jq '.blocking_findings[0].message == "Still open from the previous review (abcdef01): neither fixed nor answered. no test for the parse-error branch"'
+
 finish

@@ -95,12 +95,18 @@ f() { jq -nc --arg f "$1" --argjson l "$2" --arg r "$3" '{file: $f, line: $l, re
 agg='{"blocking_findings":[{"file":"b.txt","line":12,"reviewer":"Security"},{"file":"a.txt","line":1,"reviewer":"Architecture","also_raised_by":["DRY Abstraction"]}],
   "answered_findings":[{"file":"b.txt","line":1,"reviewer":"Performance","answered_by":"alice"}],
   "decided_findings":[{"file":"b.txt","line":2,"reviewer":"Test Coverage","decision":3}],
-  "nonblocking_warnings":[{"file":"c.txt","line":4,"reviewer":"Performance","severity":"warning"}]}'
+  "nonblocking_warnings":[{"file":"c.txt","line":4,"reviewer":"Performance","severity":"warning"}],
+  "unverified_findings":[{"file":"c.txt","line":30,"reviewer":"Test Coverage","carried_from":"abcdef01","last_change":"1234abc"},
+                         {"file":"c.txt","line":50,"reviewer":"Architecture","carried_from":"abcdef01"}]}'
 assert_eq "- **Still open:** \`b.txt:5\` (Security)" "$(since_review_entry "$(f b.txt 5 Security)" "$agg" "$prev")" "same reviewer within 10 lines"
 assert_eq "- **Still open:** \`a.txt:1\` (DRY Abstraction)" "$(since_review_entry "$(f a.txt 1 'DRY Abstraction')" "$agg" "$prev")" "merged into another reviewer's finding"
 assert_eq "- **Answered:** \`b.txt:1\` (performance) — by alice" "$(since_review_entry "$(f b.txt 1 performance)" "$agg" "$prev")" "answered"
 assert_eq "- **Decided at the plan gate:** \`b.txt:2\` (Test Coverage) — decision 3" "$(since_review_entry "$(f b.txt 2 'Test Coverage')" "$agg" "$prev")" "decided"
 assert_eq "- **Still open, not blocking (warning):** \`c.txt:6\` (Performance)" "$(since_review_entry "$(f c.txt 6 Performance)" "$agg" "$prev")" "now a non-blocking warning (#3722)"
+assert_eq "- **Possibly fixed, not re-raised:** \`c.txt:30\` (Test Coverage) — may be fixed in 1234abc" \
+  "$(since_review_entry "$(f c.txt 30 'Test Coverage')" "$agg" "$prev")" "unverified, with the last change (#3749)"
+assert_eq "- **Possibly fixed, not re-raised:** \`c.txt:50\` (Architecture) — may be fixed in abcdef01" \
+  "$(since_review_entry "$(f c.txt 50 Architecture)" "$agg" "$prev")" "unverified, falling back to the carried-from commit"
 assert_eq "- **Fixed:** \`a.txt:2\` (Error Handling) — in $edit" "$(since_review_entry "$(f a.txt 2 'Error Handling')" "$agg" "$prev")" "fixed"
 assert_eq "- **Resolved:** \`a.txt:3\` (Error Handling) — no longer reported; $edit changed the file, not that line" \
   "$(since_review_entry "$(f a.txt 3 'Error Handling')" "$agg" "$prev")" "file changed elsewhere"

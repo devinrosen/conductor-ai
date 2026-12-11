@@ -235,6 +235,25 @@ payload=$(printf '%s' "$posted_body" | sed -n 's/.*conductor-review-data:v1 \([A
 assert_eq "1" "$(printf '%s' "$payload" | jq '.decided_findings | length' 2>/dev/null)" "decided_findings in the payload"
 assert_eq "true" "$(printf '%s' "$payload" | jq '.overall_approved' 2>/dev/null)" "approved in the payload"
 
+case_begin "unverified findings are listed as possibly fixed, not blocking, and carried in the review data (#3749)"
+new_case
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":true,"reviewed_by":"Test Coverage","summary":"s",
+  "blocking_findings":[],"off_diff_findings":[],
+  "unverified_findings":[{"file":"src/a.txt","line":1,"severity":"warning","reviewer":"Test Coverage","carried_from":"abcdef01","last_change":"1234abc",
+    "reason":"the diff is truncated before the tests","message":"May be fixed in 1234abc; not re-raised by Test Coverage. no test for a"}]}'
+run_submit
+PRIOR="$OLD_PRIOR"
+assert_exit 0
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in
+  *"### Possibly fixed, not re-raised (1, not blocking)"*"\`src/a.txt:1\` (Test Coverage) — May be fixed in 1234abc; not re-raised by Test Coverage. no test for a"*"  - Reply check: the diff is truncated before the tests"*) ;;
+  *) fail "unverified finding not listed in the review body: $posted_body" ;;
+esac
+payload=$(printf '%s' "$posted_body" | sed -n 's/.*conductor-review-data:v1 \([A-Za-z0-9+\/=]*\) -->.*/\1/p' | base64 -d 2>/dev/null)
+assert_eq "1" "$(printf '%s' "$payload" | jq '.unverified_findings | length' 2>/dev/null)" "unverified_findings in the payload"
+assert_eq "1234abc" "$(printf '%s' "$payload" | jq -r '.unverified_findings[0].last_change' 2>/dev/null)" "last_change in the payload"
+
 case_begin "an answered Security finding goes back to blocking unless a person answered it (#3624)"
 new_case
 OLD_PRIOR="$PRIOR"

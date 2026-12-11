@@ -58,6 +58,9 @@
 #     Still open, not blocking
 #                 in nonblocking_warnings (same match as Still open): a warning that no longer
 #                 blocks under `[review] warnings_block = false` (#3722)
+#     Possibly fixed, not re-raised
+#                 in unverified_findings: review-reply-check couldn't confirm the fix and the
+#                 reviewer that raised it didn't raise it again (#3749)
 #     Fixed       a commit since the review changed the finding's own line
 #     Resolved    no longer reported; says whether a commit changed other lines of the file,
 #                 none touched it, or the lookup failed
@@ -242,8 +245,10 @@ since_review_entry() {
       then "warning"
     else ([(.answered_findings // [])[] | select(exact(.))] | first) as $a
       | ([(.decided_findings // [])[] | select(exact(.))] | first) as $d
+      | ([(.unverified_findings // [])[] | select(exact(.))] | first) as $u
       | if $a != null then "answered\t\(($a.answered_by // "") | tostring)"
         elif $d != null then "decided\t\(($d.decision // "") | tostring)"
+        elif $u != null then "unverified\t\(($u.last_change // $u.carried_from // "") | tostring)"
         else "" end
     end'); then
     # A failed lookup is not "no longer reported": say so instead of falling through to Resolved.
@@ -267,6 +272,11 @@ since_review_entry() {
       local decision="${state#decided}"
       decision="${decision#$'\t'}"
       echo "- **Decided at the plan gate:** ${f_label}${decision:+ — decision ${decision}}"
+      return 0 ;;
+    unverified*)
+      local sha="${state#unverified}"
+      sha="${sha#$'\t'}"
+      echo "- **Possibly fixed, not re-raised:** ${f_label}${sha:+ — may be fixed in ${sha}}"
       return 0 ;;
   esac
 

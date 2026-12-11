@@ -13,7 +13,7 @@ fields:
       message: string
       carried_from?:
         type: string
-        desc: "Commit of the previous review this finding is carried over from; it was neither fixed nor answered"
+        desc: "Commit of the previous review this finding is carried over from; it was neither fixed nor confirmed fixed, nor answered"
       also_raised_by?:
         type: array
         desc: "Other reviewers that raised the same problem; the finding counts once"
@@ -81,6 +81,18 @@ fields:
       labels:
         type: array
         items: string
+  unverified_findings?:
+    type: array
+    desc: "Previous-round findings review-reply-check couldn't confirm fixed (`unverified`) in a changed file, that the reviewer which raised them didn't raise again this round; not Security or critical (#3749). Shown but not blocking"
+    items:
+      reviewer: string
+      file: string
+      line: number
+      severity: enum(warning)
+      message: string
+      carried_from: string
+      last_change?: string
+      reason?: string
 
 markers:
   has_review_issues: "overall_approved == false"

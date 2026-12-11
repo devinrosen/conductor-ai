@@ -15,7 +15,7 @@ fields:
       reviewer: string
       file: string
       line: number
-      status: enum(fixed, answered, open)
+      status: enum(fixed, answered, unverified, open)
       answered_by?: string
       reply?: string
       reason: string
