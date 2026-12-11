@@ -148,7 +148,11 @@ ITEMS=$(echo "${PAYLOAD}" | jq -c '
      + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)]' 2>/dev/null || echo "[]")
 # Scratch files for capping git output by bytes without holding a whole diff in a variable.
 EVID_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prev-round.XXXXXX" 2>/dev/null || true)
-if [ -n "${EVID_DIR}" ]; then trap 'rm -rf "${EVID_DIR}"' EXIT; fi
+if [ -n "${EVID_DIR}" ]; then
+  trap 'rm -rf "${EVID_DIR}"' EXIT
+else
+  echo "WARN: could not create a scratch dir; sending only the cited file's capped diff, with no other_files or related_diff evidence" >&2
+fi
 
 # cap_file FILE CAP — read FILE's first CAP bytes into CAP_TEXT, with a "[truncated]" trailer
 # when it is longer; CAP_BYTES is the number of bytes shown, CAP_CUT whether it was cut.
@@ -264,6 +268,13 @@ while IFS= read -r item; do
           BUDGET=$((BUDGET - CAP_BYTES))
           SEEN="${SEEN}${key}${line}"$'\t'"${truncated}"$'\n'
         fi
+      fi
+      if [ "${N}" -lt "${MAX_FINDINGS}" ] && [ -z "${EVID_DIR}" ]; then
+        # No scratch dir: keep the cited file's diff, capped without a temp file.
+        full=$(git diff "${base}" "${CUR_HEAD}" -- ":(literal)${file}" 2>/dev/null || true)
+        diff="${full:0:${MAX_DIFF_CHARS}}"
+        truncated=false
+        if [ "${#full}" -gt "${MAX_DIFF_CHARS}" ]; then truncated=true; diff="${diff}"$'\n'"[truncated]"; fi
       fi
     fi
   fi
