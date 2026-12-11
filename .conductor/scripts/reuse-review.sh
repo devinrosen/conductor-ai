@@ -63,6 +63,7 @@ echo "${PAYLOAD}" | jq -c --arg id "${REVIEW_ID}" --arg sha "${HEAD_SHA:0:8}" '
       decided_findings: (.decided_findings // []),
       off_diff_findings: [],
       nonblocking_warnings: (.nonblocking_warnings // []),
+      unverified_findings: (.unverified_findings // []),
       overall_approved: $approved,
       summary: (.summary // "")
     }' | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

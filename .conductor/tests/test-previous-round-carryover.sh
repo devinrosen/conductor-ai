@@ -178,4 +178,80 @@ assert_exit 0
 assert_no_marker approved
 assert_jq '(.blocking_findings | length) == 1'
 
+# --- a fix reply-check can't see (#3749) ---
+# A: the cited file; B: grows it past the cited file's diff cap, so its diff is cut off. The
+# latest review is at A and blocked on one finding there; HEAD is B.
+repo3=$(scratch_repo)
+commit_file "$repo3" src/u.rs $'fn parse() {\n  todo!()\n}' "A"
+a3=$(git -C "$repo3" rev-parse HEAD)
+big=$(awk 'BEGIN { for (i = 0; i < 600; i++) printf "fn filler_%04d() { let _value = %d; }\n", i, i }')
+commit_file "$repo3" src/u.rs "$(printf 'fn parse() {\n  Ok(())\n}\n%s' "$big")" "B: fix plus a large test module"
+b3=$(git -C "$repo3" rev-parse HEAD)
+cd "$repo3" || die "cd failed"
+
+# uv_round REVIEWER SEVERITY STATUS — the review at A blocked on one finding by REVIEWER; run
+# fetch-previous-round at B, then aggregate with reply-check saying STATUS (none: no entry) and
+# every reviewer, the raising one included, running this round and approving.
+uv_round() {
+  local pl bd check entries
+  pl=$(jq -nc --arg r "$1" --arg sv "$2" '{v: 1, overall_approved: false, summary: "1", scope: "full", since: "",
+    reviewed_by: $r, answered_findings: [],
+    blocking_findings: [{reviewer: $r, file: "src/u.rs", line: 2, severity: $sv, message: "parse is unimplemented"}]}')
+  bd=$(printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$pl")")
+  jq -nc --arg c "$a3" --arg b "$bd" --arg bot "$BOT" \
+    '[{id: 55, user: {login: $bot, type: "Bot"}, author_association: "NONE", state: "CHANGES_REQUESTED",
+       commit_id: $c, body: $b, submitted_at: "2026-01-02T00:00:00Z", html_url: "https://example/r/55"}]' > "$stub/reviews.json"
+  run_script fetch-previous-round.sh "${ENVV[@]}"
+  assert_exit 0
+  assert_jq '.previous_blocking[0] | .file_changed == true and .diff_truncated == true and (.diff | endswith("[truncated]")) and .last_change == "'"${b3:0:7}"'"'
+  local prev3
+  prev3=$(flow_output | jq -c .)
+  entries=("$(ctx fetch-previous-round "${prev3}")" "$(ctx fetch-pr-replies "${none_replies}")")
+  if [ "$3" != none ]; then
+    check=$(jq -cn --arg st "$3" --arg r "$1" '{answered: [], previous: [{reviewer: $r, file: "src/u.rs", line: 2, status: $st,
+      reason: "the diff is truncated before the change that matters"}], summary: "s"}')
+    entries+=("$(ctx review-reply-check "${check}")")
+  fi
+  entries+=("$(ctx review-architecture "${approve}")" "$(ctx review-security "${approve}")" "$(ctx review-test-coverage "${approve}")")
+  PC=$(printf '%s\n' "${entries[@]}" | jq -cs '.')
+  run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+  assert_exit 0
+}
+
+case_begin "a truncated diff, reply-check unverified, the reviewer doesn't re-raise it: a note, not blocking"
+uv_round "Test Coverage" warning unverified
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.unverified_findings | length) == 1'
+assert_jq '.unverified_findings[0].message | ascii_downcase | contains("may be fixed in")'
+# submit-review would list it and carry it in its payload.
+grep -q 'unverified_findings: (.unverified_findings // \[\])' "$SCRIPTS/submit-review.sh" \
+  || fail "submit-review.sh no longer embeds unverified_findings in its payload"
+
+case_begin "the same with a Security finding still blocks, as not confirmed fixed"
+uv_round "Security" warning unverified
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings | length) == 1'
+assert_jq '.blocking_findings[0].message | startswith("Still open from the previous review") and (contains("neither fixed nor answered") | not) and contains("not confirmed fixed")'
+
+case_begin "the same with a critical finding still blocks, as not confirmed fixed"
+uv_round "Test Coverage" critical unverified
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings | length) == 1'
+assert_jq '.blocking_findings[0].message | startswith("Still open from the previous review") and (contains("neither fixed nor answered") | not)'
+
+case_begin "an open finding on the same change still blocks, neither fixed nor answered"
+uv_round "Test Coverage" warning open
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("neither fixed nor answered"))'
+
+case_begin "no reply-check entry on the same change still blocks, neither fixed nor answered"
+uv_round "Test Coverage" warning none
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("neither fixed nor answered"))'
+
+case_begin "unverified when the raising reviewer didn't run this round still blocks"
+uv_round "DRY Abstraction" warning unverified
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("not confirmed fixed"))'
+
 finish

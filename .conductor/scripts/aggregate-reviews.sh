@@ -41,6 +41,16 @@
 #   is carried over as blocking, marked `carried_from` with a "Still open from the previous
 #   review" note. A missing or failed reply-check leaves them open. When the previous review's
 #   data is unreadable, nothing is carried over.
+# - review-reply-check says `unverified` when the file changed but the evidence it got (a cut-off
+#   diff, a fix that moved into another file) can't confirm the fix (#3749). Such a finding moves
+#   to unverified_findings ("May be fixed in <sha>; not re-raised by <reviewer>.") and doesn't
+#   block when all of these hold: git shows the file changed (file_changed == true), the reviewer
+#   that raised it ran fresh this round with readable output (a reviewer select-reviewers
+#   carried, or one that didn't run, never looked again) and didn't raise it again, and it is
+#   neither a Security nor a critical finding. Otherwise it is carried as blocking, worded "not
+#   confirmed fixed (<reason>)" instead of "neither fixed nor answered". Unverified findings
+#   aren't carried into the next round: only blocking_findings are. A carried message's earlier
+#   "Still open from the previous review" prefix is replaced, not stacked.
 # - A finding a reviewer tagged with `decision: N` only disputes decision N the user made at
 #   the plan gate (#3484). When N is within 1..decision_count of the last fetch-plan-decisions
 #   entry, it moves to decided_findings and doesn't block, except Security findings and
@@ -65,7 +75,8 @@
 #   block. With true (or an invalid value), nonblocking_warnings is [] and nothing changes.
 #
 # Emits the review-aggregator schema fields (reviewed_by, blocking_findings,
-# answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, overall_approved, summary) and, since a
+# answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, unverified_findings,
+# overall_approved, summary) and, since a
 # script step can't derive schema markers, the markers themselves: approved,
 # has_review_issues, has_blocking_findings, has_warnings.
 set -euo pipefail
@@ -88,6 +99,7 @@ emit_error() {
     blocking_findings: [{reviewer: "Aggregator", file: "", line: 0, severity: "warning",
       message: ("The review could not be aggregated: " + $msg)}],
     answered_findings: [], decided_findings: [], off_diff_findings: [], nonblocking_warnings: [],
+    unverified_findings: [],
     overall_approved: false,
     summary: ("Review aggregation failed: " + $msg)
   }' | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
@@ -275,16 +287,41 @@ if ! result=$(jq -c --argjson warnings_block "${WARNINGS_BLOCK}" "$(reviewers_jq
                 and ((.line - $f.line) | if . < 0 then -. else . end) <= merge_window) then "covered"
          elif ($s.status // "") == "fixed" and $p.file_changed == true then "fixed"
          elif $says_answered and can_answer($who; $f.file; $f.severity; $f.reviewer) then "answered"
+         # Unverified (#3749): set aside only when the file changed and the raising reviewer looked
+         # again this round and stayed silent; never for Security or critical findings.
+         elif ($s.status // "") == "unverified" then
+           (if $p.file_changed == true and $f.reviewer != "Security" and $f.severity != "critical"
+               and any($fresh[]; .name == $f.reviewer and .out != null)
+            then "unverified" else "unconfirmed" end)
          else "open" end) as $state
       | $f + {state: $state,
               carried_from: (($p.carried_from // "") | tostring | if . == "" then $prev_sha else . end),
               answered_by: $who, reply: (($s.reply // $ans.reply // "") | tostring),
-              answered_by_person: person_answer($who; $f.file)}
+              answered_by_person: person_answer($who; $f.file),
+              reason: (($s.reason // "") | tostring), last_change: (($p.last_change // "") | tostring)}
     ] as $prev_classified
-  | [ $prev_classified[] | select(.state == "open") | del(.state, .answered_by, .reply, .answered_by_person)
-      | . + {message: (if (.message | startswith("Still open from the previous review")) then .message
-                       else "Still open from the previous review (\(.carried_from)): neither fixed nor answered. " + .message end)} ] as $open
-  | [ $prev_classified[] | select(.state == "answered") | del(.state) ] as $prev_answered
+  # The earlier prefix of a carried message is replaced, so rounds do not stack them. The reason is
+  # model output about PR content: display text only, on one line, capped, without parentheses
+  # (so the prefix stays strippable).
+  | def strip_carry:
+      sub("^Still open from the previous review \\([^)]*\\): (neither fixed nor answered|not confirmed fixed( \\([^()]*\\))?)\\. "; "");
+    def one_line_reason:
+      gsub("\\s+"; " ") | gsub("\\("; "[") | gsub("\\)"; "]") | sub("^ +"; "") | sub(" +$"; "")
+      | if length > 200 then .[0:200] + "…" else . end;
+  [ $prev_classified[] | select(.state == "open" or .state == "unconfirmed")
+      | . as $c
+      | ($c.reason | one_line_reason) as $why
+      | del(.state, .answered_by, .reply, .answered_by_person, .reason, .last_change)
+      | . + {message: ("Still open from the previous review (\(.carried_from)): "
+                       + (if $c.state == "open" then "neither fixed nor answered"
+                          else "not confirmed fixed" + (if $why != "" then " (\($why))" else "" end) end)
+                       + ". " + (.message | strip_carry))} ] as $open
+  | [ $prev_classified[] | select(.state == "answered") | del(.state, .reason, .last_change) ] as $prev_answered
+  | [ $prev_classified[] | select(.state == "unverified")
+      | {reviewer, file, line, severity, carried_from, reason: (.reason | one_line_reason)}
+        + (if .last_change != "" then {last_change} else {} end)
+        + {message: ("May be fixed in \(if .last_change != "" then .last_change else .carried_from end); not re-raised by \(.reviewer). "
+                     + (.message | strip_carry))} ] as $unverified
   | ([ $marked[] | select(.answered | not) | del(.answered) ] + $open | merge_findings) as $blocking_merged
   # [review] warnings_block = false (#3722): warnings stop blocking, after the merge, so a group
   # with a critical member is critical and blocks. Synthetic findings (_always_block) still block.
@@ -321,6 +358,7 @@ if ! result=$(jq -c --argjson warnings_block "${WARNINGS_BLOCK}" "$(reviewers_jq
       decided_findings: $decided,
       off_diff_findings: $off_diff,
       nonblocking_warnings: $nonblocking,
+      unverified_findings: $unverified,
       overall_approved: $approved,
       summary: ((
         if ($revs | length) == 0 then "No reviewer output found."
@@ -331,11 +369,13 @@ if ! result=$(jq -c --argjson warnings_block "${WARNINGS_BLOCK}" "$(reviewers_jq
           + (if ($answered | length) > 0 then " \($answered | length) finding(s) were already answered on the PR." else "" end)
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
           + (if $prev_settled > 0 then " \($prev_settled) finding(s) from the previous review were fixed or answered." else "" end)
+          + (if ($unverified | length) > 0 then " \($unverified | length) finding(s) from the previous review may be fixed (not re-raised, not confirmed)." else "" end)
         else "\($blocking | length) blocking finding(s) from \([ $blocking[] | .reviewer, (.also_raised_by // [])[] ] | unique | join(", "))."
           + (if ($answered | length) > 0 then " \($answered | length) already answered." else "" end)
           + (if ($decided | length) > 0 then " \($decided | length) finding(s) dispute a decision the user made; not blocking." else "" end)
           + (if ($open | length) > 0 then " \($open | length) finding(s) from the previous review are still open." else "" end)
           + (if ($nonblocking | length) > 0 then " \($nonblocking | length) warning(s) not blocking." else "" end)
+          + (if ($unverified | length) > 0 then " \($unverified | length) finding(s) from the previous review may be fixed (not re-raised, not confirmed)." else "" end)
         end)
         + (if ($carried | length) > 0
            then " \($carried | length) reviewer(s) carried from the previous review (\(($sel.carried_head // "") | tostring | .[0:8]))."

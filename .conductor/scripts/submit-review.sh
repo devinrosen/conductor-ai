@@ -297,6 +297,8 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
   echo "${PRIOR_OUTPUT}" | jq '.off_diff_duplicates // []'
   echo "nonblocking_warnings:"
   echo "${PRIOR_OUTPUT}" | jq '.nonblocking_warnings // []'
+  echo "unverified_findings:"
+  echo "${PRIOR_OUTPUT}" | jq '.unverified_findings // []'
   echo "skipped_reviewers: ${SHOW_SKIPPED_REVIEWERS} (${REVIEW_SKIPPED_COUNT} of ${REVIEW_REVIEWER_TOTAL} skipped, incomplete: ${REVIEW_INCOMPLETE})"
   printf '%s' "${REVIEW_SKIPPED_SECTION}"
   echo "since_last_review: ${SHOW_SINCE_LAST_REVIEW}"
@@ -770,6 +772,19 @@ if [ "$(echo "${PRIOR_OUTPUT}" | jq '.answered_findings // [] | length')" -gt 0 
 ${ANSWERED_SECTION}"
 fi
 
+# Previous-round findings review-reply-check couldn't confirm fixed, in a file that changed, that
+# the reviewer which raised them didn't raise again this round (#3749). The aggregator never
+# puts a Security or critical finding here.
+if [ "$(echo "${PRIOR_OUTPUT}" | jq '.unverified_findings // [] | length')" -gt 0 ]; then
+  UNVERIFIED_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r '
+    "\n### Possibly fixed, not re-raised (\(.unverified_findings | length), not blocking)\n",
+    ((.unverified_findings)[] | "- **\(.severity)** `\(.file):\(.line)` (\(.reviewer)) — \(.message)"
+      + (if ((.reason // "") | tostring) != "" then "\n  - Reply check: \(.reason)" else "" end))
+  ')
+  REVIEW_BODY="${REVIEW_BODY}
+${UNVERIFIED_SECTION}"
+fi
+
 # Findings that only dispute a decision the user made at the plan gate (#3484). No Security
 # re-promotion as for answered findings: a gate decision is the user's, a PR reply is untrusted.
 if [ "$(echo "${PRIOR_OUTPUT}" | jq '.decided_findings // [] | length')" -gt 0 ]; then
@@ -848,7 +863,8 @@ if REVIEW_PAYLOAD=$(echo "${PRIOR_OUTPUT}" | jq -r \
    blocking_findings: (.blocking_findings // []),
    answered_findings: (.answered_findings // []),
    decided_findings: (.decided_findings // []),
-   nonblocking_warnings: (.nonblocking_warnings // [])}
+   nonblocking_warnings: (.nonblocking_warnings // []),
+   unverified_findings: (.unverified_findings // [])}
   | tojson | @base64' 2>/dev/null) && [ -n "${REVIEW_PAYLOAD}" ]; then
   PAYLOAD_LINE="<!-- conductor-review-data:v1 ${REVIEW_PAYLOAD} -->"
   if [ $(( ${#REVIEW_BODY} + ${#PAYLOAD_LINE} )) -gt 60000 ]; then
