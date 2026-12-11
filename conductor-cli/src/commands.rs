@@ -1220,4 +1220,33 @@ pub enum PipelineCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Parse and validate a repo's .conductor/verify.toml, the settings of the pipeline's
+    /// verify, lint, smoke and detect scripts, and print them (#3705).
+    ///
+    /// `--format sh` prints the `VC_*` shell assignments that `vc_load` in
+    /// lib-verify-config.sh evals; `--format json` prints the same settings as JSON. A
+    /// missing file prints the defaults. Reads no database and no conductor config.
+    ///
+    /// Exit status: 0, or 1 on a config error, printed on stderr as `<file>:<line>: <message>`
+    /// (`<file>: <message>` for a rule about the whole file).
+    VerifyConfig {
+        /// Directory whose .conductor/verify.toml to read (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// The config file to read instead, named as given in the output and errors
+        #[arg(long, value_name = "PATH", conflicts_with = "repo")]
+        file: Option<std::path::PathBuf>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = VerifyConfigFormat::Sh)]
+        format: VerifyConfigFormat,
+    },
+}
+
+/// The output of `pipeline verify-config`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum VerifyConfigFormat {
+    /// `VC_*` shell assignments, single-quoted, for `eval`
+    Sh,
+    /// The settings as JSON
+    Json,
 }

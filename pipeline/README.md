@@ -193,6 +193,12 @@ and a repo script under test loads base libraries with the `lib_path` bootstrap 
 `--repo` needs a base of 0.26.0 or later; the action itself fetches any released base. Add `.conductor/pipeline.toml` to the
 CI path filter, so a pin change re-runs the tests.
 
+A repo test that runs a base script reading `.conductor/verify.toml` (verify, analyze-lint, fmt-fix and the
+others, through `vc_load`) needs conductor 0.29.0 or later, because the file is parsed by `conductor pipeline
+verify-config` (#3705): `run.sh --repo` takes `VERIFY_CONFIG_CONDUCTOR` when it is set, else the `conductor` on
+`PATH`. The action doesn't install conductor, so such a repo's CI installs one first. Tests without a `verify.toml`
+need none.
+
 ## Layered resolution
 
 A run in a repo that pins a base looks each workflow (including `call workflow` children),
@@ -983,12 +989,33 @@ can change how validate and the smokes run: `detect-workflow-changes.sh` reports
 runs `conductor workflow validate`. Neither change runs smokes; those follow changed `.wf` and
 `.wft` files.
 
-The file is a strict TOML subset parsed in awk, because the scripts run on macOS's bash 3.2
-with no TOML tool: comments, `key = "string"` (or `'literal'`), `key = ["a", "b"]` on one line
-or across lines (one or more strings per line, with `#` comments and a trailing comma allowed,
-#3670), and the five tables above, with bare or quoted keys. A nested array, an unclosed array
-(named at the line it opens on), an inline table, a dotted key, an unquoted value, a duplicate or unknown key or table is an error naming the file
-and line; it is never ignored. A config error fails verify (a `verify config` check), makes
+The file is TOML, parsed and validated by `conductor pipeline verify-config` (#3705), which
+`vc_load` in `lib-verify-config.sh` runs and whose `--format sh` output (the `VC_*` shell
+assignments, single-quoted) it evals; `--format json` prints the same settings for other
+callers, and `--file` or `--repo DIR` picks the file. It replaced an awk parser of a TOML
+subset, so dotted keys, multi-line strings where a string fits and the rest of TOML now parse,
+and the values the scripts see are unchanged. An unknown key or table, a value of the wrong
+type, an array element that isn't a string, a value holding a tab or newline, a TOML syntax
+error (an unclosed array, a duplicate key or table, an unquoted value) or a broken rule (an
+element `--` in `clippy_args`, a `[smoke_inputs]` entry that isn't `k=v`, a `[path_crates]`
+crate that `crates` leaves out, `[commands]` with a cargo-only key, the `[review]` mode
+combinations, an incomplete `[prebuild]`) is an error naming the file and line; it is never
+ignored. Without the file `vc_load` runs nothing.
+
+`vc_load` runs the subcommand with `VERIFY_CONFIG_CONDUCTOR` (word-split) when it is set, else
+with `conductor`, which in a workflow script step is the running binary. It never runs the
+file's own `conductor` key to parse the file (a PR can edit that file, and the detect scripts
+load it during review); that key only sets `VC_CONDUCTOR`. It needs conductor 0.29.0 or
+later: with an older one `vc_load` first tries `VERIFY_CONFIG_CONDUCTOR_FALLBACK` (a space-separated list of conductor binaries, default `$CARGO_TARGET_DIR/debug/conductor` then `target/debug/conductor`, a cargo build of the checkout; empty disables it), then fails with a message that says so (`` … has no `pipeline
+verify-config` (conductor older than 0.29.0) … ``), never with empty values, and a command that
+can't run fails the same way. The base sets `min_conductor` from 0.29.0 on. The fixture tests
+stub `conductor` and `cargo`, so `.conductor/tests/run.sh` resolves a real binary once (the
+caller's `VERIFY_CONFIG_CONDUCTOR`, else in conductor-ai `cargo build --bin conductor`, else the
+installed `conductor`) and exports it as `VERIFY_CONFIG_CONDUCTOR`; a repo whose own fixture
+tests load a `verify.toml` needs conductor 0.29.0 or later on its CI's `PATH`
+([below](#running-the-repos-fixture-tests-in-ci)).
+
+A config error fails verify (a `verify config` check), makes
 analyze-lint emit `has_lint_errors`, fails fmt-fix (it exits 0 under `FMT_FIX_ALLOW_FAILURE`,
 leaving verify to report it), makes validate-workflows report one blocking finding,
 fails smoke-workflows, makes detect-workflow-changes report a workflow change so
