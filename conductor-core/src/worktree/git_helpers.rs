@@ -4,6 +4,7 @@ use std::process::Command;
 use crate::error::{ConductorError, Result, SubprocessFailure};
 use crate::git::{check_gh_output, check_output, git_in};
 use crate::github::MergedPr;
+use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
 /// Structured result of a pre-creation health check on the base branch.
 #[derive(Debug, Clone)]
@@ -704,10 +705,12 @@ pub(crate) fn live_run_in_worktree(
     use rusqlite::OptionalExtension;
     let wf: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT id, workflow_name, status FROM workflow_runs
-             WHERE worktree_id = :id AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped')
+            &format!(
+                "SELECT id, workflow_name, status FROM workflow_runs
+             WHERE worktree_id = :id AND status NOT IN ({TERMINAL_RUN_STATUSES_SQL})
              ORDER BY (parent_workflow_run_id IS NULL) DESC, started_at DESC
-             LIMIT 1",
+             LIMIT 1"
+            ),
             rusqlite::named_params! { ":id": worktree_id },
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
