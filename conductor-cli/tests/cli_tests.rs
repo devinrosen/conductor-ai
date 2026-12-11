@@ -3066,7 +3066,11 @@ fn workflow_run_refuses_a_base_needing_a_newer_conductor() {
 #[test]
 fn workflow_validate_refuses_a_base_needing_a_newer_conductor() {
     let dir = pin_only_repo_needing_a_newer_conductor("8.1.2");
-    for extra in [&["base-only"][..], &["base-only", "--dry-run"][..], &["--all"][..]] {
+    for extra in [
+        &["base-only"][..],
+        &["base-only", "--dry-run"][..],
+        &["--all"][..],
+    ] {
         conductor_cmd(dir.path())
             .args(smoke_args(&dir, extra))
             .assert()

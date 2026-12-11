@@ -25,7 +25,8 @@ use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 
 use super::base::{
     base_cache_root, base_dir_override, cached_base, check_local_base, check_min_conductor,
-    default_release_url, fetch_base, http_download, local_base, Downloader, FetchedBase, BASE_DIR_ENV,
+    default_release_url, fetch_base, http_download, local_base, Downloader, FetchedBase,
+    BASE_DIR_ENV,
 };
 use super::pin::{compare_versions, read_pin};
 use super::read_repo_tree;
@@ -1080,7 +1081,12 @@ mod tests {
     #[test]
     fn a_base_needing_a_newer_conductor_refuses_the_run() {
         let cache = tempfile::tempdir().unwrap();
-        install_fixture_base_requiring(cache.path(), "9.9.9", "999.0.0", &[("workflows/a.wf", "a")]);
+        install_fixture_base_requiring(
+            cache.path(),
+            "9.9.9",
+            "999.0.0",
+            &[("workflows/a.wf", "a")],
+        );
         let wt = repo(Some("9.9.9"), &[]);
         let err = RunPipeline::resolve_in(
             wt.path(),

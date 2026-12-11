@@ -738,9 +738,10 @@ pub(crate) mod tests {
 
     #[test]
     fn invalid_min_conductor_is_a_manifest_error() {
-        let err = parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\nmin_conductor = \"1.2\"\n")
-            .unwrap_err()
-            .to_string();
+        let err =
+            parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\nmin_conductor = \"1.2\"\n")
+                .unwrap_err()
+                .to_string();
         assert!(err.contains("min_conductor"), "{err}");
         assert!(err.contains(MANIFEST_PATH), "{err}");
         let dir = unpacked_base_requiring("0.29.0", Some("latest"), &[("workflows/x.wf", "a")]);
@@ -750,8 +751,9 @@ pub(crate) mod tests {
 
     #[test]
     fn manifest_reads_min_conductor() {
-        let m = parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\nmin_conductor = \"0.28.1\"\n")
-            .unwrap();
+        let m =
+            parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\nmin_conductor = \"0.28.1\"\n")
+                .unwrap();
         assert_eq!(m.min_conductor.as_deref(), Some("0.28.1"));
         let m = parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\n").unwrap();
         assert_eq!(m.min_conductor, None);
