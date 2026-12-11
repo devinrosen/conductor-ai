@@ -357,6 +357,34 @@ fn workflow_validate_unknown_gate_type_fails() {
         .stdout(predicate::str::contains("bogus_gate"));
 }
 
+/// From runkon 0.14.0-alpha a block key the engine doesn't read is a parse error, so a
+/// typo or a key from a newer engine fails validation instead of being dropped (#3744).
+#[test]
+fn workflow_validate_unknown_block_key_fails_naming_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let wf_dir = dir.path().join(".conductor").join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(
+        wf_dir.join("gated.wf"),
+        "workflow gated {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  gate human_approval {\n    prompt = \"ok?\"\n    on_rejekt = continue\n  }\n}\n",
+    )
+    .unwrap();
+    conductor_cmd(dir.path())
+        .args([
+            "workflow",
+            "validate",
+            "--all",
+            "--path",
+            dir.path().to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "unknown option `on_rejekt` on a human_approval gate",
+        ))
+        .stdout(predicate::str::contains("on_reject"));
+}
+
 /// An optional hook that no layer fills passes validation and is listed as info (#3544).
 #[test]
 fn workflow_validate_lists_an_unfilled_hook_as_info() {

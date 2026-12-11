@@ -65,6 +65,7 @@ reference, the file stem).
 - Conditions, `prior_contexts`, `foreach` options and resume all key on the name. See [if / unless](#if--unless) and [Resume](#resume).
 - Give every step in a workflow a unique name. A repeated name inside one iteration is ambiguous for conditions (`if fmt-fix.changed` reads only the latest) and ties resume to occurrence order.
 - The exception is a deliberate same-name retry: re-running `verify` under `if verify.has_failures` so that a later condition reads the retry's result.
+- **Every key in a block must be one the construct reads** (runkon 0.14.0-alpha, #3744). An unknown key in `meta`, `call`, `call workflow`, `script`, a gate, `parallel` or one of its calls, `foreach`, `while` or `do … while` is a parse error naming the key, the construct and the keys it allows, for example ``unknown option `on_rejekt` on a human_approval gate (allowed: prompt, …)``. Before 0.14.0 such a key was silently dropped, which is how a build on runkon 0.12 ignored `on_reject = continue` (#3742). Quality gates and the other gates accept different keys.
 
 ## call
 
