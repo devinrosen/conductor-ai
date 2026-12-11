@@ -2980,7 +2980,7 @@ fn pipeline_verify_config_prints_shell_and_json() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    let sh = String::from_utf8(out.stdout).unwrap();
+    let sh = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(
         sh.starts_with("VC_CONDUCTOR=('my-conductor' '--x')\n"),
         "{sh}"
