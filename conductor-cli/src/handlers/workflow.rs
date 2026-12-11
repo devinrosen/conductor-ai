@@ -724,10 +724,11 @@ fn print_model_override_warnings(
 /// parsing, before any thread starts. A no-op for every other command.
 pub fn apply_base_dir_flag(command: &crate::commands::Commands) -> Result<()> {
     let crate::commands::Commands::Workflow {
-        command: WorkflowCommands::Validate {
-            base_dir: Some(dir),
-            ..
-        },
+        command:
+            WorkflowCommands::Validate {
+                base_dir: Some(dir),
+                ..
+            },
     } = command
     else {
         return Ok(());

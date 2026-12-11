@@ -421,7 +421,11 @@ pub fn render_smoke_text(r: &SmokeReport) -> String {
             out.push_str(&format!("  warning: {w}\n"));
         }
     }
-    let smoked = r.repos.iter().filter(|x| x.skipped_reason.is_none()).count();
+    let smoked = r
+        .repos
+        .iter()
+        .filter(|x| x.skipped_reason.is_none())
+        .count();
     let failed = r.repos.iter().filter(|x| x.failed()).count();
     out.push_str(&format!(
         "\n{smoked} repo(s) smoked, {failed} failed, {} skipped\n",
@@ -1316,14 +1320,20 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("aperture (pins 0.27.6): FAILED"), "{text}");
-        assert!(text.contains("  validate --all: passed (5 workflow(s) passed)"), "{text}");
+        assert!(
+            text.contains("  validate --all: passed (5 workflow(s) passed)"),
+            "{text}"
+        );
         assert!(text.contains("  smoke review-pr: FAIL, boom"), "{text}");
         assert!(text.contains("  smoke ticket-to-pr: skip"), "{text}");
         assert!(
             text.contains("notes: skipped (no pipeline base pinned on main)"),
             "{text}"
         );
-        assert!(text.contains("1 repo(s) smoked, 1 failed, 1 skipped"), "{text}");
+        assert!(
+            text.contains("1 repo(s) smoked, 1 failed, 1 skipped"),
+            "{text}"
+        );
     }
 
     #[test]

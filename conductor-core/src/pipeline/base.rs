@@ -329,7 +329,11 @@ pub fn local_tree_sha256(dir: &Path) -> Result<String> {
         hasher.update([0u8]);
         hasher.update(data);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// An unpacked, unreleased base at `dir` (a `package-base.sh` tarball extracted there), read

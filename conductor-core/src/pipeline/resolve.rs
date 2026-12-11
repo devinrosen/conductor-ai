@@ -725,7 +725,10 @@ fn cached_fallback_roots_with(
     if let Some(dir) = override_dir {
         return match check_local_base(dir) {
             Ok(_) => FallbackRoots::new([dir.to_path_buf()]).unwrap_or_else(|e| {
-                tracing::warn!("unreleased pipeline base at {} unusable: {e}", dir.display());
+                tracing::warn!(
+                    "unreleased pipeline base at {} unusable: {e}",
+                    dir.display()
+                );
                 FallbackRoots::default()
             }),
             Err(e) => {
@@ -1198,10 +1201,13 @@ mod tests {
         .is_empty());
         // A broken override lists nothing rather than the cached release.
         let bad = tempfile::tempdir().unwrap();
-        assert!(
-            cached_fallback_roots_with(Some(bad.path()), cache.path(), pinned.path(), pinned.path())
-                .is_empty()
-        );
+        assert!(cached_fallback_roots_with(
+            Some(bad.path()),
+            cache.path(),
+            pinned.path(),
+            pinned.path()
+        )
+        .is_empty());
     }
 
     #[test]

@@ -156,11 +156,8 @@ fn run(cli: Cli) -> Result<()> {
             handlers::workflow::handle_workflow(command, &conductor.conn, &conductor.config)?
         }
         Commands::Pipeline { command } => {
-            let code = handlers::pipeline::handle_db_command(
-                command,
-                &conductor.conn,
-                &conductor.config,
-            )?;
+            let code =
+                handlers::pipeline::handle_db_command(command, &conductor.conn, &conductor.config)?;
             if code != 0 {
                 use std::io::Write;
                 let _ = std::io::stdout().flush();
