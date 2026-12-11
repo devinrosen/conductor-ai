@@ -229,9 +229,11 @@ pub fn hook_context(entries: &[Value], inputs: &HookInputs) -> Result<HookContex
     let hook_pr_created = match push {
         None => "",
         Some((_, e)) => {
-            // A markers value that isn't an array or a string reads as "no marker", as the
-            // jq it replaced did.
-            if has_marker(&e.markers, "pr_created").unwrap_or(false) {
+            // Only an array of markers counts: a string (or any other type) reads as "no
+            // marker", as the jq it replaced did (golden case 18).
+            if matches!(e.markers, Value::Array(_))
+                && has_marker(&e.markers, "pr_created").unwrap_or(false)
+            {
                 "true"
             } else {
                 "false"

@@ -403,7 +403,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
                     reviewer: c.f.reviewer.clone(),
                     file: c.f.file.clone(),
                     line: c.f.line.clone(),
-                    severity: c.f.severity.clone(),
+                    severity: c.f.severity,
                     carried_from: c.carried_from.clone(),
                     reason: one_line_reason(&c.reason),
                     last_change: (!c.last_change.is_empty()).then(|| c.last_change.clone()),
