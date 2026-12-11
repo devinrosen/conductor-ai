@@ -667,6 +667,17 @@ a name derived from its step name (`review-db-migrations` is "DB Migrations", wo
 letters or fewer upper-cased) and the `enhancement` label for its off-diff findings. Never
 name a step that isn't a reviewer `review-*` in `review-pr` or a reviewer hook.
 
+**Where the aggregate is decided (#3707).** `aggregate-reviews.sh` is a wrapper: it reads
+`[review] warnings_block`, runs `conductor pipeline review-state --warnings-block <bool> --format
+json` (conductor-core's `pipeline::review_state`, which reads `PRIOR_CONTEXTS` from the
+environment, or `--input FILE|-`) and passes its one line of JSON through as the step's
+FLOW_OUTPUT, with the same fields and exit status as before. The command exits 1 with a
+fail-closed aggregate when the prior contexts aren't a JSON array or hold no reviewer output. It
+needs conductor 0.29.0 or later: with an older one (or none) the script fails the review closed,
+naming `./install-cli.sh`. The reviewer table lives in `lib-reviewers.sh` and in that module; a
+Rust test keeps them equal. A repo can still override `aggregate-reviews.sh`, as long as it emits
+the same fields.
+
 **Disputed-only re-review (#3720).** After a pushback-only cycle (triage pushed back on every
 remaining finding, nothing to address), `iterate-pr` and `quick-fix-pr` re-run `review-pr` so the
 aggregator sees the replies. Their `disputed-reviewers` step passes it `only_reviewers`: the step
@@ -789,6 +800,11 @@ HEAD, and the call passes the same fixed set of values as inputs:
   `hook_*` fields, and the calling workflow to pass them: the base calls pass only the eleven above. A repo that overrides `hook-context.sh` must export
   every key the base calls pass (now including `hook_pr_created`), or the hook gets the literal
   `{{hook_*}}` text.
+- `hook-context.sh` resolves the PR (gh) and HEAD (git) and gets the rest from `conductor
+  pipeline hook-context --pr-number … --pr-url … --head-sha … --format json` (conductor-core's
+  `pipeline::hook_context`, conductor 0.29.0 or later, #3707), which reads `PRIOR_CONTEXTS` from
+  the environment and always exits 0. When the command can't run (an older conductor), every
+  value is empty and stderr says why, so the hook still runs on its defaults.
 - Dry-run smokes skip script steps, so in a smoke `hook-context` exports nothing and a filled
   hook receives the literal `{{hook_*}}` text. That is harmless, since the smoke also skips the
   hook's scripts and stops at its first agent step, but don't expect clean values in a smoke.

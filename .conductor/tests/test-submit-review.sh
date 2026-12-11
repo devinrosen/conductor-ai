@@ -355,10 +355,12 @@ done
 case_begin "every label aggregate-reviews can produce is in the submit-review allowlist (#3539)"
 allow=$(sed -n 's/^OFF_DIFF_LABEL_ALLOWLIST="\(.*\)"$/\1/p' "$SCRIPTS/submit-review.sh")
 [ -n "$allow" ] || fail "OFF_DIFF_LABEL_ALLOWLIST not found in submit-review.sh"
-produced=$( { grep -o 'labels: \[[^]]*\]' "$SCRIPTS/aggregate-reviews.sh" | grep -o '"[a-z-]*"' | tr -d '"'; echo bug; } | sort -u)
-[ -n "$produced" ] || fail "no labels found in aggregate-reviews.sh"
+# The reviewer table is in lib-reviewers.sh and, for the aggregate, conductor-core's
+# pipeline::review_state::reviewers (#3707), which a Rust test keeps equal to it.
+produced=$( { grep -o 'labels: \[[^]]*\]' "$SCRIPTS/lib-reviewers.sh" | grep -o '"[a-z-]*"' | tr -d '"'; echo bug; echo enhancement; } | sort -u)
+[ "$(printf '%s\n' "$produced" | wc -l | tr -d ' ')" -gt 2 ] || fail "no labels found in lib-reviewers.sh"
 for l in $produced; do
-  case " $allow " in *" $l "*) ;; *) fail "label $l from aggregate-reviews.sh is not in the allowlist [$allow]" ;; esac
+  case " $allow " in *" $l "*) ;; *) fail "label $l from the reviewer table is not in the allowlist [$allow]" ;; esac
 done
 
 # --- pin change section (#3596) ---

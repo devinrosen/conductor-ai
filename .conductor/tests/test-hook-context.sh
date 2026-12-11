@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 # hook-context.sh (#3620): the caller values a non-review hook receives. Every hook_*
 # field is always present as a string, "" when unknown, and gh never fails the step.
+#
+# Since #3707 the values come from `conductor pipeline hook-context` (conductor-core's
+# pipeline::hook_context), tested in Rust, including every case this file had before, byte for
+# byte against the jq output they recorded
+# (conductor-core/src/pipeline/hook_context/testdata/hook_context_golden.jsonl). What stays
+# here is the wrapper: the PR number and URL (gh) and head SHA (git) it resolves, one #3681
+# case end to end, and the all-empty fallback when the command can't run. run.sh exports a
+# real conductor as VERIFY_CONFIG_CONDUCTOR.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
+
+[ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
+  || die "VERIFY_CONFIG_CONDUCTOR is not set: run this file through run.sh, or set it to a conductor 0.29.0 or later"
 
 URL="https://github.com/o/r/pull/7"
 
@@ -84,29 +95,6 @@ assert_jq ".hook_pr_url == \"$URL\""
 assert_jq ".hook_head_sha == \"$HEAD_SHA\""
 [ ! -s "$stub/calls" ] || fail "gh was called: $(cat "$stub/calls")"
 
-case_begin "a verify fix loop counts only entries with structured output"
-new_stub
-CTX=$(contexts "$(entry verify "$VERIFY_FAIL")" "$(entry fix-verify)" "$(entry verify "$VERIFY_PASS")" "$(entry verify)")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_verify_runs == "2" and .hook_verify_result == "passed" and .hook_verify_failures == "0"'
-assert_jq '.hook_review_verdict == "" and .hook_review_rounds == ""'
-
-case_begin "a failing verify reports its failure count"
-new_stub
-CTX=$(contexts "$(entry verify "$VERIFY_FAIL")")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_verify_result == "failed" and .hook_verify_failures == "3" and .hook_verify_runs == "1"'
-
-case_begin "changes requested after an earlier approved round"
-new_stub
-CTX=$(contexts "$(entry review-aggregator "$AGG_OK")" "$(entry review-aggregator "$AGG_CR")")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_review_verdict == "changes_requested" and .hook_review_blocking == "2" and .hook_review_rounds == "2"'
-assert_jq '.hook_review_summary == "Two blocking findings."'
-
 case_begin "no verify and no review: every field present and empty"
 new_stub
 run_hc 'PRIOR_CONTEXTS=[]' PR_NUMBER=7 "PR_URL=$URL"
@@ -151,63 +139,6 @@ assert_exit 0
 assert_all_strings
 assert_jq '.hook_verify_result == "" and .hook_review_verdict == ""'
 
-case_begin "structured_output given as an object is parsed too"
-new_stub
-CTX=$(jq -nc --argjson v "$VERIFY_FAIL" --argjson r "$AGG_CR" \
-  '[{step:"verify", structured_output:$v}, {step:"review-aggregator", structured_output:$r}]')
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_verify_result == "failed" and .hook_review_verdict == "changes_requested"'
-
-case_begin "push-and-pr with the pr_created marker: pr_created is true"
-new_stub
-CTX=$(contexts "$(entry push-and-pr "" '["pr_created"]')")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_all_strings
-assert_jq '.hook_pr_created == "true"'
-assert_context_contains "(created)"
-
-case_begin "push-and-pr without the marker (PR already open): pr_created is false"
-new_stub
-CTX=$(contexts "$(entry push-and-pr)")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_pr_created == "false"'
-
-case_begin "push-and-pr with no_changes: pr_created is false"
-new_stub
-CTX=$(contexts "$(entry push-and-pr "" '["no_changes"]')")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_pr_created == "false"'
-
-case_begin "no push-and-pr step: pr_created is empty"
-new_stub
-CTX=$(contexts "$(entry verify "$VERIFY_PASS")" "$(entry other "" '["pr_created"]')")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_pr_created == ""'
-
-case_begin "two push-and-pr entries: the last one wins"
-new_stub
-CTX=$(contexts "$(entry push-and-pr "" '["pr_created"]')" "$(entry push-and-pr)")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_pr_created == "false"'
-CTX=$(contexts "$(entry push-and-pr)" "$(entry push-and-pr "" '["pr_created"]')")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_pr_created == "true"'
-
-case_begin "push-and-pr with non-array markers: pr_created is false"
-new_stub
-CTX=$(jq -nc '[{step:"push-and-pr", markers:"pr_created"}]')
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_all_strings
-assert_jq '.hook_pr_created == "false"'
-
 # hc_entry VERDICT ROUNDS BLOCKING SUMMARY — a hook-context entry as the engine stores it
 # (structured_output a JSON string with the hook_review_* keys, among others).
 hc_entry() {
@@ -235,68 +166,32 @@ assert_jq '.hook_review_summary == "Looks good."'
 assert_jq '.hook_verify_result == "passed" and .hook_verify_runs == "1" and .hook_pr_created == "true"'
 assert_context_contains "review approved"
 
-case_begin "two iterate-pr calls (auto_merge): rounds add up, the later verdict wins"
-new_stub
-CTX=$(contexts "$(hc_entry approved 2 0 "First.")" "$(entry iterate-pr)" \
-  "$(hc_entry changes_requested 1 3 "Second.")" "$(entry iterate-pr)")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_review_verdict == "changes_requested" and .hook_review_rounds == "3" and .hook_review_blocking == "3"'
-assert_jq '.hook_review_summary == "Second."'
+EMPTY_KEYS='([.hook_pr_number,.hook_pr_url,.hook_head_sha,.hook_verify_result,.hook_verify_failures,.hook_verify_runs,.hook_review_verdict,.hook_review_rounds,.hook_review_blocking,.hook_review_summary,.hook_pr_created] | length == 11 and all(. == ""))'
 
-case_begin "an iterate-pr whose final hook-context has no review leaves the review fields empty"
+case_begin "a conductor without pipeline hook-context: exit 0, all eleven hook_* keys empty, and a stderr message"
 new_stub
-CTX=$(contexts "$(hc_entry approved 1 0 "Earlier, in the loop.")" "$(hc_entry "" "" "" "")" "$(entry iterate-pr)")
+printf '#!/usr/bin/env bash\necho "error: unrecognized subcommand '"'"'hook-context'"'"'" >&2\nexit 2\n' > "$stub/old-conductor"
+chmod +x "$stub/old-conductor"
+run_hc 'PRIOR_CONTEXTS=[]' PR_NUMBER=7 "PR_URL=$URL" VERIFY_CONFIG_CONDUCTOR="$stub/old-conductor"
+assert_exit 0
+assert_stderr_contains "has no \`pipeline hook-context\`"
+assert_all_strings
+assert_jq "$EMPTY_KEYS"
+assert_context_contains "unavailable"
+
+case_begin "no conductor at all: exit 0 with empty values"
+new_stub
+run_hc 'PRIOR_CONTEXTS=[]' PR_NUMBER=7 "PR_URL=$URL" VERIFY_CONFIG_CONDUCTOR=/nonexistent/conductor
+assert_exit 0
+assert_stderr_contains "passing empty hook values"
+assert_jq "$EMPTY_KEYS"
+
+case_begin "an unreadable value: exit 0 with empty values"
+new_stub
+CTX=$(jq -nc '[{step:"verify", structured_output:{passed:true, checks:"all"}}]')
 run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
 assert_exit 0
 assert_all_strings
-assert_jq '[.hook_review_verdict, .hook_review_rounds, .hook_review_blocking, .hook_review_summary] | all(. == "")'
-assert_context_contains "review none"
-
-case_begin "a direct review after a nested one wins; rounds add both"
-new_stub
-CTX=$(contexts "$(hc_entry approved 2 0 "Nested.")" "$(entry iterate-pr)" "$(entry review-aggregator "$AGG_CR")")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_review_verdict == "changes_requested" and .hook_review_rounds == "3" and .hook_review_blocking == "2"'
-assert_jq '.hook_review_summary == "Two blocking findings."'
-
-case_begin "a nested review after a direct one wins; rounds add both"
-new_stub
-CTX=$(contexts "$(entry review-aggregator "$AGG_CR")" "$(hc_entry approved 2 0 "Nested.")" "$(entry iterate-pr)")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "3" and .hook_review_blocking == "0"'
-assert_jq '.hook_review_summary == "Nested."'
-
-case_begin "hook-context entries without an iterate-pr entry after them are not counted"
-new_stub
-# iterate-pr's own view: an in-loop hook-context between its direct aggregators.
-CTX=$(contexts "$(entry review-aggregator "$AGG_CR")" "$(hc_entry changes_requested 1 2 "Two blocking findings.")" \
-  "$(entry review-aggregator "$AGG_OK")")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "2" and .hook_review_blocking == "0"'
-assert_jq '.hook_review_summary == "Looks good."'
-
-case_begin "a non-numeric nested round count counts as 0"
-new_stub
-CTX=$(contexts "$(hc_entry approved "many" 0 "Odd rounds.")" "$(entry iterate-pr)" "$(entry review-aggregator "$AGG_OK")")
-run_hc "PRIOR_CONTEXTS=$CTX" PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_all_strings
-assert_jq '.hook_review_verdict == "approved" and .hook_review_rounds == "1"'
-
-case_begin "jq fails: exit 0, all eleven hook_* keys empty, and a stderr message"
-new_stub
-mkdir -p "$stub/bin"
-printf '#!/usr/bin/env bash\necho "jq: shim failure" >&2\nexit 1\n' > "$stub/bin/jq"
-chmod +x "$stub/bin/jq"
-# The test's own assertions need the real jq, so the shim is on PATH for the script only.
-run_script hook-context.sh PATH="$stub/bin:$STUB_ROOT/bin:$PATH" GH_STUB_DIR="$stub" 'PRIOR_CONTEXTS=[]' PR_NUMBER=7 "PR_URL=$URL"
-assert_exit 0
-assert_stderr_contains "jq failed"
-assert_all_strings
-assert_jq '([.hook_pr_number,.hook_pr_url,.hook_head_sha,.hook_verify_result,.hook_verify_failures,.hook_verify_runs,.hook_review_verdict,.hook_review_rounds,.hook_review_blocking,.hook_review_summary,.hook_pr_created] | length == 11 and all(. == ""))'
+assert_jq "$EMPTY_KEYS"
 
 finish

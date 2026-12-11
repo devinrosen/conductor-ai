@@ -4,7 +4,9 @@ use anyhow::{bail, Context, Result};
 use conductor_core::pipeline::{self, DriftReport};
 use rusqlite::Connection;
 
-use crate::commands::{PipelineCommands, VerifyConfigFormat, VerifyPlanFormat};
+use crate::commands::{
+    HookContextFormat, PipelineCommands, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
+};
 
 /// Run a `pipeline` subcommand and return the process exit code.
 pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
@@ -53,6 +55,26 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             base,
             paths.as_deref(),
             smokes_only,
+            format,
+        ),
+        PipelineCommands::ReviewState {
+            input,
+            warnings_block,
+            format,
+        } => handle_review_state(input.as_deref(), warnings_block, format),
+        PipelineCommands::HookContext {
+            input,
+            pr_number,
+            pr_url,
+            head_sha,
+            format,
+        } => handle_hook_context(
+            input.as_deref(),
+            pipeline::HookInputs {
+                pr_number,
+                pr_url,
+                head_sha,
+            },
             format,
         ),
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {
@@ -688,6 +710,67 @@ pub fn handle_verify_plan(
         eprintln!("WARNING: {w}");
     }
     println!("{}", serde_json::to_string(&plan)?);
+    Ok(0)
+}
+
+/// The prior_contexts text: `--input` (a file, or `-` for stdin), else $PRIOR_CONTEXTS
+/// (empty when unset).
+fn read_prior_contexts(input: Option<&Path>) -> Result<String> {
+    match input {
+        Some(p) if p == Path::new("-") => {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+                .context("could not read the prior contexts from stdin")?;
+            Ok(s)
+        }
+        Some(p) => {
+            std::fs::read_to_string(p).with_context(|| format!("could not read {}", p.display()))
+        }
+        None => Ok(std::env::var("PRIOR_CONTEXTS").unwrap_or_default()),
+    }
+}
+
+/// Print the review aggregate (#3707). Exit 0, or 1 with the fail-closed aggregate and the
+/// reason on stderr. Needs no database and no config.
+pub fn handle_review_state(
+    input: Option<&Path>,
+    warnings_block: bool,
+    format: ReviewStateFormat,
+) -> Result<i32> {
+    let ReviewStateFormat::Json = format;
+    let prior = read_prior_contexts(input)?;
+    match pipeline::review_state_json(&prior, warnings_block) {
+        Ok(out) => {
+            println!("{out}");
+            Ok(0)
+        }
+        Err(failure) => {
+            eprintln!("ERROR: {}", failure.message);
+            println!("{}", failure.json);
+            Ok(1)
+        }
+    }
+}
+
+/// Print the hook caller values (#3707). Always exit 0: a value that can't be read empties
+/// every value, with the reason on stderr. Needs no database and no config.
+pub fn handle_hook_context(
+    input: Option<&Path>,
+    inputs: pipeline::HookInputs,
+    format: HookContextFormat,
+) -> Result<i32> {
+    let HookContextFormat::Json = format;
+    let prior = read_prior_contexts(input)?;
+    let out = match pipeline::hook_context_json(&prior, &inputs) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("hook-context: {e}; passing empty hook values");
+            pipeline::review_state::to_jq_json(&pipeline::hook_context::unavailable(
+                "the prior contexts could not be read",
+            ))
+        }
+    };
+    println!("{out}");
     Ok(0)
 }
 

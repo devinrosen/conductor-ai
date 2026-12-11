@@ -8,8 +8,9 @@
 #     reviewers         known step name -> {name, labels} (display name and off-diff labels)
 #     is_reviewer_step  whether a step name is a reviewer: every review-* step except
 #                       review-reply-check and review-aggregator, plus validate-workflows.
-#                       Mirrored in conductor-core/src/workflow/reviewer_convention.rs;
-#                       change both together.
+#                       Mirrored in conductor-core/src/workflow/reviewer_convention.rs and
+#                       conductor-core/src/pipeline/review_state/reviewers.rs (which
+#                       aggregate-reviews.sh uses, #3707); change them together.
 #     derived_name      "review-db-migrations" -> "DB Migrations" (for an unlisted reviewer)
 #     reviewer_info     step name -> {name, labels}, from the table or derived
 #     reviewer_step     display name -> step name: the table's reverse lookup first (so
@@ -26,7 +27,9 @@
 
 reviewers_jq() {
   cat <<'JQ'
-# Known step name -> display name and off-diff labels. Reviewers not listed here are still
+# Known step name -> display name and off-diff labels. Also in
+# conductor-core/src/pipeline/review_state/reviewers.rs (REVIEWERS); change both together.
+# Reviewers not listed here are still
 # aggregated, with a derived name and the enhancement label (see reviewer_info). A new label
 # must also go into OFF_DIFF_LABEL_ALLOWLIST in submit-review.sh, or it is dropped when filing.
 def reviewers: {
