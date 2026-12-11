@@ -17,9 +17,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use rusqlite::{named_params, Connection, OptionalExtension};
 use runkon_flow::dsl::{WorkflowDef, WorkflowNode};
 use runkon_flow::types::WorkflowRunStep;
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -187,7 +187,9 @@ pub fn compute_step_attempts(
                 .get(&(s.step_name.as_str(), s.iteration))
                 .map(|set| set.range(..=s.position).count())
                 .unwrap_or(1);
-            let x = u32::try_from(seen).unwrap_or(u32::MAX).clamp(1, info.occurrences);
+            let x = u32::try_from(seen)
+                .unwrap_or(u32::MAX)
+                .clamp(1, info.occurrences);
             Some(StepAttempt {
                 attempt: x,
                 max_attempts: info.occurrences,
@@ -234,7 +236,9 @@ fn load_run_definition(conn: &Connection, run_id: &str) -> Result<Option<Workflo
     match serde_json::from_str::<WorkflowDef>(&snapshot) {
         Ok(def) => Ok(Some(def)),
         Err(e) => {
-            tracing::debug!("run {run_id}: definition_snapshot doesn't parse, no attempt labels: {e}");
+            tracing::debug!(
+                "run {run_id}: definition_snapshot doesn't parse, no attempt labels: {e}"
+            );
             Ok(None)
         }
     }
@@ -467,7 +471,10 @@ workflow parent {
             row("pw", "parent", "workflow:verify", 1),
         ];
         let pm = compute_step_attempts(&parent, &parent_rows);
-        assert!(pm.is_empty(), "parent's verify and workflow:verify run once");
+        assert!(
+            pm.is_empty(),
+            "parent's verify and workflow:verify run once"
+        );
 
         let cm = compute_step_attempts(&def(VERIFY_WF), &verify_rows("child"));
         assert_eq!(short(&cm, "v1").as_deref(), Some("1/3"));

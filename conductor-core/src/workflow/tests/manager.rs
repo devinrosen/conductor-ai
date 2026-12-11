@@ -2519,9 +2519,11 @@ fn test_get_current_step_attempts_labels_the_running_child_step_by_root() {
     let attempts = crate::workflow::get_current_step_attempts_for_runs(&conn, &["root1"]).unwrap();
     let a = attempts.get("root1").expect("root keyed attempt");
     assert_eq!((a.attempt, a.max_attempts), (2, 3));
-    assert!(crate::workflow::get_current_step_attempts_for_runs(&conn, &[])
-        .unwrap()
-        .is_empty());
+    assert!(
+        crate::workflow::get_current_step_attempts_for_runs(&conn, &[])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

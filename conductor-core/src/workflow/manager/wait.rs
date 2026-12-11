@@ -1502,9 +1502,23 @@ mod tests {
             "r",
             "workflow wf {\n  script verify {\n    run = \"v.sh\"\n  }\n  script fix {\n    run = \"f.sh\"\n  }\n  script verify {\n    run = \"v.sh\"\n  }\n  script verify {\n    run = \"v.sh\"\n  }\n}\n",
         );
-        insert_step(&conn, "s1", "r", "verify", "-3 minutes", Some("-150 seconds"));
+        insert_step(
+            &conn,
+            "s1",
+            "r",
+            "verify",
+            "-3 minutes",
+            Some("-150 seconds"),
+        );
         insert_step(&conn, "s2", "r", "fix", "-2 minutes", Some("-90 seconds"));
-        insert_step(&conn, "s3", "r", "verify", "-1 minutes", Some("-30 seconds"));
+        insert_step(
+            &conn,
+            "s3",
+            "r",
+            "verify",
+            "-1 minutes",
+            Some("-30 seconds"),
+        );
         set_step(&conn, "s2", "completed", 1, None);
         set_step(&conn, "s3", "completed", 2, None);
 
