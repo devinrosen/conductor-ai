@@ -79,6 +79,38 @@ fn match_ranges_is_safe_on_multibyte_text() {
     assert_eq!(&"İstanbul"[ranges[0].clone()], "stan");
 }
 
+#[test]
+fn match_ranges_non_ascii_cases_slice_text_correctly() {
+    // A match spanning several non-ASCII chars, case-insensitively.
+    let text = "Ünïcödé — ÜNÏ";
+    let ranges = match_ranges(text, "ünï");
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(&text[ranges[0].clone()], "Ünï");
+    assert_eq!(&text[ranges[1].clone()], "ÜNÏ");
+
+    // Adjacent matches stay non-overlapping.
+    let text = "ééé—";
+    assert_eq!(match_ranges(text, "éé"), vec![0..4]);
+
+    // ASCII query against text with an em dash and curly quotes.
+    let text = "“Done” — all checks ✓ done";
+    let ranges = match_ranges(text, "done");
+    assert_eq!(ranges.len(), 2);
+    for r in &ranges {
+        assert_eq!(text[r.clone()].to_lowercase(), "done");
+    }
+
+    // A match at the very end of the text.
+    let text = "résumé — ÉTÉ";
+    let ranges = match_ranges(text, "été");
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(&text[ranges[0].clone()], "ÉTÉ");
+    assert_eq!(ranges[0].end, text.len());
+
+    // A query longer than the text matches nothing.
+    assert!(match_ranges("é", "éé").is_empty());
+}
+
 // ── next_match (find) ───────────────────────────────────────────────────────
 
 fn rows(texts: &[&str]) -> Vec<String> {
