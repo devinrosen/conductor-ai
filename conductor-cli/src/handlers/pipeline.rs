@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use conductor_core::pipeline::{self, DriftReport};
 use rusqlite::Connection;
 
-use crate::commands::PipelineCommands;
+use crate::commands::{PipelineCommands, VerifyConfigFormat};
 
 /// Run a `pipeline` subcommand and return the process exit code.
 pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
@@ -36,6 +36,9 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
                 None => resolve_repo_root(None, &Default::default(), &None)?,
             };
             handle_fetch(&repo_root, version, force, json)
+        }
+        PipelineCommands::VerifyConfig { repo, file, format } => {
+            handle_verify_config(repo.as_deref(), file.as_deref(), format)
         }
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {
             bail!(
@@ -549,6 +552,33 @@ fn resolve_repo_root(
         }
         None => git_toplevel(&std::env::current_dir()?)?,
     })
+}
+
+/// Print a repo's `.conductor/verify.toml` (#3705): `--file` as given, else
+/// `<repo>/.conductor/verify.toml`, else `.conductor/verify.toml` under the current
+/// directory. Needs no database and no config. Exit 0, or 1 with the config error on stderr.
+pub fn handle_verify_config(
+    repo: Option<&Path>,
+    file: Option<&Path>,
+    format: VerifyConfigFormat,
+) -> Result<i32> {
+    let path = match (file, repo) {
+        (Some(file), _) => file.to_path_buf(),
+        (None, Some(repo)) => repo.join(pipeline::VERIFY_CONFIG_PATH),
+        (None, None) => PathBuf::from(pipeline::VERIFY_CONFIG_PATH),
+    };
+    let config = match pipeline::load_verify_config(&path, &path.to_string_lossy()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(1);
+        }
+    };
+    match format {
+        VerifyConfigFormat::Sh => print!("{}", config.to_shell()),
+        VerifyConfigFormat::Json => println!("{}", serde_json::to_string_pretty(&config)?),
+    }
+    Ok(0)
 }
 
 /// Fetch a pipeline base into the cache. The version is the argument, else the pin of

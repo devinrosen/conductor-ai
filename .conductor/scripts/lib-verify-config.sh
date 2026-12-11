@@ -68,16 +68,18 @@
 #   include_conductor = true       # classify .conductor/ files like any others, in either
 #                                  # mode (a bare TOML bool). Default false: only *.sh there
 #
-# The file is a strict TOML subset, parsed with awk (bash 3.2 and macOS awk safe, no
-# python): `#` comments, blank lines, `key = "string"` (basic strings with \" and \\
-# escapes, or 'literal' strings), `key = true|false` (include_conductor only),
-# `key = ["a", "b"]` (an array of strings, on one line or
-# across lines with one or more elements per line, `#` comments and a trailing comma
-# allowed), and the tables above. Strings stay on one line. Table keys may be bare
-# ([A-Za-z0-9_-]) or quoted. Anything else (an unknown key or table, a nested array or
-# inline table, an unquoted value, a duplicate key, an unclosed array) is an error naming
-# the file and line (an unclosed array names the line it opens on): vc_load returns 1 with VC_ERROR set, and each script
-# reports it as a failure instead of silently using a default.
+# The file is TOML, parsed and validated by `conductor pipeline verify-config` (#3705;
+# conductor-core's pipeline::verify_config), whose `--format sh` output vc_load evals. An
+# unknown key or table, a value of the wrong type, a TOML syntax error or a broken rule
+# above is an error naming the file and line: vc_load returns 1 with VC_ERROR set, and each
+# script reports it as a failure instead of silently using a default. Without a file
+# vc_load runs nothing and every default applies.
+#
+# The parser command is, in order: VERIFY_CONFIG_CONDUCTOR (word-split; the test harness
+# sets it to a real binary, since the tests stub `conductor` and `cargo`), the file's
+# top-level `conductor` (read with a one-line match, before any [table]), then `conductor`
+# (in a workflow script step, the running binary). It needs conductor 0.29.0 or later: an
+# older one has no `pipeline verify-config`, which vc_load reports as such.
 #
 # After vc_load:
 #   VC_CONFIG_FILE        the file read, empty when there is none
@@ -106,172 +108,40 @@
 #                         root package), in `crates` order or cargo's order
 # vc_crate_of PATH prints the crate a changed file belongs to (longest dir prefix).
 
-_VC_US=$'\037'
 _VC_TAB=$'\t'
 
-# _vc_parse FILE — print one record per value, fields separated by US:
-#   V US table US key US element     (an empty array prints `E US table US key`)
-#   T US table                       (a table header, before its keys)
-#   ERR US line US message           (and stop)
-# table is `top`, `prebuild`, `features`, `smoke_inputs`, `path_crates`, `review` or `commands`.
-_vc_parse() {
-  awk '
-    function err(msg) { err_at(NR, msg) }
-    function err_at(ln, msg) { printf "ERR\037%d\037%s\n", ln, msg; bad = 1 }
-    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
-    # pstr(s): parse a quoted string at the start of s into PS_VAL, the rest into PS_REST.
-    function pstr(s,   q, i, c, out, n) {
-      q = substr(s, 1, 1)
-      if (q != "\"" && q != "\047") return 0
-      out = ""; n = length(s)
-      for (i = 2; i <= n; i++) {
-        c = substr(s, i, 1)
-        if (c == q) { PS_VAL = out; PS_REST = substr(s, i + 1); return 1 }
-        if (q == "\"" && c == "\\") {
-          i++; c = substr(s, i, 1)
-          if (c == "\"" || c == "\\") { out = out c; continue }
-          return 0
+# _vc_parser_command FILE — set _VC_PARSER (array) to the command that runs
+# `pipeline verify-config`: VERIFY_CONFIG_CONDUCTOR, else FILE's top-level `conductor`
+# string, else `conductor`. The match is a bootstrap only (a quoted value without
+# escapes on a line before the first table); the subcommand validates the key itself.
+_vc_parser_command() {
+  local boot=""
+  _VC_PARSER=()
+  if [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
+    read -ra _VC_PARSER <<< "${VERIFY_CONFIG_CONDUCTOR}"
+  else
+    boot=$(awk '
+      /^[ \t]*\[/ { exit }
+      /^[ \t]*conductor[ \t]*=/ {
+        s = $0
+        sub(/^[ \t]*conductor[ \t]*=[ \t]*/, "", s)
+        q = substr(s, 1, 1)
+        if (q == "\"" || q == "\047") {
+          s = substr(s, 2)
+          i = index(s, q)
+          if (i > 0) print substr(s, 1, i - 1)
         }
-        out = out c
+        exit
       }
-      return 0
-    }
-    function blank_or_comment(s) { s = trim(s); return (s == "" || substr(s, 1, 1) == "#") }
-    function kind(tbl, key) {
-      if (tbl == "top") {
-        if (key == "conductor" || key == "templates") return "string"
-        if (key == "crates" || key == "clippy_args") return "array"
-        return ""
-      }
-      if (tbl == "prebuild") {
-        if (key == "command" || key == "creates" || key == "requires_tool") return "string"
-        if (key == "crates") return "array"
-        return ""
-      }
-      if (tbl == "review") {
-        if (key == "detect_diff" || key == "code") return "string"
-        if (key == "code_extensions" || key == "code_names" || key == "not_code_extensions" || key == "not_code_globs") return "array"
-        if (key == "include_conductor") return "bool"
-        return ""
-      }
-      if (tbl == "commands") {
-        if (key == "build") return "string"
-        if (key == "test" || key == "lint" || key == "fix") return "array"
-        return ""
-      }
-      return "array"   # features, smoke_inputs and path_crates: any key, array of strings
-    }
-    # arr_scan(s): read array elements from s, the text after `[` or a continuation line
-    # of an open array. Returns 1 when `]` closes the array (the text after it in ARR_REST),
-    # 0 when the line ends (or a # comment starts) with the array still open, -1 on an
-    # error. arr_need_sep is 1 after an element until its comma.
-    function arr_scan(s,   c) {
-      while (1) {
-        s = trim(s)
-        c = substr(s, 1, 1)
-        if (s == "" || c == "#") return 0
-        if (c == "]") { ARR_REST = substr(s, 2); return 1 }
-        if (c == ",") {
-          if (!arr_need_sep) { err("expected a quoted string before `,` in the array"); return -1 }
-          arr_need_sep = 0; s = substr(s, 2); continue
-        }
-        if (c == "[") { err("nested arrays are not supported"); return -1 }
-        if (c == "{") { err("inline tables are not supported"); return -1 }
-        if (arr_need_sep) { err("expected , or ] in the array"); return -1 }
-        if (c == "\"" || c == "\047") {
-          if (!pstr(s)) { err("unterminated or unsupported string (only \\\" and \\\\ escapes)"); return -1 }
-        } else { err("array elements must be quoted strings"); return -1 }
-        elem[++nelem] = PS_VAL; elem_line[nelem] = NR; arr_need_sep = 1
-        s = PS_REST
-      }
-    }
-    # emit(): check the value of table/key (elem[1..nelem]) and print its records. An
-    # error names the line of the element at fault. Returns 0 on an error.
-    function emit(   i, v) {
-      for (i = 1; i <= nelem; i++) {
-        v = elem[i]
-        if (index(v, "\t") || index(v, "\037")) { err_at(elem_line[i], "a value contains a tab or control character"); return 0 }
-        if (table == "top" && key == "clippy_args" && v == "--") { err_at(elem_line[i], "clippy_args takes cargo flags; lint flags after `--` are not supported"); return 0 }
-        if (table == "smoke_inputs" && v !~ /^[^=]+=/) { err_at(elem_line[i], "smoke_inputs entries must be k=v, got `" v "`"); return 0 }
-        if (table == "path_crates" && v !~ /^[A-Za-z0-9_-]+$/) { err_at(elem_line[i], "path_crates entries are crate names (letters, digits, _ and - only), got `" v "`"); return 0 }
-        if (table == "review" && (key == "code_extensions" || key == "not_code_extensions") && v !~ /^[A-Za-z0-9_+-]+(\.[A-Za-z0-9_+-]+)*$/) { err_at(elem_line[i], key " entries are extensions without the dot (letters, digits and _ + - .), got `" v "`"); return 0 }
-        if (table == "review" && key == "code_names" && (v == "" || v ~ /[\/*?[]/)) { err_at(elem_line[i], "code_names entries are file names without a directory or glob characters, got `" v "`"); return 0 }
-        if (table == "review" && key == "not_code_globs" && (v == "" || substr(v, 1, 1) == "/")) { err_at(elem_line[i], "not_code_globs entries are patterns on the repo-relative path, not empty or absolute, got `" v "`"); return 0 }
-        if (table == "review" && key == "code" && v != "listed" && v != "all-except") { err_at(elem_line[i], "code must be \"listed\" or \"all-except\", got `" v "`"); return 0 }
-        if (table == "review" && key == "detect_diff" && v != "full" && v != "scope") { err_at(elem_line[i], "detect_diff must be \"full\" or \"scope\", got `" v "`"); return 0 }
-        if (table == "features" && v !~ /^[A-Za-z0-9_\/:.-]+$/) { err_at(elem_line[i], "feature names may use letters, digits and _ / : . - only, got `" v "`"); return 0 }
-        if (table == "commands" && trim(v) == "") { err_at(elem_line[i], "[commands] `" key "` must not hold an empty command"); return 0 }
-      }
-      if (table == "path_crates" && (key == "" || key == "/" || substr(key, 1, 1) == "/")) { err_at(key_line, "path_crates keys are paths relative to the repo root, not empty or absolute"); return 0 }
-      if (nelem == 0) printf "E\037%s\037%s\n", table, key
-      for (i = 1; i <= nelem; i++) printf "V\037%s\037%s\037%s\n", table, key, elem[i]
-      return 1
-    }
-    BEGIN { table = "top"; in_arr = 0 }
-    {
-      if (bad) next
-      line = $0; sub(/\r$/, "", line)
-      # A continuation line of an open array comes before the comment skip and the table
-      # header check: a `]` line closes the array, a `[` line is a nested array.
-      if (in_arr) {
-        r = arr_scan(line)
-        if (r <= 0) next
-        in_arr = 0
-        if (!blank_or_comment(ARR_REST)) { err("unexpected text after the array"); next }
-        emit()
-        next
-      }
-      sub(/^[ \t]+/, "", line)
-      if (line == "" || substr(line, 1, 1) == "#") next
-      if (substr(line, 1, 1) == "[") {
-        if (line !~ /^\[[A-Za-z_]+\][ \t]*(#.*)?$/) { err("malformed table header (arrays of tables and dotted tables are not supported)"); next }
-        t = line; sub(/^\[/, "", t); sub(/\].*$/, "", t)
-        if (t != "prebuild" && t != "features" && t != "smoke_inputs" && t != "path_crates" && t != "review" && t != "commands") { err("unknown table [" t "]"); next }
-        if (t in seen_table) { err("duplicate table [" t "]"); next }
-        seen_table[t] = 1; table = t
-        printf "T\037%s\n", t
-        next
-      }
-      if (pstr(line)) { key = PS_VAL; rest = PS_REST }
-      else if (match(line, /^[A-Za-z0-9_-]+/)) { key = substr(line, 1, RLENGTH); rest = substr(line, RLENGTH + 1) }
-      else { err("expected a key (dotted keys are not supported; quote keys with other characters)"); next }
-      if (rest ~ /^\./) { err("dotted keys are not supported (use a [table] instead)"); next }
-      if (rest !~ /^[ \t]*=/) { err("expected `=` after the key `" key "`"); next }
-      sub(/^[ \t]*=[ \t]*/, "", rest)
-      k = kind(table, key)
-      if (k == "") { err("unknown key `" key "`" (table == "top" ? "" : " in [" table "]")); next }
-      if ((table SUBSEP key) in seen) { err("duplicate key `" key "`"); next }
-      seen[table SUBSEP key] = 1
-      key_line = NR
-      nelem = 0
-      first = substr(rest, 1, 1)
-      if (k == "bool") {
-        if (rest !~ /^(true|false)[ \t]*(#.*)?$/) { err("`" key "` must be true or false (unquoted)"); next }
-        elem[++nelem] = (substr(rest, 1, 4) == "true" ? "true" : "false"); elem_line[nelem] = NR
-      } else if (first == "\"" || first == "\047") {
-        if (k != "string") { err("`" key "` must be an array of strings, like [\"a\", \"b\"]"); next }
-        if (!pstr(rest)) { err("unterminated or unsupported string (only \\\" and \\\\ escapes)"); next }
-        if (!blank_or_comment(PS_REST)) { err("unexpected text after the string"); next }
-        elem[++nelem] = PS_VAL; elem_line[nelem] = NR
-      } else if (first == "[") {
-        if (k != "array") { err("`" key "` must be a string"); next }
-        arr_need_sep = 0; arr_line = NR
-        r = arr_scan(substr(rest, 2))
-        if (r < 0) next
-        if (r == 0) { in_arr = 1; next }
-        if (!blank_or_comment(ARR_REST)) { err("unexpected text after the array"); next }
-      } else {
-        err("the value of `" key "` must be a quoted string or an array of quoted strings")
-        next
-      }
-      emit()
-    }
-    END { if (in_arr && !bad) err_at(arr_line, "unterminated array: missing ]") }
-  ' "$1"
+    ' "$1" 2>/dev/null)
+    [ -z "${boot}" ] || read -ra _VC_PARSER <<< "${boot}"
+  fi
+  [ "${#_VC_PARSER[@]}" -gt 0 ] || _VC_PARSER=(conductor)
 }
 
 # vc_load — read the config into the VC_* variables. Returns 1 with VC_ERROR set on a
-# parse or validation error (the variables are then unusable). Runs no cargo.
+# parse or validation error (the variables then hold the defaults and must not be used).
+# Runs no cargo itself (a configured `cargo run` conductor builds conductor).
 vc_load() {
   VC_ERROR=""
   VC_CONFIG_FILE=""
@@ -305,101 +175,46 @@ vc_load() {
 
   local file="${VERIFY_CONFIG:-.conductor/verify.toml}"
   [ -f "${file}" ] || return 0
-  VC_CONFIG_FILE="${file}"
 
-  local parsed rec kind a b c d nl=$'\n' have_prebuild=0 conductor_str="" cargo_only="" not_code_key=""
-  if ! parsed=$(_vc_parse "${file}" 2>&1); then
-    VC_ERROR="${file}: could not read the file: ${parsed}"
+  local out err errf rc=0 cmd_text
+  _vc_parser_command "${file}"
+  cmd_text="${_VC_PARSER[*]}"
+  errf=$(mktemp "${TMPDIR:-/tmp}/vc-load-err.XXXXXX") || {
+    VC_ERROR="${file}: could not create a temp file to read it"
     return 1
-  fi
-  while IFS="${_VC_US}" read -r kind a b c d; do
-    [ -n "${kind}" ] || continue
-    case "${kind}" in
-      ERR)
-        VC_ERROR="${file}:${a}: ${b}"
-        return 1
-        ;;
-      T)
-        # a table header; [commands] selects command mode even with no keys
-        case "${a}" in
-          commands) VC_COMMAND_MODE=1 ;;
-          prebuild|features|path_crates) [ -n "${cargo_only}" ] || cargo_only="[${a}]" ;;
-        esac
-        ;;
-      E|V)
-        # E: an empty array (the key is set, with no elements); V: a = table, b = key, c = element
-        case "${a}:${b}" in
-          top:crates|top:clippy_args) [ -n "${cargo_only}" ] || cargo_only="${b}" ;;
-        esac
-        if [ "${kind}" = E ]; then
-          [ "${a}:${b}" = "top:crates" ] && _VC_CFG_CRATES_SET=1
-          [ "${a}" = "prebuild" ] && have_prebuild=1
-          [ "${a}:${b}" = "review:code_extensions" ] && VC_REVIEW_CODE_EXTENSIONS_SET=1
-          [ "${a}:${b}" = "review:code_names" ] && VC_REVIEW_CODE_NAMES_SET=1
-          case "${a}:${b}" in
-            review:not_code_extensions|review:not_code_globs) [ -n "${not_code_key}" ] || not_code_key="${b}" ;;
-          esac
-          continue
-        fi
-        case "${a}:${b}" in
-          top:conductor) conductor_str="${c}" ;;
-          top:templates) VC_TEMPLATES="${c}" ;;
-          top:clippy_args) VC_CLIPPY_ARGS+=("${c}") ;;
-          top:crates) _VC_CFG_CRATES_SET=1; _VC_CFG_CRATES="${_VC_CFG_CRATES:+${_VC_CFG_CRATES}${nl}}${c}" ;;
-          prebuild:command) have_prebuild=1; VC_PREBUILD_COMMAND="${c}" ;;
-          prebuild:creates) have_prebuild=1; VC_PREBUILD_CREATES="${c}" ;;
-          prebuild:requires_tool) have_prebuild=1; VC_PREBUILD_TOOL="${c}" ;;
-          prebuild:crates) have_prebuild=1; VC_PREBUILD_CRATES="${VC_PREBUILD_CRATES:+${VC_PREBUILD_CRATES}${nl}}${c}" ;;
-          features:*) VC_FEATURES="${VC_FEATURES:+${VC_FEATURES}${nl}}${b}${_VC_TAB}${c}" ;;
-          smoke_inputs:*) VC_SMOKE_INPUTS="${VC_SMOKE_INPUTS:+${VC_SMOKE_INPUTS}${nl}}${b}${_VC_TAB}${c}" ;;
-          review:code_extensions) VC_REVIEW_CODE_EXTENSIONS_SET=1; VC_REVIEW_CODE_EXTENSIONS="${VC_REVIEW_CODE_EXTENSIONS:+${VC_REVIEW_CODE_EXTENSIONS}${nl}}${c}" ;;
-          review:code_names) VC_REVIEW_CODE_NAMES_SET=1; VC_REVIEW_CODE_NAMES="${VC_REVIEW_CODE_NAMES:+${VC_REVIEW_CODE_NAMES}${nl}}${c}" ;;
-          review:detect_diff) VC_REVIEW_DETECT_DIFF="${c}" ;;
-          review:code) VC_REVIEW_CODE_MODE="${c}" ;;
-          review:not_code_extensions) [ -n "${not_code_key}" ] || not_code_key="${b}"; VC_REVIEW_NOT_CODE_EXTENSIONS="${VC_REVIEW_NOT_CODE_EXTENSIONS:+${VC_REVIEW_NOT_CODE_EXTENSIONS}${nl}}${c}" ;;
-          review:not_code_globs) [ -n "${not_code_key}" ] || not_code_key="${b}"; VC_REVIEW_NOT_CODE_GLOBS="${VC_REVIEW_NOT_CODE_GLOBS:+${VC_REVIEW_NOT_CODE_GLOBS}${nl}}${c}" ;;
-          review:include_conductor) if [ "${c}" = true ]; then VC_REVIEW_INCLUDE_CONDUCTOR=1; fi ;;
-          path_crates:*) VC_PATH_CRATES="${VC_PATH_CRATES:+${VC_PATH_CRATES}${nl}}${b%/}${_VC_TAB}${c}" ;;
-          commands:build) VC_CMD_BUILD="${c}" ;;
-          commands:test) VC_CMD_TEST="${VC_CMD_TEST:+${VC_CMD_TEST}${nl}}${c}" ;;
-          commands:lint) VC_CMD_LINT="${VC_CMD_LINT:+${VC_CMD_LINT}${nl}}${c}" ;;
-          commands:fix) VC_CMD_FIX="${VC_CMD_FIX:+${VC_CMD_FIX}${nl}}${c}" ;;
-        esac
+  }
+  out=$("${_VC_PARSER[@]}" pipeline verify-config --file "${file}" --format sh 2>"${errf}") || rc=$?
+  err=$(cat "${errf}" 2>/dev/null)
+  rm -f "${errf}"
+
+  if [ "${rc}" -eq 0 ]; then
+    case "${out}" in
+      *"VC_CONFIG_FILE="*)
+        eval "${out}"
+        return 0
         ;;
     esac
-  done <<< "${parsed}"
-
-  if [ -n "${conductor_str}" ]; then
-    read -ra VC_CONDUCTOR <<< "${conductor_str}"
-  elif grep -qE '^[[:space:]]*conductor[[:space:]]*=' "${file}"; then
-    VC_ERROR="${file}: conductor must not be empty"
+    VC_ERROR="${file}: \`${cmd_text} pipeline verify-config\` printed no settings"
     return 1
   fi
-  VC_TEMPLATES="${VC_TEMPLATES%/}"
-  if [ "${VC_COMMAND_MODE}" -eq 1 ] && [ -n "${cargo_only}" ]; then
-    VC_ERROR="${file}: [commands] replaces cargo; remove \`${cargo_only}\`"
-    return 1
-  fi
-  # [review] modes (#3664): the deny lists need deny-list mode, and the allow-list keys
-  # can't be combined with it.
-  if [ -n "${not_code_key}" ] && [ "${VC_REVIEW_CODE_MODE}" != all-except ]; then
-    VC_ERROR="${file}: [review] \`${not_code_key}\` needs code = \"all-except\""
-    return 1
-  fi
-  if [ "${VC_REVIEW_CODE_MODE}" = all-except ]; then
-    local allow_key=""
-    [ "${VC_REVIEW_CODE_NAMES_SET}" -eq 1 ] && allow_key="code_names"
-    [ "${VC_REVIEW_CODE_EXTENSIONS_SET}" -eq 1 ] && allow_key="code_extensions"
-    if [ -n "${allow_key}" ]; then
-      VC_ERROR="${file}: [review] \`${allow_key}\` is the allow-list; it can't be combined with code = \"all-except\""
+  case "${err}" in
+    *"unrecognized subcommand"*)
+      VC_ERROR="${file}: \`${cmd_text}\` has no \`pipeline verify-config\` (conductor older than 0.29.0), which reads this file; run ./install-cli.sh, or point \`conductor\` in it or VERIFY_CONFIG_CONDUCTOR at a newer conductor"
       return 1
-    fi
-  fi
-  if [ "${have_prebuild}" -eq 1 ] && { [ -z "${VC_PREBUILD_COMMAND}" ] || [ -z "${VC_PREBUILD_CREATES}" ]; }; then
-    VC_ERROR="${file}: [prebuild] needs both command and creates"
+      ;;
+  esac
+  if [ "${rc}" -eq 126 ] || [ "${rc}" -eq 127 ]; then
+    VC_ERROR="${file}: \`${cmd_text}\` could not be run (exit ${rc}), and it reads this file with \`pipeline verify-config\` (conductor 0.29.0 or later): $(printf '%s' "${err}" | tail -n 3)"
     return 1
   fi
-  return 0
+  if [ -n "${err}" ]; then
+    # The subcommand prints one `<file>:<line>: <message>` line; a build failure of a
+    # `cargo run` conductor prints more, so keep its end.
+    VC_ERROR=$(printf '%s\n' "${err}" | sed '/^[[:space:]]*$/d' | tail -n 20)
+  else
+    VC_ERROR="${file}: \`${cmd_text} pipeline verify-config\` failed (exit ${rc})"
+  fi
+  return 1
 }
 
 # vc_resolve_crates — set VC_CRATES (`name<TAB>dir` lines) from `cargo metadata --no-deps`

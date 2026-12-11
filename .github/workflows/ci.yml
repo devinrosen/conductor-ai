@@ -84,6 +84,9 @@ jobs:
               - 'scripts/prune-cargo-target.sh'
               - '.github/actions/**'
               - '.github/workflows/ci.yml'
+              - 'conductor-core/src/pipeline/verify_config.rs'
+              - 'conductor-core/src/pipeline/verify_config/**'
+              - 'conductor-cli/src/handlers/pipeline.rs'
 
   fmt:
     name: Format
@@ -189,10 +192,19 @@ jobs:
     name: Pipeline Scripts
     needs: [changes]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: needs.changes.outputs.pipeline_scripts == 'true'
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+      # vc_load (lib-verify-config.sh) parses .conductor/verify.toml with
+      # `conductor pipeline verify-config` (#3705); run.sh takes the binary from here.
+      - name: Build conductor
+        if: needs.changes.outputs.pipeline_scripts == 'true'
+        run: |
+          cargo build --bin conductor
+          echo "VERIFY_CONFIG_CONDUCTOR=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)/debug/conductor" >> "$GITHUB_ENV"
       - name: Install rustfmt
         if: needs.changes.outputs.pipeline_scripts == 'true'
         run: rustup component add rustfmt
