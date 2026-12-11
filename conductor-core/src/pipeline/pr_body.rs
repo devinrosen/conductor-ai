@@ -32,11 +32,19 @@
 
 use std::sync::LazyLock;
 
+/// The `## Smokes` heading: `full()`, `Section::Smokes` and the splice in
+/// `replace_smokes_section` all match on it.
+const SMOKES_HEADING: &str = "## Smokes";
+/// The `## Risks and open questions` heading, where a new Smokes section is inserted before.
+const RISKS_HEADING: &str = "## Risks and open questions";
+
 use regex_lite::Regex;
 use serde_json::Value;
 
 use super::review_state::model::tostring;
-use super::text_scrub::{input_lines, is_word_char, names_local_path, split_sentences};
+use super::text_scrub::{
+    input_lines, is_word_char, names_local_path, scrub_lines, split_sentences,
+};
 
 /// Which text to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -125,7 +133,7 @@ pub fn pr_body(
     let text = match section {
         Section::Smokes => {
             let sm = ctx.smokes_section()?;
-            (!sm.is_empty()).then(|| format!("## Smokes\n\n{sm}"))
+            (!sm.is_empty()).then(|| format!("{SMOKES_HEADING}\n\n{sm}"))
         }
         Section::Decisions => {
             let d = ctx.decisions(&ctx.plan())?;
@@ -270,20 +278,7 @@ fn jq_split_lines(s: &str) -> Vec<&str> {
 /// line stays blank, a line with every sentence dropped becomes blank), squeeze blank runs and
 /// trim.
 fn scrub_sentences(text: &str, drop: impl Fn(&str) -> bool) -> String {
-    let lines: Vec<String> = jq_split_lines(text)
-        .into_iter()
-        .map(|line| {
-            if trim(line).is_empty() {
-                String::new()
-            } else {
-                split_sentences(line)
-                    .into_iter()
-                    .filter(|s| !drop(s))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-        })
-        .collect();
+    let lines = scrub_lines(jq_split_lines(text), split_sentences, drop, true);
     trim(&squeeze_newlines(&lines.join("\n"))).to_string()
 }
 
@@ -365,10 +360,11 @@ impl<'a> Ctx<'a> {
         let last = self.entries.iter().rev().find(|e| {
             is_step(e, "plan") && !matches!(e.get("structured_output"), None | Some(Value::Null))
         });
-        match last.and_then(|e| alt(e.get("structured_output"))) {
-            None => Value::Null,
-            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
-            Some(_) => Value::Null,
+        match last {
+            Some(e) if matches!(alt(e.get("structured_output")), Some(Value::String(_))) => {
+                structured(e)
+            }
+            _ => Value::Null,
         }
     }
 
@@ -597,14 +593,11 @@ impl<'a> Ctx<'a> {
             out.push_str(&format!("\n\n## Verification\n\n{vf}"));
         }
         if !sm.is_empty() {
-            out.push_str(&format!("\n\n## Smokes\n\n{sm}"));
+            out.push_str(&format!("\n\n{SMOKES_HEADING}\n\n{sm}"));
         }
         if !risks.is_empty() {
             let list: Vec<String> = risks.iter().map(|r| format!("- {r}")).collect();
-            out.push_str(&format!(
-                "\n\n## Risks and open questions\n\n{}",
-                list.join("\n")
-            ));
+            out.push_str(&format!("\n\n{RISKS_HEADING}\n\n{}", list.join("\n")));
         }
         Ok(Some(out))
     }
@@ -628,7 +621,7 @@ pub fn replace_smokes_section(body: &str, section: &str) -> String {
     let mut skip = false;
     for line in input_lines(&with) {
         if line
-            .strip_prefix("## Smokes")
+            .strip_prefix(SMOKES_HEADING)
             .is_some_and(|r| r.chars().all(char::is_whitespace))
         {
             skip = true;
@@ -656,9 +649,7 @@ pub fn replace_smokes_section(body: &str, section: &str) -> String {
 
     // Insert. A here-string adds the newline, so "" is one empty line.
     let lines: Vec<&str> = rest.split('\n').collect();
-    let mut at = lines
-        .iter()
-        .position(|l| l.starts_with("## Risks and open questions"));
+    let mut at = lines.iter().position(|l| l.starts_with(RISKS_HEADING));
     if at.is_none() {
         if let Some(last) = lines
             .iter()

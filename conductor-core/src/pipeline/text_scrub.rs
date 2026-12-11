@@ -62,6 +62,31 @@ pub fn awk_sentences(line: &str) -> Vec<&str> {
     pieces
 }
 
+/// The per-line sentence scrub both scripts ran: a whitespace-only line becomes an empty
+/// line; any other line is split with `split`, loses the sentences `drop` matches and is
+/// rejoined with a space. A line left empty stays as an empty line when `keep_emptied` (the
+/// PR body) and is dropped otherwise (the squash message).
+pub fn scrub_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    split: fn(&str) -> Vec<&str>,
+    drop: impl Fn(&str) -> bool,
+    keep_emptied: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        if line.chars().all(char::is_whitespace) {
+            out.push(String::new());
+            continue;
+        }
+        let kept: Vec<&str> = split(line).into_iter().filter(|s| !drop(s)).collect();
+        let joined = kept.join(" ");
+        if keep_emptied || !joined.is_empty() {
+            out.push(joined);
+        }
+    }
+    out
+}
+
 /// Whether a sentence names a machine-local path (#3422): a home directory
 /// (`/Users/<name>/` or `/home/<name>/` at the start or after whitespace, `(`, a backtick, `"`,
 /// and `'` when `quote_is_prefix`), a `.git/worktrees/` path, or a path ending in `PLAN.md`.

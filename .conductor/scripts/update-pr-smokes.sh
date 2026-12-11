@@ -65,7 +65,7 @@ trap 'rm -f "${body_file}" "${section_file}"' EXIT
 printf '%s\n' "${body}" > "${body_file}"
 printf '%s\n' "${section}" > "${section_file}"
 if ! pipeline_conductor pipeline pr-body --section smokes --replace-in "${body_file}" \
-     --section-file "${section_file}" || [ -z "${PC_OUT}" ]; then
+     --section-file "${section_file}"; then
   if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then
     why="could not create a temp file"
   elif pipeline_conductor_unavailable; then
@@ -77,6 +77,12 @@ if ! pipeline_conductor pipeline pr-body --section smokes --replace-in "${body_f
   emit "Could not update PR #${pr}; PR body not updated."
   exit 0
 fi
+if [ -z "${PC_OUT}" ]; then
+  echo "WARNING: could not put the smokes in the body of PR #${pr}: \`${PC_CMD_TEXT} pipeline pr-body --replace-in\` printed an empty body${PC_ERR:+: $(printf '%s' "${PC_ERR}" | tail -n 3)}" >&2
+  emit "Could not update PR #${pr}; PR body not updated."
+  exit 0
+fi
+[ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
 new_body="${PC_OUT}"
 
 printf '%s\n' "${new_body}" > "${body_file}"

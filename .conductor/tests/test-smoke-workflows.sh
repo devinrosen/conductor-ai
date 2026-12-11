@@ -518,6 +518,26 @@ assert_stderr_contains "splice stub: boom"
 assert_stdout_contains "PR body not updated"
 [ ! -e "$GH_DIR/edited.md" ] || fail "the body was edited: $(cat "$GH_DIR/edited.md")"
 
+case_begin "update-pr-smokes: a splice that succeeds with no output says so, not 'failed (exit 0)', and shows its stderr"
+printf '%s\n' "## Summary" > "$GH_DIR/body.md"
+rm -f "$GH_DIR/calls" "$GH_DIR/edited.md" "$GH_DIR/fail_edit"
+EMPTY_DIR=$(scratch_dir)
+cat > "$EMPTY_DIR/conductor" <<STUB
+#!/usr/bin/env bash
+case " \$* " in
+  *" --replace-in "*) echo "empty stub: nothing to say" >&2; exit 0 ;;
+esac
+exec ${VERIFY_CONFIG_CONDUCTOR} "\$@"
+STUB
+chmod +x "$EMPTY_DIR/conductor"
+run_script update-pr-smokes.sh PR_NUMBER=7 "PRIOR_CONTEXTS=[$SMOKE_VERIFY]" "PATH=$GH_DIR/bin:$PATH" GH_RETRY_DELAYS="" \
+  "VERIFY_CONFIG_CONDUCTOR=$EMPTY_DIR/conductor"
+assert_exit 0
+assert_stderr_contains "printed an empty body"
+assert_stderr_contains "empty stub: nothing to say"
+assert_stdout_contains "PR body not updated"
+[ ! -e "$GH_DIR/edited.md" ] || fail "the body was edited: $(cat "$GH_DIR/edited.md")"
+
 case_begin "update-pr-smokes: a pr-body.sh failure warns and is not reported as no smokes"
 printf '%s\n' "## Summary" > "$GH_DIR/body.md"
 rm -f "$GH_DIR/calls" "$GH_DIR/edited.md"

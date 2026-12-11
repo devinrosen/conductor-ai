@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use super::review_state::model::tostring;
 use super::text_scrub::{
-    awk_sentences, capture, drop_leading_empty, input_lines, names_local_path,
+    awk_sentences, capture, drop_leading_empty, input_lines, names_local_path, scrub_lines,
 };
 
 /// The commit's subject and body. `body` is exactly the bytes squash-merge.sh passes to
@@ -160,21 +160,12 @@ pub fn summary(body: &str) -> String {
 
     // Sentences naming a local path.
     let with = format!("{s}\n");
-    let mut scrubbed: Vec<String> = Vec::new();
-    for line in input_lines(&with) {
-        if line.chars().all(char::is_whitespace) {
-            scrubbed.push(String::new());
-            continue;
-        }
-        let kept: Vec<&str> = awk_sentences(line)
-            .into_iter()
-            .filter(|seg| !names_local_path(seg, false))
-            .collect();
-        let out = kept.join(" ");
-        if !out.is_empty() {
-            scrubbed.push(out);
-        }
-    }
+    let scrubbed = scrub_lines(
+        input_lines(&with),
+        awk_sentences,
+        |seg| names_local_path(seg, false),
+        false,
+    );
     let scrubbed = drop_leading_empty(&scrubbed);
 
     // awk paragraph mode: one record per run of non-empty lines, its trailing whitespace
