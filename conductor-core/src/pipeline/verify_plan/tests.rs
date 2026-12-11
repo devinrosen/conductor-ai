@@ -96,7 +96,10 @@ fn untracked_files_count_like_changed_ones() {
     let p = plan(&["README.md", "conductor-cli/src/new_file.rs"], &cfg());
     assert_eq!(p.skip, None);
     assert_eq!(p.crates, paths(&["conductor-cli"]));
-    assert_eq!(p.changed, paths(&["README.md", "conductor-cli/src/new_file.rs"]));
+    assert_eq!(
+        p.changed,
+        paths(&["README.md", "conductor-cli/src/new_file.rs"])
+    );
 }
 
 #[test]
@@ -145,7 +148,9 @@ fn markdown_only_skips_in_both_modes() {
         Some(SKIP_CARGO)
     );
     assert_eq!(
-        plan(&["README.md", "docs/x.md"], &cmd_cfg()).skip.as_deref(),
+        plan(&["README.md", "docs/x.md"], &cmd_cfg())
+            .skip
+            .as_deref(),
         Some(SKIP_COMMANDS)
     );
     // Frontend files are not Rust either.
@@ -211,8 +216,9 @@ fn a_changed_template_smokes_its_workflow_and_callers() {
         p.smoke_skips,
         [SmokeSkip {
             workflow: "template orphan".to_string(),
-            detail: "template orphan has no workflow in this repo (covered by validate --templates)"
-                .to_string(),
+            detail:
+                "template orphan has no workflow in this repo (covered by validate --templates)"
+                    .to_string(),
         }]
     );
     // Without a templates directory a .wft is no pipeline file.
@@ -248,7 +254,11 @@ fn a_templates_directory_with_regex_metacharacters_matches_literally() {
     assert!(p.validate && p.smoke);
     assert_eq!(lines(&p.smokes)[0], "child changed");
     // What the unescaped regex would have matched.
-    for other in ["aab.(x)[1]/child.wft", "abb.x1/child.wft", "a+bX(x)[1]/child.wft"] {
+    for other in [
+        "aab.(x)[1]/child.wft",
+        "abb.x1/child.wft",
+        "a+bX(x)[1]/child.wft",
+    ] {
         let p = plan(&[other], &cfg);
         assert_eq!(p.skip.as_deref(), Some(SKIP_CARGO), "{other}");
     }
@@ -324,7 +334,10 @@ fn the_longest_crate_dir_wins_and_a_root_package_matches_everything() {
         CrateDir::new("outer", "crates/outer"),
         CrateDir::new("inner", "crates/outer/inner"),
     ];
-    assert_eq!(crate_of("crates/outer/inner/src/a.rs", &crates), Some("inner"));
+    assert_eq!(
+        crate_of("crates/outer/inner/src/a.rs", &crates),
+        Some("inner")
+    );
     assert_eq!(crate_of("crates/outer/src/a.rs", &crates), Some("outer"));
     assert_eq!(crate_of("crates/outer-2/src/a.rs", &crates), Some("root"));
     assert_eq!(crate_of("src/main.rs", &crates), Some("root"));
@@ -399,8 +412,7 @@ fn the_caller_walk_handles_loops_self_calls_and_the_shortest_chain() {
 
     // Reached two ways: listed once, with the shortest chain.
     let mut wf = index();
-    wf.files
-        .push(wf_file("top", "top", &["child", "parent"]));
+    wf.files.push(wf_file("top", "top", &["child", "parent"]));
     let (t, _) = smoke_targets(&paths(&[".conductor/workflows/child.wf"]), "", &wf);
     assert_eq!(
         lines(&t),
@@ -468,7 +480,10 @@ fn call_lines_match_whole_names_only() {
     assert_eq!(call_line_callee("# call workflow child"), None);
     assert_eq!(call_line_callee("call agent child"), None);
 
-    assert_eq!(workflow_line_name("workflow real-name {"), Some("real-name"));
+    assert_eq!(
+        workflow_line_name("workflow real-name {"),
+        Some("real-name")
+    );
     assert_eq!(workflow_line_name("  workflow a.b_c"), Some("a.b_c"));
     assert_eq!(workflow_line_name("workflows x"), None);
 
@@ -500,12 +515,12 @@ fn workflow_index_reads_top_level_workflow_files() {
     let idx = workflow_index(dir.path());
     assert_eq!(
         idx.files,
-        [
-            wf_file("a", "alpha", &["b"]),
-            wf_file("b", "b", &[]),
-        ]
+        [wf_file("a", "alpha", &["b"]), wf_file("b", "b", &[]),]
     );
-    assert_eq!(workflow_index(&dir.path().join("none")), WorkflowIndex::default());
+    assert_eq!(
+        workflow_index(&dir.path().join("none")),
+        WorkflowIndex::default()
+    );
 }
 
 // --- resolve_crates ----------------------------------------------------------------------
@@ -518,7 +533,13 @@ const META: &str = r#"{"workspace_root":"/r","packages":[
 #[test]
 fn resolve_crates_uses_the_members_or_the_configured_list() {
     let (c, w) = resolve_crates(&cfg(), || Ok(META.to_string())).unwrap();
-    assert_eq!(c, [CrateDir::new("app", "."), CrateDir::new("core", "crates/core")]);
+    assert_eq!(
+        c,
+        [
+            CrateDir::new("app", "."),
+            CrateDir::new("core", "crates/core")
+        ]
+    );
     assert!(w.is_empty());
 
     let configured = VerifyConfig {
@@ -547,7 +568,10 @@ fn resolve_crates_errors_and_fallbacks() {
 
     // A failed cargo metadata with a list: each dir is the name, with a warning.
     let (c, w) = resolve_crates(&configured, || Err("boom\n".to_string())).unwrap();
-    assert_eq!(c, [CrateDir::new("core", "core"), CrateDir::new("nope", "nope")]);
+    assert_eq!(
+        c,
+        [CrateDir::new("core", "core"), CrateDir::new("nope", "nope")]
+    );
     assert_eq!(w.len(), 1);
     assert!(w[0].starts_with("cargo metadata failed; assuming"), "{w:?}");
     assert!(w[0].ends_with(": boom"), "{w:?}");

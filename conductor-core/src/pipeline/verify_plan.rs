@@ -286,7 +286,10 @@ pub fn decide(
         plan.changed = changed;
         return plan;
     }
-    if rust.iter().any(|p| matches!(*p, "Cargo.toml" | "Cargo.lock")) {
+    if rust
+        .iter()
+        .any(|p| matches!(*p, "Cargo.toml" | "Cargo.lock"))
+    {
         plan.crates = all_crates;
     } else if !rust.is_empty() || !hits.is_empty() {
         let mut selected: HashSet<&str> = hits.iter().copied().collect();
@@ -518,14 +521,19 @@ fn git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
 /// it plus the untracked ones, as verify.sh listed them. `Err` carries the warning to print;
 /// the caller then plans every check.
 pub fn changed_paths(repo_root: &Path, base: &str) -> Result<(String, Vec<String>), String> {
-    let merge_base = git(repo_root, &["merge-base", "HEAD", &format!("origin/{base}")])
-        .or_else(|_| git(repo_root, &["merge-base", "HEAD", base]))
-        .map(|s| s.trim().to_string())
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("could not find the merge base with {base}; checking every crate"))?;
-    let listing_failed = || "git could not list the changed files; checking every crate".to_string();
-    let diff = git(repo_root, &["diff", "--name-only", &merge_base]).map_err(|_| listing_failed())?;
+    let merge_base = git(
+        repo_root,
+        &["merge-base", "HEAD", &format!("origin/{base}")],
+    )
+    .or_else(|_| git(repo_root, &["merge-base", "HEAD", base]))
+    .map(|s| s.trim().to_string())
+    .ok()
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| format!("could not find the merge base with {base}; checking every crate"))?;
+    let listing_failed =
+        || "git could not list the changed files; checking every crate".to_string();
+    let diff =
+        git(repo_root, &["diff", "--name-only", &merge_base]).map_err(|_| listing_failed())?;
     let untracked = git(repo_root, &["ls-files", "--others", "--exclude-standard"])
         .map_err(|_| listing_failed())?;
     let all: Vec<&str> = diff.lines().chain(untracked.lines()).collect();
