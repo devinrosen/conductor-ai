@@ -1148,7 +1148,10 @@ mod tests {
             "message": "May be fixed in abc1234; not re-raised by Test Coverage. no test"
         }]);
         let text = format_review_report(&r);
-        assert!(text.contains("Possibly fixed, not re-raised (1):"), "{text}");
+        assert!(
+            text.contains("Possibly fixed, not re-raised (1):"),
+            "{text}"
+        );
         assert!(text.contains("b.rs:9 (Test Coverage)"), "{text}");
     }
 }
