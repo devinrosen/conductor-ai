@@ -135,10 +135,14 @@ fn changed_paths_lists_the_diff_and_untracked_files() {
 
     // A base that doesn't exist: the warning verify printed, and the caller plans everything.
     let e = changed_paths(root, "no-such-branch").unwrap_err();
-    assert_eq!(
-        e,
-        "could not find the merge base with no-such-branch; checking every crate"
+    assert!(
+        e.starts_with("could not find the merge base with no-such-branch: "),
+        "{e}"
     );
+    assert!(e.ends_with("; checking every crate"), "{e}");
+    // Both merge-base attempts are reported, with the repo path.
+    assert!(e.contains("origin/no-such-branch"), "{e}");
+    assert!(e.contains(&root.display().to_string()), "{e}");
 }
 
 #[test]
@@ -512,15 +516,49 @@ fn workflow_index_reads_top_level_workflow_files() {
     std::fs::write(wf.join("b.wf"), "workflow b {}\n").unwrap();
     std::fs::write(wf.join("sub/c.wf"), "workflow c {}\n").unwrap();
     std::fs::write(wf.join("notes.md"), "x").unwrap();
-    let idx = workflow_index(dir.path());
+    let (idx, warnings) = workflow_index(dir.path());
+    assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(
         idx.files,
         [wf_file("a", "alpha", &["b"]), wf_file("b", "b", &[]),]
     );
+    // A missing directory is an empty index without a warning.
     assert_eq!(
         workflow_index(&dir.path().join("none")),
-        WorkflowIndex::default()
+        (WorkflowIndex::default(), Vec::new())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn workflow_index_warns_about_an_unreadable_workflow_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let wf = dir.path().join(".conductor/workflows");
+    std::fs::create_dir_all(&wf).unwrap();
+    std::fs::write(wf.join("a.wf"), "workflow a {}\n").unwrap();
+    let bad = wf.join("b.wf");
+    std::fs::write(&bad, "workflow b {}\n").unwrap();
+    std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&bad).is_ok() {
+        return; // running as root: permissions don't apply
+    }
+    let (idx, warnings) = workflow_index(dir.path());
+    assert_eq!(idx.files, [wf_file("a", "a", &[])]);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("b.wf"), "{warnings:?}");
+    assert!(
+        warnings[0].contains("callers may be missed"),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn git_errors_name_the_command_repo_and_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = git(dir.path(), &["rev-parse", "--verify", "no-such-ref"]).unwrap_err();
+    assert!(e.contains("git rev-parse --verify no-such-ref"), "{e}");
+    assert!(e.contains(&dir.path().display().to_string()), "{e}");
 }
 
 // --- resolve_crates ----------------------------------------------------------------------

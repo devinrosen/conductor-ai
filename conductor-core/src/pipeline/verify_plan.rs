@@ -482,37 +482,77 @@ pub fn parse_workflow_file(stem: &str, text: &str) -> WorkflowFile {
 }
 
 /// The top-level `.conductor/workflows/*.wf` files under `repo_root` that exist, by file
-/// name. A missing directory is an empty index.
-pub fn workflow_index(repo_root: &Path) -> WorkflowIndex {
+/// name, and a warning for each directory, entry or file that could not be read (such a
+/// workflow is missing from the index, so its callers may go unsmoked). A missing directory
+/// is an empty index with no warning.
+pub fn workflow_index(repo_root: &Path) -> (WorkflowIndex, Vec<String>) {
     let dir = repo_root.join(WORKFLOWS_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return WorkflowIndex::default();
+    let mut warnings = Vec::new();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (WorkflowIndex::default(), warnings);
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "could not read {}: {e}; workflow callers may be missed",
+                dir.display()
+            ));
+            return (WorkflowIndex::default(), warnings);
+        }
     };
-    let mut files: Vec<WorkflowFile> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let file_name = e.file_name().to_string_lossy().into_owned();
-            let stem = file_name.strip_suffix(".wf")?.to_string();
-            let path = e.path();
-            if !path.is_file() {
-                return None;
+    let mut files: Vec<WorkflowFile> = Vec::new();
+    for entry in entries {
+        let e = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                warnings.push(format!(
+                    "could not read an entry of {}: {err}; workflow callers may be missed",
+                    dir.display()
+                ));
+                continue;
             }
-            let bytes = std::fs::read(&path).ok()?;
-            Some(parse_workflow_file(&stem, &String::from_utf8_lossy(&bytes)))
-        })
-        .collect();
+        };
+        let file_name = e.file_name().to_string_lossy().into_owned();
+        let Some(stem) = file_name.strip_suffix(".wf") else {
+            continue;
+        };
+        let path = e.path();
+        if !path.is_file() {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => files.push(parse_workflow_file(stem, &String::from_utf8_lossy(&bytes))),
+            Err(err) => warnings.push(format!(
+                "could not read {}: {err}; workflow callers may be missed",
+                path.display()
+            )),
+        }
+    }
     files.sort_by(|a, b| a.stem.cmp(&b.stem));
-    WorkflowIndex { files }
+    (WorkflowIndex { files }, warnings)
 }
 
+/// Run git in `repo_root`; the error names the command, the repo and git's stderr (or its
+/// exit status when stderr is empty).
 fn git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let cmd = format!("git {}", args.join(" "));
     let out = Command::new("git")
         .args(args)
         .current_dir(repo_root)
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("could not run `{cmd}` in {}: {e}", repo_root.display()))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+            format!("exited with {}", out.status)
+        } else {
+            stderr
+        };
+        return Err(format!(
+            "`{cmd}` failed in {}: {detail}",
+            repo_root.display()
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -525,17 +565,23 @@ pub fn changed_paths(repo_root: &Path, base: &str) -> Result<(String, Vec<String
         repo_root,
         &["merge-base", "HEAD", &format!("origin/{base}")],
     )
-    .or_else(|_| git(repo_root, &["merge-base", "HEAD", base]))
+    .or_else(|origin_err| {
+        git(repo_root, &["merge-base", "HEAD", base])
+            .map_err(|local_err| format!("{origin_err}; {local_err}"))
+    })
     .map(|s| s.trim().to_string())
-    .ok()
-    .filter(|s| !s.is_empty())
-    .ok_or_else(|| format!("could not find the merge base with {base}; checking every crate"))?;
-    let listing_failed =
-        || "git could not list the changed files; checking every crate".to_string();
-    let diff =
-        git(repo_root, &["diff", "--name-only", &merge_base]).map_err(|_| listing_failed())?;
+    .and_then(|s| {
+        if s.is_empty() {
+            Err("git merge-base printed nothing".to_string())
+        } else {
+            Ok(s)
+        }
+    })
+    .map_err(|e| format!("could not find the merge base with {base}: {e}; checking every crate"))?;
+    let diff = git(repo_root, &["diff", "--name-only", &merge_base])
+        .map_err(|e| format!("git could not list the changed files: {e}; checking every crate"))?;
     let untracked = git(repo_root, &["ls-files", "--others", "--exclude-standard"])
-        .map_err(|_| listing_failed())?;
+        .map_err(|e| format!("git could not list the changed files: {e}; checking every crate"))?;
     let all: Vec<&str> = diff.lines().chain(untracked.lines()).collect();
     Ok((merge_base, normalize_paths(&all)))
 }

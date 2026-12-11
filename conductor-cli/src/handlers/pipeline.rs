@@ -623,9 +623,7 @@ pub fn handle_verify_plan(
             return Ok(1);
         }
     };
-    let wf = pipeline::workflow_index(root);
-
-    let mut warnings = Vec::new();
+    let (wf, mut warnings) = pipeline::workflow_index(root);
     let mut merge_base = None;
     let changed: Option<Vec<String>> = match paths {
         Some(p) => {
