@@ -406,7 +406,7 @@ fn a_loop_over_its_cost_ceiling_with_continue_writes_its_loop_row() {
             workflow_name: "budget".to_string(),
             parent_run_id: parent.id,
             dry_run: false,
-            trigger: "test".to_string(),
+            trigger: "manual".to_string(),
             definition_snapshot: None,
             parent_workflow_run_id: None,
         })
