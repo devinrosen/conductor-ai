@@ -4,9 +4,13 @@
 # CLAUDE.md requires every PR that changes a .conductor/workflows/*.wf file or a
 # conductor-core/templates/*.wft template to carry a passing
 # `conductor workflow validate --dry-run <name>`, and a changed child workflow also
-# needs a smoke of the workflows that call it. verify.sh pipes its changed-file list
-# (newline-separated paths) into this script, so the smokes run inside every verify
-# and a failing one goes back to implement like any failed check.
+# needs a smoke of the workflows that call it. verify.sh passes its plan (SMOKE_PLAN, the
+# JSON of `conductor pipeline verify-plan`, #3706) to this script, so the smokes run inside
+# every verify and a failing one goes back to implement like any failed check. Without
+# SMOKE_PLAN it reads changed paths (newline-separated) on stdin and asks
+# `conductor pipeline verify-plan --paths <file> --smokes-only` for the targets
+# (lib-verify-config.sh's vc_smoke_targets). Either way the targets are decided in
+# conductor-core's pipeline::verify_plan; this script only runs them.
 #
 # Targets:
 #   - each changed top-level .conductor/workflows/*.wf that still exists, under the
@@ -41,7 +45,8 @@
 #
 # A config error exits 1 with the message on stderr.
 #
-# Env: SMOKE_CONDUCTOR, SMOKE_DETECT_ONLY=1 (print the targets and stop, for tests).
+# Env: SMOKE_PLAN (a file holding the plan JSON), SMOKE_CONDUCTOR, SMOKE_DETECT_ONLY=1
+# (print the targets and stop, for tests).
 set -uo pipefail
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
@@ -59,95 +64,29 @@ if ! vc_load; then
   exit 1
 fi
 
-wf_dir=".conductor/workflows"
-
-# workflow_name FILE — the name on the `workflow <name>` line, else the file stem.
-workflow_name() {
-  local n
-  n=$(sed -n -E 's/^[[:space:]]*workflow[[:space:]]+([A-Za-z0-9_.-]+).*/\1/p' "$1" | head -n 1)
-  [ -n "$n" ] || n=$(basename "$1" .wf)
-  printf '%s' "$n"
-}
-
-changed_names=""   # newline-separated workflow names
-skipped=""         # lines: "<name>\t<detail>"
 nl='
 '
-
-add_changed() {
-  case "${nl}${changed_names}${nl}" in
-    *"${nl}$1${nl}"*) ;;
-    *) changed_names="${changed_names:+${changed_names}${nl}}$1" ;;
-  esac
-}
-
-while IFS= read -r path; do
-  case "$path" in
-    .conductor/workflows/*.wf)
-      rest="${path#.conductor/workflows/}"
-      case "$rest" in */*) continue ;; esac
-      [ -f "$path" ] || continue
-      add_changed "$(workflow_name "$path")"
-      ;;
-    *.wft)
-      [ -n "${VC_TEMPLATES}" ] || continue
-      case "$path" in "${VC_TEMPLATES}"/*) ;; *) continue ;; esac
-      rest="${path#"${VC_TEMPLATES}"/}"
-      case "$rest" in */*) continue ;; esac
-      stem="${rest%.wft}"
-      if [ -f "${wf_dir}/${stem}.wf" ]; then
-        add_changed "$(workflow_name "${wf_dir}/${stem}.wf")"
-      else
-        skipped="${skipped}template ${stem}	template ${stem} has no workflow in this repo (covered by validate --templates)${nl}"
-      fi
-      ;;
-  esac
-done
-
-changed_sorted=$(printf '%s\n' "$changed_names" | sed '/^$/d' | sort -u)
-
-# Callers, transitively (#3473): breadth-first from the changed workflows, each caller
-# once, first discovery (the shortest chain) wins. A workflow is a caller of C when its
-# file has a `call workflow C` line. The visited set also ends call loops.
-ancestors=""  # lines: "<name>\t<reason>", in discovery order
-if [ -n "$changed_sorted" ]; then
-  callers=""  # lines: "<caller>\t<callee>" for every call line in the repo
-  for f in "${wf_dir}"/*.wf; do
-    [ -f "$f" ] || continue
-    pname=$(workflow_name "$f")
-    for callee in $(sed -n -E 's/^[[:space:]]*call[[:space:]]+workflow[[:space:]]+([A-Za-z0-9_.-]+)([[:space:]{].*)?$/\1/p' "$f" | sort -u); do
-      [ "$pname" = "$callee" ] && continue
-      callers="${callers}${pname}	${callee}${nl}"
-    done
-  done
-  visited="$changed_sorted"
-  frontier="$changed_sorted"
-  while [ -n "$frontier" ]; do
-    next=""
-    while IFS= read -r c; do
-      [ -n "$c" ] || continue
-      if [ "$(printf '%s\n' "$changed_sorted" | grep -cxF -- "$c")" -gt 0 ]; then
-        creason="calls ${c}"
-      else
-        prev=$(printf '%s' "$ancestors" | awk -F'\t' -v n="$c" '$1 == n { print $2; exit }')
-        creason="calls ${c}, which ${prev}"
-      fi
-      for p in $(printf '%s' "$callers" | awk -F'\t' -v c="$c" '$2 == c { print $1 }' | sort -u); do
-        case "${nl}${visited}${nl}" in *"${nl}${p}${nl}"*) continue ;; esac
-        visited="${visited}${nl}${p}"
-        ancestors="${ancestors}${p}	${creason}${nl}"
-        next="${next:+${next}${nl}}${p}"
-      done
-    done <<< "$frontier"
-    frontier=$(printf '%s\n' "$next" | sed '/^$/d' | sort -u)
-  done
+# The targets: `.smokes` ({workflow, reason}) and `.smoke_skips` ({workflow, detail}).
+if [ -n "${SMOKE_PLAN:-}" ]; then
+  if ! plan_json=$(cat "${SMOKE_PLAN}"); then
+    echo "smoke-workflows.sh: could not read SMOKE_PLAN ${SMOKE_PLAN}" >&2
+    exit 1
+  fi
+else
+  if ! vc_smoke_targets; then
+    echo "smoke-workflows.sh: ${VC_ERROR}" >&2
+    exit 1
+  fi
+  plan_json="${VC_PLAN}"
 fi
-
-targets=""  # lines: "<name>\t<reason>"
-while IFS= read -r n; do
-  [ -n "$n" ] && targets="${targets}${n}	changed${nl}"
-done <<< "$changed_sorted"
-targets="${targets}${ancestors}"
+if ! targets=$(jq -r '(.smokes // [])[] | "\(.workflow)\t\(.reason)"' <<< "${plan_json}" 2>&1) \
+   || ! skipped=$(jq -r '(.smoke_skips // [])[] | "\(.workflow)\t\(.detail)"' <<< "${plan_json}" 2>&1); then
+  echo "smoke-workflows.sh: the plan is not readable: ${targets}${skipped:-}" >&2
+  exit 1
+fi
+# Lines: "<name>\t<reason>" and "<name>\t<detail>", each newline-terminated.
+[ -z "${targets}" ] || targets="${targets}${nl}"
+[ -z "${skipped}" ] || skipped="${skipped}${nl}"
 
 if [ "${SMOKE_DETECT_ONLY:-}" = "1" ]; then
   printf '%s' "$targets" | tr '\t' ' '

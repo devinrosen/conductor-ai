@@ -13,6 +13,7 @@ pub mod pin;
 pub mod resolve;
 pub mod smoke;
 pub mod verify_config;
+pub mod verify_plan;
 
 pub use base::{
     asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
@@ -49,6 +50,10 @@ pub use resolve::{
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
     load_verify_config, parse_verify_config, VerifyConfig, VerifyConfigError, VERIFY_CONFIG_PATH,
+};
+pub use verify_plan::{
+    changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, workflow_index,
+    CrateDir, SmokePlan, SmokeSkip, SmokeTarget, VerifyPlan, WorkflowIndex,
 };
 
 use std::collections::BTreeMap;

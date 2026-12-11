@@ -86,6 +86,8 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'conductor-core/src/pipeline/verify_config.rs'
               - 'conductor-core/src/pipeline/verify_config/**'
+              - 'conductor-core/src/pipeline/verify_plan.rs'
+              - 'conductor-core/src/pipeline/verify_plan/**'
               - 'conductor-cli/src/handlers/pipeline.rs'
 
   fmt:

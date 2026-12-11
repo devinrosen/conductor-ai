@@ -177,6 +177,17 @@ commit_file "$repo" .conductor/workflows/stem.wf "workflow real-name {
 detect .conductor/workflows/stem.wf
 assert_eq "real-name changed" "$STDOUT" "targets"
 
+case_begin "SMOKE_PLAN gives the targets as they are, and stdin is not read"
+new_repo
+plan_file=$(mktemp "$TEST_TMP/plan.XXXXXX")
+printf '%s\n' '{"smokes":[{"workflow":"grand","reason":"calls parent"}],"smoke_skips":[{"workflow":"template t","detail":"no workflow"}],"crates":[]}' > "$plan_file"
+STDOUT=$(printf '%s\n' .conductor/workflows/child.wf | SMOKE_PLAN="$plan_file" SMOKE_DETECT_ONLY=1 bash "$SCRIPTS/smoke-workflows.sh" 2>&1)
+EXIT=$?
+assert_exit 0
+assert_eq "grand calls parent
+skip template t: no workflow" "$STDOUT" "targets"
+rm -f "$plan_file"
+
 # --- stub conductor -----------------------------------------------------------------
 # The stub logs its args and prints the contents of $SMOKE_STUB_DIR/<workflow>.out
 # (default: a JSON pass object), exiting with <workflow>.rc (default 0).

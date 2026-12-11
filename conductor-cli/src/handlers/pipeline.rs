@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use conductor_core::pipeline::{self, DriftReport};
 use rusqlite::Connection;
 
-use crate::commands::{PipelineCommands, VerifyConfigFormat};
+use crate::commands::{PipelineCommands, VerifyConfigFormat, VerifyPlanFormat};
 
 /// Run a `pipeline` subcommand and return the process exit code.
 pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
@@ -40,6 +40,21 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
         PipelineCommands::VerifyConfig { repo, file, format } => {
             handle_verify_config(repo.as_deref(), file.as_deref(), format)
         }
+        PipelineCommands::VerifyPlan {
+            repo,
+            file,
+            base,
+            paths,
+            smokes_only,
+            format,
+        } => handle_verify_plan(
+            repo.as_deref(),
+            file.as_deref(),
+            base,
+            paths.as_deref(),
+            smokes_only,
+            format,
+        ),
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {
             bail!(
                 "`pipeline bump` and `pipeline smoke` need the database and are dispatched after \
@@ -578,6 +593,103 @@ pub fn handle_verify_config(
         VerifyConfigFormat::Sh => print!("{}", config.to_shell()),
         VerifyConfigFormat::Json => println!("{}", serde_json::to_string_pretty(&config)?),
     }
+    Ok(0)
+}
+
+/// Print which checks verify.sh runs (#3706). The config is `--file`, else
+/// `<repo>/.conductor/verify.toml`; the changed files come from `--paths` (a file, or `-` for
+/// stdin), else from git against `--base`, `$FEATURE_BASE_BRANCH` or `main`. Needs no
+/// database and no config. Exit 0, or 1 with a config or crate error on stderr; a failed
+/// diff is exit 0 with `unknown_diff`.
+pub fn handle_verify_plan(
+    repo: Option<&Path>,
+    file: Option<&Path>,
+    base: Option<String>,
+    paths: Option<&Path>,
+    smokes_only: bool,
+    format: VerifyPlanFormat,
+) -> Result<i32> {
+    let VerifyPlanFormat::Json = format;
+    let root = repo.unwrap_or(Path::new("."));
+    let path = match file {
+        Some(file) => file.to_path_buf(),
+        None if repo.is_some() => root.join(pipeline::VERIFY_CONFIG_PATH),
+        None => PathBuf::from(pipeline::VERIFY_CONFIG_PATH),
+    };
+    let config = match pipeline::load_verify_config(&path, &path.to_string_lossy()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(1);
+        }
+    };
+    let wf = pipeline::workflow_index(root);
+
+    let mut warnings = Vec::new();
+    let mut merge_base = None;
+    let changed: Option<Vec<String>> = match paths {
+        Some(p) => {
+            let text = if p == Path::new("-") {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+                    .context("could not read the paths from stdin")?;
+                s
+            } else {
+                std::fs::read_to_string(p)
+                    .with_context(|| format!("could not read {}", p.display()))?
+            };
+            Some(text.lines().map(str::to_string).collect())
+        }
+        None => {
+            let base = base
+                .filter(|b| !b.is_empty())
+                .or_else(|| std::env::var("FEATURE_BASE_BRANCH").ok())
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            match pipeline::changed_paths(root, &base) {
+                Ok((mb, list)) => {
+                    merge_base = Some(mb);
+                    Some(list)
+                }
+                Err(w) => {
+                    warnings.push(w);
+                    None
+                }
+            }
+        }
+    };
+
+    if smokes_only {
+        let list = changed.as_deref().unwrap_or_default();
+        let (smokes, smoke_skips) = pipeline::smoke_targets(list, &config.templates, &wf);
+        for w in &warnings {
+            eprintln!("WARNING: {w}");
+        }
+        let out = pipeline::SmokePlan {
+            smokes,
+            smoke_skips,
+        };
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(0);
+    }
+
+    let crates = match pipeline::resolve_crates(&config, || pipeline::run_cargo_metadata(root)) {
+        Ok((crates, crate_warnings)) => {
+            warnings.extend(crate_warnings);
+            crates
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(1);
+        }
+    };
+    let mut plan = pipeline::decide(changed.as_deref(), &config, &crates, &wf);
+    plan.merge_base = merge_base;
+    plan.warnings = warnings;
+    for w in &plan.warnings {
+        eprintln!("WARNING: {w}");
+    }
+    println!("{}", serde_json::to_string(&plan)?);
     Ok(0)
 }
 

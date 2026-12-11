@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# verify.sh: which checks run for which changed files, with a stub cargo and a
-# fake .conductor/tests/run.sh in each scratch repo (never the real suite).
+# verify.sh: running the checks the plan names, with a stub cargo and a fake
+# .conductor/tests/run.sh in each scratch repo (never the real suite). Which checks run for
+# which changed files is `conductor pipeline verify-plan`'s decision, tested in Rust
+# (conductor-core/src/pipeline/verify_plan/tests.rs, #3706); the cases here run the plan
+# end to end, one or more per plan field.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -155,12 +158,6 @@ assert_no_markers
 assert_eq "pass" "$(check_status)" "check status"
 assert_jq '[.checks[] | select(.name == "pipeline script tests") | .summary][0] | contains("passed: 3")'
 
-case_begin "tests change runs the check"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/tests/test-x.sh "echo hi" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_eq "pass" "$(check_status)" "check status"
-
 case_begin "failing fixture: has_failures with the case name"
 new_repo "$FAILING"
 commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
@@ -176,21 +173,6 @@ commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_eq "fail" "$(build_status)" "build status"
 assert_eq "pass" "$(check_status)" "check status"
-
-case_begin "Rust-only change does not run it"
-new_repo "$PASSING"
-commit_file "$repo" conductor-core/src/lib.rs "pub fn f() {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_eq "none" "$(check_status)" "check status"
-[ ! -e "$repo/ran-sentinel" ] || fail "run.sh ran for a Rust-only change"
-
-case_begin "other .conductor/ change does not run it"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_eq "none" "$(check_status)" "check status"
-assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 1'
-[ ! -e "$repo/ran-sentinel" ] || fail "run.sh ran for a .wf-only change"
 
 smoke_status() { # status of the workflow smokes check, or "none"
   flow_output | jq -r '[.checks[] | select(.name == "workflow smokes") | .status][0] // "none"'
@@ -215,25 +197,11 @@ assert_eq "fail" "$(smoke_status)" "smokes status"
 assert_context_contains "x (changed) run 01TESTFAIL"
 assert_jq '.smokes[0].status == "fail"'
 
-case_begin "scripts-only change runs no smokes"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/scripts/foo.sh "echo hi" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_eq "none" "$(smoke_status)" "smokes status"
-assert_jq '.smokes == []'
-
-case_begin "a .wft change smokes the same-name workflow"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
-commit_file "$repo" conductor-core/templates/x.wft "template" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_eq "pass" "$(smoke_status)" "smokes status"
-assert_jq '.smokes[0].workflow == "x"'
-
 # #3692: a pipe into `grep -q` under pipefail read a match as no match when grep exited
-# before the writer was done (SIGPIPE, 141). The .wf change comes first in the change list and
-# ~270 KiB of untracked paths follow, far more than a pipe holds, so that form fails here on
-# every run.
+# before the writer was done (SIGPIPE, 141), and verify-and-merge skipped the smokes of a .wf
+# change. The decision is verify-plan's now (#3706); this keeps the regression end to end:
+# the .wf change comes first in the change list and ~270 KiB of untracked paths follow, far
+# more than a pipe holds.
 case_begin "a .wf change before a change list larger than a pipe buffer still validates and smokes"
 new_repo "$PASSING"
 commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
@@ -252,6 +220,56 @@ commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_eq "skipped" "$(smoke_status)" "smokes status"
 assert_jq '.smokes == []'
+
+case_begin "a .wf change smokes the workflows that call it, with the plan's reasons"
+new_repo "$PASSING"
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
+commit_file "$repo" .conductor/workflows/caller.wf "workflow caller {
+  do {
+    call workflow x
+  }
+}" base
+git -C "$repo" branch -f main HEAD
+commit_file "$repo" .conductor/workflows/x.wf "workflow x {
+}" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_eq "pass" "$(smoke_status)" "smokes status"
+assert_jq '[.smokes[] | "\(.workflow) \(.reason) \(.status)"] == ["x changed pass", "caller calls x pass"]'
+
+case_begin "an unknown diff checks every crate, validates, runs the script tests and names the skipped smokes"
+new_repo "$PASSING"
+commit_file "$repo" README.md "hi" change
+run_script verify.sh FEATURE_BASE_BRANCH=no-such-branch
+assert_exit 0
+assert_no_markers
+assert_stderr_contains "could not find the merge base with no-such-branch; checking every crate"
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest")) | .name] == ["cargo nextest -p conductor-core", "cargo nextest -p conductor-cli", "cargo nextest -p conductor-tui", "cargo nextest -p conductor-web"]'
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "pass" "$(check_status)" "script tests status"
+assert_jq '[.checks[] | select(.name == "workflow smokes")][0] | .status == "skipped" and .summary == "not run: could not list the changed files"'
+assert_jq '[.checks[] | select(.name == "flaky tests")][0].summary | contains("no merge base")'
+
+case_begin "a conductor without verify-plan checks everything instead of failing"
+new_repo "$PASSING"
+commit_file "$repo" README.md "hi" change
+OLD_CONDUCTOR=$(scratch_dir)
+cat > "$OLD_CONDUCTOR/conductor" <<SHIM
+#!/usr/bin/env bash
+case "\$2" in verify-plan) echo "error: unrecognized subcommand 'verify-plan'" >&2; exit 2 ;; esac
+exec "${VERIFY_CONFIG_CONDUCTOR:?run.sh sets it}" "\$@"
+SHIM
+chmod +x "$OLD_CONDUCTOR/conductor"
+run_script verify.sh FEATURE_BASE_BRANCH=main VERIFY_CONFIG_CONDUCTOR="$OLD_CONDUCTOR/conductor"
+assert_exit 0
+assert_no_markers
+assert_stderr_contains "has no \`pipeline verify-plan\`"
+assert_stderr_contains "checking everything"
+assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 4'
+assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
+assert_eq "pass" "$(check_status)" "script tests status"
+assert_jq '[.checks[] | select(.name == "workflow smokes")][0].status == "skipped"'
 
 # --- the real database (#3469) -------------------------------------------------
 
@@ -664,81 +682,7 @@ commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
 
-case_begin "config: a verify.toml-only change runs validate and no smokes (#3578)"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/verify.toml "# changed
-${CONDUCTOR_AI_CONFIG:-}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-assert_eq "none" "$(smoke_status)" "smokes status"
-assert_eq "none" "$(check_status)" "pipeline script tests status"
-has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
-
-case_begin "config: a pipeline.toml-only change runs validate and no smokes (#3578)"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/pipeline.toml 'base = "0.24.1"' change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-assert_eq "none" "$(smoke_status)" "smokes status"
-assert_eq "none" "$(check_status)" "pipeline script tests status"
-has_call "run -q --bin conductor -- workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
-
 # --- [path_crates] (#3607) --------------------------------------------------------
-# A copy of conductor-ai's config plus its [path_crates] table; the shared
-# CONDUCTOR_AI_CONFIG stays without it, so the cases above keep their selection.
-CONDUCTOR_AI_PATH_CONFIG="${CONDUCTOR_AI_CONFIG}
-
-[path_crates]
-\".conductor/\" = [\"conductor-core\", \"conductor-cli\"]
-\"pipeline/\"   = [\"conductor-core\", \"conductor-cli\"]"
-
-case_begin "path_crates: a verify.wf-only change runs conductor-core's and conductor-cli's nextest"
-REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/workflows/verify.wf "workflow verify {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-has_call "nextest run -p conductor-core --no-fail-fast --no-tests=pass --features test-helpers" || fail "no core nextest: $(cat "$STUB_DIR/calls")"
-has_call "nextest run -p conductor-cli --no-fail-fast --no-tests=pass" || fail "no cli nextest: $(cat "$STUB_DIR/calls")"
-has_call "clippy -p conductor-core --all-targets -- -D warnings" || fail "no core clippy"
-has_call "clippy -p conductor-cli --all-targets -- -D warnings" || fail "no cli clippy"
-if grep -qE 'nextest run -p conductor-(tui|web)|clippy -p conductor-(tui|web)' "$STUB_DIR/calls"; then fail "tui or web was checked: $(cat "$STUB_DIR/calls")"; fi
-assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 1'
-assert_eq "pass" "$(smoke_status)" "smokes status"
-unset REPO_CONFIG
-
-case_begin "path_crates: a pipeline/-only change runs the mapped crates and no validate"
-REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
-new_repo "$PASSING"
-commit_file "$repo" pipeline/README.md "docs" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-has_call "nextest run -p conductor-core --no-fail-fast --no-tests=pass --features test-helpers" || fail "no core nextest: $(cat "$STUB_DIR/calls")"
-has_call "nextest run -p conductor-cli --no-fail-fast --no-tests=pass" || fail "no cli nextest"
-assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 0'
-unset REPO_CONFIG
-
-case_begin "path_crates: a tui Rust change plus a .conductor/ change checks tui, core and cli"
-REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
-new_repo "$PASSING"
-commit_file "$repo" conductor-tui/src/lib.rs "pub fn t() {}" change
-commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name | startswith("cargo nextest")) | .name] == ["cargo nextest -p conductor-core", "cargo nextest -p conductor-cli", "cargo nextest -p conductor-tui"]'
-unset REPO_CONFIG
-
-case_begin "path_crates: a path outside every key still skips the checks"
-REPO_CONFIG="${CONDUCTOR_AI_PATH_CONFIG}"
-new_repo "$PASSING"
-commit_file "$repo" docs/x.md "docs" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_context_contains "checks skipped"
-unset REPO_CONFIG
-
 case_begin "path_crates: a mapped crate that is not checked fails as a config error"
 REPO_CONFIG='crates = ["conductor-core"]
 
@@ -749,31 +693,6 @@ commit_file "$repo" pipeline/README.md "docs" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_marker has_failures
 assert_context_contains "not a checked crate"
-unset REPO_CONFIG
-
-case_begin "path_crates: no table, a .conductor/-only change runs no nextest"
-new_repo "$PASSING"
-commit_file "$repo" .conductor/workflows/verify.wf "workflow verify {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-if grep -qF -- nextest "$STUB_DIR/calls"; then fail "nextest ran without the table: $(cat "$STUB_DIR/calls")"; fi
-assert_jq '[.checks[] | select(.name == "conductor workflow validate")] | length == 1'
-commit_file "$repo" docs/x.md "docs" docs
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 0'
-
-case_begin "config: only the configured crates are checked, mapped by directory"
-REPO_CONFIG='crates = ["beta"]'
-new_repo "$PASSING"
-printf 'alpha crates/alpha\nbeta crates/beta\n' > "$STUB_DIR/crates"
-commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name | startswith("cargo nextest"))] | length == 0'
-commit_file "$repo" crates/beta/src/lib.rs "pub fn b() {}" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_jq '[.checks[] | .name] | index("cargo nextest -p beta") != null and index("cargo clippy -p beta") != null'
 unset REPO_CONFIG
 
 case_begin "config: clippy_args reach clippy before the -- and not nextest"
@@ -813,40 +732,6 @@ has_call "conductor workflow validate --all --path ." || fail "validate call: $(
 commit_file "$repo" crates/alpha/src/lib.rs "pub fn a() {}" change
 run_script verify.sh FEATURE_BASE_BRANCH=main
 has_call "nextest run -p alpha --no-fail-fast --no-tests=pass" || fail "nextest call: $(cat "$STUB_DIR/calls")"
-unset REPO_CONFIG
-
-case_begin "config: a change under the templates directory triggers validate and smokes"
-REPO_CONFIG='templates = "tpl"'
-new_repo "$PASSING"
-commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
-base_on_main
-commit_file "$repo" tpl/x.wft "template" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-assert_eq "pass" "$(smoke_status)" "smokes status"
-has_call "conductor workflow validate --all --templates --path ." || fail "validate call: $(cat "$STUB_DIR/calls")"
-unset REPO_CONFIG
-
-case_begin "config: a templates directory with a regex metacharacter still triggers validate and smokes"
-REPO_CONFIG='templates = "tpl.d+x"'
-new_repo "$PASSING"
-commit_file "$repo" .conductor/workflows/x.wf "workflow x {}" base
-base_on_main
-commit_file "$repo" tpl.d+x/x.wft "template" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '[.checks[] | select(.name == "conductor workflow validate") | .status][0] == "pass"'
-assert_eq "pass" "$(smoke_status)" "smokes status"
-unset REPO_CONFIG
-
-case_begin "no templates configured: a change under that directory triggers nothing"
-REPO_CONFIG='conductor = "conductor"'
-new_repo "$PASSING"
-commit_file "$repo" tpl/x.wft "template" change
-run_script verify.sh FEATURE_BASE_BRANCH=main
-assert_exit 0
-assert_jq '.checks == []'
 unset REPO_CONFIG
 
 case_begin "a bad config fails one verify config check and runs nothing else"
