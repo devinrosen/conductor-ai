@@ -58,8 +58,38 @@ branch-built `conductor workflow validate --all` in a repo holding only `pipelin
 `scripts/release/package-base.sh X.Y.Z <outdir>` builds, from the committed tree:
 
 - `conductor-pipeline-base-X.Y.Z.tar.gz`: `.conductor/<dirs>/...` plus
-  `.conductor/pipeline-base.toml`, a manifest stamped with `version` and the source `commit`.
+  `.conductor/pipeline-base.toml`, a manifest stamped with `version`, the source `commit` and,
+  when `pipeline/base.toml` sets one, `min_conductor` (see below).
 - `conductor-pipeline-base-X.Y.Z.tar.gz.sha256`: its SHA-256 in `sha256sum` format.
+
+### The oldest conductor a base runs on: `min_conductor`
+
+A base's scripts may call `conductor` subcommands that older binaries lack. `pipeline/base.toml`
+can say so with an optional top-level `min_conductor = "X.Y.Z"`; `package-base.sh` copies it
+into the packaged manifest next to `version` and `commit`, and fails, writing nothing, when it
+isn't X.Y.Z or is above the base's own `version` (#3704). A base without the field runs on any
+conductor, as before.
+
+The installed conductor refuses a base whose `min_conductor` is newer than itself, at:
+
+- a workflow run's start, before the run row is created or any step runs, and a child run, a
+  resume (against the run's recorded base) and a run following a newer pin in its worktree;
+- `conductor workflow validate`, `--all` and its `--dry-run` smokes (and so `pipeline smoke`),
+  before any check runs;
+- `conductor pipeline fetch`, after it has downloaded, verified and cached the base, so the cache
+  is ready once conductor is upgraded;
+- `conductor pipeline bump`, before it fetches the repo's origin or creates the worktree.
+
+The same check applies to an unreleased base from `CONDUCTOR_PIPELINE_BASE_DIR` / `--base-dir`.
+Listings (TUI, web, `pipeline drift`) don't check. Every entry point gives one message:
+
+```
+pipeline base 0.30.0 needs conductor 0.30.0 or later, but this conductor is 0.29.1. Upgrade it:
+run ./install-cli.sh in a conductor-ai checkout (or scripts/release/finish.sh when finishing a
+release), then retry
+```
+
+There is no bash fallback for a subcommand the binary lacks: the refusal is the contract.
 
 `scripts/release/bump.sh` bumps `version` here with the crates, and the Release workflow
 packages the base before it tags and attaches both files to the GitHub release.

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::is_pipeline_dir;
-use super::pin::{io_err, read_pin, validate_version};
+use super::pin::{compare_versions, io_err, read_pin, validate_version};
 
 const DOWNLOAD_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -53,6 +53,9 @@ pub struct FetchedBase {
     pub sha256: String,
     /// Source commit from the stamped manifest.
     pub commit: String,
+    /// The oldest conductor that can run this base (`min_conductor` in the manifest), or
+    /// `None` when the base names none (#3704). Checked by [`check_min_conductor`].
+    pub min_conductor: Option<String>,
     /// False when the version was already cached and nothing was downloaded.
     pub fetched: bool,
 }
@@ -61,16 +64,58 @@ pub struct FetchedBase {
 struct Manifest {
     version: String,
     commit: String,
+    /// Optional: the oldest conductor that can run the base, as X.Y.Z (#3704).
+    #[serde(default)]
+    min_conductor: Option<String>,
 }
 
 fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| ConductorError::InvalidInput("pipeline base manifest is not UTF-8".into()))?;
-    toml::from_str(text).map_err(|e| {
+    let manifest: Manifest = toml::from_str(text).map_err(|e| {
         ConductorError::InvalidInput(format!(
             "invalid pipeline base manifest {MANIFEST_PATH}: {e}"
         ))
-    })
+    })?;
+    if let Some(min) = &manifest.min_conductor {
+        validate_version(min).map_err(|_| {
+            ConductorError::InvalidInput(format!(
+                "invalid pipeline base manifest {MANIFEST_PATH}: min_conductor '{min}' is not \
+                 X.Y.Z, for example 0.29.0"
+            ))
+        })?;
+    }
+    Ok(manifest)
+}
+
+/// Refuse a base whose `min_conductor` is newer than `running` (#3704). `base_version` names
+/// the base in the message. A base without the field is always accepted.
+pub fn check_min_conductor_for(
+    base_version: &str,
+    min_conductor: Option<&str>,
+    running: &str,
+) -> Result<()> {
+    match min_conductor {
+        Some(min) if compare_versions(min, running) == std::cmp::Ordering::Greater => {
+            Err(ConductorError::InvalidInput(format!(
+                "pipeline base {base_version} needs conductor {min} or later, but this conductor \
+                 is {running}. Upgrade it: run ./install-cli.sh in a conductor-ai checkout (or \
+                 scripts/release/finish.sh when finishing a release), then retry"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuse `base` when it needs a newer conductor than this binary ([`crate::build_info::VERSION`]).
+/// The one check every entry point shares: run start and resume, `workflow validate`,
+/// `pipeline fetch` and `pipeline bump`.
+pub fn check_min_conductor(base: &FetchedBase) -> Result<()> {
+    check_min_conductor_for(
+        &base.version,
+        base.min_conductor.as_deref(),
+        crate::build_info::VERSION,
+    )
 }
 
 fn cached_info(dir: &Path, version: &str) -> Option<FetchedBase> {
@@ -87,6 +132,7 @@ fn cached_info(dir: &Path, version: &str) -> Option<FetchedBase> {
         version: version.to_string(),
         sha256,
         commit: manifest.commit,
+        min_conductor: manifest.min_conductor,
         fetched: false,
     })
 }
@@ -257,6 +303,7 @@ pub fn fetch_base(
         version: version.to_string(),
         sha256: actual,
         commit: manifest.commit,
+        min_conductor: manifest.min_conductor,
         fetched: true,
     })
 }
@@ -346,6 +393,7 @@ pub fn local_base(dir: &Path) -> Result<FetchedBase> {
         version: manifest.version,
         sha256: local_tree_sha256(dir)?,
         commit: manifest.commit,
+        min_conductor: manifest.min_conductor,
         fetched: false,
     })
 }
@@ -415,7 +463,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn good_tarball(version: &str) -> Vec<u8> {
-        let manifest = format!("version = \"{version}\"\ncommit = \"abc123\"\n");
+        good_tarball_requiring(version, None)
+    }
+
+    /// [`good_tarball`] whose manifest names `min_conductor` when given.
+    pub(crate) fn good_tarball_requiring(version: &str, min_conductor: Option<&str>) -> Vec<u8> {
+        let mut manifest = format!("version = \"{version}\"\ncommit = \"abc123\"\n");
+        if let Some(min) = min_conductor {
+            manifest.push_str(&format!("min_conductor = \"{min}\"\n"));
+        }
         tarball(&[
             (".conductor/pipeline-base.toml", manifest.as_bytes(), b'0'),
             (
@@ -586,16 +642,26 @@ pub(crate) mod tests {
 
     /// An unpacked base laid out like `package-base.sh` output, extracted.
     pub(crate) fn unpacked_base(version: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+        unpacked_base_requiring(version, None, files)
+    }
+
+    /// [`unpacked_base`] whose manifest names `min_conductor` when given.
+    pub(crate) fn unpacked_base_requiring(
+        version: &str,
+        min_conductor: Option<&str>,
+        files: &[(&str, &str)],
+    ) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let write = |rel: &str, content: &str| {
             let p = dir.path().join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, content).unwrap();
         };
-        write(
-            MANIFEST_PATH,
-            &format!("version = \"{version}\"\ncommit = \"deadbeef\"\n"),
-        );
+        let mut manifest = format!("version = \"{version}\"\ncommit = \"deadbeef\"\n");
+        if let Some(min) = min_conductor {
+            manifest.push_str(&format!("min_conductor = \"{min}\"\n"));
+        }
+        write(MANIFEST_PATH, &manifest);
         for (rel, content) in files {
             write(&format!(".conductor/{rel}"), content);
         }
@@ -627,6 +693,91 @@ pub(crate) mod tests {
         let err = local_base(dir.path()).unwrap_err().to_string();
         assert!(err.contains(MANIFEST_PATH), "{err}");
         assert!(err.contains("package-base.sh"), "{err}");
+    }
+
+    #[test]
+    fn min_conductor_absent_equal_or_older_is_accepted() {
+        assert!(check_min_conductor_for("0.29.0", None, "0.28.0").is_ok());
+        assert!(check_min_conductor_for("0.29.0", Some("0.28.0"), "0.28.0").is_ok());
+        assert!(check_min_conductor_for("0.29.0", Some("0.27.9"), "0.28.0").is_ok());
+        assert!(check_min_conductor_for("0.29.0", Some("0.9.0"), "0.28.0").is_ok());
+    }
+
+    #[test]
+    fn newer_min_conductor_is_refused_naming_both_versions() {
+        let err = check_min_conductor_for("0.30.0", Some("0.29.1"), "0.29.0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("pipeline base 0.30.0"), "{err}");
+        assert!(err.contains("0.29.1"), "{err}");
+        assert!(err.contains("0.29.0"), "{err}");
+        assert!(err.contains("./install-cli.sh"), "{err}");
+        assert!(err.contains("finish.sh"), "{err}");
+        // Numeric, not lexical: 0.10.0 is newer than 0.9.0.
+        assert!(check_min_conductor_for("0.30.0", Some("0.10.0"), "0.9.0").is_err());
+    }
+
+    #[test]
+    fn check_min_conductor_compares_with_this_binary() {
+        let mut base = FetchedBase {
+            path: PathBuf::from("/x"),
+            version: "1.0.0".into(),
+            sha256: String::new(),
+            commit: String::new(),
+            min_conductor: None,
+            fetched: false,
+        };
+        assert!(check_min_conductor(&base).is_ok());
+        base.min_conductor = Some(crate::build_info::VERSION.to_string());
+        assert!(check_min_conductor(&base).is_ok());
+        base.min_conductor = Some("999.0.0".into());
+        let err = check_min_conductor(&base).unwrap_err().to_string();
+        assert!(err.contains("999.0.0"), "{err}");
+        assert!(err.contains(crate::build_info::VERSION), "{err}");
+    }
+
+    #[test]
+    fn invalid_min_conductor_is_a_manifest_error() {
+        let err =
+            parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\nmin_conductor = \"1.2\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("min_conductor"), "{err}");
+        assert!(err.contains(MANIFEST_PATH), "{err}");
+        let dir = unpacked_base_requiring("0.29.0", Some("latest"), &[("workflows/x.wf", "a")]);
+        let err = local_base(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("min_conductor"), "{err}");
+    }
+
+    #[test]
+    fn manifest_reads_min_conductor() {
+        let m =
+            parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\nmin_conductor = \"0.28.1\"\n")
+                .unwrap();
+        assert_eq!(m.min_conductor.as_deref(), Some("0.28.1"));
+        let m = parse_manifest(b"version = \"0.29.0\"\ncommit = \"c\"\n").unwrap();
+        assert_eq!(m.min_conductor, None);
+        let dir = unpacked_base_requiring("0.29.0", Some("0.28.1"), &[("workflows/x.wf", "a")]);
+        assert_eq!(
+            local_base(dir.path()).unwrap().min_conductor.as_deref(),
+            Some("0.28.1")
+        );
+    }
+
+    #[test]
+    fn fetch_caches_a_base_that_needs_a_newer_conductor() {
+        let root = tempfile::tempdir().unwrap();
+        let tar = good_tarball_requiring("0.24.0", Some("999.0.0"));
+        let calls = Cell::new(0);
+        let dl = serve(&tar, sha256_hex(&tar), &calls);
+        let got = fetch_base(root.path(), "0.24.0", "http://x/dl", false, &dl).unwrap();
+        assert_eq!(got.min_conductor.as_deref(), Some("999.0.0"));
+        assert!(got.path.join(".conductor/scripts/verify.sh").is_file());
+        assert!(check_min_conductor(&got).is_err());
+        // The cached copy carries the field too, so a re-fetch is refused the same way.
+        let cached = cached_base(root.path(), "0.24.0").unwrap();
+        assert_eq!(cached.min_conductor.as_deref(), Some("999.0.0"));
+        assert!(check_min_conductor(&cached).is_err());
     }
 
     #[test]

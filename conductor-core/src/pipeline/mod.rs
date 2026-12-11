@@ -14,9 +14,9 @@ pub mod resolve;
 pub mod smoke;
 
 pub use base::{
-    asset_name, base_cache_root, base_dir_override, cached_base, default_release_url, ensure_base,
-    fetch_base, http_download, local_base, local_tree_sha256, FetchedBase, BASE_DIR_ENV,
-    RELEASE_URL_ENV,
+    asset_name, base_cache_root, base_dir_override, cached_base, check_min_conductor,
+    check_min_conductor_for, default_release_url, ensure_base, fetch_base, http_download,
+    local_base, local_tree_sha256, FetchedBase, BASE_DIR_ENV, RELEASE_URL_ENV,
 };
 pub use bump::{
     bump_in_worktree, is_base_repo, pin_on_branch, run_bump, BumpDeps, BumpOptions, BumpReport,
