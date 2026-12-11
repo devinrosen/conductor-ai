@@ -300,7 +300,7 @@ if ! result=$(jq -c --argjson warnings_block "${WARNINGS_BLOCK}" "$(reviewers_jq
               answered_by_person: person_answer($who; $f.file),
               reason: (($s.reason // "") | tostring), last_change: (($p.last_change // "") | tostring)}
     ] as $prev_classified
-  # A carried message's earlier prefix is replaced, so rounds don't stack them. The reason is
+  # The earlier prefix of a carried message is replaced, so rounds do not stack them. The reason is
   # model output about PR content: display text only, on one line, capped, without parentheses
   # (so the prefix stays strippable).
   | def strip_carry:
