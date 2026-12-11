@@ -61,9 +61,11 @@ fn entry(step: &str, so: Option<Value>) -> Value {
 fn nested(verdict: &str, rounds: &str, blocking: &str, summary: &str) -> Value {
     entry(
         "hook-context",
-        Some(json!({"hook_pr_number": "7", "hook_review_verdict": verdict,
+        Some(
+            json!({"hook_pr_number": "7", "hook_review_verdict": verdict,
                     "hook_review_rounds": rounds, "hook_review_blocking": blocking,
-                    "hook_review_summary": summary})),
+                    "hook_review_summary": summary}),
+        ),
     )
 }
 
@@ -71,8 +73,10 @@ fn aggregator(approved: bool, blocking: usize, summary: &str) -> Value {
     let findings: Vec<Value> = (0..blocking).map(|_| json!({})).collect();
     entry(
         "review-aggregator",
-        Some(json!({"overall_approved": approved, "blocking_findings": findings,
-                    "summary": summary})),
+        Some(
+            json!({"overall_approved": approved, "blocking_findings": findings,
+                    "summary": summary}),
+        ),
     )
 }
 
@@ -88,7 +92,10 @@ fn empty_prior_contexts_give_every_field_empty() {
     assert_eq!(h.hook_review_verdict, "");
     assert_eq!(h.hook_review_rounds, "");
     assert_eq!(h.hook_pr_created, "");
-    assert_eq!(h.context, "Hook caller values: PR #7, verify none, review none.");
+    assert_eq!(
+        h.context,
+        "Hook caller values: PR #7, verify none, review none."
+    );
 }
 
 #[test]
@@ -115,16 +122,22 @@ fn the_key_order_is_the_contract() {
 #[test]
 fn verify_counts_only_entries_with_output() {
     let h = run(vec![
-        entry("verify", Some(json!({"passed": false, "checks": [
-            {"status": "fail"}, {"status": "pass"}, {"status": "fail"}]}))),
+        entry(
+            "verify",
+            Some(json!({"passed": false, "checks": [
+            {"status": "fail"}, {"status": "pass"}, {"status": "fail"}]})),
+        ),
         entry("verify", None),
         entry("verify", Some(json!({"passed": false, "failure_count": 1}))),
     ]);
     assert_eq!(h.hook_verify_result, "failed");
     assert_eq!(h.hook_verify_failures, "1");
     assert_eq!(h.hook_verify_runs, "2");
-    let h = run(vec![entry("verify", Some(json!({"passed": false, "checks": [
-        {"status": "fail"}, {"status": "pass"}, {"status": "fail"}]})))]);
+    let h = run(vec![entry(
+        "verify",
+        Some(json!({"passed": false, "checks": [
+        {"status": "fail"}, {"status": "pass"}, {"status": "fail"}]})),
+    )]);
     assert_eq!(h.hook_verify_failures, "2");
 }
 
@@ -187,14 +200,20 @@ fn a_direct_review_after_a_nested_one_wins_and_rounds_add() {
 
 #[test]
 fn hook_context_entries_without_an_iterate_pr_after_them_are_ignored() {
-    let h = run(vec![aggregator(true, 0, "ok"), nested("changes_requested", "5", "1", "x")]);
+    let h = run(vec![
+        aggregator(true, 0, "ok"),
+        nested("changes_requested", "5", "1", "x"),
+    ]);
     assert_eq!(h.hook_review_verdict, "approved");
     assert_eq!(h.hook_review_rounds, "1");
 }
 
 #[test]
 fn a_non_numeric_nested_round_count_counts_as_zero() {
-    let h = run(vec![nested("approved", "many", "0", "x"), entry("iterate-pr", None)]);
+    let h = run(vec![
+        nested("approved", "many", "0", "x"),
+        entry("iterate-pr", None),
+    ]);
     assert_eq!(h.hook_review_verdict, "approved");
     assert_eq!(h.hook_review_rounds, "0");
 }
@@ -202,27 +221,41 @@ fn a_non_numeric_nested_round_count_counts_as_zero() {
 #[test]
 fn pr_created_follows_the_last_push_and_pr() {
     let push = |markers: Value| json!({"step": "push-and-pr", "markers": markers});
-    assert_eq!(run(vec![push(json!(["pr_created"]))]).hook_pr_created, "true");
+    assert_eq!(
+        run(vec![push(json!(["pr_created"]))]).hook_pr_created,
+        "true"
+    );
     assert_eq!(run(vec![push(json!([]))]).hook_pr_created, "false");
-    assert_eq!(run(vec![push(json!("pr_created"))]).hook_pr_created, "false");
+    assert_eq!(
+        run(vec![push(json!("pr_created"))]).hook_pr_created,
+        "false"
+    );
     assert_eq!(
         run(vec![push(json!(["pr_created"])), push(json!([]))]).hook_pr_created,
         "false"
     );
     let h = run(vec![push(json!(["pr_created"]))]);
-    assert_eq!(h.context, "Hook caller values: PR #7 (created), verify none, review none.");
+    assert_eq!(
+        h.context,
+        "Hook caller values: PR #7 (created), verify none, review none."
+    );
 }
 
 #[test]
 fn an_object_structured_output_is_read() {
-    let h = run(vec![json!({"step": "verify", "structured_output": {"passed": false, "failure_count": 3}})]);
+    let h = run(vec![
+        json!({"step": "verify", "structured_output": {"passed": false, "failure_count": 3}}),
+    ]);
     assert_eq!(h.hook_verify_result, "failed");
     assert_eq!(h.hook_verify_failures, "3");
 }
 
 #[test]
 fn unreadable_values_are_an_error() {
-    let entries = vec![entry("verify", Some(json!({"passed": true, "checks": "all"})))];
+    let entries = vec![entry(
+        "verify",
+        Some(json!({"passed": true, "checks": "all"})),
+    )];
     assert!(hook_context(&entries, &inputs()).is_err());
     let u = unavailable("x");
     assert_eq!(u.context, "Hook caller values: unavailable (x).");
