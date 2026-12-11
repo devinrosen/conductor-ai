@@ -775,6 +775,12 @@ pub fn poll_data(
     let workflow_step_summaries =
         conductor_core::workflow::get_step_summaries_for_runs(&conn, &active_run_id_refs)
             .unwrap_or_default();
+    let workflow_current_step_attempts =
+        conductor_core::workflow::get_current_step_attempts_for_runs(&conn, &active_run_id_refs)
+            .unwrap_or_else(|e| {
+                tracing::warn!("get_current_step_attempts_for_runs failed: {e}");
+                Default::default()
+            });
 
     // ── Time estimation for active workflow runs ──
     let workflow_run_estimates = {
@@ -876,6 +882,7 @@ pub fn poll_data(
         ticket_agent_totals,
         latest_workflow_runs_by_worktree,
         workflow_step_summaries,
+        workflow_current_step_attempts,
         active_non_worktree_workflow_runs,
         pending_feedback_requests,
         waiting_gate_steps,
@@ -1326,6 +1333,15 @@ fn poll_workflow_data(
     } else {
         Vec::new()
     };
+    // Labelled from the full step list; the main thread collapses loop iterations later.
+    let step_attempts = match selected_run_id {
+        Some(run_id) => conductor_core::workflow::step_attempts_for_steps(&conn, run_id, &steps)
+            .unwrap_or_else(|e| {
+                tracing::warn!("step_attempts_for_steps failed for run {run_id}: {e}");
+                Default::default()
+            }),
+        None => Default::default(),
+    };
 
     // Batch-fetch steps for ALL runs (not just leaves) so that:
     // 1. Direct-call steps on non-leaf parents are available for interleaving
@@ -1399,6 +1415,7 @@ fn poll_workflow_data(
             workflow_def_slugs: def_slugs,
             workflow_runs: runs,
             workflow_steps: steps,
+            workflow_step_attempts: step_attempts,
             step_agent_events,
             step_agent_run,
             workflow_parse_warnings: parse_warnings,

@@ -108,6 +108,36 @@ fn fire_notification_via_state(state: &AppState, args: &WorkflowNotificationArgs
 
 // ── Response types ────────────────────────────────────────────────────
 
+/// A run step plus its "attempt x of up to y" label, for the steps endpoint. Flattened,
+/// so the JSON is the plain step with the attempt fields added only for a step that can
+/// run more than once (a written-out repeat, a loop iteration or a retry).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct WorkflowRunStepView {
+    #[serde(flatten)]
+    step: WorkflowRunStep,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_attempts: Option<u32>,
+    /// Set when the step is a retry of a repeat or loop attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_attempt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_retry_attempts: Option<u32>,
+}
+
+impl WorkflowRunStepView {
+    fn new(step: WorkflowRunStep, attempt: Option<&conductor_core::workflow::StepAttempt>) -> Self {
+        Self {
+            step,
+            attempt: attempt.map(|a| a.attempt),
+            max_attempts: attempt.map(|a| a.max_attempts),
+            retry_attempt: attempt.and_then(|a| a.retry).map(|r| r.attempt),
+            max_retry_attempts: attempt.and_then(|a| a.retry).map(|r| r.max_attempts),
+        }
+    }
+}
+
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
 /// Preserves the exact JSON shape the frontend expects (active_steps is omitted when empty).
 #[derive(Serialize, utoipa::ToSchema)]
@@ -1352,7 +1382,7 @@ pub async fn get_workflow_run(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
     responses(
-        (status = 200, description = "List of workflow run steps", body = Vec<WorkflowRunStep>),
+        (status = 200, description = "List of workflow run steps", body = Vec<WorkflowRunStepView>),
         (status = 404, description = "Workflow run not found"),
     ),
     tag = "workflows",
@@ -1361,10 +1391,23 @@ pub async fn get_workflow_run(
 pub async fn get_workflow_steps(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<WorkflowRunStep>>, ApiError> {
+) -> Result<Json<Vec<WorkflowRunStepView>>, ApiError> {
     let db = state.db.lock().await;
     let steps = conductor_core::workflow::get_workflow_steps(&db, &id)?;
-    Ok(Json(steps))
+    // A failed label lookup leaves the steps unlabelled rather than failing the request.
+    let attempts = conductor_core::workflow::step_attempts_for_steps(&db, &id, &steps)
+        .unwrap_or_else(|e| {
+            tracing::warn!("step attempt labels failed for run {id}: {e}");
+            Default::default()
+        });
+    let views = steps
+        .into_iter()
+        .map(|s| {
+            let attempt = attempts.get(&s.id);
+            WorkflowRunStepView::new(s, attempt)
+        })
+        .collect();
+    Ok(Json(views))
 }
 
 #[utoipa::path(

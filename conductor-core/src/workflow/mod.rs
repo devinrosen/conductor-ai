@@ -36,6 +36,7 @@ mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
 mod smoke;
+mod step_attempts;
 mod step_log;
 pub(crate) mod types;
 
@@ -98,7 +99,7 @@ pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
     get_active_steps_for_runs, get_all_pending_gates, get_completed_run_durations,
-    get_completed_step_durations, get_gate_analytics, get_plan_estimates_for_runs,
+    get_completed_step_durations, get_current_step_attempts_for_runs, get_gate_analytics, get_plan_estimates_for_runs,
     get_progress_steps_for_runs, get_run_metrics, get_step_by_id, get_step_failure_heatmap,
     get_step_retry_analytics, get_step_summaries_for_runs, get_step_token_heatmap,
     get_steps_for_runs, get_workflow_failure_rate_trend, get_workflow_percentiles,
@@ -158,6 +159,10 @@ pub(crate) use smoke::find_failed_step;
 pub use smoke::{
     failed_step_message, smoke_run_workflow, SmokeOutcome, SmokeResult, SmokeStop, SmokeStopKind,
     SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
+};
+pub use step_attempts::{
+    compute_step_attempts, step_attempts_for_run, step_attempts_for_steps, AttemptKind,
+    RetryAttempt, StepAttempt,
 };
 pub use step_log::{
     render_step_log, resolve_step_log_target, StepLogMode, StepLogSource, StepLogTarget,

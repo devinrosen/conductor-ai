@@ -2,6 +2,7 @@ import type { WorkflowRunStep } from "../../api/types";
 import { StatusBadge } from "../shared/StatusBadge";
 import { formatDuration, liveElapsedMs } from "../../utils/agentStats";
 import { AgentEventFeed } from "./AgentEventFeed";
+import { attemptLabel } from "../../utils/workflowProgress";
 
 interface StepEstimate {
   point_ms: number;
@@ -31,6 +32,7 @@ export function StepDetailPanel({ step, worktreeId, onClose, stepEstimate }: Ste
   })();
 
   const isStepActive = step.status === "running" || step.status === "waiting";
+  const attempt = attemptLabel(step);
 
   return (
     <div className="border-l border-gray-200 bg-white overflow-y-auto h-full">
@@ -60,16 +62,25 @@ export function StepDetailPanel({ step, worktreeId, onClose, stepEstimate }: Ste
               <span className="text-gray-700">{step.role}</span>
             </>
           )}
-          {step.iteration > 0 && (
+          {attempt ? (
             <>
-              <span className="text-gray-400">Iteration</span>
-              <span className="text-gray-700">{step.iteration}</span>
+              <span className="text-gray-400">Attempt</span>
+              <span className="text-gray-700">{attempt.long}</span>
             </>
-          )}
-          {step.retry_count > 0 && (
+          ) : (
             <>
-              <span className="text-gray-400">Retries</span>
-              <span className="text-yellow-600">{step.retry_count}</span>
+              {step.iteration > 0 && (
+                <>
+                  <span className="text-gray-400">Iteration</span>
+                  <span className="text-gray-700">{step.iteration}</span>
+                </>
+              )}
+              {step.retry_count > 0 && (
+                <>
+                  <span className="text-gray-400">Retries</span>
+                  <span className="text-yellow-600">{step.retry_count}</span>
+                </>
+              )}
             </>
           )}
           {stepDurationMs != null && (

@@ -517,9 +517,17 @@ fn format_run_detail(
         }
     }
     out.push_str("\nsteps:\n");
+    // "attempt x of up to y" for steps that can run more than once; a failed lookup
+    // leaves the lines unlabelled rather than hiding the run.
+    let attempts =
+        conductor_core::workflow::step_attempts_for_steps(conn, &run.id, steps).unwrap_or_default();
     for step in steps {
+        let attempt = attempts
+            .get(&step.id)
+            .map(|a| format!(" ({})", a.label()))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "  {} [{}]: {}\n",
+            "  {} [{}]{attempt}: {}\n",
             step.step_name,
             step.status,
             step.result_text.as_deref().unwrap_or("")

@@ -51,7 +51,7 @@ use crate::routes::tickets::{SyncResult, TicketDetail, TicketListQuery, TicketLi
 #[allow(unused_imports)]
 use crate::routes::workflows::{
     InputDeclSummary, InstantiateTemplateRequest, PostWorkflowRunRequest, RunWorkflowRequest,
-    WorkflowDefSummary, WorkflowRunResponse,
+    WorkflowDefSummary, WorkflowRunResponse, WorkflowRunStepView,
 };
 #[allow(unused_imports)]
 use crate::routes::worktrees::{
@@ -262,6 +262,7 @@ use conductor_core::stats::ThemeUnlockStats;
             InputDeclSummary,
             RunWorkflowRequest,
             WorkflowRunResponse,
+            WorkflowRunStepView,
             PostWorkflowRunRequest,
             InstantiateTemplateRequest,
             CreateIssueSourceRequest,

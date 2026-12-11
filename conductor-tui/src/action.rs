@@ -5,7 +5,7 @@ use conductor_core::github::DiscoveredRepo;
 use conductor_core::repo::Repo;
 use conductor_core::tickets::{Ticket, TicketDependencies, TicketLabel};
 use conductor_core::workflow::{
-    ConductorWorkflowRun, FanOutItemRow, LiveEstimate, WorkflowDef, WorkflowRunStep,
+    ConductorWorkflowRun, FanOutItemRow, LiveEstimate, StepAttempt, WorkflowDef, WorkflowRunStep,
     WorkflowStepSummary, WorkflowWarning,
 };
 use conductor_core::worktree::Worktree;
@@ -30,6 +30,8 @@ pub struct WorkflowDataPayload {
     pub workflow_def_slugs: Option<Vec<String>>,
     pub workflow_runs: Vec<ConductorWorkflowRun>,
     pub workflow_steps: Vec<WorkflowRunStep>,
+    /// "attempt x of up to y" for the selected run's steps, keyed by step id.
+    pub workflow_step_attempts: HashMap<String, StepAttempt>,
     /// Agent events for the selected step's child_run_id (live activity)
     pub step_agent_events: Vec<AgentRunEvent>,
     /// Agent run metadata for the selected step's child_run_id
@@ -58,6 +60,8 @@ pub struct DataRefreshedPayload {
     pub latest_workflow_runs_by_worktree: HashMap<String, ConductorWorkflowRun>,
     /// Currently-running step summary per workflow_run_id (for inline step indicators).
     pub workflow_step_summaries: HashMap<String, WorkflowStepSummary>,
+    /// Attempt of the currently-running step per root workflow_run_id, when it can repeat.
+    pub workflow_current_step_attempts: HashMap<String, StepAttempt>,
     /// Active root workflow runs with no associated worktree (repo/ticket-targeted).
     pub active_non_worktree_workflow_runs: Vec<ConductorWorkflowRun>,
     /// All pending agent feedback requests (for cross-process notifications).

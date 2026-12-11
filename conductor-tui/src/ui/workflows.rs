@@ -1727,17 +1727,22 @@ fn render_step_list(
             ),
         ];
 
-        if step.iteration > 0 {
-            spans.push(Span::styled(
-                format!("  (iter {})", step.iteration + 1),
-                Style::default().fg(state.theme.label_accent),
-            ));
-        }
-        if step.retry_count > 0 {
-            spans.push(Span::styled(
-                format!("  retries:{}", step.retry_count),
-                Style::default().fg(state.theme.label_error),
-            ));
+        if let Some(attempt) = state.data.workflow_step_attempts.get(&step.id) {
+            // "attempt x/y" supersedes the raw (iter N) / retries:N spans.
+            spans.extend(attempt_spans(attempt, &state.theme));
+        } else {
+            if step.iteration > 0 {
+                spans.push(Span::styled(
+                    format!("  (iter {})", step.iteration + 1),
+                    Style::default().fg(state.theme.label_accent),
+                ));
+            }
+            if step.retry_count > 0 {
+                spans.push(Span::styled(
+                    format!("  retries:{}", step.retry_count),
+                    Style::default().fg(state.theme.label_error),
+                ));
+            }
         }
         if let Some(ref gate_type) = step.gate_type {
             spans.push(Span::styled(
@@ -2038,6 +2043,25 @@ fn role_color(role: &str, theme: &Theme) -> Color {
 }
 
 /// Builds the ►/▼ [████░░░] N/T (R running, P pending, F failed) spans for a foreach step.
+/// Spans for a step's "attempt x/y" label: the attempt in the accent colour, a retry of
+/// a repeat or loop attempt in the error colour.
+fn attempt_spans(
+    attempt: &conductor_core::workflow::StepAttempt,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(
+        format!("  attempt {}/{}", attempt.attempt, attempt.max_attempts),
+        Style::default().fg(theme.label_accent),
+    )];
+    if let Some(r) = attempt.retry {
+        spans.push(Span::styled(
+            format!(" · retry {}/{}", r.attempt, r.max_attempts),
+            Style::default().fg(theme.label_error),
+        ));
+    }
+    spans
+}
+
 fn foreach_progress_spans(
     step: &WorkflowRunStep,
     items: &[conductor_core::workflow::FanOutItemRow],

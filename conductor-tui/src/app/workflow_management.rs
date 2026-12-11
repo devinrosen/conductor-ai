@@ -204,16 +204,22 @@ impl App {
 
     pub(super) fn reload_workflow_steps(&mut self) {
         if let Some(ref run_id) = self.state.selected_workflow_run_id {
-            self.state.data.workflow_steps = collapse_loop_iterations(
-                conductor_core::workflow::get_workflow_steps(&self.conn, run_id).unwrap_or_else(
-                    |e| {
-                        tracing::warn!("Failed to load steps for run '{run_id}': {e}");
+            let steps = conductor_core::workflow::get_workflow_steps(&self.conn, run_id)
+                .unwrap_or_else(|e| {
+                    tracing::warn!("Failed to load steps for run '{run_id}': {e}");
+                    Default::default()
+                });
+            // Label from the full list, before loop iterations collapse; step ids survive it.
+            self.state.data.workflow_step_attempts =
+                conductor_core::workflow::step_attempts_for_steps(&self.conn, run_id, &steps)
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("Failed to label step attempts for run '{run_id}': {e}");
                         Default::default()
-                    },
-                ),
-            );
+                    });
+            self.state.data.workflow_steps = collapse_loop_iterations(steps);
         } else {
             self.state.data.workflow_steps.clear();
+            self.state.data.workflow_step_attempts.clear();
         }
         // Clear stale agent event cache; the background poller will refresh it.
         self.state.data.step_agent_events.clear();
