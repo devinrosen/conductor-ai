@@ -1245,10 +1245,8 @@ impl AppState {
             let is_leaf = !parent_ids.contains(run.id.as_str());
 
             // Root-run only: collapse terminal runs so the list stays tidy
-            if run.parent_workflow_run_id.is_none() {
-                if run.status.is_terminal() {
-                    self.collapsed_workflow_run_ids.insert(run.id.clone());
-                }
+            if run.parent_workflow_run_id.is_none() && run.status.is_terminal() {
+                self.collapsed_workflow_run_ids.insert(run.id.clone());
             }
 
             // All depths: auto-expand running leaf runs to show their steps

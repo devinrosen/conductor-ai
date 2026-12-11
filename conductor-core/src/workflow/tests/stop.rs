@@ -22,6 +22,15 @@ fn env() -> Env {
     let (tmp, db_path) = make_standalone_db();
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(ws.path().join(".conductor/workflows")).unwrap();
+    // Point the registered repo and worktree at the workspace, so a resume finds the scripts.
+    {
+        let c = crate::db::open_database(&db_path).unwrap();
+        let p = ws.path().to_str().unwrap();
+        c.execute("UPDATE repos SET local_path = ?1 WHERE id = 'r1'", [p])
+            .unwrap();
+        c.execute("UPDATE worktrees SET path = ?1 WHERE id = 'w1'", [p])
+            .unwrap();
+    }
     Env {
         _tmp: tmp,
         db_path,
@@ -67,6 +76,8 @@ fn run(e: &Env, name: &str, body: &str) {
     let def = runkon_flow::dsl::parse_workflow_str(&wf(name, body), "<test>").unwrap();
     let ws = ws_str(e);
     let params = WorkflowExecStandalone {
+        worktree_id: Some("w1".to_string()),
+        repo_id: Some("r1".to_string()),
         db_path: Some(e.db_path.clone()),
         ..WorkflowExecStandalone::new(
             Config::default(),
@@ -412,7 +423,15 @@ fn a_loop_over_its_cost_ceiling_with_continue_writes_its_loop_row() {
             .collect(),
         None,
     ));
-    let result = engine.run(&def, &mut state).expect("the run completes");
+    let result = engine.run(&def, &mut state);
+    let stored_error = persistence
+        .get_run(&run.id)
+        .ok()
+        .flatten()
+        .and_then(|r| r.error);
+    let result = result.unwrap_or_else(|e| {
+        panic!("the run completes: engine error {e}; stored run error {stored_error:?}")
+    });
     assert!(result.all_succeeded);
     // Two iterations ($6 > $5), then the over-budget branch.
     assert_eq!(review.load(Ordering::SeqCst), 2);
