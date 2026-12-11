@@ -320,6 +320,18 @@ pub fn step_attempts_for_run(
     Ok(compute_step_attempts(&def, &steps))
 }
 
+/// [`step_attempts_for_run`] with the failure policy of [`step_attempts_or_empty`]: logs a
+/// warning naming the run and returns no labels.
+pub fn step_attempts_for_run_or_empty(
+    conn: &Connection,
+    run_id: &str,
+) -> HashMap<String, StepAttempt> {
+    step_attempts_for_run(conn, run_id).unwrap_or_else(|e| {
+        tracing::warn!("run {run_id}: step attempt labels failed: {e}");
+        HashMap::new()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

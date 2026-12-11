@@ -162,8 +162,9 @@ pub use smoke::{
     SmokeStopPoint, UnresolvedEnvInput, SMOKE_REASON_PREFIX,
 };
 pub use step_attempts::{
-    compute_step_attempts, run_definition_snapshot, step_attempts_for_run, step_attempts_for_steps,
-    step_attempts_from_snapshot, step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
+    compute_step_attempts, run_definition_snapshot, step_attempts_for_run,
+    step_attempts_for_run_or_empty, step_attempts_for_steps, step_attempts_from_snapshot,
+    step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
 pub use step_log::{
     render_step_log, resolve_step_log_target, StepLogMode, StepLogSource, StepLogTarget,

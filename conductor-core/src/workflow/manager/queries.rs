@@ -1386,14 +1386,8 @@ fn step_summaries_impl(
                     std::collections::hash_map::Entry::Vacant(e) => {
                         // Best effort: a failed label lookup leaves this leaf unlabelled
                         // and must not discard the step summaries.
-                        let attempts = crate::workflow::step_attempts_for_run(conn, e.key())
-                            .unwrap_or_else(|err| {
-                                tracing::warn!(
-                                    "run {}: step attempt labels failed: {err}",
-                                    e.key()
-                                );
-                                HashMap::new()
-                            });
+                        let attempts =
+                            crate::workflow::step_attempts_for_run_or_empty(conn, e.key());
                         e.insert(attempts)
                     }
                 };
