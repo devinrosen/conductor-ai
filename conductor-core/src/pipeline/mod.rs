@@ -7,10 +7,12 @@
 pub mod base;
 pub mod bump;
 pub mod cache_ttl;
+pub mod hook_context;
 pub mod isolation;
 pub mod models;
 pub mod pin;
 pub mod resolve;
+pub mod review_state;
 pub mod smoke;
 pub mod verify_config;
 pub mod verify_plan;
@@ -29,6 +31,7 @@ pub use cache_ttl::{
     brief_cache_ttl, cache_ttl_env, resolve_step_cache_ttl, role_default_cache_ttl, CacheTtl,
     CacheTtlSource, StepCacheTtl, SHORT_CACHE_ENV,
 };
+pub use hook_context::{hook_context_json, HookContext, HookInputs};
 pub use isolation::{
     resolve_agent_isolation, AgentIsolation, IsolationSource, AGENT_ISOLATION_ARGS,
     AGENT_ISOLATION_ENV,
@@ -46,6 +49,9 @@ pub use pin::{
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
+};
+pub use review_state::{
+    aggregate_text, review_state_json, Aggregate, AggregateError, ReviewStateFailure,
 };
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{

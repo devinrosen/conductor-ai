@@ -76,7 +76,8 @@
 # vc_load runs nothing and every default applies.
 #
 # The parser command is VERIFY_CONFIG_CONDUCTOR (word-split; the test harness sets it to
-# a real binary, since the tests stub `conductor` and `cargo`), else `conductor` (in a
+# a real binary, since the tests stub `conductor` and `cargo`; lib-pipeline-conductor.sh
+# runs it, #3707), else `conductor` (in a
 # workflow script step, the running binary). The file's own `conductor` key is never used
 # to parse it: the file is under review, and the detect-* scripts load it too. It needs
 # conductor 0.29.0 or later: an older one has no `pipeline verify-config`, which vc_load
@@ -116,57 +117,29 @@
 
 _VC_TAB=$'\t'
 
-# _vc_parser_command — set _VC_PARSER (array) to the command that runs
-# `pipeline verify-config`: VERIFY_CONFIG_CONDUCTOR, else the installed `conductor`.
-# It is never taken from the file's own `conductor` key: that file is under review (a
-# PR can edit it), and the detect-* and review scripts load it too, so running its
-# command there would run PR-controlled code. The key only sets VC_CONDUCTOR, which the
-# verify, smoke and validate scripts run later. It also keeps a `cargo run` conductor
-# from paying cargo's freshness check on every load.
-_vc_parser_command() {
-  _VC_PARSER=()
-  if [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
-    read -ra _VC_PARSER <<< "${VERIFY_CONFIG_CONDUCTOR}"
-  fi
-  [ "${#_VC_PARSER[@]}" -gt 0 ] || _VC_PARSER=(conductor)
-}
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); if [ -f "$d/lib-pipeline-conductor.sh" ]; then
+  echo "$d/lib-pipeline-conductor.sh"; else lib_path lib-pipeline-conductor.sh; fi)"
 
-# _vc_run_parser ARGS... — run `<parser conductor> ARGS...` (_vc_parser_command) and set
-# _VC_OUT (stdout), _VC_ERR (stderr), _VC_RC (exit status) and _VC_CMD_TEXT (the command
-# as text). When the installed conductor predates the subcommand (`unrecognized
-# subcommand`), it tries the fallback binaries: VERIFY_CONFIG_CONDUCTOR_FALLBACK, a
-# space-separated list of conductor binaries (default: a cargo build of the current
-# directory, `$CARGO_TARGET_DIR/debug/conductor` then `target/debug/conductor`). Only when
-# VERIFY_CONFIG_CONDUCTOR is unset; never the file's own `conductor` key. Succeeds when the
-# command did. _VC_TMPFAIL is 1 when no temp file could be made (then nothing ran).
+# _vc_run_parser ARGS... — run `<parser conductor> ARGS...` with pipeline_conductor
+# (lib-pipeline-conductor.sh: VERIFY_CONFIG_CONDUCTOR, else the installed `conductor`, with
+# the VERIFY_CONFIG_CONDUCTOR_FALLBACK binaries when it predates the subcommand) and set
+# _VC_OUT (stdout), _VC_ERR (stderr), _VC_RC (exit status), _VC_CMD_TEXT (the command as
+# text) and _VC_TMPFAIL (1 when no temp file could be made; then nothing ran). The parser is
+# never the file's own `conductor` key: that file is under review (a PR can edit it), and the
+# detect-* and review scripts load it too, so running its command there would run
+# PR-controlled code. The key only sets VC_CONDUCTOR, which the verify, smoke and validate
+# scripts run later. It also keeps a `cargo run` conductor from paying cargo's freshness
+# check on every load. Succeeds when the command did.
 _vc_run_parser() {
-  _VC_OUT=""
-  _VC_ERR=""
-  _VC_RC=0
-  _VC_TMPFAIL=0
-  _vc_parser_command
-  _VC_CMD_TEXT="${_VC_PARSER[*]}"
-  local errf cand fallbacks
-  errf=$(mktemp "${TMPDIR:-/tmp}/vc-parser-err.XXXXXX") || {
-    _VC_RC=2
-    _VC_TMPFAIL=1
-    return 2
-  }
-  _VC_OUT=$("${_VC_PARSER[@]}" "$@" 2>"${errf}") || _VC_RC=$?
-  _VC_ERR=$(cat "${errf}" 2>/dev/null)
-  if [ "${_VC_RC}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
-     && case "${_VC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
-    fallbacks="${VERIFY_CONFIG_CONDUCTOR_FALLBACK-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR}/debug/conductor }target/debug/conductor}"
-    for cand in ${fallbacks}; do
-      [ -x "${cand}" ] || continue
-      _VC_RC=0
-      _VC_OUT=$("${cand}" "$@" 2>"${errf}") || _VC_RC=$?
-      _VC_ERR=$(cat "${errf}" 2>/dev/null)
-      [ "${_VC_RC}" -eq 0 ] && break
-    done
-  fi
-  rm -f "${errf}"
-  [ "${_VC_RC}" -eq 0 ]
+  local rc=0
+  pipeline_conductor "$@" || rc=$?
+  _VC_OUT="${PC_OUT}"
+  _VC_ERR="${PC_ERR}"
+  _VC_RC="${PC_RC}"
+  _VC_CMD_TEXT="${PC_CMD_TEXT}"
+  _VC_TMPFAIL="${PC_TMPFAIL}"
+  return "${rc}"
 }
 
 # vc_load — read the config into the VC_* variables. Returns 1 with VC_ERROR set on a

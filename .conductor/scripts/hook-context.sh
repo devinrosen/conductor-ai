@@ -9,6 +9,13 @@
 # Every field is always emitted, as a string, with "" when the value isn't known, so the
 # call's {{hook_*}} placeholders are never left as literal text. Never fails because of gh.
 #
+# A wrapper since #3707: this script resolves the PR number and URL (gh) and the head SHA
+# (git), and `conductor pipeline hook-context` (conductor-core's pipeline::hook_context,
+# conductor 0.29.0 or later) computes the values below from PRIOR_CONTEXTS, which it reads
+# from the environment. When the command can't run (an older conductor without the
+# subcommand), every value is "" and stderr says why, so the hook still runs on its defaults.
+# A repo may still override this script.
+#
 # Env:
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array
 #   PR_NUMBER       the PR number, when known
@@ -37,6 +44,12 @@
 # iterate-pr's final one.
 set -uo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
+
 unset_if_placeholder() {
   case "$1" in
     '{{'*'}}') echo "" ;;
@@ -44,10 +57,8 @@ unset_if_placeholder() {
   esac
 }
 
-PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
-if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
-  PRIOR_CONTEXTS="[]"
-fi
+# Anything but a JSON array counts as [] (the command decides).
+export PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
 
 pr_number=$(unset_if_placeholder "${PR_NUMBER:-}")
 pr_url=$(unset_if_placeholder "${PR_URL:-}")
@@ -71,82 +82,25 @@ esac
 
 head_sha=$(git rev-parse HEAD 2>/dev/null) || head_sha=""
 
-if ! out=$(jq -c --arg pr_number "$pr_number" --arg pr_url "$pr_url" --arg head_sha "$head_sha" '
-  def json_obj: if type == "string" then (try fromjson catch null) else . end | objects;
-  # Only entries with structured output count: the summary entry `call workflow verify`
-  # appends shares the name verify and has none.
-  def with_output($name):
-    [ .[] | objects | select(.step == $name) | (.structured_output // empty) | json_obj ];
-  def so: (.structured_output // empty) | json_obj;
-  def str: if . == null then "" else tostring end;
-  with_output("verify") as $verifies
-  | [ to_entries[] | select(.value | type == "object") ] as $entries
-  # Direct reviews: review-aggregator entries with structured output, by index.
-  | [ $entries[] | select(.value.step == "review-aggregator") | {idx: .key, o: (.value | so)} ]
-    as $direct
-  # Nested reviews (#3681): the last hook-context with output before each iterate-pr entry.
-  | (reduce $entries[] as $x ({last: null, out: []};
-       if $x.value.step == "hook-context" then
-         ([ $x.value | so ] | first) as $o
-         | if $o == null then . else .last = {idx: $x.key, o: $o} end
-       elif $x.value.step == "iterate-pr" then
-         (if .last != null and ((.last.o.hook_review_verdict | str) != "")
-          then .out += [.last] else . end)
-         | .last = null
-       else . end)
-     | .out) as $nested
-  | ([ $direct[]
-       | {idx,
-          verdict: (if .o.overall_approved == true then "approved"
-                    elif .o.overall_approved == false then "changes_requested"
-                    else "" end),
-          blocking: ((.o.blocking_findings // []) | length | tostring),
-          summary: (.o.summary // "" | tostring)} ]
-     + [ $nested[]
-       | {idx,
-          verdict: (.o.hook_review_verdict | str),
-          blocking: (.o.hook_review_blocking | str),
-          summary: (.o.hook_review_summary | str)} ]
-     | sort_by(.idx) | last) as $r
-  | (($direct | length)
-     + ([ $nested[] | (.o.hook_review_rounds | tonumber? // 0) ] | add // 0)) as $rounds
-  | ($verifies | last) as $v
-  | ([ .[] | objects | select(.step == "push-and-pr") ] | last) as $push
-  | {
-      hook_pr_number: $pr_number,
-      hook_pr_url: $pr_url,
-      hook_head_sha: $head_sha,
-      hook_verify_result:
-        (if $v == null then ""
-         elif $v.passed == true then "passed"
-         elif $v.passed == false then "failed"
-         else "" end),
-      hook_verify_failures:
-        (if $v == null then ""
-         elif ($v.failure_count | type) == "number" then ($v.failure_count | tostring)
-         else ([ ($v.checks // [])[] | select(.status == "fail") ] | length | tostring) end),
-      hook_verify_runs: (if ($verifies | length) == 0 then "" else ($verifies | length | tostring) end),
-      hook_review_verdict: (if $r == null then "" else $r.verdict end),
-      hook_review_rounds: (if $r == null and $rounds == 0 then "" else ($rounds | tostring) end),
-      hook_review_blocking: (if $r == null then "" else $r.blocking end),
-      hook_review_summary: (if $r == null then "" else $r.summary end),
-      hook_pr_created:
-        (if $push == null then ""
-         elif ($push.markers | if type == "array" then any(.[]; . == "pr_created") else false end)
-         then "true"
-         else "false" end)
-    }
-  | . as $f
-  | {markers: [],
-     context: ("Hook caller values: PR " + (if $f.hook_pr_number == "" then "none" else "#" + $f.hook_pr_number end)
-       + (if $f.hook_pr_created == "true" then " (created)" else "" end)
-       + ", verify " + (if $f.hook_verify_result == "" then "none" else $f.hook_verify_result end)
-       + ", review " + (if $f.hook_review_verdict == "" then "none" else $f.hook_review_verdict end) + ".")}
-    + $f
-' <<< "${PRIOR_CONTEXTS}") || [ -z "$out" ]; then
-  # jq failed (unexpected input shape, jq missing or too old): keep the all-keys contract
-  # with empty strings so the hook still runs on its defaults, and say why on stderr.
-  echo "hook-context.sh: jq failed, passing empty hook values (jq error above)" >&2
-  out='{"markers":[],"context":"Hook caller values: unavailable (jq failed).","hook_pr_number":"","hook_pr_url":"","hook_head_sha":"","hook_verify_result":"","hook_verify_failures":"","hook_verify_runs":"","hook_review_verdict":"","hook_review_rounds":"","hook_review_blocking":"","hook_review_summary":"","hook_pr_created":""}'
+out=""
+if pipeline_conductor pipeline hook-context --pr-number "$pr_number" --pr-url "$pr_url" \
+     --head-sha "$head_sha" --format json \
+   && jq -e 'type == "object" and has("hook_pr_created")' >/dev/null 2>&1 <<< "${PC_OUT}"; then
+  out="${PC_OUT}"
+  [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
+fi
+if [ -z "$out" ]; then
+  # The command couldn't run (a conductor older than 0.29.0, none at all) or printed no
+  # values: keep the all-keys contract with empty strings so the hook still runs on its
+  # defaults, and say why on stderr.
+  if [ "${PC_TMPFAIL:-0}" -eq 1 ]; then
+    why="could not create a temp file"
+  elif pipeline_conductor_unavailable; then
+    why="\`${PC_CMD_TEXT}\` has no \`pipeline hook-context\` (conductor older than 0.29.0); run ./install-cli.sh"
+  else
+    why="\`${PC_CMD_TEXT} pipeline hook-context\` failed (exit ${PC_RC}): $(printf '%s' "${PC_ERR}" | tail -n 3)"
+  fi
+  echo "hook-context.sh: ${why}; passing empty hook values" >&2
+  out='{"markers":[],"context":"Hook caller values: unavailable (conductor pipeline hook-context failed).","hook_pr_number":"","hook_pr_url":"","hook_head_sha":"","hook_verify_result":"","hook_verify_failures":"","hook_verify_runs":"","hook_review_verdict":"","hook_review_rounds":"","hook_review_blocking":"","hook_review_summary":"","hook_pr_created":""}'
 fi
 printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "$out"

@@ -84,7 +84,9 @@ if [ "$repo_mode" -eq 1 ]; then
 fi
 
 # vc_load (lib-verify-config.sh) reads .conductor/verify.toml with `conductor pipeline
-# verify-config` (#3705). The tests put stub `conductor` and `cargo` commands first on PATH,
+# verify-config` (#3705), and aggregate-reviews.sh and hook-context.sh call `conductor pipeline
+# review-state` and `hook-context` (#3707), all through lib-pipeline-conductor.sh. The tests
+# put stub `conductor` and `cargo` commands first on PATH,
 # so a real one is resolved here, once, and exported as an absolute VERIFY_CONFIG_CONDUCTOR:
 # the caller's, else in conductor-ai this checkout's build (`cargo build --bin conductor`),
 # else the installed `conductor`. A nested run.sh (test-pipeline-base.sh) inherits it.
@@ -103,7 +105,7 @@ fi
 if [ -n "${VERIFY_CONFIG_CONDUCTOR:-}" ]; then
   export VERIFY_CONFIG_CONDUCTOR
 else
-  echo "warning: no conductor found for VERIFY_CONFIG_CONDUCTOR; the tests that load a verify.toml will fail" >&2
+  echo "warning: no conductor found for VERIFY_CONFIG_CONDUCTOR; the tests that load a verify.toml or aggregate reviews will fail" >&2
 fi
 
 # The whole run works in its own temp dir (#3687), and each test file in its own slot of it,
