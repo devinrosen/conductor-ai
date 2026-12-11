@@ -212,9 +212,8 @@ impl VerifyConfig {
         };
         let empty = Vec::new();
         let commands = self.commands.as_ref();
-        let cmd_list = |f: fn(&CommandSettings) -> &Vec<String>| {
-            commands.map(f).unwrap_or(&empty).join("\n")
-        };
+        let cmd_list =
+            |f: fn(&CommandSettings) -> &Vec<String>| commands.map(f).unwrap_or(&empty).join("\n");
         let scalars: Vec<(&str, String)> = vec![
             ("VC_CONFIG_FILE", self.config_file.clone()),
             ("VC_TEMPLATES", self.templates.clone()),

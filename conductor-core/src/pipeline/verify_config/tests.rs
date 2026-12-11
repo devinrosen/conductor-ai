@@ -91,8 +91,14 @@ fn the_full_example_parses_into_every_value() {
             crates: v(&["beta"]),
         }
     );
-    assert_eq!(c.features, vec![kl("alpha", &["f1", "f2"]), kl("beta", &["g"])]);
-    assert_eq!(c.smoke_inputs, vec![kl("analyze-ux", &["repo=x", "note=a b"])]);
+    assert_eq!(
+        c.features,
+        vec![kl("alpha", &["f1", "f2"]), kl("beta", &["g"])]
+    );
+    assert_eq!(
+        c.smoke_inputs,
+        vec![kl("analyze-ux", &["repo=x", "note=a b"])]
+    );
     assert!(c.commands.is_none());
 }
 
@@ -663,9 +669,7 @@ a = ["k=2"]
     assert_eq!(keys(&c.features), v(&["zeta", "alpha", "mid"]));
     assert_eq!(keys(&c.smoke_inputs), v(&["z", "a"]));
     assert_eq!(keys(&c.path_crates), v(&["z", "a", "m"]));
-    assert!(c
-        .to_shell()
-        .contains("VC_PATH_CRATES='z\tx\na\ty\nm\tz'\n"));
+    assert!(c.to_shell().contains("VC_PATH_CRATES='z\tx\na\ty\nm\tz'\n"));
 }
 
 // --- [review] (#3628, #3664) --------------------------------------------------------------
@@ -677,7 +681,10 @@ code_extensions = ["swift", "py", "tar.gz"]
 code_names = ["Package.resolved", "Makefile"]
 detect_diff = "full"
 "#);
-    assert_eq!(c.review.code_extensions, Some(v(&["swift", "py", "tar.gz"])));
+    assert_eq!(
+        c.review.code_extensions,
+        Some(v(&["swift", "py", "tar.gz"]))
+    );
     assert_eq!(
         c.review.code_names,
         Some(v(&["Package.resolved", "Makefile"]))
@@ -716,7 +723,13 @@ fn review_rejections() {
         Some(2),
         "unknown key `code_ext` in [review]",
     );
-    for bad in ["\".swift\"", "\"*.swift\"", "\"\"", "\"a..b\"", "\"swift.\""] {
+    for bad in [
+        "\".swift\"",
+        "\"*.swift\"",
+        "\"\"",
+        "\"a..b\"",
+        "\"swift.\"",
+    ] {
         rejects(
             &format!("[review]\ncode_extensions = [{bad}]"),
             Some(2),
@@ -949,7 +962,11 @@ fn commands_with_a_cargo_only_key_or_table() {
         "[commands] replaces cargo; remove `crates`",
     );
     rejects("crates = []\n[commands]", None, "remove `crates`");
-    rejects("clippy_args = [\"-q\"]\n[commands]", None, "remove `clippy_args`");
+    rejects(
+        "clippy_args = [\"-q\"]\n[commands]",
+        None,
+        "remove `clippy_args`",
+    );
     rejects(
         "[commands]\n[features]\nalpha = [\"x\"]",
         None,
