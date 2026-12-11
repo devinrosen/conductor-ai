@@ -281,6 +281,31 @@ case "$STDOUT" in
   *) fail "an empty fallback list disables it; got: $STDOUT" ;;
 esac
 
+case_begin "with VERIFY_CONFIG_CONDUCTOR_FALLBACK unset, the default probes CARGO_TARGET_DIR then target/debug"
+# The default list until #3755 makes it opt-in: ${CARGO_TARGET_DIR}/debug/conductor, then
+# the cwd's target/debug/conductor.
+lc 'templates = "tpl/"' 'unset VERIFY_CONFIG_CONDUCTOR VERIFY_CONFIG_CONDUCTOR_FALLBACK CARGO_TARGET_DIR
+PATH="'"$STUB_DIR"'/oldbin:$PATH"; rm -f "$CARGO_STUB_DIR/parser_calls"
+mkdir -p target/debug; cp "$CARGO_STUB_DIR/bin/log-conductor" target/debug/conductor
+vc_load; echo "rc=$? tpl=[$VC_TEMPLATES]"; cat "$CARGO_STUB_DIR/parser_calls"'
+assert_eq "rc=0 tpl=[from-stub]
+conductor pipeline verify-config --file .conductor/verify.toml --format sh" "$STDOUT" "the cwd's target/debug/conductor"
+lc 'templates = "tpl/"' 'unset VERIFY_CONFIG_CONDUCTOR VERIFY_CONFIG_CONDUCTOR_FALLBACK
+PATH="'"$STUB_DIR"'/oldbin:$PATH"; rm -f "$CARGO_STUB_DIR/parser_calls"
+export CARGO_TARGET_DIR="$PWD/shared-target"; mkdir -p shared-target/debug target/debug
+cp "$CARGO_STUB_DIR/bin/log-conductor" shared-target/debug/conductor
+cp "$CARGO_STUB_DIR/bin/old-conductor" target/debug/conductor
+vc_load; echo "rc=$? tpl=[$VC_TEMPLATES]"; wc -l < "$CARGO_STUB_DIR/parser_calls" | tr -d " "'
+assert_eq "rc=0 tpl=[from-stub]
+1" "$STDOUT" "CARGO_TARGET_DIR's build first, and the probe stops there"
+lc 'templates = "tpl/"' 'unset VERIFY_CONFIG_CONDUCTOR VERIFY_CONFIG_CONDUCTOR_FALLBACK CARGO_TARGET_DIR
+PATH="'"$STUB_DIR"'/oldbin:$PATH"; vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+case "$STDOUT" in
+  "rc=1
+"*"conductor older than 0.29.0"*) ;;
+  *) fail "no checkout build: the old-conductor error; got: $STDOUT" ;;
+esac
+
 case_begin "a parser command that isn't found fails with a clear message"
 lc 'templates = "tpl"' 'VERIFY_CONFIG_CONDUCTOR=/nonexistent/conductor; vc_load; echo "rc=$? tpl=[$VC_TEMPLATES]"; echo "$VC_ERROR"'
 case "$STDOUT" in
