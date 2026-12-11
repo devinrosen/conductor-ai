@@ -81,8 +81,14 @@ fn co_authored_by_and_session_trailers_are_deduplicated_ignoring_case() {
 
 #[test]
 fn trailers_dedupe_non_ascii_names_by_unicode_lowercase() {
-    let p = pr("", &["Co-Authored-By: Ödön <o@x>\nco-authored-by: ÖDÖN <o@x>"]);
-    assert_eq!(commit_message(&p, "7", "").body, "Co-Authored-By: Ödön <o@x>\n");
+    let p = pr(
+        "",
+        &["Co-Authored-By: Ödön <o@x>\nco-authored-by: ÖDÖN <o@x>"],
+    );
+    assert_eq!(
+        commit_message(&p, "7", "").body,
+        "Co-Authored-By: Ödön <o@x>\n"
+    );
 }
 
 #[test]

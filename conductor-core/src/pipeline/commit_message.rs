@@ -59,7 +59,10 @@ impl PrSnapshot {
         let o = v
             .as_object()
             .ok_or_else(|| "the PR JSON is not an object".to_string())?;
-        let title = o.get("title").map(tostring).unwrap_or_else(|| "null".into());
+        let title = o
+            .get("title")
+            .map(tostring)
+            .unwrap_or_else(|| "null".into());
         let body = match o.get("body") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
             Some(b) => tostring(b),
@@ -101,7 +104,10 @@ pub fn commit_message(pr: &PrSnapshot, pr_number: &str, linked_issues: &str) -> 
         body.push_str(&summary);
         body.push_str("\n\n");
     }
-    for n in linked_issues.split([' ', '\t', '\n']).filter(|n| !n.is_empty()) {
+    for n in linked_issues
+        .split([' ', '\t', '\n'])
+        .filter(|n| !n.is_empty())
+    {
         body.push_str("Closes #");
         body.push_str(n);
         body.push('\n');
@@ -175,7 +181,11 @@ pub fn summary(body: &str) -> String {
     // dropped, each printed with a single newline.
     let mut paragraphs: Vec<String> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
-    for line in scrubbed.iter().map(String::as_str).chain(std::iter::once("")) {
+    for line in scrubbed
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(""))
+    {
         if line.is_empty() {
             if !current.is_empty() {
                 paragraphs.push(current.join("\n").trim_end().to_string());

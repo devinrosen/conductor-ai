@@ -179,10 +179,7 @@ fn index<'a>(v: &'a Value, key: &str) -> Res<Option<&'a Value>> {
     match v {
         Value::Null => Ok(None),
         Value::Object(o) => Ok(o.get(key)),
-        other => err(format!(
-            "Cannot index {} with \"{key}\"",
-            type_name(other)
-        )),
+        other => err(format!("Cannot index {} with \"{key}\"", type_name(other))),
     }
 }
 
@@ -520,7 +517,10 @@ impl<'a> Ctx<'a> {
         let mut deferred = Vec::new();
         for x in &d {
             if non_empty(x.get("defers"))? {
-                deferred.push(scrub_paths(as_text(x.get("defers"), "a decision's defers")?));
+                deferred.push(scrub_paths(as_text(
+                    x.get("defers"),
+                    "a decision's defers",
+                )?));
             }
         }
         let mut items = Vec::new();

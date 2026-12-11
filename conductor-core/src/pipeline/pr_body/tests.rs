@@ -148,10 +148,17 @@ fn full(entries: &[Value], feedback: Option<&str>) -> String {
 
 #[test]
 fn a_full_body_has_every_section_in_order() {
-    let p = plan(json!({"summary": "Plan summary.", "risks": ["A risk", "", 3],
-        "decisions": [{"question": "Q?", "default": "D", "defers": "item"}]}));
+    let p = plan(
+        json!({"summary": "Plan summary.", "risks": ["A risk", "", 3],
+        "decisions": [{"question": "Q?", "default": "D", "defers": "item"}]}),
+    );
     let body = full(
-        &[p, entry("implement", "Changed it.", None), verify_pass(), smokes_verify("01R")],
+        &[
+            p,
+            entry("implement", "Changed it.", None),
+            verify_pass(),
+            smokes_verify("01R"),
+        ],
         Some(""),
     );
     assert_eq!(
@@ -169,10 +176,7 @@ fn a_full_body_has_every_section_in_order() {
 
 #[test]
 fn verification_lists_the_passing_checks_of_the_last_verify_with_output() {
-    let body = full(
-        &[plan(json!({"summary": "S."})), verify_pass()],
-        None,
-    );
+    let body = full(&[plan(json!({"summary": "S."})), verify_pass()], None);
     assert_eq!(
         body,
         "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
@@ -184,22 +188,36 @@ fn verification_lists_the_passing_checks_of_the_last_verify_with_output() {
 fn without_a_plan_the_implement_summary_is_the_summary() {
     let body = full(
         &[
-            entry("implement-ticket", "Fixed the crash. Nothing was built or tested here.", None),
+            entry(
+                "implement-ticket",
+                "Fixed the crash. Nothing was built or tested here.",
+                None,
+            ),
             verify_pass(),
         ],
         None,
     );
-    assert!(body.starts_with("## Summary\n\nFixed the crash.\n\n## Verification"), "{body}");
+    assert!(
+        body.starts_with("## Summary\n\nFixed the crash.\n\n## Verification"),
+        "{body}"
+    );
     assert!(!body.contains("## Implementation"));
 }
 
 #[test]
 fn nothing_to_write_is_empty_output_and_unusable_contexts_are_an_error() {
     assert_eq!(pr_body("[]", None, Section::Full), Ok(None));
-    assert_eq!(pr_body(&contexts(&[verify_pass()]), None, Section::Full), Ok(None));
+    assert_eq!(
+        pr_body(&contexts(&[verify_pass()]), None, Section::Full),
+        Ok(None)
+    );
     assert_eq!(
         pr_body(
-            &contexts(&[entry("implement", "Nothing was built or tested here.", None)]),
+            &contexts(&[entry(
+                "implement",
+                "Nothing was built or tested here.",
+                None
+            )]),
             None,
             Section::Full
         ),
@@ -227,9 +245,14 @@ fn each_section_alone() {
         smokes_verify("01R"),
     ]);
     let smokes = pr_body(&ctx, None, Section::Smokes).unwrap().unwrap();
-    assert!(smokes.starts_with("## Smokes\n\n`conductor workflow validate"), "{smokes}");
+    assert!(
+        smokes.starts_with("## Smokes\n\n`conductor workflow validate"),
+        "{smokes}"
+    );
     assert!(!smokes.contains("## Summary"));
-    let decisions = pr_body(&ctx, Some(""), Section::Decisions).unwrap().unwrap();
+    let decisions = pr_body(&ctx, Some(""), Section::Decisions)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         decisions,
         "The plan gate settled these before implementation:\n\n1. Q?\n   - Default: none\n\n\
@@ -251,9 +274,13 @@ fn decisions_follow_the_gate() {
     assert!(!full(&entries, None).contains("## Decisions"));
     // Defaults kept.
     let kept = full(&entries, Some("  "));
-    assert!(kept.contains("Answer at the gate: kept the defaults.\n\nDeferred acceptance items: x -> #9"));
+    assert!(kept
+        .contains("Answer at the gate: kept the defaults.\n\nDeferred acceptance items: x -> #9"));
     // Feedback quoted, paths scrubbed.
-    let fb = full(&entries, Some("Fix them here. See /Users/me/x/y.\nKeep {braces}."));
+    let fb = full(
+        &entries,
+        Some("Fix them here. See /Users/me/x/y.\nKeep {braces}."),
+    );
     assert!(fb.contains("Answer at the gate:\n\n> Fix them here.\n> Keep {braces}.\n\nDefers (if the default was kept): x -> #9"), "{fb}");
     assert!(!fb.contains("kept the defaults"));
 }
@@ -272,7 +299,9 @@ fn smokes_list_pass_skip_fail_and_the_database_note() {
         ]})),
     );
     assert_eq!(
-        pr_body(&contexts(&[v]), None, Section::Smokes).unwrap().unwrap(),
+        pr_body(&contexts(&[v]), None, Section::Smokes)
+            .unwrap()
+            .unwrap(),
         "## Smokes\n\n`conductor workflow validate --dry-run` from this branch's worktree:\n\n\
          - `a`: skipped, \n- `b`: FAIL\n- `c`: pass, run `R`\n\n\
          Run against a copy of the conductor database."
@@ -283,7 +312,11 @@ fn smokes_list_pass_skip_fail_and_the_database_note() {
 fn a_call_workflow_summary_entry_does_not_hide_verify() {
     let summary_entry = entry("verify", "Child workflow verify completed.", None);
     let body = full(
-        &[plan(json!({"summary": "S."})), smokes_verify("01R"), summary_entry],
+        &[
+            plan(json!({"summary": "S."})),
+            smokes_verify("01R"),
+            summary_entry,
+        ],
         None,
     );
     assert!(body.contains("## Smokes"), "{body}");
@@ -322,7 +355,9 @@ fn untested_claims_are_dropped_and_behaviour_sentences_kept() {
 fn local_paths_are_scrubbed_from_summary_and_implementation() {
     let body = full(
         &[
-            plan(json!({"summary": "Adds X. Plan written to /Users/me/r/.git/worktrees/w/PLAN.md."})),
+            plan(
+                json!({"summary": "Adds X. Plan written to /Users/me/r/.git/worktrees/w/PLAN.md."}),
+            ),
             entry(
                 "implement",
                 "Changed Y. Plan at '/home/me/r/x/'. See ~/.conductor/config.toml.",
@@ -341,8 +376,14 @@ fn local_paths_are_scrubbed_from_summary_and_implementation() {
 fn non_ascii_text_is_kept_intact() {
     let body = full(
         &[
-            plan(json!({"summary": "Café — naïve 🚀.\u{a0}Plan at /Users/me/r/PLAN.md. Größe.", "risks": ["Ünïcode — ok"]})),
-            entry("implement", "\u{a0}Émoji 🎉 stays.\u{a0}Tests were not run.", None),
+            plan(
+                json!({"summary": "Café — naïve 🚀.\u{a0}Plan at /Users/me/r/PLAN.md. Größe.", "risks": ["Ünïcode — ok"]}),
+            ),
+            entry(
+                "implement",
+                "\u{a0}Émoji 🎉 stays.\u{a0}Tests were not run.",
+                None,
+            ),
         ],
         None,
     );
@@ -369,7 +410,10 @@ fn replacing_smokes_leaves_the_other_sections_byte_identical() {
 #[test]
 fn smokes_go_before_risks_else_before_a_trailing_closes_line_else_at_the_end() {
     assert_eq!(
-        replace_smokes_section("## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nFixes #2\n", SECTION),
+        replace_smokes_section(
+            "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nFixes #2\n",
+            SECTION
+        ),
         format!("## Summary\n\ns\n\n{SECTION}\n\n## Risks and open questions\n\n- r\n\nFixes #2\n")
     );
     assert_eq!(
@@ -389,16 +433,24 @@ fn smokes_go_before_risks_else_before_a_trailing_closes_line_else_at_the_end() {
 
 #[test]
 fn an_update_after_a_push_swaps_the_old_smokes_for_the_new() {
-    let first = pr_body(&contexts(&[smokes_verify("01FIRST")]), None, Section::Smokes)
-        .unwrap()
-        .unwrap();
+    let first = pr_body(
+        &contexts(&[smokes_verify("01FIRST")]),
+        None,
+        Section::Smokes,
+    )
+    .unwrap()
+    .unwrap();
     let body = replace_smokes_section(
         "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nCloses #1",
         &first,
     );
-    let second = pr_body(&contexts(&[smokes_verify("01SECOND")]), None, Section::Smokes)
-        .unwrap()
-        .unwrap();
+    let second = pr_body(
+        &contexts(&[smokes_verify("01SECOND")]),
+        None,
+        Section::Smokes,
+    )
+    .unwrap()
+    .unwrap();
     let updated = replace_smokes_section(&body, &second);
     assert!(updated.contains("run `01SECOND`"));
     assert!(!updated.contains("01FIRST"));
