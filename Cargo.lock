@@ -4450,9 +4450,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-anthropic"
-version = "0.13.1-alpha"
+version = "0.14.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57a2f02e076cfa850e5279b06a2f4bd979ca7d573fdead17e39109913dfc004a"
+checksum = "94cc91ad8f6b724a8915b39382803e71c809f19d08415a26464841f0cc6ed4e3"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -4465,9 +4465,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow"
-version = "0.13.1-alpha"
+version = "0.14.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a580462a16db91bdaf5e3994cb1c2d41b96c72217ea50da44c2633b876ae940c"
+checksum = "66b81e60062679fb9b1412a0bbf8050b4bb454973f7751330b77fdfd9746b850"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -4486,9 +4486,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow-executors"
-version = "0.13.1-alpha"
+version = "0.14.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2cfdeb05189a356cb8537c1cdcaec2b21624506ea17bc37c8cc502399f5b9c6"
+checksum = "9948549ac940d9d7db3420c340504dbb6b16e8bcc5c65e3808e557a5b04d6050"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -4501,9 +4501,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-google"
-version = "0.13.1-alpha"
+version = "0.14.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "334579a419e669af0f36129007db3571d34530ba9f0aefe03ae2345d547d0a8e"
+checksum = "69cf9c127614952f6598c21adf7b1df852142c5c258f5021eb8b0eccfc106000"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -4516,9 +4516,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-notify"
-version = "0.13.1-alpha"
+version = "0.14.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "471d2ef7bde98de43a7448877eda80e0b31d575ac6ef63e5c30f6c21d1a0f92b"
+checksum = "860cad0af1fc0f7c1f66849fd18443b45bb5ae4df4e899fa8f4c2f52616c70d2"
 dependencies = [
  "serde",
  "serde_json",
@@ -4529,9 +4529,9 @@ dependencies = [
 
 [[package]]
 name = "runkon-runtimes"
-version = "0.13.1-alpha"
+version = "0.14.0-alpha"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f1f6bab941a7a49125901187b7004ba9d8b0e4436725040c05ee925a7a19260"
+checksum = "364a95c6e397245e74289189cd7e2d6cc0bf4143fc8489964fdb521cac117c05"
 dependencies = [
  "libc",
  "serde",
