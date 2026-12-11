@@ -266,10 +266,9 @@ pub fn step_attempts_from_snapshot(
     steps: &[WorkflowRunStep],
 ) -> HashMap<String, StepAttempt> {
     match parse_definition(run_id, snapshot) {
-        Some(def) => compute_step_attempts(
-            &def,
-            steps.iter().filter(|s| s.workflow_run_id == run_id),
-        ),
+        Some(def) => {
+            compute_step_attempts(&def, steps.iter().filter(|s| s.workflow_run_id == run_id))
+        }
         None => HashMap::new(),
     }
 }
@@ -613,7 +612,10 @@ workflow parent {
         rows.push(row("other", "elsewhere", "verify", 0));
         let m = step_attempts_from_snapshot("r", &snapshot, &rows);
         assert_eq!(short(&m, "v3").as_deref(), Some("3/3"));
-        assert!(!m.contains_key("other"), "another run's row is not labelled");
+        assert!(
+            !m.contains_key("other"),
+            "another run's row is not labelled"
+        );
         assert!(step_attempts_from_snapshot("r", "{not json", &rows).is_empty());
     }
 

@@ -1424,7 +1424,10 @@ fn step_summaries_impl(
 
 /// The run that owns the current step of `root_id`: the deepest active child run in
 /// `chains` (as from [`get_active_chains_for_runs_batch`]), else the root itself.
-fn leaf_run_id<'a>(chains: &'a HashMap<String, Vec<(String, String)>>, root_id: &'a str) -> &'a str {
+fn leaf_run_id<'a>(
+    chains: &'a HashMap<String, Vec<(String, String)>>,
+    root_id: &'a str,
+) -> &'a str {
     chains
         .get(root_id)
         .and_then(|chain| chain.last())

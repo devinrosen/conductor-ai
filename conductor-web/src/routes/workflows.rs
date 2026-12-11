@@ -2226,7 +2226,12 @@ mod tests {
 
         let without =
             serde_json::to_value(WorkflowRunStepView::new(step_for_view(), None)).unwrap();
-        for key in ["attempt", "max_attempts", "retry_attempt", "max_retry_attempts"] {
+        for key in [
+            "attempt",
+            "max_attempts",
+            "retry_attempt",
+            "max_retry_attempts",
+        ] {
             assert!(without.get(key).is_none(), "{key} must be omitted");
         }
     }

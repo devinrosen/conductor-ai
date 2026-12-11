@@ -2525,7 +2525,10 @@ fn test_get_current_step_attempts_labels_the_running_child_step_by_root() {
     assert_eq!(combined, attempts);
     let separate = crate::workflow::get_step_summaries_for_runs(&conn, &["root1"]).unwrap();
     assert_eq!(summaries["root1"].step_name, separate["root1"].step_name);
-    assert_eq!(summaries["root1"].workflow_chain, separate["root1"].workflow_chain);
+    assert_eq!(
+        summaries["root1"].workflow_chain,
+        separate["root1"].workflow_chain
+    );
     assert!(
         crate::workflow::get_current_step_attempts_for_runs(&conn, &[])
             .unwrap()
