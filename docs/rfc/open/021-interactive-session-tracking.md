@@ -24,7 +24,7 @@ A stopgap exists outside conductor: a personal Claude Code plugin (`devinrosen/c
 
 - Answering permission prompts from conductor, the web or a phone. The first version only notifies: the developer answers in the terminal. See [Future](#future).
 - Typing into a session from conductor, beyond the start prompt at launch.
-- Tracking sessions outside conductor worktrees, including a repo's main checkout.
+- Tracking sessions outside conductor worktrees. (Originally this included a repo's main checkout; since #3763 those sessions are recorded, see decision 8.)
 - Interactive tools other than Claude Code.
 - A terminal in the web UI.
 
@@ -97,7 +97,7 @@ There is **one `agent_runs` row per Claude Code session**, keyed by `session_id`
 `conductor session hook` is a hidden CLI subcommand. It reads one hook payload on stdin and applies one row of the state machine.
 
 - **Fast start.** It skips `check_prerequisites()`, which spawns `gh`, `tmux` and `claude --version`, and skips config loading. It opens the database with the compat migration check (`open_database_compat`), so a database migrated by a newer binary still works. Spike C measured **12.7 ms p50 wall time**, about 6 ms of it opening and writing, against about 40 ms for a normal CLI command.
-- **Only where it applies.** It does nothing unless `cwd` is inside an **active** conductor worktree (the longest matching worktree path). That excludes main checkouts, unregistered projects, and merged or abandoned worktrees. A `SessionEnd` for an unknown session is ignored.
+- **Only where it applies.** It does nothing unless `cwd` is inside an **active** conductor worktree (the longest matching worktree path). That excludes unregistered projects, and merged or abandoned worktrees. A `SessionEnd` for an unknown session is ignored. Since #3763, a `SessionStart` whose `cwd` is exactly a registered repo's `local_path` is recorded too, with `repo_id` set and `worktree_id` NULL; active worktrees are matched first.
 - **The claude PID** comes from `CLAUDE_PID`, which Claude Code exports to hooks; `getppid()` is the fallback. Behind the plugin's wrapper script, `getppid()` would be the shell.
 - **Never blocks, never loses events** (#3160):
   - Write with a short busy timeout, about 150 ms instead of the usual 5 s.
@@ -140,7 +140,7 @@ plugin/
 
 Conductor launches sessions as well as observing them (#3158). One core function backs three surfaces:
 - a TUI key on a worktree ("open session");
-- `conductor session open <repo> <worktree> [--new] [--prompt <text> | --prompt-file <path|->] [--window <name>] [--no-focus] [--json]`;
+- `conductor session open <repo> [<worktree>] [--new] [--prompt <text> | --prompt-file <path|->] [--window <name>] [--no-focus] [--json]`;
 - an MCP tool, `conductor_open_session`, which never switches tmux focus (it returns the attach command), so a manager session can't steal the developer's view.
 
 **Behaviour:**
@@ -149,6 +149,8 @@ Conductor launches sessions as well as observing them (#3158). One core function
 3. **Otherwise:** open a fresh `claude`.
 
 `--new` skips step 2.
+
+Without a worktree (#3763) the same steps apply to the repo's main checkout (`local_path`). Its window is named after the repo slug, only `--prompt` gives it a start prompt, and a missing `local_path` is an error before any tmux call.
 
 **Details:**
 - **tmux session:** configurable, default `work`. If it doesn't exist, conductor creates it detached and shows `tmux attach -t work`.
@@ -272,7 +274,7 @@ As with any migration, installed binaries older than the release that adds 087 c
    - Web Push opt-in, and no other toggle.
 6. **The hook never blocks on SQLite** (2026-11-02, #3160): a short busy timeout, then a per-session spool.
 7. **Hooks ship in a new plugin in this repo** (2026-11-02, #3161). The plugin is versioned with releases and ships hooks only at first. A wrapper skips headless sessions.
-8. **Sessions outside active worktrees are ignored** (2026-11-02), including main checkouts.
+8. **Sessions outside active worktrees are ignored** (2026-11-02). Amended by #3763: a session that starts exactly in a repo's main checkout is recorded with `repo_id` and no `worktree_id`, so `conductor session open <repo>` can focus or resume it. The Repo Agent panes exclude these rows and stay headless-only.
 9. **Conductor launches and resumes sessions** (2026-11-02, #3158). tmux session `work` by default, windows named by ticket key, and generated openers for fresh ticket sessions only. The `work` plugin shrinks to its manager skill.
 10. **Taking over a headless run is a separate action** (2026-11-02, #3163).
 11. **Denied permissions are handled in stages** (2026-11-02, #3156): visible and dismissible first, then detected from the transcript alongside metrics ingestion, with an upstream hook requested in parallel.

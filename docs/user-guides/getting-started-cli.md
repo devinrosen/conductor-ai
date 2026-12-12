@@ -279,9 +279,12 @@ conductor session open my-repo feat-123-thing                 # focus / resume /
 conductor session open my-repo feat-123-thing --new           # fresh session even if one exists
 conductor session open my-repo feat-123-thing --no-focus      # launch without switching the tmux client
 echo "status?" | conductor session open my-repo feat-123-thing --prompt-file -
+conductor session open my-repo                                # the repo's main checkout
 ```
 
-Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. In the TUI, press `C` on a worktree. The `conductor_open_session` MCP tool does the same but never switches focus.
+Without a worktree it opens the repo's main checkout (its registered `local_path`), for questions, triage or starting workflows. It works the same way, except that conductor never generates a prompt there (neither template below applies; `--prompt` still works) and the window is named after the repo slug. It fails without opening a window when that directory is missing. Only sessions started in the checkout's root are tracked: one you start by hand in a subdirectory isn't found or resumed.
+
+Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug; the repo slug for the main checkout), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. In the TUI, press `C` on a worktree. The `conductor_open_session` MCP tool does the same (omit `slug` for the main checkout) but never switches focus.
 
 Configure it in `~/.conductor/config.toml`; a repo's `.conductor/config.toml` can override the two templates:
 

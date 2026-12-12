@@ -41,7 +41,8 @@ const SALVAGE_KEYS: &[&str] = &[
 
 pub struct OpenArgs {
     pub repo: String,
-    pub worktree: String,
+    /// `None` opens the repo's main checkout.
+    pub worktree: Option<String>,
     pub new: bool,
     pub prompt: Option<String>,
     pub prompt_file: Option<String>,
@@ -59,7 +60,8 @@ fn open_focus_mode(no_focus: bool) -> FocusMode {
     }
 }
 
-/// `conductor session open`: focus, resume or start a worktree's interactive session.
+/// `conductor session open`: focus, resume or start the interactive session of a worktree or of
+/// the repo's main checkout.
 pub fn handle_open(conn: &Connection, config: &Config, args: OpenArgs) -> Result<()> {
     let prompt = resolve_prompt(
         args.prompt.as_deref(),
@@ -348,6 +350,23 @@ mod open_tests {
         };
         assert!(parse(&["--no-focus"]));
         assert!(!parse(&[]));
+    }
+
+    #[test]
+    fn open_worktree_is_optional() {
+        let parse = |args: &[&str]| {
+            let argv = ["conductor", "session", "open"].iter().chain(args);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::Session {
+                    command: SessionCommands::Open { repo, worktree, .. },
+                } => (repo, worktree),
+                _ => panic!("wrong command"),
+            }
+        };
+        assert_eq!(parse(&["r", "w"]), ("r".into(), Some("w".into())));
+        assert_eq!(parse(&["r"]), ("r".into(), None));
+        assert_eq!(parse(&["r", "--new"]), ("r".into(), None));
+        assert!(Cli::try_parse_from(["conductor", "session", "open"]).is_err());
     }
 
     #[test]

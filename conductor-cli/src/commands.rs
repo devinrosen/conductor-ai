@@ -97,12 +97,13 @@ pub enum SessionCommands {
     /// (called by Claude Code hooks, not by humans)
     #[command(hide = true)]
     Hook,
-    /// Focus a worktree's live session, resume its newest one, or start a fresh one in tmux
+    /// Focus the live session of a worktree (or the repo's main checkout), resume its newest
+    /// one, or start a fresh one in tmux
     Open {
         /// Repo slug
         repo: String,
-        /// Worktree slug or branch
-        worktree: String,
+        /// Worktree slug or branch; omit to open the repo's main checkout
+        worktree: Option<String>,
         /// Start a fresh session even when a past session exists
         #[arg(long)]
         new: bool,
@@ -112,7 +113,8 @@ pub enum SessionCommands {
         /// Read the start prompt from a file, or `-` for stdin
         #[arg(long, value_name = "PATH")]
         prompt_file: Option<String>,
-        /// tmux window name (default: ticket key, or the worktree slug)
+        /// tmux window name (default: ticket key, or the worktree slug; the repo slug for the
+        /// main checkout)
         #[arg(long)]
         window: Option<String>,
         /// Never switch the tmux client, even inside tmux; only report the attach command

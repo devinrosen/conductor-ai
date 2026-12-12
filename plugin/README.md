@@ -4,6 +4,8 @@ Reports interactive Claude Code sessions to conductor (RFC 021) by calling
 `conductor session hook` on `SessionStart`, `UserPromptSubmit`, `PermissionRequest`,
 `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`. Sessions started in a
 conductor worktree, whether by conductor or by hand, then show up in the TUI and web UI.
+Sessions in a registered repo's main checkout are recorded too, so `conductor session open
+<repo>` can focus or resume them, but have no view in the TUI or web UI.
 
 ## Install
 
@@ -25,9 +27,10 @@ claude plugin uninstall conductor@lively-video
 
 ## What is tracked
 
-Only attended (interactive) sessions whose `cwd` is inside an **active** conductor worktree.
+Only attended (interactive) sessions whose `cwd` is inside an **active** conductor worktree, or
+that start exactly in a registered repo's main checkout (its `local_path`, not a subdirectory).
 Everything else is a silent no-op: headless `claude -p` sessions (including conductor's own
-workflow agents), a repo's main checkout, unregistered projects, merged or abandoned worktrees.
+workflow agents), unregistered projects, merged or abandoned worktrees.
 
 The wrapper always exits 0 with no output. Set `CONDUCTOR_SESSION_HOOK_DEBUG=1` to keep stderr.
 

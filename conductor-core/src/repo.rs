@@ -1,3 +1,4 @@
+use crate::agent::INTERACTIVE_RUNTIME;
 use crate::config::{Config, RepoConfig};
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -319,28 +320,36 @@ impl<'a> RepoManager<'a> {
     }
 
     pub fn unregister(&self, slug: &str) -> Result<()> {
-        let affected = self.conn.execute(
-            "DELETE FROM repos WHERE slug = :slug",
-            named_params! { ":slug": slug },
-        )?;
-        if affected == 0 {
-            return Err(ConductorError::RepoNotFound {
-                slug: slug.to_string(),
-            });
-        }
-        Ok(())
+        self.delete_repo("slug", slug)
     }
 
     pub fn unregister_by_id(&self, id: &str) -> Result<()> {
-        let affected = self.conn.execute(
-            "DELETE FROM repos WHERE id = :id",
-            named_params! { ":id": id },
+        self.delete_repo("id", id)
+    }
+
+    /// Delete the repo whose `column` equals `value`, with its main-checkout session rows.
+    ///
+    /// `agent_runs.repo_id` has no cascade, so those rows (interactive, no worktree) would
+    /// otherwise make the delete fail on the foreign key (#3763).
+    fn delete_repo(&self, column: &str, value: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            &format!(
+                "DELETE FROM agent_runs WHERE worktree_id IS NULL AND runtime = :runtime \
+                 AND repo_id IN (SELECT id FROM repos WHERE {column} = :value)"
+            ),
+            named_params! { ":runtime": INTERACTIVE_RUNTIME, ":value": value },
+        )?;
+        let affected = tx.execute(
+            &format!("DELETE FROM repos WHERE {column} = :value"),
+            named_params! { ":value": value },
         )?;
         if affected == 0 {
             return Err(ConductorError::RepoNotFound {
-                slug: id.to_string(),
+                slug: value.to_string(),
             });
         }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -881,6 +890,50 @@ mod tests {
 
         let err = mgr.unregister_by_id("fake-id").unwrap_err();
         assert!(matches!(err, ConductorError::RepoNotFound { .. }));
+    }
+
+    #[test]
+    fn test_unregister_removes_main_checkout_sessions() {
+        use crate::test_helpers::{
+            create_test_conn, insert_test_agent_run_with, insert_test_repo, TestAgentRun,
+        };
+        type Unregister = fn(&RepoManager) -> Result<()>;
+        let ways: [Unregister; 2] = [|m| m.unregister("my-repo"), |m| m.unregister_by_id("r1")];
+        for unregister in ways {
+            // Foreign keys on: without the cleanup the repo delete fails.
+            let conn = create_test_conn();
+            insert_test_repo(&conn, "r1", "my-repo", "/tmp/my-repo");
+            insert_test_agent_run_with(
+                &conn,
+                &TestAgentRun {
+                    id: "main",
+                    worktree_id: None,
+                    session_id: Some("s1"),
+                    status: "waiting_for_feedback",
+                    runtime: INTERACTIVE_RUNTIME,
+                    parent_run_id: None,
+                    started_at: "2024-01-01T00:00:00Z",
+                },
+            );
+            crate::agent::AgentManager::new(&conn)
+                .create_event("main", "prompt", "hi", "2024-01-01T00:00:00Z", None)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO feedback_requests (id, run_id, prompt, status, created_at) \
+                 VALUES ('f1', 'main', 'ok?', 'pending', '2024-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+
+            let config = Config::default();
+            unregister(&RepoManager::new(&conn, &config)).unwrap();
+            for table in ["repos", "agent_runs", "agent_run_events", "feedback_requests"] {
+                let n: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(n, 0, "{table}");
+            }
+        }
     }
 
     // ── set_allow_agent_issue_creation ─────────────────────────────────
