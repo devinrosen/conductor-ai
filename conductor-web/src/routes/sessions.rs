@@ -7,11 +7,11 @@ use std::sync::Arc;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::Json;
 use conductor_core::config::Config;
-use conductor_core::error::{ConductorError, Result as CoreResult};
+use conductor_core::error::Result as CoreResult;
 use conductor_core::repo::RepoManager;
 use conductor_core::session::launch::{
-    claude_dir, open_session, resolve_target, FocusMode, LaunchMode, OpenSessionOutcome,
-    OpenSessionRequest, RealTmux, Tmux,
+    claude_dir, ensure_safe_window_name, open_session, resolve_target, FocusMode, LaunchMode,
+    OpenSessionOutcome, OpenSessionRequest, RealTmux, Tmux,
 };
 use conductor_core::session::remote_link::SessionHandle;
 use conductor_core::worktree::WorktreeManager;
@@ -160,18 +160,6 @@ fn link(config: &Config, handle: &SessionHandle) -> Option<String> {
     handle.remote_control_url(&claude_dir(config)?)
 }
 
-/// tmux format-expands a window name, so `#(…)` would run a shell command, and the name is also
-/// part of the returned attach command. Accept only characters that mean nothing to either.
-fn ensure_safe_window(window: Option<&str>) -> CoreResult<()> {
-    let safe = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-    match window {
-        Some(w) if !w.bytes().all(safe) => Err(ConductorError::InvalidInput(
-            "window may only contain ASCII letters, digits, '_' and '-'".into(),
-        )),
-        _ => Ok(()),
-    }
-}
-
 /// Open the session and read its link once. Blocks while tmux settles, so never call it on the
 /// async runtime.
 fn open_and_link(
@@ -182,7 +170,9 @@ fn open_and_link(
     tmux: &dyn Tmux,
     opened: &mut OpenedSessions,
 ) -> CoreResult<OpenRepoSessionResponse> {
-    ensure_safe_window(req.window.as_deref())?;
+    if let Some(window) = req.window.as_deref() {
+        ensure_safe_window_name(window)?;
+    }
     let repo = RepoManager::new(conn, config).get_by_id(repo_id)?;
     let worktree = req
         .worktree_id
@@ -266,6 +256,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use conductor_core::error::ConductorError;
     use conductor_core::test_helpers::{
         insert_test_agent_run_with, insert_test_repo, insert_test_worktree, TestAgentRun,
     };

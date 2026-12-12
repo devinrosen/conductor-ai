@@ -518,16 +518,33 @@ pub fn newest_session_id(rows: &[InteractiveRunRow]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `.` and `:` are tmux target separators; whitespace is awkward. Replace them with `-`.
+/// The one character set conductor allows in a tmux window name. tmux format-expands `-n`
+/// (`#(…)` runs a shell command), reads `.` and `:` as target separators, and the name is also
+/// part of the attach command a user pastes into a shell.
+fn is_window_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Refuse a requested window name with a character outside that set, for a front end that
+/// rejects such a name rather than have [`sanitize_window_name`] rewrite it.
+pub fn ensure_safe_window_name(name: &str) -> Result<()> {
+    if name.chars().all(is_window_name_char) {
+        Ok(())
+    } else {
+        Err(ConductorError::InvalidInput(
+            "window may only contain ASCII letters, digits, '_' and '-'".into(),
+        ))
+    }
+}
+
+/// Every window name conductor gives tmux goes through this: other characters become `-`, and a
+/// name with nothing left of its own becomes `claude`.
 pub(crate) fn sanitize_window_name(name: &str) -> String {
+    if !name.chars().any(is_window_name_char) {
+        return "claude".to_string();
+    }
     name.chars()
-        .map(|c| {
-            if c == '.' || c == ':' || c.is_whitespace() {
-                '-'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_window_name_char(c) { c } else { '-' })
         .collect()
 }
 
@@ -1646,6 +1663,47 @@ mod tests {
             "repo-12"
         );
         assert_eq!(window_name(None, "repo", "fix.a b:c"), "fix-a-b-c");
+    }
+
+    #[test]
+    fn window_names_keep_only_safe_characters() {
+        assert_eq!(sanitize_window_name("My_window-2"), "My_window-2");
+        assert_eq!(
+            sanitize_window_name("x#(touch${IFS}/tmp/x)"),
+            "x--touch--IFS--tmp-x-"
+        );
+        assert_eq!(sanitize_window_name("a'b\"c`d;é"), "a-b-c-d--");
+        assert_eq!(sanitize_window_name(""), "claude");
+        assert_eq!(sanitize_window_name("#()"), "claude");
+        assert!(ensure_safe_window_name("My_window-2").is_ok());
+        assert!(ensure_safe_window_name("#(id)").is_err());
+    }
+
+    #[test]
+    fn default_and_explicit_window_names_are_sanitized_before_tmux() {
+        let (conn, config) = setup();
+        conn.execute("UPDATE worktrees SET slug = 'x#(id)' WHERE id = 'w1'", [])
+            .unwrap();
+        let mut r = req(false);
+        r.worktree_slug = Some("x#(id)".into());
+        let tmux = FakeTmux::new();
+        run(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-session:x--id-"));
+
+        r.window = Some("#(touch x)".into());
+        let tmux = FakeTmux::new();
+        let out = run(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-session:--touch-x-"));
+        assert!(out.attach_command().unwrap().ends_with(":--touch-x-"));
+
+        // The taken-name check looks up the sanitized name.
+        let taken = FakeTmux {
+            session_exists: true,
+            windows: vec!["--touch-x-".into()],
+            ..FakeTmux::new()
+        };
+        let err = run(&conn, &config, &r, &taken, false).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
     }
 
     #[test]
