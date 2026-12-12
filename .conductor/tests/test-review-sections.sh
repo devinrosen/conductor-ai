@@ -97,7 +97,10 @@ agg='{"blocking_findings":[{"file":"b.txt","line":12,"reviewer":"Security"},{"fi
   "decided_findings":[{"file":"b.txt","line":2,"reviewer":"Test Coverage","decision":3}],
   "nonblocking_warnings":[{"file":"c.txt","line":4,"reviewer":"Performance","severity":"warning"}],
   "unverified_findings":[{"file":"c.txt","line":30,"reviewer":"Test Coverage","carried_from":"abcdef01","last_change":"1234abc"},
-                         {"file":"c.txt","line":50,"reviewer":"Architecture","carried_from":"abcdef01"}]}'
+                         {"file":"c.txt","line":50,"reviewer":"Architecture","carried_from":"abcdef01"},
+                         {"file":"c.txt","line":70,"reviewer":"Architecture","carried_from":"abcdef01","in_other_file":true}],
+  "fixed_elsewhere_findings":[{"file":"c.txt","line":90,"reviewer":"Test Coverage","carried_from":"abcdef01","reason":"c_test.sh covers it"},
+                              {"file":"c.txt","line":110,"reviewer":"Test Coverage","carried_from":"abcdef01","reason":""}]}'
 assert_eq "- **Still open:** \`b.txt:5\` (Security)" "$(since_review_entry "$(f b.txt 5 Security)" "$agg" "$prev")" "same reviewer within 10 lines"
 assert_eq "- **Still open:** \`a.txt:1\` (DRY Abstraction)" "$(since_review_entry "$(f a.txt 1 'DRY Abstraction')" "$agg" "$prev")" "merged into another reviewer's finding"
 assert_eq "- **Answered:** \`b.txt:1\` (performance) — by alice" "$(since_review_entry "$(f b.txt 1 performance)" "$agg" "$prev")" "answered"
@@ -107,6 +110,12 @@ assert_eq "- **Possibly fixed, not re-raised:** \`c.txt:30\` (Test Coverage) —
   "$(since_review_entry "$(f c.txt 30 'Test Coverage')" "$agg" "$prev")" "unverified, with the last change (#3749)"
 assert_eq "- **Possibly fixed, not re-raised:** \`c.txt:50\` (Architecture) — may be fixed in abcdef01" \
   "$(since_review_entry "$(f c.txt 50 Architecture)" "$agg" "$prev")" "unverified, falling back to the carried-from commit"
+assert_eq "- **Possibly fixed, not re-raised:** \`c.txt:70\` (Architecture) — may be fixed in another file since abcdef01" \
+  "$(since_review_entry "$(f c.txt 70 Architecture)" "$agg" "$prev")" "unverified, the fix possibly in another file (#3783)"
+assert_eq "- **Fixed:** \`c.txt:90\` (Test Coverage) — in another file: c_test.sh covers it" \
+  "$(since_review_entry "$(f c.txt 90 'Test Coverage')" "$agg" "$prev")" "fixed in another file (#3783)"
+assert_eq "- **Fixed:** \`c.txt:110\` (Test Coverage) — in another file" \
+  "$(since_review_entry "$(f c.txt 110 'Test Coverage')" "$agg" "$prev")" "fixed in another file, no reason"
 assert_eq "- **Fixed:** \`a.txt:2\` (Error Handling) — in $edit" "$(since_review_entry "$(f a.txt 2 'Error Handling')" "$agg" "$prev")" "fixed"
 assert_eq "- **Resolved:** \`a.txt:3\` (Error Handling) — no longer reported; $edit changed the file, not that line" \
   "$(since_review_entry "$(f a.txt 3 'Error Handling')" "$agg" "$prev")" "file changed elsewhere"

@@ -60,8 +60,10 @@
 #                 blocks under `[review] warnings_block = false` (#3722)
 #     Possibly fixed, not re-raised
 #                 in unverified_findings: review-reply-check couldn't confirm the fix and the
-#                 reviewer that raised it didn't raise it again (#3749)
-#     Fixed       a commit since the review changed the finding's own line
+#                 reviewer that raised it didn't raise it again (#3749); with in_other_file,
+#                 its own file didn't change and the fix would be in another one (#3783)
+#     Fixed       in fixed_elsewhere_findings: fixed in another file, with the reply check's
+#                 reason (#3783), or a commit since the review changed the finding's own line
 #     Resolved    no longer reported; says whether a commit changed other lines of the file,
 #                 none touched it, or the lookup failed
 
@@ -246,8 +248,12 @@ since_review_entry() {
     else ([(.answered_findings // [])[] | select(exact(.))] | first) as $a
       | ([(.decided_findings // [])[] | select(exact(.))] | first) as $d
       | ([(.unverified_findings // [])[] | select(exact(.))] | first) as $u
-      | if $a != null then "answered\t\(($a.answered_by // "") | tostring)"
+      | ([(.fixed_elsewhere_findings // [])[] | select(exact(.))] | first) as $e
+      | if $e != null then "elsewhere\t\(($e.reason // "") | tostring | gsub("\\s+"; " "))"
+        elif $a != null then "answered\t\(($a.answered_by // "") | tostring)"
         elif $d != null then "decided\t\(($d.decision // "") | tostring)"
+        elif $u != null and $u.in_other_file == true
+          then "maybe-elsewhere\t\(($u.carried_from // "") | tostring)"
         elif $u != null then "unverified\t\(($u.last_change // $u.carried_from // "") | tostring)"
         else "" end
     end'); then
@@ -262,6 +268,16 @@ since_review_entry() {
       return 0 ;;
     warning)
       echo "- **Still open, not blocking (warning):** ${f_label}"
+      return 0 ;;
+    elsewhere*)
+      local why="${state#elsewhere}"
+      why="${why#$'\t'}"
+      echo "- **Fixed:** ${f_label} — in another file${why:+: ${why}}"
+      return 0 ;;
+    maybe-elsewhere*)
+      local from="${state#maybe-elsewhere}"
+      from="${from#$'\t'}"
+      echo "- **Possibly fixed, not re-raised:** ${f_label} — may be fixed in another file${from:+ since ${from}}"
       return 0 ;;
     answered*)
       local who="${state#answered}"

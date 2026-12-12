@@ -79,5 +79,5 @@ Do NOT run `cargo build`, `cargo test`, `cargo clippy`, or any other build/test/
 ## Findings
 
 - A defect on `+` or `-` lines, or one the diff introduces by interacting with unchanged lines (for example a new step that duplicates an existing name), goes in `findings`.
-- A defect wholly in unchanged code goes in `off_diff_findings`, NOT `findings`. Never flag unchanged code as blocking.
+- A defect wholly in unchanged code goes in `off_diff_findings`, NOT `findings`. Never flag unchanged code as blocking. The one exception, to this and the repetition rule above, is a re-raise of your own previous blocking finding (see **Previous review round** in the diff scope rules).
 - If the diff touches no pipeline files, report no issues.

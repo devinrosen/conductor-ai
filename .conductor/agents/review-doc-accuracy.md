@@ -48,5 +48,5 @@ Read only the changed docs, the crate sources named above and `conductor-core/sr
 ## Findings
 
 - A wrong or unsupported rule on a `+` line goes in `findings`.
-- A wrong rule on an unchanged line of a changed doc, which you noticed while checking, goes in `off_diff_findings`. Never put it in `findings`.
+- A wrong rule on an unchanged line of a changed doc, which you noticed while checking, goes in `off_diff_findings`. Never put it in `findings`, unless it is a re-raise of your own previous blocking finding (see **Previous review round** in the diff scope rules).
 - If the diff touches no rule, report no issues and approve.
