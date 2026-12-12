@@ -1041,10 +1041,14 @@ ignored. Without the file `vc_load` runs nothing.
 with `conductor`, which in a workflow script step is the running binary. It never runs the
 file's own `conductor` key to parse the file (a PR can edit that file, and the detect scripts
 load it during review); that key only sets `VC_CONDUCTOR`. It needs conductor 0.29.0 or
-later: with an older one `vc_load` first tries `VERIFY_CONFIG_CONDUCTOR_FALLBACK` (a space-separated list of conductor binaries, default `$CARGO_TARGET_DIR/debug/conductor` then `target/debug/conductor`, a cargo build of the checkout; empty disables it), then fails with a message that says so (`` … has no `pipeline
+later: with an older one `vc_load` fails with a message that says so (`` … has no `pipeline
 verify-config` (conductor older than 0.29.0) … ``), never with empty values, and a command that
-can't run fails the same way. The base sets `min_conductor` from 0.29.0 on. The fixture tests
-stub `conductor` and `cargo`, so `.conductor/tests/run.sh` resolves a real binary once (the
+can't run fails the same way. `VERIFY_CONFIG_CONDUCTOR_FALLBACK`, a space-separated list of
+conductor binaries, is empty by default; when the caller sets it and `VERIFY_CONFIG_CONDUCTOR`
+is unset, those binaries are tried before failing. The scripts never pick a build of the
+checkout themselves, because it is built from the PR's own code (#3755). The base sets
+`min_conductor` from 0.29.0 on. The fixture tests stub `conductor` and `cargo`,
+so `.conductor/tests/run.sh` resolves a real binary once (the
 caller's `VERIFY_CONFIG_CONDUCTOR`, else in conductor-ai `cargo build --bin conductor`, else the
 installed `conductor`) and exports it as `VERIFY_CONFIG_CONDUCTOR`; a repo whose own fixture
 tests load a `verify.toml` needs conductor 0.29.0 or later on its CI's `PATH`
