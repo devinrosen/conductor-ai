@@ -68,13 +68,21 @@ Rules for findings that touch the previous round (these apply to every scope):
   re-raise it as a blocking finding.
 - **Don't repeat an addressed finding.** If the new commits address a finding above,
   don't raise it again in other words.
-- **Do repeat your own unaddressed finding.** If a finding above is yours (it names your
-  reviewer) and the problem is still there, or only partly fixed, raise it again. Your
-  silence counts as support for calling it fixed, including by a change in another file.
-  Put it in `findings`, not `off_diff_findings`, with the `file` and `line` listed above
-  and the same severity, even if the commits you are reviewing didn't change that file.
-  A fix elsewhere, such as a new test file, does address it. Leave other reviewers'
-  findings to them unless you have something new to add.
+- **Do repeat your own unaddressed blocking finding.** This covers only the blocking
+  findings listed above, not the entries under "Answered by a reply in that round". If
+  one of them is yours (it names your reviewer) and the problem is still there, or only
+  partly fixed, raise it again. Your silence counts as support for calling it fixed,
+  including by a change in another file. Put it in `findings`, not `off_diff_findings`,
+  with the `file` and `line` listed above and the same severity, even if the commits you
+  are reviewing didn't change that file. This overrides the path verification rule below
+  and any rule, here or in your reviewer brief, about unchanged code or files outside the
+  diff; you may open the cited file to check. A fix elsewhere, such as a new test file,
+  does address it. Leave other reviewers' findings to them unless you have something new
+  to add.
+- **Leave answered findings alone.** An entry under "Answered by a reply in that round"
+  was accepted, so its code is often unchanged on purpose. Raise it again only if you
+  have something new that shows the answer doesn't hold, and say what that is in your
+  `message`.
 
 ## Decided by the user
 
@@ -104,6 +112,10 @@ Before emitting any entry in `findings`, verify that the cited `file` path
 appears in the diff. The diff lists files via `diff --git a/<path> b/<path>`
 and `+++ b/<path>` headers. If you cannot find the path in those headers,
 **drop the finding** — it does not belong in `findings`.
+
+One exception: a re-raise of your own blocking finding listed under **Previous review
+round** is exempt, along with the locations that finding named. Its path was verified
+against the PR diff when it was first raised, and an incremental diff may not include it.
 
 Recognising a common pattern (CORS configuration, error handling shape,
 logging idioms, etc.) is **not** evidence the code exists in this PR. The
