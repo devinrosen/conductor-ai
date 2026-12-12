@@ -7,6 +7,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 
 use crate::config::WebConfig;
 use crate::events::EventBus;
+use crate::routes::sessions::OpenedSessions;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -20,6 +21,9 @@ pub struct AppState {
     /// Signalled by `run_workflow`'s background task when `execute_workflow` returns.
     /// `None` in production. Populated in tests that need deterministic synchronization.
     pub workflow_done_notify: Option<Arc<Notify>>,
+    /// Sessions `POST /api/repos/{id}/sessions` launched. A POST holds the lock for its whole
+    /// open, so two can't race to launch; no other route takes it.
+    pub opened_sessions: Arc<Mutex<OpenedSessions>>,
 }
 
 impl AppState {
@@ -38,6 +42,7 @@ impl AppState {
             events: EventBus::new(event_capacity),
             db_path,
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         }
     }
 }

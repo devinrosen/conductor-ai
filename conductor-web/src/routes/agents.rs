@@ -1687,6 +1687,7 @@ mod tests {
             // Deliberately bad path so the drain thread's DB open fails.
             db_path: std::path::PathBuf::from("/nonexistent/__conductor_drain_test.db"),
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         };
 
         // wire_headless_drain returns Ok quickly (persists PID, spawns tasks).
@@ -1799,6 +1800,7 @@ mod tests {
             // reached) would also fail — but it won't be reached here.
             db_path: std::path::PathBuf::from("/nonexistent/__conductor_pid_test.db"),
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         };
 
         // wire_headless_drain should return Err quickly (PID-persist fails).
@@ -1904,6 +1906,7 @@ mod tests {
             events: EventBus::new(8),
             db_path: tmp.path().to_path_buf(),
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         };
 
         // wire_headless_drain returns Ok quickly (persists PID, spawns tasks).
@@ -2000,6 +2003,7 @@ mod tests {
             events: EventBus::new(8),
             db_path: tmp.path().to_path_buf(),
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         };
 
         // 100ms stall threshold so the stall fires almost immediately.

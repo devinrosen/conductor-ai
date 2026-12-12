@@ -840,6 +840,33 @@ mod tests {
     }
 
     #[test]
+    fn takeover_window_names_are_sanitized_before_tmux() {
+        let (conn, config) = setup();
+        add_headless(&conn, "h1", "completed", Some("sess-1"));
+        conn.execute("UPDATE worktrees SET slug = 'x#(id)' WHERE id = 'w1'", [])
+            .unwrap();
+
+        // The taken-name check looks up the sanitized default name.
+        let mut tmux = FakeTmux::new();
+        tmux.session_exists = true;
+        tmux.windows = vec!["x--id-".into()];
+        let out = take(&conn, &config, &req("h1"), &tmux, false).unwrap();
+        let TakeOverOutcome::Launched { window, .. } = out else {
+            panic!("expected Launched");
+        };
+        assert_eq!(window, "x--id--takeover");
+        assert!(tmux.called("new-window:x--id--takeover"));
+
+        conn.execute("DELETE FROM agent_runs WHERE runtime = 'interactive'", [])
+            .unwrap();
+        let mut r = req("h1");
+        r.window = Some("#(touch x)".into());
+        let tmux = FakeTmux::new();
+        take(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-session:--touch-x-"));
+    }
+
+    #[test]
     fn dead_pane_after_launch_records_nothing() {
         let (conn, config) = setup();
         add_headless(&conn, "h1", "completed", Some("sess-1"));
