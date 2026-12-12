@@ -8,11 +8,11 @@ use conductor_core::github_app;
 use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::repo::RepoManager;
 use conductor_core::ticket_source::TicketSource;
-use conductor_core::tickets::TicketSyncer;
+use conductor_core::tickets::{split_ticket_spec, TicketSyncer};
 use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::TicketCommands;
-use crate::helpers::{sync_repo, truncate_str};
+use crate::helpers::{repo_for_dir, sync_repo, truncate_str};
 
 pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Config) -> Result<()> {
     match command {
@@ -138,20 +138,46 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 source_type, source_id, repo
             );
         }
-        TicketCommands::Get { id, json, format } => {
+        TicketCommands::Get {
+            id: spec,
+            repo,
+            json,
+            format,
+        } => {
             let syncer = TicketSyncer::new(conn);
-            let ticket = syncer.get_by_id(&id).or_else(|_| {
-                // Fall back to searching by source_id across all repos
-                let all = syncer.list(None)?;
-                all.into_iter()
-                    .find(|t| t.source_id == id)
-                    .ok_or_else(|| anyhow::anyhow!("Ticket not found: {id}"))
-            })?;
+            let (spec_slug, id) = split_ticket_spec(&spec);
+            if let (Some(a), Some(b)) = (spec_slug, repo.as_deref()) {
+                if a != b {
+                    anyhow::bail!("'{spec}' names repo {a}, but --repo is {b}");
+                }
+            }
+            let explicit_repo = match spec_slug.or(repo.as_deref()) {
+                Some(slug) => Some(RepoManager::new(conn, config).get_by_slug(slug)?),
+                None => None,
+            };
+            // Only a preference, so a failed lookup counts as "not in a repo".
+            let cwd_repo = std::env::current_dir()
+                .ok()
+                .and_then(|dir| repo_for_dir(conn, config, &dir).ok().flatten());
+            let ticket = syncer.resolve_any_repo(id, explicit_repo.as_ref(), cwd_repo.as_ref())?;
+            let repo_slug = syncer.repo_slug(&ticket)?;
+
+            // The current repo may just not be synced, so say the match is elsewhere. On
+            // stderr, to keep stdout parseable. A ULID is exact and needs no note.
+            if let (None, Some(cwd)) = (&explicit_repo, &cwd_repo) {
+                if ticket.repo_id != cwd.id && ticket.id != id {
+                    eprintln!(
+                        "note: no ticket {id} in {}; showing {repo_slug}#{}",
+                        cwd.slug, ticket.source_id
+                    );
+                }
+            }
 
             let blockers = syncer.get_blocker_origins(&ticket.id)?;
             if json || format == "json" {
                 let mut value = serde_json::to_value(&ticket)?;
                 if let Some(obj) = value.as_object_mut() {
+                    obj.insert("repo".to_string(), repo_slug.into());
                     obj.insert(
                         "blocked_by".to_string(),
                         serde_json::Value::Array(
@@ -172,6 +198,7 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else {
                 println!("ID:         {}", ticket.id);
+                println!("Repo:       {repo_slug}");
                 println!("Source:     {} #{}", ticket.source_type, ticket.source_id);
                 println!("Title:      {}", ticket.title);
                 println!("State:      {}", ticket.state);

@@ -919,10 +919,17 @@ pub enum TicketCommands {
         /// Filter by repo slug
         repo: Option<String>,
     },
-    /// Get a single ticket by ID (ULID or source_id)
+    /// Get a single ticket by ID (ULID or issue number)
+    ///
+    /// Issue numbers repeat across repos. Without a repo, the current directory's repo
+    /// wins, then a single match in any repo; a number that still matches several tickets
+    /// is an error listing them.
     Get {
-        /// Ticket ID — internal ULID or source_id (falls back to source_id search)
+        /// Ticket ID: an internal ULID, an issue number or other source ID, or `<repo>#<id>`
         id: String,
+        /// Look only in this repo (same as `<repo>#<id>`)
+        #[arg(long)]
+        repo: Option<String>,
         /// Output as JSON
         #[arg(long)]
         json: bool,

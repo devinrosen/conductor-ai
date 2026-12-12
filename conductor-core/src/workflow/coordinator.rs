@@ -276,6 +276,84 @@ fn unknown_ticket_input_error(spec: &str, repo: Option<&crate::repo::Repo>) -> C
     }
 }
 
+/// The ticket of another repo that `spec` names, with that repo's slug (#3781): a ticket
+/// ULID or `<slug>#<n>`. A bare number always means the run's own repo, so it never
+/// matches.
+fn foreign_ticket(
+    conn: &Connection,
+    repo: &crate::repo::Repo,
+    spec: &str,
+) -> Result<Option<(crate::tickets::Ticket, String)>> {
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    let (slug, id) = crate::tickets::split_ticket_spec(spec);
+    match syncer.get_by_id(id) {
+        Ok(t) if t.repo_id == repo.id => return Ok(None),
+        Ok(t) => {
+            let slug = syncer.repo_slug(&t)?;
+            return Ok(Some((t, slug)));
+        }
+        Err(ConductorError::TicketNotFound { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let Some(slug) = slug.filter(|s| *s != repo.slug) else {
+        return Ok(None);
+    };
+    for t in syncer.list_by_source_id(id)? {
+        if syncer.repo_slug(&t)? == slug {
+            return Ok(Some((t, slug.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+/// The error for a `ticket_id` input that names a ticket of another repo.
+fn foreign_ticket_input_error(
+    spec: &str,
+    ticket: &crate::tickets::Ticket,
+    ticket_repo: &str,
+    repo: &crate::repo::Repo,
+) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "ticket_id '{spec}' is {ticket_repo}#{} (\"{}\"), a ticket of {ticket_repo}, but this \
+         run is in {slug}; pass a ticket of {slug}",
+        ticket.source_id,
+        ticket.title,
+        slug = repo.slug
+    ))
+}
+
+/// Refuse a run in `repo` that is about another repo's ticket (#3781): its `ticket_id`
+/// input names one, even where the caller's or the worktree's linked ticket wins, or the
+/// workflow declares `ticket_id` and the resolved ticket is one. A workflow that doesn't
+/// declare it (`review-pr`) still runs on a worktree linked to another repo's ticket.
+fn refuse_foreign_ticket(
+    conn: &Connection,
+    workflow: &WorkflowDef,
+    repo: &crate::repo::Repo,
+    run_ticket: Option<&RunTicket>,
+    inputs: &HashMap<String, String>,
+) -> Result<()> {
+    if let Some(spec) = inputs.get("ticket_id").map(|s| s.trim()) {
+        if let Some((ticket, slug)) = foreign_ticket(conn, repo, spec)? {
+            return Err(foreign_ticket_input_error(spec, &ticket, &slug, repo));
+        }
+    }
+    let declares_ticket = workflow.inputs.iter().any(|i| i.name == "ticket_id");
+    match run_ticket {
+        Some(rt) if declares_ticket && rt.ticket.repo_id != repo.id => {
+            let ticket_repo = crate::tickets::TicketSyncer::new(conn).repo_slug(&rt.ticket)?;
+            Err(ConductorError::InvalidInput(format!(
+                "this run's ticket is {ticket_repo}#{} (\"{}\"), a ticket of {ticket_repo}, but \
+                 the run is in {slug}; use a worktree linked to a ticket of {slug}",
+                rt.ticket.source_id,
+                rt.ticket.title,
+                slug = repo.slug
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Work out the ticket a run is about (#3711): the launcher's `caller` ticket ID, else
 /// the worktree's linked ticket, else a non-empty `ticket_id` input resolved in `repo`
 /// (a ticket ULID, an issue number, `#N` or another source ID such as a Jira key).
@@ -313,8 +391,9 @@ fn resolve_run_ticket(
 /// Resolve a non-empty `ticket_id` input in `repo` (a ticket ULID, an issue number, `#N`
 /// or another source ID such as a Jira key). `Ok(None)` when the input is absent or
 /// empty, or, if `lenient` (a dry run or smoke), names no ticket: it stays a plain
-/// input. Otherwise an input that names no ticket is an error. Shared by the run
-/// itself and the MCP launcher, so the trim and the message live in one place.
+/// input. Otherwise an input that names no ticket, or another repo's ticket, is an
+/// error. Shared by the run itself and the MCP launcher, so the trim and the messages
+/// live in one place.
 pub fn resolve_ticket_input(
     conn: &Connection,
     repo: Option<&crate::repo::Repo>,
@@ -339,6 +418,11 @@ pub fn resolve_ticket_input(
             Ok(None)
         }
         Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) => {
+            if let Some(r) = repo {
+                if let Some((ticket, slug)) = foreign_ticket(conn, r, spec)? {
+                    return Err(foreign_ticket_input_error(spec, &ticket, &slug, r));
+                }
+            }
             Err(unknown_ticket_input_error(spec, repo))
         }
         Err(e) => Err(e),
@@ -1186,10 +1270,25 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         )?;
         let run_ticket_id: Option<String> = run_ticket.as_ref().map(|rt| rt.ticket.id.clone());
 
-        // Usage admission (#3491): before any row exists, so a refusal leaves
-        // nothing behind. Top-level, non-smoke, non-dry runs only.
         let top_level_real_run =
             params.depth == 0 && params.smoke.is_none() && !params.exec_config.dry_run;
+
+        // Another repo's ticket (#3781). Child runs are exempt, so a `foreach` over
+        // another repo's tickets keeps working.
+        if top_level_real_run {
+            if let Some(ref repo) = fetched_repo {
+                refuse_foreign_ticket(
+                    conn,
+                    workflow,
+                    repo,
+                    run_ticket.as_ref(),
+                    &defaulted_inputs,
+                )?;
+            }
+        }
+
+        // Usage admission (#3491): before any row exists, so a refusal leaves
+        // nothing behind. Top-level, non-smoke, non-dry runs only.
         let usage_decision: Option<crate::usage::admission::AdmissionDecision> =
             if top_level_real_run {
                 usage_admission_for(
@@ -1295,7 +1394,8 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             // A `ticket_id` input that names the run's ticket by issue number or `#N`
             // becomes its ULID, as on a linked worktree, so `{{ticket_id}}` (and the
             // child runs it is passed to) see the same value either way. An input
-            // naming a different ticket than the caller's or the link is left as is.
+            // naming a different ticket than the caller's or the link is left as is; on a
+            // top-level real run that is always one of the same repo (#3781).
             if let Some(v) = merged_inputs.get_mut("ticket_id") {
                 if rt.from_input || input_names_ticket(v, &rt.ticket) {
                     *v = rt.ticket.id.clone();
@@ -3186,6 +3286,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     const T3711_ULID: &str = "01TESTTICKET0000000000000A";
+    const FOREIGN_ULID: &str = "01TESTTICKET0000000000000B";
 
     /// Ticket variables a run gets: the keys compared between linked and unlinked runs.
     const TICKET_KEYS: &[&str] = &[
@@ -3199,7 +3300,8 @@ mod tests {
     ];
 
     /// A database with repo `r1` (a non-GitHub remote, so no `gh` call), worktree
-    /// `w1` (linked to the ticket when `linked`) and GitHub ticket #42.
+    /// `w1` (linked to the ticket when `linked`) and GitHub ticket #42. A second repo,
+    /// `other-repo`, has its own #42 ([`FOREIGN_ULID`]).
     fn seed_ticket_db(linked: bool) -> tempfile::NamedTempFile {
         let db_file = tempfile::NamedTempFile::new().unwrap();
         let conn = crate::test_helpers::open_test_db_file(db_file.path());
@@ -3215,6 +3317,14 @@ mod tests {
              VALUES (?1, 'r1', 'github', '42', 'Fix the thing', 'The body', 'open', '[]', \
              'https://github.com/test/repo/issues/42', '2024-01-01T00:00:00Z', '{\"number\":42}')",
             [T3711_ULID],
+        )
+        .unwrap();
+        crate::test_helpers::insert_test_repo(&conn, "r2", "other-repo", "/tmp/other-repo");
+        conn.execute(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
+             VALUES (?1, 'r2', 'github', '42', 'Their thing', '', 'open', '[]', '', \
+             '2024-01-01T00:00:00Z', '{}')",
+            [FOREIGN_ULID],
         )
         .unwrap();
         if linked {
@@ -3341,6 +3451,99 @@ mod tests {
         assert_eq!(inputs["ticket_id"], T3711_ULID);
         assert_eq!(inputs["ticket_source_id"], "42");
         assert_eq!(inputs["ticket_title"], "Fix the thing");
+    }
+
+    fn row_count(db: &std::path::Path, table: &str) -> i64 {
+        let conn = crate::db::open_database(db).unwrap();
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn execute_standalone_refuses_another_repos_ticket_id_before_any_row() {
+        for linked in [false, true] {
+            for spec in [FOREIGN_ULID, "other-repo#42"] {
+                let db = seed_ticket_db(linked);
+                let msg = run_on_w1(db.path(), Some(spec), false)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    msg.contains(&format!(
+                        "ticket_id '{spec}' is other-repo#42 (\"Their thing\")"
+                    )),
+                    "linked {linked}: {msg}"
+                );
+                assert!(msg.contains("this run is in test-repo"), "got: {msg}");
+                assert_eq!(row_count(db.path(), "workflow_runs"), 0);
+                assert_eq!(row_count(db.path(), "agent_runs"), 0);
+                assert_eq!(
+                    worktree_link(db.path()).as_deref(),
+                    linked.then_some(T3711_ULID)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn execute_standalone_dry_run_does_not_refuse_another_repos_ticket_id() {
+        for linked in [false, true] {
+            let db = seed_ticket_db(linked);
+            run_on_w1(db.path(), Some(FOREIGN_ULID), true).expect("dry run");
+        }
+    }
+
+    #[test]
+    fn execute_standalone_cross_linked_worktree_refused_only_when_ticket_id_is_declared() {
+        let run = |declared: bool| {
+            let db = seed_ticket_db(false);
+            crate::db::open_database(db.path())
+                .unwrap()
+                .execute(
+                    "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
+                    [FOREIGN_ULID],
+                )
+                .unwrap();
+            let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
+            params.worktree_id = Some("w1".into());
+            if declared {
+                params.workflow = make_wf(vec![input_decl(
+                    "ticket_id",
+                    false,
+                    InputType::String,
+                    None,
+                )]);
+            }
+            let result = execute_workflow_standalone(&params).map(|_| ());
+            (result, row_count(db.path(), "workflow_runs"))
+        };
+
+        let (result, rows) = run(true);
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("ticket is other-repo#42"), "got: {msg}");
+        assert!(msg.contains("the run is in test-repo"), "got: {msg}");
+        assert_eq!(rows, 0);
+
+        let (result, rows) = run(false);
+        result.expect("a workflow without a ticket_id input still runs");
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn execute_standalone_different_ticket_of_the_same_repo_still_runs() {
+        let db = seed_ticket_db(true);
+        let other = "01TESTTICKET0000000000000C";
+        crate::db::open_database(db.path())
+            .unwrap()
+            .execute(
+                "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
+                 VALUES (?1, 'r1', 'github', '43', 'Next thing', '', 'open', '[]', '', \
+                 '2024-01-01T00:00:00Z', '{}')",
+                [other],
+            )
+            .unwrap();
+        run_on_w1(db.path(), Some(other), false).expect("run");
+        let inputs = stored_inputs(db.path()).expect("run row");
+        assert_eq!(inputs["ticket_id"], other);
     }
 
     #[test]
