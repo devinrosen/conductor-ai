@@ -55,6 +55,81 @@ pub struct LiveEstimate {
 /// Per-step estimates keyed by step name.
 pub type StepEstimates = HashMap<String, Estimate>;
 
+/// Past completed runs that step estimates and the time left are built from.
+pub(crate) const HISTORY_RUN_LIMIT: usize = 20;
+/// The newest of those runs that the whole-run duration estimate is built from.
+const DURATION_RUN_LIMIT: usize = 15;
+
+/// One workflow's past completed runs, as the estimates use them.
+///
+/// Load it with [`load_workflow_history`](super::load_workflow_history).
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowHistory {
+    timelines: Vec<CompletedRunTimeline>,
+    step_estimates: StepEstimates,
+    run_durations_ms: Vec<i64>,
+}
+
+/// The time estimates for one in-progress run.
+#[derive(Debug, Clone)]
+pub struct RunEstimate {
+    /// How long the whole run is expected to take.
+    pub whole_run: Option<Estimate>,
+    /// The time left in the run.
+    pub remaining: Option<LiveEstimate>,
+}
+
+impl WorkflowHistory {
+    /// Build the history from completed runs, newest first.
+    pub fn from_timelines(timelines: Vec<CompletedRunTimeline>) -> Self {
+        let mut step_durations: HashMap<String, Vec<i64>> = HashMap::new();
+        for step in timelines.iter().flat_map(|run| &run.steps) {
+            let duration = step.ended_ms - step.started_ms;
+            if duration > 0 {
+                step_durations
+                    .entry(step.step_name.clone())
+                    .or_default()
+                    .push(duration);
+            }
+        }
+        Self {
+            step_estimates: estimate_all_steps(&step_durations),
+            run_durations_ms: timelines
+                .iter()
+                .take(DURATION_RUN_LIMIT)
+                .map(|run| run.ended_ms)
+                .collect(),
+            timelines,
+        }
+    }
+
+    /// Per-step estimates from these runs.
+    pub fn step_estimates(&self) -> &StepEstimates {
+        &self.step_estimates
+    }
+
+    /// Estimate the whole duration and the time left of a run that has recorded `steps`.
+    pub fn estimate_run(
+        &self,
+        steps: &[WorkflowRunStep],
+        llm_estimate_ms: Option<i64>,
+        started_at: &str,
+    ) -> RunEstimate {
+        let whole_run = estimate_with_confidence(llm_estimate_ms, &self.run_durations_ms);
+        let remaining = run_remaining_estimate(
+            steps,
+            &self.timelines,
+            &self.step_estimates,
+            whole_run.as_ref(),
+            started_at,
+        );
+        RunEstimate {
+            whole_run,
+            remaining,
+        }
+    }
+}
+
 /// When each step of one past completed run ran. Offsets are milliseconds since the run's
 /// `started_at`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -866,6 +941,41 @@ mod tests {
         assert_eq!(remaining(&both, &twice), 20);
         // A past run with one pass uses its last `check`.
         assert_eq!(remaining(&both, &once), 9);
+    }
+
+    #[test]
+    fn test_run_remaining_anchors_on_running_step_over_later_finished_one() {
+        // Parallel block: `a` is still running, `b` started after it and has finished.
+        let steps = vec![
+            make_named_step("a", WorkflowStepStatus::Running, Some(&ago(10))),
+            make_named_step("b", WorkflowStepStatus::Completed, Some(&ago(5))),
+        ];
+        let timelines = vec![timeline(30, &[("a", 0, 20), ("b", 5, 8)]); 3];
+        let est = remaining_from_history(&steps, &timelines, fixed_now()).unwrap();
+        // 10 minutes left in `a`, then its 10-minute tail. Anchoring on `b` would give 22.
+        assert_eq!(as_minutes(&est), (20, 20, 20));
+    }
+
+    #[test]
+    fn test_history_derives_step_estimates_and_limits_run_durations() {
+        // Newest first: the runs past the duration limit are much longer.
+        let mut timelines = vec![timeline(10, &[("plan", 0, 4), ("instant", 4, 4)]); 15];
+        timelines.extend(vec![timeline(100, &[("plan", 0, 4)]); 5]);
+        let history = WorkflowHistory::from_timelines(timelines);
+
+        assert_eq!(history.step_estimates()["plan"].point_ms, 4 * MIN);
+        assert!(!history.step_estimates().contains_key("instant"));
+
+        let est = history.estimate_run(&[], None, "not-a-timestamp");
+        let whole = est.whole_run.unwrap();
+        assert_eq!((whole.point_ms, whole.high_ms), (10 * MIN, 10 * MIN));
+        assert_eq!(est.remaining.unwrap().remaining_ms, 0);
+    }
+
+    #[test]
+    fn test_history_empty_uses_llm_estimate() {
+        let est = WorkflowHistory::default().estimate_run(&[], Some(5 * MIN), "not-a-timestamp");
+        assert_eq!(est.whole_run.unwrap().point_ms, 5 * MIN);
     }
 
     #[test]

@@ -10,10 +10,10 @@ use conductor_core::error::ConductorError;
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{
     apply_workflow_input_defaults, estimation, execute_workflow_standalone,
-    validate_resume_preconditions, CompletedRunTimeline, ConductorWorkflowRun, FanOutItemRow,
+    validate_resume_preconditions, ConductorWorkflowRun, FanOutItemRow,
     GateAnalyticsRow, InputDecl, PendingGateAnalyticsRow, RunIdSlot, StepFailureHeatmapRow,
     StepRetryAnalyticsRow, StepTokenHeatmapRow, TimeGranularity, WorkflowDef, WorkflowExecConfig,
-    WorkflowExecStandalone, WorkflowFailureRateTrendRow, WorkflowPercentiles,
+    WorkflowExecStandalone, WorkflowFailureRateTrendRow, WorkflowHistory, WorkflowPercentiles,
     WorkflowRegressionSignal, WorkflowResumeStandalone, WorkflowRun, WorkflowRunMetricsRow,
     WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus, WorkflowTokenAggregate,
     WorkflowTokenTrendRow, REGRESSION_MIN_RECENT_RUNS,
@@ -1165,7 +1165,7 @@ pub async fn list_all_workflow_runs_handler(
         .map(|wt| (wt.id, wt.slug))
         .collect();
 
-    // ── Time estimation: batch-fetch historical durations, step histories, and LLM estimates ──
+    // ── Time estimation: batch-fetch workflow histories and LLM estimates ──
     let active_run_ids: Vec<&str> = runs
         .iter()
         .filter(|r| {
@@ -1191,43 +1191,20 @@ pub async fn list_all_workflow_runs_handler(
         .map(|r| r.workflow_name.as_str())
         .collect();
 
-    // Batch-fetch historical durations (workflow-level), run timelines and step histories
-    let historical_durations: HashMap<String, Vec<i64>> = active_workflow_names
-        .iter()
-        .filter_map(|name| {
-            match conductor_core::workflow::get_completed_run_durations(&db, name, 15) {
-                Ok(d) => Some((name.to_string(), d)),
-                Err(e) => {
-                    tracing::warn!(workflow = %name, "get_completed_run_durations failed: {e}");
-                    None
-                }
-            }
-        })
-        .collect();
-    let run_timelines: HashMap<String, Vec<CompletedRunTimeline>> = active_workflow_names
-        .iter()
-        .filter_map(|name| {
-            match conductor_core::workflow::get_completed_run_timelines(&db, name, 20) {
-                Ok(t) => Some((name.to_string(), t)),
-                Err(e) => {
-                    tracing::warn!(workflow = %name, "get_completed_run_timelines failed: {e}");
-                    None
-                }
-            }
-        })
-        .collect();
-    let step_histories: HashMap<String, HashMap<String, Vec<i64>>> = active_workflow_names
+    // Batch-fetch each workflow's history
+    let histories: HashMap<&str, WorkflowHistory> = active_workflow_names
         .into_iter()
-        .filter_map(|name| {
-            match conductor_core::workflow::get_completed_step_durations(&db, name, 20) {
-                Ok(d) => Some((name.to_string(), d)),
+        .filter_map(
+            |name| match conductor_core::workflow::load_workflow_history(&db, name) {
+                Ok(history) => Some((name, history)),
                 Err(e) => {
-                    tracing::warn!(workflow = %name, "get_completed_step_durations failed: {e}");
+                    tracing::warn!(workflow = %name, "load_workflow_history failed: {e}");
                     None
                 }
-            }
-        })
+            },
+        )
         .collect();
+    let no_history = WorkflowHistory::default();
 
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
@@ -1285,37 +1262,26 @@ pub async fn list_all_workflow_runs_handler(
                 estimated_remaining_high_ms,
                 step_estimates_out,
             ) = if is_active {
-                let llm_est = plan_estimates.get(&run.id).copied();
-                let hist = historical_durations
-                    .get(&run.workflow_name)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-
-                let timelines = run_timelines
-                    .get(&run.workflow_name)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-                let step_ests = step_histories
-                    .get(&run.workflow_name)
-                    .map(estimation::estimate_all_steps)
-                    .unwrap_or_default();
+                let history = histories
+                    .get(run.workflow_name.as_str())
+                    .unwrap_or(&no_history);
                 let run_steps = all_active_run_steps.remove(&run.id).unwrap_or_default();
-
-                let whole_run = estimation::estimate_with_confidence(llm_est, hist);
-                let remaining = estimation::run_remaining_estimate(
+                let estimation::RunEstimate {
+                    whole_run,
+                    remaining,
+                } = history.estimate_run(
                     &run_steps,
-                    timelines,
-                    &step_ests,
-                    whole_run.as_ref(),
+                    plan_estimates.get(&run.id).copied(),
                     &run.started_at,
                 );
+                let step_ests = history.step_estimates();
                 (
                     whole_run.map(|e| e.point_ms),
                     remaining.as_ref().map(|e| e.remaining_ms),
                     remaining.as_ref().map(|e| e.confidence),
                     remaining.as_ref().map(|e| e.low_remaining_ms),
                     remaining.as_ref().map(|e| e.high_remaining_ms),
-                    (!step_ests.is_empty()).then_some(step_ests),
+                    (!step_ests.is_empty()).then(|| step_ests.clone()),
                 )
             } else {
                 (None, None, None, None, None, None)

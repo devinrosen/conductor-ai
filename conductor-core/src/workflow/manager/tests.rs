@@ -5896,22 +5896,19 @@ fn seed_estimation_history(conn: &rusqlite::Connection) -> (String, String) {
 }
 
 #[test]
-fn test_completed_run_durations_come_from_timestamps() {
+fn test_load_workflow_history_counts_only_completed_runs() {
     let conn = setup_db();
     seed_estimation_history(&conn);
 
-    let durations = crate::workflow::get_completed_run_durations(&conn, "est-wf", 10).unwrap();
-    assert_eq!(durations, vec![1_200_000, 600_000], "newest first");
-    let limited = crate::workflow::get_completed_run_durations(&conn, "est-wf", 1).unwrap();
-    assert_eq!(limited, vec![1_200_000]);
-}
-
-#[test]
-fn test_completed_step_durations_exclude_dry_runs() {
-    let conn = setup_db();
-    seed_estimation_history(&conn);
-    let durations = crate::workflow::get_completed_step_durations(&conn, "est-wf", 10).unwrap();
-    assert!(durations.is_empty(), "got {durations:?}");
+    let history = crate::workflow::load_workflow_history(&conn, "est-wf").unwrap();
+    let est = history.estimate_run(&[], None, "2024-01-03T00:00:00Z");
+    // The median of the 10- and 20-minute runs.
+    assert_eq!(est.whole_run.unwrap().point_ms, 900_000);
+    assert!(
+        history.step_estimates().is_empty(),
+        "got {:?}",
+        history.step_estimates()
+    );
 }
 
 #[test]

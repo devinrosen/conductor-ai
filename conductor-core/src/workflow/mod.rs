@@ -68,7 +68,8 @@ pub use coordinator::{
     validate_resume_preconditions,
 };
 pub use estimation::{
-    CompletedRunTimeline, Confidence, Estimate, LiveEstimate, StepEstimates, TimelineStep,
+    CompletedRunTimeline, Confidence, Estimate, LiveEstimate, RunEstimate, StepEstimates,
+    TimelineStep, WorkflowHistory,
 };
 pub use manager::definitions::{
     list_defs, list_defs_with_pipeline, list_defs_with_validation, load_def_by_name,
@@ -100,8 +101,8 @@ pub use manager::lifecycle::{
 pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
-    get_active_steps_for_runs, get_all_pending_gates, get_completed_run_durations,
-    get_completed_run_timelines, get_completed_step_durations, get_current_step_attempts_for_runs,
+    get_active_steps_for_runs, get_all_pending_gates, get_completed_run_timelines,
+    get_current_step_attempts_for_runs, load_workflow_history,
     get_gate_analytics, get_plan_estimates_for_runs, get_progress_steps_for_runs, get_run_metrics,
     get_step_by_id, get_step_failure_heatmap, get_step_retry_analytics,
     get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_step_token_heatmap,

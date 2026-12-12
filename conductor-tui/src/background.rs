@@ -658,45 +658,25 @@ pub fn poll_data(
             conductor_core::workflow::get_steps_for_runs(&conn, &active_est_run_id_refs)
                 .unwrap_or_default();
 
-        // Cache each workflow's history (run timelines, step estimates, run durations) to avoid
-        // redundant queries. Same run limits as the web's run list, so both show the same estimate.
+        // Cache each workflow's history to avoid redundant queries.
         let mut history_cache = std::collections::HashMap::new();
 
         for run in &active_runs {
             let name = run.workflow_name.as_str();
-            let (timelines, step_ests, durations) =
-                history_cache.entry(name).or_insert_with(|| {
-                    let timelines =
-                        conductor_core::workflow::get_completed_run_timelines(&conn, name, 20)
-                            .unwrap_or_default();
-                    let step_histories =
-                        conductor_core::workflow::get_completed_step_durations(&conn, name, 20)
-                            .unwrap_or_default();
-                    let durations =
-                        conductor_core::workflow::get_completed_run_durations(&conn, name, 15)
-                            .unwrap_or_default();
-                    (
-                        timelines,
-                        estimation::estimate_all_steps(&step_histories),
-                        durations,
-                    )
-                });
+            let history = history_cache.entry(name).or_insert_with(|| {
+                conductor_core::workflow::load_workflow_history(&conn, name).unwrap_or_default()
+            });
 
             let steps = all_steps_by_run
                 .get(&run.id)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            let whole_run = estimation::estimate_with_confidence(
-                estimation::extract_llm_estimate_ms(steps),
-                durations,
-            );
-            if let Some(est) = estimation::run_remaining_estimate(
+            let estimate = history.estimate_run(
                 steps,
-                timelines,
-                step_ests,
-                whole_run.as_ref(),
+                estimation::extract_llm_estimate_ms(steps),
                 &run.started_at,
-            ) {
+            );
+            if let Some(est) = estimate.remaining {
                 estimates.insert(run.id.clone(), est);
             }
         }
