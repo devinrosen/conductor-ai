@@ -233,8 +233,100 @@ case_begin "missing recipe is refused"
 new_case
 run_ready RECIPE_PATH=.conductor/nope.md
 assert_exit 1
-assert_stderr_contains "no .conductor/nope.md"
+assert_stderr_contains "no .conductor/nope.md; add one (see docs/workflow/verify-and-merge.md)"
 assert_no_stop_marker
+
+NO_RECIPE="no .conductor/verify-recipe.md; add one (see docs/workflow/verify-and-merge.md)"
+
+# refork_feature — restart feature at main with one commit of its own (no recipe unless main
+# has it), reviewed, pushed and the PR head; sets $head.
+refork_feature() {
+  git checkout -q -B feature main
+  commit_file "$repo" fix.txt fix "a fix"
+  review_head
+}
+
+# review_head — push feature and make its HEAD the PR head with an All Clear review.
+review_head() {
+  head=$(git rev-parse HEAD)
+  git push -q origin feature
+  set_pr ".headRefOid = \"$head\""
+  echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)")]" > "$stub/reviews.json"
+}
+
+# base_commit PATH — commit PATH on the PR's base and push it; ends on feature.
+base_commit() {
+  git checkout -q main && commit_file "$repo" "$1" base "base: $1" && git push -q origin main:release/0.22.2 && git checkout -q feature
+}
+
+# old_pr_case — new_case, but the PR is older than the recipe: only its base has it (#3780).
+old_pr_case() {
+  new_case
+  refork_feature
+  base_commit .conductor/verify-recipe.md
+}
+
+assert_nothing_merged() {
+  assert_eq "$head" "$(git rev-parse HEAD)" "local head unchanged"
+  assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+}
+
+case_begin "recipe only on the base, AUTO_REREVIEW=true: base merged in and pushed, base_merged emitted (#3780)"
+old_pr_case
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker base_merged
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$head\""
+[ -f .conductor/verify-recipe.md ] || fail "the recipe is not in the worktree after the merge"
+assert_eq "$(git rev-parse HEAD)" "$(git -C "$origin" rev-parse feature)" "pushed head"
+
+case_begin "recipe only on the base, AUTO_REREVIEW=false: merged in and pushed, then refused for re-review (#3780)"
+old_pr_case
+run_ready AUTO_REREVIEW=false
+assert_exit 1
+assert_stderr_contains "merged release/0.22.2 into the branch"
+assert_stop_marker
+assert_eq "$(git rev-parse HEAD)" "$(git -C "$origin" rev-parse feature)" "pushed head"
+
+case_begin "recipe only on the base, dry run: refused, says to update the branch, nothing merged (#3780)"
+old_pr_case
+run_ready DRY_RUN=true AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "origin/release/0.22.2 has .conductor/verify-recipe.md but the branch doesn't; update the branch first"
+assert_stop_marker
+assert_nothing_merged
+
+case_begin "recipe on neither branch, behind the base: fails, nothing merged (#3780)"
+new_case
+refork_feature
+base_commit base.txt
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "$NO_RECIPE"
+assert_no_stop_marker
+assert_nothing_merged
+
+case_begin "recipe deleted by the branch: fails, since a base merge would not restore it (#3780)"
+new_case
+base_commit .conductor/verify-recipe.md
+refork_feature
+git rm -q .conductor/verify-recipe.md && git commit -q -m "drop the recipe"
+review_head
+base_commit base.txt
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "$NO_RECIPE"
+assert_no_stop_marker
+assert_nothing_merged
+
+case_begin "recipe missing and the base fetch fails: the fetch error, no stop marker (#3780)"
+old_pr_case
+git remote set-url origin "$origin/nonexistent"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "could not fetch origin/release/0.22.2 to look for .conductor/verify-recipe.md"
+assert_no_stop_marker
+assert_nothing_merged
 
 case_begin "local HEAD differs from the PR head: refused"
 new_case
