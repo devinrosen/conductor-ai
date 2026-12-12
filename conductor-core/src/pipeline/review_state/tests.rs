@@ -768,10 +768,7 @@ fn a_fix_in_another_file_is_rejected_unless_the_reviewer_looked_again() {
                 "carried",
                 vec![security(), carried.clone(), elsewhere(json!({}))],
             ),
-            (
-                "unreadable",
-                vec![unreadable.clone(), elsewhere(json!({}))],
-            ),
+            ("unreadable", vec![unreadable.clone(), elsewhere(json!({}))]),
             (
                 "raised off-diff",
                 vec![off_diff.clone(), elsewhere(json!({}))],
@@ -853,7 +850,13 @@ fn a_trusted_reply_still_answers_a_rejected_fix_in_another_file() {
     let a = agg(vec![
         rev("review-security", true, json!([])),
         elsewhere(json!({})),
-        replies(json!([reply("owner", "OWNER", "User", "src/a.rs", "by design")])),
+        replies(json!([reply(
+            "owner",
+            "OWNER",
+            "User",
+            "src/a.rs",
+            "by design"
+        )])),
         entry(
             "review-reply-check",
             json!({"answered": [{"reviewer": "review-architecture", "file": "src/a.rs", "line": 5,
