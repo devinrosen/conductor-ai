@@ -323,11 +323,10 @@ fn run_remaining_estimate_at(
         ),
         confidence: est.confidence,
     });
-    let recorded =
-        live_remaining_estimate_at(steps, step_estimates, now).map(|est| LiveEstimate {
-            confidence: Confidence::Low,
-            ..est
-        });
+    let recorded = live_remaining_estimate_at(steps, step_estimates, now).map(|est| LiveEstimate {
+        confidence: Confidence::Low,
+        ..est
+    });
 
     match (whole, recorded) {
         (Some(whole), Some(recorded)) if recorded.remaining_ms > whole.remaining_ms => {
@@ -809,8 +808,11 @@ mod tests {
                 )
             })
             .collect();
-        let step_ests: StepEstimates =
-            [("implement".to_string(), minutes(6, 6, 6, Confidence::Medium))].into();
+        let step_ests: StepEstimates = [(
+            "implement".to_string(),
+            minutes(6, 6, 6, Confidence::Medium),
+        )]
+        .into();
 
         let est = run_remaining_estimate_at(
             &steps,
