@@ -602,6 +602,8 @@ The fields are listed under `session.idle` above.
 
 The body is `<worktree slug>: <last message preview>`.
 
+A session started in a registered repo's main checkout also fires `session.idle` and `feedback.requested`. It has no worktree, so the body starts with the repo slug, and `worktree_slug` and `branch` are empty.
+
 Firing rules:
 
 - Only after a `Stop`; never on `SessionStart` (a new or resumed session is idle before any turn), and never for headless runs.

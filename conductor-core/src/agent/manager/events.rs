@@ -9,6 +9,7 @@ use super::super::db::{
     AGENT_RUN_EVENTS_SELECT,
 };
 use super::super::types::{AgentCreatedIssue, AgentRunEvent};
+use super::queries::is_repo_agent_run;
 use super::AgentManager;
 
 impl<'a> AgentManager<'a> {
@@ -145,17 +146,20 @@ impl<'a> AgentManager<'a> {
     }
 
     /// Return all repo-scoped agent events, grouped by `repo_id`.
-    /// Only includes runs where `worktree_id IS NULL` (repo-level agents).
+    /// Only includes headless repo-level agents (see [`is_repo_agent_run`]).
     pub fn list_all_repo_events_by_repo(
         &self,
     ) -> Result<std::collections::HashMap<String, Vec<AgentRunEvent>>> {
         let rows = query_collect(
             self.conn,
-            "SELECT e.id, e.run_id, e.kind, e.summary, e.started_at, e.ended_at, e.metadata, r.repo_id \
-             FROM agent_run_events e \
-             JOIN agent_runs r ON e.run_id = r.id \
-             WHERE r.worktree_id IS NULL \
-             ORDER BY r.repo_id, e.started_at ASC",
+            &format!(
+                "SELECT e.id, e.run_id, e.kind, e.summary, e.started_at, e.ended_at, e.metadata, r.repo_id \
+                 FROM agent_run_events e \
+                 JOIN agent_runs r ON e.run_id = r.id \
+                 WHERE {} \
+                 ORDER BY r.repo_id, e.started_at ASC",
+                is_repo_agent_run("r")
+            ),
             [],
             |row| {
                 let event = row_to_agent_run_event(row)?;
@@ -172,15 +176,18 @@ impl<'a> AgentManager<'a> {
     }
 
     /// List all events across repo-scoped runs for a repo, in chronological order.
-    /// Only includes runs where `worktree_id IS NULL` (repo-level agents).
+    /// Only includes headless repo-level agents (see [`is_repo_agent_run`]).
     pub fn list_events_for_repo(&self, repo_id: &str) -> Result<Vec<AgentRunEvent>> {
         query_collect(
             self.conn,
-            "SELECT e.id, e.run_id, e.kind, e.summary, e.started_at, e.ended_at, e.metadata \
-             FROM agent_run_events e \
-             JOIN agent_runs r ON e.run_id = r.id \
-             WHERE r.repo_id = :repo_id AND r.worktree_id IS NULL \
-             ORDER BY e.started_at ASC",
+            &format!(
+                "SELECT e.id, e.run_id, e.kind, e.summary, e.started_at, e.ended_at, e.metadata \
+                 FROM agent_run_events e \
+                 JOIN agent_runs r ON e.run_id = r.id \
+                 WHERE r.repo_id = :repo_id AND {} \
+                 ORDER BY e.started_at ASC",
+                is_repo_agent_run("r")
+            ),
             named_params! { ":repo_id": repo_id },
             row_to_agent_run_event,
         )

@@ -576,13 +576,20 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_open_session",
-            "Open, resume or locate a worktree's interactive Claude Code session in tmux. \
+            "Open, resume or locate the interactive Claude Code session of a worktree, or of \
+             the repo's main checkout when `slug` is omitted, in tmux. \
              If a session is already live, returns where it is; otherwise resumes the newest \
              past session, or starts a fresh one (`new`). Never switches the user's tmux focus: \
              it returns the attach command instead.",
             schema_typed(&[
                 ("repo", "string", "Repo slug", true),
-                ("slug", "string", "Worktree slug or branch", true),
+                (
+                    "slug",
+                    "string",
+                    "Worktree slug or branch. Omit to open the repo's main checkout, which \
+                     gets no generated opener",
+                    false,
+                ),
                 (
                     "new",
                     "boolean",
@@ -598,7 +605,8 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "window",
                     "string",
-                    "tmux window name (default: ticket key, or the worktree slug)",
+                    "tmux window name (default: ticket key, or the worktree slug; the repo slug \
+                     for the main checkout)",
                     false,
                 ),
             ]),
