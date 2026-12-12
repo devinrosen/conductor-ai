@@ -145,7 +145,7 @@ export function WorkflowRunDetailPage() {
     setGateSubmitting(true);
     setGateError(null);
     try {
-      await api.rejectGate(runId);
+      await api.rejectGate(runId, gateFeedback || undefined);
       setGateModalOpen(false);
       setGateStep(null);
       setGateFeedback("");

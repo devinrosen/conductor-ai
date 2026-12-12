@@ -312,8 +312,11 @@ export const api = {
     if (res.status === 404) return null;
     return res.json();
   },
-  rejectGate: (runId: string) =>
-    request<void>(`/workflows/runs/${runId}/gate/reject`, { method: "POST" }),
+  rejectGate: (runId: string, feedback?: string) =>
+    request<void>(`/workflows/runs/${runId}/gate/reject`, {
+      method: "POST",
+      body: JSON.stringify({ feedback: feedback ?? null }),
+    }),
 
   // Workflow token analytics
   getWorkflowTokenAggregates: (repoId?: string) =>

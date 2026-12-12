@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -409,6 +410,11 @@ enum AdmissionJob {
 pub struct GateActionRequest {
     pub feedback: Option<String>,
     pub selections: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Default, utoipa::ToSchema)]
+pub struct GateRejectRequest {
+    pub feedback: Option<String>,
 }
 
 // ── Endpoints ─────────────────────────────────────────────────────────
@@ -2077,9 +2083,15 @@ pub async fn approve_gate(
     params(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
+    request_body(
+        content = Option<GateRejectRequest>,
+        content_type = "application/json",
+        description = "Optional rejection feedback; the body may be left out",
+    ),
     responses(
         (status = 200, description = "Gate rejected"),
         (status = 404, description = "Workflow run or waiting gate not found"),
+        (status = 422, description = "Malformed request body; the gate is still waiting"),
     ),
     tag = "workflows",
 )]
@@ -2088,6 +2100,7 @@ pub async fn reject_gate(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if !peer.ip().is_loopback() {
         return Err(ApiError::Core(
@@ -2096,12 +2109,21 @@ pub async fn reject_gate(
             ),
         ));
     }
+    // Not `Option<Json<_>>`: that is `None` only without a Content-Type header, and
+    // clients send an empty body with `Content-Type: application/json`.
+    let req = if body.trim_ascii().is_empty() {
+        GateRejectRequest::default()
+    } else {
+        serde_json::from_slice::<Option<GateRejectRequest>>(&body)
+            .map_err(|e| ApiError::UnprocessableEntity(format!("invalid request body: {e}")))?
+            .unwrap_or_default()
+    };
     let db = state.db.lock().await;
 
     let step = find_waiting_gate_or_err(&db, &id)?;
 
     let rejected_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    conductor_core::workflow::reject_gate(&db, &step.id, &rejected_by, None)?;
+    conductor_core::workflow::reject_gate(&db, &step.id, &rejected_by, req.feedback.as_deref())?;
 
     state
         .events
@@ -4258,6 +4280,95 @@ mod tests {
             response.status(),
             StatusCode::BAD_REQUEST,
             "non-loopback reject_gate must be rejected with 400"
+        );
+    }
+
+    // --- reject_gate body tests ---
+
+    /// Reject the waiting gate `g1` from loopback; returns the response status and the
+    /// step's `(status, gate_feedback)` afterwards.
+    async fn reject_seeded_gate(
+        content_type: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, String, Option<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = empty_state();
+        let run_id = seed_plan_gate(&state, tmp.path(), "PLAN.md").await;
+
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(format!("/api/workflows/runs/{run_id}/gate/reject"));
+        if let Some(ct) = content_type {
+            builder = builder.header("content-type", ct);
+        }
+        let mut req = builder.body(Body::from(body.to_string())).unwrap();
+        let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(loopback));
+        let response = api_router()
+            .with_state(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+
+        let db = state.db.lock().await;
+        let (step_status, feedback) = db
+            .query_row(
+                "SELECT status, gate_feedback FROM workflow_run_steps WHERE id = 'g1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        (response.status(), step_status, feedback)
+    }
+
+    #[tokio::test]
+    async fn reject_gate_stores_feedback() {
+        let (status, step_status, feedback) =
+            reject_seeded_gate(Some("application/json"), r#"{"feedback":"split the PR"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(step_status, "failed");
+        assert_eq!(feedback.as_deref(), Some("split the PR"));
+    }
+
+    #[tokio::test]
+    async fn reject_gate_without_feedback_still_rejects() {
+        for (content_type, body) in [
+            (Some("application/json"), ""),
+            (None, ""),
+            (Some("application/json"), "null"),
+            (Some("application/json"), r#"{"feedback":null}"#),
+        ] {
+            let (status, step_status, feedback) = reject_seeded_gate(content_type, body).await;
+            let case = format!("content type {content_type:?}, body {body:?}");
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert_eq!(step_status, "failed", "{case}");
+            assert_eq!(feedback, None, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_gate_with_malformed_body_leaves_the_gate_waiting() {
+        let (status, step_status, feedback) =
+            reject_seeded_gate(Some("application/json"), r#"{"feedback":"#).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(step_status, "waiting");
+        assert_eq!(feedback, None);
+    }
+
+    #[test]
+    fn openapi_documents_the_optional_reject_body() {
+        use utoipa::OpenApi;
+
+        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        let body = &doc["paths"]["/api/workflows/runs/{id}/gate/reject"]["post"]["requestBody"];
+        let schema = body["content"]["application/json"]["schema"].to_string();
+        assert!(
+            schema.contains("#/components/schemas/GateRejectRequest"),
+            "unexpected request body: {body}"
+        );
+        assert_ne!(body["required"], true, "the body must be optional");
+        assert!(
+            doc["components"]["schemas"]["GateRejectRequest"]["properties"]["feedback"].is_object()
         );
     }
 }
