@@ -588,6 +588,9 @@ mod tests {
         let launches = tmux.launches.borrow();
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].0, f.dir.path().to_str().unwrap());
+        assert!(launches[0]
+            .1
+            .ends_with(&["--name".into(), "test-repo".into()]));
     }
 
     #[tokio::test]
@@ -620,6 +623,7 @@ mod tests {
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].0, "/tmp/ws/feat-test");
         assert!(launches[0].1.ends_with(&["--resume".into(), "past".into()]));
+        assert!(!launches[0].1.contains(&"--name".to_string()));
     }
 
     #[tokio::test]

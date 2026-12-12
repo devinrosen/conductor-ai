@@ -18,7 +18,7 @@ use super::hook::{PLACEHOLDER_PROMPT, RUNTIME_INTERACTIVE};
 use super::launch::{
     attach_command, find_live, first_free_window, interactive_runs_for_session, launch_window,
     process_is_alive, real_hooks_settings, sanitize_window_name, window_name, FocusMode,
-    InteractiveRunRow, LaunchSpec, Tmux, LAUNCH_SETTLE,
+    InteractiveRunRow, LaunchSpec, SessionStart, Tmux, LAUNCH_SETTLE,
 };
 use crate::agent::status::AgentRunStatus;
 use crate::agent::types::EVENT_KIND_SYSTEM;
@@ -318,7 +318,9 @@ pub(crate) fn take_over_run_with(
             session: &tmux_session,
             window: &window,
             cwd: &wt.path,
-            resume: Some(&session_id),
+            start: SessionStart::Resume {
+                session_id: &session_id,
+            },
             prompt: None,
         },
         hooks_settings,

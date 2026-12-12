@@ -284,6 +284,8 @@ conductor session open my-repo                                # the repo's main 
 
 Without a worktree it opens the repo's main checkout (its registered `local_path`), for questions, triage or starting workflows. It works the same way, except that conductor never generates a prompt there (neither template below applies; `--prompt` still works) and the window is named after the repo slug. It fails without opening a window when that directory is missing. Only sessions started in the checkout's root are tracked: one you start by hand in a subdirectory isn't found or resumed.
 
+A fresh session is launched with `claude --name <slug>`, so you can recognise it in the Claude app's session list: the worktree slug, or the repo slug for the main checkout. `--window` doesn't change that name, and a resumed session keeps the name it has.
+
 Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug; the repo slug for the main checkout), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. In the TUI, press `C` on a worktree. The `conductor_open_session` MCP tool does the same (omit `slug` for the main checkout) but never switches focus.
 
 conductor-web can open a session too, for clients such as the iOS app. Both routes accept only requests from the same machine (`tailscale serve` works):
@@ -316,7 +318,7 @@ When a workflow agent is stuck, step into its conversation instead of starting a
 conductor session take-over <run-id>            # [--window <name>] [--json]
 ```
 
-This launches `claude --resume <session_id>` in the run's worktree, in a tmux window, the same way `session open` does. In the TUI, press `O` on a worktree's latest agent run, or on a workflow step's agent run. The `conductor_take_over_session` MCP tool does the same but never switches focus.
+This launches `claude --resume <session_id>` in the run's worktree, in a tmux window, the same way `session open` does. The session keeps its name. In the TUI, press `O` on a worktree's latest agent run, or on a workflow step's agent run. The `conductor_take_over_session` MCP tool does the same but never switches focus.
 
 - **Finished runs only.** Only `completed`, `failed` and `cancelled` runs can be taken over. A running run is refused: stop it first (`x` in the TUI).
 - **Your own permission mode.** The session starts in your normal interactive mode. It doesn't inherit `agent_permission_mode` or any flag the headless run used.
