@@ -1,5 +1,7 @@
 use std::process::Command;
 
+use conductor_core::session::launch::tmux_start_dir;
+
 use crate::state::{Modal, RepoDetailFocus, View};
 
 use super::App;
@@ -135,7 +137,7 @@ impl App {
         // 1. tmux: preferred when the TUI is already running inside a tmux session
         if std::env::var("TMUX").is_ok() {
             match Command::new("tmux")
-                .args(["new-window", "-c", path])
+                .args(["new-window", "-c", &tmux_start_dir(path)])
                 .output()
             {
                 Ok(out) if out.status.success() => {

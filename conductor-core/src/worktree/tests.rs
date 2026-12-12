@@ -3706,6 +3706,71 @@ fn test_create_unknown_ticket_changes_nothing() {
 }
 
 #[test]
+fn test_create_refuses_unsafe_names_and_changes_nothing() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (tmp, _remote, local) = setup_repo_and_register(&conn, &config, "unsafe-name");
+    let mgr = WorktreeManager::new(&conn, &config);
+    let worktrees_before = worktree_list(&local);
+    let branches = || {
+        let out = Command::new("git")
+            .args(["branch", "--list"])
+            .current_dir(&local)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let branches_before = branches();
+
+    for (name, rejected) in [
+        ("fix-x#(id)", "'#'"),
+        ("fix-a;b", "';'"),
+        ("fix-$(id)", "'$'"),
+        ("fix-a b", "' '"),
+    ] {
+        let err = mgr
+            .create("unsafe-name", name, WorktreeCreateOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(err, ConductorError::InvalidInput(_)),
+            "{name}: {err:?}"
+        );
+        assert!(err.to_string().contains(rejected), "{name}: {err}");
+    }
+
+    assert_eq!(worktree_list(&local), worktrees_before);
+    assert_eq!(branches(), branches_before);
+    let dirs = fs::read_dir(tmp.path().join("workspaces/unsafe-name"))
+        .unwrap()
+        .count();
+    assert_eq!(dirs, 0);
+    // Only the fixture's own row, in another repo.
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM worktrees", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn test_safe_worktree_names_are_accepted() {
+    use super::manager::ensure_safe_worktree_name;
+    let from_ticket = crate::text_util::worktree_name_for_ticket(
+        "12",
+        "Crash: `#(id)` & $HOME; \"quoted\" (über) 100%!",
+    );
+    for name in [
+        "fix-1-thing",
+        "release-0.4.2",
+        "feat-a/b",
+        "feat-a_b+c@2",
+        "feat-12-é",
+        from_ticket.as_str(),
+    ] {
+        assert!(ensure_safe_worktree_name(name).is_ok(), "{name}");
+    }
+}
+
+#[test]
 fn test_create_rejects_ticket_ulid_of_another_repo() {
     let conn = crate::test_helpers::setup_db();
     let config = Config::default();
