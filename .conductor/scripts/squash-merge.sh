@@ -16,7 +16,7 @@
 # --match-head-commit means a push after verification is never merged. Just before the
 # merge it reads the head's required checks again (lib-pr-checks.sh) and refuses when one is
 # failing, cancelled or still running, so checks that registered late are never merged
-# untested (#3642). An empty list merges: the repo may have no required checks, and
+# untested (#3642). An empty list merges with a warning: the repo may have no required checks or no CI, and
 # check-pr-ready has already waited for them to register. The branch is
 # not deleted (it is checked out by this worktree), and neither is the worktree: the
 # run is executing in it, so the cleanup command is printed instead (only while the
@@ -106,6 +106,9 @@ if [ -z "${ALREADY_MERGED}" ]; then
   [ -z "${FAILING}" ] || refuse "required check failing on ${HEAD_SHA:0:7}: ${FAILING}"
   PENDING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "pending") | .name] | join(", ")')
   [ -z "${PENDING}" ] || refuse "required checks not green on ${HEAD_SHA:0:7}: ${PENDING}; resume after CI passes"
+  if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
+    echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; merging." >&2
+  fi
   gh_retry gh pr merge "${PR_NUMBER}" --repo "${OWNER_REPO}" --squash --match-head-commit "${HEAD_SHA}" \
     --subject "${SUBJECT}" --body-file "${BODY_FILE}" >/dev/null \
     || fail "gh pr merge failed for PR #${PR_NUMBER}"
