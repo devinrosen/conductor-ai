@@ -5872,7 +5872,7 @@ fn insert_timed_step(
 /// Two completed runs (10 and 20 minutes, the second newer), plus a dry run, a running run and a
 /// failed run that must not count. Returns the two completed runs' IDs, oldest first.
 fn seed_estimation_history(conn: &rusqlite::Connection) -> (String, String) {
-    let new_run = || create_named_worktree_run(conn, "w1", "est-wf").id;
+    let new_run = || create_named_worktree_run(conn, "w1", "est-wf").id.clone();
     let (older, newer) = (new_run(), new_run());
     let (dry, running, failed) = (new_run(), new_run(), new_run());
     let (t0, t1) = ("2024-01-01T00:00:00Z", "2024-01-01T00:10:00Z");
