@@ -286,6 +286,36 @@ impl RealTmux {
         }
     }
 
+    /// The arguments that create a detached session or window. Only the `-c` value is escaped
+    /// for tmux ([`tmux_start_dir`]); callers pass and report the raw path.
+    fn create_args(
+        verb: &str,
+        target_flag: &str,
+        target: &str,
+        window: &str,
+        cwd: &str,
+        env: &[(String, String)],
+        argv: &[String],
+    ) -> Vec<String> {
+        let mut args: Vec<String> = vec![
+            verb.into(),
+            "-d".into(),
+            target_flag.into(),
+            target.into(),
+            "-n".into(),
+            window.into(),
+            "-c".into(),
+            tmux_start_dir(cwd),
+        ];
+        for (k, v) in env {
+            args.push("-e".into());
+            args.push(format!("{k}={v}"));
+        }
+        args.extend(["-P".into(), "-F".into(), "#{pane_id}".into(), "--".into()]);
+        args.extend(argv.iter().cloned());
+        args
+    }
+
     fn create(
         verb: &str,
         target_flag: &str,
@@ -295,22 +325,7 @@ impl RealTmux {
         env: &[(String, String)],
         argv: &[String],
     ) -> Result<String> {
-        let mut args: Vec<String> = vec![
-            verb.into(),
-            "-d".into(),
-            target_flag.into(),
-            target.into(),
-            "-n".into(),
-            window.into(),
-            "-c".into(),
-            cwd.into(),
-        ];
-        for (k, v) in env {
-            args.push("-e".into());
-            args.push(format!("{k}={v}"));
-        }
-        args.extend(["-P".into(), "-F".into(), "#{pane_id}".into(), "--".into()]);
-        args.extend(argv.iter().cloned());
+        let args = Self::create_args(verb, target_flag, target, window, cwd, env, argv);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         Self::run_ok(&refs)
     }
@@ -546,6 +561,33 @@ pub(crate) fn sanitize_window_name(name: &str) -> String {
     name.chars()
         .map(|c| if is_window_name_char(c) { c } else { '-' })
         .collect()
+}
+
+/// Escape `path` for tmux's `-c` (start directory), which tmux format-expands like `-n`: an
+/// unescaped `#(…)`, `#{…}` or `#S` in a path opens the wrong directory, and `#(…)` is tmux's
+/// syntax for running a shell command (#3773).
+///
+/// Each run of `#` is doubled, except one directly before `[`: tmux keeps `##[` as it is (it
+/// starts an inline style), so doubling there would change the path. A final `;` becomes `\;`,
+/// because tmux reads an argument's trailing `;` as a command separator.
+pub fn tmux_start_dir(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(start) = rest.find('#') {
+        out.push_str(&rest[..start]);
+        let tail = rest[start..].trim_start_matches('#');
+        let hashes = &rest[start..rest.len() - tail.len()];
+        out.push_str(hashes);
+        if !tail.starts_with('[') {
+            out.push_str(hashes);
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    if out.ends_with(';') {
+        out.insert(out.len() - 1, '\\');
+    }
+    out
 }
 
 /// tmux window name: the ticket key lowercased (`mob-367`, `<repo>-<n>` for GitHub),
@@ -1737,6 +1779,79 @@ mod tests {
         assert_eq!(sanitize_window_name("#()"), "claude");
         assert!(ensure_safe_window_name("My_window-2").is_ok());
         assert!(ensure_safe_window_name("#(id)").is_err());
+    }
+
+    #[test]
+    fn tmux_start_dir_escapes_format_sequences() {
+        for (path, want) in [
+            ("/tmp/wt/fix-1-thing", "/tmp/wt/fix-1-thing"),
+            ("a#(id)", "a##(id)"),
+            ("g#S", "g##S"),
+            ("h#{pane_id}", "h##{pane_id}"),
+            ("d##e", "d####e"),
+            ("j#", "j##"),
+            ("c#[x", "c#[x"),
+            ("c2##[x", "c2##[x"),
+            ("x#[#(id)]", "x#[##(id)]"),
+            ("a;", "a\\;"),
+            ("a#;", "a##\\;"),
+            ("a;b", "a;b"),
+            ("i%H", "i%H"),
+            ("/tmp/é#é", "/tmp/é##é"),
+            ("", ""),
+        ] {
+            assert_eq!(tmux_start_dir(path), want, "path {path:?}");
+        }
+    }
+
+    #[test]
+    fn create_args_escapes_only_the_start_directory() {
+        let env = vec![("K".to_string(), "v#(id)".to_string())];
+        let argv = vec!["claude".to_string(), "look at #(id)".to_string()];
+        for (verb, flag, target) in [
+            ("new-session", "-s", "work"),
+            ("new-window", "-t", "=work:"),
+        ] {
+            let args = RealTmux::create_args(verb, flag, target, "win", "/wt/x#(id)", &env, &argv);
+            assert_eq!(
+                args,
+                [
+                    verb,
+                    "-d",
+                    flag,
+                    target,
+                    "-n",
+                    "win",
+                    "-c",
+                    "/wt/x##(id)",
+                    "-e",
+                    "K=v#(id)",
+                    "-P",
+                    "-F",
+                    "#{pane_id}",
+                    "--",
+                    "claude",
+                    "look at #(id)",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn outcome_reports_the_unescaped_path() {
+        let (conn, config) = setup();
+        conn.execute(
+            "UPDATE worktrees SET path = '/tmp/wt/x#(id)' WHERE id = 'w1'",
+            [],
+        )
+        .unwrap();
+        let tmux = FakeTmux::new();
+        let out = run(&conn, &config, &req(false), &tmux, false).unwrap();
+        assert_eq!(*tmux.cwd.borrow(), "/tmp/wt/x#(id)");
+        match out {
+            OpenSessionOutcome::Launched { cwd, .. } => assert_eq!(cwd, "/tmp/wt/x#(id)"),
+            o => panic!("unexpected {o:?}"),
+        }
     }
 
     #[test]
