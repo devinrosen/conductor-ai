@@ -48,7 +48,8 @@ pub struct OpenRepoSessionRequest {
     /// Start fresh instead of resuming the newest past session. A live session is still returned.
     #[serde(default)]
     pub new_session: bool,
-    /// tmux window name, for when the default one is taken.
+    /// tmux window name, for when the default one is taken. Only ASCII letters, digits, `_`
+    /// and `-`.
     pub window: Option<String>,
 }
 
@@ -160,6 +161,18 @@ fn link(config: &Config, handle: &SessionHandle) -> Option<String> {
     handle.remote_control_url(&claude_dir(config)?)
 }
 
+/// tmux format-expands a window name, so `#(…)` would run a shell command, and the name is also
+/// part of the returned attach command. Accept only characters that mean nothing to either.
+fn ensure_safe_window(window: Option<&str>) -> CoreResult<()> {
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    match window {
+        Some(w) if !w.bytes().all(safe) => Err(ConductorError::InvalidInput(
+            "window may only contain ASCII letters, digits, '_' and '-'".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Open the session and read its link once. Blocks while tmux settles, so never call it on the
 /// async runtime.
 fn open_and_link(
@@ -170,6 +183,7 @@ fn open_and_link(
     tmux: &dyn Tmux,
     opened: &mut OpenedSessions,
 ) -> CoreResult<OpenRepoSessionResponse> {
+    ensure_safe_window(req.window.as_deref())?;
     let repo = RepoManager::new(conn, config).get_by_id(repo_id)?;
     let worktree = req
         .worktree_id
@@ -655,6 +669,40 @@ mod tests {
         assert_eq!(out.handle, None);
         assert_eq!(out.remote_control_url, None);
         assert!(opened.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsafe_window_names_are_refused_before_anything_launches() {
+        let f = fixture().await;
+        let config = f.state.config.read().await.clone();
+        let tmux = FakeTmux::default();
+        let mut opened = OpenedSessions::new();
+        let conn = f.state.db.lock().await;
+        let mut open = |window: &str| {
+            let req = OpenRepoSessionRequest {
+                window: Some(window.into()),
+                ..Default::default()
+            };
+            open_and_link(&conn, &config, "r1", &req, &tmux, &mut opened)
+        };
+
+        for window in [
+            "#(touch${IFS}/tmp/x)",
+            "a;b",
+            "$(id)",
+            "`id`",
+            "#{pid}",
+            "a b",
+        ] {
+            assert!(
+                matches!(open(window), Err(ConductorError::InvalidInput(_))),
+                "{window}"
+            );
+        }
+        assert!(tmux.launches.borrow().is_empty());
+
+        let out = open("My_window-2").unwrap();
+        assert!(out.attach_command.unwrap().ends_with(":My_window-2"));
     }
 
     #[test]
