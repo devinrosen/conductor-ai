@@ -39,6 +39,20 @@ pub fn label_to_branch_prefix(labels: &[&str]) -> &'static str {
     "feat"
 }
 
+/// Refuse a new worktree name with a character outside letters, digits and `- _ . / + @`. The
+/// name becomes a directory and a branch, which reach tmux and shells (#3773). Letters and
+/// digits are Unicode, because `text_util::slugify` keeps them in names built from ticket titles.
+pub(super) fn ensure_safe_worktree_name(name: &str) -> Result<()> {
+    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '@');
+    match name.chars().find(|&c| !allowed(c)) {
+        None => Ok(()),
+        Some(c) => Err(ConductorError::InvalidInput(format!(
+            "worktree name {name:?} contains {c:?}; \
+             use only letters, digits, '-', '_', '.', '/', '+' and '@'"
+        ))),
+    }
+}
+
 fn worktree_not_found(slug: impl Into<String>) -> impl FnOnce(rusqlite::Error) -> ConductorError {
     let slug = slug.into();
     move |e| match e {
@@ -387,6 +401,9 @@ impl<'a> WorktreeManager<'a> {
     /// When `opts.pre_health` is `Some` and the health status shows a clean working tree,
     /// the redundant `git status --porcelain` call inside `ensure_base_up_to_date()` is
     /// skipped. Callers that already ran `check_main_health()` should pass the result here.
+    ///
+    /// A `name` with characters other than letters, digits and `- _ . / + @` is refused with
+    /// `InvalidInput` before anything changes, also with `from_pr`.
     pub fn create(
         &self,
         repo_slug: &str,
@@ -400,6 +417,7 @@ impl<'a> WorktreeManager<'a> {
             force_dirty,
             pre_health,
         } = opts;
+        ensure_safe_worktree_name(name)?;
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_slug(repo_slug)?;
 
