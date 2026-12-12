@@ -18,9 +18,9 @@
 #
 #   When the installed conductor predates the subcommand (`unrecognized subcommand`), it tries
 #   the fallback binaries: VERIFY_CONFIG_CONDUCTOR_FALLBACK, a space-separated list of
-#   conductor binaries (default: a cargo build of the current directory,
-#   `$CARGO_TARGET_DIR/debug/conductor` then `target/debug/conductor`; set it empty to
-#   disable). Only when VERIFY_CONFIG_CONDUCTOR is unset.
+#   conductor binaries, empty by default. A conductor built in the checkout never runs unless
+#   the caller names it there: it is built from the code under review (#3755). Only when
+#   VERIFY_CONFIG_CONDUCTOR is unset.
 #
 # pipeline_conductor_unavailable
 #   Succeeds when the last pipeline_conductor failed because no conductor could run the
@@ -43,7 +43,7 @@ pipeline_conductor() {
   PC_TMPFAIL=0
   _pc_command
   PC_CMD_TEXT="${_PC_CMD[*]}"
-  local errf cand fallbacks
+  local errf cand
   errf=$(mktemp "${TMPDIR:-/tmp}/pipeline-conductor-err.XXXXXX") || {
     PC_RC=2
     PC_TMPFAIL=1
@@ -53,8 +53,7 @@ pipeline_conductor() {
   PC_ERR=$(cat "${errf}" 2>/dev/null)
   if [ "${PC_RC}" -ne 0 ] && [ -z "${VERIFY_CONFIG_CONDUCTOR:-}" ] \
      && case "${PC_ERR}" in *"unrecognized subcommand"*) true ;; *) false ;; esac; then
-    fallbacks="${VERIFY_CONFIG_CONDUCTOR_FALLBACK-${CARGO_TARGET_DIR:+${CARGO_TARGET_DIR}/debug/conductor }target/debug/conductor}"
-    for cand in ${fallbacks}; do
+    for cand in ${VERIFY_CONFIG_CONDUCTOR_FALLBACK:-}; do
       [ -x "${cand}" ] || continue
       PC_RC=0
       PC_OUT=$("${cand}" "$@" 2>"${errf}") || PC_RC=$?
