@@ -90,9 +90,13 @@ pub(super) struct SpawnWorkflowParams {
     pub extra_plugin_dirs: Vec<String>,
 }
 
-fn open_bg_db() -> Result<rusqlite::Connection, String> {
-    let db_path = conductor_core::config::db_path();
-    conductor_core::db::open_database(&db_path).map_err(|e| e.to_string())
+fn open_bg_db(db_path: &std::path::Path) -> Result<rusqlite::Connection, String> {
+    conductor_core::db::open_database(db_path).map_err(|e| e.to_string())
+}
+
+/// The gate modal's feedback text as stored: `None` when nothing was typed.
+fn gate_feedback(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 impl App {
@@ -1586,11 +1590,7 @@ impl App {
         } = self.state.modal
         {
             let step_id = step_id.clone();
-            let fb: Option<String> = if feedback.is_empty() {
-                None
-            } else {
-                Some(feedback.clone())
-            };
+            let fb = gate_feedback(feedback);
             // Collect checked selections (only when options are present).
             let selections: Option<Vec<String>> = if options.is_empty() {
                 None
@@ -1616,10 +1616,13 @@ impl App {
 
             let Some(ref tx) = self.bg_tx else { return };
             let tx = tx.clone();
+            // The thread opens its own connection on the caller's database, never the real home's.
+            let db_path = conductor_core::db::connection_db_path(&self.conn)
+                .unwrap_or_else(conductor_core::config::db_path);
 
             std::thread::spawn(move || {
                 let result = (|| {
-                    let conn = open_bg_db()?;
+                    let conn = open_bg_db(&db_path)?;
                     conductor_core::workflow::approve_gate(
                         &conn,
                         &step_id,
@@ -1662,8 +1665,14 @@ impl App {
     }
 
     pub(super) fn handle_reject_gate(&mut self) {
-        if let Modal::GateAction { ref step_id, .. } = self.state.modal {
+        if let Modal::GateAction {
+            ref step_id,
+            ref feedback,
+            ..
+        } = self.state.modal
+        {
             let step_id = step_id.clone();
+            let fb = gate_feedback(feedback);
 
             self.state.modal = Modal::Progress {
                 message: "Rejecting gate…".into(),
@@ -1671,12 +1680,20 @@ impl App {
 
             let Some(ref tx) = self.bg_tx else { return };
             let tx = tx.clone();
+            // The thread opens its own connection on the caller's database, never the real home's.
+            let db_path = conductor_core::db::connection_db_path(&self.conn)
+                .unwrap_or_else(conductor_core::config::db_path);
 
             std::thread::spawn(move || {
                 let result = (|| {
-                    let conn = open_bg_db()?;
-                    conductor_core::workflow::reject_gate(&conn, &step_id, "tui-user", None)
-                        .map_err(|e| e.to_string())
+                    let conn = open_bg_db(&db_path)?;
+                    conductor_core::workflow::reject_gate(
+                        &conn,
+                        &step_id,
+                        "tui-user",
+                        fb.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateRejectComplete { result });
             });
@@ -2541,5 +2558,125 @@ mod tests {
             )),
             "expected a BackgroundError about missing worktree path; got: {actions:?}"
         );
+    }
+
+    /// Open the modal of a waiting gate without options, type `note`, press `submit`, and
+    /// return the background result with the step's stored `status` and `gate_feedback`.
+    fn submit_gate(
+        note: &str,
+        submit: crossterm::event::KeyEvent,
+    ) -> (Action, String, Option<String>) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        crate::test_support::isolate_conductor_home();
+        let dir = tempfile::tempdir().unwrap();
+        let conn = conductor_core::test_helpers::open_test_db_file(&dir.path().join("test.db"));
+        conductor_core::test_helpers::insert_test_wf_run(
+            &conn,
+            "run1",
+            "iterate-pr",
+            "waiting",
+            None,
+        );
+        conductor_core::test_helpers::insert_test_wf_step(
+            &conn,
+            "step1",
+            "run1",
+            "review-gate",
+            "gate",
+            "waiting",
+            0,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+        let mut app = App::new(
+            conn,
+            Config::default(),
+            crate::config::TuiConfig::default(),
+            Theme::default(),
+        );
+        let (bg_tx, bg_rx) = crate::event::BackgroundSender::channel_for_test();
+        app.bg_tx = Some(bg_tx);
+        app.state.modal = Modal::GateAction {
+            run_id: "run1".into(),
+            step_id: "step1".into(),
+            gate_prompt: "Review the changes".into(),
+            feedback: String::new(),
+            options: vec![],
+            selected: vec![],
+            focused_option: 0,
+        };
+
+        for c in note.chars() {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::empty());
+            let action = crate::input::map_key(key, &app.state);
+            app.update(action);
+        }
+        assert!(
+            matches!(&app.state.modal, Modal::GateAction { feedback, .. } if feedback == note),
+            "typing must keep the modal open with the text, got {:?}",
+            app.state.modal
+        );
+
+        let action = crate::input::map_key(submit, &app.state);
+        app.update(action);
+        let result = bg_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("expected a gate result from the background thread within 5s");
+        let (status, feedback) = app
+            .conn
+            .query_row(
+                "SELECT status, gate_feedback FROM workflow_run_steps WHERE id = 'step1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        (result, status, feedback)
+    }
+
+    fn ctrl_r() -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::CONTROL,
+        )
+    }
+
+    #[test]
+    fn reject_gate_stores_typed_feedback() {
+        let note = "No, try Your own naming";
+        let (result, status, feedback) = submit_gate(note, ctrl_r());
+        assert!(
+            matches!(result, Action::GateRejectComplete { result: Ok(()) }),
+            "got {result:?}"
+        );
+        assert_eq!(status, "failed");
+        assert_eq!(feedback.as_deref(), Some(note));
+    }
+
+    #[test]
+    fn reject_gate_without_feedback_stores_none() {
+        let (result, status, feedback) = submit_gate("", ctrl_r());
+        assert!(
+            matches!(result, Action::GateRejectComplete { result: Ok(()) }),
+            "got {result:?}"
+        );
+        assert_eq!(status, "failed");
+        assert_eq!(feedback, None);
+    }
+
+    #[test]
+    fn approve_gate_stores_typed_feedback() {
+        let enter = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::empty(),
+        );
+        let (result, status, feedback) = submit_gate("Nice, ship it", enter);
+        assert!(
+            matches!(result, Action::GateApproveComplete { result: Ok(()) }),
+            "got {result:?}"
+        );
+        assert_eq!(status, "completed");
+        assert_eq!(feedback.as_deref(), Some("Nice, ship it"));
     }
 }

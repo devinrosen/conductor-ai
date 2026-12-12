@@ -245,13 +245,15 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         }
         Modal::GateAction { options, .. } => {
             if options.is_empty() {
-                // Binary approve/reject mode — original behaviour.
+                // Binary approve/reject mode: every printable character is feedback text,
+                // so approve and reject use keys that can't be part of a note.
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 return match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Action::ApproveGate,
-                    KeyCode::Char('n') | KeyCode::Char('N') => Action::RejectGate,
+                    KeyCode::Enter => Action::ApproveGate,
+                    KeyCode::Char('r') | KeyCode::Char('R') if ctrl => Action::RejectGate,
                     KeyCode::Esc => Action::DismissModal,
                     KeyCode::Backspace => Action::GateInputBackspace,
-                    KeyCode::Char(c) => Action::GateInputChar(c),
+                    KeyCode::Char(c) if !ctrl => Action::GateInputChar(c),
                     _ => Action::None,
                 };
             } else {
@@ -2348,6 +2350,75 @@ mod tests {
         assert!(matches!(
             map_key(key(KeyCode::Char('x')), &state),
             Action::None
+        ));
+    }
+
+    // --- GateAction tests ---
+
+    fn gate_action_state(options: &[&str]) -> AppState {
+        let mut state = AppState::new();
+        state.modal = Modal::GateAction {
+            run_id: "run1".into(),
+            step_id: "step1".into(),
+            gate_prompt: "Review the changes".into(),
+            feedback: String::new(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            selected: vec![false; options.len()],
+            focused_option: 0,
+        };
+        state
+    }
+
+    #[test]
+    fn gate_without_options_types_every_plain_character() {
+        let state = gate_action_state(&[]);
+        for c in ['y', 'Y', 'n', 'N', 'r', 'R', ' '] {
+            let action = map_key(key(KeyCode::Char(c)), &state);
+            assert!(
+                matches!(action, Action::GateInputChar(got) if got == c),
+                "{c:?} should be feedback text, got {action:?}"
+            );
+        }
+        let shift_n = KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT);
+        assert!(matches!(
+            map_key(shift_n, &state),
+            Action::GateInputChar('N')
+        ));
+    }
+
+    #[test]
+    fn gate_without_options_command_keys() {
+        let state = gate_action_state(&[]);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert!(matches!(
+            map_key(key(KeyCode::Enter), &state),
+            Action::ApproveGate
+        ));
+        assert!(matches!(map_key(ctrl('r'), &state), Action::RejectGate));
+        assert!(matches!(map_key(ctrl('R'), &state), Action::RejectGate));
+        assert!(matches!(
+            map_key(key(KeyCode::Esc), &state),
+            Action::DismissModal
+        ));
+        assert!(matches!(
+            map_key(key(KeyCode::Backspace), &state),
+            Action::GateInputBackspace
+        ));
+        assert!(matches!(map_key(ctrl('s'), &state), Action::None));
+    }
+
+    #[test]
+    fn gate_with_options_keeps_its_keys() {
+        let state = gate_action_state(&["a", "b"]);
+        for code in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('Y')] {
+            assert!(matches!(map_key(key(code), &state), Action::ApproveGate));
+        }
+        for code in [KeyCode::Char('n'), KeyCode::Char('N')] {
+            assert!(matches!(map_key(key(code), &state), Action::RejectGate));
+        }
+        assert!(matches!(
+            map_key(key(KeyCode::Char(' ')), &state),
+            Action::GateToggleOption
         ));
     }
 }
