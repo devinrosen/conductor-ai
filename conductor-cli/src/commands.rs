@@ -104,7 +104,8 @@ pub enum SessionCommands {
         repo: String,
         /// Worktree slug or branch; omit to open the repo's main checkout
         worktree: Option<String>,
-        /// Start a fresh session even when a past session exists
+        /// Start a fresh session even when a past session exists. Claude's session lists show a
+        /// fresh session under the worktree slug, or the repo slug for the main checkout
         #[arg(long)]
         new: bool,
         /// Start prompt (overrides any generated opener)
