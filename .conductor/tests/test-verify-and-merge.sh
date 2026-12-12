@@ -191,12 +191,12 @@ assert_jq '.rereview_since == ""'
 case_begin "comment delivery: an All Clear review comment on the head is ready; a folded one is not (#3626)"
 new_case
 echo '[]' > "$stub/reviews.json"
-cnode() { # MINIMIZED
-  jq -nc --argjson min "$1" --arg body "$(review_body true)
+cnode() { # MINIMIZED [LOGIN TYPENAME ASSOC]
+  jq -nc --argjson min "$1" --arg login "${2:-alice}" --arg tn "${3:-User}" --arg assoc "${4:-MEMBER}" --arg body "$(review_body true)
 <!-- conductor-review-commit: $head -->" \
     '[{id: "IC_1", databaseId: 1, isMinimized: $min, createdAt: "2026-01-02T00:00:00Z",
-       url: "https://example/c/1", body: $body, authorAssociation: "MEMBER",
-       author: {login: "alice", __typename: "User"}}]'
+       url: "https://example/c/1", body: $body, authorAssociation: $assoc,
+       author: {login: $login, __typename: $tn}}]'
 }
 cnode false > "$stub/nodes.json"
 run_ready REVIEW_DELIVERY=comment
@@ -204,6 +204,25 @@ assert_exit 0
 assert_marker pr_ready
 cnode true > "$stub/nodes.json"
 run_ready REVIEW_DELIVERY=comment
+assert_exit 1
+assert_stderr_contains "no conductor review"
+
+# GraphQL gives an app's login without the [bot] suffix TRUSTED_REVIEW_BOTS has.
+case_begin "comment delivery: a listed app's review comment is ready (#3779)"
+new_case
+echo '[]' > "$stub/reviews.json"
+cnode false conductor-ai-reviewer Bot NONE > "$stub/nodes.json"
+run_ready REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]"
+assert_exit 0
+assert_marker pr_ready
+
+case_begin "comment delivery: a User named like the app, and an unlisted bot, are refused (#3779)"
+cnode false conductor-ai-reviewer User NONE > "$stub/nodes.json"
+run_ready REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]"
+assert_exit 1
+assert_stderr_contains "no conductor review"
+cnode false github-actions Bot NONE > "$stub/nodes.json"
+run_ready REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]"
 assert_exit 1
 assert_stderr_contains "no conductor review"
 

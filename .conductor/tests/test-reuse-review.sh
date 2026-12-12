@@ -152,14 +152,15 @@ run_scope
 assert_exit 0
 assert_marker reuse_review
 
-# comment_case MINIMIZED — a scratch repo whose HEAD a MEMBER's review comment (id 55) covers.
+# comment_case MINIMIZED [LOGIN TYPENAME ASSOC] — a scratch repo whose HEAD a review comment
+# (id 55) covers, by a MEMBER unless an author is given.
 comment_case() {
   new_case alice User MEMBER
-  jq -nc --argjson min "$1" --arg body "$(review_body)
+  jq -nc --argjson min "$1" --arg login "${2:-alice}" --arg tn "${3:-User}" --arg assoc "${4:-MEMBER}" --arg body "$(review_body)
 <!-- conductor-review-commit: $head -->" \
     '[{id: "IC_55", databaseId: 55, isMinimized: $min, createdAt: "2026-01-02T00:00:00Z",
-       url: "https://example/c/55", body: $body, authorAssociation: "MEMBER",
-       author: {login: "alice", __typename: "User"}}]' > "$stub/nodes.json"
+       url: "https://example/c/55", body: $body, authorAssociation: $assoc,
+       author: {login: $login, __typename: $tn}}]' > "$stub/nodes.json"
   echo '[]' > "$stub/reviews.json"
   echo '{}' > "$stub/review.json"
 }
@@ -183,5 +184,25 @@ assert_jq '.review_scope == "full"'
 run_reuse REVIEW_DELIVERY=comment
 assert_exit 1
 assert_stderr_contains "was dismissed"
+
+# GraphQL gives an app's login without the [bot] suffix TRUSTED_REVIEW_BOTS has.
+case_begin "comment delivery: a listed app's review comment is reused (#3779)"
+comment_case false conductor-ai-reviewer Bot NONE
+run_scope REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="$BOT"
+assert_exit 0
+assert_marker reuse_review
+assert_jq '.reuse_review_id == "55"'
+run_reuse REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="$BOT"
+assert_exit 0
+assert_marker approved
+
+case_begin "comment delivery: a User named like the app is refused (#3779)"
+comment_case false conductor-ai-reviewer User NONE
+run_scope REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="$BOT"
+assert_exit 0
+assert_no_markers
+run_reuse REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="$BOT"
+assert_exit 1
+assert_stderr_contains "not from a trusted author"
 
 finish
