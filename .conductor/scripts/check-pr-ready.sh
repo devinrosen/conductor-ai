@@ -262,7 +262,7 @@ read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
 # No checks yet may mean GitHub hasn't registered them for a fresh push (#3642): read again
 # for a short window before treating the list as empty.
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POLLS}" -gt 0 ] && ! is_true "${DRY_RUN}"; then
-  echo "Note: no required checks reported yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
+  echo "Note: ${CHECKS_EMPTY_REASON:-no required checks reported} yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
   polls=0
   while [ "${polls}" -lt "${EMPTY_CHECKS_POLLS}" ]; do
     sleep "${EMPTY_CHECKS_INTERVAL}"
@@ -273,7 +273,7 @@ if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POL
 fi
 REQUIRED_NAMES=$(printf '%s' "${CHECKS}" | jq -r '[.[].name] | join(",")')
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then
-  echo "Warning: no required checks reported for PR #${PR_NUMBER}; continuing." >&2
+  echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing." >&2
 else
   FAILING=$(printf '%s' "${CHECKS}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
   [ -z "${FAILING}" ] || refuse "required check failing: ${FAILING}"
