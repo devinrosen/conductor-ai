@@ -17,8 +17,8 @@ use serde::Serialize;
 use super::hook::{PLACEHOLDER_PROMPT, RUNTIME_INTERACTIVE};
 use super::launch::{
     attach_command, find_live, first_free_window, interactive_runs_for_session, launch_window,
-    process_is_alive, real_hooks_settings, sanitize_window_name, window_name, FocusMode,
-    InteractiveRunRow, LaunchSpec, SessionStart, Tmux, LAUNCH_SETTLE,
+    process_is_alive, real_hooks_settings, sanitize_window_name, shell_quote_if_needed, window_name,
+    FocusMode, InteractiveRunRow, LaunchSpec, SessionStart, Tmux, LAUNCH_SETTLE,
 };
 use crate::agent::status::AgentRunStatus;
 use crate::agent::types::EVENT_KIND_SYSTEM;
@@ -153,7 +153,8 @@ impl TakeOverOutcome {
                 );
                 if *created_session {
                     s.push_str(&format!(
-                        ". Created tmux session '{tmux_session}'; attach with: tmux attach -t {tmux_session}"
+                        ". Created tmux session '{tmux_session}'; attach with: tmux attach -t {}",
+                        shell_quote_if_needed(tmux_session)
                     ));
                 }
                 s
