@@ -145,11 +145,11 @@ esac
 
 case_begin "comment delivery: posts a marked PR comment, then folds the earlier trusted ones (#3626)"
 new_case
-cnode() { # NODE_ID DBID MINIMIZED LOGIN ASSOC
-  jq -nc --arg id "$1" --argjson db "$2" --argjson min "$3" --arg login "$4" --arg assoc "$5" \
+cnode() { # NODE_ID DBID MINIMIZED LOGIN ASSOC [TYPENAME]
+  jq -nc --arg id "$1" --argjson db "$2" --argjson min "$3" --arg login "$4" --arg assoc "$5" --arg tn "${6:-User}" \
     '{id: $id, databaseId: $db, isMinimized: $min, createdAt: "2020-01-01T00:00:00Z",
       url: "https://github.com/o/r/pull/7#issuecomment-\($db)", body: "old <!-- conductor-review -->",
-      authorAssociation: $assoc, author: {login: $login, __typename: "User"}}'
+      authorAssociation: $assoc, author: {login: $login, __typename: $tn}}'
 }
 echo "[$(cnode IC_0 10 true alice MEMBER), $(cnode IC_1 11 false alice MEMBER), $(cnode IC_9 19 false mallory NONE)]" > "$stub/nodes.json"
 echo alice > "$stub/user"
@@ -167,6 +167,14 @@ case "$(cat "$stub/comment_body" 2>/dev/null)" in
   *"Changes Requested"*"<!-- conductor-review -->"*"<!-- conductor-review-commit: $(git rev-parse HEAD) -->"*"conductor-review-data:v1"*) ;;
   *) fail "comment body lacks the heading or markers: $(cat "$stub/comment_body" 2>/dev/null)" ;;
 esac
+
+case_begin "comment delivery: a listed app's earlier comment is folded; a User named like it and an unlisted bot's are not (#3779)"
+new_case
+echo "[$(cnode IC_1 11 false conductor-ai-reviewer NONE Bot), $(cnode IC_2 12 false conductor-ai-reviewer NONE User), $(cnode IC_3 13 false github-actions NONE Bot)]" > "$stub/nodes.json"
+run_submit REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="conductor-ai-reviewer[bot]"
+assert_exit 0
+assert_eq "comment
+minimize IC_1" "$(cat "$stub/order" 2>/dev/null)" "fold only the listed app's comment"
 
 case_begin "plain-user poster: the posted review is recorded"
 new_case

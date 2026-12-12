@@ -97,9 +97,24 @@ assert_eq "DISMISSED" "$(printf '%s' "$out" | jq -r '.[0].state')" "minimized �
 assert_eq "" "$(printf '%s' "$out" | jq -r '.[0].commit_id')" "no commit marker → empty commit_id"
 assert_eq "COMMENTED" "$(printf '%s' "$out" | jq -r '.[1].state')" "not minimized → COMMENTED"
 assert_eq "$SHA" "$(printf '%s' "$out" | jq -r '.[1].commit_id')" "commit from the marker"
-assert_eq "13 IC_3 conductor-ai-reviewer Bot NONE 2026-01-03T00:00:00Z" \
+assert_eq "13 IC_3 conductor-ai-reviewer[bot] Bot NONE 2026-01-03T00:00:00Z" \
   "$(printf '%s' "$out" | jq -r '.[1] | "\(.id) \(.node_id) \(.user.login) \(.user.type) \(.author_association) \(.submitted_at)"')" "fields"
 assert_eq "https://github.com/o/r/pull/7#issuecomment-13" "$(printf '%s' "$out" | jq -r '.[1].html_url')" "html_url"
+
+case_begin "comment delivery: only a Bot's login gets the [bot] suffix GraphQL leaves out (#3779)"
+stub3=$(scratch_dir)
+write_stub "$stub3"
+echo "[$(node IC_5 15 false 2026-01-05T00:00:00Z 'conductor-ai-reviewer' Bot NONE "$MARK")," \
+  "$(node IC_6 16 false 2026-01-05T00:00:00Z 'conductor-ai-reviewer[bot]' Bot NONE "$MARK")," \
+  "$(node IC_7 17 false 2026-01-05T00:00:00Z 'conductor-ai-reviewer' User NONE "$MARK")," \
+  "$(node IC_8 18 false 2026-01-05T00:00:00Z gone User NONE "$MARK" | jq -c '.author = null')]" > "$stub3/nodes.json"
+out=$(cd "$d" && PATH="$stub3/bin:$PATH" GH_STUB_DIR="$stub3" REVIEW_DELIVERY=comment conductor_reviews o/r 7) \
+  || fail "conductor_reviews failed"
+login_type() { printf '%s' "$out" | jq -r --argjson i "$1" '.[$i].user | "\(.login)|\(.type)"'; }
+assert_eq "conductor-ai-reviewer[bot]|Bot" "$(login_type 0)" "a bare Bot login gets the suffix"
+assert_eq "conductor-ai-reviewer[bot]|Bot" "$(login_type 1)" "a suffixed Bot login isn't suffixed twice"
+assert_eq "conductor-ai-reviewer|User" "$(login_type 2)" "a User's login is unchanged"
+assert_eq "|" "$(login_type 3)" "a null author gives an empty login"
 
 case_begin "comment delivery: a commit marker forged earlier in the body loses to the real, last one"
 stub2=$(scratch_dir)

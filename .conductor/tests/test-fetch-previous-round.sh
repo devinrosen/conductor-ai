@@ -69,10 +69,11 @@ run_prev() {
 
 case_begin "comment delivery: the latest review comment that isn't folded, its commit from the marker (#3626)"
 new_case
-cnode() { # DBID MINIMIZED AT BODY
+cnode() { # DBID MINIMIZED AT BODY [LOGIN TYPENAME ASSOC]
   jq -nc --argjson db "$1" --argjson min "$2" --arg at "$3" --arg body "$4" \
+    --arg login "${5:-alice}" --arg tn "${6:-User}" --arg assoc "${7:-MEMBER}" \
     '{id: "IC_\($db)", databaseId: $db, isMinimized: $min, createdAt: $at, url: "https://example/c/\($db)",
-      body: $body, authorAssociation: "MEMBER", author: {login: "alice", __typename: "User"}}'
+      body: $body, authorAssociation: $assoc, author: {login: $login, __typename: $tn}}'
 }
 echo "[$(cnode 1 false 2026-01-01T00:00:00Z "$(body "$(payload "$FINDINGS")")
 <!-- conductor-review-commit: $C1 -->"),
@@ -82,6 +83,14 @@ assert_exit 0
 assert_jq '.previous_round | contains("2 blocking finding(s)")'
 assert_jq '.previous_head == "'"$C1"'"'
 assert_jq '.previous_round | contains("on '"${C1:0:8}"'")'
+
+case_begin "comment delivery: a listed app's comment is the previous round; a User named like it is ignored (#3779)"
+new_case
+echo "[$(cnode 1 false 2026-01-01T00:00:00Z "$(body "$(payload "$FINDINGS")")" conductor-ai-reviewer Bot NONE),
+      $(cnode 2 false 2026-01-02T00:00:00Z "$(body "$(payload '[]')")" conductor-ai-reviewer User NONE)]" > "$stub/nodes.json"
+run_prev REVIEW_DELIVERY=comment
+assert_exit 0
+assert_jq '.previous_round | contains("2 blocking finding(s)")'
 
 case_begin "a trusted bot's review lists its blocking findings"
 new_case "$(review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$FINDINGS")")")"

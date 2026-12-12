@@ -145,12 +145,14 @@ run_fetch 'PREVIOUS_NEEDS_CHECK={{previous_needs_check}}'
 assert_exit 0
 assert_no_markers
 
-# node DBID LOGIN AT BODY — a GraphQL issue comment node by a MEMBER.
+# node DBID LOGIN AT BODY [TYPENAME ASSOC] — a GraphQL issue comment node, by a MEMBER User
+# unless given.
 node() {
   jq -nc --argjson db "$1" --arg login "$2" --arg at "$3" --arg body "$4" \
+    --arg tn "${5:-User}" --arg assoc "${6:-MEMBER}" \
     '{id: "IC_\($db)", databaseId: $db, isMinimized: false, createdAt: $at,
-      url: "https://example/c/\($db)", body: $body, authorAssociation: "MEMBER",
-      author: {login: $login, __typename: "User"}}'
+      url: "https://example/c/\($db)", body: $body, authorAssociation: $assoc,
+      author: {login: $login, __typename: $tn}}'
 }
 # member_comment ID LOGIN AT BODY — the same comment in the REST shape.
 member_comment() {
@@ -172,5 +174,16 @@ assert_marker has_replies
 assert_jq '.replies | length == 1'
 assert_jq '.replies[0].id == 21'
 assert_jq '.replies[0].author == "alice"'
+
+case_begin "comment delivery: a listed app's review comment sets the window (#3779)"
+new_case
+echo '[]' > "$stub/reviews.json"
+echo "[$(node 20 conductor-ai-reviewer 2026-01-01T00:00:00Z "review $MARK" Bot NONE)]" > "$stub/nodes.json"
+echo "[$(member_comment 21 alice 2026-01-02T00:00:00Z 'a reply'),
+      $(member_comment 22 alice 2025-12-31T00:00:00Z 'too old')]" > "$stub/issue_comments.json"
+run_fetch REVIEW_DELIVERY=comment
+assert_exit 0
+assert_marker has_replies
+assert_jq '.replies | map(.id) == [21]'
 
 finish
