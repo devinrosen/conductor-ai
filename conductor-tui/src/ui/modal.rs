@@ -1644,7 +1644,7 @@ pub fn render_gate_action(
     ];
 
     if options.is_empty() {
-        // Binary approve/reject mode — same as before.
+        // Binary approve/reject mode.
         lines.push(Line::from(Span::styled(
             "Feedback (optional):",
             Style::default().fg(theme.label_secondary),
@@ -1656,25 +1656,6 @@ pub fn render_gate_action(
                 Style::default().add_modifier(Modifier::UNDERLINED),
             ),
             Span::styled("_", Style::default().fg(theme.border_focused)),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                "  y",
-                Style::default()
-                    .fg(theme.status_completed)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" = approve    "),
-            Span::styled(
-                "n",
-                Style::default()
-                    .fg(theme.status_failed)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" = reject    "),
-            Span::styled("Esc", Style::default().fg(theme.label_secondary)),
-            Span::raw(" = cancel"),
         ]));
     } else {
         // Checklist mode.
@@ -1712,19 +1693,40 @@ pub fn render_gate_action(
             ),
             Span::raw(" = submit  "),
             Span::styled("n", Style::default().fg(theme.status_failed)),
-            Span::raw(" = skip  "),
+            Span::raw(" = reject  "),
             Span::styled("Esc", Style::default().fg(theme.label_secondary)),
             Span::raw(" = cancel"),
         ]));
     }
 
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.label_warning))
+        .title(" Gate Action ");
+    if options.is_empty() {
+        // On the border, so a long prompt or note can't push the hints out of view.
+        block = block.title_bottom(Line::from(vec![
+            Span::styled(
+                " Enter",
+                Style::default()
+                    .fg(theme.status_completed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" approve  "),
+            Span::styled(
+                "Ctrl+R",
+                Style::default()
+                    .fg(theme.status_failed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" reject  "),
+            Span::styled("Esc", Style::default().fg(theme.label_secondary)),
+            Span::raw(" cancel "),
+        ]));
+    }
+
     let content = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme.label_warning))
-                .title(" Gate Action "),
-        )
+        .block(block)
         .wrap(ratatui::widgets::Wrap { trim: false });
 
     frame.render_widget(content, popup);

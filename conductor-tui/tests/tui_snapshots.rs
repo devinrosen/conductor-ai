@@ -679,6 +679,43 @@ fn snap_modal_gate_action() {
 }
 
 #[test]
+fn gate_action_hints_survive_a_long_prompt() {
+    let mut state = make_state();
+    state.modal = Modal::GateAction {
+        run_id: "run1".into(),
+        step_id: "step1".into(),
+        gate_prompt: "Review the changes and approve if they look correct. ".repeat(40),
+        feedback: String::new(),
+        options: vec![],
+        selected: vec![],
+        focused_option: 0,
+    };
+    let screen = render_to_string(&state);
+    assert!(
+        screen.contains("Enter approve  Ctrl+R reject  Esc cancel"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn gate_action_checklist_hints_match_its_keys() {
+    let mut state = make_state();
+    state.modal = Modal::GateAction {
+        run_id: "run1".into(),
+        step_id: "step1".into(),
+        gate_prompt: "Pick the findings to fix.".into(),
+        feedback: String::new(),
+        options: vec!["first".into(), "second".into()],
+        selected: vec![false, true],
+        focused_option: 0,
+    };
+    let screen = render_to_string(&state);
+    assert!(screen.contains("Enter = submit"), "{screen}");
+    assert!(screen.contains("n = reject"), "{screen}");
+    assert!(!screen.contains("Ctrl+R"), "{screen}");
+}
+
+#[test]
 fn snap_modal_issue_source_manager() {
     let mut state = make_state();
     state.modal = Modal::IssueSourceManager {
