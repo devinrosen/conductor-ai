@@ -442,6 +442,29 @@ assert_stderr_contains "no required checks reported for PR #7; continuing."
 assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 assert_jq '.required_checks == ""'
 
+case_begin "no checks at all reported by gh (a repo with no CI): continues after the window (#3782)"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no checks reported on the 'x' branch" > "$stub/checks.err"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_marker pr_ready
+assert_stderr_contains "Note: no checks reported yet for PR #7; waiting up to"
+assert_stderr_contains "Warning: no checks reported for PR #7; continuing."
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_jq '.required_checks == ""'
+
+case_begin "a gh error that only quotes \"no checks reported\" is still an error (#3782)"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "GraphQL: failed (no checks reported)" > "$stub/checks.err"
+run_ready
+assert_exit 1
+assert_stderr_contains "could not read required checks"
+assert_no_stop_marker
+
 case_begin "no required checks, dry run: read once, no wait"
 new_case
 : > "$stub/checks.json"
@@ -863,8 +886,10 @@ run_wait() { # [ENV=VAL...]
 # seq N JSON [RC] — checks.seq/N
 seq() { mkdir -p "$stub/checks.seq"; echo "$2" > "$stub/checks.seq/$1"; [ -n "${3:-}" ] && echo "$3" > "$stub/checks.seq/$1.rc"; return 0; }
 ALL_PASS='[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pass"}]'
-# no_checks_seq N — checks.seq/N is gh's "no required checks" answer (no JSON, exit 1).
-no_checks_seq() { seq "$1" "" 1; echo "no required checks reported on the 'x' branch" > "$stub/checks.seq/$1.err"; }
+# no_checks_seq N [MESSAGE] — checks.seq/N is gh's "no required checks" answer, or MESSAGE (no JSON, exit 1).
+no_checks_seq() { seq "$1" "" 1; echo "${2:-no required checks reported on the 'x' branch}" > "$stub/checks.seq/$1.err"; }
+# What gh prints when the branch has no checks at all (#3782).
+NO_CI="no checks reported on the 'x' branch"
 
 case_begin "ready: no checks at first, then they appear and pass: waits and reads them (#3642)"
 new_case
@@ -902,6 +927,25 @@ assert_exit 1
 assert_stderr_contains "required check failing: Clippy"
 assert_stop_marker
 
+case_begin "ready: \"no checks reported\" at first, then they appear and pass: reads them (#3782)"
+new_case
+no_checks_seq 0 "$NO_CI"
+seq 1 "$ALL_PASS"
+run_ready EMPTY_CHECKS_POLLS=8
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.required_checks == "Clippy,Test"'
+assert_eq "2" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+case "$STDERR" in *"continuing."*) fail "warned about no checks after they appeared: $STDERR" ;; esac
+
+case_begin "ready: \"no checks reported\" at first, then failing: refused (#3782)"
+new_case
+no_checks_seq 0 "$NO_CI"
+seq 1 '[{"name":"Clippy","bucket":"fail"},{"name":"Test","bucket":"pass"}]' 1
+run_ready EMPTY_CHECKS_POLLS=8
+assert_exit 1
+assert_stderr_contains "required check failing: Clippy"
+assert_stop_marker
 
 case_begin "wait: pending, then pass: checks_green"
 new_case
@@ -961,6 +1005,35 @@ echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
 run_wait EMPTY_GRACE=0
 assert_exit 0
 assert_marker checks_green
+
+case_begin "wait: no checks at all (a repo with no CI) and none named: green after the grace (#3782)"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no checks reported on the 'x' branch" > "$stub/checks.err"
+run_wait EMPTY_GRACE=0
+assert_exit 0
+assert_marker checks_green
+assert_stderr_contains "Warning: no checks reported for PR #7; continuing."
+
+case_begin "wait: \"no checks reported\" at first, then failing: refused (#3782)"
+new_case
+no_checks_seq 0 "$NO_CI"
+seq 1 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"fail"}]' 1
+run_wait EMPTY_GRACE=5
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_stop_marker
+
+case_begin "wait: \"no checks reported\" while a check is named: still waits for it (#3782)"
+new_case
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no checks reported on the 'x' branch" > "$stub/checks.err"
+run_wait REQUIRED_CHECKS="Test" EMPTY_GRACE=0 WAIT_TIMEOUT=0
+assert_exit 1
+assert_stderr_contains "required checks still running on ${head:0:7} after"
+assert_stop_marker
 
 case_begin "wait: a non-numeric WAIT_TIMEOUT is refused, not an endless poll"
 new_case
@@ -1370,6 +1443,20 @@ echo "no required checks reported on the 'x' branch" > "$stub/checks.err"
 run_merge
 assert_exit 0
 assert_marker merged
+assert_eq "yes" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: no checks at all (a repo with no CI): merges with a warning (#3782)"
+new_case
+echo CLOSED > "$stub/issues/1"; echo CLOSED > "$stub/issues/2"
+: > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+echo "no checks reported on the 'x' branch" > "$stub/checks.err"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_stderr_contains "Warning: no checks reported for PR #7; merging."
 assert_eq "yes" "$([ -f "$stub/merge" ] && echo yes || echo no)" "merge called"
 assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
 assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"

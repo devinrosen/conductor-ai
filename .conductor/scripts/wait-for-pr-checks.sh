@@ -100,14 +100,14 @@ while :; do
         emit "required checks green on ${SHORT}"
         exit 0
       fi
-      # Nothing reported and nothing named: the repo may have no required checks, or
+      # Nothing reported and nothing named: the repo may have no required checks or no CI, or
       # they aren't registered yet. Wait out the grace period.
       if [ "${ELAPSED}" -ge "${EMPTY_GRACE}" ]; then
-        echo "Warning: no required checks reported for PR #${PR_NUMBER}; continuing." >&2
-        emit "no required checks reported for ${SHORT}"
+        echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing." >&2
+        emit "${CHECKS_EMPTY_REASON:-no required checks reported} for ${SHORT}"
         exit 0
       fi
-      LAST="no required checks reported yet"
+      LAST="${CHECKS_EMPTY_REASON:-no required checks reported} yet"
     else
       LAST="${WAITING}"
     fi
