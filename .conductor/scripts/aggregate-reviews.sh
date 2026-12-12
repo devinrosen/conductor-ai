@@ -45,7 +45,8 @@
 #   answered, even when no reviewer repeats it. A finding is set aside when a reviewer raised
 #   it again this round (same reviewer and file, within 10 lines), when review-reply-check says
 #   it was fixed and git shows the file changed since the review that first raised it (#3624) (never on an
-#   unchanged head, or when git couldn't tell), or when it was answered (the same trust rules as above). Any other one
+#   unchanged head, or when git couldn't tell), when it was fixed in another file (below), or
+#   when it was answered (the same trust rules as above). Any other one
 #   is carried over as blocking, marked `carried_from` with a "Still open from the previous
 #   review" note. A missing or failed reply-check leaves them open. When the previous review's
 #   data is unreadable, nothing is carried over.
@@ -59,6 +60,13 @@
 #   confirmed fixed (<reason>)" instead of "neither fixed nor answered". Unverified findings
 #   aren't carried into the next round: only blocking_findings are. A carried message's earlier
 #   "Still open from the previous review" prefix is replaced, not stacked.
+# - When the cited file didn't change (file_changed == false), the fix may be in another file,
+#   such as a new test file (#3783). `fixed` then counts only when git shows other files changed
+#   (other_files_changed == true), the reviewer that raised the finding ran fresh this round with
+#   readable output and didn't raise it again, not even as an off-diff finding, and it is neither
+#   a Security nor a critical finding. It is output in fixed_elsewhere_findings (absent when
+#   empty). `unverified` counts under the same conditions, with in_other_file on its entry.
+#   Otherwise the finding is carried as blocking, "not confirmed fixed".
 # - A finding a reviewer tagged with `decision: N` only disputes decision N the user made at
 #   the plan gate (#3484). When N is within 1..decision_count of the last fetch-plan-decisions
 #   entry, it moves to decided_findings and doesn't block, except Security findings and
@@ -84,6 +92,7 @@
 #
 # Emits the review-aggregator schema fields (reviewed_by, blocking_findings,
 # answered_findings, decided_findings, off_diff_findings, nonblocking_warnings, unverified_findings,
+# fixed_elsewhere_findings (when not empty),
 # overall_approved, summary) and, since a
 # script step can't derive schema markers, the markers themselves: approved,
 # has_review_issues, has_blocking_findings, has_warnings.

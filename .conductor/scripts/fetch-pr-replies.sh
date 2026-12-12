@@ -5,8 +5,8 @@
 # reviews count as conductor reviews, besides OWNER/MEMBER/COLLABORATOR authors),
 # PREVIOUS_NEEDS_CHECK (fetch-previous-round's previous_needs_check, #3587).
 # Sets the has_replies marker when there are replies, and needs_reply_check when there are
-# replies or a previous-round finding's file changed (so review-reply-check must judge
-# whether it was fixed). The DSL has no `||`, hence the combined marker.
+# replies or any file changed since a previous-round finding was raised (so review-reply-check
+# must judge whether it was fixed, there or in another file, #3783). The DSL has no `||`, hence the combined marker.
 #
 # Emits a FLOW_OUTPUT block whose `replies` field (read by review-reply-check
 # as structured_output) lists issue comments, review bodies and inline review

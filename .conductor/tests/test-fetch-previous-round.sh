@@ -186,6 +186,7 @@ run_prev
 assert_exit 0
 assert_jq ".previous_head == \"$C1\" and .previous_available == \"true\" and .previous_needs_check == \"false\""
 assert_jq '.previous_blocking | length == 2 and all(.file_changed == false) and all(has("diff") | not)'
+assert_jq '.previous_blocking | all(.other_files_changed == false) and all(has("related_diff") | not)'
 assert_jq '.previous_blocking[0] | .reviewer == "Test Coverage" and .file == "src/a.rs" and .line == 10 and .severity == "warning"'
 
 commit_file "$REPO" src/a.rs "fn a() { 1 }" "change a"
@@ -199,18 +200,18 @@ assert_jq '.previous_needs_check == "true"'
 assert_jq '.previous_blocking[0] | .file_changed == true and (.diff | contains("fn a() { 1 }"))'
 assert_jq '.previous_blocking[1] | .file == "src/b.rs" and .file_changed == false'
 
-case_begin "head moved but only an unrelated file changed"
+case_begin "head moved by an empty commit: nothing changed, no check needed"
 new_case "$(review_at "$(git -C "$REPO" rev-parse HEAD)")"
 git -C "$REPO" commit -q --allow-empty -m "empty"
 run_prev
 assert_exit 0
-assert_jq '.previous_needs_check == "false" and (.previous_blocking | all(.file_changed == false))'
+assert_jq '.previous_needs_check == "false" and (.previous_blocking | all(.file_changed == false and .other_files_changed == false))'
 
 case_begin "the reviewed commit isn't available locally: unknown, a check needed"
 new_case "$(review_at "ffffffffffffffffffffffffffffffffffffffff")"
 run_prev
 assert_exit 0
-assert_jq '.previous_needs_check == "true" and (.previous_blocking | length == 2 and all(.file_changed == null))'
+assert_jq '.previous_needs_check == "true" and (.previous_blocking | length == 2 and all(.file_changed == null) and all(has("other_files_changed") | not))'
 
 case_begin "no previous review: every field is emitted, empty"
 new_case
@@ -371,5 +372,50 @@ run_prev3 PREV_ROUND_MAX_DIFF_CHARS=500
 rm -f "$stub/bin/mktemp"
 assert_exit 0
 assert_jq '.previous_blocking[0] | .diff_truncated == true and (.diff | endswith("[truncated]")) and (.diff | length) < 600'
+
+# --- the fix is in another file, the cited one is unchanged (#3783) ---
+# A: the cited build scripts. B: a new test file, and an added file that sorts before it.
+R4=$(scratch_repo)
+commit_file "$R4" scripts/build.sh $'#!/bin/sh\nmake || exit 1' "A1"
+commit_file "$R4" scripts/lint.sh $'#!/bin/sh\nlint || exit 1' "A2"
+A4_SHA=$(git -C "$R4" rev-parse HEAD)
+mkdir -p "$R4/tests"
+printf '%s\n' 'build_failure_exits_1() { :; }' > "$R4/tests/test-build.sh"
+printf '%s\n' 'notes' > "$R4/added.md"
+git -C "$R4" add -A && git -C "$R4" commit -q -m "B: add a test"
+run_prev4() {
+  pushd "$R4" >/dev/null || die "cd failed"
+  run_script fetch-previous-round.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS="$BOT" "$@"
+  popd >/dev/null || die "cd failed"
+}
+at_a4() { # FINDINGS_JSON
+  new_case "$(REVIEW_COMMIT="$A4_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$1")")")"
+}
+
+case_begin "an unchanged cited file and a new test file: the evidence is sent and a check is needed"
+at_a4 '[{"file":"scripts/build.sh","line":2,"severity":"warning","reviewer":"Test Coverage","message":"no test for the failure path"}]'
+run_prev4
+assert_exit 0
+assert_jq '.previous_needs_check == "true"'
+assert_jq '.previous_blocking[0] | .file_changed == false and .other_files_changed == true'
+assert_jq '.previous_blocking[0] | (has("diff") or has("diff_truncated") or has("last_change")) | not'
+assert_jq '.previous_blocking[0].other_files | contains("tests/test-build.sh") and contains("added.md")'
+assert_jq '.previous_blocking[0].related_diff | startswith("diff --git a/tests/test-build.sh b/tests/test-build.sh") and contains("build_failure_exits_1")'
+
+case_begin "unchanged cited files share one copy of the evidence, per order"
+at_a4 '[{"file":"scripts/build.sh","line":2,"severity":"warning","reviewer":"Test Coverage","message":"m"},
+        {"file":"scripts/lint.sh","line":2,"severity":"warning","reviewer":"Test Coverage","message":"n"},
+        {"file":"scripts/lint.sh","line":1,"severity":"warning","reviewer":"Architecture","message":"o"}]'
+run_prev4
+assert_exit 0
+assert_jq '.previous_blocking[1] | .other_files_changed == true and (has("other_files") | not)
+  and .related_diff == "(same as the finding at scripts/build.sh:2 above, with its other_files)"'
+assert_jq '.previous_blocking[2].related_diff | startswith("diff --git a/added.md b/added.md")'
+
+case_begin "no evidence budget left: the flag and the check stay, without evidence"
+run_prev4 PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS=0
+assert_exit 0
+assert_jq '.previous_needs_check == "true"'
+assert_jq '.previous_blocking | length == 3 and all(.other_files_changed == true and (has("other_files") | not) and (has("related_diff") | not))'
 
 finish

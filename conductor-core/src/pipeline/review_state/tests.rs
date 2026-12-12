@@ -697,6 +697,175 @@ fn unverified_is_listed_only_when_the_reviewer_looked_again() {
     );
 }
 
+/// The cited file is unchanged, other files changed, plus `extra` fields.
+fn elsewhere(extra: Value) -> Value {
+    let mut fields = json!({"other_files_changed": true});
+    if let (Some(fields), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
+        fields.extend(extra.clone());
+    }
+    prev_round(json!(false), fields)
+}
+
+#[test]
+fn a_fix_in_another_file_settles_the_finding_when_the_reviewer_let_it_go() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        elsewhere(json!({})),
+        check("fixed", "tests/a.rs\n covers (it)"),
+    ]);
+    assert!(a.overall_approved);
+    assert!(a.blocking_findings.is_empty());
+    assert!(a.unverified_findings.is_empty());
+    assert!(a
+        .summary
+        .contains("1 finding(s) from the previous review were fixed or answered."));
+    let json: Value = serde_json::from_str(&to_jq_json(&a)).expect("JSON");
+    assert_eq!(
+        json["fixed_elsewhere_findings"],
+        json!([{"reviewer": "Architecture", "file": "src/a.rs", "line": 5, "severity": "warning",
+                "carried_from": "abcdef01", "reason": "tests/a.rs covers [it]", "message": "old"}])
+    );
+}
+
+#[test]
+fn a_possible_fix_in_another_file_is_listed_as_unverified() {
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        elsewhere(json!({})),
+        check("unverified", "cut off"),
+    ]);
+    assert!(a.overall_approved);
+    assert!(a.fixed_elsewhere_findings.is_empty());
+    let u = &a.unverified_findings[0];
+    assert_eq!(u.in_other_file, Some(true));
+    assert_eq!(
+        u.message,
+        "May be fixed in another file since abcdef01; not re-raised by Architecture. old"
+    );
+}
+
+#[test]
+fn a_fix_in_another_file_is_rejected_unless_the_reviewer_looked_again() {
+    let approved = || rev("review-architecture", true, json!([]));
+    let unreadable = json!({"step": "review-architecture", "iteration": 0, "context": "not json",
+                            "markers": [], "structured_output": null});
+    let off_diff = rev_off(
+        "review-architecture",
+        true,
+        json!([]),
+        json!([{"file": "src/a.rs", "line": 12, "severity": "warning", "title": "t", "body": "b"}]),
+    );
+    let carried = entry(
+        "select-reviewers",
+        json!({"carried_reviewers": ["Architecture"], "carried_head": "abcdef0123456",
+               "carried_review_id": "1"}),
+    );
+    let security = || rev("review-security", true, json!([]));
+    for status in ["fixed", "unverified"] {
+        for (name, entries) in [
+            ("didn't run", vec![security(), elsewhere(json!({}))]),
+            (
+                "carried",
+                vec![security(), carried.clone(), elsewhere(json!({}))],
+            ),
+            (
+                "unreadable",
+                vec![unreadable.clone(), elsewhere(json!({}))],
+            ),
+            (
+                "raised off-diff",
+                vec![off_diff.clone(), elsewhere(json!({}))],
+            ),
+            (
+                "critical",
+                vec![approved(), elsewhere(json!({"severity": "critical"}))],
+            ),
+        ] {
+            let mut entries = entries;
+            entries.push(check(status, "why"));
+            let a = agg(entries);
+            assert!(!a.overall_approved, "{name}, {status}");
+            assert!(a.fixed_elsewhere_findings.is_empty(), "{name}, {status}");
+            assert!(a.unverified_findings.is_empty(), "{name}, {status}");
+            assert!(
+                a.blocking_findings.iter().any(|f| f.message
+                    == "Still open from the previous review (abcdef01): not confirmed fixed (why). old"),
+                "{name}, {status}: {:?}",
+                a.blocking_findings
+            );
+        }
+    }
+}
+
+#[test]
+fn a_security_finding_fixed_in_another_file_still_blocks() {
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        elsewhere(json!({"reviewer": "Security"})),
+        entry(
+            "review-reply-check",
+            json!({"previous": [{"reviewer": "review-security", "file": "src/a.rs", "line": 5,
+                                 "status": "fixed", "reason": ""}]}),
+        ),
+    ]);
+    assert!(!a.overall_approved);
+    assert!(a.fixed_elsewhere_findings.is_empty());
+}
+
+#[test]
+fn a_finding_raised_again_blocks_once_despite_a_fix_in_another_file() {
+    let a = agg(vec![
+        rev(
+            "review-architecture",
+            false,
+            json!([finding("src/a.rs", 9, "warning")]),
+        ),
+        elsewhere(json!({})),
+        check("fixed", ""),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert!(a.blocking_findings[0].carried_from.is_none());
+    assert!(a.fixed_elsewhere_findings.is_empty());
+}
+
+#[test]
+fn a_fix_in_another_file_needs_git_to_show_other_files_changed() {
+    for (file_changed, extra) in [
+        (json!(false), json!({"other_files_changed": false})),
+        (json!(false), json!({})),
+        (json!(false), json!({"other_files_changed": "true"})),
+        (json!(null), json!({"other_files_changed": true})),
+    ] {
+        for status in ["fixed", "unverified"] {
+            let a = agg(vec![
+                rev("review-architecture", true, json!([])),
+                prev_round(file_changed.clone(), extra.clone()),
+                check(status, ""),
+            ]);
+            assert!(!a.overall_approved, "{file_changed} {extra} {status}");
+            assert_eq!(a.blocking_findings.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_trusted_reply_still_answers_a_rejected_fix_in_another_file() {
+    let a = agg(vec![
+        rev("review-security", true, json!([])),
+        elsewhere(json!({})),
+        replies(json!([reply("owner", "OWNER", "User", "src/a.rs", "by design")])),
+        entry(
+            "review-reply-check",
+            json!({"answered": [{"reviewer": "review-architecture", "file": "src/a.rs", "line": 5,
+                                 "answered_by": "owner", "reply": "by design"}],
+                   "previous": [{"reviewer": "review-architecture", "file": "src/a.rs", "line": 5,
+                                 "status": "fixed", "reason": ""}]}),
+        ),
+    ]);
+    assert!(a.overall_approved);
+    assert_eq!(a.answered_findings.len(), 1);
+}
+
 #[test]
 fn a_carried_prefix_is_replaced_not_stacked() {
     let a = agg(vec![

@@ -555,7 +555,8 @@ coverage          = true   # the **Scope:** line
   `PRIOR_CONTEXTS`). Each line says **Still open**, **Answered** (the aggregator's
   `answered_findings`, under its trusted-author rules), **Decided at the plan gate**
   (`decided_findings`), **Possibly fixed, not re-raised** (`unverified_findings`, see below),
-  **Fixed** in the commit that changed the finding's line (`git blame --reverse`), or
+  **Fixed** in another file (`fixed_elsewhere_findings`, see below) or in the commit that
+  changed the finding's line (`git blame --reverse`), or
   **Resolved**. Without a previous round, the section is left out.
 - **Possibly fixed, not re-raised.** A blocking finding of the previous round that no
   reviewer raises again is carried over as blocking unless `review-reply-check` says it was
@@ -566,10 +567,25 @@ coverage          = true   # the **Scope:** line
   ran again this round (not carried by a disputed-only re-review) and didn't raise it, and it is
   neither a Security nor a `critical` finding. Otherwise it keeps blocking, worded "not
   confirmed fixed" instead of "neither fixed nor answered". It isn't carried into the next
-  round. To give reply-check the evidence, `fetch-previous-round.sh` sends each changed
+  round.
+
+  The right fix can also be in another file while the cited one doesn't change, such as a new
+  test file for a missing-test finding (#3783). Reply-check may then say `fixed`, or
+  `unverified` when the fix is plausibly there but cut off. The aggregator accepts either only
+  when git shows that other files changed since the review that raised the finding
+  (`other_files_changed`), the reviewer that raised it ran again this round with readable output
+  and didn't raise it, not even as an off-diff finding, and it is neither a Security nor a
+  `critical` finding. A `fixed` one is output in `fixed_elsewhere_findings` and listed as
+  **Fixed** "in another file" under **Since the last review**; an `unverified` one is listed
+  here. Otherwise the finding keeps blocking. When git can't compare the cited file
+  (`file_changed: null`), neither ever counts.
+
+  To give reply-check the evidence, `fetch-previous-round.sh` sends each changed
   finding's file diff (up to 16 KB), `diff_truncated`, the last commit that touched the file, a
   `git diff --stat` of the PR's other changed files and their diffs (test files first for a Test
-  Coverage finding, added files first otherwise), all within a 60 KB total budget.
+  Coverage finding, added files first otherwise), all within a 60 KB total budget. A finding
+  whose cited file didn't change gets the last two when other files changed. Reply-check runs
+  when there are replies or any file changed since a previous finding was raised.
 - **Notes on code this PR added.** This one is always on. An incremental round sees only the
   new commits, so a reviewer can report code that an earlier commit of the same PR added as
   off-diff. Such a finding is listed as a note instead of being filed as an issue. One on the
