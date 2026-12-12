@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
-use runkon_notify::{DedupStore, Event, Severity};
+use runkon_notify::{Event, Severity};
 
 use crate::config::NotificationConfig;
 
-use super::NotifyHooks;
 use crate::workflow::GateType;
 
 use super::catalog::GATE_WAITING;
@@ -59,7 +56,7 @@ pub fn gate_notification_text(
     }
 }
 
-/// Parameters for [`fire_gate_notification`].
+/// Parameters for `gate_event`.
 pub struct GateNotificationParams<'a> {
     pub step_id: &'a str,
     pub step_name: &'a str,
@@ -95,29 +92,6 @@ pub fn should_notify_gate(config: &NotificationConfig, gate_type: Option<&GateTy
         Some(GateType::QualityGate) => false,
         Some(GateType::Other(_)) => true,
     }
-}
-
-/// Fire a desktop notification for a workflow gate waiting for action.
-///
-/// Deduped on `(step_id, "gate_waiting")` via SQLite.
-pub fn fire_gate_notification(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    params: &GateNotificationParams<'_>,
-) {
-    let has_hooks = !notify_hooks.is_empty();
-    if !should_notify_gate(config, params.gate_type) && !has_hooks {
-        return;
-    }
-
-    let event = gate_event(params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.step_id, "gate_waiting");
 }
 
 /// Build the `gate.waiting` event for one gate. `run_id` holds the workflow step id.
@@ -197,12 +171,13 @@ pub fn grouped_gate_notification_text(
     (title, body)
 }
 
-/// Parameters for [`fire_grouped_gate_notification`].
+/// Parameters for `grouped_gate_event`.
 pub struct GroupedGateNotificationParams<'a> {
     pub run_id: &'a str,
     pub workflow_name: &'a str,
     pub target_label: Option<&'a str>,
     pub gate_types: Vec<Option<&'a GateType>>,
+    /// Gates this alert announces, which can be fewer than the run has waiting.
     pub count: usize,
 }
 
@@ -229,26 +204,4 @@ pub(crate) fn grouped_gate_event(params: &GroupedGateNotificationParams<'_>) -> 
         .into_iter()
         .collect(),
     }
-}
-
-/// Fire a single grouped desktop notification for multiple gates in the same run.
-///
-/// Deduped on `(run_id, "gates_grouped")` via SQLite.
-pub fn fire_grouped_gate_notification(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    params: &GroupedGateNotificationParams<'_>,
-) {
-    if !super::notification_sink_configured(config, notify_hooks) {
-        return;
-    }
-
-    let event = grouped_gate_event(params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.run_id, "gates_grouped");
 }
