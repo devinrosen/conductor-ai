@@ -1623,8 +1623,14 @@ fn session_hook_ignores_main_checkout_and_inactive_worktree() {
     conn.execute("UPDATE worktrees SET status = 'merged' WHERE id = 'w2'", [])
         .unwrap();
 
-    for cwd in ["/tmp/hook-repo", "/tmp/ws/merged-wt"] {
-        for name in ["SessionStart", "UserPromptSubmit"] {
+    // A SessionStart in the main checkout is recorded (#3763); other events
+    // there, and any event in an inactive worktree, are ignored.
+    for (cwd, name) in [
+        ("/tmp/hook-repo", "UserPromptSubmit"),
+        ("/tmp/ws/merged-wt", "SessionStart"),
+        ("/tmp/ws/merged-wt", "UserPromptSubmit"),
+    ] {
+        {
             let out = run_hook(
                 dir.path(),
                 "1",

@@ -1,5 +1,5 @@
-//! Launch, resume or focus a worktree's interactive Claude Code session in tmux
-//! (RFC 021 §5, #3158).
+//! Launch, resume or focus the interactive Claude Code session of a worktree, or of a repo's
+//! main checkout (#3763), in tmux (RFC 021 §5, #3158).
 //!
 //! [`open_session`] is the single entry point behind `conductor session open`, the
 //! `conductor_open_session` MCP tool and the TUI `C` key. Everything that touches tmux
@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::config::{conductor_dir, Config, RepoConfig};
 use crate::error::{ConductorError, Result};
-use crate::repo::RepoManager;
+use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::worktree::{Worktree, WorktreeManager};
 
@@ -86,8 +86,8 @@ fn resolve_template<'a>(repo: Option<&'a str>, global: Option<&'a str>) -> Optio
 #[derive(Debug, Clone)]
 pub struct OpenSessionRequest {
     pub repo_slug: String,
-    /// Worktree slug or branch name.
-    pub worktree_slug: String,
+    /// Worktree slug or branch name; `None` opens the repo's main checkout (`local_path`).
+    pub worktree_slug: Option<String>,
     /// Skip resuming the newest past session.
     pub new_session: bool,
     /// Explicit start prompt; overrides every generated one.
@@ -435,6 +435,15 @@ pub fn interactive_runs_for_worktree(
     interactive_rows_where(conn, "worktree_id = ?1", worktree_id)
 }
 
+/// Interactive runs in a repo's main checkout, most recent activity first. The session hook
+/// records them with the repo and no worktree.
+pub fn interactive_runs_for_main_checkout(
+    conn: &Connection,
+    repo_id: &str,
+) -> Result<Vec<InteractiveRunRow>> {
+    interactive_rows_where(conn, "repo_id = ?1 AND worktree_id IS NULL", repo_id)
+}
+
 /// Interactive runs holding Claude session `session_id`, most recent activity first.
 pub fn interactive_runs_for_session(
     conn: &Connection,
@@ -698,7 +707,7 @@ pub(crate) fn launch_env(config: &Config) -> Vec<(String, String)> {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Focus, resume or start the interactive session for a worktree.
+/// Focus, resume or start the interactive session for a worktree or a repo's main checkout.
 pub fn open_session(
     conn: &Connection,
     config: &Config,
@@ -727,19 +736,11 @@ fn open_session_with(
     settle: Duration,
 ) -> Result<OpenSessionOutcome> {
     let repo = RepoManager::new(conn, config).get_by_slug(&req.repo_slug)?;
-    let wt =
-        WorktreeManager::new(conn, config).get_by_slug_or_branch(&repo.id, &req.worktree_slug)?;
-    if !wt.is_active() {
-        return Err(ConductorError::InvalidInput(format!(
-            "worktree {} is not active; cannot open a session in it",
-            wt.slug
-        )));
-    }
-
-    let rows = interactive_runs_for_worktree(conn, &wt.id)?;
+    let target = resolve_target(conn, config, &repo, req.worktree_slug.as_deref())?;
+    let rows = &target.rows;
 
     // 1. Already live: focus rather than open a second session on the same transcript.
-    if let Some(live) = find_live(&rows, is_alive) {
+    if let Some(live) = find_live(rows, is_alive) {
         let Some(pane) = live.tmux_pane.as_deref().filter(|p| !p.is_empty()) else {
             return Ok(OpenSessionOutcome::LiveNoPane {
                 run_id: live.id.clone(),
@@ -765,54 +766,31 @@ fn open_session_with(
     }
 
     // 2./3. Resume the newest past session, or start fresh.
-    let ticket = match wt.ticket_id.as_deref() {
-        None => None,
-        Some(id) => match TicketSyncer::new(conn).get_by_id(id) {
-            Ok(t) => Some(t),
-            Err(ConductorError::TicketNotFound { .. }) => None,
-            Err(e) => return Err(e),
-        },
-    };
-    let repo_cfg = match RepoConfig::load(Path::new(&repo.local_path)) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                repo_path = %repo.local_path,
-                error = %e,
-                "could not load repo config; ignoring per-repo session settings"
-            );
-            RepoConfig::default()
-        }
-    };
     let resume_id = if req.new_session {
         None
     } else {
-        newest_session_id(&rows)
+        newest_session_id(rows)
     };
-    let opener = resolve_template(
-        repo_cfg.sessions.opener_template.as_deref(),
-        config.sessions.opener_template.as_deref(),
-    );
-    let resume_tpl = resolve_template(
-        repo_cfg.sessions.resume_template.as_deref(),
-        config.sessions.resume_template.as_deref(),
-    );
-    let prompt = start_prompt(
-        req.prompt.as_deref(),
-        resume_id.is_some(),
-        opener,
-        resume_tpl,
-        &PromptContext {
-            ticket: ticket.as_ref(),
-            worktree: &wt,
-            repo_default_branch: &repo.default_branch,
-        },
-    );
+    let (prompt, default_window) = match &target.worktree {
+        Some(wt) => worktree_prompt_and_window(
+            conn,
+            config,
+            &repo,
+            wt,
+            req.prompt.as_deref(),
+            resume_id.is_some(),
+        )?,
+        // Both templates describe a ticket or branch, so neither applies here.
+        None => (
+            normalize_prompt(req.prompt.as_deref()),
+            sanitize_window_name(&repo.slug),
+        ),
+    };
 
     let session = config.sessions.tmux_session.clone();
     let window = match req.window.as_deref().filter(|w| !w.is_empty()) {
         Some(w) => sanitize_window_name(w),
-        None => window_name(ticket.as_ref(), &repo.slug, &wt.slug),
+        None => default_window,
     };
 
     let launched = launch_window(
@@ -821,7 +799,7 @@ fn open_session_with(
         &LaunchSpec {
             session: &session,
             window: &window,
-            cwd: &wt.path,
+            cwd: &target.cwd,
             resume: resume_id.as_deref(),
             prompt: prompt.as_deref(),
         },
@@ -843,11 +821,102 @@ fn open_session_with(
         tmux_session: session,
         window,
         pane_id: launched.pane_id,
-        cwd: wt.path.clone(),
+        cwd: target.cwd,
         created_session: launched.created_session,
         prompt_used: prompt.is_some(),
         switched,
     })
+}
+
+/// Where [`open_session`] opens, and the interactive runs that belong there.
+struct OpenTarget {
+    cwd: String,
+    rows: Vec<InteractiveRunRow>,
+    /// `None` for the repo's main checkout.
+    worktree: Option<Worktree>,
+}
+
+/// The worktree named by `worktree_slug`, or the repo's main checkout when it is `None`.
+fn resolve_target(
+    conn: &Connection,
+    config: &Config,
+    repo: &Repo,
+    worktree_slug: Option<&str>,
+) -> Result<OpenTarget> {
+    let Some(slug) = worktree_slug else {
+        if !Path::new(&repo.local_path).is_dir() {
+            return Err(ConductorError::InvalidInput(format!(
+                "repo {}: its checkout {} does not exist or is not a directory; \
+                 cannot open a session there",
+                repo.slug, repo.local_path
+            )));
+        }
+        return Ok(OpenTarget {
+            cwd: repo.local_path.clone(),
+            rows: interactive_runs_for_main_checkout(conn, &repo.id)?,
+            worktree: None,
+        });
+    };
+    let wt = WorktreeManager::new(conn, config).get_by_slug_or_branch(&repo.id, slug)?;
+    if !wt.is_active() {
+        return Err(ConductorError::InvalidInput(format!(
+            "worktree {} is not active; cannot open a session in it",
+            wt.slug
+        )));
+    }
+    Ok(OpenTarget {
+        cwd: wt.path.clone(),
+        rows: interactive_runs_for_worktree(conn, &wt.id)?,
+        worktree: Some(wt),
+    })
+}
+
+/// The start prompt and the default window name for a session in `wt`.
+fn worktree_prompt_and_window(
+    conn: &Connection,
+    config: &Config,
+    repo: &Repo,
+    wt: &Worktree,
+    explicit_prompt: Option<&str>,
+    resuming: bool,
+) -> Result<(Option<String>, String)> {
+    let ticket = match wt.ticket_id.as_deref() {
+        None => None,
+        Some(id) => match TicketSyncer::new(conn).get_by_id(id) {
+            Ok(t) => Some(t),
+            Err(ConductorError::TicketNotFound { .. }) => None,
+            Err(e) => return Err(e),
+        },
+    };
+    let repo_cfg = match RepoConfig::load(Path::new(&repo.local_path)) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                repo_path = %repo.local_path,
+                error = %e,
+                "could not load repo config; ignoring per-repo session settings"
+            );
+            RepoConfig::default()
+        }
+    };
+    let prompt = start_prompt(
+        explicit_prompt,
+        resuming,
+        resolve_template(
+            repo_cfg.sessions.opener_template.as_deref(),
+            config.sessions.opener_template.as_deref(),
+        ),
+        resolve_template(
+            repo_cfg.sessions.resume_template.as_deref(),
+            config.sessions.resume_template.as_deref(),
+        ),
+        &PromptContext {
+            ticket: ticket.as_ref(),
+            worktree: wt,
+            repo_default_branch: &repo.default_branch,
+        },
+    );
+    Ok((prompt, window_name(ticket.as_ref(), &repo.slug, &wt.slug)))
 }
 
 /// What [`launch_window`] should start.
@@ -1108,7 +1177,7 @@ mod tests {
     fn req(new_session: bool) -> OpenSessionRequest {
         OpenSessionRequest {
             repo_slug: "myrepo".into(),
-            worktree_slug: "fix-1-thing".into(),
+            worktree_slug: Some("fix-1-thing".into()),
             new_session,
             prompt: None,
             window: None,
@@ -1624,5 +1693,216 @@ mod tests {
             ..FakeTmux::new()
         };
         assert_eq!(first_free_window(&taken, "s", "w", "w-2").unwrap(), "w-2");
+    }
+
+    // ── main checkout (#3763) ───────────────────────────────────────────────
+
+    /// `setup` with repo r1 at a real directory, whose path is returned by the guard.
+    fn setup_main() -> (tempfile::TempDir, Connection, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = create_test_conn();
+        insert_test_repo(&conn, "r1", "my.repo", dir.path().to_str().unwrap());
+        insert_test_worktree(&conn, "w1", "r1", "fix-1-thing", "/tmp/wt/fix-1-thing");
+        (dir, conn, Config::default())
+    }
+
+    fn main_req(new_session: bool) -> OpenSessionRequest {
+        OpenSessionRequest {
+            repo_slug: "my.repo".into(),
+            worktree_slug: None,
+            ..req(new_session)
+        }
+    }
+
+    fn seed_run(
+        conn: &Connection,
+        id: &str,
+        worktree_id: Option<&str>,
+        status: &str,
+        started_at: &str,
+    ) {
+        crate::test_helpers::insert_test_agent_run_with(
+            conn,
+            &crate::test_helpers::TestAgentRun {
+                id,
+                worktree_id,
+                session_id: Some(id),
+                status,
+                runtime: "interactive",
+                parent_run_id: None,
+                started_at,
+            },
+        );
+    }
+
+    fn set_pane(conn: &Connection, id: &str, pane: &str) {
+        conn.execute(
+            "UPDATE agent_runs SET tmux_pane = ?2 WHERE id = ?1",
+            [id, pane],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn main_checkout_starts_fresh_in_local_path_and_creates_the_tmux_session() {
+        let (dir, conn, config) = setup_main();
+        let tmux = FakeTmux::new();
+        let out = run(&conn, &config, &main_req(false), &tmux, false).unwrap();
+        assert!(tmux.called("new-session:my-repo"));
+        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.cwd.borrow(), dir.path().to_str().unwrap());
+        match out {
+            OpenSessionOutcome::Launched {
+                mode,
+                cwd,
+                created_session,
+                prompt_used,
+                ..
+            } => {
+                assert_eq!(mode, LaunchMode::New);
+                assert_eq!(cwd, dir.path().to_str().unwrap());
+                assert!(created_session);
+                assert!(!prompt_used);
+            }
+            o => panic!("unexpected {o:?}"),
+        }
+    }
+
+    #[test]
+    fn main_checkout_live_session_is_focused_or_reported() {
+        let (_dir, conn, config) = setup_main();
+        seed_run(&conn, "main", None, "idle", "2024-01-01T00:00:00Z");
+        let tmux = FakeTmux::new();
+        let out = run(&conn, &config, &main_req(false), &tmux, true).unwrap();
+        assert_eq!(
+            out,
+            OpenSessionOutcome::LiveNoPane {
+                run_id: "main".into()
+            }
+        );
+        assert!(tmux.calls.borrow().is_empty());
+
+        // With a pane it is focused, even with `--new`, as for a worktree.
+        set_pane(&conn, "main", "%3");
+        let tmux = FakeTmux {
+            session_exists: true,
+            pane_target: Some(("work".into(), "2".into())),
+            ..FakeTmux::new()
+        };
+        let mut r = main_req(true);
+        r.focus = FocusMode::Switch;
+        let out = run(&conn, &config, &r, &tmux, true).unwrap();
+        assert!(matches!(out, OpenSessionOutcome::Focused { .. }));
+        assert_eq!(*tmux.calls.borrow(), vec!["switch:%3"]);
+    }
+
+    #[test]
+    fn main_checkout_resumes_newest_without_a_template_and_new_starts_fresh() {
+        let (_dir, conn, mut config) = setup_main();
+        config.sessions.resume_template = Some("status of {{branch}}?".into());
+        config.sessions.opener_template = Some("work on {{key}}".into());
+        seed_run(&conn, "old", None, "completed", "2024-01-01T00:00:00Z");
+        seed_run(&conn, "new", None, "completed", "2024-02-01T00:00:00Z");
+        let tmux = FakeTmux {
+            session_exists: true,
+            ..FakeTmux::new()
+        };
+        run(&conn, &config, &main_req(false), &tmux, false).unwrap();
+        assert!(tmux.called("new-window:my-repo"));
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--resume", "new"]);
+        run(&conn, &config, &main_req(true), &tmux, false).unwrap();
+        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+    }
+
+    #[test]
+    fn main_checkout_honours_prompt_and_window() {
+        let (_dir, conn, config) = setup_main();
+        let tmux = FakeTmux {
+            session_exists: true,
+            ..FakeTmux::new()
+        };
+        let mut r = main_req(false);
+        r.prompt = Some(" triage \n".into());
+        r.window = Some("a b".into());
+        run(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-window:a-b"));
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "triage"]);
+    }
+
+    #[test]
+    fn main_checkout_and_worktree_sessions_are_never_mixed() {
+        // Live and past sessions of one side are invisible to the other.
+        let mut worktree_req = main_req(false);
+        worktree_req.worktree_slug = Some("fix-1-thing".into());
+        for (owner, other_req) in [(Some("w1"), main_req(false)), (None, worktree_req)] {
+            let (_dir, conn, config) = setup_main();
+            seed_run(&conn, "past", owner, "completed", "2024-01-01T00:00:00Z");
+            seed_run(&conn, "live", owner, "idle", "2024-02-01T00:00:00Z");
+            set_pane(&conn, "live", "%3");
+            let tmux = FakeTmux {
+                session_exists: true,
+                pane_target: Some(("work".into(), "2".into())),
+                ..FakeTmux::new()
+            };
+            let out = run(&conn, &config, &other_req, &tmux, true).unwrap();
+            assert!(
+                matches!(
+                    out,
+                    OpenSessionOutcome::Launched {
+                        mode: LaunchMode::New,
+                        ..
+                    }
+                ),
+                "{owner:?}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_checkout_ignores_other_repos_and_headless_runs() {
+        let (_dir, conn, _config) = setup_main();
+        insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        seed_run(&conn, "main", None, "idle", "2024-01-01T00:00:00Z");
+        crate::agent::AgentManager::new(&conn)
+            .create_repo_run("r1", "headless", None)
+            .unwrap();
+        let ids = |repo: &str| -> Vec<String> {
+            interactive_runs_for_main_checkout(&conn, repo)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(ids("r1"), vec!["main"]);
+        assert!(ids("r2").is_empty());
+    }
+
+    #[test]
+    fn main_checkout_with_missing_local_path_errors_before_tmux() {
+        // `setup` registers the repo at a path that doesn't exist.
+        let (conn, config) = setup();
+        // Even a live session doesn't hide the missing checkout.
+        seed_run(&conn, "main", None, "idle", "2024-01-01T00:00:00Z");
+        set_pane(&conn, "main", "%3");
+        let tmux = FakeTmux::new();
+        let mut r = req(false);
+        r.worktree_slug = None;
+        r.focus = FocusMode::Switch;
+        let err = run(&conn, &config, &r, &tmux, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("repo myrepo"), "{err}");
+        assert!(err.contains("/nonexistent/myrepo"), "{err}");
+        assert!(tmux.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn blank_worktree_slug_does_not_open_the_main_checkout() {
+        let (_dir, conn, config) = setup_main();
+        let tmux = FakeTmux::new();
+        let mut r = main_req(false);
+        r.worktree_slug = Some(String::new());
+        assert!(run(&conn, &config, &r, &tmux, false).is_err());
+        assert!(tmux.calls.borrow().is_empty());
     }
 }

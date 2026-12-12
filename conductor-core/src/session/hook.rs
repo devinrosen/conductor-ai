@@ -37,6 +37,10 @@ const SUMMARY_SESSION_RESUMED: &str = "Session resumed";
 /// Placeholder for the NOT NULL `agent_runs.prompt` column until the first prompt arrives.
 pub(crate) const PLACEHOLDER_PROMPT: &str = "(interactive session)";
 
+/// Why an unknown session's event is ignored when its `cwd` isn't one conductor tracks.
+const IGNORED_UNTRACKED_CWD: &str =
+    "not in an active worktree, and not a session starting in a repo's main checkout";
+
 const MAX_PROMPT_CHARS: usize = 500;
 const MAX_RESULT_CHARS: usize = 2000;
 const MAX_FEEDBACK_PROMPT_CHARS: usize = 200;
@@ -302,10 +306,20 @@ pub(crate) fn apply_in_tx(tx: &Connection, ev: &HookEvent, mode: ApplyMode) -> R
             let Some(cwd) = ev.cwd.as_deref() else {
                 return Ok(HookOutcome::Ignored("no cwd"));
             };
-            let Some((worktree_id, repo_id)) = resolve_worktree(tx, cwd)? else {
-                return Ok(HookOutcome::Ignored("not in an active worktree"));
-            };
-            insert_run(tx, ev, session_id, &worktree_id, &repo_id)?
+            if let Some((worktree_id, repo_id)) = resolve_worktree(tx, cwd)? {
+                insert_run(tx, ev, session_id, Some(&worktree_id), &repo_id)?
+            } else {
+                // Only SessionStart: a session started elsewhere that later does
+                // `cd <local_path>` must not become the main checkout's session.
+                let main_checkout = match kind {
+                    HookKind::SessionStart => resolve_main_checkout(tx, cwd)?,
+                    _ => None,
+                };
+                let Some(repo_id) = main_checkout else {
+                    return Ok(HookOutcome::Ignored(IGNORED_UNTRACKED_CWD));
+                };
+                insert_run(tx, ev, session_id, None, &repo_id)?
+            }
         }
     };
 
@@ -346,11 +360,37 @@ fn resolve_worktree(conn: &Connection, cwd: &str) -> Result<Option<(String, Stri
     Ok(std::fs::canonicalize(cwd).ok().and_then(|c| best(&c)))
 }
 
+/// The repo whose registered `local_path` is exactly `cwd` (#3763).
+///
+/// Equality, not containment: a worktree conductor doesn't track can be nested under the
+/// checkout (`.claude/worktrees/x`), and `claude --resume` only finds sessions started in the
+/// same directory. Retries with both sides canonicalized when no raw path matches. When two
+/// repos share a path, the oldest registration wins.
+fn resolve_main_checkout(conn: &Connection, cwd: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT id, local_path FROM repos ORDER BY created_at, id")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+
+    let cwd = Path::new(cwd);
+    if let Some((id, _)) = rows.iter().find(|(_, p)| Path::new(p) == cwd) {
+        return Ok(Some(id.clone()));
+    }
+    let Ok(cwd) = std::fs::canonicalize(cwd) else {
+        return Ok(None);
+    };
+    Ok(rows
+        .into_iter()
+        .find(|(_, p)| std::fs::canonicalize(p).is_ok_and(|p| p == cwd))
+        .map(|(id, _)| id))
+}
+
+/// Insert the session's row. `worktree_id` is `None` for a repo's main checkout.
 fn insert_run(
     conn: &Connection,
     ev: &HookEvent,
     session_id: &str,
-    worktree_id: &str,
+    worktree_id: Option<&str>,
     repo_id: &str,
 ) -> Result<String> {
     let id = new_id();
@@ -1180,7 +1220,7 @@ mod tests {
         e.cwd = Some("/tmp/ws/feat-test-other".into());
         assert_eq!(
             apply(&conn, &e),
-            HookOutcome::Ignored("not in an active worktree")
+            HookOutcome::Ignored(IGNORED_UNTRACKED_CWD)
         );
     }
 
@@ -1198,10 +1238,22 @@ mod tests {
             apply(&conn, &ev("SessionStart", json!({}), T0)),
             HookOutcome::Ignored(_)
         ));
-        // main checkout
+        // a subdirectory of the main checkout
         let mut e = ev("SessionStart", json!({}), T0);
-        e.cwd = Some("/tmp/main-checkout".into());
-        assert!(matches!(apply(&conn, &e), HookOutcome::Ignored(_)));
+        e.cwd = Some("/tmp/main-checkout/src".into());
+        assert_eq!(
+            apply(&conn, &e),
+            HookOutcome::Ignored(IGNORED_UNTRACKED_CWD)
+        );
+        // events other than SessionStart in the main checkout
+        for name in ["UserPromptSubmit", "PostToolUse", "Stop"] {
+            let mut e = ev(name, json!({}), T0);
+            e.cwd = Some("/tmp/main-checkout".into());
+            assert_eq!(
+                apply(&conn, &e),
+                HookOutcome::Ignored(IGNORED_UNTRACKED_CWD)
+            );
+        }
         // not attended
         let mut e = ev("SessionStart", json!({}), T0);
         e.cwd = Some("/tmp/ws/live".into());
@@ -1218,6 +1270,99 @@ mod tests {
             assert_eq!(apply(&conn, &e), HookOutcome::Ignored("unhandled event"));
         }
         assert_eq!(counts(&conn), before);
+    }
+
+    /// `ev` with another `cwd`.
+    fn ev_in(name: &str, cwd: &str, extra: Value, at: &str) -> HookEvent {
+        let mut e = ev(name, extra, at);
+        e.cwd = Some(cwd.into());
+        e
+    }
+
+    // `setup_db` registers repo r1 at /tmp/repo.
+    #[test]
+    fn main_checkout_session_is_recorded_without_a_worktree() {
+        let conn = setup_db();
+        apply(&conn, &ev_in("SessionStart", "/tmp/repo", json!({}), T0));
+        let id = run_col(&conn, "id");
+        assert_eq!(run_col(&conn, "worktree_id"), None);
+        assert_eq!(run_col(&conn, "repo_id").as_deref(), Some("r1"));
+        assert_eq!(run_col(&conn, "runtime").as_deref(), Some("interactive"));
+        assert_eq!(run_status(&conn), "idle");
+
+        // Later events find the row by session, even from inside a worktree.
+        apply(
+            &conn,
+            &ev_in(
+                "UserPromptSubmit",
+                "/tmp/ws/feat-test",
+                json!({"prompt": "triage"}),
+                T1,
+            ),
+        );
+        assert_eq!(run_status(&conn), "running");
+        assert_eq!(run_col(&conn, "worktree_id"), None);
+        apply(&conn, &ev_in("Stop", "/tmp/repo", json!({}), T1));
+        assert_eq!(run_status(&conn), "idle");
+        apply(&conn, &ev_in("SessionEnd", "/tmp/repo", json!({}), T2));
+        assert_eq!(run_status(&conn), "completed");
+        apply(
+            &conn,
+            &ev_in("SessionStart", "/tmp/repo", json!({"source": "resume"}), T2),
+        );
+        assert_eq!(run_status(&conn), "idle");
+        assert_eq!(run_col(&conn, "id"), id);
+        assert_eq!(counts(&conn).0, 1);
+    }
+
+    #[test]
+    fn worktrees_nested_under_the_main_checkout_are_not_the_main_checkout() {
+        let conn = setup_db();
+        let nested = "/tmp/repo/.claude/worktrees/x";
+        insert_test_worktree(&conn, "w2", "r1", "nested", nested);
+        apply(&conn, &ev_in("SessionStart", nested, json!({}), T0));
+        assert_eq!(run_col(&conn, "worktree_id").as_deref(), Some("w2"));
+
+        conn.execute("UPDATE worktrees SET status = 'merged' WHERE id = 'w2'", [])
+            .unwrap();
+        let mut e = ev_in("SessionStart", nested, json!({}), T1);
+        e.session_id = Some("s2".into());
+        assert_eq!(
+            apply(&conn, &e),
+            HookOutcome::Ignored(IGNORED_UNTRACKED_CWD)
+        );
+        assert_eq!(counts(&conn).0, 1);
+    }
+
+    #[test]
+    fn worktree_session_that_moves_to_the_main_checkout_keeps_its_worktree() {
+        let conn = setup_db();
+        start(&conn);
+        for name in ["UserPromptSubmit", "Stop", "SessionStart"] {
+            apply(&conn, &ev_in(name, "/tmp/repo", json!({}), T1));
+        }
+        assert_eq!(counts(&conn).0, 1);
+        assert_eq!(run_col(&conn, "worktree_id").as_deref(), Some("w1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn main_checkout_matches_through_a_symlink_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        for (stored, cwd) in [(&link, &real), (&real, &link)] {
+            let conn = setup_db();
+            insert_test_repo(&conn, "r2", "linked", stored.to_str().unwrap());
+            apply(
+                &conn,
+                &ev_in("SessionStart", cwd.to_str().unwrap(), json!({}), T0),
+            );
+            assert_eq!(run_col(&conn, "repo_id").as_deref(), Some("r2"));
+            assert_eq!(run_col(&conn, "worktree_id"), None);
+        }
     }
 
     #[test]

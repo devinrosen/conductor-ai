@@ -69,7 +69,7 @@ impl App {
                 let conn = conductor_core::db::open_database(&db_path)?;
                 let req = OpenSessionRequest {
                     repo_slug,
-                    worktree_slug: wt_slug,
+                    worktree_slug: Some(wt_slug),
                     new_session: false,
                     prompt: None,
                     window: None,

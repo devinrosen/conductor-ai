@@ -300,7 +300,8 @@ pub(super) fn tool_push_worktree(
     }
 }
 
-/// Open, resume or locate a worktree's interactive session. Never switches tmux focus.
+/// Open, resume or locate the interactive session of a worktree, or of the repo's main checkout
+/// when `slug` is absent. Never switches tmux focus.
 pub(super) fn tool_open_session(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
@@ -308,10 +309,17 @@ pub(super) fn tool_open_session(
     use conductor_core::session::launch::{open_session, FocusMode, OpenSessionRequest, RealTmux};
 
     let repo_slug = require_arg!(args, "repo");
-    let slug = require_arg!(args, "slug");
+    // A bad `slug` is an error, so it never silently opens the main checkout.
+    let worktree_slug = match args.get("slug") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return tool_err("slug must be a string; omit it to open the repo's main checkout")
+        }
+    };
     let req = OpenSessionRequest {
         repo_slug: repo_slug.to_string(),
-        worktree_slug: slug.to_string(),
+        worktree_slug,
         new_session: get_bool_arg(args, "new"),
         prompt: get_arg(args, "prompt").map(str::to_string),
         window: get_arg(args, "window").map(str::to_string),
@@ -634,8 +642,56 @@ mod tests {
         let (_f, conductor) = make_test_conductor();
         let result = tool_open_session(&conductor, &empty_args());
         assert_eq!(result.is_error, Some(true));
-        let result = tool_open_session(&conductor, &args_with("repo", "my-repo"));
-        assert_eq!(result.is_error, Some(true));
+        assert!(result_text(&result).contains("Missing required argument: repo"));
+    }
+
+    /// Registers `my-repo` at a path that doesn't exist, so no call reaches tmux.
+    fn register_repo_without_checkout(conductor: &Conductor) {
+        conductor
+            .conn
+            .execute(
+                "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+                 VALUES ('r1', 'my-repo', '/nonexistent/my-repo', 'https://example.com/r.git', \
+                 '/nonexistent/ws', '2024-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_open_session_without_slug_targets_the_main_checkout() {
+        let (_f, conductor) = make_test_conductor();
+        register_repo_without_checkout(&conductor);
+        let mut null_slug = args_with("repo", "my-repo");
+        null_slug.insert("slug".to_string(), Value::Null);
+        for args in [args_with("repo", "my-repo"), null_slug] {
+            let result = tool_open_session(&conductor, &args);
+            assert_eq!(result.is_error, Some(true));
+            let text = result_text(&result);
+            assert!(text.contains("repo my-repo"), "got: {text}");
+            assert!(text.contains("/nonexistent/my-repo"), "got: {text}");
+        }
+    }
+
+    #[test]
+    fn test_open_session_bad_slug_never_falls_back_to_the_main_checkout() {
+        let (_f, conductor) = make_test_conductor();
+        register_repo_without_checkout(&conductor);
+        for (slug, expected) in [
+            (Value::from(7), Some("slug must be a string")),
+            (Value::from(""), None),
+            (Value::from("ghost"), None),
+        ] {
+            let mut args = args_with("repo", "my-repo");
+            args.insert("slug".to_string(), slug.clone());
+            let result = tool_open_session(&conductor, &args);
+            assert_eq!(result.is_error, Some(true), "{slug}");
+            let text = result_text(&result);
+            assert!(!text.contains("/nonexistent/my-repo"), "{slug}: {text}");
+            if let Some(expected) = expected {
+                assert!(text.contains(expected), "{slug}: {text}");
+            }
+        }
     }
 
     #[test]

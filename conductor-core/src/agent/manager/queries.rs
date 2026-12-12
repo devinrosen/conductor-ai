@@ -11,7 +11,7 @@ use super::super::db::{
     AGENT_RUN_SELECT,
 };
 use super::super::status::AgentRunStatus;
-use super::super::types::AgentRun;
+use super::super::types::{AgentRun, INTERACTIVE_RUNTIME};
 use super::AgentManager;
 
 impl<'a> AgentManager<'a> {
@@ -150,13 +150,14 @@ impl<'a> AgentManager<'a> {
         Ok(runs)
     }
 
-    /// List repo-scoped agent runs (where `repo_id = ? AND worktree_id IS NULL`), newest first.
+    /// List a repo's headless repo-scoped agent runs (see [`is_repo_agent_run`]), newest first.
     pub fn list_repo_scoped(&self, repo_id: &str) -> Result<Vec<AgentRun>> {
         let mut runs = query_collect(
             self.conn,
             &format!(
-                "{AGENT_RUN_SELECT} WHERE repo_id = :repo_id AND worktree_id IS NULL \
-                 ORDER BY started_at DESC"
+                "{AGENT_RUN_SELECT} WHERE repo_id = :repo_id AND {repo_agent} \
+                 ORDER BY started_at DESC",
+                repo_agent = is_repo_agent_run("agent_runs")
             ),
             named_params! { ":repo_id": repo_id },
             row_to_agent_run,
@@ -165,12 +166,26 @@ impl<'a> AgentManager<'a> {
         Ok(runs)
     }
 
-    /// Returns the latest repo-scoped agent run for a repo, or `None`.
+    /// Delete a repo's main-checkout session rows (interactive, no worktree).
+    ///
+    /// `agent_runs.repo_id` has no cascade, so these rows would otherwise block deleting
+    /// the repo on the foreign key (#3763).
+    pub fn delete_main_checkout_runs(&self, repo_id: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM agent_runs WHERE repo_id = :repo_id \
+             AND worktree_id IS NULL AND runtime = :runtime",
+            named_params! { ":repo_id": repo_id, ":runtime": INTERACTIVE_RUNTIME },
+        )?)
+    }
+
+    /// Returns the latest headless repo-scoped agent run for a repo (see
+    /// [`is_repo_agent_run`]), or `None`.
     pub fn latest_repo_scoped(&self, repo_id: &str) -> Result<Option<AgentRun>> {
         let result = self.conn.query_row(
             &format!(
-                "{AGENT_RUN_SELECT} WHERE repo_id = :repo_id AND worktree_id IS NULL \
-                 ORDER BY started_at DESC LIMIT 1"
+                "{AGENT_RUN_SELECT} WHERE repo_id = :repo_id AND {repo_agent} \
+                 ORDER BY started_at DESC LIMIT 1",
+                repo_agent = is_repo_agent_run("agent_runs")
             ),
             named_params! { ":repo_id": repo_id },
             row_to_agent_run,
@@ -259,7 +274,7 @@ impl<'a> AgentManager<'a> {
     }
 
     /// Returns the latest repo-scoped agent run for each repo, keyed by repo_id.
-    /// Only includes runs where `worktree_id IS NULL` (repo-level agents).
+    /// Only includes headless repo-level agents (see [`is_repo_agent_run`]).
     pub fn latest_repo_scoped_runs_all(&self) -> Result<HashMap<String, AgentRun>> {
         let mut runs = query_collect(
             self.conn,
@@ -269,10 +284,12 @@ impl<'a> AgentManager<'a> {
                  INNER JOIN ( \
                      SELECT repo_id, MAX(started_at) AS max_started \
                      FROM agent_runs \
-                     WHERE worktree_id IS NULL AND repo_id IS NOT NULL \
+                     WHERE {inner} AND repo_id IS NOT NULL \
                      GROUP BY repo_id \
                  ) latest ON a.repo_id = latest.repo_id AND a.started_at = latest.max_started \
-                 WHERE a.worktree_id IS NULL"
+                 WHERE {outer}",
+                inner = is_repo_agent_run("agent_runs"),
+                outer = is_repo_agent_run("a")
             ),
             [],
             row_to_agent_run,
@@ -460,6 +477,13 @@ impl<'a> AgentManager<'a> {
     }
 }
 
+/// SQL condition selecting a repo's headless agent runs: no worktree, and not a developer's own
+/// session in the main checkout (#3763), which conductor must not show, stop or resume as the
+/// repo agent.
+pub(super) fn is_repo_agent_run(alias: &str) -> String {
+    format!("{alias}.worktree_id IS NULL AND {alias}.runtime <> '{INTERACTIVE_RUNTIME}'")
+}
+
 /// SQL predicate hiding the agent runs that drive a dry-run workflow run
 /// (`validate --dry-run` smokes and their children), matching how #3400 hides the
 /// workflow runs themselves. `alias` qualifies the agent run's `id` column.
@@ -480,6 +504,7 @@ mod tests {
     use super::super::setup_db;
     use super::super::AgentManager;
     use crate::agent::status::AgentRunStatus;
+    use crate::agent::INTERACTIVE_RUNTIME;
 
     #[test]
     fn test_log_path_for_run_default_path() {
@@ -1623,5 +1648,113 @@ mod tests {
             r2_only.id,
             "should return the only run for r2"
         );
+    }
+
+    #[test]
+    fn repo_scoped_queries_skip_interactive_main_checkout_runs() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let interactive = |id: &str, started_at: &str| {
+            crate::test_helpers::insert_test_agent_run_with(
+                &conn,
+                &crate::test_helpers::TestAgentRun {
+                    id,
+                    worktree_id: None,
+                    session_id: Some(id),
+                    status: "idle",
+                    runtime: INTERACTIVE_RUNTIME,
+                    parent_run_id: None,
+                    started_at,
+                },
+            );
+            mgr.create_event(id, "prompt", "mine", started_at, None)
+                .unwrap();
+        };
+
+        // Only an interactive run: the repo has no agent run.
+        interactive("int-1", "2098-01-01T00:00:00Z");
+        assert!(mgr.list_repo_scoped("r1").unwrap().is_empty());
+        assert!(mgr.latest_repo_scoped("r1").unwrap().is_none());
+        assert!(mgr.latest_repo_scoped_runs_all().unwrap().is_empty());
+        assert!(mgr.list_events_for_repo("r1").unwrap().is_empty());
+        assert!(mgr.list_all_repo_events_by_repo().unwrap().is_empty());
+
+        // A newer interactive run never hides the headless one.
+        let headless = mgr.create_repo_run("r1", "Analyse", None).unwrap();
+        mgr.create_event(
+            &headless.id,
+            "text",
+            "headless",
+            "2024-01-01T00:00:00Z",
+            None,
+        )
+        .unwrap();
+        interactive("int-2", "2099-01-01T00:00:00Z");
+        let runs = mgr.list_repo_scoped("r1").unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, headless.id);
+        assert_eq!(
+            mgr.latest_repo_scoped("r1").unwrap().unwrap().id,
+            headless.id
+        );
+        assert_eq!(
+            mgr.latest_repo_scoped_runs_all().unwrap()["r1"].id,
+            headless.id
+        );
+        let events = mgr.list_events_for_repo("r1").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].summary, "headless");
+        let by_repo = mgr.list_all_repo_events_by_repo().unwrap();
+        assert_eq!(by_repo["r1"].len(), 1);
+        assert_eq!(by_repo["r1"][0].summary, "headless");
+    }
+
+    #[test]
+    fn delete_main_checkout_runs_only_deletes_that_repos_interactive_main_runs() {
+        use crate::test_helpers::{insert_test_agent_run_with, TestAgentRun};
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+             VALUES ('r2', 'other-repo', '/tmp/other', 'https://github.com/test/other.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let mgr = AgentManager::new(&conn);
+        let seed = |id: &str, worktree_id: Option<&str>, runtime: &str| {
+            insert_test_agent_run_with(
+                &conn,
+                &TestAgentRun {
+                    id,
+                    worktree_id,
+                    session_id: None,
+                    status: "completed",
+                    runtime,
+                    parent_run_id: None,
+                    started_at: "2024-01-01T00:00:00Z",
+                },
+            );
+        };
+        seed("main-r1", None, INTERACTIVE_RUNTIME);
+        seed("wt-r1", Some("w1"), INTERACTIVE_RUNTIME);
+        seed("headless-r1", None, "claude");
+        // Repo r2's main-checkout session.
+        seed("main-r2", None, INTERACTIVE_RUNTIME);
+        conn.execute(
+            "UPDATE agent_runs SET repo_id = 'r2' WHERE id = 'main-r2'",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(mgr.delete_main_checkout_runs("r1").unwrap(), 1);
+
+        let mut ids: Vec<String> = conn
+            .prepare("SELECT id FROM agent_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["headless-r1", "main-r2", "wt-r1"]);
     }
 }
