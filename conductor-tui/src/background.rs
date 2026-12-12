@@ -40,11 +40,8 @@ pub fn spawn_db_poller(
         // On the first poll `seen` is empty, so every pre-existing terminal run would
         // look like a fresh transition. Skip notifications until the map is seeded.
         let mut initialized = false;
-        // Track IDs that have already been notified this session so we skip redundant
-        // INSERT OR IGNORE attempts on every subsequent tick.
-        let mut notified_feedback_ids: HashSet<String> = HashSet::new();
-        let mut notified_gate_ids: HashSet<String> = HashSet::new();
-        let mut notified_grouped_run_ids: HashSet<String> = HashSet::new();
+        // Fires `feedback.requested` and `gate.waiting`, and remembers which items it handled.
+        let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
         // `session.idle` queries the DB itself and remembers which idle periods it handled.
         let mut session_idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
         // Reads interactive session transcripts for cost/token metrics and denied
@@ -237,50 +234,16 @@ pub fn spawn_db_poller(
                             }
                         }
 
-                        // Fire feedback-requested notifications, skipping IDs already notified
-                        // this session to avoid a redundant INSERT OR IGNORE on every tick.
-                        let feedback_now = chrono::Utc::now();
-                        let feedback_max_age =
-                            chrono::Duration::seconds(conductor_core::notify::NOTIFY_MAX_AGE_SECS);
-                        let to_notify: Vec<_> = payload
-                            .pending_feedback_requests
-                            .iter()
-                            .filter(|req| {
-                                notified_feedback_ids.insert(req.id.clone())
-                                    && conductor_core::notify::is_recent(
-                                        &req.created_at,
-                                        feedback_now,
-                                        feedback_max_age,
-                                    )
-                            })
-                            .collect();
-                        if !to_notify.is_empty() {
-                            let run_ids: Vec<&str> =
-                                to_notify.iter().map(|r| r.run_id.as_str()).collect();
-                            let contexts = crate::notify::feedback_run_contexts(conn, &run_ids)
-                                .unwrap_or_else(|e| {
-                                    tracing::warn!("feedback run context lookup failed: {e}");
-                                    Default::default()
-                                });
-                            let empty = crate::notify::FeedbackRunContext::default();
-                            for req in to_notify {
-                                let ctx = contexts.get(&req.run_id).unwrap_or(&empty);
-                                crate::notify::fire_feedback_notification(
-                                    conn,
-                                    &config.notifications,
-                                    config.notify_hooks(),
-                                    dedup_store.clone(),
-                                    &crate::notify::FeedbackNotificationParams {
-                                        request_id: &req.id,
-                                        run_id: &req.run_id,
-                                        prompt_preview: &req.prompt,
-                                        repo_slug: &ctx.repo_slug,
-                                        branch: &ctx.branch,
-                                        worktree_slug: ctx.worktree_slug.as_deref(),
-                                    },
-                                );
-                            }
-                        }
+                        // Fire feedback.requested and gate.waiting for items that started
+                        // waiting; conductor-web's poller shares the claims.
+                        pending_notifier.poll(
+                            conn,
+                            &config.notifications,
+                            config.notify_hooks(),
+                            chrono::Utc::now(),
+                            &payload.pending_feedback_requests,
+                            &payload.waiting_gate_steps,
+                        );
 
                         // Fire session.idle for interactive sessions idle past the delay.
                         session_idle_notifier.poll(
@@ -290,94 +253,6 @@ pub fn spawn_db_poller(
                             dedup_store.clone(),
                             chrono::Utc::now(),
                         );
-
-                        // Fire gate-waiting notifications, grouping by workflow_run_id.
-                        // For runs with >1 waiting gate, fire a single grouped notification
-                        // instead of one per gate.
-                        {
-                            // Group un-notified steps by workflow_run_id
-                            type GateEntry = (
-                                conductor_core::workflow::WorkflowRunStep,
-                                String,
-                                Option<String>,
-                            );
-                            let mut by_run: HashMap<String, Vec<&GateEntry>> = HashMap::new();
-                            for entry in &payload.waiting_gate_steps {
-                                let (step, _, _) = entry;
-                                if !notified_gate_ids.contains(&step.id) {
-                                    by_run
-                                        .entry(step.workflow_run_id.clone())
-                                        .or_default()
-                                        .push(entry);
-                                }
-                            }
-
-                            for (run_id, steps) in &by_run {
-                                if steps.len() == 1 {
-                                    // Single gate: fire individual notification (no behavior change)
-                                    let (step, workflow_name, target_label) = steps[0];
-                                    notified_gate_ids.insert(step.id.clone());
-                                    let (rs, br) = conductor_core::notify::parse_target_label(
-                                        target_label.as_deref(),
-                                    );
-                                    let gate_type = step
-                                        .gate_type
-                                        .as_deref()
-                                        .map(conductor_core::workflow::GateType::from);
-                                    crate::notify::fire_gate_notification(
-                                        conn,
-                                        &config.notifications,
-                                        config.notify_hooks(),
-                                        dedup_store.clone(),
-                                        &crate::notify::GateNotificationParams {
-                                            step_id: &step.id,
-                                            step_name: &step.step_name,
-                                            workflow_name,
-                                            target_label: target_label.as_deref(),
-                                            gate_type: gate_type.as_ref(),
-                                            gate_prompt: step.gate_prompt.as_deref(),
-                                            repo_slug: rs,
-                                            branch: br,
-                                            ticket_url: None,
-                                        },
-                                    );
-                                } else if !notified_grouped_run_ids.contains(run_id) {
-                                    // Multiple gates: fire a single grouped notification
-                                    let (_, workflow_name, target_label) = steps[0];
-                                    let parsed_gates: Vec<
-                                        Option<conductor_core::workflow::GateType>,
-                                    > = steps
-                                        .iter()
-                                        .map(|(s, _, _)| {
-                                            s.gate_type
-                                                .as_deref()
-                                                .map(conductor_core::workflow::GateType::from)
-                                        })
-                                        .collect();
-                                    let gate_types: Vec<
-                                        Option<&conductor_core::workflow::GateType>,
-                                    > = parsed_gates.iter().map(|o| o.as_ref()).collect();
-                                    crate::notify::fire_grouped_gate_notification(
-                                        conn,
-                                        &config.notifications,
-                                        config.notify_hooks(),
-                                        dedup_store.clone(),
-                                        &crate::notify::GroupedGateNotificationParams {
-                                            run_id,
-                                            workflow_name,
-                                            target_label: target_label.as_deref(),
-                                            gate_types,
-                                            count: steps.len(),
-                                        },
-                                    );
-                                    notified_grouped_run_ids.insert(run_id.clone());
-                                    // Mark all individual step IDs to prevent re-processing
-                                    for (step, _, _) in steps {
-                                        notified_gate_ids.insert(step.id.clone());
-                                    }
-                                }
-                            }
-                        }
 
                         // Fire gate-pending-too-long notifications for any gate step that has
                         // been waiting past the configured threshold.
@@ -461,30 +336,6 @@ pub fn spawn_db_poller(
                                 );
                             }
                         }
-
-                        // Prune resolved feedback requests to prevent unbounded growth.
-                        notified_feedback_ids.retain(|id| {
-                            payload
-                                .pending_feedback_requests
-                                .iter()
-                                .any(|r| &r.id == id)
-                        });
-
-                        // Prune resolved gate steps to prevent unbounded growth.
-                        notified_gate_ids.retain(|id| {
-                            payload
-                                .waiting_gate_steps
-                                .iter()
-                                .any(|(step, _, _)| &step.id == id)
-                        });
-
-                        // Prune grouped run IDs when all gates for that run are resolved.
-                        notified_grouped_run_ids.retain(|run_id| {
-                            payload
-                                .waiting_gate_steps
-                                .iter()
-                                .any(|(step, _, _)| &step.workflow_run_id == run_id)
-                        });
                     }
                 }
                 if !tx.send(action) {

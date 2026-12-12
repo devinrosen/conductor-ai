@@ -626,56 +626,6 @@ fn gate_text_pr_approval_with_target_label() {
     assert_eq!(body, "release on main: PR needs review");
 }
 
-// --- fire_gate_notification: early-return guards ---
-
-#[test]
-fn fire_gate_notification_disabled_early_returns() {
-    let dummy = rusqlite::Connection::open_in_memory().unwrap();
-    let cfg = config(false, true, true);
-    // disabled + no hooks → early return; must not panic
-    fire_gate_notification(
-        &dummy,
-        &cfg,
-        NotifyHooks::none(),
-        Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
-        &GateNotificationParams {
-            step_id: "step-1",
-            step_name: "Deploy to prod",
-            workflow_name: "release",
-            target_label: None,
-            gate_type: None,
-            gate_prompt: None,
-            repo_slug: "",
-            branch: "",
-            ticket_url: None,
-        },
-    );
-}
-
-#[test]
-fn fire_gate_notification_suppressed_by_gate_type() {
-    let dummy = rusqlite::Connection::open_in_memory().unwrap();
-    let cfg = config(true, true, true);
-    // on_gate_ci is false by default → PrChecks must early-return; must not panic
-    fire_gate_notification(
-        &dummy,
-        &cfg,
-        NotifyHooks::none(),
-        Arc::new(SqliteDedupStore::new(std::path::PathBuf::new())),
-        &GateNotificationParams {
-            step_id: "step-ci-1",
-            step_name: "wait-for-ci",
-            workflow_name: "release",
-            target_label: None,
-            gate_type: Some(&GateType::PrChecks),
-            gate_prompt: None,
-            repo_slug: "",
-            branch: "",
-            ticket_url: None,
-        },
-    );
-}
-
 // --- should_notify_gate ---
 
 #[test]
@@ -1870,9 +1820,6 @@ mod repo_hooks_tests {
     fn only_a_trusted_repo_still_dispatches_and_dedups() {
         let toml = HOOK_TOML.replace("worktree.created", "gate.waiting");
         let fx = Fixture::new("rh-dedup", &toml);
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        open_test_db(tmp.path());
-        let store: Arc<dyn DedupStore> = Arc::new(SqliteDedupStore::new(tmp.path().to_path_buf()));
         let mut repos = HashMap::new();
         repos.insert(
             fx.slug.clone(),
@@ -1887,23 +1834,24 @@ mod repo_hooks_tests {
             global_default_branch: "main",
         };
         let cfg = config(false, true, true);
+        let gate = (
+            crate::workflow::WorkflowRunStep {
+                id: "step-rh".into(),
+                workflow_run_id: "run-rh".into(),
+                step_name: "gate".into(),
+                ..Default::default()
+            },
+            "wf".to_string(),
+            Some(format!("{}/main", fx.slug)),
+        );
         for _ in 0..2 {
-            fire_gate_notification(
+            PendingNotifier::new().poll(
                 &fx.conn,
                 &cfg,
                 hooks,
-                store.clone(),
-                &GateNotificationParams {
-                    step_id: "step-rh",
-                    step_name: "gate",
-                    workflow_name: "wf",
-                    target_label: None,
-                    gate_type: None,
-                    gate_prompt: None,
-                    repo_slug: &fx.slug,
-                    branch: "main",
-                    ticket_url: None,
-                },
+                chrono::Utc::now(),
+                &[],
+                std::slice::from_ref(&gate),
             );
         }
         // Hooks run on detached threads: wait for the one that should fire.

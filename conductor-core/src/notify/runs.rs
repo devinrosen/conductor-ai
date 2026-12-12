@@ -50,7 +50,7 @@ pub struct AgentRunNotificationArgs<'a> {
     pub ticket_url: Option<String>,
 }
 
-/// Parameters for [`fire_feedback_notification`].
+/// Parameters for `feedback_event`.
 pub struct FeedbackNotificationParams<'a> {
     /// `feedback_requests.id`; the dedup key and the `feedback_id` field.
     pub request_id: &'a str,
@@ -340,28 +340,6 @@ pub(crate) fn feedback_event(params: &FeedbackNotificationParams<'_>) -> Event {
         .into_iter()
         .collect(),
     }
-}
-
-/// Fire a notification for an agent feedback request.
-///
-/// Deduped on `(request_id, "feedback_requested")` via SQLite.
-pub fn fire_feedback_notification(
-    conn: &rusqlite::Connection,
-    config: &NotificationConfig,
-    notify_hooks: NotifyHooks<'_>,
-    dedup_store: Arc<dyn DedupStore>,
-    params: &FeedbackNotificationParams<'_>,
-) {
-    if !super::notification_sink_configured(config, notify_hooks) {
-        return;
-    }
-
-    let event = feedback_event(params);
-
-    notify_hooks
-        .runner_for(conn, &event)
-        .with_dedup_store(dedup_store)
-        .fire_with_dedup(&event, params.request_id, "feedback_requested");
 }
 
 /// Fire a notification for a standalone agent run that reached a terminal state.

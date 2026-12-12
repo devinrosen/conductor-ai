@@ -666,11 +666,14 @@ async fn main() -> Result<()> {
     });
 
     // Spawn a task that detects feedback requests and waiting gates written to the database
-    // by other processes and emits them on the EventBus (drives Web Push and SSE).
+    // by other processes, fires their hooks and emits them on the EventBus (drives Web Push
+    // and SSE).
     let db_event_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         let mut detector = conductor_web::db_events::DbEventDetector::default();
+        // Fires `feedback.requested` and `gate.waiting` through hooks; shares claims with the TUI.
+        let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
         // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
         let mut idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
         // Reads interactive session transcripts (cost/token metrics, denied permissions).
@@ -709,7 +712,14 @@ async fn main() -> Result<()> {
                     now,
                     &candidates,
                 );
-                let mut res = detector.poll(&conn, now);
+                let mut res = conductor_web::db_events::poll_pending(
+                    &mut detector,
+                    &mut pending_notifier,
+                    &conn,
+                    &cfg.notifications,
+                    cfg.notify_hooks(),
+                    now,
+                );
                 if idle_cfg.web_push {
                     res = res.and_then(|mut evs| {
                         evs.extend(detector.poll_session_idle_candidates(
@@ -720,12 +730,19 @@ async fn main() -> Result<()> {
                         Ok(evs)
                     });
                 }
-                (detector, idle_notifier, transcript_ingester, res)
+                (
+                    detector,
+                    pending_notifier,
+                    idle_notifier,
+                    transcript_ingester,
+                    res,
+                )
             })
             .await;
             match result {
-                Ok((d, n, t, res)) => {
+                Ok((d, p, n, t, res)) => {
                     detector = d;
+                    pending_notifier = p;
                     idle_notifier = n;
                     transcript_ingester = t;
                     match res {
@@ -741,6 +758,7 @@ async fn main() -> Result<()> {
                     // notification_log dedup prevents duplicates with a fresh detector.
                     tracing::warn!("db event detector panicked: {e}");
                     detector = conductor_web::db_events::DbEventDetector::default();
+                    pending_notifier = conductor_core::notify::PendingNotifier::new();
                     idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
                     transcript_ingester =
                         conductor_core::session::TranscriptIngester::with_tick_budget(

@@ -1,6 +1,6 @@
 # Notification Hooks — Architecture Reference
 
-> Source files: `conductor-core/src/notify/catalog.rs`, `conductor-core/src/notify/event.rs`, `conductor-core/src/notify/dedup.rs`, `conductor-core/src/notify/runs.rs`, `conductor-core/src/notify/anomalies.rs`, `conductor-core/src/notify/gates.rs`
+> Source files: `conductor-core/src/notify/catalog.rs`, `conductor-core/src/notify/event.rs`, `conductor-core/src/notify/dedup.rs`, `conductor-core/src/notify/runs.rs`, `conductor-core/src/notify/anomalies.rs`, `conductor-core/src/notify/gates.rs`, `conductor-core/src/notify/pending.rs`
 
 This document covers the full conductor notification system: every event type and what fires it, which binaries participate, the dispatch pipeline from event construction to hook execution, filter resolution logic, and the DB table involved.
 
@@ -61,7 +61,7 @@ A run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.fa
 
 ## Diagram 2 — Binary participation
 
-Which binaries fire which notification functions, all of which ultimately call `HookRunner::fire_with_dedup()` from `runkon-notify`.
+Which binaries fire which notification functions, which call `HookRunner::fire_with_dedup()` from `runkon-notify`. `PendingNotifier::poll()` is the exception: it claims each item in `notification_log` itself, then calls `HookRunner::fire()` for the ones it won, so one grouped alert can cover several claims.
 
 ```mermaid
 graph LR
@@ -71,8 +71,8 @@ graph LR
 
     FWN["fire_workflow_notification()"]
     FAN["fire_agent_run_notification()"]
-    FFN["fire_feedback_notification()"]
-    FGN["fire_gate_notification() /\nfire_grouped_gate_notification()"]
+    PNF["PendingNotifier::poll()\nfeedback.requested"]
+    PNG["PendingNotifier::poll()\ngate.waiting (single or grouped)"]
     FGPN["fire_gate_pending_too_long_notification()"]
     FCN["fire_cost_spike_notification()"]
     FDN["fire_duration_spike_notification()"]
@@ -82,8 +82,8 @@ graph LR
 
     TUI --> FWN
     TUI --> FAN
-    TUI --> FFN
-    TUI --> FGN
+    TUI --> PNF
+    TUI --> PNG
     TUI --> FGPN
     TUI --> FCN
     TUI --> FDN
@@ -91,6 +91,8 @@ graph LR
 
     WEB --> FWN
     WEB --> FAN
+    WEB --> PNF
+    WEB --> PNG
     WEB --> FGPN
     WEB --> FCN
     WEB --> FDN
@@ -267,6 +269,8 @@ erDiagram
 **Write sequence:**
 
 1. `notification_log` — written via `INSERT OR IGNORE` inside `SqliteDedupStore::try_claim`. Composite PK `(entity_id, event_type)` is the cross-process lock. If a row already exists for `(run_id, "workflow_run.completed")`, the second caller's insert returns 0 rows and `fire_with_dedup` skips hook execution entirely.
+2. `gate.waiting` claims `(step_id, "gate_waiting")` for every gate, whether it is announced alone or in a group. A poller claims all the new gates of a run in one transaction, commits, then fires one alert for the gates it won: the single form for one, the grouped form for more. A gate already announced is left out of a later group, so the TUI and conductor-web can see a run's gates at different moments without announcing one twice. `feedback.requested` claims `(request_id, "feedback_requested")`. If a claim fails, nothing fires for that item and the next poll retries it.
+3. Web Push and SSE claim their own `web_event.*` event types, so hooks and browser notifications never suppress each other.
 
 **Indexes** (migration `046_notifications.sql`):
 - `idx_notification_log` on `notification_log(entity_id, event_type)` — dedup lookup
@@ -445,11 +449,11 @@ A workflow gate is waiting for a person (approval, review, CI).
 | Variable | Always set | Description |
 |---|---|---|
 | `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | Workflow step ID for a single gate, workflow run ID for a grouped notification |
-| `RUNKON_NOTIFY_FIELD_STEP_NAME` | yes | Gate step name, or `<n> gates pending` for a grouped notification |
+| `RUNKON_NOTIFY_FIELD_STEP_NAME` | yes | Gate step name, or `<n> gates pending` for a grouped notification (`<n>` is `count`) |
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | no | Repository slug; single-gate notifications only |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | no | Branch name; single-gate notifications only |
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | no | Linked ticket URL, empty when none; single-gate notifications only |
-| `RUNKON_NOTIFY_FIELD_COUNT` | no | Number of gates pending in the run; grouped notifications only |
+| `RUNKON_NOTIFY_FIELD_COUNT` | no | Number of gates this notification announces; grouped notifications only |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
 #### `gate.pending_too_long`
@@ -619,7 +623,7 @@ Web Push sends `feedback.requested` and gate-waiting by default but not `session
 
 ---
 
-`feedback.requested` and `gate.waiting` hooks fire from the TUI poll loop whether or not `[notifications] enabled` is set. Feedback requests older than 24h when first observed are not announced.
+`feedback.requested` and `gate.waiting` hooks fire from the TUI and conductor-web poll loops, whether or not `[notifications] enabled` is set. Either one is enough; with both running, each item is announced once. Feedback requests older than 24h when first observed are not announced; a gate that is still waiting is announced at any age.
 
 ## HTTP hook payload
 

@@ -1151,8 +1151,8 @@ pub fn find_waiting_gate(
 
 /// List all gate steps currently in `waiting` status across all workflow runs.
 ///
-/// Returns `(step, workflow_name, target_label)` tuples. Used by the TUI background poller to
-/// fire cross-process gate-waiting notifications.
+/// Returns `(step, workflow_name, target_label)` tuples. Used by the TUI and
+/// conductor-web pollers to fire cross-process gate-waiting notifications.
 pub fn list_all_waiting_gate_steps(
     conn: &Connection,
 ) -> Result<Vec<(WorkflowRunStep, String, Option<String>)>> {

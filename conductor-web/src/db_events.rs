@@ -3,20 +3,23 @@
 //! Feedback requests and gate steps are written to SQLite by other processes (headless agents,
 //! MCP tools, the workflow engine, the session hook) and never reach the in-process
 //! [`EventBus`](crate::events::EventBus). The web server polls the database and emits the
-//! matching bus events, which drive Web Push and SSE.
+//! matching bus events, which drive Web Push and SSE. The same tick fires the
+//! `feedback.requested` and `gate.waiting` hooks, through the notifier the TUI also uses.
 //!
 //! Dedup is two-layered: an in-memory set avoids a DB write per pending item per tick, and
-//! `notification_log` (under `web_event.*` keys, distinct from the TUI hook keys) makes it
-//! survive restarts.
+//! `notification_log` (under `web_event.*` keys) makes it survive restarts. Hooks claim
+//! their own keys, shared with the TUI, so neither delivery suppresses the other.
 
 use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
-use conductor_core::agent::AgentManager;
+use conductor_core::agent::{AgentManager, FeedbackRequest};
+use conductor_core::config::NotificationConfig;
 use conductor_core::error::Result;
 use conductor_core::notify::{
     is_recent, load_idle_session_or_skip, preview, try_claim_notification, IdleCandidate,
-    IdleSession, IdleVisit, SeenIdlePeriods, NOTIFY_MAX_AGE_SECS,
+    IdleSession, IdleVisit, NotifyHooks, PendingNotifier, SeenIdlePeriods, WaitingGate,
+    NOTIFY_MAX_AGE_SECS,
 };
 use rusqlite::Connection;
 
@@ -72,18 +75,57 @@ fn collect_new<T>(
     seen.retain(|id| current.contains(id.as_str()));
 }
 
+/// Every pending feedback request and waiting gate.
+fn list_pending(conn: &Connection) -> Result<(Vec<FeedbackRequest>, Vec<WaitingGate>)> {
+    Ok((
+        AgentManager::new(conn).list_all_pending_feedback_requests()?,
+        conductor_core::workflow::list_all_waiting_gate_steps(conn)?,
+    ))
+}
+
+/// Run one tick for pending feedback requests and waiting gates: fire their hooks, and
+/// return the events the caller should emit on the bus.
+///
+/// Both work from one listing but claim separate keys, so an item the TUI already announced
+/// through hooks still gets its bus event.
+pub fn poll_pending(
+    detector: &mut DbEventDetector,
+    notifier: &mut PendingNotifier,
+    conn: &Connection,
+    config: &NotificationConfig,
+    hooks: NotifyHooks<'_>,
+    now: DateTime<Utc>,
+) -> Result<Vec<ConductorEvent>> {
+    let (feedback, gates) = list_pending(conn)?;
+    notifier.poll(conn, config, hooks, now, &feedback, &gates);
+    Ok(detector.poll_items(conn, now, &feedback, &gates))
+}
+
 impl DbEventDetector {
-    /// Run one poll tick and return the events the caller should emit on the bus.
+    /// List the pending items and return their new events. A test convenience over
+    /// [`Self::poll_items`]; the web loop calls [`poll_pending`], which also fires hooks.
+    #[cfg(test)]
     pub fn poll(&mut self, conn: &Connection, now: DateTime<Utc>) -> Result<Vec<ConductorEvent>> {
+        let (feedback, gates) = list_pending(conn)?;
+        Ok(self.poll_items(conn, now, &feedback, &gates))
+    }
+
+    /// Return the events to emit on the bus for the items not yet announced there.
+    fn poll_items(
+        &mut self,
+        conn: &Connection,
+        now: DateTime<Utc>,
+        feedback: &[FeedbackRequest],
+        gates: &[WaitingGate],
+    ) -> Vec<ConductorEvent> {
         let max_age = Duration::seconds(NOTIFY_MAX_AGE_SECS);
         let mut events = Vec::new();
 
         let mgr = AgentManager::new(conn);
-        let pending = mgr.list_all_pending_feedback_requests()?;
         collect_new(
             conn,
             &mut self.seen_feedback,
-            &pending,
+            feedback,
             WEB_FEEDBACK_EVENT_TYPE,
             now,
             max_age,
@@ -110,11 +152,10 @@ impl DbEventDetector {
             &mut events,
         );
 
-        let gates = conductor_core::workflow::list_all_waiting_gate_steps(conn)?;
         collect_new(
             conn,
             &mut self.seen_gates,
-            &gates,
+            gates,
             WEB_GATE_EVENT_TYPE,
             now,
             max_age,
@@ -127,7 +168,7 @@ impl DbEventDetector {
             &mut events,
         );
 
-        Ok(events)
+        events
     }
 
     /// Emit [`ConductorEvent::SessionIdle`] for interactive sessions idle at least
@@ -202,7 +243,10 @@ impl DbEventDetector {
 mod tests {
     use super::*;
     use crate::test_helpers::seeded_state_with_agent_run;
-    use conductor_core::notify::{due_idle_candidates, idle_candidates_for_tick};
+    use conductor_core::notify::{
+        due_idle_candidates, idle_candidates_for_tick, FEEDBACK_REQUESTED_EVENT_TYPE,
+        GATE_WAITING_EVENT_TYPE,
+    };
     use conductor_core::workflow::{GateType, WorkflowStepStatus};
 
     fn open() -> (tempfile::NamedTempFile, Connection) {
@@ -230,9 +274,13 @@ mod tests {
             None,
         )
         .unwrap();
+        let step_id = add_gate_step(conn, &run.id, "gate");
+        (run.id.clone(), step_id)
+    }
+
+    fn add_gate_step(conn: &Connection, run_id: &str, name: &str) -> String {
         let step_id =
-            conductor_core::workflow::insert_step(conn, &run.id, "gate", "gate", false, 0, 0)
-                .unwrap();
+            conductor_core::workflow::insert_step(conn, run_id, name, "gate", false, 0, 0).unwrap();
         conductor_core::workflow::set_step_gate_info(
             conn,
             &step_id,
@@ -252,7 +300,7 @@ mod tests {
             None,
         )
         .unwrap();
-        (run.id.clone(), step_id)
+        step_id
     }
 
     #[test]
@@ -334,6 +382,132 @@ mod tests {
         assert!(try_claim_notification(&conn, &id, "feedback_requested").unwrap());
         let mut d = DbEventDetector::default();
         assert_eq!(d.poll(&conn, Utc::now()).unwrap().len(), 1);
+    }
+
+    /// A config whose only hook appends `<kind>|<step name>` to `out` for each event.
+    fn cfg_with_hook(out: &std::path::Path) -> conductor_core::config::Config {
+        let mut cfg = conductor_core::config::Config::default();
+        cfg.notify.hooks.push(conductor_core::config::HookConfig {
+            on: "gate.waiting,feedback.requested".into(),
+            run: Some(format!(
+                "echo \"$RUNKON_NOTIFY_KIND|$RUNKON_NOTIFY_FIELD_STEP_NAME\" >> '{}'",
+                out.display()
+            )),
+            ..Default::default()
+        });
+        cfg
+    }
+
+    /// One tick of the web loop with fresh state, as after a start.
+    fn tick(conn: &Connection, cfg: &conductor_core::config::Config) -> Vec<ConductorEvent> {
+        poll_pending(
+            &mut DbEventDetector::default(),
+            &mut PendingNotifier::new(),
+            conn,
+            &cfg.notifications,
+            cfg.notify_hooks(),
+            Utc::now(),
+        )
+        .unwrap()
+    }
+
+    /// The step ids and feedback ids the events announce, sorted.
+    fn event_ids(events: &[ConductorEvent]) -> Vec<String> {
+        let mut ids: Vec<String> = events
+            .iter()
+            .map(|e| match e {
+                ConductorEvent::FeedbackRequested { feedback_id, .. } => feedback_id.clone(),
+                ConductorEvent::WorkflowGateWaiting { step_id, .. } => step_id.clone(),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The lines the hook wrote, sorted. Hooks run on detached threads, so this waits for
+    /// `expected` lines, then a little longer to catch any extra one.
+    fn hook_lines(out: &std::path::Path, expected: usize) -> Vec<String> {
+        let read = || -> Vec<String> {
+            std::fs::read_to_string(out)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while read().len() < expected && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut lines = read();
+        lines.sort();
+        lines
+    }
+
+    #[test]
+    fn tick_fires_hooks_and_returns_an_event_per_item() {
+        let (_tmp, conn) = open();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fired");
+        let cfg = cfg_with_hook(&out);
+        let feedback = add_feedback(&conn);
+        let (_, single) = add_gate(&conn);
+        let (run_id, first) = add_gate(&conn);
+        let second = add_gate_step(&conn, &run_id, "gate-2");
+
+        let mut expected = vec![feedback, single, first, second];
+        expected.sort();
+        assert_eq!(event_ids(&tick(&conn, &cfg)), expected);
+        let lines = [
+            "feedback.requested|",
+            "gate.waiting|2 gates pending",
+            "gate.waiting|gate",
+        ];
+        assert_eq!(hook_lines(&out, 3), lines);
+
+        // A restarted server announces nothing again.
+        assert!(tick(&conn, &cfg).is_empty());
+        assert_eq!(hook_lines(&out, 3), lines);
+    }
+
+    #[test]
+    fn items_the_tui_announced_still_get_events_but_no_hook() {
+        let (_tmp, conn) = open();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fired");
+        let cfg = cfg_with_hook(&out);
+        let feedback = add_feedback(&conn);
+        let (_, gate) = add_gate(&conn);
+        assert!(try_claim_notification(&conn, &feedback, FEEDBACK_REQUESTED_EVENT_TYPE).unwrap());
+        assert!(try_claim_notification(&conn, &gate, GATE_WAITING_EVENT_TYPE).unwrap());
+
+        let mut expected = vec![feedback, gate];
+        expected.sort();
+        assert_eq!(event_ids(&tick(&conn, &cfg)), expected);
+        assert!(hook_lines(&out, 0).is_empty());
+    }
+
+    #[test]
+    fn hooks_fire_for_items_the_web_already_announced() {
+        let (_tmp, conn) = open();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fired");
+        let feedback = add_feedback(&conn);
+        assert!(try_claim_notification(&conn, &feedback, WEB_FEEDBACK_EVENT_TYPE).unwrap());
+        assert!(tick(&conn, &cfg_with_hook(&out)).is_empty());
+        assert_eq!(hook_lines(&out, 1), ["feedback.requested|"]);
+    }
+
+    #[test]
+    fn events_do_not_need_a_hook() {
+        let (_tmp, conn) = open();
+        let feedback = add_feedback(&conn);
+        let (_, gate) = add_gate(&conn);
+        let mut expected = vec![feedback, gate];
+        expected.sort();
+        let cfg = conductor_core::config::Config::default();
+        assert_eq!(event_ids(&tick(&conn, &cfg)), expected);
     }
 
     const IDLE_AT: &str = "2026-11-02T10:00:00+00:00";
