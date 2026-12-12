@@ -1739,8 +1739,11 @@ mod tests {
         seed("headless-r1", None, "claude");
         // Repo r2's main-checkout session.
         seed("main-r2", None, INTERACTIVE_RUNTIME);
-        conn.execute("UPDATE agent_runs SET repo_id = 'r2' WHERE id = 'main-r2'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_runs SET repo_id = 'r2' WHERE id = 'main-r2'",
+            [],
+        )
+        .unwrap();
 
         assert_eq!(mgr.delete_main_checkout_runs("r1").unwrap(), 1);
 
