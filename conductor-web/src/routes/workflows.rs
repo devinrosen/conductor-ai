@@ -1192,11 +1192,12 @@ pub async fn list_all_workflow_runs_handler(
         .collect();
 
     // Batch-fetch each workflow's history
-    let histories: HashMap<&str, WorkflowHistory> = active_workflow_names
+    // (owned keys: `runs` is consumed while the histories are still in use)
+    let histories: HashMap<String, WorkflowHistory> = active_workflow_names
         .into_iter()
         .filter_map(
             |name| match conductor_core::workflow::load_workflow_history(&db, name) {
-                Ok(history) => Some((name, history)),
+                Ok(history) => Some((name.to_owned(), history)),
                 Err(e) => {
                     tracing::warn!(workflow = %name, "load_workflow_history failed: {e}");
                     None
