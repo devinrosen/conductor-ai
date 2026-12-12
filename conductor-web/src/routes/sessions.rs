@@ -10,8 +10,7 @@ use conductor_core::config::Config;
 use conductor_core::error::{ConductorError, Result as CoreResult};
 use conductor_core::repo::RepoManager;
 use conductor_core::session::launch::{
-    claude_dir, find_live, interactive_run, interactive_runs_for_main_checkout,
-    interactive_runs_for_worktree, open_session, FocusMode, LaunchMode, OpenSessionOutcome,
+    claude_dir, open_session, resolve_target, FocusMode, LaunchMode, OpenSessionOutcome,
     OpenSessionRequest, RealTmux, Tmux,
 };
 use conductor_core::session::remote_link::SessionHandle;
@@ -190,31 +189,23 @@ fn open_and_link(
         .as_deref()
         .map(|id| WorktreeManager::new(conn, config).get_by_id_for_repo(id, &repo.id))
         .transpose()?;
-    if let Some(wt) = worktree.as_ref().filter(|wt| !wt.is_active()) {
-        return Err(ConductorError::InvalidInput(format!(
-            "worktree {} is not active; cannot open a session in it",
-            wt.slug
-        )));
-    }
+    let target = resolve_target(conn, &repo, worktree)?;
 
-    let target = (repo.id.clone(), worktree.as_ref().map(|wt| wt.id.clone()));
-    if let Some(session) = opened.get(&target) {
+    let key = (
+        repo.id.clone(),
+        target.worktree.as_ref().map(|wt| wt.id.clone()),
+    );
+    if let Some(session) = opened.get(&key) {
         if session.handle.is_live() {
-            let rows = match &worktree {
-                Some(wt) => interactive_runs_for_worktree(conn, &wt.id)?,
-                None => interactive_runs_for_main_checkout(conn, &repo.id)?,
-            };
-            let pid = i64::from(session.handle.pid());
-            let run = find_live(&rows, &|r| r.subprocess_pid == Some(pid));
             return Ok(OpenRepoSessionResponse {
                 state: OpenedSessionState::Live,
                 handle: Some(session.handle.to_string()),
                 remote_control_url: link(config, &session.handle),
-                run_id: run.map(|r| r.id.clone()),
+                run_id: target.live_run_of(&session.handle).map(|r| r.id.clone()),
                 attach_command: Some(session.attach_command.clone()),
             });
         }
-        opened.remove(&target);
+        opened.remove(&key);
     }
 
     let outcome = open_session(
@@ -222,7 +213,7 @@ fn open_and_link(
         config,
         &OpenSessionRequest {
             repo_slug: repo.slug,
-            worktree_slug: worktree.map(|wt| wt.slug),
+            worktree_slug: target.worktree.map(|wt| wt.slug),
             new_session: req.new_session,
             prompt: req.prompt.clone(),
             window: req.window.clone(),
@@ -231,33 +222,20 @@ fn open_and_link(
         tmux,
     )?;
 
+    let handle = outcome.session_handle(conn, tmux)?;
     let attach_command = outcome.attach_command().map(str::to_string);
-    let (state, handle, run_id) = match outcome {
+    let (state, run_id) = match outcome {
         OpenSessionOutcome::Focused { run_id, .. } | OpenSessionOutcome::LiveNoPane { run_id } => {
-            let pid = interactive_run(conn, &run_id)?
-                .and_then(|r| r.subprocess_pid)
-                .and_then(|p| u32::try_from(p).ok());
-            (
-                OpenedSessionState::Live,
-                pid.map(SessionHandle::for_pid),
-                Some(run_id),
-            )
+            (OpenedSessionState::Live, Some(run_id))
         }
         OpenSessionOutcome::Launched {
             mode,
-            pane_id,
             attach_command,
             ..
         } => {
-            // The session is running by now, so failing to find its pid is not an error.
-            let pid = tmux.pane_pid(&pane_id).unwrap_or_else(|e| {
-                tracing::warn!(pane = %pane_id, error = %e, "could not read the session's pid");
-                None
-            });
-            let handle = pid.map(SessionHandle::for_pid);
             if let Some(handle) = handle {
                 opened.insert(
-                    target,
+                    key,
                     OpenedSession {
                         handle,
                         attach_command,
@@ -268,7 +246,7 @@ fn open_and_link(
                 LaunchMode::New => OpenedSessionState::Started,
                 LaunchMode::Resume { .. } => OpenedSessionState::Resumed,
             };
-            (state, handle, None)
+            (state, None)
         }
     };
     Ok(OpenRepoSessionResponse {

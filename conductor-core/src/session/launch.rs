@@ -16,6 +16,7 @@ use serde::Serialize;
 use crate::config::{conductor_dir, Config, RepoConfig};
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
+use crate::session::remote_link::SessionHandle;
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::worktree::{Worktree, WorktreeManager};
 
@@ -199,6 +200,27 @@ impl OpenSessionOutcome {
             Self::Focused { switched, .. } | Self::Launched { switched, .. } => *switched,
             Self::LiveNoPane { .. } => false,
         }
+    }
+
+    /// The handle of the process this outcome is about, or `None` when it is unknown. A
+    /// launched session is running by now, so failing to read its pane's pid is not an error.
+    pub fn session_handle(
+        &self,
+        conn: &Connection,
+        tmux: &dyn Tmux,
+    ) -> Result<Option<SessionHandle>> {
+        let pid = match self {
+            Self::Focused { run_id, .. } | Self::LiveNoPane { run_id } => {
+                interactive_run(conn, run_id)?
+                    .and_then(|r| r.subprocess_pid)
+                    .and_then(|p| u32::try_from(p).ok())
+            }
+            Self::Launched { pane_id, .. } => tmux.pane_pid(pane_id).unwrap_or_else(|e| {
+                tracing::warn!(pane = %pane_id, error = %e, "could not read the session's pid");
+                None
+            }),
+        };
+        Ok(pid.map(SessionHandle::for_pid))
     }
 }
 
@@ -454,7 +476,7 @@ pub fn interactive_runs_for_session(
 }
 
 /// The interactive run `run_id`, or `None` when there is no such row.
-pub fn interactive_run(conn: &Connection, run_id: &str) -> Result<Option<InteractiveRunRow>> {
+fn interactive_run(conn: &Connection, run_id: &str) -> Result<Option<InteractiveRunRow>> {
     Ok(interactive_rows_where(conn, "id = ?1", run_id)?
         .into_iter()
         .next())
@@ -746,7 +768,12 @@ fn open_session_with(
     settle: Duration,
 ) -> Result<OpenSessionOutcome> {
     let repo = RepoManager::new(conn, config).get_by_slug(&req.repo_slug)?;
-    let target = resolve_target(conn, config, &repo, req.worktree_slug.as_deref())?;
+    let worktree = req
+        .worktree_slug
+        .as_deref()
+        .map(|slug| WorktreeManager::new(conn, config).get_by_slug_or_branch(&repo.id, slug))
+        .transpose()?;
+    let target = resolve_target(conn, &repo, worktree)?;
     let rows = &target.rows;
 
     // 1. Already live: focus rather than open a second session on the same transcript.
@@ -839,21 +866,30 @@ fn open_session_with(
 }
 
 /// Where [`open_session`] opens, and the interactive runs that belong there.
-struct OpenTarget {
+pub struct OpenTarget {
     cwd: String,
     rows: Vec<InteractiveRunRow>,
     /// `None` for the repo's main checkout.
-    worktree: Option<Worktree>,
+    pub worktree: Option<Worktree>,
 }
 
-/// The worktree named by `worktree_slug`, or the repo's main checkout when it is `None`.
-fn resolve_target(
+impl OpenTarget {
+    /// The live run of this target whose process is `handle`'s, once the session hook has
+    /// recorded it.
+    pub fn live_run_of(&self, handle: &SessionHandle) -> Option<&InteractiveRunRow> {
+        let pid = i64::from(handle.pid());
+        find_live(&self.rows, &|r| r.subprocess_pid == Some(pid))
+    }
+}
+
+/// The target in `repo`: `worktree`, which must be one of its worktrees and active, or the
+/// main checkout when it is `None`.
+pub fn resolve_target(
     conn: &Connection,
-    config: &Config,
     repo: &Repo,
-    worktree_slug: Option<&str>,
+    worktree: Option<Worktree>,
 ) -> Result<OpenTarget> {
-    let Some(slug) = worktree_slug else {
+    let Some(wt) = worktree else {
         if !Path::new(&repo.local_path).is_dir() {
             return Err(ConductorError::InvalidInput(format!(
                 "repo {}: its checkout {} does not exist or is not a directory; \
@@ -867,7 +903,6 @@ fn resolve_target(
             worktree: None,
         });
     };
-    let wt = WorktreeManager::new(conn, config).get_by_slug_or_branch(&repo.id, slug)?;
     if !wt.is_active() {
         return Err(ConductorError::InvalidInput(format!(
             "worktree {} is not active; cannot open a session in it",
@@ -1464,6 +1499,29 @@ mod tests {
         let out = run(&conn, &config, &req(false), &tmux, true).unwrap();
         assert!(matches!(out, OpenSessionOutcome::LiveNoPane { .. }));
         assert!(tmux.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn session_handle_is_the_pane_pid_or_the_live_runs_pid() {
+        let (conn, config) = setup();
+        let tmux = FakeTmux::new();
+        let launched = run(&conn, &config, &req(false), &tmux, false).unwrap();
+        let handle = launched.session_handle(&conn, &tmux).unwrap().unwrap();
+        assert_eq!(handle.pid(), super::test_support::FAKE_PANE_PID);
+
+        add_run(&conn, "a", "s1", "running", "2024-01-01T00:00:00Z", None);
+        let live = run(&conn, &config, &req(false), &tmux, true).unwrap();
+        let handle = live.session_handle(&conn, &tmux).unwrap().unwrap();
+        assert_eq!(handle.pid(), 4242);
+
+        let repo = RepoManager::new(&conn, &config).get_by_id("r1").unwrap();
+        let wt = WorktreeManager::new(&conn, &config)
+            .get_by_id_for_repo("w1", "r1")
+            .unwrap();
+        let target = resolve_target(&conn, &repo, Some(wt)).unwrap();
+        assert_eq!(target.live_run_of(&handle).unwrap().id, "a");
+        let other = SessionHandle::for_pid(super::test_support::FAKE_PANE_PID);
+        assert!(target.live_run_of(&other).is_none());
     }
 
     #[test]
