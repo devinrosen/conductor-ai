@@ -19,7 +19,9 @@
 # wait-for-pr-checks has already waited before them. A dry run doesn't poll.
 #
 # Checks, in order: an open non-draft PR; not a release/* -> default branch PR; the
-# repo's verify recipe exists; the local HEAD is the PR head; the latest trusted,
+# repo's verify recipe exists on the branch, or the base gained it after the branch forked,
+# in which case the base merge below brings it in (a dry run refuses, #3780); the local
+# HEAD is the PR head; the latest trusted,
 # non-dismissed conductor review is on the head and All Clear (a withheld approval
 # needs a person's APPROVE, confirm, or sign_off); required checks pass; no conflicts; the
 # branch contains its base (otherwise the base is merged in and pushed; the new head is
@@ -179,7 +181,28 @@ esac
 
 # 3. The repo's recipe.
 RECIPE_PATH="${RECIPE_PATH:-.conductor/verify-recipe.md}"
-[ -f "${RECIPE_PATH}" ] || fail "no ${RECIPE_PATH}; add one (see docs/workflow/verify-and-merge.md)"
+has_recipe() { git cat-file -e "$1:${RECIPE_PATH}" 2>/dev/null; } # has_recipe COMMIT
+# base_adds_recipe: true when origin/BASE gained the recipe after the branch forked, so the
+# base merge in step 7 brings it in. When the merge base already has it, the branch deleted
+# it and a merge would keep the deletion.
+base_adds_recipe() {
+  local fork
+  has_recipe "origin/${BASE_BRANCH}" || return 1
+  ! has_recipe HEAD || return 1
+  fork=$(git merge-base HEAD "origin/${BASE_BRANCH}" 2>/dev/null) || return 1
+  [ -n "${fork}" ] || return 1
+  ! has_recipe "${fork}"
+}
+if [ ! -f "${RECIPE_PATH}" ]; then
+  # A PR older than the recipe gets it from its base (#3780).
+  FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
+    || fail "could not fetch origin/${BASE_BRANCH} to look for ${RECIPE_PATH}: ${FETCH_ERR}"
+  base_adds_recipe || fail "no ${RECIPE_PATH}; add one (see docs/workflow/verify-and-merge.md)"
+  if is_true "${DRY_RUN}"; then
+    refuse "origin/${BASE_BRANCH} has ${RECIPE_PATH} but the branch doesn't; update the branch first (dry run: not merging it in)"
+  fi
+  echo "Note: no ${RECIPE_PATH} on the branch; merging origin/${BASE_BRANCH} brings it in." >&2
+fi
 
 # 4. The conductor review on the head.
 LOCAL_HEAD=$(git rev-parse HEAD)
