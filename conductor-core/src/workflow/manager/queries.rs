@@ -16,6 +16,7 @@ use crate::workflow::constants::{
     REGRESSION_FAILURE_RATE_THRESHOLD_PP, RUN_COLUMNS, STEP_COLUMNS_WITH_PREFIX,
     TERMINAL_RUN_STATUSES_SQL,
 };
+use crate::workflow::estimation::{CompletedRunTimeline, TimelineStep};
 use crate::workflow::helpers::gate_step_sql;
 use rusqlite::Connection;
 
@@ -1496,29 +1497,100 @@ pub fn is_workflow_cancelled(conn: &Connection, run_id: &str) -> Result<bool> {
     Ok(status.as_deref() == Some("cancelled"))
 }
 
-/// Return `total_duration_ms` values for the most recent completed runs of
+/// Return the start-to-end times in milliseconds of the most recent completed runs of
 /// the given workflow name. Returns up to `limit` durations, newest first.
+///
+/// Computed from `started_at`/`ended_at`, because production runs never get a
+/// `total_duration_ms`. Dry runs are excluded.
 pub fn get_completed_run_durations(
     conn: &Connection,
     workflow_name: &str,
     limit: usize,
 ) -> Result<Vec<i64>> {
-    let sql = "SELECT total_duration_ms FROM workflow_runs \
-                   WHERE workflow_name = :workflow_name \
-                     AND status = 'completed' \
-                     AND total_duration_ms IS NOT NULL \
-                   ORDER BY ended_at DESC \
-                   LIMIT :limit";
-    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(recent_completed_runs(conn, workflow_name, limit)?
+        .into_iter()
+        .map(|(_, duration_ms)| duration_ms)
+        .collect())
+}
+
+/// The newest completed runs of a workflow as `(run_id, duration_ms)`, without dry runs and
+/// runs whose timestamps don't give a positive duration.
+fn recent_completed_runs(
+    conn: &Connection,
+    workflow_name: &str,
+    limit: usize,
+) -> Result<Vec<(String, i64)>> {
+    let sql = format!(
+        "SELECT id, \
+                CAST(ROUND((julianday(ended_at) - julianday(started_at)) * 86400000) AS INTEGER) AS duration_ms \
+         FROM workflow_runs \
+         WHERE workflow_name = :workflow_name \
+           AND status = 'completed' \
+           AND {NOT_DRY_RUN} \
+           AND julianday(ended_at) > julianday(started_at) \
+         ORDER BY ended_at DESC \
+         LIMIT :limit"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         named_params! { ":workflow_name": workflow_name, ":limit": limit as i64 },
-        |row| row.get("total_duration_ms"),
+        |row| Ok((row.get("id")?, row.get("duration_ms")?)),
     )?;
-    let mut durations = Vec::new();
-    for row in rows {
-        durations.push(row?);
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Return when each completed step ran in the most recent completed runs of a workflow,
+/// newest run first, with steps ordered by start. Dry runs are excluded.
+///
+/// Offsets are milliseconds since the run's `started_at`.
+pub fn get_completed_run_timelines(
+    conn: &Connection,
+    workflow_name: &str,
+    limit_runs: usize,
+) -> Result<Vec<CompletedRunTimeline>> {
+    let runs = recent_completed_runs(conn, workflow_name, limit_runs)?;
+    if runs.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(durations)
+
+    let placeholders = sql_placeholders(runs.len());
+    let step_sql = format!(
+        "SELECT s.workflow_run_id, s.step_name, \
+                CAST(ROUND((julianday(s.started_at) - julianday(r.started_at)) * 86400000) AS INTEGER) AS started_ms, \
+                CAST(ROUND((julianday(s.ended_at) - julianday(r.started_at)) * 86400000) AS INTEGER) AS ended_ms \
+         FROM workflow_run_steps s \
+         JOIN workflow_runs r ON r.id = s.workflow_run_id \
+         WHERE s.workflow_run_id IN ({placeholders}) \
+           AND s.status = 'completed' \
+           AND julianday(s.ended_at) >= julianday(s.started_at) \
+         ORDER BY started_ms, s.position"
+    );
+    let mut stmt = conn.prepare(&step_sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(runs.iter().map(|(id, _)| id)),
+        |row| {
+            let run_id: String = row.get("workflow_run_id")?;
+            let step = TimelineStep {
+                step_name: row.get("step_name")?,
+                started_ms: row.get("started_ms")?,
+                ended_ms: row.get("ended_ms")?,
+            };
+            Ok((run_id, step))
+        },
+    )?;
+    let mut steps_by_run: HashMap<String, Vec<TimelineStep>> = HashMap::new();
+    for row in rows {
+        let (run_id, step) = row?;
+        steps_by_run.entry(run_id).or_default().push(step);
+    }
+
+    Ok(runs
+        .into_iter()
+        .map(|(id, ended_ms)| CompletedRunTimeline {
+            ended_ms,
+            steps: steps_by_run.remove(&id).unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Batch-fetch the LLM `estimated_minutes` from plan-step structured output
@@ -1567,7 +1639,7 @@ pub fn get_plan_estimates_for_runs(
 
 /// Return historical step durations grouped by step_name for a given workflow.
 ///
-/// Queries completed steps from the most recent completed runs. Duration is
+/// Queries completed steps from the most recent completed runs, without dry runs. Duration is
 /// computed from `started_at`/`ended_at` timestamps since there is no
 /// pre-computed duration column on steps.
 ///
@@ -1578,12 +1650,15 @@ pub fn get_completed_step_durations(
     limit_runs: usize,
 ) -> Result<HashMap<String, Vec<i64>>> {
     // Phase 1: get IDs of recent completed runs
-    let run_sql = "SELECT id FROM workflow_runs \
-                       WHERE workflow_name = :workflow_name \
-                         AND status = 'completed' \
-                       ORDER BY ended_at DESC \
-                       LIMIT :limit";
-    let mut run_stmt = conn.prepare_cached(run_sql)?;
+    let run_sql = format!(
+        "SELECT id FROM workflow_runs \
+         WHERE workflow_name = :workflow_name \
+           AND status = 'completed' \
+           AND {NOT_DRY_RUN} \
+         ORDER BY ended_at DESC \
+         LIMIT :limit"
+    );
+    let mut run_stmt = conn.prepare_cached(&run_sql)?;
     let run_ids: Vec<String> = run_stmt
         .query_map(
             named_params! { ":workflow_name": workflow_name, ":limit": limit_runs as i64 },

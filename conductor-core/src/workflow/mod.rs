@@ -67,7 +67,9 @@ pub use coordinator::{
     resume_workflow_standalone, spawn_claimed_runs, spawn_heartbeat_resume, spawn_workflow_resume,
     validate_resume_preconditions,
 };
-pub use estimation::{Confidence, Estimate, LiveEstimate, StepEstimates};
+pub use estimation::{
+    CompletedRunTimeline, Confidence, Estimate, LiveEstimate, StepEstimates, TimelineStep,
+};
 pub use manager::definitions::{
     list_defs, list_defs_with_pipeline, list_defs_with_validation, load_def_by_name,
     load_def_by_name_with_pipeline, load_def_for_run, load_def_for_validation, validate_single,
@@ -99,11 +101,11 @@ pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
     get_active_steps_for_runs, get_all_pending_gates, get_completed_run_durations,
-    get_completed_step_durations, get_current_step_attempts_for_runs, get_gate_analytics,
-    get_plan_estimates_for_runs, get_progress_steps_for_runs, get_run_metrics, get_step_by_id,
-    get_step_failure_heatmap, get_step_retry_analytics, get_step_summaries_and_attempts_for_runs,
-    get_step_summaries_for_runs, get_step_token_heatmap, get_steps_for_runs,
-    get_workflow_failure_rate_trend, get_workflow_percentiles, get_workflow_regression_signals,
+    get_completed_run_timelines, get_completed_step_durations, get_current_step_attempts_for_runs,
+    get_gate_analytics, get_plan_estimates_for_runs, get_progress_steps_for_runs, get_run_metrics,
+    get_step_by_id, get_step_failure_heatmap, get_step_retry_analytics,
+    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_step_token_heatmap,
+    get_steps_for_runs, get_workflow_failure_rate_trend, get_workflow_percentiles, get_workflow_regression_signals,
     get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
     get_workflow_spike_baseline, get_workflow_steps, get_workflow_token_aggregates,
     get_workflow_token_trend, is_run_cancelled, is_workflow_cancelled,
