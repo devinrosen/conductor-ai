@@ -18,7 +18,8 @@
 # null when that commit isn't available locally), `since_commit` (that base commit), when
 # changed a capped `diff`, and `head_excerpt` (the cited lines at HEAD, numbered, so "fixed"
 # is judged against the code and not the message, #3624); `previous_head` (that review's commit); `previous_needs_check` ("true"
-# when some file changed or can't be compared, so the reply-check agent must judge "fixed");
+# when any file changed since a finding's base commit, not only a cited one, or the cited file
+# can't be compared, so the reply-check agent must judge "fixed");
 # `previous_available` ("true" when the data was readable). Unreadable data carries nothing
 # over, as before.
 #
@@ -33,6 +34,13 @@
 # it a finding's diff is cut or left out and marked `diff_truncated`. Findings with the same
 # base commit and file share one copy: a repeat's diff points at the first. Each cap can be
 # overridden with a PREV_ROUND_<NAME> env var (for the fixture tests).
+#
+# When the cited file didn't change, the fix may still be in another file, such as a new test
+# file (#3783). `other_files_changed` then says whether git shows any other change since
+# `since_commit` (false when it can't tell; the field is absent when `file_changed` isn't false).
+# When it is true the finding gets `other_files` and `related_diff` as above, with no `diff`,
+# within the same budget. That evidence is the same for every unchanged cited file with the same
+# base commit and order, so a repeat's `related_diff` points at the first.
 #
 # Always emits every field, since exported variables persist across loop iterations
 # (iterate-pr calls review-pr in a loop). Never fails the review: on any error the field
@@ -194,22 +202,50 @@ related_files() {
   printf '%s%s' "${first}" "${rest}"
 }
 
+# collect_other_files BASE FILE TESTS_FIRST — set other_files (a stat of the other files changed
+# since BASE) and related_diff (their diffs, in related_files order), each up to its cap or what
+# is left of BUDGET, which it reduces.
+collect_other_files() {
+  local rcap rel
+  git diff --stat=200,180 "$1" "${CUR_HEAD}" -- . ":(exclude,literal)$2" > "${EVID_DIR}/stat" 2>/dev/null || : > "${EVID_DIR}/stat"
+  cap_file "${EVID_DIR}/stat" "$(min "${MAX_OTHER_FILES_CHARS}" "${BUDGET}")"
+  other_files="${CAP_TEXT}"
+  BUDGET=$((BUDGET - CAP_BYTES))
+  rcap=$(min "${MAX_RELATED_DIFF_CHARS}" "${BUDGET}")
+  : > "${EVID_DIR}/related"
+  if [ "${rcap}" -gt 0 ]; then
+    while IFS= read -r rel; do
+      [ -z "${rel}" ] && continue
+      git diff "$1" "${CUR_HEAD}" -- ":(literal)${rel}" >> "${EVID_DIR}/related" 2>/dev/null || true
+      if [ "$(wc -c < "${EVID_DIR}/related" | tr -d ' ')" -gt "${rcap}" ]; then break; fi
+    done < <(related_files "$1" "$2" "$3")
+  fi
+  cap_file "${EVID_DIR}/related" "${rcap}"
+  related_diff="${CAP_TEXT}"
+  BUDGET=$((BUDGET - CAP_BYTES))
+}
+
 OUT="[]"
 NEEDS=false
 N=0
 BUDGET="${MAX_TOTAL_EVIDENCE_CHARS}"
 SEEN=""  # lines of base<TAB>file<TAB>line<TAB>diff_truncated, for findings that share evidence
+SEEN_OTHER=""  # lines of base<TAB>tests_first<TAB>file:line, for unchanged cited files
 while IFS= read -r item; do
   [ -z "${item}" ] && continue
   file=$(echo "${item}" | jq -r '.file')
   line=$(echo "${item}" | jq -r '.line')
   changed=null
+  other_changed=""
   diff=""
   excerpt=""
   truncated=""
   last_change=""
   other_files=""
   related_diff=""
+  # Test files come first in related_diff for a Test Coverage finding, added files otherwise.
+  tests_first=false
+  case "$(echo "${item}" | jq -r '.reviewer')" in "Test Coverage" | review-test-coverage) tests_first=true ;; esac
   # The base of the comparison is the review that first raised the finding (carried_from,
   # when it resolves locally), not the latest review: a fix that landed before an earlier
   # round must still be seen as a change (#3624). Falls back to the latest review's commit.
@@ -224,9 +260,28 @@ while IFS= read -r item; do
   fi
   if [ -n "${base}" ] && [ "${base}" = "${CUR_HEAD}" ]; then
     changed=false
+    other_changed=false
   elif [ "${have_base}" = true ] && [ -n "${CUR_HEAD}" ]; then
     if git diff --quiet "${base}" "${CUR_HEAD}" -- "${file}" 2>/dev/null; then
       changed=false
+      # The cited file is unchanged, so any difference is in another file (#3783).
+      other_changed=false
+      if git diff --quiet "${base}" "${CUR_HEAD}" 2>/dev/null; then
+        :
+      elif [ "$?" -eq 1 ]; then
+        other_changed=true
+      fi
+      if [ "${other_changed}" = true ] && [ "${N}" -lt "${MAX_FINDINGS}" ] && [ -n "${EVID_DIR}" ]; then
+        prior=$(awk -F '\t' -v b="${base}" -v t="${tests_first}" '$1 == b && $2 == t { print; exit }' <<< "${SEEN_OTHER}")
+        if [ -n "${prior}" ]; then
+          related_diff="(same as the finding at $(cut -f3 <<< "${prior}") above, with its other_files)"
+        else
+          collect_other_files "${base}" "${file}" "${tests_first}"
+          if [ -n "${related_diff}" ]; then
+            SEEN_OTHER="${SEEN_OTHER}${base}"$'\t'"${tests_first}"$'\t'"${file}:${line}"$'\n'
+          fi
+        fi
+      fi
     elif [ "$?" -eq 1 ]; then
       changed=true
       # Past the cap a finding is still carried over, just without a diff.
@@ -246,26 +301,7 @@ while IFS= read -r item; do
           truncated="${CAP_CUT}"
           BUDGET=$((BUDGET - CAP_BYTES))
           # The PR's other changed files, so a fix that moved code elsewhere is visible.
-          git diff --stat=200,180 "${base}" "${CUR_HEAD}" -- . ":(exclude,literal)${file}" > "${EVID_DIR}/stat" 2>/dev/null || : > "${EVID_DIR}/stat"
-          cap_file "${EVID_DIR}/stat" "$(min "${MAX_OTHER_FILES_CHARS}" "${BUDGET}")"
-          other_files="${CAP_TEXT}"
-          BUDGET=$((BUDGET - CAP_BYTES))
-          # Their diffs: test files first for a Test Coverage finding, added files first otherwise.
-          reviewer=$(echo "${item}" | jq -r '.reviewer')
-          tests_first=false
-          case "${reviewer}" in "Test Coverage" | review-test-coverage) tests_first=true ;; esac
-          rcap=$(min "${MAX_RELATED_DIFF_CHARS}" "${BUDGET}")
-          : > "${EVID_DIR}/related"
-          if [ "${rcap}" -gt 0 ]; then
-            while IFS= read -r rel; do
-              [ -z "${rel}" ] && continue
-              git diff "${base}" "${CUR_HEAD}" -- ":(literal)${rel}" >> "${EVID_DIR}/related" 2>/dev/null || true
-              if [ "$(wc -c < "${EVID_DIR}/related" | tr -d ' ')" -gt "${rcap}" ]; then break; fi
-            done < <(related_files "${base}" "${file}" "${tests_first}")
-          fi
-          cap_file "${EVID_DIR}/related" "${rcap}"
-          related_diff="${CAP_TEXT}"
-          BUDGET=$((BUDGET - CAP_BYTES))
+          collect_other_files "${base}" "${file}" "${tests_first}"
           SEEN="${SEEN}${key}${line}"$'\t'"${truncated}"$'\n'
         fi
       fi
@@ -290,11 +326,13 @@ while IFS= read -r item; do
       excerpt="(file not present at HEAD)"
     fi
   fi
-  [ "${changed}" != false ] && NEEDS=true
+  if [ "${changed}" != false ] || [ "${other_changed}" = true ]; then NEEDS=true; fi
   OUT=$(jq -cn --argjson out "${OUT}" --argjson item "${item}" --argjson changed "${changed}" --arg diff "${diff}" \
     --arg since "${base}" --arg excerpt "${excerpt}" --arg trunc "${truncated}" --arg last "${last_change}" \
-    --arg others "${other_files}" --arg related "${related_diff}" \
-    '$out + [$item + {file_changed: $changed} + (if $since != "" then {since_commit: $since} else {} end)
+    --arg others "${other_files}" --arg related "${related_diff}" --arg otherchanged "${other_changed}" \
+    '$out + [$item + {file_changed: $changed}
+             + (if $otherchanged != "" then {other_files_changed: ($otherchanged == "true")} else {} end)
+             + (if $since != "" then {since_commit: $since} else {} end)
              + (if $diff != "" then {diff: $diff} else {} end)
              + (if $trunc != "" then {diff_truncated: ($trunc == "true")} else {} end)
              + (if $last != "" then {last_change: $last} else {} end)

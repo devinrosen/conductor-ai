@@ -214,7 +214,8 @@ workflow review-pr {
 
   // Replies posted on the PR since the last conductor review, so findings
   // that were already answered can be set aside (#3050). Its needs_reply_check marker
-  // is also set when a previous-round finding's file changed since that round (#3587).
+  // is also set when any file changed since a previous-round finding was raised, not only the
+  // file it cites: the fix may be in another one, such as a new test file (#3587, #3783).
   script fetch-pr-replies {
     run = ".conductor/scripts/fetch-pr-replies.sh"
     env = {
@@ -226,8 +227,9 @@ workflow review-pr {
 
   // Deciding whether a reply answers a finding, or a later commit fixed a previous-round
   // finding, is the only judgment left in aggregation, so the agent runs only when there
-  // are replies or a previous finding's file changed (#3064, #3587). With neither, the
-  // aggregator carries every previous finding over as still open.
+  // are replies or any file changed since a previous finding was raised (#3064, #3587, #3783).
+  // With neither, the aggregator carries every previous finding over as still open. When the
+  // cited file didn't change, the aggregator accepts "fixed" only under its own conditions.
   if fetch-pr-replies.needs_reply_check {
     call review-reply-check { output = "review-reply-check" retries = 1 }
   }

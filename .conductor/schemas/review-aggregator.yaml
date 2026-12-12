@@ -83,7 +83,7 @@ fields:
         items: string
   unverified_findings?:
     type: array
-    desc: "Previous-round findings review-reply-check couldn't confirm fixed (`unverified`) in a changed file, that the reviewer which raised them didn't raise again this round; not Security or critical (#3749). Shown but not blocking"
+    desc: "Previous-round findings review-reply-check couldn't confirm fixed (`unverified`), in a changed file or with the fix possibly in another file, that the reviewer which raised them didn't raise again this round; not Security or critical (#3749, #3783). Shown but not blocking"
     items:
       reviewer: string
       file: string
@@ -92,6 +92,20 @@ fields:
       message: string
       carried_from: string
       last_change?: string
+      in_other_file?:
+        type: boolean
+        desc: "True when the cited file didn't change, so the fix would be in another file"
+      reason?: string
+  fixed_elsewhere_findings?:
+    type: array
+    desc: "Previous-round findings fixed in another file while the cited one didn't change: git shows other files changed, and the reviewer which raised them ran again and didn't raise them; not Security or critical (#3783). Absent when empty; listed as fixed"
+    items:
+      reviewer: string
+      file: string
+      line: number
+      severity: enum(warning)
+      message: string
+      carried_from: string
       reason?: string
 
 markers:

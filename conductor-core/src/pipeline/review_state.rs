@@ -20,8 +20,12 @@
 //!   author (owner, member, collaborator, or an app) actually replied about the file; a
 //!   Security or critical finding needs a person (#3624), flagged `answered_by_person`.
 //! - Every blocking finding of the previous review (fetch-previous-round, #3587) is covered
-//!   (raised again), fixed (and git shows the file changed), answered, unverified (#3749: may
-//!   be fixed, listed, not blocking), or carried as blocking.
+//!   (raised again), fixed (and git shows the file changed), fixed in another file (#3783),
+//!   answered, unverified (#3749: may be fixed, listed, not blocking), or carried as blocking.
+//!   When the cited file didn't change, fixed and unverified count only when git shows that
+//!   other files changed, the reviewer that raised the finding ran again with readable output
+//!   and didn't raise it again (not even off-diff), and it is neither Security nor critical.
+//!   When git can't tell whether the file changed, neither counts.
 //! - A finding tagged `decision: N` within 1..decision_count of fetch-plan-decisions only
 //!   disputes a plan decision (#3484) and moves to `decided_findings`, unless it is Security
 //!   or critical.
@@ -41,8 +45,8 @@ use serde_json::{Number, Value};
 
 pub use model::{
     has_marker, needs_person, parse_prior_contexts, to_jq_json, Aggregate, AggregateError,
-    CarriedFrom, Finding, Object, OffDiffFinding, PriorContextEntry, ReviewerOutput, Severity,
-    UnverifiedFinding, SECURITY_REVIEWER,
+    CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding, PriorContextEntry,
+    ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER,
 };
 pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
@@ -122,12 +126,16 @@ struct Prev {
     answered_by_person: bool,
     reason: String,
     last_change: String,
+    /// The cited file didn't change, but git shows that other files did.
+    elsewhere: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrevState {
     Covered,
     Fixed,
+    /// Fixed in another file; the cited one didn't change (#3783).
+    FixedElsewhere,
     Answered,
     Unverified,
     Unconfirmed,
@@ -310,28 +318,38 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
         let status = s.and_then(|s| field(s, "status"));
         let status_is = |want: &str| status == Some(&Value::String(want.to_string()));
         let file_changed = p.get("file_changed") == Some(&Value::Bool(true));
+        let elsewhere = p.get("file_changed") == Some(&Value::Bool(false))
+            && p.get("other_files_changed") == Some(&Value::Bool(true));
+        // The reviewer that raised it, when it ran again this round with readable output (a
+        // carried one never looked again). Security and critical findings don't qualify.
+        let looked_again = (!needs_person(&f.reviewer, f.severity))
+            .then(|| fresh.iter().find(|r| r.name == f.reviewer))
+            .flatten()
+            .and_then(|r| r.out.as_ref());
+        // In an incremental round an unchanged file is outside the diff, so a reviewer may
+        // repeat its finding there as an off-diff one, which doesn't block by itself.
+        let settled_elsewhere =
+            elsewhere && looked_again.is_some_and(|out| !raised_off_diff(out, &f));
         let says_answered = status_is("answered") || ans.is_some();
-        let state = if reviewer_findings.iter().any(|w| {
-            w.f.reviewer == f.reviewer
-                && w.f.file == f.file
-                && (num(&w.f.line) - num(&f.line)).abs() <= MERGE_WINDOW
-        }) {
+        let state = if reviewer_findings
+            .iter()
+            .any(|w| w.f.reviewer == f.reviewer && same_place(&w.f.file, &w.f.line, &f))
+        {
             PrevState::Covered
         } else if status_is("fixed") && file_changed {
             PrevState::Fixed
+        } else if status_is("fixed") && settled_elsewhere {
+            PrevState::FixedElsewhere
         } else if says_answered && replies.can_answer(&who, &f.file, f.severity, &f.reviewer) {
             PrevState::Answered
         } else if status_is("unverified") {
-            if file_changed
-                && !needs_person(&f.reviewer, f.severity)
-                && fresh
-                    .iter()
-                    .any(|r| r.name == f.reviewer && r.out.is_some())
-            {
+            if (file_changed && looked_again.is_some()) || settled_elsewhere {
                 PrevState::Unverified
             } else {
                 PrevState::Unconfirmed
             }
+        } else if status_is("fixed") && elsewhere {
+            PrevState::Unconfirmed
         } else {
             PrevState::Open
         };
@@ -353,12 +371,14 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             reply,
             reason: s.map(|s| text(s, "reason")).unwrap_or_default(),
             last_change: text(p, "last_change"),
+            elsewhere,
         });
     }
 
     let mut open = Vec::new();
     let mut prev_answered = Vec::new();
     let mut unverified = Vec::new();
+    let mut fixed_elsewhere = Vec::new();
     for c in &prev_classified {
         match c.state {
             PrevState::Open | PrevState::Unconfirmed => {
@@ -392,10 +412,12 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
                 prev_answered.push(f);
             }
             PrevState::Unverified => {
-                let at = if c.last_change.is_empty() {
-                    &c.carried_from
+                let at = if c.elsewhere {
+                    format!("another file since {}", c.carried_from)
+                } else if c.last_change.is_empty() {
+                    c.carried_from.clone()
                 } else {
-                    &c.last_change
+                    c.last_change.clone()
                 };
                 unverified.push(UnverifiedFinding {
                     reviewer: c.f.reviewer.clone(),
@@ -405,6 +427,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
                     carried_from: c.carried_from.clone(),
                     reason: one_line_reason(&c.reason),
                     last_change: (!c.last_change.is_empty()).then(|| c.last_change.clone()),
+                    in_other_file: c.elsewhere.then_some(true),
                     message: format!(
                         "May be fixed in {at}; not re-raised by {}. {}",
                         c.f.reviewer,
@@ -412,6 +435,15 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
                     ),
                 });
             }
+            PrevState::FixedElsewhere => fixed_elsewhere.push(FixedElsewhereFinding {
+                reviewer: c.f.reviewer.clone(),
+                file: c.f.file.clone(),
+                line: c.f.line.clone(),
+                severity: c.f.severity,
+                carried_from: c.carried_from.clone(),
+                reason: one_line_reason(&c.reason),
+                message: strip_carry(&c.f.message),
+            }),
             PrevState::Covered | PrevState::Fixed => {}
         }
     }
@@ -457,7 +489,12 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
         .collect();
     let prev_settled = prev_classified
         .iter()
-        .filter(|c| matches!(c.state, PrevState::Fixed | PrevState::Answered))
+        .filter(|c| {
+            matches!(
+                c.state,
+                PrevState::Fixed | PrevState::FixedElsewhere | PrevState::Answered
+            )
+        })
         .count();
 
     let off_diff = off_diff_findings(&revs);
@@ -582,6 +619,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
         off_diff_findings: off_diff,
         nonblocking_warnings: nonblocking,
         unverified_findings: unverified,
+        fixed_elsewhere_findings: fixed_elsewhere,
         overall_approved: approved,
         context: summary.clone(),
         summary,
@@ -894,6 +932,21 @@ fn names_basename(body: &str, file: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a file and line are where a previous-round finding is: the same file, within the
+/// window.
+fn same_place(file: &str, line: &Number, f: &Finding) -> bool {
+    file == f.file && (num(line) - num(&f.line)).abs() <= MERGE_WINDOW
+}
+
+/// Whether a reviewer's own off-diff findings (before they are deduplicated across reviewers)
+/// repeat a previous-round finding of that reviewer.
+fn raised_off_diff(out: &ReviewerOutput, f: &Finding) -> bool {
+    iter_values(alt(Some(&out.off_diff_findings)))
+        .into_iter()
+        .filter_map(Value::as_object)
+        .any(|o| same_place(&text(o, "file"), &number(o, "line"), f))
 }
 
 /// A review-reply-check entry about a previous-round finding: same reviewer, file and line.

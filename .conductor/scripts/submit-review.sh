@@ -772,8 +772,9 @@ if [ "$(echo "${PRIOR_OUTPUT}" | jq '.answered_findings // [] | length')" -gt 0 
 ${ANSWERED_SECTION}"
 fi
 
-# Previous-round findings review-reply-check couldn't confirm fixed, in a file that changed, that
-# the reviewer which raised them didn't raise again this round (#3749). The aggregator never
+# Previous-round findings review-reply-check couldn't confirm fixed, in a file that changed or
+# with the fix possibly in another file (#3783), that the reviewer which raised them didn't raise
+# again this round (#3749). The aggregator never
 # puts a Security or critical finding here.
 if [ "$(echo "${PRIOR_OUTPUT}" | jq '.unverified_findings // [] | length')" -gt 0 ]; then
   UNVERIFIED_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r '

@@ -349,7 +349,8 @@ impl Finding {
     }
 }
 
-/// A previous-round finding that may be fixed (#3749): listed, not blocking.
+/// A previous-round finding that may be fixed (#3749): listed, not blocking. `in_other_file`
+/// is set when its cited file didn't change, so the fix would be in another file (#3783).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct UnverifiedFinding {
     pub reviewer: String,
@@ -360,6 +361,21 @@ pub struct UnverifiedFinding {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_change: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_other_file: Option<bool>,
+    pub message: String,
+}
+
+/// A previous-round finding fixed in another file than the one it cites (#3783): settled,
+/// listed as fixed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FixedElsewhereFinding {
+    pub reviewer: String,
+    pub file: String,
+    pub line: Number,
+    pub severity: Severity,
+    pub carried_from: String,
+    pub reason: String,
     pub message: String,
 }
 
@@ -395,6 +411,8 @@ pub struct Aggregate {
     pub off_diff_findings: Vec<OffDiffFinding>,
     pub nonblocking_warnings: Vec<Finding>,
     pub unverified_findings: Vec<UnverifiedFinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixed_elsewhere_findings: Vec<FixedElsewhereFinding>,
     pub overall_approved: bool,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -254,4 +254,99 @@ uv_round "DRY Abstraction" warning unverified
 assert_no_marker approved
 assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("not confirmed fixed"))'
 
+# --- the fix is in another file (#3783) ---
+# The downstream run: round 1 asked for a test of a build script's failure paths, and the fix
+# added one without touching the script. A: the script; B: the new test file.
+repo4=$(scratch_repo)
+commit_file "$repo4" scripts/build.sh $'#!/bin/sh\nmake ui-tests || exit 1' "A"
+a4=$(git -C "$repo4" rev-parse HEAD)
+commit_file "$repo4" tests/test-build.sh 'ui_test_build_failure_exits_1() { :; }' "B: test the failure paths"
+b4=$(git -C "$repo4" rev-parse HEAD)
+cd "$repo4" || die "cd failed"
+changes='{"approved": false, "findings": [{"file": "scripts/build.sh", "line": 4, "severity": "warning", "message": "still no test"}], "summary": "s"}'
+
+# ef_round REVIEWER SEVERITY STATUS OUTPUT [COMMIT] — the review at COMMIT (default A) blocked on
+# one finding by REVIEWER on the build script; HEAD is B. Runs fetch-previous-round, then
+# fetch-pr-replies with the needs-check value it gave, then the aggregate with reply-check saying
+# STATUS. OUTPUT is this round's Test Coverage output: JSON, "unreadable", or "absent".
+ef_round() {
+  local pl bd prev4 needs replies4 check entries
+  pl=$(jq -nc --arg r "$1" --arg sv "$2" '{v: 1, overall_approved: false, summary: "1", scope: "full", since: "",
+    reviewed_by: $r, answered_findings: [],
+    blocking_findings: [{reviewer: $r, file: "scripts/build.sh", line: 2, severity: $sv, message: "the failure paths have no test"}]}')
+  bd=$(printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$pl")")
+  jq -nc --arg c "${5:-$a4}" --arg b "$bd" --arg bot "$BOT" \
+    '[{id: 55, user: {login: $bot, type: "Bot"}, author_association: "NONE", state: "CHANGES_REQUESTED",
+       commit_id: $c, body: $b, submitted_at: "2026-01-02T00:00:00Z", html_url: "https://example/r/55"}]' > "$stub/reviews.json"
+  run_script fetch-previous-round.sh "${ENVV[@]}"
+  assert_exit 0
+  prev4=$(flow_output | jq -c .)
+  needs=$(jq -r '.previous_needs_check' <<< "${prev4}")
+  run_script fetch-pr-replies.sh "${ENVV[@]}" PREVIOUS_NEEDS_CHECK="${needs}"
+  assert_exit 0
+  if [ "${needs}" = true ]; then assert_marker needs_reply_check; else assert_no_marker needs_reply_check; fi
+  replies4=$(flow_output | jq -c .)
+  check=$(jq -cn --arg st "$3" --arg r "$1" '{answered: [], previous: [{reviewer: $r, file: "scripts/build.sh", line: 2, status: $st,
+    reason: "tests/test-build.sh covers the UI test build failure"}], summary: "s"}')
+  entries=("$(ctx fetch-previous-round "${prev4}")" "$(ctx fetch-pr-replies "${replies4}")" "$(ctx review-reply-check "${check}")"
+    "$(ctx review-architecture "${approve}")" "$(ctx review-security "${approve}")")
+  case "$4" in
+    absent) ;;
+    unreadable) entries+=('{"step":"review-test-coverage","iteration":0,"context":"not json","markers":[],"structured_output":null}') ;;
+    *) entries+=("$(ctx review-test-coverage "$4")") ;;
+  esac
+  PC=$(printf '%s\n' "${entries[@]}" | jq -cs '.')
+  run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+  assert_exit 0
+}
+assert_still_blocks() {
+  assert_no_marker approved
+  assert_marker has_blocking_findings
+  assert_jq '(has("fixed_elsewhere_findings") | not) and (.unverified_findings | length) == 0'
+}
+
+case_begin "a new test file fixes a finding on an unchanged script: settled and listed as fixed"
+ef_round "Test Coverage" warning fixed "${approve}"
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.fixed_elsewhere_findings | length) == 1'
+assert_jq '.fixed_elsewhere_findings[0] | .file == "scripts/build.sh" and .carried_from == "'"${a4:0:8}"'"'
+source "$SCRIPTS/lib-review-sections.sh"
+assert_eq "- **Fixed:** \`scripts/build.sh:2\` (Test Coverage) — in another file: tests/test-build.sh covers the UI test build failure" \
+  "$(since_review_entry '{"file":"scripts/build.sh","line":2,"reviewer":"Test Coverage"}' "$(flow_output)" "$a4")" "listed as fixed"
+
+case_begin "the same, reply-check unverified: possibly fixed, not blocking"
+ef_round "Test Coverage" warning unverified "${approve}"
+assert_marker approved
+assert_jq '(.unverified_findings | length) == 1 and .unverified_findings[0].in_other_file == true'
+
+case_begin "the same, but the reviewer didn't run this round: still blocks"
+ef_round "Test Coverage" warning fixed absent
+assert_still_blocks
+
+case_begin "the same, but the reviewer's output is unreadable: still blocks"
+ef_round "Test Coverage" warning fixed unreadable
+assert_still_blocks
+assert_jq 'any(.blocking_findings[]; .file == "scripts/build.sh" and .carried_from != null)'
+
+case_begin "the same, but the reviewer raises it again: blocks"
+ef_round "Test Coverage" warning fixed "${changes}"
+assert_still_blocks
+assert_jq '(.blocking_findings | length) == 1 and .blocking_findings[0].line == 4'
+
+case_begin "the same with a Security finding: still blocks"
+ef_round "Security" warning fixed "${approve}"
+assert_still_blocks
+
+case_begin "the same with a critical finding: still blocks"
+ef_round "Test Coverage" critical fixed "${approve}"
+assert_still_blocks
+
+case_begin "no file changed since the review: fixed is not accepted"
+ef_round "Test Coverage" warning fixed "${approve}" "$b4"
+assert_still_blocks
+
+case_begin "the reviewed commit isn't available (file_changed null): fixed is not accepted"
+ef_round "Test Coverage" warning fixed "${approve}" ffffffffffffffffffffffffffffffffffffffff
+assert_still_blocks
+
 finish
