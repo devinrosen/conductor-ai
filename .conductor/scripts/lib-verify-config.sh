@@ -81,9 +81,9 @@
 # workflow script step, the running binary). The file's own `conductor` key is never used
 # to parse it: the file is under review, and the detect-* scripts load it too. It needs
 # conductor 0.29.0 or later: an older one has no `pipeline verify-config`, which vc_load
-# reports as such, after trying VERIFY_CONFIG_CONDUCTOR_FALLBACK (space-separated conductor
-# binaries; default `$CARGO_TARGET_DIR/debug/conductor` and `target/debug/conductor`, a
-# cargo build of the checkout; set it empty to disable).
+# reports as such, after trying any binaries the caller listed in
+# VERIFY_CONFIG_CONDUCTOR_FALLBACK (space-separated, empty by default). A conductor built in
+# the checkout never runs unless listed there: it is built from the code under review (#3755).
 #
 # After vc_load:
 #   VC_CONFIG_FILE        the file read, empty when there is none
@@ -123,7 +123,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); if [ -f "$d/lib-pipeline-conductor.s
 
 # _vc_run_parser ARGS... — run `<parser conductor> ARGS...` with pipeline_conductor
 # (lib-pipeline-conductor.sh: VERIFY_CONFIG_CONDUCTOR, else the installed `conductor`, with
-# the VERIFY_CONFIG_CONDUCTOR_FALLBACK binaries when it predates the subcommand) and set
+# any VERIFY_CONFIG_CONDUCTOR_FALLBACK binaries the caller set when it predates the
+# subcommand; none by default) and set
 # _VC_OUT (stdout), _VC_ERR (stderr), _VC_RC (exit status), _VC_CMD_TEXT (the command as
 # text) and _VC_TMPFAIL (1 when no temp file could be made; then nothing ran). The parser is
 # never the file's own `conductor` key: that file is under review (a PR can edit it), and the
