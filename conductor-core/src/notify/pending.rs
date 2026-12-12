@@ -330,8 +330,15 @@ mod tests {
         conn: &Connection,
         gates: &[WaitingGate],
     ) -> Vec<Vec<String>> {
-        n.poll(conn, &enabled(), NotifyHooks::none(), Utc::now(), &[], gates)
-            .gates
+        n.poll(
+            conn,
+            &enabled(),
+            NotifyHooks::none(),
+            Utc::now(),
+            &[],
+            gates,
+        )
+        .gates
     }
 
     fn poll_feedback(
