@@ -575,7 +575,9 @@ coverage          = true   # the **Scope:** line
   when git shows that other files changed since the review that raised the finding
   (`other_files_changed`), the reviewer that raised it ran again this round with readable output
   and didn't raise it, not even as an off-diff finding, and it is neither a Security nor a
-  `critical` finding. A `fixed` one is output in `fixed_elsewhere_findings` and listed as
+  `critical` finding. Because that silence counts, the shared reviewer brief
+  (`review-diff-scope`) tells each reviewer to raise its own previous finding again, at the
+  same file and line, while the problem is still there. A `fixed` one is output in `fixed_elsewhere_findings` and listed as
   **Fixed** "in another file" under **Since the last review**; an `unverified` one is listed
   here. Otherwise the finding keeps blocking. When git can't compare the cited file
   (`file_changed: null`), neither ever counts.

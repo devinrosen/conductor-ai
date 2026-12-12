@@ -67,9 +67,14 @@ Rules for findings that touch the previous round (these apply to every scope):
   only "if it can be done", "optionally" or "if practical", and it wasn't done, don't
   re-raise it as a blocking finding.
 - **Don't repeat an addressed finding.** If the new commits address a finding above,
-  don't raise it again in other words. A finding that wasn't addressed is carried over
-  by the aggregator whether or not you repeat it, so raise it again only to add
-  something new.
+  don't raise it again in other words.
+- **Do repeat your own unaddressed finding.** If a finding above is yours (it names your
+  reviewer) and the problem is still there, or only partly fixed, raise it again. Your
+  silence counts as support for calling it fixed, including by a change in another file.
+  Put it in `findings`, not `off_diff_findings`, with the `file` and `line` listed above
+  and the same severity, even if the commits you are reviewing didn't change that file.
+  A fix elsewhere, such as a new test file, does address it. Leave other reviewers'
+  findings to them unless you have something new to add.
 
 ## Decided by the user
 
