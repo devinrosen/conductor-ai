@@ -166,6 +166,18 @@ impl<'a> AgentManager<'a> {
         Ok(runs)
     }
 
+    /// Delete a repo's main-checkout session rows (interactive, no worktree).
+    ///
+    /// `agent_runs.repo_id` has no cascade, so these rows would otherwise block deleting
+    /// the repo on the foreign key (#3763).
+    pub fn delete_main_checkout_runs(&self, repo_id: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM agent_runs WHERE repo_id = :repo_id \
+             AND worktree_id IS NULL AND runtime = :runtime",
+            named_params! { ":repo_id": repo_id, ":runtime": INTERACTIVE_RUNTIME },
+        )?)
+    }
+
     /// Returns the latest headless repo-scoped agent run for a repo (see
     /// [`is_repo_agent_run`]), or `None`.
     pub fn latest_repo_scoped(&self, repo_id: &str) -> Result<Option<AgentRun>> {

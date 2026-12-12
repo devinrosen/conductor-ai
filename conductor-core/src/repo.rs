@@ -1,9 +1,8 @@
-use crate::agent::INTERACTIVE_RUNTIME;
 use crate::config::{Config, RepoConfig};
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use chrono::Utc;
-use rusqlite::{named_params, Connection};
+use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -333,13 +332,16 @@ impl<'a> RepoManager<'a> {
     /// otherwise make the delete fail on the foreign key (#3763).
     fn delete_repo(&self, column: &str, value: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            &format!(
-                "DELETE FROM agent_runs WHERE worktree_id IS NULL AND runtime = :runtime \
-                 AND repo_id IN (SELECT id FROM repos WHERE {column} = :value)"
-            ),
-            named_params! { ":runtime": INTERACTIVE_RUNTIME, ":value": value },
-        )?;
+        let repo_id: Option<String> = tx
+            .query_row(
+                &format!("SELECT id FROM repos WHERE {column} = :value"),
+                named_params! { ":value": value },
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(repo_id) = &repo_id {
+            crate::agent::AgentManager::new(&tx).delete_main_checkout_runs(repo_id)?;
+        }
         let affected = tx.execute(
             &format!("DELETE FROM repos WHERE {column} = :value"),
             named_params! { ":value": value },
@@ -910,7 +912,7 @@ mod tests {
                     worktree_id: None,
                     session_id: Some("s1"),
                     status: "waiting_for_feedback",
-                    runtime: INTERACTIVE_RUNTIME,
+                    runtime: crate::agent::INTERACTIVE_RUNTIME,
                     parent_run_id: None,
                     started_at: "2024-01-01T00:00:00Z",
                 },
