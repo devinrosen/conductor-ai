@@ -383,7 +383,10 @@ mod tests {
                 .unwrap();
             let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
         }
 
         async fn post(&self, repo: &str, body: Value) -> (StatusCode, Value) {
