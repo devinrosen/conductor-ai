@@ -3336,13 +3336,30 @@ mod tests {
         )
         .unwrap();
         if linked {
-            conn.execute(
-                "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
-                [T3711_ULID],
-            )
-            .unwrap();
+            link_w1(db_file.path(), T3711_ULID);
         }
         db_file
+    }
+
+    /// Link worktree `w1` to the ticket `ticket_id`.
+    fn link_w1(db: &std::path::Path, ticket_id: &str) {
+        crate::db::open_database(db)
+            .unwrap()
+            .execute(
+                "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
+                [ticket_id],
+            )
+            .unwrap();
+    }
+
+    /// An empty workflow that declares the `ticket_id` input.
+    fn ticket_id_wf() -> WorkflowDef {
+        make_wf(vec![input_decl(
+            "ticket_id",
+            false,
+            InputType::String,
+            None,
+        )])
     }
 
     /// Run an empty workflow on `w1` with no caller ticket and the given `ticket_id` input.
@@ -3507,22 +3524,11 @@ mod tests {
     fn execute_standalone_cross_linked_worktree_refused_only_when_ticket_id_is_declared() {
         let run = |declared: bool| {
             let db = seed_ticket_db(false);
-            crate::db::open_database(db.path())
-                .unwrap()
-                .execute(
-                    "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
-                    [FOREIGN_ULID],
-                )
-                .unwrap();
+            link_w1(db.path(), FOREIGN_ULID);
             let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
             params.worktree_id = Some("w1".into());
             if declared {
-                params.workflow = make_wf(vec![input_decl(
-                    "ticket_id",
-                    false,
-                    InputType::String,
-                    None,
-                )]);
+                params.workflow = ticket_id_wf();
             }
             let result = execute_workflow_standalone(&params).map(|_| ());
             (result, row_count(db.path(), "workflow_runs"))
@@ -3542,22 +3548,11 @@ mod tests {
     #[test]
     fn execute_standalone_child_run_does_not_refuse_another_repos_ticket() {
         let db = seed_ticket_db(false);
-        crate::db::open_database(db.path())
-            .unwrap()
-            .execute(
-                "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
-                [FOREIGN_ULID],
-            )
-            .unwrap();
+        link_w1(db.path(), FOREIGN_ULID);
         let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
         params.worktree_id = Some("w1".into());
         params.depth = 1;
-        params.workflow = make_wf(vec![input_decl(
-            "ticket_id",
-            false,
-            InputType::String,
-            None,
-        )]);
+        params.workflow = ticket_id_wf();
         execute_workflow_standalone(&params).expect("child run");
         assert_eq!(run_ticket_column(db.path()).as_deref(), Some(FOREIGN_ULID));
     }
