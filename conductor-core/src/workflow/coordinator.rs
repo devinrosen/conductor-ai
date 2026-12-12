@@ -388,8 +388,8 @@ fn resolve_run_ticket(
     )
 }
 
-/// Resolve a non-empty `ticket_id` input in `repo` (a ticket ULID, an issue number, `#N`
-/// or another source ID such as a Jira key). `Ok(None)` when the input is absent or
+/// Resolve a non-empty `ticket_id` input in `repo` (a ticket ULID, an issue number, `#N`,
+/// `<repo>#N` or another source ID such as a Jira key). `Ok(None)` when the input is absent or
 /// empty, or, if `lenient` (a dry run or smoke), names no ticket: it stays a plain
 /// input. Otherwise an input that names no ticket, or another repo's ticket, is an
 /// error. Shared by the run itself and the MCP launcher, so the trim and the messages
@@ -430,10 +430,18 @@ pub fn resolve_ticket_input(
 }
 
 /// Whether the `ticket_id` input `value` names `ticket`: its ULID, or its source ID
-/// with an optional leading `#`.
-fn input_names_ticket(value: &str, ticket: &crate::tickets::Ticket) -> bool {
+/// with an optional leading `#`, or `<slug>#` when `repo` is the ticket's own repo.
+fn input_names_ticket(
+    value: &str,
+    ticket: &crate::tickets::Ticket,
+    repo: Option<&crate::repo::Repo>,
+) -> bool {
     let v = value.trim();
-    v == ticket.id || v.trim_start_matches('#') == ticket.source_id
+    let id = match repo.filter(|r| r.id == ticket.repo_id) {
+        Some(r) => crate::tickets::spec_in_repo(v, &r.slug),
+        None => v.trim_start_matches('#'),
+    };
+    v == ticket.id || id == ticket.source_id
 }
 
 fn inject_repo_variables(repo: &crate::repo::Repo, merged_inputs: &mut HashMap<String, String>) {
@@ -1397,7 +1405,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             // naming a different ticket than the caller's or the link is left as is; on a
             // top-level real run that is always one of the same repo (#3781).
             if let Some(v) = merged_inputs.get_mut("ticket_id") {
-                if rt.from_input || input_names_ticket(v, &rt.ticket) {
+                if rt.from_input || input_names_ticket(v, &rt.ticket, fetched_repo.as_ref()) {
                     *v = rt.ticket.id.clone();
                 }
             }
@@ -3409,8 +3417,11 @@ mod tests {
 
     #[test]
     fn execute_standalone_ticket_id_input_accepts_hash_and_ulid() {
-        for spec in ["#42", T3711_ULID] {
-            let db = seed_ticket_db(false);
+        for (linked, spec) in [false, true]
+            .into_iter()
+            .flat_map(|l| ["#42", "test-repo#42", T3711_ULID].map(|s| (l, s)))
+        {
+            let db = seed_ticket_db(linked);
             run_on_w1(db.path(), Some(spec), false).expect("run");
             let inputs = stored_inputs(db.path()).expect("run row");
             assert_eq!(inputs["ticket_id"], T3711_ULID, "spec {spec}");
@@ -3526,6 +3537,29 @@ mod tests {
         let (result, rows) = run(false);
         result.expect("a workflow without a ticket_id input still runs");
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn execute_standalone_child_run_does_not_refuse_another_repos_ticket() {
+        let db = seed_ticket_db(false);
+        crate::db::open_database(db.path())
+            .unwrap()
+            .execute(
+                "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
+                [FOREIGN_ULID],
+            )
+            .unwrap();
+        let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
+        params.worktree_id = Some("w1".into());
+        params.depth = 1;
+        params.workflow = make_wf(vec![input_decl(
+            "ticket_id",
+            false,
+            InputType::String,
+            None,
+        )]);
+        execute_workflow_standalone(&params).expect("child run");
+        assert_eq!(run_ticket_column(db.path()).as_deref(), Some(FOREIGN_ULID));
     }
 
     #[test]

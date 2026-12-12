@@ -3430,6 +3430,9 @@ fn test_resolve_in_repo_by_issue_number_hash_and_ulid() {
 
     assert_eq!(syncer.resolve_in_repo(&repo, "42").unwrap().id, ulid);
     assert_eq!(syncer.resolve_in_repo(&repo, "#42").unwrap().id, ulid);
+    let own = format!(" {}#42 ", repo.slug);
+    assert_eq!(syncer.resolve_in_repo(&repo, &own).unwrap().id, ulid);
+    assert!(syncer.resolve_in_repo(&repo, "other-repo#42").is_err());
     assert_eq!(syncer.resolve_in_repo(&repo, &ulid).unwrap().id, ulid);
 }
 

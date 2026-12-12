@@ -81,7 +81,7 @@ conductor workflow run my-repo fix-typo quick-fix-pr --input ticket_id=PROJ-124
 conductor workflow run my-repo fix-login-bug ticket-to-pr --dry-run
 ```
 
-`ticket_id` takes an issue number of the run's repo, another source ID such as a Jira key, or a ticket ULID; a ticket of another repo is refused. To look a ticket up first, run `conductor tickets get my-repo#123` (or `--repo my-repo`). Without a repo, a number means the current directory's repo, then the only repo that has it; if several do, the command lists them and fails.
+`ticket_id` takes an issue number of the run's repo (`123`, `#123` or `my-repo#123`), another source ID such as a Jira key, or a ticket ULID; a ticket of another repo is refused. To look a ticket up first, run `conductor tickets get my-repo#123` (or `--repo my-repo`). Without a repo, a number means the current directory's repo, then the only repo that has it; if several do, the command lists them and fails.
 
 **Choosing a workflow.** Use `quick-fix-pr` for changes to a few files with clear acceptance criteria, prompt and workflow edits, and small bugs. It has no plan step and runs one review plus at most one re-review, then hands off to a human if the PR still has blocking findings. Use `ticket-to-pr` (the default) for anything that needs a plan. When its plan finds the ticket already fixed on the base branch, `ticket-to-pr` stops after the plan, comments the evidence on the issue and ends `completed` with "No change needed"; closing the issue is up to you.
 

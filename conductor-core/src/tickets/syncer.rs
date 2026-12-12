@@ -1367,7 +1367,7 @@ impl<'a> TicketSyncer<'a> {
 
     /// Resolve several user-supplied ticket specs to tickets of `repo`, in order.
     ///
-    /// The one place that normalises a spec (trim, leading `#` stripped) and maps an
+    /// The one place that normalises a spec (see [`spec_in_repo`]) and maps an
     /// unresolvable one to [`no_ticket_in_repo_error`]; [`Self::resolve_in_repo`] and
     /// worktree stack creation both go through it.
     pub fn resolve_specs_in_repo(
@@ -1377,7 +1377,7 @@ impl<'a> TicketSyncer<'a> {
     ) -> Result<Vec<Ticket>> {
         let normalised: Vec<String> = specs
             .iter()
-            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .map(|s| spec_in_repo(s, &repo.slug).to_string())
             .collect();
         self.resolve_tickets_in_repo(&repo.id, &normalised)
             .map_err(|e| match e {
@@ -1460,6 +1460,16 @@ pub fn split_ticket_spec(spec: &str) -> (Option<&str>, &str) {
     match spec.split_once('#') {
         Some((slug, id)) if !slug.trim().is_empty() => (Some(slug.trim()), id.trim()),
         _ => (None, spec.trim_start_matches('#').trim()),
+    }
+}
+
+/// A ticket spec as looked up in the repo `repo_slug`: trimmed, without a leading `#`
+/// or the repo's own `<slug>#`. Another repo's `<slug>#<n>` is returned whole, so it
+/// matches no ticket of this one.
+pub(crate) fn spec_in_repo<'a>(spec: &'a str, repo_slug: &str) -> &'a str {
+    match split_ticket_spec(spec) {
+        (Some(slug), _) if slug != repo_slug => spec.trim(),
+        (_, id) => id,
     }
 }
 

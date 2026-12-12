@@ -2,6 +2,7 @@ mod query;
 mod syncer;
 mod umbrella;
 
+pub(crate) use syncer::spec_in_repo;
 pub use syncer::{no_ticket_in_repo_error, split_ticket_spec, TicketSyncer};
 pub use umbrella::umbrella_parts;
 
