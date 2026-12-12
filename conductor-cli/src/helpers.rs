@@ -54,6 +54,20 @@ pub(crate) fn resolve_pr_worktree(
     }
 }
 
+/// The registered repo `dir` belongs to: the repo of the worktree containing it, else the
+/// repo whose main checkout contains it. `None` when `dir` is in neither.
+pub(crate) fn repo_for_dir(
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+    dir: &std::path::Path,
+) -> conductor_core::error::Result<Option<conductor_core::repo::Repo>> {
+    let repo_mgr = conductor_core::repo::RepoManager::new(conn, config);
+    match conductor_core::worktree::WorktreeManager::new(conn, config).find_by_cwd(dir)? {
+        Some(wt) => repo_mgr.get_by_id(&wt.repo_id).map(Some),
+        None => repo_mgr.find_by_path(dir),
+    }
+}
+
 pub(crate) fn check_prerequisites() {
     let mut missing = Vec::new();
     if Command::new("gh").arg("--version").output().is_err() {

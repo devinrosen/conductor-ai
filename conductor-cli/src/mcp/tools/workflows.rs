@@ -231,8 +231,9 @@ pub(super) fn tool_run_workflow(
     // Resolve ticket_id from inputs if provided, the same way the run itself does
     // (#3711): a ticket ULID, an issue number, `#N` or another source ID of this repo.
     // Failing here gives the tool caller the error before anything is launched.
+    // Lenient on a dry run, as the run itself is.
     let resolved_ticket_id: Option<String> =
-        match conductor_core::workflow::resolve_ticket_input(conn, Some(&repo), &inputs, false) {
+        match conductor_core::workflow::resolve_ticket_input(conn, Some(&repo), &inputs, dry_run) {
             Ok(t) => t.map(|t| t.id),
             Err(e) => return tool_err(e),
         };
@@ -1695,6 +1696,32 @@ workflow agentic {
             .as_text()
             .map(|t| t.text.to_string())
             .unwrap_or_default();
+        assert!(text.contains("Workflow failed to start"), "got: {text}");
+    }
+
+    #[test]
+    fn test_run_workflow_dry_run_does_not_refuse_another_repos_ticket_id() {
+        let (_wf, f, conductor) = admission_fixture();
+        let foreign = setup_repo_with_ticket(&f, "other-repo", "7");
+        let run = |dry_run: bool| {
+            let mut args = args_with("workflow", "agentic");
+            args.insert("repo".to_string(), Value::String("adm-repo".to_string()));
+            args.insert("dry_run".to_string(), Value::Bool(dry_run));
+            args.insert(
+                "inputs".to_string(),
+                serde_json::json!({ "ticket_id": foreign }),
+            );
+            let result = tool_run_workflow(&conductor, &args);
+            result.content[0]
+                .as_text()
+                .map(|t| t.text.to_string())
+                .unwrap_or_default()
+        };
+
+        let text = run(false);
+        assert!(text.contains("a ticket of other-repo"), "got: {text}");
+        // Reaches the launch, which fails under test.
+        let text = run(true);
         assert!(text.contains("Workflow failed to start"), "got: {text}");
     }
 }

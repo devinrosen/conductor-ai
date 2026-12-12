@@ -3430,6 +3430,9 @@ fn test_resolve_in_repo_by_issue_number_hash_and_ulid() {
 
     assert_eq!(syncer.resolve_in_repo(&repo, "42").unwrap().id, ulid);
     assert_eq!(syncer.resolve_in_repo(&repo, "#42").unwrap().id, ulid);
+    let own = format!(" {}#42 ", repo.slug);
+    assert_eq!(syncer.resolve_in_repo(&repo, &own).unwrap().id, ulid);
+    assert!(syncer.resolve_in_repo(&repo, "other-repo#42").is_err());
     assert_eq!(syncer.resolve_in_repo(&repo, &ulid).unwrap().id, ulid);
 }
 
@@ -3476,4 +3479,141 @@ fn test_resolve_in_repo_unknown_suggests_sync() {
         .to_string();
     assert!(err.contains("no ticket 999 in test-repo"), "{err}");
     assert!(err.contains("conductor tickets sync test-repo"), "{err}");
+}
+
+// --- resolve_any_repo tests (#3781) ---
+
+fn repo_named(id: &str, slug: &str) -> crate::repo::Repo {
+    crate::repo::Repo {
+        id: id.to_string(),
+        slug: slug.to_string(),
+        ..make_repo()
+    }
+}
+
+/// Repos `alpha` (a) and `beta` (b), both with #305, and `gamma` (c) with only #7.
+fn setup_shared_number() -> Connection {
+    let conn = setup_db();
+    for (id, slug) in [("b", "beta"), ("a", "alpha"), ("c", "gamma")] {
+        crate::test_helpers::insert_test_repo(&conn, id, slug, &format!("/tmp/{slug}"));
+    }
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets("a", &[make_ticket("305", "Alpha issue")])
+        .unwrap();
+    syncer
+        .upsert_tickets("b", &[make_ticket("305", "Beta issue")])
+        .unwrap();
+    syncer
+        .upsert_tickets("c", &[make_ticket("7", "Gamma issue")])
+        .unwrap();
+    conn
+}
+
+#[test]
+fn test_split_ticket_spec() {
+    assert_eq!(split_ticket_spec("alpha#305"), (Some("alpha"), "305"));
+    assert_eq!(split_ticket_spec(" #305 "), (None, "305"));
+    assert_eq!(split_ticket_spec("305"), (None, "305"));
+    assert_eq!(split_ticket_spec("PROJ-42"), (None, "PROJ-42"));
+    assert_eq!(
+        split_ticket_spec("01TESTTICKET0000000000000A"),
+        (None, "01TESTTICKET0000000000000A")
+    );
+}
+
+#[test]
+fn test_resolve_any_repo_same_number_in_two_repos_is_ambiguous() {
+    let conn = setup_shared_number();
+    let syncer = TicketSyncer::new(&conn);
+    let gamma = repo_named("c", "gamma");
+    // With no current repo, and from a repo that doesn't have the number.
+    for cwd in [None, Some(&gamma)] {
+        let err = syncer.resolve_any_repo("305", None, cwd).unwrap_err();
+        assert!(matches!(err, ConductorError::InvalidInput(_)), "{err:?}");
+        assert!(
+            err.to_string().contains(
+                "'305' matches 2 tickets; use one of: \
+                 alpha#305 (Alpha issue), beta#305 (Beta issue)"
+            ),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn test_resolve_any_repo_prefers_explicit_then_current_repo() {
+    let conn = setup_shared_number();
+    let syncer = TicketSyncer::new(&conn);
+    let alpha = repo_named("a", "alpha");
+    let beta = repo_named("b", "beta");
+
+    let t = syncer.resolve_any_repo("305", None, Some(&beta)).unwrap();
+    assert_eq!(t.title, "Beta issue");
+    let t = syncer
+        .resolve_any_repo("305", Some(&alpha), Some(&beta))
+        .unwrap();
+    assert_eq!(t.title, "Alpha issue");
+}
+
+#[test]
+fn test_resolve_any_repo_explicit_repo_never_falls_back() {
+    let conn = setup_shared_number();
+    let gamma = repo_named("c", "gamma");
+    let err = TicketSyncer::new(&conn)
+        .resolve_any_repo("305", Some(&gamma), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no ticket 305 in gamma"), "{err}");
+}
+
+#[test]
+fn test_resolve_any_repo_single_match_and_not_found() {
+    let conn = setup_shared_number();
+    let syncer = TicketSyncer::new(&conn);
+    let alpha = repo_named("a", "alpha");
+    let t = syncer.resolve_any_repo("7", None, Some(&alpha)).unwrap();
+    assert_eq!(t.title, "Gamma issue");
+    assert!(matches!(
+        syncer.resolve_any_repo("999", None, Some(&alpha)),
+        Err(ConductorError::TicketNotFound { .. })
+    ));
+}
+
+#[test]
+fn test_resolve_any_repo_ulid_is_exact() {
+    let conn = setup_shared_number();
+    let syncer = TicketSyncer::new(&conn);
+    let alpha = repo_named("a", "alpha");
+    let beta_ulid = ticket_ulid(&conn, "b", "305");
+
+    let t = syncer
+        .resolve_any_repo(&beta_ulid, None, Some(&alpha))
+        .unwrap();
+    assert_eq!(t.title, "Beta issue");
+    let err = syncer
+        .resolve_any_repo(&beta_ulid, Some(&alpha), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is beta#305, not a ticket of alpha"), "{err}");
+}
+
+#[test]
+fn test_resolve_any_repo_two_source_types_in_one_repo_lists_ulids() {
+    let conn = setup_shared_number();
+    let syncer = TicketSyncer::new(&conn);
+    let mut other = make_ticket("7", "Other source");
+    other.source_type = "vantage".to_string();
+    syncer.upsert_tickets("c", &[other]).unwrap();
+
+    let gamma = repo_named("c", "gamma");
+    let err = syncer
+        .resolve_any_repo("7", Some(&gamma), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("'7' matches 2 tickets"), "{err}");
+    for t in syncer.list_by_source_id("7").unwrap() {
+        assert!(err.contains(&t.id), "{err}");
+        assert!(err.contains(&t.source_type), "{err}");
+    }
 }

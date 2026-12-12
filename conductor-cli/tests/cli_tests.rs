@@ -3963,3 +3963,125 @@ fn workflow_gate_reject_fails_the_run_by_default() {
         "a person's rejection is a stop"
     );
 }
+
+/// Two registered repos, `alpha` and `beta`, that both have issue #305 (#3781). `alpha`
+/// also has #7 and a worktree.
+struct SharedNumber {
+    home: tempfile::TempDir,
+    alpha: tempfile::TempDir,
+    beta: tempfile::TempDir,
+    alpha_worktree: tempfile::TempDir,
+}
+
+impl SharedNumber {
+    fn new() -> Self {
+        use conductor_core::test_helpers::{insert_test_worktree, make_ticket};
+        let s = Self {
+            home: tempfile::tempdir().unwrap(),
+            alpha: tempfile::tempdir().unwrap(),
+            beta: tempfile::tempdir().unwrap(),
+            alpha_worktree: tempfile::tempdir().unwrap(),
+        };
+        for (slug, checkout) in [("alpha", &s.alpha), ("beta", &s.beta)] {
+            conductor_cmd(s.home.path())
+                .args(["repo", "register"])
+                .arg(format!("https://github.com/example/{slug}.git"))
+                .arg("--local-path")
+                .arg(checkout.path())
+                .assert()
+                .success();
+        }
+        let conn = conductor_core::db::open_database(&s.home.path().join("conductor.db")).unwrap();
+        let config = conductor_core::config::Config::default();
+        let repos = conductor_core::repo::RepoManager::new(&conn, &config);
+        let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+        let alpha = repos.get_by_slug("alpha").unwrap();
+        let beta = repos.get_by_slug("beta").unwrap();
+        syncer
+            .upsert_tickets(
+                &alpha.id,
+                &[
+                    make_ticket("305", "Alpha issue"),
+                    make_ticket("7", "Only in alpha"),
+                ],
+            )
+            .unwrap();
+        syncer
+            .upsert_tickets(&beta.id, &[make_ticket("305", "Beta issue")])
+            .unwrap();
+        insert_test_worktree(
+            &conn,
+            "wt-alpha",
+            &alpha.id,
+            "feat-x",
+            s.alpha_worktree.path().to_str().unwrap(),
+        );
+        s
+    }
+
+    /// `conductor tickets get <args>` run from `cwd`.
+    fn get(&self, cwd: &std::path::Path, args: &[&str]) -> assert_cmd::assert::Assert {
+        conductor_cmd(self.home.path())
+            .current_dir(cwd)
+            .args(["tickets", "get"])
+            .args(args)
+            .assert()
+    }
+}
+
+#[test]
+fn tickets_get_ambiguous_number_lists_the_matches() {
+    let s = SharedNumber::new();
+    s.get(s.home.path(), &["305"])
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("alpha#305 (Alpha issue)"))
+        .stderr(predicate::str::contains("beta#305 (Beta issue)"));
+}
+
+#[test]
+fn tickets_get_prefers_the_current_directorys_repo() {
+    let s = SharedNumber::new();
+    for (cwd, slug, title) in [
+        (&s.alpha, "alpha", "Alpha issue"),
+        (&s.beta, "beta", "Beta issue"),
+        (&s.alpha_worktree, "alpha", "Alpha issue"),
+    ] {
+        s.get(cwd.path(), &["305"])
+            .success()
+            .stdout(predicate::str::contains(format!("Repo:       {slug}\n")))
+            .stdout(predicate::str::contains(title))
+            .stderr(predicate::str::contains("note:").not());
+    }
+}
+
+#[test]
+fn tickets_get_accepts_an_explicit_repo() {
+    let s = SharedNumber::new();
+    for args in [&["beta#305"][..], &["305", "--repo", "beta"]] {
+        s.get(s.alpha.path(), args)
+            .success()
+            .stdout(predicate::str::contains("Repo:       beta\n"))
+            .stdout(predicate::str::contains("Beta issue"));
+    }
+    s.get(s.alpha.path(), &["beta#305", "--repo", "alpha"])
+        .failure()
+        .stderr(predicate::str::contains("names repo beta"));
+    s.get(s.alpha.path(), &["beta#7"])
+        .failure()
+        .stderr(predicate::str::contains("no ticket 7 in beta"));
+}
+
+#[test]
+fn tickets_get_json_names_the_repo_and_keeps_the_note_on_stderr() {
+    let s = SharedNumber::new();
+    let assert = s
+        .get(s.beta.path(), &["7", "--json"])
+        .success()
+        .stderr(predicate::str::contains(
+            "note: no ticket 7 in beta; showing alpha#7",
+        ));
+    let json: serde_json::Value = serde_json::from_slice(&assert.get_output().stdout).unwrap();
+    assert_eq!(json["repo"], "alpha");
+    assert_eq!(json["title"], "Only in alpha");
+}

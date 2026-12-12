@@ -673,17 +673,29 @@ impl<'a> TicketSyncer<'a> {
             .map_err(ticket_not_found(source_id))
     }
 
-    /// Fetch a single ticket by source_id across all repos.
-    /// Returns the first match. Use when the caller does not know the repo_id.
-    pub fn get_by_source_id_any_repo(&self, source_id: &str) -> Result<Ticket> {
-        self.conn
-            .query_row(
-                "SELECT id, repo_id, source_type, source_id, title, body, state, labels, assignee, priority, url, synced_at, raw_json, workflow, agent_map
-                 FROM tickets WHERE source_id = :source_id LIMIT 1",
-                named_params! { ":source_id": source_id },
-                map_ticket_row,
-            )
-            .map_err(ticket_not_found(source_id))
+    /// Every ticket with this source ID, in any repo: issue numbers repeat across repos,
+    /// and two source types can share an ID within one. Ordered by repo slug, then source
+    /// type. Empty when there is none.
+    pub fn list_by_source_id(&self, source_id: &str) -> Result<Vec<Ticket>> {
+        let sql = format!(
+            "SELECT {TICKET_COLS} FROM tickets t JOIN repos r ON r.id = t.repo_id \
+             WHERE t.source_id = :source_id ORDER BY r.slug, t.source_type"
+        );
+        query_collect(
+            self.conn,
+            &sql,
+            named_params! { ":source_id": source_id },
+            map_ticket_row,
+        )
+    }
+
+    /// The slug of the repo `ticket` belongs to.
+    pub fn repo_slug(&self, ticket: &Ticket) -> Result<String> {
+        Ok(self.conn.query_row(
+            "SELECT slug FROM repos WHERE id = :id",
+            named_params! { ":id": ticket.repo_id },
+            |row| row.get("slug"),
+        )?)
     }
 
     /// Fetch a single ticket by its internal (ULID) ID.
@@ -1355,7 +1367,7 @@ impl<'a> TicketSyncer<'a> {
 
     /// Resolve several user-supplied ticket specs to tickets of `repo`, in order.
     ///
-    /// The one place that normalises a spec (trim, leading `#` stripped) and maps an
+    /// The one place that normalises a spec (see [`spec_in_repo`]) and maps an
     /// unresolvable one to [`no_ticket_in_repo_error`]; [`Self::resolve_in_repo`] and
     /// worktree stack creation both go through it.
     pub fn resolve_specs_in_repo(
@@ -1365,13 +1377,99 @@ impl<'a> TicketSyncer<'a> {
     ) -> Result<Vec<Ticket>> {
         let normalised: Vec<String> = specs
             .iter()
-            .map(|s| s.trim().trim_start_matches('#').to_string())
+            .map(|s| spec_in_repo(s, &repo.slug).to_string())
             .collect();
         self.resolve_tickets_in_repo(&repo.id, &normalised)
             .map_err(|e| match e {
                 ConductorError::TicketNotFound { id } => no_ticket_in_repo_error(&id, &repo.slug),
                 e => e,
             })
+    }
+
+    /// Resolve a ticket ID (a ULID or a source ID, without a repo or a leading `#`; see
+    /// [`split_ticket_spec`]) when the repo may not be given (#3781).
+    ///
+    /// A ULID is exact. A source ID is looked up in `repo` only when that is given.
+    /// Otherwise `cwd_repo`'s ticket wins, then a single match in any repo. More than one
+    /// remaining match is a [`ConductorError::InvalidInput`] listing them.
+    pub fn resolve_any_repo(
+        &self,
+        id: &str,
+        repo: Option<&crate::repo::Repo>,
+        cwd_repo: Option<&crate::repo::Repo>,
+    ) -> Result<Ticket> {
+        match self.get_by_id(id) {
+            Ok(ticket) => {
+                if let Some(r) = repo.filter(|r| r.id != ticket.repo_id) {
+                    return Err(ConductorError::InvalidInput(format!(
+                        "ticket {id} is {}#{}, not a ticket of {}",
+                        self.repo_slug(&ticket)?,
+                        ticket.source_id,
+                        r.slug
+                    )));
+                }
+                return Ok(ticket);
+            }
+            Err(ConductorError::TicketNotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+
+        let mut found = self.list_by_source_id(id)?;
+        if let Some(r) = repo {
+            found.retain(|t| t.repo_id == r.id);
+            if found.is_empty() {
+                return Err(no_ticket_in_repo_error(id, &r.slug));
+            }
+        } else if let Some(r) = cwd_repo {
+            if found.iter().any(|t| t.repo_id == r.id) {
+                found.retain(|t| t.repo_id == r.id);
+            }
+        }
+        match found.len() {
+            0 => Err(ConductorError::TicketNotFound { id: id.to_string() }),
+            1 => Ok(found.remove(0)),
+            _ => Err(self.ambiguous_ticket_error(id, &found)?),
+        }
+    }
+
+    /// The error for a source ID with several matches. Each is listed as `<repo>#<id>`, or
+    /// by its ULID when the repo has more than one ticket with that ID.
+    fn ambiguous_ticket_error(&self, id: &str, found: &[Ticket]) -> Result<ConductorError> {
+        let mut labels = Vec::with_capacity(found.len());
+        for t in found {
+            let slug = self.repo_slug(t)?;
+            let in_repo = found.iter().filter(|o| o.repo_id == t.repo_id).count();
+            labels.push(if in_repo > 1 {
+                format!("{} ({slug} {} #{id}: {})", t.id, t.source_type, t.title)
+            } else {
+                format!("{slug}#{id} ({})", t.title)
+            });
+        }
+        Ok(ConductorError::InvalidInput(format!(
+            "'{id}' matches {} tickets; use one of: {}",
+            found.len(),
+            labels.join(", ")
+        )))
+    }
+}
+
+/// Split a user-supplied ticket spec into its repo slug, if any, and the ticket ID:
+/// `<slug>#<id>` names a repo; `#<id>`, `<id>` and a ULID don't.
+pub fn split_ticket_spec(spec: &str) -> (Option<&str>, &str) {
+    let spec = spec.trim();
+    match spec.split_once('#') {
+        Some((slug, id)) if !slug.trim().is_empty() => (Some(slug.trim()), id.trim()),
+        _ => (None, spec.trim_start_matches('#').trim()),
+    }
+}
+
+/// A ticket spec as looked up in the repo `repo_slug`: trimmed, without a leading `#`
+/// or the repo's own `<slug>#`. Another repo's `<slug>#<n>` is returned whole, so it
+/// matches no ticket of this one.
+pub(crate) fn spec_in_repo<'a>(spec: &'a str, repo_slug: &str) -> &'a str {
+    match split_ticket_spec(spec) {
+        (Some(slug), _) if slug != repo_slug => spec.trim(),
+        (_, id) => id,
     }
 }
 
