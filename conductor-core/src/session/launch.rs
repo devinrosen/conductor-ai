@@ -6,6 +6,7 @@
 //! `POST /api/repos/{id}/sessions`. Everything that touches tmux goes through the [`Tmux`]
 //! trait, so tests need neither tmux nor `claude`.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use serde::Serialize;
 
 use crate::config::{conductor_dir, Config, RepoConfig};
 use crate::error::{ConductorError, Result};
+use crate::notify::repo_hooks::shell_quote;
 use crate::repo::{Repo, RepoManager};
 use crate::session::remote_link::SessionHandle;
 use crate::tickets::{Ticket, TicketSyncer};
@@ -176,7 +178,8 @@ impl OpenSessionOutcome {
                 let mut s = format!("Launched {window} in {tmux_session} ({how})");
                 if *created_session {
                     s.push_str(&format!(
-                        ". Created tmux session '{tmux_session}'; attach with: tmux attach -t {tmux_session}"
+                        ". Created tmux session '{tmux_session}'; attach with: tmux attach -t {}",
+                        shell_quote_if_needed(tmux_session)
                     ));
                 }
                 s
@@ -264,13 +267,19 @@ pub struct RealTmux;
 
 impl RealTmux {
     fn run(args: &[&str]) -> Result<std::process::Output> {
-        Command::new("tmux").args(args).output().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ConductorError::InvalidInput("tmux is not installed or not on PATH".into())
-            } else {
-                ConductorError::Io(e)
-            }
-        })
+        // `-u`: without a UTF-8 locale (launchd, cron) tmux replaces control and non-ASCII
+        // characters in its output with `_`, so names would come back wrong (#3777).
+        Command::new("tmux")
+            .arg("-u")
+            .args(args)
+            .output()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ConductorError::InvalidInput("tmux is not installed or not on PATH".into())
+                } else {
+                    ConductorError::Io(e)
+                }
+            })
     }
 
     fn run_ok(args: &[&str]) -> Result<String> {
@@ -385,16 +394,12 @@ impl Tmux for RealTmux {
             "-p",
             "-t",
             pane,
-            "#{session_name}\t#{window_index}",
+            "#{window_index} #{session_name}",
         ])?;
         if !out.status.success() {
             return Ok(None);
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        Ok(text
-            .trim()
-            .split_once('\t')
-            .map(|(s, w)| (s.to_string(), w.to_string())))
+        Ok(parse_pane_target(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn switch_to(&self, pane: &str) -> Result<()> {
@@ -419,6 +424,17 @@ impl Tmux for RealTmux {
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
+
+/// Parse `#{window_index} #{session_name}` into `(session_name, window_index)`.
+///
+/// The index comes first because it never contains a space, while a session name can. tmux
+/// exits 0 and prints empty values for a pane that doesn't exist, so an empty or non-numeric
+/// index means the pane is missing.
+fn parse_pane_target(out: &str) -> Option<(String, String)> {
+    let (index, session) = out.trim_end_matches(['\r', '\n']).split_once(' ')?;
+    let numeric = !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit());
+    (numeric && !session.is_empty()).then(|| (session.to_string(), index.to_string()))
+}
 
 /// The columns of an interactive `agent_runs` row the launcher needs.
 #[derive(Debug, Clone)]
@@ -707,9 +723,24 @@ pub fn claude_args(
     args
 }
 
-/// `tmux attach -t <session> \; select-window -t <target>`.
+/// `s` as one shell word: unchanged when every character is safe unquoted, else quoted.
+pub(crate) fn shell_quote_if_needed(s: &str) -> Cow<'_, str> {
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"_-.:/@%+".contains(&b);
+    if !s.is_empty() && s.bytes().all(safe) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(shell_quote(s))
+    }
+}
+
+/// `tmux attach -t <session> \; select-window -t <target>`, ready to paste in a shell: a name
+/// that needs it, such as one with a space, is quoted.
 pub fn attach_command(session: &str, window_target: &str) -> String {
-    format!("tmux attach -t {session} \\; select-window -t {window_target}")
+    format!(
+        "tmux attach -t {} \\; select-window -t {}",
+        shell_quote_if_needed(session),
+        shell_quote_if_needed(window_target)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1550,6 +1581,67 @@ mod tests {
             }
             o => panic!("unexpected {o:?}"),
         }
+    }
+
+    #[test]
+    fn live_session_with_a_space_in_its_tmux_name_is_focused() {
+        let (conn, config) = setup();
+        add_run(&conn, "a", "s1", "idle", "2024-01-01T00:00:00Z", Some("%3"));
+        let tmux = FakeTmux {
+            session_exists: true,
+            pane_target: Some(("my work".into(), "2".into())),
+            ..FakeTmux::new()
+        };
+        match run(&conn, &config, &req(false), &tmux, true).unwrap() {
+            OpenSessionOutcome::Focused {
+                window_target,
+                attach_command,
+                ..
+            } => {
+                assert_eq!(window_target, "my work:2");
+                assert_eq!(
+                    attach_command,
+                    "tmux attach -t 'my work' \\; select-window -t 'my work:2'"
+                );
+            }
+            o => panic!("unexpected {o:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_pane_target_reads_index_then_session_name() {
+        let target = |s: &str, w: &str| Some((s.to_string(), w.to_string()));
+        assert_eq!(parse_pane_target("2 work\n"), target("work", "2"));
+        assert_eq!(parse_pane_target("0 my work\n"), target("my work", "0"));
+        assert_eq!(parse_pane_target("12 a b é\n"), target("a b é", "12"));
+    }
+
+    #[test]
+    fn parse_pane_target_rejects_a_missing_pane_and_garbled_output() {
+        // tmux prints " \n" with exit status 0 for a pane that doesn't exist.
+        for out in [" \n", "\n", "", "2 \n", " work\n", "x work\n", "work_2\n"] {
+            assert_eq!(parse_pane_target(out), None, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn attach_command_quotes_only_when_needed() {
+        assert_eq!(
+            attach_command("work", "work:2"),
+            "tmux attach -t work \\; select-window -t work:2"
+        );
+        assert_eq!(
+            attach_command("my work", "my work:2"),
+            "tmux attach -t 'my work' \\; select-window -t 'my work:2'"
+        );
+        assert_eq!(
+            attach_command("it's", "it's:2"),
+            r"tmux attach -t 'it'\''s' \; select-window -t 'it'\''s:2'"
+        );
+        assert_eq!(
+            attach_command("$(id)", "$(id):2"),
+            "tmux attach -t '$(id)' \\; select-window -t '$(id):2'"
+        );
     }
 
     #[test]
