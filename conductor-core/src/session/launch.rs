@@ -630,9 +630,18 @@ pub fn start_prompt(
     Some(render_template(template, &vars))
 }
 
+/// Which conversation a launched `claude` has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStart<'a> {
+    /// A new session, shown under `name` in Claude's session lists.
+    New { name: &'a str },
+    /// The past session with this id, which keeps the name it has.
+    Resume { session_id: &'a str },
+}
+
 /// argv for the launched process, starting with `claude`.
 pub fn claude_args(
-    resume: Option<&str>,
+    start: SessionStart<'_>,
     settings: Option<&Path>,
     prompt: Option<&str>,
 ) -> Vec<String> {
@@ -641,10 +650,12 @@ pub fn claude_args(
         args.push("--settings".into());
         args.push(s.to_string_lossy().into_owned());
     }
-    if let Some(id) = resume {
-        args.push("--resume".into());
-        args.push(id.into());
-    }
+    let (flag, value) = match start {
+        SessionStart::New { name } => ("--name", name),
+        SessionStart::Resume { session_id } => ("--resume", session_id),
+    };
+    args.push(flag.into());
+    args.push(value.into());
     if let Some(p) = prompt {
         if p.starts_with('-') {
             args.push("--".into());
@@ -847,6 +858,13 @@ fn open_session_with(
         None => default_window,
     };
 
+    // Named after the stored slug, not the request (which may hold a branch) or the window.
+    let start = match &resume_id {
+        Some(session_id) => SessionStart::Resume { session_id },
+        None => SessionStart::New {
+            name: target.worktree.as_ref().map_or(&repo.slug, |wt| &wt.slug),
+        },
+    };
     let launched = launch_window(
         tmux,
         config,
@@ -854,7 +872,7 @@ fn open_session_with(
             session: &session,
             window: &window,
             cwd: &target.cwd,
-            resume: resume_id.as_deref(),
+            start,
             prompt: prompt.as_deref(),
         },
         hooks_settings,
@@ -986,7 +1004,7 @@ pub(crate) struct LaunchSpec<'a> {
     pub session: &'a str,
     pub window: &'a str,
     pub cwd: &'a str,
-    pub resume: Option<&'a str>,
+    pub start: SessionStart<'a>,
     pub prompt: Option<&'a str>,
 }
 
@@ -1032,7 +1050,7 @@ pub(crate) fn launch_window(
     }
 
     let settings = hooks_settings(spec.cwd)?;
-    let argv = claude_args(spec.resume, settings.as_deref(), spec.prompt);
+    let argv = claude_args(spec.start, settings.as_deref(), spec.prompt);
     let env = launch_env(config);
     let pane_id = if session_exists {
         tmux.new_window_detached(spec.session, spec.window, spec.cwd, &env, &argv)?
@@ -1315,7 +1333,10 @@ mod tests {
         let mut r = req(false);
         r.prompt = Some("  hi \n".into());
         run(&conn, &config, &r, &tmux, false).unwrap();
-        assert_eq!(*tmux.argv.borrow(), vec!["claude", "hi"]);
+        assert_eq!(
+            *tmux.argv.borrow(),
+            vec!["claude", "--name", "fix-1-thing", "hi"]
+        );
 
         // Blank explicit prompt falls through to the generated opener.
         let tmux = FakeTmux {
@@ -1325,8 +1346,8 @@ mod tests {
         r.prompt = Some("  ".into());
         run(&conn, &config, &r, &tmux, false).unwrap();
         let argv = tmux.argv.borrow();
-        assert_eq!(argv.len(), 2);
-        assert!(argv[1].starts_with("Work on #3158"));
+        assert_eq!(argv.len(), 4);
+        assert!(argv[3].starts_with("Work on #3158"));
     }
 
     #[test]
@@ -1344,7 +1365,7 @@ mod tests {
         };
         run(&conn, &config, &req(false), &tmux, false).unwrap();
         assert!(tmux.called("new-window:fix-1-thing"));
-        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "fix-1-thing"]);
     }
 
     #[test]
@@ -1362,7 +1383,7 @@ mod tests {
         let out = run(&conn, &Config::default(), &req(false), &tmux, false);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(out, Ok(OpenSessionOutcome::Launched { .. })));
-        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "fix-1-thing"]);
     }
 
     #[test]
@@ -1374,7 +1395,7 @@ mod tests {
         };
         let out = run(&conn, &config, &req(false), &tmux, false).unwrap();
         assert!(tmux.called("new-window:fix-1-thing"));
-        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "fix-1-thing"]);
         match out {
             OpenSessionOutcome::Launched {
                 mode, prompt_used, ..
@@ -1397,9 +1418,10 @@ mod tests {
         run(&conn, &config, &req(false), &tmux, false).unwrap();
         assert!(tmux.called("new-window:myrepo-3158"));
         let argv = tmux.argv.borrow();
-        assert_eq!(argv.len(), 2);
-        assert!(argv[1].starts_with("Work on #3158 (Fix the thing)"));
-        assert!(argv[1].contains("https://example.com/t"));
+        assert_eq!(argv.len(), 4);
+        assert_eq!(argv[..3], ["claude", "--name", "fix-1-thing"]);
+        assert!(argv[3].starts_with("Work on #3158 (Fix the thing)"));
+        assert!(argv[3].contains("https://example.com/t"));
     }
 
     #[test]
@@ -1452,8 +1474,8 @@ mod tests {
         };
         run(&conn, &config, &req(true), &tmux, false).unwrap();
         let argv = tmux.argv.borrow();
-        assert!(!argv.contains(&"--resume".to_string()));
-        assert!(argv[1].starts_with("Work on MOB-367"));
+        assert_eq!(argv[..3], ["claude", "--name", "fix-1-thing"]);
+        assert!(argv[3].starts_with("Work on MOB-367"));
     }
 
     #[test]
@@ -1633,6 +1655,44 @@ mod tests {
             *tmux.argv.borrow(),
             vec!["claude", "--resume", "s1", "--", "-status please"]
         );
+        r.new_session = true;
+        run(&conn, &config, &r, &tmux, false).unwrap();
+        assert_eq!(
+            *tmux.argv.borrow(),
+            vec!["claude", "--name", "fix-1-thing", "--", "-status please"]
+        );
+    }
+
+    #[test]
+    fn new_session_is_named_by_stored_slug_not_branch_or_window() {
+        let (conn, config) = setup();
+        let tmux = FakeTmux {
+            session_exists: true,
+            ..FakeTmux::new()
+        };
+        let mut r = req(false);
+        r.worktree_slug = Some("feat/test".into());
+        r.window = Some("custom".into());
+        run(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-window:custom"));
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "fix-1-thing"]);
+    }
+
+    #[test]
+    fn claude_args_puts_settings_before_the_session_and_the_prompt_last() {
+        let settings = Some(Path::new("/s.json"));
+        assert_eq!(
+            claude_args(SessionStart::New { name: "n" }, settings, Some("-p")),
+            ["claude", "--settings", "/s.json", "--name", "n", "--", "-p"]
+        );
+        assert_eq!(
+            claude_args(
+                SessionStart::Resume { session_id: "s1" },
+                settings,
+                Some("hi")
+            ),
+            ["claude", "--settings", "/s.json", "--resume", "s1", "hi"]
+        );
     }
 
     #[test]
@@ -1718,7 +1778,7 @@ mod tests {
         run(&conn, &config, &req(false), &tmux, false).unwrap();
         assert_eq!(tmux.argv.borrow().last().unwrap(), "status of feat/test?");
         run(&conn, &config, &req(true), &tmux, false).unwrap();
-        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "fix-1-thing"]);
     }
 
     #[test]
@@ -1887,7 +1947,7 @@ mod tests {
         let tmux = FakeTmux::new();
         let out = run(&conn, &config, &main_req(false), &tmux, false).unwrap();
         assert!(tmux.called("new-session:my-repo"));
-        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "my.repo"]);
         assert_eq!(*tmux.cwd.borrow(), dir.path().to_str().unwrap());
         match out {
             OpenSessionOutcome::Launched {
@@ -1949,7 +2009,7 @@ mod tests {
         assert!(tmux.called("new-window:my-repo"));
         assert_eq!(*tmux.argv.borrow(), vec!["claude", "--resume", "new"]);
         run(&conn, &config, &main_req(true), &tmux, false).unwrap();
-        assert_eq!(*tmux.argv.borrow(), vec!["claude"]);
+        assert_eq!(*tmux.argv.borrow(), vec!["claude", "--name", "my.repo"]);
     }
 
     #[test]
@@ -1964,7 +2024,10 @@ mod tests {
         r.window = Some("a b".into());
         run(&conn, &config, &r, &tmux, false).unwrap();
         assert!(tmux.called("new-window:a-b"));
-        assert_eq!(*tmux.argv.borrow(), vec!["claude", "triage"]);
+        assert_eq!(
+            *tmux.argv.borrow(),
+            vec!["claude", "--name", "my.repo", "triage"]
+        );
     }
 
     #[test]

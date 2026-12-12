@@ -149,7 +149,7 @@ Conductor launches sessions as well as observing them (#3158). One core function
 **Behaviour:**
 1. **The session is live:** focus its pane, using `tmux_pane`.
 2. **The worktree has a past session:** open a window with `claude --resume <newest session_id>`.
-3. **Otherwise:** open a fresh `claude`.
+3. **Otherwise:** open a fresh session with `claude --name <slug>`.
 
 `--new` skips step 2.
 
@@ -158,6 +158,7 @@ Without a worktree (#3763) the same steps apply to the repo's main checkout (`lo
 **Details:**
 - **tmux session:** configurable, default `work`. If it doesn't exist, conductor creates it detached and shows `tmux attach -t work`.
 - **Window name:** the linked ticket's key, lowercased, or the worktree slug when no ticket is linked.
+- **Session name (#3774):** a fresh session is named after the worktree slug, or the repo slug for the main checkout, so it is recognisable in the Claude app's session list. `--window` doesn't change it. Resumed and taken-over sessions get no `--name` and keep the name they have.
 - **Start prompt:**
   - **Fresh session with a linked ticket:** an opener generated from a template that can be overridden per repo.
   - **No ticket:** a blank session.

@@ -579,8 +579,9 @@ fn all_tools() -> Vec<Tool> {
             "Open, resume or locate the interactive Claude Code session of a worktree, or of \
              the repo's main checkout when `slug` is omitted, in tmux. \
              If a session is already live, returns where it is; otherwise resumes the newest \
-             past session, or starts a fresh one (`new`). Never switches the user's tmux focus: \
-             it returns the attach command instead.",
+             past session, or starts a fresh one (`new`), which Claude's session lists show \
+             under the worktree slug, or the repo slug for the main checkout. Never \
+             switches the user's tmux focus: it returns the attach command instead.",
             schema_typed(&[
                 ("repo", "string", "Repo slug", true),
                 (
