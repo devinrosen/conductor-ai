@@ -2190,7 +2190,7 @@ pub fn get_gate_analytics(
 ) -> Result<Vec<GateAnalyticsRow>> {
     let wait_ms = ms_between_sql("wrs.started_at", "wrs.ended_at");
     let mut stmt = conn.prepare_cached(&format!(
-            "WITH gate_rows AS ( \
+        "WITH gate_rows AS ( \
                SELECT \
                  wrs.step_name, \
                  wrs.status, \
@@ -2227,7 +2227,7 @@ pub fn get_gate_analytics(
              FROM ranked \
              GROUP BY step_name \
              ORDER BY total_gate_hits DESC, step_name"
-        ))?;
+    ))?;
     let rows = stmt.query_map(
         named_params! { ":workflow_name": workflow_name, ":days": days },
         |row| {
@@ -2252,7 +2252,7 @@ pub fn get_gate_analytics(
 pub fn get_all_pending_gates(conn: &Connection) -> Result<Vec<PendingGateAnalyticsRow>> {
     let wait_ms_so_far = ms_between_sql("COALESCE(wrs.started_at, datetime('now'))", "'now'");
     let sql = format!(
-            "SELECT \
+        "SELECT \
                wrs.id AS step_id, \
                wrs.step_name, \
                COALESCE(wrs.gate_type, wrs.step_name) AS gate_type, \
@@ -2266,8 +2266,8 @@ pub fn get_all_pending_gates(conn: &Connection) -> Result<Vec<PendingGateAnalyti
              WHERE wrs.status = 'waiting' \
                AND {gate_pred} \
              ORDER BY wrs.started_at ASC",
-            gate_pred = gate_step_sql("wrs"),
-        );
+        gate_pred = gate_step_sql("wrs"),
+    );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map([], |row| {
         Ok(PendingGateAnalyticsRow {
