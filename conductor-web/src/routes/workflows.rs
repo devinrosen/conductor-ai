@@ -2037,13 +2037,7 @@ pub async fn approve_gate(
     Path(id): Path<String>,
     Json(req): Json<GateActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !peer.ip().is_loopback() {
-        return Err(ApiError::Core(
-            conductor_core::error::ConductorError::InvalidInput(
-                "gate approval is only permitted from localhost".to_string(),
-            ),
-        ));
-    }
+    super::ensure_loopback(peer, "gate approval")?;
     let db = state.db.lock().await;
 
     let step = find_waiting_gate_or_err(&db, &id)?;
@@ -2102,13 +2096,7 @@ pub async fn reject_gate(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if !peer.ip().is_loopback() {
-        return Err(ApiError::Core(
-            conductor_core::error::ConductorError::InvalidInput(
-                "gate rejection is only permitted from localhost".to_string(),
-            ),
-        ));
-    }
+    super::ensure_loopback(peer, "gate rejection")?;
     // Not `Option<Json<_>>`: that is `None` only without a Content-Type header, and
     // clients send an empty body with `Content-Type: application/json`.
     let req = if body.trim_ascii().is_empty() {
@@ -3058,6 +3046,7 @@ mod tests {
             events: EventBus::new(1),
             db_path: test_db_path.clone(),
             workflow_done_notify: Some(Arc::clone(&notify)),
+            opened_sessions: Default::default(),
         };
         {
             let db = state.db.lock().await;

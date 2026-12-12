@@ -171,6 +171,7 @@ async fn main() -> Result<()> {
         events: EventBus::new(64),
         db_path: db_path(),
         workflow_done_notify: None,
+        opened_sessions: Default::default(),
     };
 
     // Spawn a background task that periodically reaps orphaned runs,

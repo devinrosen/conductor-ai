@@ -47,6 +47,10 @@ use crate::routes::repos::{
     SetModelRequest as RepoSetModelRequest, UpdateRepoSettingsRequest,
 };
 #[allow(unused_imports)]
+use crate::routes::sessions::{
+    OpenRepoSessionRequest, OpenRepoSessionResponse, OpenedSessionState, SessionLinkResponse,
+};
+#[allow(unused_imports)]
 use crate::routes::tickets::{SyncResult, TicketDetail, TicketListQuery, TicketListResponse};
 #[allow(unused_imports)]
 use crate::routes::workflows::{
@@ -81,6 +85,9 @@ use conductor_core::stats::ThemeUnlockStats;
         crate::routes::repos::list_github_orgs_handler,
         crate::routes::repos::discover_github_repos_handler,
         crate::routes::repos::list_prs,
+        // Interactive Claude sessions
+        crate::routes::sessions::open_repo_session,
+        crate::routes::sessions::get_session_link,
         // Worktrees
         crate::routes::worktrees::list_all_worktrees,
         crate::routes::worktrees::list_worktrees,
@@ -245,6 +252,10 @@ use conductor_core::stats::ThemeUnlockStats;
             RegisterRepoRequest,
             DiscoverableRepo,
             DiscoverReposQuery,
+            OpenRepoSessionRequest,
+            OpenRepoSessionResponse,
+            OpenedSessionState,
+            SessionLinkResponse,
             CreateWorktreeRequest,
             CreateWorktreeResponse,
             WorktreeListQuery,

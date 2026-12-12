@@ -338,6 +338,7 @@ mod tests {
             events: EventBus::new(1),
             db_path: tmp.path().to_path_buf(),
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         };
         (state, tmp)
     }

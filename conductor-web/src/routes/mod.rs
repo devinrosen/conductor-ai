@@ -7,17 +7,31 @@ pub mod issue_sources;
 pub mod model_config;
 pub mod push;
 pub mod repos;
+pub mod sessions;
 pub mod slack;
 pub mod stats;
 pub mod tickets;
 pub mod workflows;
 pub mod worktrees;
 
+use crate::error::ApiError;
 use crate::state::AppState;
 use axum::http::{header, HeaderValue, Method};
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
+use conductor_core::error::ConductorError;
+use std::net::SocketAddr;
 use tower_http::cors::CorsLayer;
+
+/// Reject a request whose peer isn't on this machine. `action` starts the error message.
+pub(crate) fn ensure_loopback(peer: SocketAddr, action: &str) -> Result<(), ApiError> {
+    if peer.ip().is_loopback() {
+        return Ok(());
+    }
+    Err(ApiError::Core(ConductorError::InvalidInput(format!(
+        "{action} is only permitted from localhost"
+    ))))
+}
 
 /// Build the API router with CORS restricted to the given origins.
 ///
@@ -64,6 +78,12 @@ pub fn api_router() -> Router<AppState> {
         )
         // PRs
         .route("/api/repos/{id}/prs", get(repos::list_prs))
+        // Interactive Claude sessions
+        .route(
+            "/api/repos/{id}/sessions",
+            post(sessions::open_repo_session),
+        )
+        .route("/api/sessions/{handle}", get(sessions::get_session_link))
         // Worktrees
         .route("/api/worktrees", get(worktrees::list_all_worktrees))
         .route(

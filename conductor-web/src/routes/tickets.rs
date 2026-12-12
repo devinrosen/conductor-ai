@@ -306,6 +306,7 @@ mod tests {
             events: EventBus::new(1),
             db_path: std::path::PathBuf::new(),
             workflow_done_notify: None,
+            opened_sessions: Default::default(),
         }
     }
 

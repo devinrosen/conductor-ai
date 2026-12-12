@@ -2,8 +2,9 @@
 //! main checkout (#3763), in tmux (RFC 021 §5, #3158).
 //!
 //! [`open_session`] is the single entry point behind `conductor session open`, the
-//! `conductor_open_session` MCP tool and the TUI `C` key. Everything that touches tmux
-//! goes through the [`Tmux`] trait, so tests need neither tmux nor `claude`.
+//! `conductor_open_session` MCP tool, the TUI `C` key and conductor-web's
+//! `POST /api/repos/{id}/sessions`. Everything that touches tmux goes through the [`Tmux`]
+//! trait, so tests need neither tmux nor `claude`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +16,7 @@ use serde::Serialize;
 use crate::config::{conductor_dir, Config, RepoConfig};
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
+use crate::session::remote_link::SessionHandle;
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::worktree::{Worktree, WorktreeManager};
 
@@ -198,6 +200,27 @@ impl OpenSessionOutcome {
             Self::Focused { switched, .. } | Self::Launched { switched, .. } => *switched,
             Self::LiveNoPane { .. } => false,
         }
+    }
+
+    /// The handle of the process this outcome is about, or `None` when it is unknown. A
+    /// launched session is running by now, so failing to read its pane's pid is not an error.
+    pub fn session_handle(
+        &self,
+        conn: &Connection,
+        tmux: &dyn Tmux,
+    ) -> Result<Option<SessionHandle>> {
+        let pid = match self {
+            Self::Focused { run_id, .. } | Self::LiveNoPane { run_id } => {
+                interactive_run(conn, run_id)?
+                    .and_then(|r| r.subprocess_pid)
+                    .and_then(|p| u32::try_from(p).ok())
+            }
+            Self::Launched { pane_id, .. } => tmux.pane_pid(pane_id).unwrap_or_else(|e| {
+                tracing::warn!(pane = %pane_id, error = %e, "could not read the session's pid");
+                None
+            }),
+        };
+        Ok(pid.map(SessionHandle::for_pid))
     }
 }
 
@@ -452,6 +475,13 @@ pub fn interactive_runs_for_session(
     interactive_rows_where(conn, "session_id = ?1", session_id)
 }
 
+/// The interactive run `run_id`, or `None` when there is no such row.
+fn interactive_run(conn: &Connection, run_id: &str) -> Result<Option<InteractiveRunRow>> {
+    Ok(interactive_rows_where(conn, "id = ?1", run_id)?
+        .into_iter()
+        .next())
+}
+
 pub(crate) fn is_live_status(status: &str) -> bool {
     matches!(status, "running" | "waiting_for_feedback" | "idle")
 }
@@ -488,16 +518,33 @@ pub fn newest_session_id(rows: &[InteractiveRunRow]) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `.` and `:` are tmux target separators; whitespace is awkward. Replace them with `-`.
+/// The one character set conductor allows in a tmux window name. tmux format-expands `-n`
+/// (`#(…)` runs a shell command), reads `.` and `:` as target separators, and the name is also
+/// part of the attach command a user pastes into a shell.
+fn is_window_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Refuse a requested window name with a character outside that set, for a front end that
+/// rejects such a name rather than have [`sanitize_window_name`] rewrite it.
+pub fn ensure_safe_window_name(name: &str) -> Result<()> {
+    if name.chars().all(is_window_name_char) {
+        Ok(())
+    } else {
+        Err(ConductorError::InvalidInput(
+            "window may only contain ASCII letters, digits, '_' and '-'".into(),
+        ))
+    }
+}
+
+/// Every window name conductor gives tmux goes through this: other characters become `-`, and a
+/// name with nothing left of its own becomes `claude`.
 pub(crate) fn sanitize_window_name(name: &str) -> String {
+    if !name.chars().any(is_window_name_char) {
+        return "claude".to_string();
+    }
     name.chars()
-        .map(|c| {
-            if c == '.' || c == ':' || c.is_whitespace() {
-                '-'
-            } else {
-                c
-            }
-        })
+        .map(|c| if is_window_name_char(c) { c } else { '-' })
         .collect()
 }
 
@@ -679,7 +726,9 @@ pub(crate) fn write_hooks_settings_file() -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn claude_dir(config: &Config) -> Option<PathBuf> {
+/// Claude Code's config directory: conductor's `claude_config_dir`, then `$CLAUDE_CONFIG_DIR`,
+/// then `~/.claude`.
+pub fn claude_dir(config: &Config) -> Option<PathBuf> {
     config
         .general
         .resolve_optional_claude_dir()
@@ -736,7 +785,12 @@ fn open_session_with(
     settle: Duration,
 ) -> Result<OpenSessionOutcome> {
     let repo = RepoManager::new(conn, config).get_by_slug(&req.repo_slug)?;
-    let target = resolve_target(conn, config, &repo, req.worktree_slug.as_deref())?;
+    let worktree = req
+        .worktree_slug
+        .as_deref()
+        .map(|slug| WorktreeManager::new(conn, config).get_by_slug_or_branch(&repo.id, slug))
+        .transpose()?;
+    let target = resolve_target(conn, &repo, worktree)?;
     let rows = &target.rows;
 
     // 1. Already live: focus rather than open a second session on the same transcript.
@@ -829,21 +883,30 @@ fn open_session_with(
 }
 
 /// Where [`open_session`] opens, and the interactive runs that belong there.
-struct OpenTarget {
+pub struct OpenTarget {
     cwd: String,
     rows: Vec<InteractiveRunRow>,
     /// `None` for the repo's main checkout.
-    worktree: Option<Worktree>,
+    pub worktree: Option<Worktree>,
 }
 
-/// The worktree named by `worktree_slug`, or the repo's main checkout when it is `None`.
-fn resolve_target(
+impl OpenTarget {
+    /// The live run of this target whose process is `handle`'s, once the session hook has
+    /// recorded it.
+    pub fn live_run_of(&self, handle: &SessionHandle) -> Option<&InteractiveRunRow> {
+        let pid = i64::from(handle.pid());
+        find_live(&self.rows, &|r| r.subprocess_pid == Some(pid))
+    }
+}
+
+/// The target in `repo`: `worktree`, which must be one of its worktrees and active, or the
+/// main checkout when it is `None`.
+pub fn resolve_target(
     conn: &Connection,
-    config: &Config,
     repo: &Repo,
-    worktree_slug: Option<&str>,
+    worktree: Option<Worktree>,
 ) -> Result<OpenTarget> {
-    let Some(slug) = worktree_slug else {
+    let Some(wt) = worktree else {
         if !Path::new(&repo.local_path).is_dir() {
             return Err(ConductorError::InvalidInput(format!(
                 "repo {}: its checkout {} does not exist or is not a directory; \
@@ -857,7 +920,6 @@ fn resolve_target(
             worktree: None,
         });
     };
-    let wt = WorktreeManager::new(conn, config).get_by_slug_or_branch(&repo.id, slug)?;
     if !wt.is_active() {
         return Err(ConductorError::InvalidInput(format!(
             "worktree {} is not active; cannot open a session in it",
@@ -1457,6 +1519,29 @@ mod tests {
     }
 
     #[test]
+    fn session_handle_is_the_pane_pid_or_the_live_runs_pid() {
+        let (conn, config) = setup();
+        let tmux = FakeTmux::new();
+        let launched = run(&conn, &config, &req(false), &tmux, false).unwrap();
+        let handle = launched.session_handle(&conn, &tmux).unwrap().unwrap();
+        assert_eq!(handle.pid(), super::test_support::FAKE_PANE_PID);
+
+        add_run(&conn, "a", "s1", "running", "2024-01-01T00:00:00Z", None);
+        let live = run(&conn, &config, &req(false), &tmux, true).unwrap();
+        let handle = live.session_handle(&conn, &tmux).unwrap().unwrap();
+        assert_eq!(handle.pid(), 4242);
+
+        let repo = RepoManager::new(&conn, &config).get_by_id("r1").unwrap();
+        let wt = WorktreeManager::new(&conn, &config)
+            .get_by_id_for_repo("w1", "r1")
+            .unwrap();
+        let target = resolve_target(&conn, &repo, Some(wt)).unwrap();
+        assert_eq!(target.live_run_of(&handle).unwrap().id, "a");
+        let other = SessionHandle::for_pid(super::test_support::FAKE_PANE_PID);
+        assert!(target.live_run_of(&other).is_none());
+    }
+
+    #[test]
     fn dead_pid_does_not_count_as_live() {
         let (conn, config) = setup();
         add_run(
@@ -1581,6 +1666,47 @@ mod tests {
     }
 
     #[test]
+    fn window_names_keep_only_safe_characters() {
+        assert_eq!(sanitize_window_name("My_window-2"), "My_window-2");
+        assert_eq!(
+            sanitize_window_name("x#(touch${IFS}/tmp/x)"),
+            "x--touch--IFS--tmp-x-"
+        );
+        assert_eq!(sanitize_window_name("a'b\"c`d;é"), "a-b-c-d--");
+        assert_eq!(sanitize_window_name(""), "claude");
+        assert_eq!(sanitize_window_name("#()"), "claude");
+        assert!(ensure_safe_window_name("My_window-2").is_ok());
+        assert!(ensure_safe_window_name("#(id)").is_err());
+    }
+
+    #[test]
+    fn default_and_explicit_window_names_are_sanitized_before_tmux() {
+        let (conn, config) = setup();
+        conn.execute("UPDATE worktrees SET slug = 'x#(id)' WHERE id = 'w1'", [])
+            .unwrap();
+        let mut r = req(false);
+        r.worktree_slug = Some("x#(id)".into());
+        let tmux = FakeTmux::new();
+        run(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-session:x--id-"));
+
+        r.window = Some("#(touch x)".into());
+        let tmux = FakeTmux::new();
+        let out = run(&conn, &config, &r, &tmux, false).unwrap();
+        assert!(tmux.called("new-session:--touch-x-"));
+        assert!(out.attach_command().unwrap().ends_with(":--touch-x-"));
+
+        // The taken-name check looks up the sanitized name.
+        let taken = FakeTmux {
+            session_exists: true,
+            windows: vec!["--touch-x-".into()],
+            ..FakeTmux::new()
+        };
+        let err = run(&conn, &config, &r, &taken, false).unwrap_err();
+        assert!(err.to_string().contains("already exists"));
+    }
+
+    #[test]
     fn resume_template_applies_only_when_resuming() {
         let (conn, mut config) = setup();
         config.sessions.resume_template = Some("status of {{branch}}?".into());
@@ -1676,6 +1802,18 @@ mod tests {
                 .as_deref(),
             Some("old")
         );
+    }
+
+    #[test]
+    fn interactive_run_finds_only_interactive_rows_by_id() {
+        let (conn, _config) = setup();
+        seed_interactive(&conn, "a", "s1", "2024-01-01T00:00:00Z");
+        let headless = crate::agent::AgentManager::new(&conn)
+            .create_run(Some("w1"), "headless", None)
+            .unwrap();
+        assert_eq!(interactive_run(&conn, "a").unwrap().unwrap().id, "a");
+        assert!(interactive_run(&conn, &headless.id).unwrap().is_none());
+        assert!(interactive_run(&conn, "nope").unwrap().is_none());
     }
 
     #[test]
