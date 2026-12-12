@@ -492,6 +492,7 @@ mod tests {
     use super::super::setup_db;
     use super::super::AgentManager;
     use crate::agent::status::AgentRunStatus;
+    use crate::agent::INTERACTIVE_RUNTIME;
 
     #[test]
     fn test_log_path_for_run_default_path() {
