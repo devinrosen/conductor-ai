@@ -927,7 +927,12 @@ mod tests {
 
             let config = Config::default();
             unregister(&RepoManager::new(&conn, &config)).unwrap();
-            for table in ["repos", "agent_runs", "agent_run_events", "feedback_requests"] {
+            for table in [
+                "repos",
+                "agent_runs",
+                "agent_run_events",
+                "feedback_requests",
+            ] {
                 let n: i64 = conn
                     .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
                     .unwrap();
