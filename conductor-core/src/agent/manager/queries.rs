@@ -1708,4 +1708,50 @@ mod tests {
         assert_eq!(by_repo["r1"].len(), 1);
         assert_eq!(by_repo["r1"][0].summary, "headless");
     }
+
+    #[test]
+    fn delete_main_checkout_runs_only_deletes_that_repos_interactive_main_runs() {
+        use crate::test_helpers::{insert_test_agent_run_with, TestAgentRun};
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
+             VALUES ('r2', 'other-repo', '/tmp/other', 'https://github.com/test/other.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let mgr = AgentManager::new(&conn);
+        let seed = |id: &str, worktree_id: Option<&str>, runtime: &str| {
+            insert_test_agent_run_with(
+                &conn,
+                &TestAgentRun {
+                    id,
+                    worktree_id,
+                    session_id: None,
+                    status: "completed",
+                    runtime,
+                    parent_run_id: None,
+                    started_at: "2024-01-01T00:00:00Z",
+                },
+            );
+        };
+        seed("main-r1", None, INTERACTIVE_RUNTIME);
+        seed("wt-r1", Some("w1"), INTERACTIVE_RUNTIME);
+        seed("headless-r1", None, "claude");
+        // Repo r2's main-checkout session.
+        seed("main-r2", None, INTERACTIVE_RUNTIME);
+        conn.execute("UPDATE agent_runs SET repo_id = 'r2' WHERE id = 'main-r2'", [])
+            .unwrap();
+
+        assert_eq!(mgr.delete_main_checkout_runs("r1").unwrap(), 1);
+
+        let mut ids: Vec<String> = conn
+            .prepare("SELECT id FROM agent_runs ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["headless-r1", "main-r2", "wt-r1"]);
+    }
 }
