@@ -37,6 +37,8 @@
 #              state "DISMISSED", any other "COMMENTED"; commit_id comes from the body's
 #              <!-- conductor-review-commit: SHA --> marker ("" without one).
 #   The comments are read through GraphQL: the REST API doesn't say whether one is minimized.
+#   GraphQL leaves the "[bot]" suffix off an app's login, so a Bot author's login gets it here,
+#   as REST reports it and TRUSTED_REVIEW_BOTS names it; a User's login is unchanged (#3779).
 #   Exits non-zero when the lookup fails or the setting is invalid.
 #
 # conductor_review_by_id OWNER/REPO PR ID
@@ -179,7 +181,10 @@ _REVIEW_COMMENT_JQ='
   [.[] | if type == "array" then .[] else . end
    | select((.body // "") | contains("<!-- conductor-review -->"))
    | {id: .databaseId, node_id: .id,
-      user: {login: (.author.login // ""), type: (.author.__typename // "")},
+      user: {login: ((.author.login // "") as $l
+                     | if .author.__typename == "Bot" and $l != "" and ($l | endswith("[bot]") | not)
+                       then $l + "[bot]" else $l end),
+             type: (.author.__typename // "")},
       author_association: (.authorAssociation // "NONE"),
       body: (.body // ""),
       submitted_at: .createdAt, created_at: .createdAt,

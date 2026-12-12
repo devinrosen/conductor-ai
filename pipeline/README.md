@@ -456,7 +456,9 @@ With `delivery = "comment"`:
   `pushback-disputed.sh`, `review-scope.sh`, `reuse-review.sh`, `check-pr-ready.sh`) get it from
   `lib-review-delivery.sh`'s `conductor_reviews`, which returns the review comments in the REST
   review shape: a folded comment counts as dismissed, and its commit comes from the
-  `<!-- conductor-review-commit: SHA -->` marker every review body now carries;
+  `<!-- conductor-review-commit: SHA -->` marker every review body now carries. An app's login
+  is returned with its `[bot]` suffix, which GraphQL leaves out, so `TRUSTED_REVIEW_BOTS` takes
+  the same names with either delivery (#3779);
 - `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
   reviewer's login, since that login is usually the person whose replies the step collects.
 
