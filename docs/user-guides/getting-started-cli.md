@@ -286,6 +286,17 @@ Without a worktree it opens the repo's main checkout (its registered `local_path
 
 Other flags: `--prompt <text>`, `--window <name>` (default: the ticket key, or the worktree slug; the repo slug for the main checkout), `--no-focus` and `--json`. Inside tmux it switches to the window unless `--no-focus` is given (for scripts, or a manager session launching on someone's behalf); elsewhere, or with `--no-focus`, it prints `tmux attach -t work \; select-window -t <window>`. In the TUI, press `C` on a worktree. The `conductor_open_session` MCP tool does the same (omit `slug` for the main checkout) but never switches focus.
 
+conductor-web can open a session too, for clients such as the iOS app. Both routes accept only requests from the same machine (`tailscale serve` works):
+
+```bash
+# {} opens the main checkout; "prompt", "new_session" and "window" are optional
+curl -X POST localhost:3000/api/repos/<repo-id>/sessions \
+  -H 'Content-Type: application/json' -d '{"worktree_id": "<worktree-id>"}'
+curl localhost:3000/api/sessions/<handle>
+```
+
+The POST returns a `handle` and a `remote_control_url` that opens the session in the Claude app. The URL is null until Remote Control connects, so poll the second route with the handle until it appears or `live` is false. It stays null if Remote Control is off in Claude Code.
+
 Configure it in `~/.conductor/config.toml`; a repo's `.conductor/config.toml` can override the two templates:
 
 ```toml

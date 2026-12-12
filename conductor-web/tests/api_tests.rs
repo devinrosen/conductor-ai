@@ -33,6 +33,7 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
         events: EventBus::new(64),
         db_path,
         workflow_done_notify: None,
+        opened_sessions: Default::default(),
     };
 
     let app = api_router()

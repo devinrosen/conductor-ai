@@ -138,10 +138,13 @@ plugin/
 
 ### 5. Launching and resuming sessions
 
-Conductor launches sessions as well as observing them (#3158). One core function backs three surfaces:
+Conductor launches sessions as well as observing them (#3158). One core function backs four surfaces:
 - a TUI key on a worktree ("open session");
 - `conductor session open <repo> [<worktree>] [--new] [--prompt <text> | --prompt-file <path|->] [--window <name>] [--no-focus] [--json]`;
-- an MCP tool, `conductor_open_session`, which never switches tmux focus (it returns the attach command), so a manager session can't steal the developer's view.
+- an MCP tool, `conductor_open_session`, which never switches tmux focus (it returns the attach command), so a manager session can't steal the developer's view;
+- two loopback-only conductor-web routes (#3764), for the iOS app. `POST /api/repos/{id}/sessions` opens the main checkout, or the worktree given as `worktree_id`, and never switches tmux focus. It returns a `state` (`started`, `resumed` or `live`), a `handle` and the session's Remote Control URL. `GET /api/sessions/{handle}` returns the URL again.
+
+**The Remote Control URL** is null until Remote Control connects, usually a few seconds after launch, so the client polls the GET route. Conductor reads it on request from Claude Code's `<claude dir>/sessions/<pid>.json` (`https://claude.ai/code/<bridgeSessionId>`) and stores nothing. That file is undocumented, so a missing or unexpected one means "no link yet", never an error. The handle is the Claude process (`<pid>-<start time>`), not the folder, because several sessions can share a folder, and not the run, because the run row doesn't exist until the session hook fires.
 
 **Behaviour:**
 1. **The session is live:** focus its pane, using `tmux_pane`.

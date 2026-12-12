@@ -26,6 +26,7 @@ fn state_with_file_db(setup: impl FnOnce(&rusqlite::Connection)) -> (AppState, N
         events: EventBus::new(1),
         db_path,
         workflow_done_notify: None,
+        opened_sessions: Default::default(),
     };
     (state, tmp)
 }

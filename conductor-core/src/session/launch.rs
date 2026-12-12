@@ -2,8 +2,9 @@
 //! main checkout (#3763), in tmux (RFC 021 §5, #3158).
 //!
 //! [`open_session`] is the single entry point behind `conductor session open`, the
-//! `conductor_open_session` MCP tool and the TUI `C` key. Everything that touches tmux
-//! goes through the [`Tmux`] trait, so tests need neither tmux nor `claude`.
+//! `conductor_open_session` MCP tool, the TUI `C` key and conductor-web's
+//! `POST /api/repos/{id}/sessions`. Everything that touches tmux goes through the [`Tmux`]
+//! trait, so tests need neither tmux nor `claude`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -452,6 +453,13 @@ pub fn interactive_runs_for_session(
     interactive_rows_where(conn, "session_id = ?1", session_id)
 }
 
+/// The interactive run `run_id`, or `None` when there is no such row.
+pub fn interactive_run(conn: &Connection, run_id: &str) -> Result<Option<InteractiveRunRow>> {
+    Ok(interactive_rows_where(conn, "id = ?1", run_id)?
+        .into_iter()
+        .next())
+}
+
 pub(crate) fn is_live_status(status: &str) -> bool {
     matches!(status, "running" | "waiting_for_feedback" | "idle")
 }
@@ -679,7 +687,9 @@ pub(crate) fn write_hooks_settings_file() -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) fn claude_dir(config: &Config) -> Option<PathBuf> {
+/// Claude Code's config directory: conductor's `claude_config_dir`, then `$CLAUDE_CONFIG_DIR`,
+/// then `~/.claude`.
+pub fn claude_dir(config: &Config) -> Option<PathBuf> {
     config
         .general
         .resolve_optional_claude_dir()
@@ -1676,6 +1686,18 @@ mod tests {
                 .as_deref(),
             Some("old")
         );
+    }
+
+    #[test]
+    fn interactive_run_finds_only_interactive_rows_by_id() {
+        let (conn, _config) = setup();
+        seed_interactive(&conn, "a", "s1", "2024-01-01T00:00:00Z");
+        let headless = crate::agent::AgentManager::new(&conn)
+            .create_run(Some("w1"), "headless", None)
+            .unwrap();
+        assert_eq!(interactive_run(&conn, "a").unwrap().unwrap().id, "a");
+        assert!(interactive_run(&conn, &headless.id).unwrap().is_none());
+        assert!(interactive_run(&conn, "nope").unwrap().is_none());
     }
 
     #[test]
