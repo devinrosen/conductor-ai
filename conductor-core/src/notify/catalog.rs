@@ -224,7 +224,7 @@ const GATE_WAITING_FIELDS: &[EventField] = &[
     ),
     f(
         "step_name",
-        "Gate step name, or `<n> gates pending` for a grouped notification",
+        "Gate step name, or `<n> gates pending` for a grouped notification (`<n>` is `count`)",
     ),
     maybe(
         "repo_slug",
@@ -237,7 +237,7 @@ const GATE_WAITING_FIELDS: &[EventField] = &[
     ),
     maybe(
         "count",
-        "Number of gates pending in the run; grouped notifications only",
+        "Number of gates this notification announces; grouped notifications only",
     ),
     TIMESTAMP,
 ];
