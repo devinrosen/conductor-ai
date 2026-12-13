@@ -16,7 +16,9 @@
 # no required checks, how many more times to read them, and how long to sleep before each
 # read, before treating the list as empty (#3642). Right after a push GitHub hasn't
 # registered the checks yet. The recheck steps set EMPTY_CHECKS_POLLS=0, since
-# wait-for-pr-checks has already waited before them. A dry run doesn't poll.
+# wait-for-pr-checks has already waited before them. A dry run doesn't poll, and neither does a
+# PR whose base branch says `[ci] pr_checks = false` in .conductor/pipeline.toml (the repo's PRs
+# run no CI, #3812; pr_runs_no_ci in lib-pr-checks.sh). Checks that are reported always count.
 #
 # Checks, in order: an open non-draft PR; not a release/* -> default branch PR; the
 # repo's verify recipe exists on the branch, or the base gained it after the branch forked,
@@ -283,16 +285,21 @@ fi
 # 5. Required checks (read by lib-pr-checks.sh: gh's JSON counts whatever its exit code).
 read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
 # No checks yet may mean GitHub hasn't registered them for a fresh push (#3642): read again
-# for a short window before treating the list as empty.
+# for a short window before treating the list as empty, unless the base branch says that the
+# repo's PRs run no CI (#3812).
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] && [ "${EMPTY_CHECKS_POLLS}" -gt 0 ] && ! is_true "${DRY_RUN}"; then
-  echo "Note: ${CHECKS_EMPTY_REASON:-no required checks reported} yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
-  polls=0
-  while [ "${polls}" -lt "${EMPTY_CHECKS_POLLS}" ]; do
-    sleep "${EMPTY_CHECKS_INTERVAL}"
-    read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
-    polls=$((polls + 1))
-    [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] || break
-  done
+  if pr_runs_no_ci "${BASE_BRANCH}"; then
+    echo "Note: origin/${BASE_BRANCH} sets [ci] pr_checks = false; not waiting for checks to register." >&2
+  else
+    echo "Note: ${CHECKS_EMPTY_REASON:-no required checks reported} yet for PR #${PR_NUMBER}; waiting up to $((EMPTY_CHECKS_POLLS * EMPTY_CHECKS_INTERVAL))s for them to register." >&2
+    polls=0
+    while [ "${polls}" -lt "${EMPTY_CHECKS_POLLS}" ]; do
+      sleep "${EMPTY_CHECKS_INTERVAL}"
+      read_required_checks "${PR_NUMBER}" || fail "${CHECKS_ERROR}"
+      polls=$((polls + 1))
+      [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ] || break
+    done
+  fi
 fi
 REQUIRED_NAMES=$(printf '%s' "${CHECKS}" | jq -r '[.[].name] | join(",")')
 if [ "$(printf '%s' "${CHECKS}" | jq 'length')" -eq 0 ]; then

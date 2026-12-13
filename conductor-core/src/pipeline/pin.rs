@@ -28,6 +28,28 @@ struct PipelineConfig {
     /// The keys are agent names, so any key is allowed inside the table.
     #[serde(default)]
     cache_ttl: BTreeMap<String, CacheTtl>,
+    /// `[ci]`: whether the repo's PRs run any CI (#3812).
+    ci: Option<CiConfig>,
+}
+
+/// `[ci]` in `pipeline.toml` (#3812).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CiConfig {
+    /// `[ci] pr_checks`: whether checks run on the repo's PRs. `true`, the default, makes
+    /// verify-and-merge wait for them to register; with `false` it doesn't wait when none are
+    /// reported. The scripts read it from the PR's base branch (`lib-pr-checks.sh`). A TOML
+    /// bool only.
+    #[serde(default = "default_true")]
+    pub pr_checks: bool,
+}
+
+/// Written by hand: a derived `Default` would set `pr_checks` to `false`, and a
+/// default-constructed config must never skip the wait for checks.
+impl Default for CiConfig {
+    fn default() -> Self {
+        Self { pr_checks: true }
+    }
 }
 
 /// `[agents]` in `pipeline.toml` (#3729).
@@ -102,9 +124,9 @@ pub enum ReviewDelivery {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineToml {
     /// The pinned base version. `None` only in a file whose content is a non-empty
-    /// `[models]` or `[cache_ttl]` table and/or a `[review]` or `[agents]` table (a repo not
-    /// on the base may still override its own briefs' models or set its review or agent
-    /// settings).
+    /// `[models]` or `[cache_ttl]` table and/or a `[review]`, `[agents]` or `[ci]` table (a
+    /// repo not on the base may still override its own briefs' models or set its review, agent
+    /// or CI settings).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
@@ -114,6 +136,8 @@ pub struct PipelineToml {
     pub agents: Option<AgentsConfig>,
     /// `[cache_ttl]`: agent name → prompt-cache lifetime.
     pub cache_ttl: BTreeMap<String, CacheTtl>,
+    /// `[ci]`, when the file has one.
+    pub ci: Option<CiConfig>,
 }
 
 /// Where a repo's pin file lives.
@@ -145,8 +169,8 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 }
 
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
-/// unless the file has a non-empty `[models]` or `[cache_ttl]` table, a `[review]` table or an
-/// `[agents]` table.
+/// unless the file has a non-empty `[models]` or `[cache_ttl]` table, or a `[review]`,
+/// `[agents]` or `[ci]` table.
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
@@ -173,7 +197,8 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         None if config.models.is_empty()
             && config.cache_ttl.is_empty()
             && config.review.is_none()
-            && config.agents.is_none() =>
+            && config.agents.is_none()
+            && config.ci.is_none() =>
         {
             return Err(ConductorError::InvalidInput(format!(
                 "{origin} has no `base` version"
@@ -187,11 +212,12 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         review: config.review,
         agents: config.agents,
         cache_ttl: config.cache_ttl,
+        ci: config.ci,
     })
 }
 
 /// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
-/// has only `[models]`, `[cache_ttl]`, `[review]` and/or `[agents]` tables.
+/// has only `[models]`, `[cache_ttl]`, `[review]`, `[agents]` and/or `[ci]` tables.
 pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
     parse_pipeline_toml(text, origin).map(|p| p.base)
 }
@@ -612,6 +638,45 @@ mod tests {
         let msg = err_of("base = \"0.27.5\"\n[agents]\nshort_cache = \"no\"\n");
         assert!(msg.contains("pipeline.toml"), "{msg}");
         assert!(msg.contains("short_cache"), "{msg}");
+    }
+
+    #[test]
+    fn ci_pr_checks_parses_and_defaults_to_true() {
+        let pr_checks_of = |text: &str| {
+            parse_pipeline_toml(text, "t")
+                .unwrap()
+                .ci
+                .map(|c| c.pr_checks)
+        };
+        assert_eq!(
+            pr_checks_of("base = \"0.30.0\"\n[ci]\npr_checks = false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            pr_checks_of("base = \"0.30.0\"\n[ci]\npr_checks = true\n"),
+            Some(true)
+        );
+        assert_eq!(pr_checks_of("base = \"0.30.0\"\n[ci]\n"), Some(true));
+        assert_eq!(pr_checks_of("base = \"0.30.0\"\n"), None);
+        assert!(CiConfig::default().pr_checks);
+    }
+
+    #[test]
+    fn ci_only_file_has_no_pin() {
+        let dir = repo_with(Some("[ci]\npr_checks = false\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let ci = read_pipeline_toml(dir.path()).unwrap().unwrap().ci;
+        assert_eq!(ci.map(|c| c.pr_checks), Some(false));
+    }
+
+    #[test]
+    fn bad_ci_entries_are_refused_and_named() {
+        let msg = err_of("base = \"0.30.0\"\n[ci]\npr_checks = \"false\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("pr_checks"), "{msg}");
+        let msg = err_of("base = \"0.30.0\"\n[ci]\npr_check = false\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("unknown field `pr_check`"), "{msg}");
     }
 
     #[test]
