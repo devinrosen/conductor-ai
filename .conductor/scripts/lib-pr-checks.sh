@@ -11,6 +11,17 @@
 #   #3782), means an empty list. CHECKS_EMPTY_REASON says which of the two it was, for the
 #   caller's warning; it is only meaningful when CHECKS is empty. Any other failure with no
 #   JSON returns 1 with the reason in CHECKS_ERROR.
+#
+# pr_runs_no_ci BASE_BRANCH
+#   Returns 0 only when .conductor/pipeline.toml on origin/BASE_BRANCH says that the repo's
+#   PRs run no CI (#3812):
+#     [ci]
+#     pr_checks = false   # default: true
+#   The caller then doesn't wait for checks to register. Call it only once the check list was
+#   read and is empty: checks that are reported always count. The base branch is fetched and is
+#   the only place read, never the worktree or the environment, so a PR can't change the setting
+#   for its own merge. Anything else returns 1 (wait): no file, no key or true silently, a
+#   failed fetch or any other value with a note on stderr.
 # Shared by check-pr-ready.sh, wait-for-pr-checks.sh and squash-merge.sh so they can't drift (#3436).
 
 read_required_checks() {
@@ -35,4 +46,29 @@ read_required_checks() {
   fi
   rm -f "${err_file}"
   return 0
+}
+
+pr_runs_no_ci() {
+  local base="$1" text value err
+  [ -n "${base}" ] || return 1
+  if ! err=$(git fetch --quiet origin "${base}" 2>&1); then
+    echo "Note: could not fetch origin/${base} to read [ci] pr_checks, so waiting for checks as usual: $(printf '%s' "${err}" | tr '\r\n' '  ' | head -c 300)" >&2
+    return 1
+  fi
+  text=$(git show "origin/${base}:.conductor/pipeline.toml" 2>/dev/null) || return 1
+  # Prints "=VALUE" for a bare `pr_checks = VALUE` in the [ci] table, nothing without one.
+  value=$(awk '
+    { line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line) }
+    line ~ /^\[/ { in_ci = (line ~ /^\[[ \t]*ci[ \t]*\][ \t]*(#.*)?$/); next }
+    in_ci && line ~ /^pr_checks[ \t]*=/ {
+      sub(/^pr_checks[ \t]*=[ \t]*/, "", line); sub(/[ \t]*(#.*)?$/, "", line)
+      print "=" line; exit
+    }' <<< "${text}") || return 1
+  case "${value}" in
+    "=false") return 0 ;;
+    "" | "=true") return 1 ;;
+    *)
+      echo "Note: [ci] pr_checks in .conductor/pipeline.toml on origin/${base} must be true or false, got ${value#=}; waiting for checks as usual." >&2
+      return 1 ;;
+  esac
 }

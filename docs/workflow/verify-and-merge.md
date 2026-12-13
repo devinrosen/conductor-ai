@@ -18,9 +18,9 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 
 | Step | What it does |
 | --- | --- |
-| `check-pr-ready` | Refuses unless the PR can be verified and merged (below). Emits `pr_ready` (or `base_merged`, `needs_rereview` or `checks_pending`, below) with `pr_number`, `pr_title`, `base_branch`, `head_sha`, `rereview_since` (empty unless `needs_rereview`), `linked_issues` and `required_checks`. When gh reports no required checks, or no checks at all (a repo with no CI, #3782), it reads them again up to `EMPTY_CHECKS_POLLS` times (default 8), `EMPTY_CHECKS_INTERVAL` seconds apart (default 15), about 2 minutes, because right after a push GitHub hasn't registered them yet (#3642). Checks that appear are handled as usual; a repo with none continues after the window with a warning. The recheck steps set `EMPTY_CHECKS_POLLS=0`, because `wait-for-pr-checks` has already waited before each. |
+| `check-pr-ready` | Refuses unless the PR can be verified and merged (below). Emits `pr_ready` (or `base_merged`, `needs_rereview` or `checks_pending`, below) with `pr_number`, `pr_title`, `base_branch`, `head_sha`, `rereview_since` (empty unless `needs_rereview`), `linked_issues` and `required_checks`. When gh reports no required checks, or no checks at all (a repo with no CI, #3782), it reads them again up to `EMPTY_CHECKS_POLLS` times (default 8), `EMPTY_CHECKS_INTERVAL` seconds apart (default 15), about 2 minutes, because right after a push GitHub hasn't registered them yet (#3642). Checks that appear are handled as usual; a repo with none continues after the window with a warning, or at once when it says its PRs run no CI (see "Repos whose PRs run no CI"). The recheck steps set `EMPTY_CHECKS_POLLS=0`, because `wait-for-pr-checks` has already waited before each. |
 | `iterate-pr` | Only after a base merge (this run's or an earlier one's): re-reviews the new head and fixes what it finds. |
-| `wait-for-pr-checks` | Only after a base merge (this run's or an earlier one's): polls the required checks on the new head until they pass, one fails, or 45 minutes pass. |
+| `wait-for-pr-checks` | Only after a base merge (this run's or an earlier one's): polls the required checks on the new head until they pass, one fails, or 45 minutes pass. When none are reported and none were named before, it passes with a warning after `EMPTY_GRACE` seconds (default 300), or at once when the repo says its PRs run no CI. |
 | `review-pr` | Only on `needs_rereview`: an incremental review (`scope=incremental`, `since=<last reviewed commit>`) of the commits since the last review. No triage or fixing. |
 | `wait-for-rereview-checks` | Only on `needs_rereview`: `wait-for-pr-checks.sh` again, on the new head. |
 | `recheck-after-rereview` | Only on `needs_rereview`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it needs an All Clear review on the new head. |
@@ -33,7 +33,7 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 | `refresh-summary` | Only on `summary_stale`: an agent (Sonnet) checks the Summary against `origin/<base>...HEAD` and the commits since the PR opened, and returns "still accurate" or a rewrite in the same style. It edits nothing. |
 | `update-pr-summary` | Only on `summary_stale`: writes the rewrite into the PR body and sets the head marker. A failed edit stops the run before the merge. |
 | `human_review` | Only with `confirm`: a gate before the merge. |
-| `squash-merge` | Squash-merges with subject `<title> (#PR)` and a body of the PR's Summary (minus HTML comments and sentences naming a local path: a `/Users/` or `/home/` directory, a `.git/worktrees/` path or a `PLAN.md` path), a `Closes #N` line per linked issue and the commits' `Co-Authored-By` and `Claude-Session` trailers, deduplicated; `conductor pipeline commit-message` (conductor-core's `pipeline::commit_message`, conductor 0.29.0 or later) builds the message, and an older conductor merges nothing (#3708). Pins the head with `--match-head-commit`. Just before the merge it reads the head's required checks again and refuses when one is failing or still running, so checks that registered late are never merged untested; an empty list (no required checks, or no CI at all) merges with a warning (#3642, #3782). After the merge it closes any linked issue the merge left open (a merge into a release branch does not close them by itself). |
+| `squash-merge` | Squash-merges with subject `<title> (#PR)` and a body of the PR's Summary (minus HTML comments and sentences naming a local path: a `/Users/` or `/home/` directory, a `.git/worktrees/` path or a `PLAN.md` path), a `Closes #N` line per linked issue and the commits' `Co-Authored-By` and `Claude-Session` trailers, deduplicated; `conductor pipeline commit-message` (conductor-core's `pipeline::commit_message`, conductor 0.29.0 or later) builds the message, and an older conductor merges nothing (#3708). Pins the head with `--match-head-commit`. Just before the merge it reads the head's required checks again and refuses when one is failing or still running, so checks that registered late are never merged untested; an empty list (no required checks, or no CI at all) merges with a warning (#3642, #3782). After the merge it closes the linked issues that are still open. GitHub closes them itself only after a merge into the default branch, so there it polls first (`CLOSE_POLL_LIMIT` reads, default 12, `CLOSE_POLL_INTERVAL` seconds apart, default 15). For any other base it reads each issue once and closes the open ones straight away (#3812). An issue that is already closed is left alone, with no comment, so a `close-linked-issues.yml` workflow can run alongside. If the default branch can't be read, it warns and polls. |
 
 ## The Summary
 
@@ -77,6 +77,22 @@ A `dry_run` of the workflow skips every script step (the engine records "dry-run
 ## Waiting for CI
 
 A ticket-to-pr run ends before CI does, so an approved head often has required checks still running. With `wait_for_checks` (default `true`), when that is the only blocker `check-pr-ready` emits `checks_pending` instead of refusing (#3480). `wait-for-pending-checks` then polls the required checks (30 s, 45 minutes), and `recheck-after-checks` runs the readiness checks once more with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`: no second wait, no auto re-review, so a push, a base move or a new review during the wait refuses. A check that fails while waiting stops the run before `verify-acceptance`, naming the check. A failing check, a stale review, unreviewed commits and conflicts refuse straight away, as before. A head behind its base takes the base-merge path below instead, because the merge replaces the head the pending CI belongs to. `wait_for_checks=false` keeps the old refusal. A dry run skips scripts, so the smoke takes the direct path.
+
+## Repos whose PRs run no CI
+
+When no checks are reported, `check-pr-ready` and `wait-for-pr-checks` can't tell a repo without CI from a push whose checks haven't registered yet, so they wait (about 2 and 5 minutes). A repo whose PRs run no CI turns those waits off in `.conductor/pipeline.toml` (#3812):
+
+```toml
+[ci]
+pr_checks = false   # default: true
+```
+
+- Both scripts read it from `origin/<the PR's base branch>` only, so a PR can't change it for its own merge, and the PR that adds it still waits.
+- It only skips the wait for checks to appear. A check that is reported, or was named before a base merge, still counts: a failing one refuses, and a running one refuses or is waited for, as without the setting.
+- The warning that no checks were reported stays, here and in `squash-merge`.
+- A failed fetch or a value other than `true` or `false` prints a note and keeps the wait.
+
+Remove the setting when the repo adds CI: with it, a PR can merge before its checks register. [pipeline/README.md](../../pipeline/README.md#prs-that-run-no-ci) has the version it needs.
 
 ## After a base merge
 

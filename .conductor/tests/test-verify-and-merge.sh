@@ -30,6 +30,9 @@ source "$(dirname "$0")/lib.sh"
 #   views         written: the number of each `gh issue view`
 #   rm_on_merge   holds a directory that `gh pr merge` removes (a worktree cleaned up under the run)
 #   issues/N      FAIL makes `gh issue view N` fail
+#   issues/N.close_after  holds a number of views after which issue N reads as CLOSED
+#   no_default_branch  makes `gh repo view --json defaultBranchRef` fail (otherwise it is main)
+#   slept         written: the arguments of each `sleep` (a stub that logs, then sleeps)
 # Without --repo, a call from a deleted cwd fails like real gh does.
 # Any call it doesn't know fails loudly, so a test can't reach the network.
 write_stub() { # DIR
@@ -56,7 +59,9 @@ fi
 case "$1 $2" in
   "repo view")
     case "$*" in
-      *defaultBranchRef*) echo main ;;
+      *defaultBranchRef*)
+        [ -f "$d/no_default_branch" ] && { echo "gh stub: HTTP 404 not found" >&2; exit 1; }
+        echo main ;;
       *) echo "o/r" ;;
     esac
     exit 0 ;;
@@ -105,13 +110,21 @@ case "$1 $2" in
   "issue view")
     echo "$3" >> "$d/views"
     if grep -q FAIL "$d/issues/$3" 2>/dev/null; then echo "gh stub: HTTP 404 not found" >&2; exit 1; fi
+    if [ -f "$d/issues/$3.close_after" ] && [ "$(grep -cx "$3" "$d/views")" -gt "$(cat "$d/issues/$3.close_after")" ]; then
+      echo CLOSED; exit 0
+    fi
     cat "$d/issues/$3" 2>/dev/null || echo OPEN; exit 0 ;;
   "issue close") echo "$3" >> "$d/closed"; echo CLOSED > "$d/issues/$3"; exit 0 ;;
 esac
 echo "gh stub: unexpected call: $*" >&2
 exit 1
 STUB
-  chmod +x "$1/bin/gh"
+  cat > "$1/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "${GH_STUB_DIR:?}/slept"
+exec /bin/sleep "$@"
+STUB
+  chmod +x "$1/bin/gh" "$1/bin/sleep"
 }
 
 b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
@@ -277,6 +290,27 @@ review_head() {
 base_commit() {
   git checkout -q main && commit_file "$repo" "$1" base "base: $1" && git push -q origin main:release/0.22.2 && git checkout -q feature
 }
+
+# base_pipeline_toml TEXT — commit .conductor/pipeline.toml on the PR's base, merge it into
+# feature and review the new head, so the branch contains its base.
+base_pipeline_toml() {
+  git checkout -q main && commit_file "$repo" .conductor/pipeline.toml "$1" "base: pipeline.toml" \
+    && git push -q origin main:release/0.22.2 && git checkout -q feature \
+    && git merge -q --no-edit main >/dev/null || die "base_pipeline_toml failed"
+  review_head
+}
+
+# pr_pipeline_toml TEXT — commit .conductor/pipeline.toml on feature only, as the PR head.
+pr_pipeline_toml() { commit_file "$repo" .conductor/pipeline.toml "$1" "pr: pipeline.toml"; review_head; }
+
+# The setting of a repo whose PRs run no CI (#3812).
+NO_CI_TOML='[ci]
+pr_checks = false'
+
+# no_checks MESSAGE — every `gh pr checks` answers MESSAGE, with no JSON and exit 1.
+no_checks() { : > "$stub/checks.json"; echo 1 > "$stub/checks.rc"; echo "$1" > "$stub/checks.err"; }
+assert_no_sleep() { assert_eq "" "$(cat "$stub/slept" 2>/dev/null)" "sleeps"; }
+assert_slept() { [ -s "$stub/slept" ] || fail "expected a wait, but nothing slept; stderr: $STDERR"; }
 
 # old_pr_case — new_case, but the PR is older than the recipe: only its base has it (#3780).
 old_pr_case() {
@@ -1058,6 +1092,104 @@ assert_exit 1
 assert_stderr_contains "required check failing: Clippy"
 assert_stop_marker
 
+for msg in "$NO_CI" "no required checks reported on the 'x' branch"; do
+  case_begin "ready: the base says PRs run no CI, \"${msg% on the*}\": no wait, warning kept (#3812)"
+  new_case
+  base_pipeline_toml "$NO_CI_TOML"
+  no_checks "$msg"
+  run_ready EMPTY_CHECKS_POLLS=2
+  assert_exit 0
+  assert_marker pr_ready
+  assert_jq '.required_checks == ""'
+  assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+  assert_no_sleep
+  assert_stderr_contains "sets [ci] pr_checks = false; not waiting"
+  assert_stderr_contains "Warning: ${msg% on the*} for PR #7; continuing."
+done
+
+case_begin "ready: the base says PRs run no CI, but a check fails or is pending: handled as usual (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+echo '[{"name":"Clippy","bucket":"fail"},{"name":"Test","bucket":"pass"}]' > "$stub/checks.json"
+echo 1 > "$stub/checks.rc"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 1
+assert_stderr_contains "required check failing: Clippy"
+assert_stop_marker
+echo '[{"name":"Test","bucket":"pending"}]' > "$stub/checks.json"
+echo 8 > "$stub/checks.rc"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_marker checks_pending
+run_ready EMPTY_CHECKS_POLLS=2 WAIT_FOR_CHECKS=false
+assert_exit 1
+assert_stderr_contains "required checks still running: Test"
+
+case_begin "ready: the no-CI setting only on the PR branch is ignored (#3812)"
+new_case
+pr_pipeline_toml "$NO_CI_TOML"
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_slept
+
+case_begin "ready: a PR that turns the base's no-CI setting off or removes it still doesn't wait (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+pr_pipeline_toml '[ci]
+pr_checks = true'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_no_sleep
+git rm -q .conductor/pipeline.toml && git commit -q -m "pr: no pipeline.toml"
+review_head
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_no_sleep
+
+case_begin "ready: formatting of the no-CI setting: spaces, comments and a later table (#3812)"
+new_case
+base_pipeline_toml '# pr_checks = true
+base = "0.30.0"
+  [ ci ]  # no CI here
+  pr_checks=false # none
+
+[review]
+delivery = "review"'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_no_sleep
+
+case_begin "ready: pr_checks = true, or the key in another table: waits, no note (#3812)"
+for toml in '[ci]
+pr_checks = true' '[ci]
+[review]
+pr_checks = false' '[ci]
+# pr_checks = false'; do
+  new_case
+  base_pipeline_toml "$toml"
+  no_checks "$NO_CI"
+  run_ready EMPTY_CHECKS_POLLS=2
+  assert_exit 0
+  assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+  assert_slept
+  case "$STDERR" in *"must be true or false"*) fail "unexpected note: $STDERR" ;; esac
+done
+
+case_begin "ready: an invalid pr_checks: a note, and waits (#3812)"
+new_case
+base_pipeline_toml '[ci]
+pr_checks = "false"'
+no_checks "$NO_CI"
+run_ready EMPTY_CHECKS_POLLS=2
+assert_exit 0
+assert_stderr_contains '[ci] pr_checks in .conductor/pipeline.toml on origin/release/0.22.2 must be true or false, got "false"'
+assert_eq "3" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_slept
+
 case_begin "wait: pending, then pass: checks_green"
 new_case
 seq 0 '[{"name":"Clippy","bucket":"pass"},{"name":"Test","bucket":"pending"}]' 8
@@ -1145,6 +1277,68 @@ run_wait REQUIRED_CHECKS="Test" EMPTY_GRACE=0 WAIT_TIMEOUT=0
 assert_exit 1
 assert_stderr_contains "required checks still running on ${head:0:7} after"
 assert_stop_marker
+
+case_begin "wait: the base says PRs run no CI and no checks: green at once, warning kept (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+no_checks "$NO_CI"
+run_wait EMPTY_GRACE=300
+assert_exit 0
+assert_marker checks_green
+assert_eq "1" "$(wc -l < "$stub/checks.calls" | tr -d ' ')" "checks reads"
+assert_no_sleep
+assert_stderr_contains "Warning: no checks reported for PR #7; continuing."
+
+case_begin "wait: the base says PRs run no CI, but a check fails: refused (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+seq 0 '[{"name":"Test","bucket":"fail"}]' 1
+run_wait
+assert_exit 1
+assert_stderr_contains "required check failing on ${head:0:7}: Test"
+assert_stop_marker
+
+case_begin "wait: the base says PRs run no CI, but a check is pending: waits for it (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+seq 0 '[{"name":"Test","bucket":"pending"}]' 8
+seq 1 "$ALL_PASS"
+run_wait
+assert_exit 0
+assert_marker checks_green
+assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+assert_slept
+
+case_begin "wait: the base says PRs run no CI, but a named check isn't reported: waits for it (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+no_checks_seq 0 "$NO_CI"
+seq 1 "$ALL_PASS"
+run_wait REQUIRED_CHECKS="Test"
+assert_exit 0
+assert_marker checks_green
+assert_eq "2" "$(cat "$stub/checks.n")" "polls"
+assert_slept
+
+case_begin "wait: the no-CI setting only on the PR branch: waits out the grace (#3812)"
+new_case
+pr_pipeline_toml "$NO_CI_TOML"
+no_checks "$NO_CI"
+run_wait POLL_INTERVAL=1
+assert_exit 0
+assert_marker checks_green
+assert_slept
+
+case_begin "wait: the base can't be fetched: one note, waits out the grace (#3812)"
+new_case
+base_pipeline_toml "$NO_CI_TOML"
+no_checks "$NO_CI"
+git remote set-url origin "$stub/no-such-repo"
+run_wait POLL_INTERVAL=1 EMPTY_GRACE=2
+assert_exit 0
+assert_marker checks_green
+assert_slept
+assert_eq "1" "$(printf '%s\n' "$STDERR" | grep -c "could not fetch origin/release/0.22.2")" "fetch notes"
 
 case_begin "wait: a non-numeric WAIT_TIMEOUT is refused, not an endless poll"
 new_case
@@ -1427,13 +1621,49 @@ assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues the mer
 assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
 assert_stdout_contains "still here"
 
-case_begin "squash-merge: an issue still open after polling is closed by hand"
+case_begin "squash-merge: a non-default base: the open issue is closed at once, the closed one left alone (#3812)"
 new_case
 echo CLOSED > "$stub/issues/1"
-run_merge
+run_merge CLOSE_POLL_LIMIT=10
 assert_exit 0
 assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_eq "1 2" "$(xargs < "$stub/views")" "issue views (one each)"
+assert_no_sleep
 assert_stdout_contains "Closed by hand"
+assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
+
+case_begin "squash-merge: the default branch as base: an issue that closes while polling is left alone (#3812)"
+new_case
+set_pr '.baseRefName = "main"'
+echo CLOSED > "$stub/issues/1"; echo 2 > "$stub/issues/2.close_after"
+run_merge BASE_BRANCH=main CLOSE_POLL_LIMIT=10
+assert_exit 0
+assert_eq "3" "$(grep -c '^2$' "$stub/views")" "views of the closing issue"
+assert_slept
+assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues closed by hand"
+
+case_begin "squash-merge: the default branch as base: an issue still open after polling is closed by hand"
+new_case
+set_pr '.baseRefName = "main"'
+echo CLOSED > "$stub/issues/1"
+run_merge BASE_BRANCH=main
+assert_exit 0
+assert_eq "2" "$(grep -c '^2$' "$stub/views")" "views of the open issue"
+assert_slept
+assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
+assert_stdout_contains "Closed by hand"
+
+case_begin "squash-merge: an unreadable default branch: a warning, and polls before closing (#3812)"
+new_case
+echo CLOSED > "$stub/issues/1"
+touch "$stub/no_default_branch"
+run_merge
+assert_exit 0
+assert_marker merged
+assert_stderr_contains "could not tell whether PR #7 merges into the default branch"
+assert_eq "2" "$(grep -c '^2$' "$stub/views")" "views of the open issue"
+assert_slept
+assert_eq "2" "$(cat "$stub/closed")" "hand-closed issue"
 assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
 
 case_begin "squash-merge: the worktree is removed after the merge and the issues are already closed"
@@ -1456,6 +1686,7 @@ assert_stdout_contains "already removed"
 
 case_begin "squash-merge: issue view failures give up early"
 new_case
+set_pr '.baseRefName = "main"'
 echo CLOSED > "$stub/issues/1"; echo FAIL > "$stub/issues/2"
 run_merge CLOSE_POLL_LIMIT=10 CLOSE_VIEW_FAIL_LIMIT=3
 assert_exit 0

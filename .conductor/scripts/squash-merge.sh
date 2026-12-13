@@ -4,6 +4,9 @@
 # DRY_RUN (print the planned commit message only), CLOSE_POLL_INTERVAL (default 15 s)
 # and CLOSE_POLL_LIMIT (default 12 polls) for the issue-closing wait; CLOSE_VIEW_FAIL_LIMIT
 # (default 3) is how many polling rounds in a row may fail to read an issue before it gives up.
+# Only a merge into the repo's default branch waits, because GitHub closes the linked issues
+# after one. For any other base nothing in GitHub will, so each issue is read once and those
+# still open are closed straight away (#3812). When the default branch can't be read, it waits.
 # Every gh call passes --repo, resolved once up front: the worktree can be removed under
 # the run once the PR merges, and gh would then fail to find the repo from the cwd (#3414).
 #
@@ -99,6 +102,19 @@ if [ "${DRY_RUN:-}" = "true" ]; then
   exit 0
 fi
 
+# Whether GitHub may close the linked issues itself: it does so only after a merge into the
+# default branch. Read before the merge, after which the worktree can disappear.
+CLOSE_NOW=""
+if [ -n "${ISSUES}" ]; then
+  PR_BASE=$(echo "${PR}" | jq -r '.baseRefName // ""')
+  DEFAULT_BRANCH=$(gh_retry gh repo view "${OWNER_REPO}" --json defaultBranchRef -q .defaultBranchRef.name) || DEFAULT_BRANCH=""
+  if [ -z "${DEFAULT_BRANCH}" ] || [ -z "${PR_BASE}" ]; then
+    echo "Warning: could not tell whether PR #${PR_NUMBER} merges into the default branch; waiting for its linked issues to close." >&2
+  elif [ "${PR_BASE}" != "${DEFAULT_BRANCH}" ]; then
+    CLOSE_NOW=1
+  fi
+fi
+
 if [ -z "${ALREADY_MERGED}" ]; then
   # The head's required checks must be green (skipped counts as passed).
   read_required_checks "${PR_NUMBER}" "${OWNER_REPO}" || fail "${CHECKS_ERROR}"
@@ -118,12 +134,15 @@ MERGED=$(gh_retry gh pr view "${PR_NUMBER}" --repo "${OWNER_REPO}" --json state,
 [ "$(echo "${MERGED}" | jq -r '.state')" = "MERGED" ] || fail "PR #${PR_NUMBER} is not MERGED after gh pr merge"
 MERGE_SHA=$(echo "${MERGED}" | jq -r '.mergeCommit.oid // ""')
 
-# A merge into the default branch closes linked issues; one into a release branch
-# is closed by close-linked-issues.yml. Wait for that, then close any left open.
+# GitHub closes the linked issues after a merge into the default branch: give it time, then
+# close any left open. After a merge into another branch it doesn't, so read each issue once and
+# close the open ones now. A repo's close-linked-issues.yml can run alongside: it skips a closed
+# issue, and so do this loop and `gh issue close` (no second comment).
 CLOSED_BY_HAND=""
 if [ -n "${ISSUES}" ]; then
   interval="${CLOSE_POLL_INTERVAL:-15}"
   limit="${CLOSE_POLL_LIMIT:-12}"
+  [ -z "${CLOSE_NOW}" ] || limit=1
   view_fail_limit="${CLOSE_VIEW_FAIL_LIMIT:-3}"
   open_issues="${ISSUES}"
   i=0

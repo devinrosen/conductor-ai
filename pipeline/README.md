@@ -425,6 +425,34 @@ other committing actors) with `cache_ttl: 1h`. Reviewers get five minutes by rol
 - A `pipeline.toml` with only a `[cache_ttl]` table (no `base`) is allowed. A conductor older
   than 0.27.5 refuses a `pipeline.toml` with a `[cache_ttl]` table or `[agents] short_cache`.
 
+## PRs that run no CI
+
+Right after a push GitHub hasn't registered a PR's checks yet, so verify-and-merge waits when none
+are reported: about 2 minutes in `check-pr-ready.sh` and 5 in `wait-for-pr-checks.sh`. A repo whose
+PRs run no CI can skip those waits (#3812):
+
+```toml
+# .conductor/pipeline.toml
+[ci]
+pr_checks = false   # true (the default): wait for checks to register
+```
+
+- **Read from the PR's base branch only** (`origin/<base>`, fetched first), never from the worktree,
+  the registered checkout or the environment, so a PR can't change it for its own merge. The PR that
+  adds the setting still waits.
+- **Reported checks always count.** The setting is looked up only when no checks are reported. A
+  failing or running required check refuses the merge or is waited for as before, and so does a
+  check that was named before a base merge. The "no checks reported" warning stays.
+- **Falls back to waiting.** `pr_checks` takes a bare TOML bool under a `[ci]` header. The scripts
+  print a note and wait on any other value or when the base can't be fetched; conductor refuses a
+  `pipeline.toml` with another value or an unknown `[ci]` key.
+- **Not inferred from `.github/workflows`.** A repo can have workflows that never report on an open
+  PR, and CI can come from a GitHub app, so an empty or non-empty folder says nothing. Remove the
+  setting when the repo adds CI, or a PR can merge before its checks register.
+- A `pipeline.toml` with only a `[ci]` table (no `base`) is allowed.
+- It needs base 0.30.0 or later and the binary from the same release: older binaries refuse a
+  `pipeline.toml` with a `[ci]` table, so upgrade every installed binary before committing one.
+
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,
