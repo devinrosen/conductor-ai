@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 
-use runkon_runtimes::headless::{spawn_headless, HeadlessHandle};
 use runkon_runtimes::permission::PermissionMode;
 
 /// Maximum number of CLI arguments produced by `build_headless_agent_args`.
@@ -96,35 +95,6 @@ pub struct SpawnHeadlessParams<'a> {
     pub extra_cli_args: &'a [(Cow<'static, str>, Cow<'static, str>)],
     pub permission_mode: Option<&'a PermissionMode>,
     pub plugin_dirs: &'a [String],
-}
-
-/// Build headless args and spawn the conductor subprocess in one step.
-#[cfg(unix)]
-pub fn try_spawn_headless_run(
-    params: &SpawnHeadlessParams<'_>,
-    binary_path: &str,
-    env: &std::collections::HashMap<String, String>,
-) -> std::result::Result<(HeadlessHandle, std::path::PathBuf), String> {
-    let (args, pf) = build_headless_agent_args(params).map_err(|e| {
-        format!(
-            "failed to prepare agent args for run {} (working_dir={}): {e}",
-            params.run_id, params.working_dir
-        )
-    })?;
-    let h = spawn_headless(
-        &args,
-        std::path::Path::new(params.working_dir),
-        binary_path,
-        env,
-    )
-    .map_err(|e| {
-        let _ = std::fs::remove_file(&pf);
-        format!(
-            "spawn failed for run {} (working_dir={}): {e}",
-            params.run_id, params.working_dir
-        )
-    })?;
-    Ok((h, pf))
 }
 
 /// Build `conductor agent run` args for a headless launch.

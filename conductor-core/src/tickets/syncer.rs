@@ -8,9 +8,7 @@ use crate::db::{query_collect, sql_placeholders, with_in_clause};
 use crate::error::{ConductorError, Result};
 use crate::github::{merged_branches_for_repo, MergedPr};
 
-use super::query::{
-    map_ticket_row, query_dep_pairs, query_dep_pairs_for_repo, TICKET_COLS, TICKET_COLS_BARE,
-};
+use super::query::{map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE};
 use super::{
     ticket_not_found, ReadyTicket, Ticket, TicketDependencies, TicketFilter, TicketInput,
     TicketLabel, VALID_TICKET_STATES,
@@ -955,66 +953,6 @@ impl<'a> TicketSyncer<'a> {
         Ok(map)
     }
 
-    /// Returns dependency relationships for a single ticket.
-    pub fn get_dependencies(&self, ticket_id: &str) -> Result<TicketDependencies> {
-        // Tickets that block this one (from_ticket_id = blocker, to_ticket_id = this)
-        let blocked_by = query_collect(
-            self.conn,
-            &format!(
-                "SELECT {TICKET_COLS} FROM tickets t
-                 JOIN ticket_dependencies d ON d.from_ticket_id = t.id
-                 WHERE d.to_ticket_id = :ticket_id AND d.dep_type = 'blocks'"
-            ),
-            named_params! { ":ticket_id": ticket_id },
-            map_ticket_row,
-        )?;
-
-        // Tickets this one blocks (from_ticket_id = this, to_ticket_id = blocked)
-        let blocks = query_collect(
-            self.conn,
-            &format!(
-                "SELECT {TICKET_COLS} FROM tickets t
-                 JOIN ticket_dependencies d ON d.to_ticket_id = t.id
-                 WHERE d.from_ticket_id = :ticket_id AND d.dep_type = 'blocks'"
-            ),
-            named_params! { ":ticket_id": ticket_id },
-            map_ticket_row,
-        )?;
-
-        // Parent ticket (from_ticket_id = parent, to_ticket_id = this)
-        let parent = query_collect(
-            self.conn,
-            &format!(
-                "SELECT {TICKET_COLS} FROM tickets t
-                 JOIN ticket_dependencies d ON d.from_ticket_id = t.id
-                 WHERE d.to_ticket_id = :ticket_id AND d.dep_type = 'parent_of'"
-            ),
-            named_params! { ":ticket_id": ticket_id },
-            map_ticket_row,
-        )?
-        .into_iter()
-        .next();
-
-        // Child tickets (from_ticket_id = this, to_ticket_id = child)
-        let children = query_collect(
-            self.conn,
-            &format!(
-                "SELECT {TICKET_COLS} FROM tickets t
-                 JOIN ticket_dependencies d ON d.to_ticket_id = t.id
-                 WHERE d.from_ticket_id = :ticket_id AND d.dep_type = 'parent_of'"
-            ),
-            named_params! { ":ticket_id": ticket_id },
-            map_ticket_row,
-        )?;
-
-        Ok(TicketDependencies {
-            blocked_by,
-            blocks,
-            parent,
-            children,
-        })
-    }
-
     /// The tickets that block `ticket_id`, each with the origin of its edge
     /// (`declared`, `github_relation` or `github_body`), ordered by source id.
     pub fn get_blocker_origins(&self, ticket_id: &str) -> Result<Vec<(Ticket, String)>> {
@@ -1029,31 +967,6 @@ impl<'a> TicketSyncer<'a> {
         })?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
-    }
-
-    /// Batch-loads dependencies for tickets belonging to a single repo.
-    /// Returns `ticket_id → TicketDependencies`. Used by per-repo API endpoints
-    /// to avoid loading the entire dependency graph for every API call.
-    pub fn get_all_dependencies_for_repo(
-        &self,
-        repo_id: &str,
-    ) -> Result<HashMap<String, TicketDependencies>> {
-        let blocks_rows = query_dep_pairs_for_repo(self.conn, "blocks", repo_id)?;
-        let parent_rows = query_dep_pairs_for_repo(self.conn, "parent_of", repo_id)?;
-
-        let mut map: HashMap<String, TicketDependencies> = HashMap::new();
-
-        for (from_id, to_id, from_ticket, to_ticket) in blocks_rows {
-            map.entry(to_id).or_default().blocked_by.push(from_ticket);
-            map.entry(from_id).or_default().blocks.push(to_ticket);
-        }
-
-        for (from_id, to_id, from_ticket, to_ticket) in parent_rows {
-            map.entry(to_id).or_default().parent = Some(from_ticket);
-            map.entry(from_id).or_default().children.push(to_ticket);
-        }
-
-        Ok(map)
     }
 
     /// Batch-loads dependencies for all tickets in two queries (one per dep_type).

@@ -21,7 +21,7 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
         │  Workflow:  coordinator · manager · smoke ·        │
         │             runkon_bridge (conductor → runkon      │
         │             traits)                                │
-        │  Notify:    event catalog · hooks · web push       │
+        │  Notify:    event catalog · hooks                  │
         └────────┬─────────────────────────────────┬─────────┘
                  ▼                                 ▼
    ┌──────────────────────────┐    ┌───────────────────────────┐
@@ -53,7 +53,7 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | `conductor-core` | All domain logic: managers, database and migrations, workflow coordination, notifications |
 | `conductor-cli` | clap commands over core. `conductor mcp serve` serves repos, worktrees, tickets and runs as MCP tools and resources over stdio |
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
-| `conductor-web` | axum API server: the `/api` routes, live events and Web Push. It serves no pages |
+| `conductor-web` | axum API server: the `/api` routes and live events the iPhone app uses. It serves no pages |
 
 The runkon crates, all versioned together (conductor uses `0.10.0-alpha`):
 

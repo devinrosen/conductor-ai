@@ -16,8 +16,7 @@ use super::AgentManager;
 
 impl<'a> AgentManager<'a> {
     /// Convert a single-row query result into `Ok(Some(run))`, loading plan steps,
-    /// or `Ok(None)` on `QueryReturnedNoRows`.  Centralises the 3-arm match that
-    /// `get_run` and `latest_for_worktree` previously inlined identically.
+    /// or `Ok(None)` on `QueryReturnedNoRows`.
     fn load_optional_run(
         &self,
         result: std::result::Result<AgentRun, rusqlite::Error>,
@@ -152,15 +151,6 @@ impl<'a> AgentManager<'a> {
         Ok(count > 0)
     }
 
-    pub fn latest_for_worktree(&self, worktree_id: &str) -> Result<Option<AgentRun>> {
-        let result = self.conn.query_row(
-            &format!("{AGENT_RUN_SELECT} WHERE worktree_id = :worktree_id ORDER BY started_at DESC LIMIT 1"),
-            named_params! { ":worktree_id": worktree_id },
-            row_to_agent_run,
-        );
-        self.load_optional_run(result)
-    }
-
     /// Convert a list of runs into a map keyed by worktree_id, populating plans.
     fn runs_to_worktree_map(&self, mut runs: Vec<AgentRun>) -> Result<HashMap<String, AgentRun>> {
         self.populate_plans(&mut runs)?;
@@ -189,34 +179,6 @@ impl<'a> AgentManager<'a> {
                 outer = not_dry_run_driver("a")
             ),
             [],
-            row_to_agent_run,
-        )?;
-        self.runs_to_worktree_map(runs)
-    }
-
-    /// Returns the latest agent run for each worktree belonging to a specific repo,
-    /// keyed by worktree_id.
-    pub fn latest_runs_by_worktree_for_repo(
-        &self,
-        repo_id: &str,
-    ) -> Result<HashMap<String, AgentRun>> {
-        let runs = query_collect(
-            self.conn,
-            &format!(
-                "SELECT {AGENT_RUN_COLS_A} \
-                 FROM agent_runs a \
-                 INNER JOIN ( \
-                     SELECT ar.worktree_id, MAX(ar.started_at) AS max_started \
-                     FROM agent_runs ar \
-                     JOIN worktrees w ON ar.worktree_id = w.id \
-                     WHERE w.repo_id = :repo_id AND {inner} \
-                     GROUP BY ar.worktree_id \
-                 ) latest ON a.worktree_id = latest.worktree_id AND a.started_at = latest.max_started \
-                 WHERE {outer}",
-                inner = not_dry_run_driver("ar"),
-                outer = not_dry_run_driver("a")
-            ),
-            named_params! { ":repo_id": repo_id },
             row_to_agent_run,
         )?;
         self.runs_to_worktree_map(runs)
@@ -283,32 +245,6 @@ impl<'a> AgentManager<'a> {
                 "{AGENT_RUN_SELECT} WHERE parent_run_id = :parent_run_id ORDER BY started_at DESC"
             ),
             named_params! { ":parent_run_id": parent_run_id },
-            row_to_agent_run,
-        )?;
-        self.populate_plans(&mut runs)?;
-        Ok(runs)
-    }
-
-    /// Get a full run tree: the given run plus all descendants (children, grandchildren, etc.).
-    /// Returns a flat list ordered by started_at ASC. The caller can reconstruct
-    /// the tree using `parent_run_id` references.
-    pub fn get_run_tree(&self, root_run_id: &str) -> Result<Vec<AgentRun>> {
-        // SQLite supports recursive CTEs, which are perfect for tree traversal.
-        // Cannot use AGENT_RUN_SELECT here: the CTE requires the `a.` alias throughout.
-        let mut runs = query_collect(
-            self.conn,
-            &format!(
-                "WITH RECURSIVE tree(id) AS ( \
-                     SELECT id FROM agent_runs WHERE id = :root_run_id \
-                     UNION ALL \
-                     SELECT a.id FROM agent_runs a JOIN tree t ON a.parent_run_id = t.id \
-                 ) \
-                 SELECT {AGENT_RUN_COLS_A} \
-                 FROM agent_runs a \
-                 JOIN tree t ON a.id = t.id \
-                 ORDER BY a.started_at ASC"
-            ),
-            named_params! { ":root_run_id": root_run_id },
             row_to_agent_run,
         )?;
         self.populate_plans(&mut runs)?;
@@ -524,15 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn test_latest_for_worktree_empty() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        let result = mgr.latest_for_worktree("w1").unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
     fn test_has_runs_for_worktree() {
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
@@ -620,31 +547,6 @@ mod tests {
         assert!(children
             .iter()
             .all(|c| c.parent_run_id.as_deref() == Some(parent.id.as_str())));
-    }
-
-    #[test]
-    fn test_get_run_tree() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        // Build a tree: parent -> child1, child2 -> grandchild
-        let parent = mgr.create_run(Some("w1"), "Root task", None).unwrap();
-        let child1 = mgr
-            .create_child_run(Some("w1"), "Child 1", None, &parent.id, None)
-            .unwrap();
-        let _child2 = mgr
-            .create_child_run(Some("w2"), "Child 2", None, &parent.id, None)
-            .unwrap();
-        let _grandchild = mgr
-            .create_child_run(Some("w1"), "Grandchild", None, &child1.id, None)
-            .unwrap();
-
-        // Unrelated run
-        let _other = mgr.create_run(Some("w1"), "Other", None).unwrap();
-
-        let tree = mgr.get_run_tree(&parent.id).unwrap();
-        assert_eq!(tree.len(), 4); // parent + 2 children + 1 grandchild
-        assert_eq!(tree[0].id, parent.id); // root is first (earliest started_at)
     }
 
     #[test]
@@ -997,8 +899,6 @@ mod tests {
 
         let latest = mgr.latest_runs_by_worktree().unwrap();
         assert_eq!(latest["w1"].id, real.id);
-        let latest = mgr.latest_runs_by_worktree_for_repo("r1").unwrap();
-        assert_eq!(latest["w1"].id, real.id);
 
         let ids = |runs: Vec<crate::agent::AgentRun>| -> Vec<String> {
             runs.into_iter().map(|r| r.id).collect()
@@ -1165,36 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn test_latest_for_worktree_vs_latest_run_for_worktree_child_only() {
-        let conn = setup_db();
-        let mgr = AgentManager::new(&conn);
-
-        // Create a parent run on w1
-        let parent = mgr.create_run(Some("w1"), "Parent task", None).unwrap();
-
-        // Create a child run on w2, parented to the w1 run
-        let child = mgr
-            .create_child_run(Some("w2"), "Child task", None, &parent.id, None)
-            .unwrap();
-
-        // latest_for_worktree sees all runs — returns the child
-        let any_latest = mgr.latest_for_worktree("w2").unwrap();
-        assert_eq!(
-            any_latest.as_ref().map(|r| &r.id),
-            Some(&child.id),
-            "latest_for_worktree should return the child run"
-        );
-
-        // latest_run_for_worktree filters to parent_run_id IS NULL — returns None
-        let top_level_latest = mgr.latest_run_for_worktree("w2").unwrap();
-        assert!(
-            top_level_latest.is_none(),
-            "latest_run_for_worktree should return None when only child runs exist"
-        );
-    }
-
-    #[test]
-    fn test_latest_for_worktree_vs_latest_run_for_worktree_newest_is_child() {
+    fn test_latest_run_for_worktree_skips_a_newer_child() {
         let conn = setup_db();
         let mgr = AgentManager::new(&conn);
 
@@ -1202,16 +1073,8 @@ mod tests {
         let parent = mgr.create_run(Some("w1"), "Parent task", None).unwrap();
 
         // Create a child run on w1 (newer) parented to the same parent
-        let child = mgr
-            .create_child_run(Some("w1"), "Child task", None, &parent.id, None)
+        mgr.create_child_run(Some("w1"), "Child task", None, &parent.id, None)
             .unwrap();
-
-        // latest_for_worktree sees all runs — returns the child (newest)
-        let any_latest = mgr.latest_for_worktree("w1").unwrap().unwrap();
-        assert_eq!(
-            any_latest.id, child.id,
-            "latest_for_worktree should return the newest run (child)"
-        );
 
         // latest_run_for_worktree filters to top-level only — returns the parent
         let top_level_latest = mgr.latest_run_for_worktree("w1").unwrap().unwrap();
@@ -1219,48 +1082,6 @@ mod tests {
             top_level_latest.id, parent.id,
             "latest_run_for_worktree should return the parent (newest top-level)"
         );
-
-        // The two functions return different runs on the same worktree
-        assert_ne!(
-            any_latest.id, top_level_latest.id,
-            "the two functions must diverge when newest run is a child"
-        );
-    }
-
-    #[test]
-    fn test_latest_runs_by_worktree_for_repo() {
-        let conn = setup_db();
-        // setup_db seeds r1 with w1 and w2; insert a second repo with its own worktree.
-        conn.execute(
-            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
-             VALUES ('r2', 'other-repo', '/tmp/other', 'https://github.com/test/other.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
-             VALUES ('w3', 'r2', 'feat-other', 'feat/other', '/tmp/ws2/other', 'active', '2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-
-        let mgr = AgentManager::new(&conn);
-
-        // Create runs across repos
-        let _r1_old = mgr.create_run(Some("w1"), "Old r1 task", None).unwrap();
-        let r1_new = mgr.create_run(Some("w1"), "New r1 task", None).unwrap();
-        let r1_w2 = mgr.create_run(Some("w2"), "r1 w2 task", None).unwrap();
-        let _r2 = mgr.create_run(Some("w3"), "r2 task", None).unwrap();
-
-        // Repo r1 should only include w1 and w2
-        let map = mgr.latest_runs_by_worktree_for_repo("r1").unwrap();
-        assert_eq!(map.len(), 2);
-        assert_eq!(map.get("w1").unwrap().id, r1_new.id);
-        assert_eq!(map.get("w2").unwrap().id, r1_w2.id);
-        assert!(!map.contains_key("w3"));
-
-        // Repo r2 should only include w3
-        let map_r2 = mgr.latest_runs_by_worktree_for_repo("r2").unwrap();
-        assert_eq!(map_r2.len(), 1);
-        assert!(map_r2.contains_key("w3"));
     }
 
     #[test]

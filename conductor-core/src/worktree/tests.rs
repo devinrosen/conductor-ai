@@ -378,58 +378,6 @@ fn test_ensure_base_up_to_date_skips_status_when_pre_verified_clean() {
 }
 
 #[test]
-fn test_list_by_ticket() {
-    let conn = crate::test_helpers::setup_db();
-    let config = Config::default();
-
-    // Insert tickets referenced by worktrees
-    conn.execute(
-        "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
-         VALUES ('t1', 'r1', 'github', '1', 'Ticket 1', '', 'open', '[]', '', '2024-01-01T00:00:00Z', '{}')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
-         VALUES ('t2', 'r1', 'github', '2', 'Ticket 2', '', 'open', '[]', '', '2024-01-01T00:00:00Z', '{}')",
-        [],
-    ).unwrap();
-
-    // Insert worktrees with ticket_id
-    conn.execute(
-        "INSERT INTO worktrees (id, repo_id, slug, branch, path, ticket_id, status, created_at) \
-         VALUES ('wt1', 'r1', 'feat-a', 'feat/a', '/tmp/ws/feat-a', 't1', 'active', '2024-01-01T00:00:00Z')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO worktrees (id, repo_id, slug, branch, path, ticket_id, status, created_at) \
-         VALUES ('wt2', 'r1', 'feat-b', 'feat/b', '/tmp/ws/feat-b', 't1', 'merged', '2024-01-02T00:00:00Z')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO worktrees (id, repo_id, slug, branch, path, ticket_id, status, created_at) \
-         VALUES ('wt3', 'r1', 'feat-c', 'feat/c', '/tmp/ws/feat-c', 't2', 'active', '2024-01-03T00:00:00Z')",
-        [],
-    ).unwrap();
-
-    let mgr = WorktreeManager::new(&conn, &config);
-
-    // Should return 2 worktrees for ticket t1, ordered by created_at DESC
-    let worktrees = mgr.list_by_ticket("t1").unwrap();
-    assert_eq!(worktrees.len(), 2);
-    assert_eq!(worktrees[0].id, "wt2"); // newer first
-    assert_eq!(worktrees[1].id, "wt1");
-
-    // Should return 1 worktree for ticket t2
-    let worktrees = mgr.list_by_ticket("t2").unwrap();
-    assert_eq!(worktrees.len(), 1);
-    assert_eq!(worktrees[0].id, "wt3");
-
-    // Should return empty for unknown ticket
-    let worktrees = mgr.list_by_ticket("nonexistent").unwrap();
-    assert!(worktrees.is_empty());
-}
-
-#[test]
 fn test_ensure_base_up_to_date_detached_head() {
     let (_tmp, remote, local) = setup_repo_with_remote();
 
@@ -2316,7 +2264,7 @@ fn test_validate_branch_name_colon() {
 }
 
 // -----------------------------------------------------------------------
-// list_all_with_status() tests
+// list_by_repo_id_enriched() agent status and filter tests
 // -----------------------------------------------------------------------
 
 fn insert_agent_run(
@@ -2335,12 +2283,12 @@ fn insert_agent_run(
 }
 
 #[test]
-fn test_list_all_with_status_no_agent_runs() {
+fn test_list_by_repo_id_enriched_no_agent_runs() {
     let conn = crate::test_helpers::setup_db();
     let config = crate::config::Config::default();
     let mgr = WorktreeManager::new(&conn, &config);
 
-    let results = mgr.list_all_with_status(false).unwrap();
+    let results = mgr.list_by_repo_id_enriched("r1", false).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].worktree.id, "w1");
     assert!(
@@ -2350,14 +2298,14 @@ fn test_list_all_with_status_no_agent_runs() {
 }
 
 #[test]
-fn test_list_all_with_status_running() {
+fn test_list_by_repo_id_enriched_running() {
     let conn = crate::test_helpers::setup_db();
     let config = crate::config::Config::default();
 
     insert_agent_run(&conn, "ar1", "w1", "running", "2024-01-01T10:00:00Z");
 
     let mgr = WorktreeManager::new(&conn, &config);
-    let results = mgr.list_all_with_status(false).unwrap();
+    let results = mgr.list_by_repo_id_enriched("r1", false).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(
         results[0].agent_status,
@@ -2366,7 +2314,7 @@ fn test_list_all_with_status_running() {
 }
 
 #[test]
-fn test_list_all_with_status_waiting_for_feedback() {
+fn test_list_by_repo_id_enriched_waiting_for_feedback() {
     let conn = crate::test_helpers::setup_db();
     let config = crate::config::Config::default();
 
@@ -2379,7 +2327,7 @@ fn test_list_all_with_status_waiting_for_feedback() {
     );
 
     let mgr = WorktreeManager::new(&conn, &config);
-    let results = mgr.list_all_with_status(false).unwrap();
+    let results = mgr.list_by_repo_id_enriched("r1", false).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(
         results[0].agent_status,
@@ -2388,7 +2336,7 @@ fn test_list_all_with_status_waiting_for_feedback() {
 }
 
 #[test]
-fn test_list_all_with_status_latest_run_wins() {
+fn test_list_by_repo_id_enriched_latest_run_wins() {
     // Two runs for the same worktree — only the most recent started_at should appear.
     let conn = crate::test_helpers::setup_db();
     let config = crate::config::Config::default();
@@ -2397,7 +2345,7 @@ fn test_list_all_with_status_latest_run_wins() {
     insert_agent_run(&conn, "ar2", "w1", "running", "2024-01-01T10:00:00Z");
 
     let mgr = WorktreeManager::new(&conn, &config);
-    let results = mgr.list_all_with_status(false).unwrap();
+    let results = mgr.list_by_repo_id_enriched("r1", false).unwrap();
     assert_eq!(results.len(), 1);
     assert_eq!(
         results[0].agent_status,
@@ -2407,7 +2355,7 @@ fn test_list_all_with_status_latest_run_wins() {
 }
 
 #[test]
-fn test_list_all_with_status_active_only_filter() {
+fn test_list_by_repo_id_enriched_active_only_filter() {
     let conn = crate::test_helpers::setup_db();
     let config = crate::config::Config::default();
 
@@ -2422,17 +2370,17 @@ fn test_list_all_with_status_active_only_filter() {
     let mgr = WorktreeManager::new(&conn, &config);
 
     // active_only=true should exclude 'merged' worktree
-    let active = mgr.list_all_with_status(true).unwrap();
+    let active = mgr.list_by_repo_id_enriched("r1", true).unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].worktree.id, "w1");
 
     // active_only=false should include both
-    let all = mgr.list_all_with_status(false).unwrap();
+    let all = mgr.list_by_repo_id_enriched("r1", false).unwrap();
     assert_eq!(all.len(), 2);
 }
 
 #[test]
-fn test_list_all_with_status_duplicate_timestamp_deduplication() {
+fn test_list_by_repo_id_enriched_duplicate_timestamp_deduplication() {
     // Two runs with identical started_at — the query must return exactly one row per worktree.
     let conn = crate::test_helpers::setup_db();
     let config = crate::config::Config::default();
@@ -2442,7 +2390,7 @@ fn test_list_all_with_status_duplicate_timestamp_deduplication() {
     insert_agent_run(&conn, "ar2", "w1", "failed", ts);
 
     let mgr = WorktreeManager::new(&conn, &config);
-    let results = mgr.list_all_with_status(false).unwrap();
+    let results = mgr.list_by_repo_id_enriched("r1", false).unwrap();
     // Should get exactly one WorktreeWithStatus row, not two
     assert_eq!(
         results.len(),
@@ -2494,54 +2442,8 @@ fn test_get_by_id_for_repo_cross_repo_isolation() {
     );
 }
 
-#[test]
-fn test_delete_by_id_for_repo_happy_path() {
-    let conn = crate::test_helpers::setup_db();
-    let config = Config::default();
-    let mgr = WorktreeManager::new(&conn, &config);
-    // w1 belongs to r1 — delete should succeed
-    let wt = mgr.delete_by_id_for_repo("w1", "r1").unwrap();
-    assert_eq!(wt.id, "w1");
-    // Confirm it is no longer active
-    let status: String = conn
-        .query_row("SELECT status FROM worktrees WHERE id = 'w1'", [], |row| {
-            row.get("status")
-        })
-        .unwrap();
-    assert_ne!(status, "active");
-}
-
-#[test]
-fn test_delete_by_id_for_repo_cross_repo_isolation() {
-    let conn = crate::test_helpers::setup_db();
-    let config = Config::default();
-    // Insert a second repo
-    conn.execute(
-        "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
-         VALUES ('r2', 'other-repo', '/tmp/repo2', 'https://github.com/test/repo2.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    let mgr = WorktreeManager::new(&conn, &config);
-    // w1 belongs to r1 — deleting it against r2 must return WorktreeNotFound
-    let err = mgr.delete_by_id_for_repo("w1", "r2").unwrap_err();
-    assert!(
-        matches!(err, ConductorError::WorktreeNotFound { .. }),
-        "expected WorktreeNotFound for cross-repo delete, got: {err:?}"
-    );
-    // w1 must still exist (not deleted)
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM worktrees WHERE id = 'w1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 1, "w1 should not have been deleted");
-}
-
 // -----------------------------------------------------------------------
-// get_by_id_enriched / get_by_id_for_repo_enriched / list_by_repo_id_enriched tests
+// get_by_id_enriched / list_by_repo_id_enriched tests
 // -----------------------------------------------------------------------
 
 fn insert_ticket(
@@ -2618,54 +2520,6 @@ fn test_get_by_id_enriched_not_found() {
     assert!(
         matches!(err, ConductorError::WorktreeNotFound { .. }),
         "expected WorktreeNotFound, got: {err:?}"
-    );
-}
-
-#[test]
-fn test_get_by_id_for_repo_enriched_no_ticket_no_agent() {
-    let conn = crate::test_helpers::setup_db();
-    let config = Config::default();
-    let mgr = WorktreeManager::new(&conn, &config);
-
-    let result = mgr.get_by_id_for_repo_enriched("w1", "r1").unwrap();
-    assert_eq!(result.worktree.id, "w1");
-    assert!(result.agent_status.is_none());
-    assert!(result.ticket_title.is_none());
-}
-
-#[test]
-fn test_get_by_id_for_repo_enriched_with_ticket_and_agent() {
-    let conn = crate::test_helpers::setup_db();
-    let config = Config::default();
-    insert_ticket(&conn, "t1", "r1", "Implement feature", "99", "");
-    link_ticket(&conn, "w1", "t1");
-    insert_agent_run(&conn, "ar1", "w1", "completed", "2024-01-01T10:00:00Z");
-
-    let mgr = WorktreeManager::new(&conn, &config);
-    let result = mgr.get_by_id_for_repo_enriched("w1", "r1").unwrap();
-    assert_eq!(result.ticket_title.as_deref(), Some("Implement feature"));
-    assert_eq!(result.ticket_number.as_deref(), Some("99"));
-    assert_eq!(
-        result.agent_status,
-        Some(crate::agent::AgentRunStatus::Completed)
-    );
-}
-
-#[test]
-fn test_get_by_id_for_repo_enriched_cross_repo_isolation() {
-    let conn = crate::test_helpers::setup_db();
-    let config = Config::default();
-    conn.execute(
-        "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
-         VALUES ('r2', 'other-repo', '/tmp/repo2', 'https://github.com/test/repo2.git', '/tmp/ws2', '2024-01-01T00:00:00Z')",
-        [],
-    )
-    .unwrap();
-    let mgr = WorktreeManager::new(&conn, &config);
-    let err = mgr.get_by_id_for_repo_enriched("w1", "r2").unwrap_err();
-    assert!(
-        matches!(err, ConductorError::WorktreeNotFound { .. }),
-        "expected WorktreeNotFound for cross-repo access, got: {err:?}"
     );
 }
 

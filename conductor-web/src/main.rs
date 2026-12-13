@@ -5,19 +5,12 @@ use axum::http::{header, HeaderValue, Method};
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
 use conductor_core::Conductor;
-use conductor_web::config::{load_web_config, save_web_config, WebConfig};
-use rusqlite::Connection;
-use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use conductor_web::events::{ConductorEvent, EventBus};
+use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
-use conductor_web::openapi::ApiDoc;
-use conductor_web::push::{self, PushPayload};
 use conductor_web::state::AppState;
-use utoipa::OpenApi;
-use utoipa_swagger_ui::SwaggerUi;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -35,58 +28,6 @@ async fn main() -> Result<()> {
         conductor_core::process_registry::ProcessKind::Web,
     );
 
-    let mut web_cfg = load_web_config()?;
-
-    // Generate or load VAPID keys for push notifications.
-    // The placeholder check detects zero-filled keys written by older versions.
-    fn is_placeholder_key(key: &str) -> bool {
-        key == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    }
-    let needs_keygen = web_cfg.push.vapid_public_key.is_none()
-        || web_cfg.push.vapid_private_key.is_none()
-        || web_cfg
-            .push
-            .vapid_private_key
-            .as_deref()
-            .map(is_placeholder_key)
-            .unwrap_or(false)
-        || web_cfg
-            .push
-            .vapid_public_key
-            .as_deref()
-            .map(is_placeholder_key)
-            .unwrap_or(false);
-    if needs_keygen {
-        tracing::info!("Generating VAPID keys for push notifications");
-
-        use p256::ecdsa::SigningKey;
-        let signing_key = SigningKey::random(&mut rand_core::OsRng);
-        let private_key_bytes = signing_key.to_bytes();
-        let public_key_bytes = signing_key
-            .verifying_key()
-            .to_encoded_point(false)
-            .as_bytes()
-            .to_vec();
-
-        let private_key = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            private_key_bytes,
-        );
-        let public_key = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            public_key_bytes,
-        );
-
-        web_cfg.push.vapid_private_key = Some(private_key);
-        web_cfg.push.vapid_public_key = Some(public_key);
-        web_cfg.push.vapid_subject = Some("mailto:notifications@conductor.local".to_string());
-
-        if let Err(e) = save_web_config(&web_cfg) {
-            tracing::warn!("Failed to save VAPID keys to config: {e}");
-        } else {
-            tracing::info!("VAPID keys saved to config");
-        }
-    }
     // Reap orphaned agent runs on startup.
     let agent_mgr = AgentManager::new(&conductor.conn);
     match agent_mgr.reap_orphaned_runs() {
@@ -163,15 +104,7 @@ async fn main() -> Result<()> {
 
     // Install the conductor's connection and config in Axum router state.
     let Conductor { conn, config } = conductor;
-    let state = AppState {
-        db: Arc::new(Mutex::new(conn)),
-        config: Arc::new(RwLock::new(config)),
-        web_config: Arc::new(RwLock::new(web_cfg)),
-        events: EventBus::new(64),
-        db_path: db_path(),
-        workflow_done_notify: None,
-        opened_sessions: Default::default(),
-    };
+    let state = AppState::new(conn, config, db_path(), 64);
 
     // Spawn a background task that periodically reaps orphaned runs,
     // stale worktrees, and detects agent run terminal transitions for
@@ -179,7 +112,6 @@ async fn main() -> Result<()> {
     // runtime with synchronous DB queries and subprocess calls.
     let reaper_state = state.clone();
     let reaper_config = state.config.clone();
-    let reaper_web_config = state.web_config.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + std::time::Duration::from_secs(30),
@@ -314,33 +246,6 @@ async fn main() -> Result<()> {
                     );
                 }
 
-                // Collect push payloads for agent run transitions (sent in outer async context).
-                let mut agent_push_payloads: Vec<PushPayload> = Vec::new();
-                for t in &transitions {
-                    agent_push_payloads.push(PushPayload {
-                        title: if t.succeeded {
-                            "Agent Run Completed"
-                        } else {
-                            "Agent Run Failed"
-                        }
-                        .to_string(),
-                        body: format!(
-                            "Agent run {} for worktree {}",
-                            if t.succeeded {
-                                "completed successfully"
-                            } else {
-                                "failed"
-                            },
-                            t.worktree_slug.as_deref().unwrap_or("unknown")
-                        ),
-                        tag: Some(format!("agent-run-{}", t.run_id)),
-                        url: t
-                            .worktree_slug
-                            .as_ref()
-                            .map(|slug| format!("/worktrees/{}", slug)),
-                    });
-                }
-
                 // Detect workflow run terminal transitions and fire notifications.
                 let workflow_runs = conductor_core::workflow::list_all_workflow_runs(&conn, 200)?;
                 let wf_transitions = conductor_web::notify::detect_workflow_terminal_transitions(
@@ -374,31 +279,6 @@ async fn main() -> Result<()> {
                             worktree_id: t.worktree_id.as_deref(),
                         },
                     );
-                }
-
-                // Collect push payloads for workflow run transitions (sent in outer async context).
-                let mut wf_push_payloads: Vec<PushPayload> = Vec::new();
-                for t in &wf_transitions {
-                    // A failed run that stopped on purpose says so, with its reason.
-                    let stop_reason = if t.succeeded {
-                        None
-                    } else {
-                        workflow_runs
-                            .iter()
-                            .find(|r| r.id == t.run_id)
-                            .and_then(|r| r.stop_reason.as_deref())
-                    };
-                    let (title, body) = conductor_core::notify::workflow_push_text(
-                        t.succeeded,
-                        &t.workflow_name,
-                        stop_reason,
-                    );
-                    wf_push_payloads.push(PushPayload {
-                        title,
-                        body,
-                        tag: Some(format!("workflow-run-{}", t.run_id)),
-                        url: Some(format!("/workflows/runs/{}", t.run_id)),
-                    });
                 }
 
                 // Fire cost/duration spike notifications for completed root runs.
@@ -521,44 +401,15 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                Ok::<_, conductor_core::error::ConductorError>((
-                    seen,
-                    init,
-                    wf_seen,
-                    wf_init,
-                    agent_push_payloads,
-                    wf_push_payloads,
-                ))
+                Ok::<_, conductor_core::error::ConductorError>((seen, init, wf_seen, wf_init))
             })
             .await;
             match result {
-                Ok(Ok((
-                    new_seen,
-                    new_init,
-                    new_wf_seen,
-                    new_wf_init,
-                    agent_payloads,
-                    wf_payloads,
-                ))) => {
+                Ok(Ok((new_seen, new_init, new_wf_seen, new_wf_init))) => {
                     seen_agent_statuses = new_seen;
                     agent_initialized = new_init;
                     seen_workflow_statuses = new_wf_seen;
                     workflow_initialized = new_wf_init;
-                    if !agent_payloads.is_empty() || !wf_payloads.is_empty() {
-                        let subscriptions = fetch_subscriptions(&reaper_state.db, "").await;
-                        let web_cfg = reaper_web_config.read().await;
-                        let mut all_expired = Vec::new();
-                        for payload in agent_payloads.iter().chain(wf_payloads.iter()) {
-                            match push::send_all(&subscriptions, &web_cfg.push, payload).await {
-                                Ok(mut expired) => all_expired.append(&mut expired),
-                                Err(e) => {
-                                    tracing::warn!("push notification failed: {e}");
-                                }
-                            }
-                        }
-                        drop(web_cfg);
-                        cleanup_expired_endpoints(&reaper_state.db, all_expired).await;
-                    }
                 }
                 Ok(Err(e)) => tracing::warn!("periodic reaper failed: {e}"),
                 Err(join_err) => tracing::warn!("periodic reaper panicked: {join_err}"),
@@ -666,8 +517,7 @@ async fn main() -> Result<()> {
     });
 
     // Spawn a task that detects feedback requests and waiting gates written to the database
-    // by other processes, fires their hooks and emits them on the EventBus (drives Web Push
-    // and SSE).
+    // by other processes, fires their hooks and emits them on the EventBus (drives SSE).
     let db_event_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -695,24 +545,14 @@ async fn main() -> Result<()> {
                 // Bounded by the small web per-tick byte budget: the shared connection is held here.
                 transcript_ingester.poll(&conn, now);
                 let cfg = cfg.blocking_read();
-                let idle_cfg = &cfg.notifications.session_idle;
-                // One candidate query per tick, shared by the hook notifier and the
-                // Web Push detector; each loads details only for periods it hasn't handled.
-                let candidates = conductor_core::notify::idle_candidates_for_tick(
-                    &conn,
-                    &cfg.notifications,
-                    cfg.notify_hooks(),
-                    now,
-                );
-                idle_notifier.poll_candidates(
+                idle_notifier.poll(
                     &conn,
                     &cfg.notifications,
                     cfg.notify_hooks(),
                     Arc::new(conductor_core::notify::SqliteDedupStore::new(db_path)),
                     now,
-                    &candidates,
                 );
-                let mut res = conductor_web::db_events::poll_pending(
+                let res = conductor_web::db_events::poll_pending(
                     &mut detector,
                     &mut pending_notifier,
                     &conn,
@@ -720,16 +560,6 @@ async fn main() -> Result<()> {
                     cfg.notify_hooks(),
                     now,
                 );
-                if idle_cfg.web_push {
-                    res = res.and_then(|mut evs| {
-                        evs.extend(detector.poll_session_idle_candidates(
-                            &conn,
-                            now,
-                            &candidates,
-                        )?);
-                        Ok(evs)
-                    });
-                }
                 (
                     detector,
                     pending_notifier,
@@ -769,92 +599,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Spawn a task that subscribes to the EventBus and sends push notifications
-    // for high-urgency gate-waiting and feedback-requested events in real time.
-    let gate_state = state.clone();
-    tokio::spawn(async move {
-        let mut rx = gate_state.events.subscribe();
-        loop {
-            match rx.recv().await {
-                Ok(ConductorEvent::WorkflowGateWaiting { run_id, .. }) => {
-                    let db = gate_state.db.clone();
-                    let web_cfg = gate_state.web_config.clone();
-                    let run_id = run_id.clone();
-                    tokio::spawn(async move {
-                        let payload = PushPayload {
-                            title: "Workflow paused — your review is needed".into(),
-                            body: "Gate waiting for approval".into(),
-                            tag: Some(format!("gate-{run_id}")),
-                            url: Some(format!("/workflows/runs/{run_id}")),
-                        };
-                        dispatch_push(&db, &web_cfg, &payload, &format!(" for gate run {run_id}"))
-                            .await;
-                    });
-                }
-                Ok(ConductorEvent::FeedbackRequested {
-                    run_id,
-                    worktree_id,
-                    ..
-                }) => {
-                    let db = gate_state.db.clone();
-                    let web_cfg = gate_state.web_config.clone();
-                    let run_id = run_id.clone();
-                    let worktree_id = worktree_id.clone();
-                    tokio::spawn(async move {
-                        let payload = PushPayload {
-                            title: "Agent needs your input".into(),
-                            body: format!("Feedback requested for run {run_id}"),
-                            tag: Some(format!("feedback-{run_id}")),
-                            url: Some(if worktree_id.is_empty() {
-                                "/".to_string()
-                            } else {
-                                format!("/worktrees/{worktree_id}")
-                            }),
-                        };
-                        dispatch_push(
-                            &db,
-                            &web_cfg,
-                            &payload,
-                            &format!(" for feedback run {run_id}"),
-                        )
-                        .await;
-                    });
-                }
-                Ok(ConductorEvent::SessionIdle {
-                    run_id,
-                    worktree_id,
-                    worktree_slug,
-                    last_message_preview,
-                    background_tasks,
-                }) => {
-                    let db = gate_state.db.clone();
-                    let web_cfg = gate_state.web_config.clone();
-                    tokio::spawn(async move {
-                        let payload = push::session_idle_push_payload(
-                            &run_id,
-                            &worktree_id,
-                            &worktree_slug,
-                            &last_message_preview,
-                            background_tasks,
-                        );
-                        dispatch_push(
-                            &db,
-                            &web_cfg,
-                            &payload,
-                            &format!(" for idle session {run_id}"),
-                        )
-                        .await;
-                    });
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("gate-push subscriber lagged by {n} events");
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
     let host: std::net::IpAddr = std::env::var("CONDUCTOR_HOST")
         .unwrap_or_else(|_| "127.0.0.1".to_string())
         .parse()
@@ -885,17 +629,10 @@ async fn main() -> Result<()> {
 
     let cors = CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::DELETE,
-            Method::PATCH,
-        ])
+        .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
     let app = app_router()
-        .merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", ApiDoc::openapi()))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);
@@ -954,50 +691,6 @@ fn compute_step_events(
         running_runs.iter().map(|r| r.id.as_str()).collect();
     tracker.retain(|id, _| active_ids.contains(id.as_str()));
     (tracker, to_emit)
-}
-
-async fn fetch_subscriptions(
-    db: &Arc<Mutex<Connection>>,
-    context: &str,
-) -> Vec<push::PushSubscription> {
-    let conn = db.lock().await;
-    match push::get_all_subscriptions(&conn) {
-        Ok(subs) => subs,
-        Err(e) => {
-            tracing::warn!("Failed to get push subscriptions{context}: {e}");
-            Vec::new()
-        }
-    }
-}
-
-async fn cleanup_expired_endpoints(db: &Arc<Mutex<Connection>>, expired: Vec<String>) {
-    if !expired.is_empty() {
-        let conn = db.lock().await;
-        for endpoint in expired {
-            if let Err(e) = push::delete_subscription(&conn, &endpoint) {
-                tracing::warn!("Failed to delete expired subscription {endpoint}: {e}");
-            }
-        }
-    }
-}
-
-async fn dispatch_push(
-    db: &Arc<Mutex<Connection>>,
-    web_config: &Arc<RwLock<WebConfig>>,
-    payload: &push::PushPayload,
-    context: &str,
-) {
-    let subscriptions = fetch_subscriptions(db, context).await;
-    let web_cfg = web_config.read().await;
-    match push::send_all(&subscriptions, &web_cfg.push, payload).await {
-        Ok(expired_endpoints) => {
-            drop(web_cfg);
-            cleanup_expired_endpoints(db, expired_endpoints).await;
-        }
-        Err(e) => {
-            tracing::warn!("push notification failed{context}: {e}");
-        }
-    }
 }
 
 #[cfg(test)]

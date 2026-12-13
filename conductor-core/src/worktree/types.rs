@@ -84,7 +84,7 @@ impl Worktree {
 }
 
 /// A `Worktree` augmented with the status of its latest agent run and linked ticket info.
-/// Returned by `WorktreeManager::list_all_with_status` and the enriched GET methods.
+/// Returned by `WorktreeManager::get_by_id_enriched` and `list_by_repo_id_enriched`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeWithStatus {

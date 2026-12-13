@@ -15,25 +15,11 @@ pub(super) const CONDUCTOR_RUN_EXTRA: &str =
      resume_after, resume_waiter_pid, usage_limit_resumes";
 pub use runkon_flow::constants::{STEP_ROLE_FOREACH, STEP_ROLE_WORKFLOW};
 
-/// Minimum number of recent runs required to emit a regression signal.
-pub const REGRESSION_MIN_RECENT_RUNS: i64 = 5;
-/// Flag duration regression if P75 increased by more than this percentage.
-pub const REGRESSION_DURATION_THRESHOLD_PCT: f64 = 25.0;
-/// Flag cost regression if P75 increased by more than this percentage.
-pub const REGRESSION_COST_THRESHOLD_PCT: f64 = 20.0;
-/// Flag failure-rate regression if failure rate increased by more than this many percentage points.
-pub const REGRESSION_FAILURE_RATE_THRESHOLD_PP: f64 = 5.0;
-
 /// Table-prefixed variant of `STEP_COLUMNS` for JOIN queries where `s` aliases `workflow_run_steps`.
 /// Use this when selecting step columns alongside columns from other tables to avoid ambiguity.
 /// Derived from `STEP_COLUMNS` at first access to avoid duplication.
 pub(super) static STEP_COLUMNS_WITH_PREFIX: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::db::prefix_columns(STEP_COLUMNS, "s."));
-
-/// SQL list of the run statuses that count as ended for run statistics: a `stopped` run
-/// ended on purpose, so it is counted, never as a failure. `cancelled` is left out on
-/// purpose (the run did not finish its work). Interpolate inside `IN ( … )`.
-pub const ENDED_RUN_STATUSES_SQL: &str = "'completed', 'failed', 'stopped'";
 
 /// SQL list of every terminal run status. Interpolate inside `IN ( … )` / `NOT IN ( … )`.
 pub const TERMINAL_RUN_STATUSES_SQL: &str = "'completed', 'failed', 'cancelled', 'stopped'";
