@@ -212,25 +212,6 @@ fn terminal_stop_reason(conn: &rusqlite::Connection, run_id: &str) -> Option<Str
     }
 }
 
-/// Title and body of a web push for a terminal workflow run.
-///
-/// `stop_reason` is the run's `stop_reason` (set on a `stopped` run and on a failed run that
-/// stopped on purpose the legacy way); it picks "Stopped" over "Failed", so a host never
-/// decides that itself.
-pub fn workflow_push_text(
-    succeeded: bool,
-    workflow_name: &str,
-    stop_reason: Option<&str>,
-) -> (String, String) {
-    let outcome = RunOutcome::new(succeeded, stop_reason);
-    let body = match outcome {
-        RunOutcome::Completed => format!("Workflow '{workflow_name}' completed successfully"),
-        RunOutcome::Stopped(reason) => format!("Workflow '{workflow_name}' stopped: {reason}"),
-        RunOutcome::Failed => format!("Workflow '{workflow_name}' failed"),
-    };
-    (format!("Workflow {}", outcome.label()), body)
-}
-
 /// Build the event for a terminal workflow run, adding the nested failure cause when failed,
 /// or the stop reason when the run stopped on purpose.
 pub(crate) fn workflow_event(
@@ -419,33 +400,5 @@ pub(crate) fn agent_run_event(params: &AgentRunNotificationArgs<'_>) -> Event {
         body: label,
         severity,
         fields,
-    }
-}
-
-#[cfg(test)]
-mod push_text_tests {
-    use super::*;
-
-    #[test]
-    fn completed_ignores_a_stop_reason() {
-        for reason in [None, Some("r")] {
-            let (title, body) = workflow_push_text(true, "wf", reason);
-            assert_eq!(title, "Workflow Completed");
-            assert_eq!(body, "Workflow 'wf' completed successfully");
-        }
-    }
-
-    #[test]
-    fn stopped_carries_the_reason() {
-        let (title, body) = workflow_push_text(false, "wf", Some("r"));
-        assert_eq!(title, "Workflow Stopped");
-        assert_eq!(body, "Workflow 'wf' stopped: r");
-    }
-
-    #[test]
-    fn failed_without_a_stop_reason() {
-        let (title, body) = workflow_push_text(false, "wf", None);
-        assert_eq!(title, "Workflow Failed");
-        assert_eq!(body, "Workflow 'wf' failed");
     }
 }

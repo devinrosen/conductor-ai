@@ -52,7 +52,6 @@ pub mod pipeline;
 pub mod process_registry;
 pub mod process_utils;
 pub mod prompt_config;
-pub mod push;
 pub mod queue;
 pub mod repo;
 pub(crate) mod retry;

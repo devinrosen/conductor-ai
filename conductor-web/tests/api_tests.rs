@@ -5,13 +5,11 @@ use std::sync::Arc;
 
 use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
 use conductor_core::config::Config;
-use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, RwLock};
 
-use conductor_web::config::WebConfig;
 use conductor_web::events::EventBus;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
@@ -45,10 +43,8 @@ impl TestServer {
         let state = AppState {
             db: Arc::new(Mutex::new(conn)),
             config: Arc::new(RwLock::new(Config::default())),
-            web_config: Arc::new(RwLock::new(WebConfig::default())),
             events: EventBus::new(64),
             db_path: db_path.clone(),
-            workflow_done_notify: None,
             opened_sessions: Default::default(),
         };
 
@@ -92,127 +88,6 @@ async fn test_list_repos_empty() {
 }
 
 #[tokio::test]
-async fn test_create_and_list_repo() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    // Create a repo
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&serde_json::json!({
-            "remote_url": "https://github.com/test/repo.git",
-            "slug": "test-repo",
-            "local_path": "/tmp/test-repo"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-    let repo: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(repo["slug"], "test-repo");
-    assert_eq!(repo["remote_url"], "https://github.com/test/repo.git");
-    assert!(!repo["id"].as_str().unwrap().is_empty());
-
-    // List repos
-    let repos: Vec<serde_json::Value> = client
-        .get(format!("{base}/api/repos"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(repos.len(), 1);
-    assert_eq!(repos[0]["slug"], "test-repo");
-}
-
-#[tokio::test]
-async fn test_create_repo_slug_inferred() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&serde_json::json!({
-            "remote_url": "https://github.com/org/my-project.git",
-            "local_path": "/tmp/my-project"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-    let repo: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(repo["slug"], "my-project");
-}
-
-#[tokio::test]
-async fn test_create_duplicate_repo_409() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    let body = serde_json::json!({
-        "remote_url": "https://github.com/test/dup.git",
-        "slug": "dup",
-        "local_path": "/tmp/dup"
-    });
-
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 409);
-}
-
-#[tokio::test]
-async fn test_delete_repo() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    // Create
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&serde_json::json!({
-            "remote_url": "https://github.com/test/del.git",
-            "slug": "del",
-            "local_path": "/tmp/del"
-        }))
-        .send()
-        .await
-        .unwrap();
-    let repo: serde_json::Value = resp.json().await.unwrap();
-    let id = repo["id"].as_str().unwrap();
-
-    // Delete
-    let resp = client
-        .delete(format!("{base}/api/repos/{id}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 204);
-
-    // Confirm empty
-    let repos: Vec<serde_json::Value> = client
-        .get(format!("{base}/api/repos"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(repos.is_empty());
-}
-
-#[tokio::test]
 async fn test_unknown_api_route_returns_json_404() {
     let base = spawn_test_server().await;
     let client = reqwest::Client::new();
@@ -236,19 +111,6 @@ async fn test_root_returns_plain_404() {
     let resp = reqwest::get(format!("{base}/")).await.unwrap();
     assert_eq!(resp.status(), 404);
     assert_eq!(resp.text().await.unwrap(), "");
-}
-
-#[tokio::test]
-async fn test_delete_nonexistent_repo_404() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .delete(format!("{base}/api/repos/nonexistent-id"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
 }
 
 #[tokio::test]
@@ -355,467 +217,6 @@ async fn test_list_worktrees_show_completed_false_explicit_hides_completed() {
     assert_eq!(body[0]["slug"], "feat-active");
 }
 
-// --- Flat GET /api/worktrees tests ---
-
-fn seed_two_repos_with_worktrees(conn: &Connection) {
-    conn.execute(
-        "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
-         VALUES ('ra', 'repo-a', '/tmp/a', 'https://github.com/test/a.git', '/tmp/ws-a', '2024-01-01T00:00:00Z')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
-         VALUES ('rb', 'repo-b', '/tmp/b', 'https://github.com/test/b.git', '/tmp/ws-b', '2024-01-01T00:00:00Z')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
-         VALUES ('wa1', 'ra', 'feat-one', 'feat/one', '/tmp/ws-a/feat-one', 'active', '2024-01-01T00:00:00Z')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
-         VALUES ('wb1', 'rb', 'feat-two', 'feat/two', '/tmp/ws-b/feat-two', 'active', '2024-01-01T00:00:00Z')",
-        [],
-    ).unwrap();
-    conn.execute(
-        "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at, completed_at) \
-         VALUES ('wb2', 'rb', 'feat-done', 'feat/done', '/tmp/ws-b/feat-done', 'merged', '2024-01-01T00:00:00Z', '2024-02-01T00:00:00Z')",
-        [],
-    ).unwrap();
-}
-
-#[tokio::test]
-async fn test_flat_list_worktrees_empty() {
-    let base = spawn_test_server().await;
-    let resp = reqwest::get(format!("{base}/api/worktrees")).await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-#[tokio::test]
-async fn test_flat_list_worktrees_with_data() {
-    let base = spawn_test_server_with_setup(seed_two_repos_with_worktrees).await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .get(format!("{base}/api/worktrees"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    // Only active worktrees by default (2 active, 1 merged)
-    assert_eq!(body.len(), 2);
-    let slugs: Vec<&str> = body.iter().map(|w| w["slug"].as_str().unwrap()).collect();
-    assert!(slugs.contains(&"feat-one"));
-    assert!(slugs.contains(&"feat-two"));
-    // repo_ids should differ — worktrees come from two different repos
-    let repo_ids: std::collections::HashSet<&str> = body
-        .iter()
-        .map(|w| w["repo_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(repo_ids.len(), 2);
-}
-
-#[tokio::test]
-async fn test_flat_list_worktrees_default_hides_completed() {
-    let base = spawn_test_server_with_setup(seed_worktrees_with_completed).await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .get(format!("{base}/api/worktrees"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert_eq!(body.len(), 1);
-    assert_eq!(body[0]["slug"], "feat-active");
-}
-
-#[tokio::test]
-async fn test_flat_list_worktrees_show_completed_true() {
-    let base = spawn_test_server_with_setup(seed_worktrees_with_completed).await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .get(format!("{base}/api/worktrees?show_completed=true"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert_eq!(body.len(), 3);
-}
-
-#[tokio::test]
-async fn test_list_tickets_empty() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    // Create a repo
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&serde_json::json!({
-            "remote_url": "https://github.com/test/tix.git",
-            "slug": "tix",
-            "local_path": "/tmp/tix"
-        }))
-        .send()
-        .await
-        .unwrap();
-    let repo: serde_json::Value = resp.json().await.unwrap();
-    let repo_id = repo["id"].as_str().unwrap();
-
-    let resp = client
-        .get(format!("{base}/api/repos/{repo_id}/tickets"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["tickets"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_list_all_tickets_empty() {
-    let base = spawn_test_server().await;
-    let resp = reqwest::get(format!("{base}/api/tickets")).await.unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["tickets"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_ticket_detail_empty() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    // Call detail for a ticket with no agent runs or linked worktrees
-    let resp = client
-        .get(format!("{base}/api/tickets/nonexistent-id"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["agent_totals"].is_null());
-    assert_eq!(body["worktrees"].as_array().unwrap().len(), 0);
-}
-
-// --- Issue Source tests ---
-
-/// Helper: create a repo and return (repo_id, base_url)
-async fn create_test_repo(base: &str, slug: &str) -> String {
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}/api/repos"))
-        .json(&serde_json::json!({
-            "remote_url": format!("https://github.com/test/{slug}.git"),
-            "slug": slug,
-            "local_path": format!("/tmp/{slug}")
-        }))
-        .send()
-        .await
-        .unwrap();
-    let repo: serde_json::Value = resp.json().await.unwrap();
-    repo["id"].as_str().unwrap().to_string()
-}
-
-#[tokio::test]
-async fn test_list_issue_sources_empty() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "src-empty").await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .get(format!("{base}/api/repos/{repo_id}/sources"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let sources: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(sources.is_empty());
-}
-
-#[tokio::test]
-async fn test_create_github_source_auto_infer() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "gh-infer").await;
-    let client = reqwest::Client::new();
-
-    // Create without config_json — should auto-infer from remote URL
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({
-            "source_type": "github"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-    let source: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(source["source_type"], "github");
-
-    // Verify config was auto-inferred
-    let config: serde_json::Value =
-        serde_json::from_str(source["config_json"].as_str().unwrap()).unwrap();
-    assert_eq!(config["owner"], "test");
-    assert_eq!(config["repo"], "gh-infer");
-}
-
-#[tokio::test]
-async fn test_create_github_source_explicit_config() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "gh-explicit").await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({
-            "source_type": "github",
-            "config_json": "{\"owner\":\"custom\",\"repo\":\"project\"}"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-    let source: serde_json::Value = resp.json().await.unwrap();
-    let config: serde_json::Value =
-        serde_json::from_str(source["config_json"].as_str().unwrap()).unwrap();
-    assert_eq!(config["owner"], "custom");
-    assert_eq!(config["repo"], "project");
-}
-
-#[tokio::test]
-async fn test_create_jira_source() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "jira-src").await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({
-            "source_type": "jira",
-            "config_json": "{\"jql\":\"project = TEST\",\"url\":\"https://jira.example.com\"}"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-    let source: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(source["source_type"], "jira");
-}
-
-#[tokio::test]
-async fn test_create_jira_source_requires_config() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "jira-noconfig").await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({
-            "source_type": "jira"
-        }))
-        .send()
-        .await
-        .unwrap();
-    // Should fail — Jira requires config_json
-    assert!(resp.status().is_client_error() || resp.status().is_server_error());
-}
-
-#[tokio::test]
-async fn test_create_duplicate_source_409() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "dup-src").await;
-    let client = reqwest::Client::new();
-
-    // First GitHub source
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({ "source_type": "github" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-
-    // Duplicate should fail with 409
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({ "source_type": "github" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 409);
-}
-
-#[tokio::test]
-async fn test_delete_issue_source() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "del-src").await;
-    let client = reqwest::Client::new();
-
-    // Create
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({ "source_type": "github" }))
-        .send()
-        .await
-        .unwrap();
-    let source: serde_json::Value = resp.json().await.unwrap();
-    let source_id = source["id"].as_str().unwrap();
-
-    // Delete
-    let resp = client
-        .delete(format!("{base}/api/repos/{repo_id}/sources/{source_id}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 204);
-
-    // Confirm empty
-    let sources: Vec<serde_json::Value> = client
-        .get(format!("{base}/api/repos/{repo_id}/sources"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(sources.is_empty());
-}
-
-#[tokio::test]
-async fn test_both_source_types_allowed() {
-    let base = spawn_test_server().await;
-    let repo_id = create_test_repo(&base, "both-src").await;
-    let client = reqwest::Client::new();
-
-    // Add GitHub
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({ "source_type": "github" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-
-    // Add Jira
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/sources"))
-        .json(&serde_json::json!({
-            "source_type": "jira",
-            "config_json": "{\"jql\":\"project = X\",\"url\":\"https://j.example.com\"}"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 201);
-
-    // List should have 2
-    let sources: Vec<serde_json::Value> = client
-        .get(format!("{base}/api/repos/{repo_id}/sources"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(sources.len(), 2);
-}
-
-// ── Repo-scoped agent cross-repo isolation tests ──────────────────────
-
-/// Shared setup for cross-repo IDOR tests: spawns a server with one repo + one
-/// agent run, then returns (base_url, repo_id, run_id).
-async fn setup_repo_agent_run() -> (String, String, String) {
-    use conductor_core::agent::AgentManager;
-    use conductor_core::config::Config;
-    use conductor_core::repo::RepoManager;
-
-    let base = spawn_test_server_with_setup(|conn| {
-        let config = Config::default();
-        let repo_mgr = RepoManager::new(conn, &config);
-        let repo = repo_mgr
-            .register(
-                "repo-a",
-                "/tmp/repo-a",
-                "https://github.com/test/a.git",
-                None,
-            )
-            .unwrap();
-        let mgr = AgentManager::new(conn);
-        mgr.create_repo_run(&repo.id, "test prompt", None).unwrap();
-    })
-    .await;
-
-    let client = reqwest::Client::new();
-
-    let repos: Vec<serde_json::Value> = client
-        .get(format!("{base}/api/repos"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let repo_id = repos[0]["id"].as_str().unwrap().to_string();
-
-    let runs: Vec<serde_json::Value> = client
-        .get(format!("{base}/api/repos/{repo_id}/agent/runs"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(runs.len(), 1);
-    let run_id = runs[0]["id"].as_str().unwrap().to_string();
-
-    (base, repo_id, run_id)
-}
-
-#[tokio::test]
-async fn test_stop_repo_agent_rejects_wrong_repo_id() {
-    let (base, _repo_id, run_id) = setup_repo_agent_run().await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!(
-            "{base}/api/repos/nonexistent-repo/agent/{run_id}/stop"
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_client_error() || resp.status().is_server_error(),
-        "cross-repo stop should be rejected, got {}",
-        resp.status()
-    );
-}
-
-#[tokio::test]
-async fn test_repo_agent_events_rejects_wrong_repo_id() {
-    let (base, _repo_id, run_id) = setup_repo_agent_run().await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .get(format!(
-            "{base}/api/repos/nonexistent-repo/agent/{run_id}/events"
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_client_error() || resp.status().is_server_error(),
-        "cross-repo events should be rejected, got {}",
-        resp.status()
-    );
-}
-
 #[tokio::test]
 async fn test_sse_endpoint_returns_event_stream() {
     let base = spawn_test_server().await;
@@ -858,305 +259,7 @@ fn seed_agent_run(conn: &Connection) {
     mgr.create_run(Some("w1"), "test prompt", None).unwrap();
 }
 
-/// Seed a worktree agent run with `subprocess_pid` set to a non-existent PID.
-/// This exercises the `subprocess_pid=Some` branch in `cancel_agent_blocking`
-/// without spawning a real process — the PID is safely out of range on all
-/// supported platforms, so `cancel_subprocess` returns immediately after the
-/// failed SIGTERM attempt.
-fn seed_agent_run_with_subprocess_pid(conn: &Connection) {
-    seed_repo_and_worktree(conn);
-    let mgr = AgentManager::new(conn);
-    let run = mgr.create_run(Some("w1"), "test prompt", None).unwrap();
-    // Use a PID that definitely does not exist (far above any realistic pid_max).
-    mgr.update_run_subprocess_pid(&run.id, 999_999_999).unwrap();
-}
-
-fn seed_test_repo(conn: &Connection) -> conductor_core::repo::Repo {
-    let config = Config::default();
-    let repo_mgr = RepoManager::new(conn, &config);
-    repo_mgr
-        .register(
-            "test-repo",
-            "/tmp/repo",
-            "https://github.com/test/repo.git",
-            None,
-        )
-        .unwrap()
-}
-
-fn seed_repo_agent_run(conn: &Connection) {
-    let repo = seed_test_repo(conn);
-    AgentManager::new(conn)
-        .create_repo_run(&repo.id, "repo prompt", None)
-        .unwrap();
-}
-
-/// Seed a repo agent run with `subprocess_pid` set to a non-existent PID.
-/// See `seed_agent_run_with_subprocess_pid` for rationale.
-fn seed_repo_agent_run_with_subprocess_pid(conn: &Connection) {
-    let repo = seed_test_repo(conn);
-    let mgr = AgentManager::new(conn);
-    let run = mgr.create_repo_run(&repo.id, "repo prompt", None).unwrap();
-    mgr.update_run_subprocess_pid(&run.id, 999_999_999).unwrap();
-}
-
-// ── Agent read/query route tests ──────────────────────────────────────
-
-#[tokio::test]
-async fn test_list_agent_runs_empty() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent-runs"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-/// Fetch the first agent run ID for worktree w1 from the API.
-async fn fetch_run_id(base: &str) -> String {
-    let runs: Vec<serde_json::Value> = reqwest::get(format!("{base}/api/worktrees/w1/agent-runs"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    runs[0]["id"].as_str().unwrap().to_string()
-}
-
-#[tokio::test]
-async fn test_list_agent_runs_with_data() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent-runs"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert_eq!(body.len(), 1);
-}
-
-#[tokio::test]
-async fn test_latest_run_none() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/latest"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_null());
-}
-
-#[tokio::test]
-async fn test_latest_run_with_data() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/latest"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_object());
-    assert!(body["id"].is_string());
-}
-
-#[tokio::test]
-async fn test_latest_runs_by_worktree() {
-    let base = spawn_test_server().await;
-    let resp = reqwest::get(format!("{base}/api/agent/latest-runs"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_object());
-    assert_eq!(body.as_object().unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn test_latest_runs_by_worktree_for_repo() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let resp = reqwest::get(format!("{base}/api/repos/r1/agent/latest-runs"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_object());
-    assert_eq!(body.as_object().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn test_ticket_totals_empty() {
-    let base = spawn_test_server().await;
-    let resp = reqwest::get(format!("{base}/api/agent/ticket-totals"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_object());
-    assert_eq!(body.as_object().unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn test_ticket_totals_for_repo() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/repos/r1/agent/ticket-totals"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_object());
-}
-
-#[tokio::test]
-async fn test_get_agent_prompt_no_ticket() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/prompt"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["prompt"], "");
-}
-
-#[tokio::test]
-async fn test_get_events_empty() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/events"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-#[tokio::test]
-async fn test_get_run_events_empty() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let run_id = fetch_run_id(&base).await;
-    let resp = reqwest::get(format!(
-        "{base}/api/worktrees/w1/agent/runs/{run_id}/events"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-#[tokio::test]
-async fn test_list_child_runs_empty() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let run_id = fetch_run_id(&base).await;
-    let resp = reqwest::get(format!(
-        "{base}/api/worktrees/w1/agent/runs/{run_id}/children"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-#[tokio::test]
-async fn test_get_run_tree() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let run_id = fetch_run_id(&base).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/runs/{run_id}/tree"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert_eq!(body.len(), 1); // root run only
-}
-
-#[tokio::test]
-async fn test_get_run_tree_totals() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let run_id = fetch_run_id(&base).await;
-    let resp = reqwest::get(format!(
-        "{base}/api/worktrees/w1/agent/runs/{run_id}/tree-totals"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_object());
-}
-
-#[tokio::test]
-async fn test_list_created_issues_empty() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/created-issues"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-#[tokio::test]
-async fn test_list_repo_agent_runs_empty() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/repos/r1/agent/runs"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-#[tokio::test]
-async fn test_list_repo_agent_runs_with_data() {
-    let base = spawn_test_server_with_setup(seed_repo_agent_run).await;
-    // Get repo id
-    let repos: Vec<serde_json::Value> = reqwest::get(format!("{base}/api/repos"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let repo_id = repos[0]["id"].as_str().unwrap();
-    let resp = reqwest::get(format!("{base}/api/repos/{repo_id}/agent/runs"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert_eq!(body.len(), 1);
-}
-
-// ── Agent error/IDOR tests ───────────────────────────────────────────
-
-#[tokio::test]
-async fn test_stop_repo_agent_nonexistent_run() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}/api/repos/r1/agent/bad-id/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-}
-
-#[tokio::test]
-async fn test_repo_agent_events_nonexistent_run() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/repos/r1/agent/bad-id/events"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-}
-
 // ── Agent feedback route tests ───────────────────────────────────────
-
-#[tokio::test]
-async fn test_get_pending_feedback_none() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let resp = reqwest::get(format!("{base}/api/worktrees/w1/agent/feedback"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body.is_null());
-}
 
 #[tokio::test]
 async fn test_submit_feedback_nonexistent() {
@@ -1171,409 +274,6 @@ async fn test_submit_feedback_nonexistent() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
-}
-
-#[tokio::test]
-async fn test_dismiss_feedback_nonexistent() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!(
-            "{base}/api/worktrees/w1/agent/feedback/bad-id/dismiss"
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 404);
-}
-
-#[tokio::test]
-async fn test_list_run_feedback_empty() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    // Get the run id
-    let runs: Vec<serde_json::Value> = reqwest::get(format!("{base}/api/worktrees/w1/agent/runs"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let run_id = runs[0]["id"].as_str().unwrap();
-    let resp = reqwest::get(format!(
-        "{base}/api/worktrees/w1/agent/runs/{run_id}/feedback"
-    ))
-    .await
-    .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(body.is_empty());
-}
-
-// ── Restart agent route tests ────────────────────────────────────────
-
-fn seed_failed_agent_run(conn: &Connection) {
-    seed_repo_and_worktree(conn);
-    let mgr = AgentManager::new(conn);
-    let run = mgr
-        .create_run(Some("w1"), "test prompt", Some("feat-test"))
-        .unwrap();
-    mgr.update_run_failed(&run.id, "crashed").unwrap();
-}
-
-#[tokio::test]
-async fn test_restart_agent_unknown_run() {
-    let base = spawn_test_server_with_setup(seed_repo_and_worktree).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!(
-            "{base}/api/worktrees/w1/agent/runs/nonexistent-id/restart"
-        ))
-        .send()
-        .await
-        .unwrap();
-    // Unknown run_id → error from restart_run
-    assert!(resp.status().is_client_error() || resp.status().is_server_error());
-}
-
-#[tokio::test]
-async fn test_restart_agent_rejects_active_run() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let client = reqwest::Client::new();
-    let run_id = fetch_run_id(&base).await;
-
-    let resp = client
-        .post(format!(
-            "{base}/api/worktrees/w1/agent/runs/{run_id}/restart"
-        ))
-        .send()
-        .await
-        .unwrap();
-    // Active run → cannot restart
-    assert!(resp.status().is_client_error() || resp.status().is_server_error());
-}
-
-#[tokio::test]
-async fn test_restart_agent_wrong_worktree_id() {
-    let base = spawn_test_server_with_setup(seed_failed_agent_run).await;
-    let client = reqwest::Client::new();
-    let run_id = fetch_run_id(&base).await;
-
-    // Use a different worktree_id than the one the run belongs to
-    let resp = client
-        .post(format!(
-            "{base}/api/worktrees/wrong-wt/agent/runs/{run_id}/restart"
-        ))
-        .send()
-        .await
-        .unwrap();
-    // IDOR guard → error
-    assert!(resp.status().is_client_error() || resp.status().is_server_error());
-}
-
-// ── Orchestrate agent route tests ────────────────────────────────────
-
-/// POST /api/worktrees/{id}/agent/orchestrate with an unknown worktree ID must
-/// return a 4xx error (worktree not found).
-#[tokio::test]
-async fn test_orchestrate_agent_unknown_worktree_404() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!(
-            "{base}/api/worktrees/nonexistent-wt/agent/orchestrate"
-        ))
-        .json(&serde_json::json!({
-            "prompt": "do something"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_client_error(),
-        "expected 4xx for unknown worktree, got {}",
-        resp.status()
-    );
-}
-
-/// POST /api/worktrees/{id}/agent/orchestrate while an agent is already active
-/// must return a 4xx (conflict / agent already running).
-#[tokio::test]
-async fn test_orchestrate_agent_already_running_409() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}/api/worktrees/w1/agent/orchestrate"))
-        .json(&serde_json::json!({
-            "prompt": "do something"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_client_error(),
-        "expected 4xx when agent already running, got {}",
-        resp.status()
-    );
-}
-
-// ── Model config route tests ─────────────────────────────────────────
-
-#[tokio::test]
-async fn test_get_global_model_default() {
-    let base = spawn_test_server().await;
-    let resp = reqwest::get(format!("{base}/api/config/model"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["model"].is_null());
-}
-
-#[tokio::test]
-async fn test_list_known_models() {
-    let base = spawn_test_server().await;
-    let resp = reqwest::get(format!("{base}/api/config/known-models"))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: Vec<serde_json::Value> = resp.json().await.unwrap();
-    assert!(!body.is_empty());
-    // Each model should have id and alias fields
-    assert!(body[0]["id"].is_string());
-    assert!(body[0]["alias"].is_string());
-}
-
-#[tokio::test]
-async fn test_suggest_model() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{base}/api/config/suggest-model"))
-        .json(&serde_json::json!({ "prompt": "fix a bug" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["suggested"].is_string());
-}
-
-#[tokio::test]
-async fn test_patch_global_model_set_and_clear() {
-    let base = spawn_test_server().await;
-    let client = reqwest::Client::new();
-
-    // Set a model
-    let resp = client
-        .patch(format!("{base}/api/config/model"))
-        .json(&serde_json::json!({ "model": "claude-sonnet-4-20250514" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["model"], "claude-sonnet-4-20250514");
-
-    // Clear the model by sending null
-    let resp = client
-        .patch(format!("{base}/api/config/model"))
-        .json(&serde_json::json!({ "model": null }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert!(body["model"].is_null());
-}
-
-// ── Stop agent (worktree-scoped) tests ──────────────────────────────
-
-#[tokio::test]
-async fn test_stop_agent_happy_path() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let client = reqwest::Client::new();
-    let run_id = fetch_run_id(&base).await;
-
-    // Verify the run is active before stopping
-    let runs: Vec<serde_json::Value> = reqwest::get(format!("{base}/api/worktrees/w1/agent-runs"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(runs[0]["status"], "running");
-
-    // Stop the agent
-    let resp = client
-        .post(format!("{base}/api/worktrees/w1/agent/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        200,
-        "stop_agent should succeed for active run"
-    );
-
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["id"], run_id);
-    assert_eq!(
-        body["status"], "cancelled",
-        "run should be marked cancelled"
-    );
-}
-
-#[tokio::test]
-async fn test_stop_agent_already_stopped() {
-    let base = spawn_test_server_with_setup(seed_agent_run).await;
-    let client = reqwest::Client::new();
-
-    // First stop succeeds
-    let resp = client
-        .post(format!("{base}/api/worktrees/w1/agent/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    // Second stop should fail (not running)
-    let resp = client
-        .post(format!("{base}/api/worktrees/w1/agent/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_client_error() || resp.status().is_server_error(),
-        "stopping an already-cancelled run should error"
-    );
-}
-
-// ── Stop repo agent helpers ─────────────────────────────────────────
-
-/// Fetch the first repo ID and its first agent run ID from the API.
-async fn fetch_repo_and_run_id(base: &str) -> (String, String) {
-    let repos: Vec<serde_json::Value> = reqwest::get(format!("{base}/api/repos"))
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let repo_id = repos[0]["id"].as_str().unwrap().to_string();
-
-    let runs: Vec<serde_json::Value> =
-        reqwest::get(format!("{base}/api/repos/{repo_id}/agent/runs"))
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-    let run_id = runs[0]["id"].as_str().unwrap().to_string();
-    (repo_id, run_id)
-}
-
-// ── Stop repo agent happy-path tests ────────────────────────────────
-
-#[tokio::test]
-async fn test_stop_repo_agent_happy_path() {
-    let base = spawn_test_server_with_setup(seed_repo_agent_run).await;
-    let client = reqwest::Client::new();
-    let (repo_id, run_id) = fetch_repo_and_run_id(&base).await;
-
-    // Stop the repo agent
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/agent/{run_id}/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        200,
-        "stop_repo_agent should succeed for active run"
-    );
-
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["id"], run_id);
-    assert_eq!(
-        body["status"], "cancelled",
-        "run should be marked cancelled"
-    );
-}
-
-#[tokio::test]
-async fn test_stop_repo_agent_already_stopped() {
-    let base = spawn_test_server_with_setup(seed_repo_agent_run).await;
-    let client = reqwest::Client::new();
-    let (repo_id, run_id) = fetch_repo_and_run_id(&base).await;
-
-    // First stop succeeds
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/agent/{run_id}/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-
-    // Second stop should fail
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/agent/{run_id}/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_client_error() || resp.status().is_server_error(),
-        "stopping an already-cancelled run should error"
-    );
-}
-
-// ── Stop agent / repo-agent with subprocess_pid set ─────────────────────────
-
-#[tokio::test]
-async fn test_stop_agent_with_subprocess_pid() {
-    // The seeded run has subprocess_pid = 999_999_999 (non-existent PID).
-    // This exercises the subprocess_pid=Some branch in cancel_agent_blocking;
-    // cancel_subprocess returns quickly after the failed SIGTERM to a non-existent group.
-    let base = spawn_test_server_with_setup(seed_agent_run_with_subprocess_pid).await;
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("{base}/api/worktrees/w1/agent/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        200,
-        "stop_agent should succeed even when subprocess_pid points to a non-existent PID"
-    );
-
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["status"], "cancelled",
-        "run should be marked cancelled regardless of subprocess kill outcome"
-    );
-}
-
-#[tokio::test]
-async fn test_stop_repo_agent_with_subprocess_pid() {
-    let base = spawn_test_server_with_setup(seed_repo_agent_run_with_subprocess_pid).await;
-    let client = reqwest::Client::new();
-    let (repo_id, run_id) = fetch_repo_and_run_id(&base).await;
-
-    let resp = client
-        .post(format!("{base}/api/repos/{repo_id}/agent/{run_id}/stop"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        resp.status(),
-        200,
-        "stop_repo_agent should succeed even when subprocess_pid points to a non-existent PID"
-    );
-
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(
-        body["status"], "cancelled",
-        "run should be marked cancelled regardless of subprocess kill outcome"
-    );
 }
 
 /// Early in a run only its first steps have rows. The remaining time still covers the steps
@@ -2308,6 +1008,184 @@ async fn contract_gate_approve_and_reject() {
             )
             .unwrap();
         assert_eq!(row, (stored.to_string(), Some("a note".to_string())));
+    }
+}
+
+// ── The route list ───────────────────────────────────────────────────
+
+/// Every route the server documents: what the iPhone app calls, and `/health`.
+const KEPT_ROUTES: &[(&str, &str)] = &[
+    ("get", "/health"),
+    ("get", "/api/events"),
+    ("get", "/api/repos"),
+    ("get", "/api/repos/{id}/worktrees"),
+    ("get", "/api/worktrees/{id}"),
+    ("post", "/api/repos/{id}/sessions"),
+    ("get", "/api/sessions/{handle}"),
+    ("get", "/api/workflows/runs"),
+    ("get", "/api/workflows/runs/{id}"),
+    ("get", "/api/workflows/runs/{id}/steps"),
+    ("get", "/api/workflows/runs/{id}/steps/{step_name}/log"),
+    ("post", "/api/workflows/runs/{id}/cancel"),
+    ("post", "/api/workflows/runs/{id}/resume"),
+    ("get", "/api/workflows/runs/{id}/gate/plan"),
+    ("post", "/api/workflows/runs/{id}/gate/approve"),
+    ("post", "/api/workflows/runs/{id}/gate/reject"),
+    ("get", "/api/agent/runs"),
+    ("get", "/api/agent/runs/{id}"),
+    ("get", "/api/agent/runs/{id}/feedback"),
+    (
+        "post",
+        "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
+    ),
+];
+
+#[tokio::test]
+async fn openapi_document_lists_exactly_the_kept_routes() {
+    let server = TestServer::spawn(|_| {}).await;
+    let (status, doc) = get_json(format!("{}/api/openapi.json", server.base)).await;
+    assert_eq!(status, 200);
+    let documented: BTreeSet<(&str, &str)> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(path, ops)| {
+            ops.as_object()
+                .unwrap()
+                .keys()
+                .map(move |method| (method.as_str(), path.as_str()))
+        })
+        .collect();
+    let kept: BTreeSet<(&str, &str)> = KEPT_ROUTES.iter().copied().collect();
+    assert_eq!(documented, kept);
+}
+
+/// Every documented route exists in the router: it never answers the "no such API route" 404
+/// or a 405.
+#[tokio::test]
+async fn kept_routes_are_served() {
+    let server = TestServer::spawn(|_| {}).await;
+    let client = reqwest::Client::new();
+    for (method, path) in KEPT_ROUTES {
+        let url = format!("{}{}", server.base, path.replace(['{', '}'], ""));
+        let request = match *method {
+            "get" => client.get(url),
+            // An empty body is refused before a handler can open or change anything.
+            _ => client.post(url).header("content-type", "text/plain"),
+        };
+        let resp = request.send().await.unwrap();
+        let status = resp.status().as_u16();
+        assert_ne!(status, 405, "{method} {path}");
+        // The event stream never ends, so only a 404's body is read.
+        if status == 404 {
+            let body = resp.text().await.unwrap();
+            assert!(!body.contains("no such API route"), "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn removed_routes_answer_the_json_404() {
+    let server = TestServer::spawn(seed_repo_and_worktree).await;
+    let client = reqwest::Client::new();
+    for (method, path) in [
+        ("DELETE", "/api/repos/r1"),
+        ("PATCH", "/api/repos/r1/model"),
+        ("PATCH", "/api/repos/r1/settings"),
+        ("GET", "/api/github/orgs"),
+        ("GET", "/api/github/repos"),
+        ("GET", "/api/repos/r1/prs"),
+        ("GET", "/api/worktrees"),
+        ("GET", "/api/repos/r1/worktrees/w1"),
+        ("DELETE", "/api/repos/r1/worktrees/w1"),
+        ("PATCH", "/api/worktrees/w1/model"),
+        ("PUT", "/api/worktrees/w1/ticket"),
+        ("GET", "/api/ticket-labels"),
+        ("GET", "/api/tickets"),
+        ("GET", "/api/tickets/t1"),
+        ("GET", "/api/repos/r1/tickets"),
+        ("POST", "/api/repos/r1/tickets/sync"),
+        ("GET", "/api/repos/r1/workflows"),
+        ("GET", "/api/worktrees/w1/agent-runs"),
+        ("GET", "/api/agent/runs/a1/events"),
+        ("GET", "/api/agent/latest-runs"),
+        ("GET", "/api/agent/ticket-totals"),
+        ("GET", "/api/repos/r1/agent/latest-runs"),
+        ("GET", "/api/repos/r1/agent/ticket-totals"),
+        ("POST", "/api/repos/r1/agent/start"),
+        ("GET", "/api/repos/r1/agent/runs"),
+        ("POST", "/api/repos/r1/agent/a1/stop"),
+        ("GET", "/api/repos/r1/agent/a1/events"),
+        ("GET", "/api/worktrees/w1/agent/runs"),
+        ("GET", "/api/worktrees/w1/agent/latest"),
+        ("POST", "/api/worktrees/w1/agent/start"),
+        ("POST", "/api/worktrees/w1/agent/stop"),
+        ("GET", "/api/worktrees/w1/agent/events"),
+        ("POST", "/api/worktrees/w1/agent/runs/a1/restart"),
+        ("GET", "/api/worktrees/w1/agent/runs/a1/events"),
+        ("GET", "/api/worktrees/w1/agent/runs/a1/children"),
+        ("GET", "/api/worktrees/w1/agent/runs/a1/tree"),
+        ("GET", "/api/worktrees/w1/agent/runs/a1/tree-totals"),
+        ("GET", "/api/worktrees/w1/agent/prompt"),
+        ("GET", "/api/worktrees/w1/agent/created-issues"),
+        ("GET", "/api/worktrees/w1/agent/feedback"),
+        ("POST", "/api/worktrees/w1/agent/feedback"),
+        ("POST", "/api/worktrees/w1/agent/feedback/f1/dismiss"),
+        ("GET", "/api/worktrees/w1/agent/runs/a1/feedback"),
+        ("GET", "/api/worktrees/w1/workflows/defs"),
+        ("GET", "/api/worktrees/w1/workflows/defs/x"),
+        ("POST", "/api/worktrees/w1/workflows/run"),
+        ("GET", "/api/worktrees/w1/workflows/runs"),
+        ("GET", "/api/workflows/runs/x/steps/s1/fan_out_items"),
+        ("GET", "/api/workflows/runs/x/children"),
+        ("GET", "/api/workflows/analytics/aggregates"),
+        ("GET", "/api/workflows/analytics/gates/pending"),
+        ("GET", "/api/templates"),
+        ("POST", "/api/templates/instantiate"),
+        ("GET", "/api/repos/r1/sources"),
+        ("POST", "/api/repos/r1/sources"),
+        ("DELETE", "/api/repos/r1/sources/s1"),
+        ("GET", "/api/stats/theme-unlocks"),
+        ("GET", "/api/push/vapid-public-key"),
+        ("POST", "/api/push/subscribe"),
+        ("DELETE", "/api/push/subscribe"),
+        ("POST", "/api/slack/commands"),
+        ("GET", "/api/config/model"),
+        ("PATCH", "/api/config/model"),
+        ("GET", "/api/config/known-models"),
+        ("POST", "/api/config/suggest-model"),
+        ("GET", "/api/config/hooks"),
+        ("POST", "/api/config/hooks/test"),
+        ("GET", "/api/config/hooks/events"),
+        ("PATCH", "/api/config/hooks/0/on"),
+    ] {
+        let resp = client
+            .request(method.parse().unwrap(), format!("{}{path}", server.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "{method} {path}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], format!("no such API route: {method} {path}"));
+    }
+}
+
+#[tokio::test]
+async fn removed_methods_on_kept_paths_answer_405() {
+    let server = TestServer::spawn(seed_repo_and_worktree).await;
+    let client = reqwest::Client::new();
+    for (method, path) in [
+        ("POST", "/api/repos"),
+        ("POST", "/api/repos/r1/worktrees"),
+        ("DELETE", "/api/worktrees/w1"),
+        ("POST", "/api/workflows/runs"),
+    ] {
+        let resp = client
+            .request(method.parse().unwrap(), format!("{}{path}", server.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 405, "{method} {path}");
     }
 }
 

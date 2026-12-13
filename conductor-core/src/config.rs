@@ -108,8 +108,6 @@ pub struct NotificationConfig {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflows: Option<WorkflowNotificationConfig>,
-    #[serde(default)]
-    pub slack: SlackConfig,
     /// Base URL used to build deep links in notification events (e.g.
     /// `https://conductor.myhost.ts.net`). conductor-web serves no pages, so set it
     /// only when something else answers these links. Trailing slash is trimmed
@@ -130,10 +128,6 @@ pub struct SessionIdleNotificationConfig {
     /// Seconds a session must stay idle before `session.idle` fires. `0` fires immediately.
     #[serde(default = "default_session_idle_delay_secs")]
     pub delay_secs: u64,
-    /// Also send `session.idle` as a Web Push. Off by default: one push per turn per
-    /// open session is too much for a phone.
-    #[serde(default)]
-    pub web_push: bool,
 }
 
 fn default_session_idle_delay_secs() -> u64 {
@@ -144,16 +138,8 @@ impl Default for SessionIdleNotificationConfig {
     fn default() -> Self {
         Self {
             delay_secs: default_session_idle_delay_secs(),
-            web_push: false,
         }
     }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct SlackConfig {
-    /// Slack app signing secret for verifying slash command request signatures.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signing_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1182,10 +1168,10 @@ fn load_config_from(path: &std::path::Path) -> Result<Config> {
         );
     }
 
-    // Deprecation: warn if top-level [web_push] is present — VAPID keys moved to [web].push.
+    // Warn if top-level [web_push] is present: conductor no longer sends browser push (#3805).
     // Key values are intentionally not logged here (they are secrets).
     if raw.get("web_push").is_some() {
-        tracing::warn!("top-level [web_push] section is deprecated; move to [web].push");
+        tracing::warn!("top-level [web_push] section is no longer used and can be removed");
     }
 
     // Deprecation: warn if installation_id is set in [github.app] or [github.apps.*].
@@ -1498,18 +1484,14 @@ mod tests {
     fn session_idle_config_defaults_when_absent() {
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config.notifications.session_idle.delay_secs, 30);
-        assert!(!config.notifications.session_idle.web_push);
     }
 
     #[test]
     fn session_idle_config_parses_overrides() {
         let config: Config =
-            toml::from_str("[notifications.session_idle]\ndelay_secs = 0\nweb_push = true\n")
-                .unwrap();
+            toml::from_str("[notifications.session_idle]\ndelay_secs = 0\n").unwrap();
         assert_eq!(config.notifications.session_idle.delay_secs, 0);
-        assert!(config.notifications.session_idle.web_push);
-        let partial: Config =
-            toml::from_str("[notifications.session_idle]\nweb_push = true\n").unwrap();
+        let partial: Config = toml::from_str("[notifications.session_idle]\n").unwrap();
         assert_eq!(partial.notifications.session_idle.delay_secs, 30);
     }
 
@@ -2824,6 +2806,37 @@ vapid_subject = "mailto:test@example.com"
             Some("mailto:test@example.com"),
             "vapid_subject should be preserved verbatim"
         );
+    }
+
+    /// Settings of the removed browser push and Slack command route (#3805) don't stop a
+    /// config file from loading, and a save leaves `[web.push]` alone.
+    #[test]
+    fn retired_push_and_slack_settings_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let web_push = "[web.push]\nvapid_public_key = \"pub\"\nvapid_private_key = \"priv\"\n\
+                        vapid_subject = \"mailto:test@example.com\"\n";
+        std::fs::write(
+            &path,
+            format!(
+                "{web_push}\n[web_push]\nvapid_public_key = \"old\"\n\n\
+                 [notifications]\nenabled = true\n\n\
+                 [notifications.slack]\nsigning_secret = \"s\"\n\n\
+                 [notifications.session_idle]\ndelay_secs = 7\nweb_push = true\n"
+            ),
+        )
+        .unwrap();
+
+        let config = load_config_from(&path).unwrap();
+        assert!(config.notifications.enabled);
+        assert_eq!(config.notifications.session_idle.delay_secs, 7);
+
+        save_config_to(&config, &path).unwrap();
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let expected: toml::Value = toml::from_str(web_push).unwrap();
+        assert_eq!(saved["web"], expected["web"]);
+        load_config_from(&path).unwrap();
     }
 
     // -----------------------------------------------------------------------

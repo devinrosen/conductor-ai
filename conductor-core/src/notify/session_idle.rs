@@ -24,13 +24,13 @@ use super::{
 };
 
 /// `notification_log.event_type` for hook delivery of `session.idle`.
-pub const SESSION_IDLE_EVENT_TYPE: &str = "session_idle";
+const SESSION_IDLE_EVENT_TYPE: &str = "session_idle";
 
 const PREVIEW_CHARS: usize = 100;
 
 /// An interactive session that has been idle for at least the configured delay.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdleSession {
+pub(crate) struct IdleSession {
     pub run_id: String,
     pub session_id: Option<String>,
     /// RFC 3339 time of the `Stop` that began this idle period.
@@ -49,14 +49,12 @@ pub struct IdleSession {
 }
 
 /// Dedup key for one idle period of one run.
-pub fn session_idle_dedup_key(run_id: &str, idle_since: &str) -> String {
+fn session_idle_dedup_key(run_id: &str, idle_since: &str) -> String {
     format!("{run_id}|{idle_since}")
 }
 
 /// Single-line, length-capped preview of `s`, ending in `…` when cut.
-///
-/// Shared by the hook event and the web push payload so both show the same text.
-pub fn preview(s: &str) -> String {
+fn preview(s: &str) -> String {
     let single: String = s
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
@@ -71,7 +69,7 @@ pub fn preview(s: &str) -> String {
 }
 
 /// Notification body: `"<label>: <last>"`, or whichever of the two is non-empty.
-pub fn session_idle_body(label: &str, last: &str) -> String {
+fn session_idle_body(label: &str, last: &str) -> String {
     match (label.is_empty(), last.is_empty()) {
         (_, true) => label.to_string(),
         (true, false) => last.to_string(),
@@ -84,23 +82,23 @@ pub fn session_idle_body(label: &str, last: &str) -> String {
 /// Cheap to produce (`agent_runs` only), so the pollers can list candidates every tick,
 /// skip the ones already handled, and load details only for the rest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IdleCandidate {
+struct IdleCandidate {
     pub run_id: String,
     pub idle_since: String,
 }
 
 impl IdleCandidate {
-    pub fn dedup_key(&self) -> String {
+    fn dedup_key(&self) -> String {
         session_idle_dedup_key(&self.run_id, &self.idle_since)
     }
 }
 
 /// How long a period whose details failed to load is left alone before it is retried.
-pub const IDLE_LOAD_RETRY_SECS: u64 = 300;
+const IDLE_LOAD_RETRY_SECS: u64 = 300;
 
 /// What a poller decided about one idle period.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdleVisit {
+enum IdleVisit {
     /// Fired, claimed, or intentionally dropped: never visit this period again.
     Handled,
     /// Not ready (e.g. the run left idle since it was listed): visit again next tick.
@@ -113,11 +111,10 @@ pub enum IdleVisit {
 /// Idle periods a poller has already handled, so a steady poll neither reloads details
 /// nor re-claims `notification_log` rows every tick.
 ///
-/// Shared by the hook notifier here and the web push detector so both follow one rule:
-/// a period is remembered only once `visit` reports it handled, failed loads back off,
+/// A period is remembered only once `visit` reports it handled, failed loads back off,
 /// and the sets are trimmed to the periods still listed so they cannot grow without bound.
 #[derive(Debug, Default)]
-pub struct SeenIdlePeriods {
+struct SeenIdlePeriods {
     handled: HashSet<String>,
     retry_at: HashMap<String, Instant>,
 }
@@ -125,7 +122,7 @@ pub struct SeenIdlePeriods {
 impl SeenIdlePeriods {
     /// Call `visit(candidate, dedup_key)` for each candidate not yet handled and not
     /// backing off, and record its [`IdleVisit`] outcome.
-    pub fn visit_unseen(
+    fn visit_unseen(
         &mut self,
         candidates: &[IdleCandidate],
         visit: impl FnMut(&IdleCandidate, &str) -> IdleVisit,
@@ -167,11 +164,13 @@ impl SeenIdlePeriods {
         self.retry_at.retain(|k, _| current.contains(k));
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.handled.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.handled.is_empty()
     }
 }
@@ -179,8 +178,8 @@ impl SeenIdlePeriods {
 /// Load a candidate's details for a poller, or say how to treat the period instead.
 ///
 /// `Err(Retry)` when the run left idle since listing (the next tick sees its new state);
-/// `Err(Backoff)` after logging a load failure. Shared so every poller skips identically.
-pub fn load_idle_session_or_skip(
+/// `Err(Backoff)` after logging a load failure.
+fn load_idle_session_or_skip(
     conn: &Connection,
     c: &IdleCandidate,
 ) -> std::result::Result<IdleSession, IdleVisit> {
@@ -197,30 +196,12 @@ pub fn load_idle_session_or_skip(
     }
 }
 
-/// The tick's shared idle candidates, listed once for the hook notifier and the Web Push
-/// detector (web) or the notifier alone (TUI). Empty, without a query, when neither a
-/// notification sink nor `web_push` is on.
-pub fn idle_candidates_for_tick(
-    conn: &Connection,
-    config: &NotificationConfig,
-    hooks: NotifyHooks<'_>,
-    now: DateTime<Utc>,
-) -> Vec<IdleCandidate> {
-    if !(notification_sink_configured(config, hooks) || config.session_idle.web_push) {
-        return Vec::new();
-    }
-    due_idle_candidates(conn, config.session_idle.delay_secs, now).unwrap_or_else(|e| {
-        tracing::warn!("session idle lookup failed: {e}");
-        Vec::new()
-    })
-}
-
 /// Interactive runs that are `idle` with `idle_since` at least `delay_secs` before `now`.
 ///
 /// The delay is compared in Rust: hook timestamps are RFC 3339 with an explicit offset,
 /// and string comparison in SQL is fragile across formats. Rows with an unparseable
 /// `idle_since` are skipped (never fail open, or they would fire on every tick).
-pub fn due_idle_candidates(
+fn due_idle_candidates(
     conn: &Connection,
     delay_secs: u64,
     now: DateTime<Utc>,
@@ -255,7 +236,7 @@ pub fn due_idle_candidates(
 
 /// Load the full [`IdleSession`] for a candidate. `None` when the run has left `idle`
 /// (or started a new idle period) since the candidate was listed.
-pub fn load_idle_session(conn: &Connection, c: &IdleCandidate) -> Result<Option<IdleSession>> {
+fn load_idle_session(conn: &Connection, c: &IdleCandidate) -> Result<Option<IdleSession>> {
     let row = conn
         .query_row(
             "SELECT ar.session_id, ar.worktree_id, w.slug, \
@@ -401,24 +382,19 @@ impl SessionIdleNotifier {
                 return 0;
             }
         };
-        self.poll_candidates(conn, config, hooks, dedup_store, now, &candidates)
+        self.poll_candidates(conn, hooks, dedup_store, now, &candidates)
     }
 
-    /// Like [`Self::poll`], for a caller that already listed the tick's candidates (the
-    /// web loop shares one [`due_idle_candidates`] query with its Web Push detector).
-    /// Details are loaded only for candidates this notifier has not handled yet.
-    pub fn poll_candidates(
+    /// Fire for the tick's listed candidates. Details are loaded only for candidates this
+    /// notifier has not handled yet.
+    fn poll_candidates(
         &mut self,
         conn: &Connection,
-        config: &NotificationConfig,
         hooks: NotifyHooks<'_>,
         dedup_store: Arc<dyn DedupStore>,
         now: DateTime<Utc>,
         candidates: &[IdleCandidate],
     ) -> usize {
-        if !notification_sink_configured(config, hooks) {
-            return 0;
-        }
         let max_age = chrono::Duration::seconds(NOTIFY_MAX_AGE_SECS);
         let mut fired = 0;
         self.seen.visit_unseen(candidates, |c, key| {
@@ -998,7 +974,6 @@ mod tests {
     ) -> usize {
         n.poll_candidates(
             conn,
-            &enabled(),
             NotifyHooks::none(),
             store.clone(),
             now,
