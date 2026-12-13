@@ -32,6 +32,13 @@ Excluded, and why:
   `file-vulnerability-issues`;
 - the tests of conductor-ai's release scripts and of the packaging of the base.
 
+**Adding a conductor-ai-specific file** under one of the six directories means adding it to
+`exclude` in the same change, or it ships to every repo that pins the base. That includes a
+conductor-ai-specific workflow, together with the agents and scripts only it uses. An `exclude`
+entry that matches no file fails `package-base.sh`, so remove the entry when you delete the file.
+A test that stays in the base must not exercise an excluded script, because the packaged base
+runs its own tests without it.
+
 Kept on purpose, because nothing in them is conductor-specific: `analyze-repo-for-agents`
 (generic file-size script, multi-language examples), `generate-diagrams`, `update-diagrams`
 and `analyze-ux` (they follow a generic `docs/diagrams/` + `personas.md` convention).
@@ -88,7 +95,8 @@ release), then retry
 There is no bash fallback for a subcommand the binary lacks: the refusal is the contract.
 
 `scripts/release/bump.sh` bumps `version` here with the crates, and the Release workflow
-packages the base before it tags and attaches both files to the GitHub release.
+packages the base before it tags and attaches both files to the GitHub release. It fails, with no
+tag pushed, when `version` in `pipeline/base.toml` isn't the release's X.Y.Z.
 `scripts/release/finish.sh` checks the assets exist and runs `conductor pipeline fetch`.
 
 ## Pin and fetch
@@ -153,7 +161,7 @@ A base problem used to show up only after a release, when a downstream repo move
   there, unpacks it into a temp dir and runs `pipeline smoke` against it, exiting with its
   status. `CONDUCTOR_BIN` names the conductor binary (default `conductor` on `PATH`); before
   a release, use the one built from the release branch. `--keep` leaves the package in
-  `<dir>`. It is a step of the release checklist ("Smoke before releasing" in CLAUDE.md).
+  `<dir>`. It is a step of the release checklist ([Smoke before releasing](../docs/releasing.md#smoke-before-releasing)).
 
 The dry-run smokes record cancelled runs in the conductor database, like every smoke.
 `conductor pipeline drift` still compares with the cached pinned base.
@@ -682,7 +690,8 @@ To replace a whole stage instead of adding steps around it, see [Replaceable wor
 is passed and the host variables, so `hook-reviewers` declares all six inputs (and `hook-before-review` its three) with
 `default = ""`. conductor-ai itself fills `hook-before-push` (its schema diagram), `hook-before-push-review` (which calls it) and
 `hook-reviewers` (the DB Migrations and Doc Accuracy reviewers, with their detect scripts);
-those files are in `base.toml`'s `exclude`. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
+those files are in `base.toml`'s `exclude`, so conductor-ai's `ticket-to-pr`, `iterate-pr`, `quick-fix-pr` and `review-pr` are
+the base's, unmodified. `test-pipeline-base.sh` fails if any base workflow refers to a file the base lacks outside
 an optional hook call, so a repo with only `pipeline.toml` can run them all.
 
 **`hook-after-pr-opened` vs `hook-after-pr`.** `hook-after-pr-opened` runs as soon as the PR
@@ -740,6 +749,17 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
 
 The Rust tests replay the old scripts' recorded outputs byte for byte, including one quirk kept
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
+
+**How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
+`review-state`, `hook-context`, `commit-message` and `pr-body` subcommands go through
+`pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
+(word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
+`verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
+subcommand is missing (an older conductor, or none), so it can fail closed or fall back as
+described above. The exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
+directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it. A base
+script that starts calling a new subcommand also needs `min_conductor` raised
+([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
 **Disputed-only re-review (#3720).** After a pushback-only cycle (triage pushed back on every
 remaining finding, nothing to address), `iterate-pr` and `quick-fix-pr` re-run `review-pr` so the

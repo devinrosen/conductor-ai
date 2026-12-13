@@ -97,7 +97,7 @@ graph TD
 
 ## Diagram 3 — Canonical blocking-op handoff
 
-This sequence matches the required pattern from CLAUDE.md's TUI Threading Rule.
+This sequence is the pattern required by the [TUI threading rule](../CLAUDE.md#never-block-the-tui-main-thread) in `CLAUDE.md`.
 Every blocking call (git, subprocess, network, large file I/O) follows this flow.
 
 ```mermaid
@@ -128,17 +128,52 @@ sequenceDiagram
     MT->>MT: dirty = true → ratatui render
 ```
 
+In code:
+
+```rust
+// 1. Capture data needed by the thread
+let tx = self.bg_tx.clone();
+let repo_slug = repo_slug.clone();
+let wt_slug = wt_slug.clone();
+
+// 2. Show a non-dismissable progress modal
+self.state.modal = Modal::Progress { message: "Pushing branch…".into() };
+
+// 3. Do the work off-thread
+std::thread::spawn(move || {
+    // No unwrap() here: a failure goes back as the action's Err.
+    let result = (|| -> anyhow::Result<String> {
+        let db = open_database(&db_path())?;
+        let config = Config::load()?;
+        Ok(WorktreeManager::new(&db, &config).push(&repo_slug, &wt_slug)?)
+    })();
+    let _ = tx.send(Action::PushComplete { result: result.map_err(|e| e.to_string()) });
+});
+
+// 4. Handle the result action back on the main thread
+Action::PushComplete { result } => {
+    self.state.modal = Modal::None;
+    match result {
+        Ok(msg) => self.state.status_message = Some(msg),
+        Err(e)  => self.state.modal = Modal::Error { message: e },
+    }
+}
+```
+
+What counts as blocking: anything in `conductor-core` that calls `std::process::Command` (all git operations, the `gh` CLI, dependency installs), large file reads (agent logs) and slow DB queries.
+
 ---
 
 ## Reference implementations
 
-These four call sites already follow the canonical pattern above.
+These call sites already follow the canonical pattern above.
 
 | Implementation | File | Blocking op | Action sent |
 |---|---|---|---|
 | PR merged check | `crud_operations.rs:442` | `has_merged_pr()` — `gh pr list` subprocess | `Action::DeleteWorktreeReady` |
 | Main health check | `crud_operations.rs:564` | `check_main_health()` — git fetch/status | `Action::MainHealthCheckComplete` |
 | Workflow execution | `workflow_management.rs:1175` | `execute_workflow_standalone()` — conductor subprocess | `WorkflowStarted` / `WorkflowCompleted` |
+| Workflow resume | `workflow_management.rs` (`handle_resume_workflow` asks for confirmation), `modal_dialog.rs` (`ConfirmAction::ResumeWorkflow` spawns the thread) | `resume_workflow_standalone()` — runs the workflow | `Action::BackgroundSuccess` |
 | PR fetch | `background.rs:1359` | `list_open_prs()` — `gh pr list` subprocess | `Action::PrsRefreshed` |
 
 ---

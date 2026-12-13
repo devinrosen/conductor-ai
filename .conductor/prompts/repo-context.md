@@ -4,6 +4,8 @@
 
 conductor-ai is a Rust workspace: `conductor-core` (all domain logic, a library), `conductor-cli`, `conductor-tui` and `conductor-web` (thin consumers of core; `conductor-web` is the API server behind the iPhone app and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
 
+When the diff touches `.conductor/` or `pipeline/`, the pipeline base's contract (hooks, overrides, `exclude`, `min_conductor`) is in `pipeline/README.md`. Read the section that covers the changed file.
+
 ### Architecture
 
 - Design pattern misuse or missed opportunities, especially the manager pattern used throughout conductor-core

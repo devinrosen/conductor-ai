@@ -2,7 +2,11 @@
 
 ### Conventions to read first
 
-Read `CLAUDE.md` at the repository root before writing code. It holds the architecture, the threading rule, the testing rules and the release process.
+Read `CLAUDE.md` at the repository root before writing code. It holds the architecture, the threading rule, the testing rules, the CI gates and the short release steps. Then read what the change touches:
+
+- `.conductor/` or `pipeline/`: the matching section of `pipeline/README.md` (what ships to other repos, hooks, overrides, `exclude`, `min_conductor`) and *Pipeline changes* in `docs/development.md`.
+- `scripts/release/` or the release process: `docs/releasing.md`.
+- Tests that need more than the rules in `CLAUDE.md`: *Test isolation* in `docs/development.md`.
 
 ### Commit subjects
 

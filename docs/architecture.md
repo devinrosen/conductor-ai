@@ -82,10 +82,38 @@ The workflow engine turned out not to depend on conductor's domain: resumable ru
 5. The running process renews a lease on the run. A run whose lease has expired can be resumed by another process (`conductor_resume_run`, or the TUI's stuck-run check).
 6. Surfaces show progress by reading the database. Notification hooks fire on run, gate, agent-run and worktree events ([notification-hooks.md](notification-hooks.md)).
 
+## Database
+
+SQLite at `~/.conductor/conductor.db`, with WAL mode, foreign keys on and a 5-second busy timeout. Versioned migrations in `conductor-core/src/db/migrations/` manage the schema, and [diagrams/database-schema.mmd](diagrams/database-schema.mmd) shows it. Key tables by domain:
+
+| Domain | Tables |
+|---|---|
+| Repos and worktrees | `repos`, `repo_issue_sources`, `worktrees` |
+| Tickets | `tickets`, `ticket_labels`, `ticket_dependencies` |
+| Agent runs | `agent_runs`, `agent_run_events`, `agent_created_issues` |
+| Workflows | `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items` |
+| Queue | `queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`), `queue_runner` (one row: the runner's PID, heartbeat, stop request, admission hold and last error) |
+| Other | `notification_log`, `usage_readings` |
+
+### Unused tables and columns that stay
+
+Don't drop these in a cleanup:
+
+| Unused | Why it stays |
+|---|---|
+| `conversations`, `agent_runs.conversation_id` | Dropping the table makes every insert into `agent_runs` fail on its foreign key (#3795) |
+| `agent_run_steps`, `agent_runs.plan` | No longer written, but the TUI shows the plans of old runs from `agent_run_steps` (#3810) |
+| `push_subscriptions` | Left in place when browser push was removed (#3805) |
+
+### Schema compatibility
+
+A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the TUI, the web server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`.
+
 ## Further reading
 
 - [VISION.md](VISION.md): why conductor exists and where it is going
 - [workflow/engine.md](workflow/engine.md): engine design
 - [workflow/language.md](workflow/language.md): the `.wf` language
 - [diagrams/](diagrams/): Mermaid diagrams of the schema, data flow and state machines
-- [development.md](development.md): building and testing
+- [development.md](development.md): building, testing, CI and pipeline changes
+- [releasing.md](releasing.md): the release process
