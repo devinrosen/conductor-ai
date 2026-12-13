@@ -922,6 +922,96 @@ fn merge_run_and_sign_off_round_trip_and_show_in_status_json() {
     assert_eq!(get_item(&f.conn, &item.id).unwrap().merge_run_id, None);
 }
 
+/// A waiting gate step of `gate_type` in `run_id`, with a prompt.
+fn insert_waiting_gate(conn: &Connection, run_id: &str, gate_type: &str) {
+    conn.execute(
+        "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+         position, started_at, iteration, gate_type, gate_prompt) \
+         VALUES (?1, ?2, 'human_review', 'gate', 'waiting', 0, '2026-01-01T00:00:00Z', 0, ?3, \
+         'Check it on a phone')",
+        rusqlite::params![format!("{run_id}-{gate_type}"), run_id, gate_type],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_merge_waiting_for_a_person_shows_its_gate_in_status() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    crate::test_helpers::insert_test_wf_run(&f.conn, "mrun", "verify-and-merge", "running", None);
+    set_merge_run(&f.conn, &item.id, Some("mrun")).unwrap();
+    set_state(&f.conn, &item.id, QueueState::Merging, None).unwrap();
+    let gate_json = || {
+        let entries = f.refresh(&FakeLookup::default());
+        assert_eq!(entries[0].item.state, QueueState::Merging);
+        status_json(&entries, &runner::RunnerStatus::default())["items"][0]["waiting_gate"].clone()
+    };
+    assert!(gate_json().is_null());
+
+    // Nobody has to answer a gate conductor decides itself.
+    insert_waiting_gate(&f.conn, "mrun", "pr_checks");
+    insert_waiting_gate(&f.conn, "mrun", "quality_gate");
+    assert!(gate_json().is_null());
+
+    insert_waiting_gate(&f.conn, "mrun", "human_review");
+    assert_eq!(
+        gate_json(),
+        json!({
+            "run_id": "mrun",
+            "step_name": "human_review",
+            "gate_type": "human_review",
+            "prompt": "Check it on a phone",
+            "waiting_since": "2026-01-01T00:00:00Z",
+        })
+    );
+
+    // Answered: the gate is gone from the status, and the item is still merging.
+    f.conn
+        .execute(
+            "UPDATE workflow_run_steps SET status = 'completed' WHERE id = 'mrun-human_review'",
+            [],
+        )
+        .unwrap();
+    assert!(gate_json().is_null());
+}
+
+#[test]
+fn a_gate_in_a_child_run_is_shown_with_the_childs_run_id() {
+    let f = Fixture::new();
+    let t = f.ticket("alpha", "1");
+    f.queue("alpha", &[&t], "main");
+    let item = resolve_item(&f.conn, "alpha#1").unwrap();
+    crate::test_helpers::insert_test_wf_run(&f.conn, "mrun", "verify-and-merge", "running", None);
+    crate::test_helpers::insert_test_wf_run(&f.conn, "kid", "iterate-pr", "waiting", None);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = 'mrun' WHERE id = 'kid'",
+            [],
+        )
+        .unwrap();
+    insert_waiting_gate(&f.conn, "kid", "human_approval");
+
+    let gate_run = || {
+        f.refresh(&FakeLookup::default())[0]
+            .waiting_gate
+            .as_ref()
+            .map(|g| g.run_id.clone())
+    };
+    set_merge_run(&f.conn, &item.id, Some("mrun")).unwrap();
+    set_state(&f.conn, &item.id, QueueState::Merging, None).unwrap();
+    assert_eq!(gate_run().as_deref(), Some("kid"));
+
+    // A gated ticket run shows its own run's gate, and other states show none.
+    set_merge_run(&f.conn, &item.id, None).unwrap();
+    set_run(&f.conn, &item.id, "mrun").unwrap();
+    set_state(&f.conn, &item.id, QueueState::Gated, None).unwrap();
+    assert_eq!(gate_run().as_deref(), Some("kid"));
+    set_state(&f.conn, &item.id, QueueState::Running, None).unwrap();
+    assert_eq!(gate_run(), None);
+}
+
 #[test]
 fn item_worktree_is_none_without_a_recorded_or_existing_worktree() {
     let f = Fixture::new();

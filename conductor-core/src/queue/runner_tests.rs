@@ -1106,6 +1106,39 @@ fn a_stopped_sign_off_refusal_still_asks_for_sign_off() {
 }
 
 #[test]
+fn a_rejected_gate_parks_the_item_with_the_note_and_never_asks_for_a_sign_off() {
+    for note in [
+        "the button is cut off on a phone",
+        "a person must approve the new colours first",
+    ] {
+        let f = Fixture::new(1);
+        let run = f.to_merging(1);
+        f.gate(&run, true);
+        f.tick();
+        assert_eq!(f.item(1).state, QueueState::Merging);
+
+        f.gate(&run, false);
+        f.stop_run(
+            &run,
+            "record-rejection",
+            &format!("not merged: rejected at human_review: {note}"),
+        );
+        f.tick();
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Parked);
+        assert_eq!(item.parked_from, Some(ParkedFrom::Merge));
+        assert_eq!(item.sign_off, None, "{note}");
+        assert_eq!(
+            item.parked_reason,
+            Some(format!(
+                "verify-and-merge: not merged: rejected at human_review: {note}"
+            ))
+        );
+        assert!(!f.host.parked.borrow()[0].2);
+    }
+}
+
+#[test]
 fn a_stopped_start_run_parks_its_item_with_the_reason() {
     let f = Fixture::new(1);
     f.tick();

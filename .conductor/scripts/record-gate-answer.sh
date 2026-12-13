@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# record-gate-answer.sh — posts a person's answer at verify-and-merge's human_review gate on
+# the PR, then lets the run go on to the merge or stops it (#3778).
+#
+# Env:
+#   DECISION             approved or rejected
+#   NOTE                 the gate's feedback ({{human_review.feedback}}); empty without one
+#   PR_NUMBER, HEAD_SHA  from check-pr-ready
+#   WORKFLOW_RUN_ID      names the run in the comment's hidden marker
+#   TRUSTED_REVIEW_BOTS  bot logins whose earlier comment counts as already posted
+#   DRY_RUN              "true" prints the comment instead of posting it
+#
+# approved: the comment must be posted before the merge, so a failed post fails the run, and a
+# resume tries again. rejected: the run always ends as a refusal whose reason is the note (the
+# milestone queue parks the item with it), so a failed post is only a warning on stderr.
+# A resume re-runs an unfinished step, so the comment carries a marker with the run, the
+# decision and the note's checksum, and a trusted comment with the same marker isn't repeated.
+set -euo pipefail
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-gh-retry.sh
+source "$(lib_path lib-gh-retry.sh)"
+# shellcheck source=lib-trusted-review.sh
+source "$(lib_path lib-trusted-review.sh)"
+
+# A deliberate refusal ends the run `stopped`: the FLOW_STOP marker must be the last stderr
+# line, and the message is flattened to one line (see post-verification.sh, #3747).
+refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+# An error: no marker, so the run shows as failed.
+fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+
+DECISION="${DECISION:-}"
+case "${DECISION}" in
+  approved|rejected) ;;
+  *) fail "DECISION must be approved or rejected, got \"${DECISION}\"; nothing was merged" ;;
+esac
+
+NOTE="${NOTE:-}"
+# The engine leaves the placeholder literal when the gate never ran.
+[ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
+[[ "${NOTE}" =~ [^[:space:]] ]] || NOTE=""
+
+BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/gate_answer.XXXXXX")
+trap 'rm -f "${BODY_FILE}"' EXIT
+
+# post_answer — posts the comment once. On a failure it sets POST_ERROR and returns 1. Called
+# in a condition, where `set -e` is off, so each step checks its own status.
+POST_ERROR=""
+post_answer() {
+  local marker owner_repo existing
+  [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || { POST_ERROR="no valid PR number"; return 1; }
+  [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || { POST_ERROR="no valid head SHA"; return 1; }
+  [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || { POST_ERROR="no valid workflow run ID"; return 1; }
+
+  marker="<!-- conductor-gate-answer run=${WORKFLOW_RUN_ID} decision=${DECISION} note=$(printf '%s' "${NOTE}" | cksum | cut -d' ' -f1) -->"
+  jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" '
+    $marker,
+    "## verify-and-merge — \(if $decision == "approved" then "Approved" else "Rejected" end) at the gate",
+    "",
+    (if $decision == "approved"
+     then "A person approved the merge of `\($sha[0:7])`."
+     else "A person rejected the merge of `\($sha[0:7])`. The PR stays open." end),
+    "",
+    (if $note == "" then "No note was given."
+     else "Note:", "",
+       # GitHub refuses a body over 65536 characters.
+       ((if ($note | length) > 20000 then $note[0:20000] + "…" else $note end)
+        | gsub("\r"; "") | gsub("<!--"; "&lt;!--") | split("\n")[] | "> " + .)
+     end)
+  ' > "${BODY_FILE}" || { POST_ERROR="could not build the comment"; return 1; }
+
+  if [ "${DRY_RUN:-}" = "true" ]; then
+    echo "[dry run] would comment on PR #${PR_NUMBER}:"
+    cat "${BODY_FILE}"
+    return 0
+  fi
+
+  owner_repo=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) \
+    || { POST_ERROR="could not resolve the repository"; return 1; }
+  # Only a trusted author's comment counts: a look-alike must not suppress the real one.
+  existing=$(gh_retry gh api --paginate "repos/${owner_repo}/issues/${PR_NUMBER}/comments" \
+    | jq -s --arg marker "${marker}" --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author_jq)"'
+      [ add // [] | .[] | select((.body // "") | contains($marker)) | select(trusted_author($bots)) ] | length') \
+    || { POST_ERROR="could not list the comments of PR #${PR_NUMBER}"; return 1; }
+  if [ "${existing}" -gt 0 ]; then
+    echo "This answer is already on PR #${PR_NUMBER}; not posting it again." >&2
+    return 0
+  fi
+  gh_retry gh pr comment "${PR_NUMBER}" --body-file "${BODY_FILE}" >/dev/null \
+    || { POST_ERROR="could not post the answer on PR #${PR_NUMBER}"; return 1; }
+}
+
+if [ "${DECISION}" = "rejected" ]; then
+  post_answer || echo "warning: ${POST_ERROR}; the rejection is not recorded on the PR" >&2
+  if [ -z "${NOTE}" ]; then
+    refuse "rejected at human_review (no note)"
+  fi
+  # The comment has the whole note; the stop reason is one line in lists and notifications.
+  refuse "rejected at human_review: $(jq -nr --arg note "${NOTE}" '
+    $note | gsub("\\s+"; " ") | gsub("^ | $"; "") | if length > 1000 then .[0:1000] + "…" else . end')"
+fi
+
+post_answer || fail "${POST_ERROR}; nothing was merged, resume the run to try again"
+
+jq -n --arg n "${PR_NUMBER}" '{markers: ["answer_recorded"], context: "A person approved the merge; the answer is recorded on PR #\($n)."}' \
+  | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

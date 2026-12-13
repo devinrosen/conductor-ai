@@ -76,6 +76,11 @@ pub const MERGE_WORKFLOW: &str = "verify-and-merge";
 /// still says it.
 pub const SIGN_OFF_REFUSAL: &str = "a person must approve";
 
+/// How `verify-and-merge`'s refusal starts when a person rejected its gate
+/// (`record-gate-answer.sh`, #3778). The person's note follows, and may contain
+/// [`SIGN_OFF_REFUSAL`] without asking for a sign-off.
+const GATE_REJECTION: &str = "not merged: rejected at ";
+
 /// What [`QueueHost::launch`] starts.
 #[derive(Debug, Clone)]
 pub struct LaunchRequest<'a> {
@@ -950,8 +955,9 @@ fn watch_merging(
         return attach_unrecorded_run(conn, host, item, RunKind::Merge);
     };
     match classify_run(conn, run_id)? {
-        // A gate in a merge run (an `iterate-pr` pushback, say) keeps the lane: merging the
-        // next PR would change the base under it.
+        // A gate in a merge run (a criterion that needs a person, or an `iterate-pr`
+        // pushback, say) keeps the lane: merging the next PR would change the base under it.
+        // `queue status` shows the gate (`StatusEntry::waiting_gate`).
         RunClass::Live { .. } => Ok(false),
         RunClass::Completed => {
             set_state(conn, &item.id, QueueState::Merged, None)?;
@@ -970,7 +976,7 @@ fn watch_merging(
         }
         | RunClass::Stopped { reason } => {
             let refusal = failed_step_message(conn, run_id).unwrap_or(reason);
-            if refusal.contains(SIGN_OFF_REFUSAL) {
+            if refusal.contains(SIGN_OFF_REFUSAL) && !refusal.starts_with(GATE_REJECTION) {
                 let reason = format!(
                     "needs sign-off: the review was posted as a COMMENT; run \
                      `conductor queue approve {}` to verify and merge",

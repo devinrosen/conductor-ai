@@ -4,7 +4,7 @@ Checks that a PR conductor has already reviewed is ready, runs it against its is
 
 ```bash
 conductor workflow run verify-and-merge <repo> <worktree>                    # merges after verification
-conductor workflow run verify-and-merge <repo> <worktree> --input confirm=true   # stops at a human gate first
+conductor workflow run verify-and-merge <repo> <worktree> --input confirm=true   # always asks a person before the merge
 conductor workflow run verify-and-merge <repo> <worktree> --input auto_rereview=false   # stop after a base merge, as before
 conductor workflow run verify-and-merge <repo> <worktree> --input wait_for_checks=false   # refuse while required checks are running, as before
 conductor workflow run verify-and-merge <repo> <worktree> --input sign_off=true   # accept a COMMENT review (a withheld approval) without a gate
@@ -27,13 +27,38 @@ It ships as the embedded template `verify-and-merge` (`conductor_instantiate_tem
 | `wait-for-pending-checks` | Only on `checks_pending`: `wait-for-pr-checks.sh` again, polling until the required checks pass, one fails, or 45 minutes pass. |
 | `recheck-after-checks` | Only on `checks_pending`: `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`. |
 | `recheck-pr-ready` | Only after a base merge (this run's or an earlier one's): `check-pr-ready` again, with `AUTO_REREVIEW=false` and `WAIT_FOR_CHECKS=false`, so it confirms the new review is on the head and All Clear. |
-| `verify-acceptance` | An agent reads the linked issue's acceptance criteria and the diff, follows `.conductor/verify-recipe.md`, builds and exercises the branch, and returns a pass / fail / not_verifiable verdict with evidence per criterion. It changes nothing. |
+| `verify-acceptance` | An agent reads the linked issue's acceptance criteria and the diff, follows `.conductor/verify-recipe.md`, builds and exercises the branch, and returns a status with evidence per criterion (see "Criteria that need a person"). It changes nothing. |
 | `post-verification` | Refuses if the head moved or the agent left changes in the worktree, posts the report as a PR comment, and stops the run when verification failed or was incomplete (a required check was cut short and nothing failed). |
 | `check-summary` | Decides whether the PR's `## Summary` may be stale (see "The Summary"). Emits `summary_stale` or `summary_current`; with no `## Summary` section it is current. |
 | `refresh-summary` | Only on `summary_stale`: an agent (Sonnet) checks the Summary against `origin/<base>...HEAD` and the commits since the PR opened, and returns "still accurate" or a rewrite in the same style. It edits nothing. |
 | `update-pr-summary` | Only on `summary_stale`: writes the rewrite into the PR body and sets the head marker. A failed edit stops the run before the merge. |
-| `human_review` | Only with `confirm`: a gate before the merge. |
+| `merge-gate` | Decides whether the run asks a person before the merge: a criterion needs one, `confirm` is set, or both. Emits `ask_person` and the gate's prompt (`merge_gate_prompt`). Fails the run when it can't read the report. |
+| `human_review` | Only on `ask_person`: the one gate before the merge, open for 72 hours. |
+| `record-approval` / `record-rejection` | After the gate: `record-gate-answer.sh` posts the answer and the note on the PR. A rejection then stops the run. |
 | `squash-merge` | Squash-merges with subject `<title> (#PR)` and a body of the PR's Summary (minus HTML comments and sentences naming a local path: a `/Users/` or `/home/` directory, a `.git/worktrees/` path or a `PLAN.md` path), a `Closes #N` line per linked issue and the commits' `Co-Authored-By` and `Claude-Session` trailers, deduplicated; `conductor pipeline commit-message` (conductor-core's `pipeline::commit_message`, conductor 0.29.0 or later) builds the message, and an older conductor merges nothing (#3708). Pins the head with `--match-head-commit`. Just before the merge it reads the head's required checks again and refuses when one is failing or still running, so checks that registered late are never merged untested; an empty list (no required checks, or no CI at all) merges with a warning (#3642, #3782). After the merge it closes the linked issues that are still open. GitHub closes them itself only after a merge into the default branch, so there it polls first (`CLOSE_POLL_LIMIT` reads, default 12, `CLOSE_POLL_INTERVAL` seconds apart, default 15). For any other base it reads each issue once and closes the open ones straight away (#3812). An issue that is already closed is left alone, with no comment, so a `close-linked-issues.yml` workflow can run alongside. If the default branch can't be read, it warns and polls. |
+
+## Criteria that need a person
+
+`verify-acceptance` gives each criterion one of five statuses (#3778):
+
+| Status | Meaning | The run |
+| --- | --- | --- |
+| `pass` | The agent ran something that shows it | goes on |
+| `fail` | It did not hold | refuses, with no gate |
+| `deferred` | The PR's `## Decisions` records an approved deferral | goes on |
+| `after_merge` | It can only be true or checked once the PR is merged, for example "the file is on `main`". The report marks it "after the merge" | goes on |
+| `needs_person` | Someone could check it before the merge but the agent can't: a check on a phone, a sign-in, a judgement about how something looks | asks at the gate |
+
+The agent tries to verify a criterion first. A status the scripts don't know counts as `needs_person`, so it asks instead of merging. That includes `not_verifiable`, which briefs older than template 1.8.0 write for both cases: a repo that overrides `verify-acceptance.md` gets a gate for its after-merge criteria until it updates the override. The rule is in `lib-criteria.sh`, shared by `post-verification.sh` and `merge-gate.sh`.
+
+**The gate.** When a criterion needs a person, with `confirm=true`, or both, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt lists each `needs_person` criterion with what to check, so it can be answered from a phone. With neither, the run merges without a gate.
+
+- **Approve** (`conductor workflow gate-approve <run_id>`, or `gate-feedback` to add a note): the run squash-merges.
+- **Reject** (`conductor workflow gate-reject <run_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item is parked with that reason.
+
+Either answer is posted on the PR with its note. An approval that can't be posted fails the run before the merge, and a resume tries again. A rejection that can't be posted only warns, and still stops the run.
+
+A rejected gate stays rejected: a plain resume refuses again. To be asked again, resume with `--from-step human_review`, or start a new run (`conductor queue retry` for a queue item), which also verifies again.
 
 ## The Summary
 
@@ -51,7 +76,7 @@ The squash commit's body comes from the PR's `## Summary`, which `pr-body.sh` wr
 
 ## Refusals
 
-A refusal leaves the PR open on purpose, so it is recorded as **stopped**, not failed (#3611, #3747). The scripts exit non-zero with `FLOW_STOP: not merged: <reason>` as their last stderr line (the `refuse` helper), so the step and the run end with status `stopped` and the reason `not merged: <reason>`: `outcome: stopped` and `stop_reason` in `conductor workflow wait --json` (exit code 1) and the MCP wait, list and get tools, an amber "stopped" badge in the TUI and web run lists, and a "Workflow Stopped" notification (`workflow_run.stopped`). A stopped run is not counted as a failure, is never retried or auto-resumed, and resumes like a failed one: resume runs the refusing step again. Rejecting the `human_review` gate also shows as stopped (`rejected at human_review: <feedback>`), though its stored status stays `failed`. A conductor older than 0.28.0 doesn't know `FLOW_STOP:` and shows these refusals as plain failures, and a repo pinned to a pipeline base older than 0.28.0 still writes the legacy `conductor-stop:` line, which conductor shows as stopped on a `failed` run. A real error stays **failed**: a gh or git call that could not read, fetch or post, an invalid input, a `.conductor/verify-recipe.md` that neither the branch nor its base has, an unreadable verification report, a failed push or merge, a script crash and a usage-limit failure. Those scripts use the `fail` helper, which writes no marker. The marker must stay the last stderr line, so nothing may print after `refuse`.
+A refusal leaves the PR open on purpose, so it is recorded as **stopped**, not failed (#3611, #3747). The scripts exit non-zero with `FLOW_STOP: not merged: <reason>` as their last stderr line (the `refuse` helper), so the step and the run end with status `stopped` and the reason `not merged: <reason>`: `outcome: stopped` and `stop_reason` in `conductor workflow wait --json` (exit code 1) and the MCP wait, list and get tools, an amber "stopped" badge in the TUI and web run lists, and a "Workflow Stopped" notification (`workflow_run.stopped`). A stopped run is not counted as a failure, is never retried or auto-resumed, and resumes like a failed one: resume runs the refusing step again. Rejecting the `human_review` gate is such a refusal too: `record-rejection` stops the run with `not merged: rejected at human_review: <note>`. (Before template 1.8.0 the run's stored status was `failed`.) A conductor older than 0.28.0 doesn't know `FLOW_STOP:` and shows these refusals as plain failures, and a repo pinned to a pipeline base older than 0.28.0 still writes the legacy `conductor-stop:` line, which conductor shows as stopped on a `failed` run. A real error stays **failed**: a gh or git call that could not read, fetch or post, an invalid input, a `.conductor/verify-recipe.md` that neither the branch nor its base has, an unreadable verification report, a failed push or merge, a script crash and a usage-limit failure. Those scripts use the `fail` helper, which writes no marker. The marker must stay the last stderr line, so nothing may print after `refuse`.
 
 Each refusal is one line, which becomes the step error:
 
@@ -72,7 +97,7 @@ A `dry_run` of the workflow skips every script step (the engine records "dry-run
 
 ## Sign-off
 
-`sign_off` (default `"false"`, template 1.5.0) is passed to every `check-pr-ready` run as `SIGNED_OFF`. When `true` it lets the withheld-approval COMMENT review through, like `confirm=true`, but it opens no gate: it records a person's say-so that happened elsewhere. The milestone queue sets it after `conductor queue approve <ticket>`, so a person decides once, not again at `human_review`. It bypasses only that one refusal: a stale review, a failing check, a conflict and an unmet acceptance criterion still refuse. `check-pr-ready` refuses when `SIGNED_OFF` is not `true` or `false`. It does not cover commits made after the review that touch review-pipeline files (see "After commits since the last review").
+`sign_off` (default `"false"`, template 1.5.0) is passed to every `check-pr-ready` run as `SIGNED_OFF`. When `true` it lets the withheld-approval COMMENT review through, like `confirm=true`, but it opens no gate: it records a person's say-so that happened elsewhere. The milestone queue sets it after `conductor queue approve <ticket>`, so a person decides about the review once, not again at `human_review`. It bypasses only that one refusal: a stale review, a failing check, a conflict and an unmet acceptance criterion still refuse, and a criterion that needs a person still opens the gate, because the sign-off says nothing about it. `check-pr-ready` refuses when `SIGNED_OFF` is not `true` or `false`. It does not cover commits made after the review that touch review-pipeline files (see "After commits since the last review").
 
 ## Waiting for CI
 
@@ -136,7 +161,7 @@ It does not delete the worktree or branch, because the run executes in that work
 ## Adopting it in another repo
 
 1. `conductor_instantiate_template verify-and-merge` into the repo.
-2. Copy `check-pr-ready.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh`, `squash-merge.sh`, `lib-gh-retry.sh`, `wait-for-pr-checks.sh`, `lib-git-retry.sh`, `lib-pr-checks.sh`, `lib-review-pipeline.sh` and `lib-trusted-review.sh` from conductor-ai's `.conductor/scripts/` (and `ci-check-result.sh` when the repo's recipe reads a check from CI), plus `.conductor/agents/verify-acceptance.md`, `.conductor/agents/refresh-summary.md`, `.conductor/schemas/verify-acceptance.yaml` and `.conductor/schemas/refresh-summary.yaml`. For the marker, take the summary-head lines of `push-and-pr.sh` too; without it `check-summary` uses the `createdAt` fallback.
+2. Copy `check-pr-ready.sh`, `post-verification.sh`, `check-summary.sh`, `update-pr-summary.sh`, `merge-gate.sh`, `record-gate-answer.sh`, `squash-merge.sh`, `lib-criteria.sh`, `lib-gh-retry.sh`, `wait-for-pr-checks.sh`, `lib-git-retry.sh`, `lib-pr-checks.sh`, `lib-review-pipeline.sh`, `lib-trusted-review.sh`, `lib-path.sh`, `lib-review-delivery.sh` and `lib-pipeline-conductor.sh` from conductor-ai's `.conductor/scripts/` (and `ci-check-result.sh` when the repo's recipe reads a check from CI), plus `.conductor/agents/verify-acceptance.md`, `.conductor/agents/refresh-summary.md`, `.conductor/schemas/verify-acceptance.yaml` and `.conductor/schemas/refresh-summary.yaml`. For the marker, take the summary-head lines of `push-and-pr.sh` too; without it `check-summary` uses the `createdAt` fallback.
 3. The queue needs the `sign_off` input: a copy instantiated before template 1.5.0 has none, and `conductor queue approve` refuses for that repo until the workflow is updated (add the input and `SIGNED_OFF = "{{sign_off}}"` to the env of each `check-pr-ready` script, and copy the current `check-pr-ready.sh`). A copy whose refusal doesn't contain `a person must approve` still works, but its COMMENT reviews park the queue item as a plain refusal.
 4. `wait-for-pr-checks.sh` is needed even without `iterate-pr`: the `if check-pr-ready.checks_pending` block uses it too. The base-merge path calls the `iterate-pr` workflow (the `iterate-pr` template). Without one, drop the `if check-pr-ready.base_merged` block and set the `auto_rereview` default to `"false"`. The new-commit path calls the `review-pr` workflow directly (the `review-pr` template): without one, drop the `if check-pr-ready.needs_rereview` block too.
 5. Write `.conductor/verify-recipe.md`, and adapt the `as` identities and, for issues outside GitHub, the issue closing in `squash-merge.sh`.

@@ -16,7 +16,10 @@ parking and retry (#3497) for what fails.
   runner, which picks them up again.
 - `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, an admission
   hold, the last error) above the items. `--json` and `conductor_queue_status` carry the same in
-  a `runner` object.
+  a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
+  the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
+  `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is the run
+  to answer, a child run's when the gate is in one.
 - `conductor queue approve <ticket>` signs off on an item parked because its PR's review was
   posted as a COMMENT (see [Merging](#merging)). `queue status` shows such an item as `sign-off`.
 - `conductor queue retry <ticket> [--from-step <step>]` re-queues a parked item (see
@@ -80,7 +83,9 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
 - **One at a time.** The runner starts the first `approved` item in queue order only when no
   item is `merging`, so each merge sees the base the previous one left. The lane is outside
   `max_concurrent`: a merge neither counts toward it nor waits for a free slot. A merge run
-  waiting at a gate (an `iterate-pr` pushback or review stop after a base merge, say) keeps the lane.
+  waiting at a gate (a criterion that needs a person, or an `iterate-pr` pushback or review stop
+  after a base merge) keeps the lane, so later merges wait for the answer. The item stays
+  `merging`, and `queue status` shows that it waits for a person.
 - **Admission.** The merge launch goes through the same usage admission check as a start (the
   workflow runs agents). A refusal holds launches until the window resets, and the item stays
   `approved`.
@@ -95,6 +100,7 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
 | completed (the PR is squash-merged) | `merged`; the same poll re-runs readiness, so its dependents become `ready` and start |
 | failed on a usage limit with a resume pending | stays `merging` |
 | failed with `a person must approve` in its refusal (the review was a COMMENT) | `parked` for sign-off, with a notification |
+| stopped because a person rejected its gate | `parked` with the note in the reason, with a notification. `queue retry` runs `verify-and-merge` again |
 | failed otherwise (stale review, failing check, acceptance not met, ...) | `parked` with v&m's one-line refusal, with a notification |
 | cancelled or deleted | `parked` with the reason, with a notification |
 
@@ -108,6 +114,12 @@ so a dependent that starts after a merge starts from a base that contains it.
 
 **A parked item blocks its dependents** (they aren't `merged`), and they are parked behind it:
 see [Parking and retry](#parking-and-retry).
+
+**Criteria that need a person.** When `verify-acceptance` finds a criterion only a person can
+check before the merge, the run asks at its `human_review` gate, with what to check in the
+prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778). The
+`gate.waiting` notification is sent by the TUI and `conductor-web`, not by the queue runner, so
+one of them must be running for it to arrive.
 
 ### Sign-off
 
@@ -123,7 +135,8 @@ conductor queue approve alpha#7    # or conductor_queue_approve
 
 That records the sign-off (`sign_off` = `given`), moves the item back to `approved`, and the
 runner reruns v&m with `sign_off=true`: `check-pr-ready` accepts the COMMENT review, with no
-`human_review` gate (a person has just decided). Every other check still applies. `approve`
+`human_review` gate for it (a person has just decided). A criterion that needs a person still
+opens the gate. Every other check still applies. `approve`
 refuses an item that isn't parked for sign-off, and a repo whose `verify-and-merge` has no
 `sign_off` input (a copy older than template 1.5.0): update it from the template.
 
