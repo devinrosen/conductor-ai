@@ -3788,96 +3788,254 @@ fn pipeline_bump_help_lists_its_options() {
 #[cfg(unix)]
 mod agent_run_prompt {
     use super::*;
+    use conductor_core::agent::{AgentManager, StepStatus};
+    use conductor_core::test_helpers::{
+        insert_test_plan_step, insert_test_repo, insert_test_worktree,
+    };
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
+    use std::process::{Child, Output, Stdio};
+    use std::time::{Duration, Instant};
 
-    /// Seed an agent run that `agent run` will accept. The row needs a live PID, or the
-    /// orphan reaper fails it before the command starts; the caller kills the returned
-    /// placeholder process.
-    fn seed_run(home: &Path) -> (String, std::process::Child) {
-        let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
-        let mgr = conductor_core::agent::AgentManager::new(&conn);
-        let run = mgr.create_run(None, "p", None).unwrap();
-        let placeholder = Command::new("sleep").arg("60").spawn().unwrap();
-        mgr.update_run_subprocess_pid(&run.id, placeholder.id())
-            .unwrap();
-        (run.id, placeholder)
+    /// Prints the result event of a successful run.
+    const RESULT_OK: &str = r#"echo '{"type":"result","result":"ok"}'"#;
+
+    struct Fixture {
+        home: tempfile::TempDir,
+        bin: tempfile::TempDir,
+        work: tempfile::TempDir,
     }
 
-    fn agent_run(home: &Path, bin: &Path, prompt: &str) -> (String, std::process::Output) {
-        let work = tempfile::tempdir().unwrap();
-        let prompt_file = work.path().join("prompt.txt");
-        std::fs::write(&prompt_file, prompt).unwrap();
-        let (run_id, mut placeholder) = seed_run(home);
-        let mut cmd = Command::cargo_bin("conductor").unwrap();
-        common::apply_fixed_env(&mut cmd, home, &[bin]);
-        let out = cmd
-            .args(["agent", "run", "--run-id", &run_id, "--worktree-path"])
-            .arg(work.path())
-            .arg("--prompt-file")
-            .arg(&prompt_file)
-            .output()
-            .unwrap();
-        placeholder.kill().unwrap();
-        placeholder.wait().unwrap();
-        (run_id, out)
-    }
+    impl Fixture {
+        /// No `claude` on the `PATH`.
+        fn new() -> Self {
+            Self {
+                home: tempfile::tempdir().unwrap(),
+                bin: tempfile::tempdir().unwrap(),
+                work: tempfile::tempdir().unwrap(),
+            }
+        }
 
-    fn run_row(home: &Path, run_id: &str) -> (String, String) {
-        let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
-        conn.query_row(
-            "SELECT status, result_text FROM agent_runs WHERE id = ?1",
-            [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
+        /// A fake `claude` that logs the arguments of each call, one line per call, then runs
+        /// `body`. The prerequisite check's `--version` call isn't logged.
+        fn with_claude(body: &str) -> Self {
+            let fx = Self::new();
+            let script = format!(
+                "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\necho \"$*\" >> '{}'\n{body}\n",
+                fx.bin.path().join("calls.txt").display(),
+            );
+            let claude = fx.bin.path().join("claude");
+            std::fs::write(&claude, script).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            fx
+        }
+
+        /// A fake `claude` that saves its stdin to [`Self::received`] and succeeds.
+        fn with_recording_claude() -> Self {
+            Self::with_claude(&format!(
+                "cat > \"$(dirname \"$0\")/stdin.txt\"\n{RESULT_OK}"
+            ))
+        }
+
+        fn received(&self) -> String {
+            std::fs::read_to_string(self.bin.path().join("stdin.txt")).unwrap()
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.bin.path().join("calls.txt"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn conn(&self) -> rusqlite::Connection {
+            conductor_core::db::open_database(&self.home.path().join("conductor.db")).unwrap()
+        }
+
+        /// Seed worktree `w1` with an earlier run that has a session and an unfinished plan,
+        /// as runs made before 0.30.0 do. Returns the run's ID.
+        fn seed_worktree_with_planned_run(&self) -> String {
+            let conn = self.conn();
+            let work = self.work.path().to_str().unwrap();
+            insert_test_repo(&conn, "r1", "test-repo", work);
+            insert_test_worktree(&conn, "w1", "r1", "feat-test", work);
+            let mgr = AgentManager::new(&conn);
+            let run = mgr.create_run(Some("w1"), "earlier", None).unwrap();
+            insert_test_plan_step(&conn, &run.id, 0, "Read old code", StepStatus::Completed);
+            insert_test_plan_step(&conn, &run.id, 1, "Write old fix", StepStatus::Pending);
+            mgr.update_run_session_id(&run.id, "sess-old").unwrap();
+            mgr.update_run_failed(&run.id, "earlier failure").unwrap();
+            run.id
+        }
+
+        /// The plan rows of `run_id`, as JSON so they compare whole.
+        fn plan_rows(&self, run_id: &str) -> serde_json::Value {
+            let conn = self.conn();
+            let steps = AgentManager::new(&conn).get_run_steps(run_id).unwrap();
+            serde_json::to_value(steps).unwrap()
+        }
+
+        /// Start `conductor agent run` on a new run. The run's row needs a live PID, or the
+        /// orphan reaper fails it before the command starts; the caller kills the returned
+        /// placeholder process.
+        fn spawn(
+            &self,
+            worktree_id: Option<&str>,
+            prompt: &str,
+            extra: &[&str],
+        ) -> (String, Child, Child) {
+            let prompt_file = self.work.path().join("prompt.txt");
+            std::fs::write(&prompt_file, prompt).unwrap();
+            let conn = self.conn();
+            let mgr = AgentManager::new(&conn);
+            let run = mgr.create_run(worktree_id, "p", None).unwrap();
+            let placeholder = Command::new("sleep").arg("60").spawn().unwrap();
+            mgr.update_run_subprocess_pid(&run.id, placeholder.id())
+                .unwrap();
+
+            let mut cmd = Command::cargo_bin("conductor").unwrap();
+            common::apply_fixed_env(&mut cmd, self.home.path(), &[self.bin.path()]);
+            let child = cmd
+                .args(["agent", "run", "--run-id", &run.id, "--worktree-path"])
+                .arg(self.work.path())
+                .arg("--prompt-file")
+                .arg(&prompt_file)
+                .args(extra)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            (run.id, child, placeholder)
+        }
+
+        fn run(&self, worktree_id: Option<&str>, prompt: &str, extra: &[&str]) -> (String, Output) {
+            let (run_id, child, mut placeholder) = self.spawn(worktree_id, prompt, extra);
+            let out = child.wait_with_output().unwrap();
+            placeholder.kill().unwrap();
+            placeholder.wait().unwrap();
+            (run_id, out)
+        }
+
+        fn assert_run(&self, run_id: &str, out: &Output, status: &str, result: &str) {
+            let row: (String, Option<String>) = self
+                .conn()
+                .query_row(
+                    "SELECT status, result_text FROM agent_runs WHERE id = ?1",
+                    [run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                row,
+                (status.to_string(), Some(result.to_string())),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]
     fn prompt_over_one_mib_reaches_claude_on_stdin() {
-        let home = tempfile::tempdir().unwrap();
-        let bin = tempfile::tempdir().unwrap();
-        let received = bin.path().join("stdin.txt");
-        let argv = bin.path().join("argv.txt");
-        // The plan call asks for `--output-format json`; the main call streams.
-        let script = format!(
-            "#!/bin/sh\n[ \"$1\" = \"--version\" ] && exit 0\n\
-             case \"$*\" in\n\
-             *'--output-format json'*) cat > /dev/null; echo '{{\"result\":\"[]\"}}'; exit 0;;\n\
-             esac\n\
-             echo \"$*\" > '{argv}'\ncat > '{received}'\n\
-             echo '{{\"type\":\"result\",\"result\":\"ok\"}}'\n",
-            argv = argv.display(),
-            received = received.display(),
-        );
-        let claude = bin.path().join("claude");
-        std::fs::write(&claude, script).unwrap();
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-
+        let fx = Fixture::with_recording_claude();
         let prompt = format!("{}END-OF-PROMPT", "0123456789abcdef".repeat(100_000));
-        let (run_id, out) = agent_run(home.path(), bin.path(), &prompt);
-        assert!(
-            out.status.success(),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let (run_id, out) = fx.run(None, &prompt, &[]);
+        fx.assert_run(&run_id, &out, "completed", "ok");
 
         // Startup context is prepended, so the prompt is the tail of what arrives.
-        let got = std::fs::read_to_string(&received).unwrap();
+        let got = fx.received();
         assert!(got.ends_with(&prompt), "received {} bytes", got.len());
-        assert!(std::fs::metadata(&argv).unwrap().len() < 4096);
-        assert_eq!(
-            run_row(home.path(), &run_id),
-            ("completed".to_string(), "ok".to_string())
+        assert!(fx.calls().concat().len() < 4096);
+    }
+
+    #[test]
+    fn a_new_run_makes_one_claude_call_without_an_earlier_plan() {
+        let fx = Fixture::with_recording_claude();
+        fx.seed_worktree_with_planned_run();
+        let (run_id, out) = fx.run(Some("w1"), "do the new work", &[]);
+        fx.assert_run(&run_id, &out, "completed", "ok");
+
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let got = fx.received();
+        assert!(got.ends_with("do the new work"), "{got}");
+        assert!(got.contains("earlier failure"), "{got}");
+        for absent in ["Plan steps", "Read old code", "Write old fix"] {
+            assert!(!got.contains(absent), "{absent}: {got}");
+        }
+        assert_eq!(fx.plan_rows(&run_id), serde_json::json!([]));
+    }
+
+    #[test]
+    fn resuming_a_failed_run_makes_one_call_and_copies_no_plan() {
+        let fx = Fixture::with_recording_claude();
+        let earlier = fx.seed_worktree_with_planned_run();
+        let plan_before = fx.plan_rows(&earlier);
+        let (run_id, out) = fx.run(Some("w1"), "continue", &["--resume", "sess-old"]);
+        fx.assert_run(&run_id, &out, "completed", "ok");
+
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("--resume sess-old"), "{calls:?}");
+        assert!(fx.received().ends_with("continue"));
+        assert_eq!(fx.plan_rows(&run_id), serde_json::json!([]));
+        assert_eq!(plan_before.as_array().unwrap().len(), 2);
+        assert_eq!(fx.plan_rows(&earlier), plan_before);
+    }
+
+    #[test]
+    fn an_answered_question_resumes_the_session_and_completes() {
+        let fx = Fixture::with_claude(&format!(
+            r#"case "$*" in *--resume*) {RESULT_OK}; exit 0;; esac
+cat > /dev/null
+echo '{{"type":"system","subtype":"init","session_id":"sess-new"}}'
+echo '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"[NEEDS_FEEDBACK] Which one?"}}]}}}}'
+echo '{{"type":"result","result":"asked"}}'"#
+        ));
+        let (run_id, mut child, mut placeholder) = fx.spawn(None, "pick one", &[]);
+
+        let conn = fx.conn();
+        let mgr = AgentManager::new(&conn);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let request = loop {
+            let pending = mgr.pending_feedback_for_run(&run_id).unwrap();
+            if pending.is_some() || Instant::now() > deadline {
+                break pending;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        match &request {
+            Some(fb) => {
+                mgr.submit_feedback(&fb.id, "the second").unwrap();
+            }
+            None => child.kill().unwrap(),
+        }
+        let out = child.wait_with_output().unwrap();
+        placeholder.kill().unwrap();
+        placeholder.wait().unwrap();
+
+        let request = request.unwrap_or_else(|| {
+            panic!(
+                "no feedback request; stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert_eq!(request.prompt, "Which one?");
+        fx.assert_run(&run_id, &out, "completed", "ok");
+        let calls = fx.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(!calls[0].contains("--resume"), "{calls:?}");
+        assert!(
+            calls[1].starts_with("-p the second --resume sess-new"),
+            "{calls:?}"
         );
     }
 
     #[test]
     fn spawn_failure_reports_the_os_error_as_a_result_event() {
-        let home = tempfile::tempdir().unwrap();
         // No `claude` here or on the pinned PATH.
-        let bin = tempfile::tempdir().unwrap();
-        let (run_id, out) = agent_run(home.path(), bin.path(), "hello");
+        let fx = Fixture::new();
+        let (run_id, out) = fx.run(None, "hello", &[]);
 
         let stdout = String::from_utf8_lossy(&out.stdout);
         let event = stdout
@@ -3889,10 +4047,7 @@ mod agent_run_prompt {
         let message = event["result"].as_str().unwrap();
         assert!(message.starts_with("Failed to spawn claude: "), "{message}");
         assert!(message.contains("No such file or directory"), "{message}");
-        assert_eq!(
-            run_row(home.path(), &run_id),
-            ("failed".to_string(), message.to_string())
-        );
+        fx.assert_run(&run_id, &out, "failed", message);
     }
 }
 

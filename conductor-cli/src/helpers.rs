@@ -1,8 +1,7 @@
 use std::io::{self, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::thread::JoinHandle;
 
-use conductor_core::agent::PlanStep;
 use conductor_core::error::ConductorError;
 use conductor_core::tickets::TicketInput;
 
@@ -155,84 +154,6 @@ pub(crate) fn apply_agent_isolation(cmd: &mut Command, enabled: bool) {
     use conductor_core::pipeline::{AGENT_ISOLATION_ARGS, AGENT_ISOLATION_ENV};
     cmd.args(AGENT_ISOLATION_ARGS);
     cmd.env(AGENT_ISOLATION_ENV.0, AGENT_ISOLATION_ENV.1);
-}
-
-/// Generate an implementation plan by asking Claude to produce a JSON step list. `isolate`
-/// launches it the way the agent run itself is ([`apply_agent_isolation`]).
-///
-/// Returns `None` (non-fatal) if plan generation fails or produces no steps.
-pub(crate) fn generate_plan(
-    worktree_path: &str,
-    prompt: &str,
-    config: &conductor_core::config::Config,
-    isolate: bool,
-) -> Option<Vec<PlanStep>> {
-    let plan_prompt = format!(
-        "You are planning a software development task. \
-         Generate a concise implementation plan as a JSON array.\n\n\
-         Task:\n{prompt}\n\n\
-         Respond with ONLY a JSON array of step objects. \
-         Each object must have a \"description\" string field. \
-         No markdown, no backticks, no explanation — just the raw JSON array. \
-         Example: [{{\"description\":\"Read the relevant files\"}},{{\"description\":\"Write tests\"}}]\n\
-         Aim for 3-8 concrete, actionable steps."
-    );
-
-    let mut cmd = Command::new("claude");
-    cmd.arg("-p")
-        .arg("--output-format")
-        .arg("json")
-        .arg(config.general.agent_permission_mode.cli_flag());
-    if let Some(val) = config.general.agent_permission_mode.cli_flag_value() {
-        cmd.arg(val);
-    }
-    apply_agent_isolation(&mut cmd, isolate);
-    let mut child = cmd
-        .current_dir(worktree_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let writer = write_prompt_to_stdin(&mut child, plan_prompt);
-    let output = child.wait_with_output().ok()?;
-    join_prompt_writer(writer).ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let result_text = response.get("result")?.as_str()?;
-
-    // Strip optional markdown code fences that Claude sometimes adds
-    let trimmed = result_text.trim();
-    let json_text = if let Some(inner) = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-    {
-        inner.trim_end_matches("```").trim()
-    } else {
-        trimmed
-    };
-
-    let raw: Vec<serde_json::Value> = serde_json::from_str(json_text).ok()?;
-    let steps: Vec<PlanStep> = raw
-        .into_iter()
-        .filter_map(|v| {
-            let description = v.get("description")?.as_str()?.to_string();
-            Some(PlanStep {
-                description,
-                ..Default::default()
-            })
-        })
-        .collect();
-
-    if steps.is_empty() {
-        None
-    } else {
-        Some(steps)
-    }
 }
 
 /// Read `path` and, if it is an internal conductor temp file

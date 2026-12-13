@@ -302,9 +302,9 @@ frontmatter. CLI, MCP and queue runs pass no run-level model unless asked.
 
 ## Agent isolation
 
-Every headless agent run, and the plan-generation call it makes before its first turn, is
-launched isolated from the personal Claude setup of whoever runs conductor (#3729), so a
-pipeline behaves the same on every machine and doesn't pay for tools no agent uses:
+Every headless agent run is launched isolated from the personal Claude setup of whoever runs
+conductor (#3729), so a pipeline behaves the same on every machine and doesn't pay for tools
+no agent uses:
 
 - `--strict-mcp-config`: no MCP servers;
 - `--setting-sources project`: the project's settings, skills and CLAUDE.md stay; user
@@ -363,7 +363,7 @@ Cache writes are most of what a pipeline spends, and most agent steps finish in 
 so they pay for an hour of cache they never use. A workflow agent step that is short and
 never sits idle long between turns is launched with `FORCE_PROMPT_CACHING_5M=1`, which makes
 Claude Code write the five-minute cache instead, billed at 1.25× (#3730). The variable reaches
-every turn of the step, the plan-generation call and feedback resumes included.
+every turn of the step, feedback resumes included.
 
 A step that can idle longer than five minutes between turns keeps one hour: when the cache
 expires mid-run, the next turn writes the whole context again, which costs more than the

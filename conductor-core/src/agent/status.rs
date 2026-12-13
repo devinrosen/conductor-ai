@@ -94,8 +94,8 @@ impl From<runkon_runtimes::RunStatus> for AgentRunStatus {
     }
 }
 
-/// Status of a single plan step in conductor's two-phase agent execution model.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+/// Status of a single [`PlanStep`](super::types::PlanStep). Only read, from runs made
+/// before 0.30.0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {

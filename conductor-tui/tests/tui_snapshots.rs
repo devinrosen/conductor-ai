@@ -295,6 +295,44 @@ fn snap_worktree_detail_log_focus() {
     insta::assert_snapshot!(render_to_string(&state));
 }
 
+/// Runs made before 0.30.0 have a plan, newer ones don't (#3810).
+#[test]
+fn worktree_detail_shows_a_plan_only_when_the_run_has_one() {
+    use conductor_core::agent::{AgentManager, StepStatus};
+    use conductor_core::test_helpers::{insert_test_plan_step, setup_db};
+
+    let conn = setup_db();
+    let mgr = AgentManager::new(&conn);
+    let mut state = make_state();
+    let repos = make_repos();
+    let worktrees = make_worktrees(&repos);
+    let wt = worktrees[0].clone();
+    state.selected_repo_id = Some(repos[0].id.clone());
+    state.selected_worktree_id = Some(wt.id.clone());
+    state.detail_worktrees = vec![wt.clone()];
+    state.data.repos = repos;
+    state.data.worktrees = worktrees;
+    state.data.rebuild_maps();
+    state.worktree_detail_focus = WorktreeDetailFocus::InfoPanel;
+    state.view = View::WorktreeDetail;
+
+    let run = mgr.create_run(Some("w1"), "Fix the bug", None).unwrap();
+    let without_plan = mgr.get_run(&run.id).unwrap().unwrap();
+    state
+        .data
+        .latest_agent_runs
+        .insert(wt.id.clone(), without_plan);
+    let screen = render_to_string(&state);
+    assert!(!screen.contains("Plan:"), "{screen}");
+
+    insert_test_plan_step(&conn, &run.id, 0, "Read the code", StepStatus::Pending);
+    let with_plan = mgr.get_run(&run.id).unwrap().unwrap();
+    state.data.latest_agent_runs.insert(wt.id, with_plan);
+    let screen = render_to_string(&state);
+    assert!(screen.contains("Plan:"), "{screen}");
+    assert!(screen.contains("[ ] Read the code"), "{screen}");
+}
+
 // ─── Task 8: Workflow view snapshot tests ─────────────────────────────────
 
 #[test]
