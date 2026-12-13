@@ -137,6 +137,7 @@ pub use manager::steps::{
     set_step_output_file, set_step_parallel_group, set_step_subprocess_pid,
     update_step_child_run_id, update_step_status, update_step_status_full,
 };
+pub(crate) use manager::wait::waiting_gates_in_tree;
 pub use manager::wait::{
     classify_run, format_wait_progress, format_wait_summary, wait_for_workflow_run,
     wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,

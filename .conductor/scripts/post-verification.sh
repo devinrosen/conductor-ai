@@ -12,6 +12,10 @@
 # no check `fail`, and at least one check `incomplete` (cut short, for example by the agent's
 # command timeout). Incomplete still stops the run and never merges, but its report and stop
 # reason say that nothing failed, so a resume or a hand merge is safe.
+#
+# A criterion's status is read through lib-criteria.sh. The report marks the criteria that need
+# a person before the merge and those that can only be checked after it (#3778); neither stops
+# the run here. merge-gate.sh opens the gate for the first kind.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -21,6 +25,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-gh-retry.sh)"
 # shellcheck source=lib-trusted-review.sh
 source "$(lib_path lib-trusted-review.sh)"
+# shellcheck source=lib-criteria.sh
+source "$(lib_path lib-criteria.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -40,7 +46,7 @@ echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria
   || fail "verification report unreadable (verify-acceptance gave no verified/criteria)"
 
 # A report claiming verified while a criterion failed must never reach the merge.
-echo "${PRIOR_OUTPUT}" | jq -e '.verified == true and ([.criteria[] | select(.status == "fail")] | length) > 0' >/dev/null 2>&1 \
+echo "${PRIOR_OUTPUT}" | jq -e "${CRITERIA_JQ_DEFS}"'.verified == true and ([.criteria[] | select(crit_status == "fail")] | length) > 0' >/dev/null 2>&1 \
   && fail "report says verified but a criterion has status fail; nothing was merged"
 
 [ "$(git rev-parse HEAD)" = "${HEAD_SHA}" ] || refuse "the branch head moved during verification; re-run verify-and-merge"
@@ -48,10 +54,10 @@ echo "${PRIOR_OUTPUT}" | jq -e '.verified == true and ([.criteria[] | select(.st
 
 VERIFIED=$(echo "${PRIOR_OUTPUT}" | jq -r '.verified')
 # One verdict drives the heading, the Verdict cell, the duplicate check and the stop reason.
-VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r '
+VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
   def lc: tostring | ascii_downcase;
   if .verified then "pass"
-  elif ([.criteria[] | select((.status // "") | lc == "fail")] | length) == 0
+  elif ([.criteria[] | select(crit_status == "fail")] | length) == 0
        and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "fail")] | length) == 0
        and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "incomplete")] | length) > 0
   then "incomplete"
@@ -60,11 +66,15 @@ BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
-echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" '
+echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" "${CRITERIA_JQ_DEFS}"'
   def cell: tostring | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
   # A check read from CI links its job (#3684). The link is agent text, so only a plain
   # https URL (no quotes, angle brackets or whitespace) is rendered; anything else is dropped.
   def ci_link: if type == "string" and test("\\Ahttps://[^\"<>\\s]+\\z") then " — <a href=\"\(.)\">CI run</a>" else "" end;
+  # "1 criterion <one>" or "N criteria <many>", and nothing for none.
+  def count_line($status; $one; $many):
+    ([ .criteria[] | select(crit_status == $status) ] | length) as $n
+    | if $n == 0 then empty elif $n == 1 then "1 criterion \($one)", "" else "\($n) criteria \($many)", "" end;
   "<!-- conductor-verification -->",
   "## verify-and-merge — \({pass: "Verified", incomplete: "Verification incomplete"}[$verdict] // "Verification failed")",
   "",
@@ -72,11 +82,13 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "",
   (.summary // ""),
   "",
+  count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
+  count_line("after_merge"; "can only be checked after the merge."; "can only be checked after the merge."),
   "### Acceptance criteria",
   "",
   "| Criterion | Status | Evidence |",
   "| --- | --- | --- |",
-  (.criteria[] | "| \(.criterion | cell) | \(.status | cell) | \(.evidence | cell) |"),
+  (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
   "",
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",

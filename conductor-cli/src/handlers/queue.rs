@@ -209,7 +209,12 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
             .pr_number
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
-        let waits = if e.waiting_on.is_empty() {
+        let waits = if let Some(g) = &e.waiting_gate {
+            format!(
+                "a person, at gate {} (conductor workflow gate-approve {})",
+                g.step_name, g.run_id
+            )
+        } else if e.waiting_on.is_empty() {
             match (
                 i.state,
                 i.parked_reason.as_deref(),
@@ -262,6 +267,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::workflow::WaitGateSummary;
 
     #[test]
     fn runner_lines_show_pid_heartbeat_hold_and_error() {
@@ -317,7 +323,38 @@ mod tests {
                 resume_from_step: None,
             },
             waiting_on: vec![],
+            waiting_gate: None,
         }
+    }
+
+    #[test]
+    fn status_text_shows_a_merge_waiting_for_a_person() {
+        let mut waiting = entry(QueueState::Merging, None);
+        waiting.waiting_gate = Some(WaitGateSummary {
+            run_id: "GATERUN3".into(),
+            workflow_name: "verify-and-merge".into(),
+            step_id: "s".into(),
+            step_name: "human_review".into(),
+            gate_type: "human_review".into(),
+            prompt: Some("line one\nline two".into()),
+            timeout: None,
+            options: vec![],
+            plan_path: None,
+            context: None,
+            waiting_since: None,
+        });
+        let text = render_status_text(&[waiting]);
+        assert!(text.contains("merging"), "{text}");
+        assert!(
+            text.contains(
+                "a person, at gate human_review (conductor workflow gate-approve GATERUN3)"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 2, "the prompt is not shown: {text}");
+
+        let merging = render_status_text(&[entry(QueueState::Merging, None)]);
+        assert!(!merging.contains("a person"), "{merging}");
     }
 
     #[test]
