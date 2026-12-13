@@ -10,6 +10,10 @@
 #
 # A name that hasn't appeared yet counts as pending: right after a push only some checks
 # are registered, so "nothing pending" alone would pass too early.
+#
+# When no check is reported and none is named, and the PR's base branch says `[ci] pr_checks =
+# false` in .conductor/pipeline.toml (the repo's PRs run no CI, #3812; pr_runs_no_ci in
+# lib-pr-checks.sh), it doesn't wait out EMPTY_GRACE. Reported and named checks always count.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -65,13 +69,15 @@ LOCAL_HEAD=$(git rev-parse HEAD)
 SHORT="${LOCAL_HEAD:0:7}"
 START=$(date +%s)
 LAST=""
+# Whether the base branch says PRs run no CI: looked up at most once ("" until then).
+NO_CI=""
 
 while :; do
   ELAPSED=$(( $(date +%s) - START ))
   TIMED_OUT=false
   [ "${ELAPSED}" -ge "${WAIT_TIMEOUT}" ] && TIMED_OUT=true
 
-  PR_JSON=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid) \
+  PR_JSON=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid,baseRefName) \
     || fail "could not read PR #${PR_NUMBER}"
   PR_HEAD=$(printf '%s' "${PR_JSON}" | jq -r '.headRefOid // ""')
   if [ "${PR_HEAD}" != "${LOCAL_HEAD}" ]; then
@@ -101,8 +107,16 @@ while :; do
         exit 0
       fi
       # Nothing reported and nothing named: the repo may have no required checks or no CI, or
-      # they aren't registered yet. Wait out the grace period.
-      if [ "${ELAPSED}" -ge "${EMPTY_GRACE}" ]; then
+      # they aren't registered yet. Wait out the grace period, unless the base branch says
+      # that PRs run no CI.
+      if [ -z "${NO_CI}" ]; then
+        NO_CI=false
+        if pr_runs_no_ci "$(printf '%s' "${PR_JSON}" | jq -r '.baseRefName // ""')"; then
+          NO_CI=true
+          echo "Note: the base branch sets [ci] pr_checks = false; not waiting for checks to register." >&2
+        fi
+      fi
+      if ${NO_CI} || [ "${ELAPSED}" -ge "${EMPTY_GRACE}" ]; then
         echo "Warning: ${CHECKS_EMPTY_REASON:-no required checks reported} for PR #${PR_NUMBER}; continuing." >&2
         emit "${CHECKS_EMPTY_REASON:-no required checks reported} for ${SHORT}"
         exit 0
