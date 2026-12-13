@@ -40,7 +40,8 @@ mod runner_tests;
 mod tests;
 
 pub use readiness::{
-    evaluate, refresh, GhMergeLookup, MergeLookup, Readiness, StatusEntry, WaitingOn,
+    evaluate, merge_ahead, refresh, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
+    WaitingForMerge, WaitingOn,
 };
 pub use runner::RunnerStatus;
 
@@ -166,7 +167,8 @@ crate::impl_sql_enum!(SignOff);
 pub enum ParkedFrom {
     /// The ticket run failed, was cancelled, never got an approved review or couldn't start.
     Run,
-    /// `verify-and-merge` refused, a sign-off is needed or the worktree is gone.
+    /// `verify-and-merge` refused or couldn't start, a sign-off is needed or the worktree is
+    /// gone.
     Merge,
     /// An item it waits on is parked (`parked_on`).
     Dependency,
@@ -1124,6 +1126,13 @@ pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Va
                     "gate_type": g.gate_type,
                     "prompt": g.prompt,
                     "waiting_since": g.waiting_since,
+                })),
+                "waiting_for_merge": e.waiting_for_merge.as_ref().map(|m| json!({
+                    "repo": m.repo_slug,
+                    "ticket": m.source_id,
+                    "base_branch": m.base_branch,
+                    "state": m.state,
+                    "pr_number": m.pr_number,
                 })),
             })
         })

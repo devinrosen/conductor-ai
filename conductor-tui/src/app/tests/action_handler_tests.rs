@@ -1033,6 +1033,27 @@ fn input_char_appends_to_modal_value() {
 }
 
 #[test]
+fn create_worktree_name_with_a_slash_shows_the_suggested_name() {
+    let mut app = make_app();
+    app.state.modal = Modal::Input {
+        title: "Test".into(),
+        prompt: "Enter:".into(),
+        value: "fix/ed-418-foo".into(),
+        on_submit: crate::state::InputAction::CreateWorktree {
+            repo_slug: "r".into(),
+            ticket_id: None,
+        },
+    };
+    app.update(Action::InputSubmit);
+    match app.state.modal {
+        Modal::Error { ref message } => {
+            assert!(message.contains("use \"fix-ed-418-foo\""), "{message}");
+        }
+        ref other => panic!("expected Error modal, got {other:?}"),
+    }
+}
+
+#[test]
 fn input_backspace_removes_from_modal_value() {
     let mut app = make_app();
     app.state.modal = Modal::Input {

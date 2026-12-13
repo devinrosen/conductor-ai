@@ -2,7 +2,7 @@ use conductor_core::agent::AgentManager;
 use conductor_core::config::Config;
 use conductor_core::repo::{derive_local_path, derive_slug_from_url, RepoManager};
 use conductor_core::tickets::TicketSyncer;
-use conductor_core::worktree::WorktreeManager;
+use conductor_core::worktree::{ensure_safe_worktree_name, WorktreeManager};
 
 use crate::state::{
     BranchPickerItem, ConfirmAction, FormAction, FormField, FormFieldType, InputAction, Modal,
@@ -454,6 +454,13 @@ impl App {
                 ticket_id,
             } => {
                 if value.is_empty() {
+                    return;
+                }
+                // `create` checks this too; here it comes before the branch and PR steps.
+                if let Err(e) = ensure_safe_worktree_name(&value) {
+                    self.state.modal = Modal::Error {
+                        message: e.to_string(),
+                    };
                     return;
                 }
                 let wt_name = value;

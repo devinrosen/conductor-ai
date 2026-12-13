@@ -1103,3 +1103,72 @@ fn parked_from_round_trips_and_the_park_fields_show_in_status_json() {
     set_state(&f.conn, &item.id, QueueState::Pending, None).unwrap();
     assert_eq!(get_item(&f.conn, &item.id).unwrap().parked_from, None);
 }
+
+#[test]
+fn a_ready_item_shows_the_merge_into_its_base_that_holds_it() {
+    let f = Fixture::new();
+    let t: Vec<Ticket> = ["1", "2", "3", "4", "5"]
+        .iter()
+        .map(|n| f.ticket("alpha", n))
+        .collect();
+    let other_repo = f.ticket("beta", "9");
+    // #1 and #2 come and go through the merge lane; #3 is ready for the same base, #4 for
+    // another one, and #5 is blocked by #3.
+    f.block(&t[2], &t[4]);
+    f.queue("alpha", &[&t[0], &t[1], &t[2]], "main");
+    f.queue("alpha", &[&t[3]], "release/1.0");
+    f.queue("alpha", &[&t[4]], "main");
+    f.queue("beta", &[&other_repo], "main");
+    let set = |spec: &str, state: QueueState| {
+        let item = resolve_item(&f.conn, spec).unwrap();
+        set_state(&f.conn, &item.id, state, None).unwrap();
+    };
+    let held_by = |spec: &str| {
+        let entries = f.refresh(&FakeLookup::default());
+        let entry = entries.iter().find(|e| e.item.label() == spec).unwrap();
+        entry.waiting_for_merge.as_ref().map(|m| {
+            assert_eq!(entry.item.state, QueueState::Ready);
+            (m.source_id.clone(), m.state)
+        })
+    };
+
+    set("alpha#1", QueueState::Approved);
+    set("alpha#2", QueueState::Running);
+    assert_eq!(
+        held_by("alpha#3"),
+        Some(("1".to_string(), QueueState::Approved))
+    );
+    assert_eq!(held_by("alpha#1"), None, "not ready");
+    assert_eq!(held_by("alpha#4"), None, "another base");
+    assert_eq!(held_by("alpha#5"), None, "pending: it shows its blocker");
+    assert_eq!(f.state_of("alpha#5"), QueueState::Pending);
+    assert_eq!(held_by("beta#9"), None, "another repo");
+
+    // The merging item wins over an approved one ahead of it.
+    set("alpha#2", QueueState::Merging);
+    let merging = resolve_item(&f.conn, "alpha#2").unwrap();
+    set_pr_number(&f.conn, &merging.id, 77).unwrap();
+    assert_eq!(
+        held_by("alpha#3"),
+        Some(("2".to_string(), QueueState::Merging))
+    );
+    let json = status_json(
+        &f.refresh(&FakeLookup::default()),
+        &runner::RunnerStatus::default(),
+    );
+    assert_eq!(
+        json["items"][2]["waiting_for_merge"],
+        json!({
+            "repo": "alpha",
+            "ticket": "2",
+            "base_branch": "main",
+            "state": "merging",
+            "pr_number": 77,
+        })
+    );
+    assert!(json["items"][1]["waiting_for_merge"].is_null());
+
+    set("alpha#1", QueueState::Parked);
+    set("alpha#2", QueueState::Merged);
+    assert_eq!(held_by("alpha#3"), None);
+}

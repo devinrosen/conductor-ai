@@ -205,7 +205,9 @@ pub(super) fn format_metadata_entries(entries: &[MetadataEntry]) -> String {
 /// Format: `{prefix}-{source_id}-{slugified-title}`, e.g. `feat-15-tui-create-worktree`.
 /// The prefix is inferred from labels via `label_to_branch_prefix`.
 /// Title portion is truncated to keep the total slug under ~40 chars.
+/// A `/` in the source_id becomes `-`, because a worktree name can't contain one.
 pub(super) fn derive_worktree_slug(source_id: &str, title: &str, labels: &[String]) -> String {
+    let source_id = source_id.replace('/', "-");
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let prefix = conductor_core::worktree::label_to_branch_prefix(&refs);
 
@@ -443,6 +445,12 @@ mod tests {
     fn derive_slug_normal() {
         let slug = derive_worktree_slug("123", "Add login flow", &[]);
         assert_eq!(slug, "feat-123-add-login-flow");
+    }
+
+    #[test]
+    fn derive_slug_replaces_slashes_in_the_source_id() {
+        let slug = derive_worktree_slug("team/proj/7", "Fix it", &[]);
+        assert_eq!(slug, "feat-team-proj-7-fix-it");
     }
 
     #[test]
