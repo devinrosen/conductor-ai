@@ -779,7 +779,13 @@ fn run_wait_json(
     home: &std::path::Path,
     args: &[&str],
 ) -> (Option<i32>, String, serde_json::Value) {
-    let out = conductor_cmd(home)
+    run_wait_json_with(conductor_cmd(home), args)
+}
+
+/// [`run_wait_json`] with a `conductor` command the caller prepared.
+#[cfg(unix)]
+fn run_wait_json_with(mut cmd: Command, args: &[&str]) -> (Option<i32>, String, serde_json::Value) {
+    let out = cmd
         .args(["workflow", "run"])
         .args(args)
         .args(["--wait", "--json", "--timeout", "120"])
@@ -3783,6 +3789,124 @@ fn pipeline_bump_help_lists_its_options() {
                 .and(predicate::str::contains("--dry-run"))
                 .and(predicate::str::contains("--json")),
         );
+}
+
+/// #3828: what a `conductor` command inside an agent step writes to, in a run started with
+/// `CONDUCTOR_DB_PATH` set, as the queue runner starts its runs.
+#[cfg(unix)]
+mod scratch_home_in_agent_step {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct Fixture {
+        home: tempfile::TempDir,
+        bin: tempfile::TempDir,
+        checkout: tempfile::TempDir,
+        wt: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// A worktree with an `agentic` workflow of one agent step, whose fake `claude`
+        /// registers repo `inner` with `env_prefix` in front of the command.
+        fn new(env_prefix: &str) -> Self {
+            let wt = setup_valid_workflow_fixture();
+            std::fs::write(
+                wt.path().join(".conductor/workflows/agentic.wf"),
+                "workflow agentic {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  call worker\n}\n",
+            )
+            .unwrap();
+            let agents = wt.path().join(".conductor/agents");
+            std::fs::create_dir_all(&agents).unwrap();
+            std::fs::write(
+                agents.join("worker.md"),
+                "---\nrole: reviewer\n---\n\nRegister the repo.\n",
+            )
+            .unwrap();
+
+            let fx = Self {
+                home: tempfile::tempdir().unwrap(),
+                bin: tempfile::tempdir().unwrap(),
+                checkout: tempfile::tempdir().unwrap(),
+                wt,
+            };
+            // A usage probe would be one more `claude` call.
+            std::fs::write(
+                fx.home.path().join("config.toml"),
+                "[usage]\nprobe = false\n",
+            )
+            .unwrap();
+            let conductor = Command::cargo_bin("conductor").unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+[ "$1" = "--version" ] && exit 0
+cat > /dev/null
+{env_prefix} '{conductor}' repo register https://github.com/example/inner.git --local-path '{checkout}' > '{bin}/inner.log' 2>&1
+echo "exit $?" >> '{bin}/inner.log'
+echo '{{"type":"result","result":"ok"}}'
+"#,
+                conductor = Path::new(conductor.get_program()).display(),
+                checkout = fx.checkout.path().display(),
+                bin = fx.bin.path().display(),
+            );
+            let claude = fx.bin.path().join("claude");
+            std::fs::write(&claude, script).unwrap();
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            fx
+        }
+
+        /// Register the worktree in `db_dir`'s database and run `agentic` with
+        /// `CONDUCTOR_DB_PATH` set to it, spelled as the queue runner spells it. Both the run
+        /// and the agent's own command must succeed.
+        fn run_on(&self, db_dir: &Path) {
+            register_worktree_fixture(db_dir, self.wt.path());
+            let conn = conductor_core::db::open_database(&db_dir.join("conductor.db")).unwrap();
+            let db = conductor_core::db::connection_db_path(&conn).unwrap();
+            drop(conn);
+            let mut cmd = Command::cargo_bin("conductor").unwrap();
+            common::apply_fixed_env(&mut cmd, self.home.path(), &[self.bin.path()])
+                .env("CONDUCTOR_DB_PATH", db);
+            let (code, _id, summary) = run_wait_json_with(cmd, &["agentic", "r", "wt"]);
+            assert_eq!(code, Some(0), "summary: {summary}");
+            let log = std::fs::read_to_string(self.bin.path().join("inner.log")).unwrap();
+            assert!(log.ends_with("exit 0\n"), "{log}");
+        }
+    }
+
+    fn repo_slugs(db_dir: &Path) -> Vec<String> {
+        let conn = conductor_core::db::open_database(&db_dir.join("conductor.db")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT slug FROM repos ORDER BY slug")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn a_scratch_home_alone_keeps_the_agent_out_of_the_runs_database() {
+        let scratch = tempfile::tempdir().unwrap();
+        let fx = Fixture::new(&format!("CONDUCTOR_HOME='{}'", scratch.path().display()));
+        fx.run_on(fx.home.path());
+        assert_eq!(repo_slugs(scratch.path()), ["inner"]);
+        assert_eq!(repo_slugs(fx.home.path()), ["r"]);
+    }
+
+    /// Commands meant for the run's own database, such as `conductor agent create-issue`.
+    #[test]
+    fn a_plain_command_still_writes_to_the_runs_database() {
+        let fx = Fixture::new("");
+        fx.run_on(fx.home.path());
+        assert_eq!(repo_slugs(fx.home.path()), ["inner", "r"]);
+    }
+
+    #[test]
+    fn a_database_set_by_hand_is_used_by_the_run_and_its_agent() {
+        let other = tempfile::tempdir().unwrap();
+        let fx = Fixture::new("");
+        fx.run_on(other.path());
+        assert_eq!(repo_slugs(other.path()), ["inner", "r"]);
+        assert!(!fx.home.path().join("conductor.db").exists());
+    }
 }
 
 #[cfg(unix)]

@@ -547,7 +547,13 @@ fn should_isolate(existing: Option<std::ffi::OsString>, real: Option<PathBuf>) -
 /// Call from a `#[ctor::ctor]` in every test binary (use [`isolate_test_home!`]):
 /// it must run before `conductor_dir()` caches its result. A `CONDUCTOR_HOME`
 /// that is already set to something other than the real home is left alone.
+///
+/// An inherited `CONDUCTOR_DB_PATH` is always removed: it wins over `CONDUCTOR_HOME`, so
+/// `config::db_path()` would still reach the database it names (#3828). A test that needs the
+/// variable sets it itself.
 pub fn isolate_conductor_home() {
+    // Runs pre-main, before any other thread exists, so changing the environment is race-free.
+    std::env::remove_var("CONDUCTOR_DB_PATH");
     let real = dirs::home_dir().map(|h| h.join(".conductor"));
     if !should_isolate(std::env::var_os("CONDUCTOR_HOME"), real) {
         return;
@@ -557,7 +563,6 @@ pub fn isolate_conductor_home() {
         .tempdir()
         .expect("create isolated CONDUCTOR_HOME")
         .keep();
-    // Runs pre-main, before any other thread exists, so set_var is race-free.
     std::env::set_var("CONDUCTOR_HOME", &dir);
     let _ = ISOLATED_HOME.set(dir);
 }
@@ -637,6 +642,33 @@ mod isolate_home_tests {
             dirs::home_dir().map(|h| h.join(".conductor"))
         );
         assert!(home.is_dir());
+    }
+
+    /// The ctor hook removes an inherited `CONDUCTOR_DB_PATH`, also when `CONDUCTOR_HOME` is
+    /// already isolated. Checked in a child process that runs only this test, because other
+    /// tests in this process set the variable.
+    #[test]
+    fn hook_clears_inherited_db_path() {
+        const CHILD: &str = "CONDUCTOR_TEST_DB_PATH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(std::env::var_os("CONDUCTOR_DB_PATH"), None);
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_helpers::isolate_home_tests::hook_clears_inherited_db_path",
+            ])
+            .env(CHILD, "1")
+            .env("CONDUCTOR_DB_PATH", "/nonexistent/inherited.db")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
 

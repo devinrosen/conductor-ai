@@ -31,7 +31,7 @@ Before the release commit, using the `conductor` binary built from the release b
    ```
 
    It packages the base from the branch, unpacks it and runs `conductor pipeline smoke`, which runs `validate --all` and the dry-run smokes against that package, in a throwaway worktree of each registered repo that pins a base. It exits 1 on any failure. Fix a failure before the release commit. The options are in [Testing an unreleased base](../pipeline/README.md#testing-an-unreleased-base).
-3. If the release adds a migration, run the branch's binary against a scratch `CONDUCTOR_HOME`, not the real home ([why](architecture.md#schema-compatibility)).
+3. If the release adds a migration, run the branch's binary against a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset, not the real home ([why](architecture.md#schema-compatibility)).
 
 ## Release commit
 

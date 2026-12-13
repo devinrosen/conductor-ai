@@ -107,7 +107,9 @@ Don't drop these in a cleanup:
 
 ### Schema compatibility
 
-A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the TUI, the web server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`.
+A binary refuses to open a database whose schema version is newer than it knows. So the first binary built from a branch with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, the TUI, the web server and the `conductor` that workflow script steps call. Upgrade them together ([releasing.md](releasing.md#after-pulling-a-release)), and never run a new-migration branch's build against the real home. Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
+
+`CONDUCTOR_DB_PATH` names the database file and wins over `CONDUCTOR_HOME`, so when it is set, a scratch `CONDUCTOR_HOME` moves everything except the database. Conductor sets the variable itself for some processes it starts, such as the queue runner. To keep it from reaching agent and script steps, each conductor binary removes it from its own environment at startup when it only repeats the default, `<its home>/conductor.db` (`config::drop_redundant_db_path_env`, #3828). A value that names any other file is kept, and everything the process starts inherits it. Unset it yourself anyway: the shell you are in may have such a value, or have been started by an older conductor.
 
 ## Further reading
 
