@@ -5,12 +5,9 @@ use serde::{Deserialize, Serialize};
 use super::status::{AgentRunStatus, FeedbackStatus, FeedbackType, StepStatus};
 use crate::error::Result;
 
-/// A single step in an agent's two-phase execution plan.
+/// A single step of the plan conductor generated before each agent run until 0.30.0.
 ///
-/// Defined natively in conductor-core (not re-exported from runkon-runtimes)
-/// since plan-step semantics are conductor's two-phase agent execution
-/// model, not a portable runtime concept.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+/// Plans are no longer written, only read: the TUI still shows those of old runs (#3810).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanStep {
     /// ULID primary key.
@@ -70,6 +67,9 @@ pub struct AgentRun {
     pub ended_at: Option<String>,
     pub log_file: Option<String>,
     pub model: Option<String>,
+    /// The plan of a run made before 0.30.0; `None` on newer runs. Only the TUI reads it, so
+    /// it stays out of the API's JSON and schema.
+    #[serde(skip)]
     pub plan: Option<Vec<PlanStep>>,
     pub parent_run_id: Option<String>,
     pub input_tokens: Option<i64>,

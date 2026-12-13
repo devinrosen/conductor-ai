@@ -4,9 +4,7 @@ use std::process::{Command, Stdio};
 use anyhow::Result;
 use rusqlite::Connection;
 
-use conductor_core::agent::{
-    build_startup_context, parse_events_from_line, AgentManager, PlanStep,
-};
+use conductor_core::agent::{build_startup_context, parse_events_from_line, AgentManager};
 use conductor_core::config::{load_config, Config};
 use conductor_core::github;
 use conductor_core::github_app;
@@ -15,7 +13,7 @@ use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::{AgentCommands, CONDUCTOR_RUN_ID_ENV};
 use crate::helpers::{
-    apply_agent_isolation, generate_plan, join_prompt_writer, read_and_maybe_cleanup_prompt_file,
+    apply_agent_isolation, join_prompt_writer, read_and_maybe_cleanup_prompt_file,
     write_prompt_to_stdin,
 };
 
@@ -283,54 +281,7 @@ pub(crate) fn run_agent(
         );
     }
 
-    // Phase 1: Plan generation (only for new runs, not resumes)
-    if resume_session_id.is_none() {
-        eprintln!("[conductor] Phase 1: Generating plan...");
-        match generate_plan(worktree_path, &effective_prompt, &config, isolation.enabled) {
-            Some(steps) => {
-                eprintln!("[conductor] Plan ({} steps):", steps.len());
-                for (i, step) in steps.iter().enumerate() {
-                    eprintln!("  {}. {}", i + 1, step.description);
-                }
-                if let Err(e) = mgr.update_run_plan(run_id, &steps) {
-                    eprintln!("[conductor] Warning: could not save plan to DB: {e}");
-                }
-            }
-            None => {
-                eprintln!("[conductor] Plan generation skipped (no steps returned)");
-            }
-        }
-        eprintln!("[conductor] Phase 2: Executing...");
-    } else {
-        // Resuming: carry forward the plan from the previous run
-        // Look up the previous run that owns this session_id
-        if let Some(wt_id) = run.worktree_id.as_deref() {
-            if let Ok(prev_runs) = mgr.list_for_worktree(wt_id) {
-                let prev_run = prev_runs.iter().find(|r| {
-                    !r.is_interactive()
-                        && r.session_id.as_deref() == resume_session_id
-                        && r.id != run_id
-                });
-                if let Some(prev) = prev_run {
-                    if prev.has_incomplete_plan_steps() {
-                        let incomplete: Vec<&PlanStep> = prev.incomplete_plan_steps();
-                        eprintln!(
-                            "[conductor] Resuming with {} incomplete plan steps:",
-                            incomplete.len()
-                        );
-                        for (i, step) in incomplete.iter().enumerate() {
-                            eprintln!("  {}. {}", i + 1, step.description);
-                        }
-                        // Carry forward the full plan to the new run
-                        if let Some(ref plan) = prev.plan {
-                            if let Err(e) = mgr.update_run_plan(run_id, plan) {
-                                eprintln!("[conductor] Warning: could not carry forward plan: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if resume_session_id.is_some() {
         eprintln!("[conductor] Resuming session...");
     }
 
@@ -784,10 +735,6 @@ pub(crate) fn run_agent(
                         final_cache_read,
                         final_cache_creation,
                     )?;
-                }
-                // Mark all plan steps done now that the run succeeded
-                if let Err(e) = mgr.mark_plan_done(run_id) {
-                    eprintln!("[conductor] Warning: could not mark plan done: {e}");
                 }
                 eprintln!("[conductor] Agent completed successfully");
                 {

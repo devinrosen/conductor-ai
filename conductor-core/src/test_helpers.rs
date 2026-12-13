@@ -277,6 +277,29 @@ pub fn insert_test_agent_run_with(conn: &Connection, run: &TestAgentRun<'_>) {
     .unwrap();
 }
 
+/// Insert a plan step for `run_id`, as conductor did before 0.30.0. Nothing writes plans any
+/// more, so this is how tests build an old run that has one.
+pub fn insert_test_plan_step(
+    conn: &Connection,
+    run_id: &str,
+    position: i64,
+    description: &str,
+    status: crate::agent::StepStatus,
+) {
+    conn.execute(
+        "INSERT INTO agent_run_steps (id, run_id, position, description, status) \
+         VALUES (:id, :run_id, :position, :description, :status)",
+        rusqlite::named_params! {
+            ":id": crate::new_id(),
+            ":run_id": run_id,
+            ":position": position,
+            ":description": description,
+            ":status": status,
+        },
+    )
+    .unwrap();
+}
+
 /// Opens an in-memory SQLite database with migrations applied and a test repo + worktree inserted.
 ///
 /// Provides:
