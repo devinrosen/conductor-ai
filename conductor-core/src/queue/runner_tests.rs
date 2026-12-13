@@ -43,6 +43,9 @@ type ParkedCall = (String, String, bool, Option<i64>);
 /// What a `notify_parked` call said besides [`ParkedCall`]: run, failed step, dependents.
 type ParkDetail = (Option<String>, Option<String>, Vec<String>);
 
+/// Makes the queue runner count as gone.
+type StopRunner = fn(&Fixture);
+
 struct FakeHost {
     now: Cell<DateTime<Utc>>,
     /// Pids `pid_alive` reports as running.
@@ -1132,7 +1135,7 @@ fn an_answer_the_runner_has_not_seen_the_gate_of_keeps_the_slot() {
 
 #[test]
 fn an_answered_run_continues_at_once_without_a_runner() {
-    let gone: [(&str, fn(&Fixture)); 3] = [
+    let gone: [(&str, StopRunner); 3] = [
         ("released", |f| release(&f.conn, RUNNER).unwrap()),
         ("dead", |f| f.host.alive.borrow_mut().clear()),
         ("stopping", |f| {
