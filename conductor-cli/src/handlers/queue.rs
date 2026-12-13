@@ -214,6 +214,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
                 "a person, at gate {} (conductor workflow gate-approve {})",
                 g.step_name, g.run_id
             )
+        } else if let Some(s) = &e.waiting_for_slot {
+            format!("answered at gate {}; waiting for a free slot", s.step_name)
         } else if let Some(m) = &e.waiting_for_merge {
             // Always the item's own repo, so the number alone is clear.
             let resume = i
@@ -275,7 +277,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::queue::WaitingForMerge;
+    use conductor_core::queue::{WaitingForMerge, WaitingForSlot};
     use conductor_core::workflow::WaitGateSummary;
 
     #[test]
@@ -334,6 +336,7 @@ mod tests {
             waiting_on: vec![],
             waiting_gate: None,
             waiting_for_merge: None,
+            waiting_for_slot: None,
         }
     }
 
@@ -427,6 +430,36 @@ mod tests {
             text.ends_with("waiting for #298 to merge, then resume from step verify"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_text_shows_an_answered_run_waiting_for_a_slot() {
+        let mut held = entry(QueueState::Gated, None);
+        held.item.parked_reason = None;
+        held.waiting_for_slot = Some(WaitingForSlot {
+            run_id: "GATERUN3".into(),
+            step_name: "review-stop".into(),
+            answered_at: "2026-12-13T10:00:00Z".into(),
+        });
+        let text = render_status_text(std::slice::from_ref(&held));
+        assert!(text.contains("gated"), "{text}");
+        assert!(
+            text.ends_with("answered at gate review-stop; waiting for a free slot"),
+            "{text}"
+        );
+
+        let json = conductor_core::queue::status_json(&[held], &RunnerStatus::default());
+        assert_eq!(
+            json["items"][0]["waiting_for_slot"],
+            serde_json::json!({
+                "run_id": "GATERUN3",
+                "step_name": "review-stop",
+                "answered_at": "2026-12-13T10:00:00Z",
+            })
+        );
+        let plain = entry(QueueState::Gated, None);
+        let json = conductor_core::queue::status_json(&[plain], &RunnerStatus::default());
+        assert!(json["items"][0]["waiting_for_slot"].is_null());
     }
 
     #[test]

@@ -1,8 +1,18 @@
+use conductor_core::queue::{answer_gate, AfterAnswer, GateAnswer};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
 use crate::mcp::helpers::{get_arg, tool_err, tool_ok};
+
+/// The reply to a recorded answer, saying so when the run waits for a queue slot (#3801).
+fn answered(verb: &str, run_id: &str, after: AfterAnswer) -> CallToolResult {
+    let reply = format!("Gate {verb} for run {run_id}.");
+    tool_ok(match after.message() {
+        Some(message) => format!("{reply} {message}"),
+        None => reply,
+    })
+}
 
 pub(super) fn tool_approve_gate(
     conductor: &Conductor,
@@ -31,15 +41,13 @@ pub(super) fn tool_approve_gate(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(conductor_core::workflow::helpers::format_gate_selection_context);
-    match conductor_core::workflow::approve_gate(
-        conn,
-        &step.id,
-        "mcp",
+    let answer = GateAnswer::Approve {
         feedback,
-        selections.as_deref(),
+        selections: selections.as_deref(),
         context_out,
-    ) {
-        Ok(()) => tool_ok(format!("Gate approved for run {run_id}.")),
+    };
+    match answer_gate(conn, &conductor.config, &step.id, "mcp", answer) {
+        Ok(after) => answered("approved", run_id, after),
         Err(e) => tool_err(e),
     }
 }
@@ -56,8 +64,9 @@ pub(super) fn tool_reject_gate(
         Ok(None) => return tool_err(format!("No waiting gate found for run {run_id}")),
         Err(e) => return tool_err(e),
     };
-    match conductor_core::workflow::reject_gate(conn, &step.id, "mcp", feedback) {
-        Ok(()) => tool_ok(format!("Gate rejected for run {run_id}.")),
+    let answer = GateAnswer::Reject { feedback };
+    match answer_gate(conn, &conductor.config, &step.id, "mcp", answer) {
+        Ok(after) => answered("rejected", run_id, after),
         Err(e) => tool_err(e),
     }
 }
@@ -221,6 +230,29 @@ mod tests {
             .map(|t| t.text.as_str())
             .unwrap_or("");
         assert!(text.contains("rejected"), "got: {text}");
+    }
+
+    #[test]
+    fn test_gate_replies_say_when_the_run_waits_for_a_queue_slot() {
+        type Tool = fn(&Conductor, &serde_json::Map<String, Value>) -> CallToolResult;
+        for (tool, verb) in [
+            (tool_approve_gate as Tool, "approved"),
+            (tool_reject_gate as Tool, "rejected"),
+        ] {
+            let (_f, conductor) = make_test_conductor();
+            let (run_id, _step_id) = make_waiting_gate(&conductor);
+            conductor_core::test_helpers::insert_test_repo(&conductor.conn, "rq", "queued", "/q");
+            conductor_core::test_helpers::seed_full_queue(&conductor.conn, "rq", &run_id);
+
+            let result = tool(&conductor, &args_with("run_id", &run_id));
+            assert_ne!(result.is_error, Some(true));
+            let text = result.content[0].as_text().unwrap().text.clone();
+            assert!(text.contains(verb), "got: {text}");
+            assert!(
+                text.contains("waiting for a free queue slot"),
+                "got: {text}"
+            );
+        }
     }
 
     #[test]

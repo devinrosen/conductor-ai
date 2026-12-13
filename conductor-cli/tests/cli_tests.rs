@@ -4310,6 +4310,48 @@ fn workflow_gate_reject_fails_the_run_by_default() {
     );
 }
 
+/// The gate commands say when a queue item's answered run waits for a free slot (#3801).
+#[test]
+fn workflow_gate_commands_say_when_the_run_waits_for_a_queue_slot() {
+    use conductor_core::test_helpers as th;
+    let cases: [(&str, &[&str]); 3] = [
+        ("gate-approve", &[]),
+        ("gate-reject", &["--feedback", "a note"]),
+        ("gate-feedback", &["a note"]),
+    ];
+    for (command, args) in cases {
+        let home = tempfile::tempdir().unwrap();
+        let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+        th::insert_test_repo(&conn, "r1", "r", "/tmp/r");
+        th::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "waiting", None);
+        // A live engine drives the run, so nothing reaps it.
+        conn.execute(
+            "UPDATE workflow_runs SET lease_until = datetime('now', '+1 hour')",
+            [],
+        )
+        .unwrap();
+        th::insert_test_wf_step(
+            &conn,
+            "step1",
+            "run1",
+            "human_review",
+            "gate",
+            "waiting",
+            0,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+        th::seed_full_queue(&conn, "r1", "run1");
+        conductor_cmd(home.path())
+            .args(["workflow", command, "run1"])
+            .args(args)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("waiting for a free queue slot"));
+    }
+}
+
 /// Two registered repos, `alpha` and `beta`, that both have issue #305 (#3781). `alpha`
 /// also has #7 and a worktree.
 struct SharedNumber {

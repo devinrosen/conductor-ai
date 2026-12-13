@@ -12,6 +12,9 @@
 //! downstream of a parked one, and [`retry_item`] re-queues a parked item (resuming its run
 //! from a step, or starting over) and lets the dependents go back to `pending`.
 //!
+//! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
+//! waits at a gate gives its slot up, and once a person answers it waits for a free one.
+//!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
@@ -33,6 +36,7 @@ use crate::tickets::{Ticket, TicketSyncer};
 pub mod parking;
 pub mod readiness;
 pub mod runner;
+pub mod slots;
 
 #[cfg(test)]
 mod runner_tests;
@@ -44,6 +48,7 @@ pub use readiness::{
     WaitingForMerge, WaitingOn,
 };
 pub use runner::RunnerStatus;
+pub use slots::{answer_gate, AfterAnswer, GateAnswer, WaitingForSlot};
 
 /// The workflow a queue item runs when none is given.
 pub const DEFAULT_WORKFLOW: &str = "ticket-to-pr";
@@ -1133,6 +1138,11 @@ pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Va
                     "base_branch": m.base_branch,
                     "state": m.state,
                     "pr_number": m.pr_number,
+                })),
+                "waiting_for_slot": e.waiting_for_slot.as_ref().map(|s| json!({
+                    "run_id": s.run_id,
+                    "step_name": s.step_name,
+                    "answered_at": s.answered_at,
                 })),
             })
         })

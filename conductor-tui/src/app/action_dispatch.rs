@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use conductor_core::queue::AfterAnswer;
 use conductor_core::workflow::parse_workflow_str;
 
 use crate::action::Action;
@@ -7,6 +8,15 @@ use crate::state::{model_picker_total, Modal, SearchPane, View, WorkflowDefFocus
 
 use super::helpers::{collapse_loop_iterations, max_scroll, workflow_parse_warning_message};
 use super::App;
+
+/// The status line after a gate answer: `done`, plus a note when the run waits for a free
+/// queue slot (#3801).
+fn gate_answer_status(done: &str, after: AfterAnswer) -> String {
+    match after.message() {
+        Some(message) => format!("{done}. {message}"),
+        None => done.to_string(),
+    }
+}
 
 impl App {
     /// Sync the selected worktree/repo IDs into the shared Arcs read by the background poller,
@@ -1273,9 +1283,9 @@ impl App {
                 }
             },
             Action::GateApproveComplete { result } => match result {
-                Ok(()) => {
+                Ok(after) => {
                     self.state.modal = Modal::None;
-                    self.state.status_message = Some("Gate approved".to_string());
+                    self.state.status_message = Some(gate_answer_status("Gate approved", after));
                     self.reload_workflow_steps();
                 }
                 Err(e) => {
@@ -1285,9 +1295,9 @@ impl App {
                 }
             },
             Action::GateRejectComplete { result } => match result {
-                Ok(()) => {
+                Ok(after) => {
                     self.state.modal = Modal::None;
-                    self.state.status_message = Some("Gate rejected".to_string());
+                    self.state.status_message = Some(gate_answer_status("Gate rejected", after));
                     self.reload_workflow_steps();
                 }
                 Err(e) => {

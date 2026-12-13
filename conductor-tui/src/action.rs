@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use conductor_core::agent::{AgentRun, AgentRunEvent, FeedbackRequest, TicketAgentTotals};
 use conductor_core::github::DiscoveredRepo;
+use conductor_core::queue::AfterAnswer;
 use conductor_core::repo::Repo;
 use conductor_core::tickets::{Ticket, TicketDependencies, TicketLabel};
 use conductor_core::workflow::{
@@ -484,11 +485,11 @@ pub enum Action {
     },
     /// Background result: gate approve completed.
     GateApproveComplete {
-        result: Result<(), String>,
+        result: Result<AfterAnswer, String>,
     },
     /// Background result: gate reject completed.
     GateRejectComplete {
-        result: Result<(), String>,
+        result: Result<AfterAnswer, String>,
     },
     ApproveGate,
     RejectGate,

@@ -35,6 +35,7 @@ pub(crate) mod prompt_builder;
 pub(crate) mod reviewer_convention;
 pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
+mod slot_hold;
 mod smoke;
 mod step_attempts;
 pub(crate) mod step_log;
@@ -137,7 +138,7 @@ pub use manager::steps::{
     set_step_output_file, set_step_parallel_group, set_step_subprocess_pid,
     update_step_child_run_id, update_step_status, update_step_status_full,
 };
-pub(crate) use manager::wait::waiting_gates_in_tree;
+pub(crate) use manager::wait::{waiting_gates_in_tree, RUN_TREE_CTE};
 pub use manager::wait::{
     classify_run, format_wait_progress, format_wait_summary, wait_for_workflow_run,
     wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
