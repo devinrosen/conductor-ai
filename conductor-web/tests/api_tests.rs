@@ -37,7 +37,7 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
     };
 
     let app = api_router()
-        .fallback(conductor_web::assets::static_handler)
+        .fallback(conductor_web::fallback::not_found)
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -198,6 +198,15 @@ async fn test_unknown_api_route_returns_json_404() {
     assert!(ct.starts_with("application/json"), "content-type: {ct}");
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"], "no such API route: GET /api/notifications");
+}
+
+#[tokio::test]
+async fn test_root_returns_plain_404() {
+    let base = spawn_test_server().await;
+
+    let resp = reqwest::get(format!("{base}/")).await.unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.text().await.unwrap(), "");
 }
 
 #[tokio::test]

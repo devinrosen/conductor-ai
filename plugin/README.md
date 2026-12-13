@@ -3,9 +3,9 @@
 Reports interactive Claude Code sessions to conductor (RFC 021) by calling
 `conductor session hook` on `SessionStart`, `UserPromptSubmit`, `PermissionRequest`,
 `PostToolUse`, `PostToolUseFailure`, `Stop` and `SessionEnd`. Sessions started in a
-conductor worktree, whether by conductor or by hand, then show up in the TUI and web UI.
+conductor worktree, whether by conductor or by hand, then show up in the TUI and the iPhone app.
 Sessions in a registered repo's main checkout are recorded too, so `conductor session open
-<repo>` can focus or resume them, but have no view in the TUI or web UI.
+<repo>` can focus or resume them, but have no view in either.
 
 ## Install
 

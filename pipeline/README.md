@@ -27,13 +27,9 @@ Excluded, and why:
   scripts (they hardcode conductor-ai's migrations and `docs/workflow/**`);
 - conductor-ai's fillings of the hook points (`hook-before-push`, `hook-before-push-review`,
   `hook-reviewers`);
-- the scripts that hardcode cargo or conductor-web (`build-web.sh`, `capture-screenshots.sh`,
-  `cargo-audit.sh`) and the workflows that run them, with the agents only those use (#3567):
-  `security-audit` (cargo audit, files RUSTSEC advisories; Rust only) with
-  `file-vulnerability-issues`, and `mobile-ux-audit` with `analyze-mobile-ux` and
-  `file-ux-issues` (it builds and screenshots conductor-web);
-- `evaluate-desktop-ux` and its four `eval-ux-*` agents, which evaluate conductor's own Tauri
-  app and theme;
+- `cargo-audit.sh`, which hardcodes cargo, and the workflow that runs it, with the agent only
+  that uses (#3567): `security-audit` (cargo audit, files RUSTSEC advisories; Rust only) with
+  `file-vulnerability-issues`;
 - the tests of conductor-ai's release scripts and of the packaging of the base.
 
 Kept on purpose, because nothing in them is conductor-specific: `analyze-repo-for-agents`
@@ -971,9 +967,9 @@ The crate directories always come from `cargo metadata`, so a crate whose direct
 name still maps its changed files; `crates` only picks which members are checked (a name that
 isn't a member is an error). If `cargo metadata` fails, a configured `crates` list falls back
 to directory = name with a warning, and with no list verify fails closed. conductor-ai's
-`verify.toml` reproduces its own behaviour: four crates without `conductor-desktop`,
+`verify.toml` reproduces its own behaviour: its four crates,
 `conductor-core` with `test-helpers`, `cargo run` as the conductor, `conductor-core/templates`
-the `conductor-web` frontend build, and the `.conductor/` and `pipeline/` path mappings.
+and the `.conductor/` and `pipeline/` path mappings.
 
 `[path_crates]` covers tests that read repo files outside any crate. conductor-ai's
 `replaceable_verify.rs` loads the real `.conductor/workflows/verify.wf`, and a PR that changed
@@ -1273,8 +1269,7 @@ aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven lo
 ## Known gaps
 
 Still conductor-ai-specific after `verify.toml`: `lib-branch-home.sh` reads
-`conductor-core/src/db/migrations.rs` (a no-op elsewhere), `fmt-fix.sh` lists
-`conductor-web/frontend/bun.lock` (harmless when absent). A repo without a `Cargo.toml` sets
+`conductor-core/src/db/migrations.rs` (a no-op elsewhere). A repo without a `Cargo.toml` sets
 `[commands]` in `verify.toml` instead of overriding `verify.sh`, `analyze-lint.sh` and
 `fmt-fix.sh` (#3625).
 

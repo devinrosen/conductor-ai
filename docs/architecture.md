@@ -1,6 +1,6 @@
 # Architecture
 
-Conductor manages repos, git worktrees, tickets and Claude agent runs on one machine, and runs agent workflows against them. Its state lives in a SQLite database in `~/.conductor/`. It ships as a CLI (which is also the MCP server), a TUI, a web UI and a macOS desktop app. Workflows run on [runkon](https://github.com/runkon/runkon), a workflow engine that started inside conductor and is now published separately on crates.io.
+Conductor manages repos, git worktrees, tickets and Claude agent runs on one machine, and runs agent workflows against them. Its state lives in a SQLite database in `~/.conductor/`. It ships as a CLI (which is also the MCP server), a TUI and an API server, `conductor-web`, which the iPhone app uses. Workflows run on [runkon](https://github.com/runkon/runkon), a workflow engine that started inside conductor and is now published separately on crates.io.
 
 ## Layers
 
@@ -8,12 +8,11 @@ Conductor manages repos, git worktrees, tickets and Claude agent runs on one mac
 ┌─────────────────────────────────────────────────────────────────────┐
 │                          USER SURFACES                              │
 │                                                                     │
-│  conductor (CLI)   conductor-tui   conductor-web   conductor-       │
-│   + MCP server      (ratatui)      (axum + React,  desktop (Tauri   │
-│                                     embedded)       wraps web)      │
-└────────────┬───────────────┬───────────────┬───────────────┬────────┘
-             └───────────────┴───────┬───────┴───────────────┘
-                                     ▼
+│       conductor (CLI)       conductor-tui       conductor-web       │
+│        + MCP server           (ratatui)       (axum API server)     │
+└──────────────┬────────────────────┬────────────────────┬────────────┘
+               └────────────────────┼────────────────────┘
+                                    ▼
         ┌────────────────────────────────────────────────────┐
         │              conductor-core (library)              │
         │                                                    │
@@ -54,8 +53,7 @@ Every surface links `conductor-core` directly. There is no daemon, no IPC and no
 | `conductor-core` | All domain logic: managers, database and migrations, workflow coordination, notifications |
 | `conductor-cli` | clap commands over core. `conductor mcp serve` serves repos, worktrees, tickets and runs as MCP tools and resources over stdio |
 | `conductor-tui` | ratatui terminal UI. Blocking work runs off the main thread ([tui-threading.md](tui-threading.md)) |
-| `conductor-web` | axum server with an embedded React frontend |
-| `conductor-desktop` | Tauri v2 app that wraps `conductor-web` |
+| `conductor-web` | axum API server: the `/api` routes, live events and Web Push. It serves no pages |
 
 The runkon crates, all versioned together (conductor uses `0.10.0-alpha`):
 

@@ -13,7 +13,7 @@
 
 ## Problem
 
-Conductor can be operated via TUI, CLI, web UI, and MCP. MCP is the primary external API for agents and MCP-aware clients. The remaining gap is **callers that can't speak MCP**:
+Conductor can be operated via TUI, CLI, the iPhone app (through conductor-web), and MCP. MCP is the primary external API for agents and MCP-aware clients. The remaining gap is **callers that can't speak MCP**:
 
 - **Slack slash commands** — must reply in Slack's response shape, verify Slack's HMAC signature
 - **Generic webhooks** — GitHub, GitLab, custom internal systems that can only POST JSON
@@ -83,7 +83,7 @@ This is cheaper to build than many purpose-built adapters but has worse ergonomi
 
 4. **Webhook signature schemes.** Each purpose-built adapter handles its own signature scheme (Slack HMAC, GitHub HMAC, etc.). No generic verification layer in v1.
 
-5. **Relationship to conductor-web routes.** These adapters live alongside existing web UI routes but use the token auth path, not the browser session path. Clear naming convention (`/api/ext/...` vs. `/api/...`) avoids accidental coupling.
+5. **Relationship to conductor-web routes.** These adapters live alongside existing conductor-web routes but use the token auth path. Clear naming convention (`/api/ext/...` vs. `/api/...`) avoids accidental coupling.
 
 ---
 

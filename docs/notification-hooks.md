@@ -314,7 +314,7 @@ A workflow run finished successfully. (supports `:root`)
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
-| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
 
@@ -331,7 +331,7 @@ A workflow run failed. (supports `:root`)
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
-| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
 | `RUNKON_NOTIFY_FIELD_CAUSE` | no | Nested failing step, e.g. `workflow:review-pr › submit-review: exited 1`; set only when one was found |
@@ -350,7 +350,7 @@ A workflow run stopped on purpose (a script's FLOW_STOP: refusal, a stop stateme
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
-| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
 | `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the run stopped, e.g. `not merged: required check failing: Test` or `rejected at confirm: <feedback>` |
@@ -392,7 +392,7 @@ A completed workflow run cost a multiple of its baseline. (supports `:root`; nee
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
-| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_MULTIPLE` | yes | Multiple over the baseline, e.g. `3.5` |
 | `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
@@ -410,7 +410,7 @@ A completed workflow run took a multiple of its baseline duration. (supports `:r
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
-| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_MULTIPLE` | yes | Multiple over the baseline, e.g. `3.5` |
 | `RUNKON_NOTIFY_FIELD_IS_ROOT` | yes | `true` when the run has no parent, else `false` |
@@ -467,7 +467,7 @@ A gate has been waiting longer than `gate_pending_ms` (default 30 minutes). (nee
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |
 | `RUNKON_NOTIFY_FIELD_DURATION_MS` | yes | Run duration in ms; empty when unknown |
-| `RUNKON_NOTIFY_FIELD_URL` | yes | Web UI deep link; empty when `[web] url` is not set |
+| `RUNKON_NOTIFY_FIELD_URL` | yes | Deep link under `[notifications] web_url`; empty when that is not set |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 | `RUNKON_NOTIFY_FIELD_PENDING_MS` | yes | How long the gate has been waiting, in ms |
 

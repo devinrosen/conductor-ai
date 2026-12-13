@@ -95,7 +95,7 @@ async fn wire_headless_drain(
     let db_path_for_panic = db_path.clone();
 
     // Drain thread: reads stdout, persists events to DB, and emits AgentLiveEvent
-    // on the SSE bus for connected browsers.
+    // on the SSE bus for connected clients.
     let drain_handle = tokio::task::spawn_blocking(move || {
         let conn = match conductor_core::db::open_database(&db_path) {
             Ok(c) => c,

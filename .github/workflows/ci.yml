@@ -26,7 +26,6 @@ jobs:
       tui: ${{ steps.filter.outputs.tui }}
       web: ${{ steps.filter.outputs.web }}
       workflows: ${{ steps.filter.outputs.workflows }}
-      desktop: ${{ steps.filter.outputs.desktop }}
       migrations: ${{ steps.filter.outputs.migrations }}
       pipeline_scripts: ${{ steps.filter.outputs.pipeline_scripts }}
     steps:
@@ -36,7 +35,7 @@ jobs:
         with:
           filters: |
             # Must cover every path in the per-crate filters below: the Test
-            # job's setup steps (nextest, frontend build) run only when `rust`
+            # job's setup steps (such as nextest) run only when `rust`
             # matches, and its test steps run when a crate filter matches.
             rust:
               - '**/*.rs'
@@ -46,7 +45,6 @@ jobs:
               - 'conductor-cli/**'
               - 'conductor-tui/**'
               - 'conductor-web/**'
-              - 'conductor-desktop/**'
               - 'plugin/**'
               - '.claude-plugin/**'
               - '.github/workflows/ci.yml'
@@ -67,8 +65,6 @@ jobs:
               - 'conductor-web/**'
               - 'conductor-core/**'
               - 'Cargo.lock'
-            desktop:
-              - 'conductor-desktop/**'
             workflows:
               - '.conductor/**'
               - 'conductor-core/templates/**'
@@ -109,23 +105,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: awalsh128/cache-apt-pkgs-action@e229f87d784465340debff6031d8a0debd72b2ee # v2.0.3
-        if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.desktop == 'true'
-        with:
-          packages: libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libglib2.0-dev libssl-dev pkg-config
-          version: 1.0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: needs.changes.outputs.rust == 'true'
-      - run: cd conductor-web/frontend && bun install && bun run build
-        if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         if: needs.changes.outputs.rust == 'true'
       - run: rustup component add clippy
         if: needs.changes.outputs.rust == 'true'
       - run: cargo clippy --workspace --all-targets -- -D warnings
-        if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.desktop == 'true'
-      - run: cargo clippy --workspace --all-targets --exclude conductor-desktop -- -D warnings
-        if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.desktop != 'true'
+        if: needs.changes.outputs.rust == 'true'
 
   test:
     name: Test
@@ -134,15 +119,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: awalsh128/cache-apt-pkgs-action@e229f87d784465340debff6031d8a0debd72b2ee # v2.0.3
-        if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.desktop == 'true'
-        with:
-          packages: libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libglib2.0-dev libssl-dev pkg-config
-          version: 1.0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        if: needs.changes.outputs.rust == 'true'
-      - run: cd conductor-web/frontend && bun install && bun run build
-        if: needs.changes.outputs.rust == 'true'
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         if: needs.changes.outputs.rust == 'true'
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
@@ -160,16 +136,12 @@ jobs:
           CLI: ${{ needs.changes.outputs.cli }}
           TUI: ${{ needs.changes.outputs.tui }}
           WEB: ${{ needs.changes.outputs.web }}
-          DESKTOP: ${{ needs.changes.outputs.desktop }}
         run: |
           pkgs=()
           if [ "$CORE" = true ]; then pkgs+=(-p conductor-core); fi
           if [ "$CLI" = true ]; then pkgs+=(-p conductor-cli); fi
           if [ "$TUI" = true ]; then pkgs+=(-p conductor-tui); fi
-          if [ "$WEB" = true ]; then
-            pkgs+=(-p conductor-web)
-            if [ "$DESKTOP" = true ]; then pkgs+=(-p conductor-desktop); fi
-          fi
+          if [ "$WEB" = true ]; then pkgs+=(-p conductor-web); fi
           if [ ${#pkgs[@]} -eq 0 ]; then
             echo "No crate tests to run for this change set."
             exit 0
@@ -261,6 +233,3 @@ jobs:
             echo "database-schema.mmd is out of date. Run: cargo run --bin gen-schema-diagram"
             exit 1
           }
-
-  # Playwright E2E tests run locally via the pre-push git hook (.githooks/pre-push).
-  # See CLAUDE.md for setup: git config core.hooksPath .githooks

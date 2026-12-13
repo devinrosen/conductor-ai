@@ -1,16 +1,11 @@
 #!/bin/sh
-# Build script: build frontend then Rust workspace.
+# Build script: prune the shared target dir, then build the Rust workspace.
 # Run this after pulling main or setting up a new worktree.
 
 set -e
 
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.conductor/cargo-target}"
-
-echo "==> Building frontend..."
-cd "$REPO_ROOT/conductor-web/frontend"
-bun install
-bun run build
 
 # Delete debug/ build units untouched for 14 days from the shared target dir (#3685). It
 # skips while a cargo build holds the dir's lock, and a failed prune never fails the build.
