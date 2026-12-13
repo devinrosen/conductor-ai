@@ -452,6 +452,7 @@ A workflow gate is waiting for a person (approval, review, CI).
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | no | Repository slug; single-gate notifications only |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | no | Branch name; single-gate notifications only |
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | no | Linked ticket URL, empty when none; single-gate notifications only |
+| `RUNKON_NOTIFY_FIELD_GATE_PROMPT` | no | The gate's prompt, cut after 8 KiB; single-gate notifications only, and only when the gate has one |
 | `RUNKON_NOTIFY_FIELD_COUNT` | no | Number of gates this notification announces; grouped notifications only |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 

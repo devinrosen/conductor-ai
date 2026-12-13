@@ -1656,11 +1656,37 @@ impl App {
                     feedback: String::new(),
                     selected: vec![false; n],
                     focused_option: 0,
+                    scroll_offset: 0,
                     options,
                 };
             } else {
                 self.state.status_message = Some("No waiting gate found".to_string());
             }
+        }
+    }
+
+    pub(super) fn page_gate_prompt(&mut self, down: bool) {
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        if let Modal::GateAction {
+            ref gate_prompt,
+            ref feedback,
+            ref options,
+            ref selected,
+            focused_option,
+            ref mut scroll_offset,
+            ..
+        } = self.state.modal
+        {
+            let view = crate::ui::modal::GateActionView {
+                gate_prompt,
+                feedback,
+                options,
+                selected,
+                focused_option,
+                scroll_offset: *scroll_offset,
+            };
+            let area = ratatui::layout::Rect::new(0, 0, width, height);
+            *scroll_offset = view.paged_offset(area, &self.state.theme, down);
         }
     }
 
@@ -2606,6 +2632,7 @@ mod tests {
             options: vec![],
             selected: vec![],
             focused_option: 0,
+            scroll_offset: 0,
         };
 
         for c in note.chars() {

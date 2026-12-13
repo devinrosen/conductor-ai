@@ -37,7 +37,7 @@ pub(crate) mod run_context;
 pub(crate) mod runkon_bridge;
 mod smoke;
 mod step_attempts;
-mod step_log;
+pub(crate) mod step_log;
 pub(crate) mod types;
 
 // Re-export batch validation from the workflow layer (not DSL).

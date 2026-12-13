@@ -102,6 +102,8 @@ pub enum Modal {
         selected: Vec<bool>,
         /// Cursor row for j/k navigation inside the checklist.
         focused_option: usize,
+        /// First visible row of the wrapped prompt.
+        scroll_offset: u16,
     },
     /// Confirm-by-name modal: user must type the expected slug to confirm.
     ConfirmByName {

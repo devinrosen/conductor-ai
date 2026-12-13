@@ -879,7 +879,12 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
                     g.step_name, g.gate_type, g.run_id, g.workflow_name
                 ));
                 if let Some(p) = &g.prompt {
-                    out.push_str(&format!("  prompt: {p}\n"));
+                    let mut lines = p.lines();
+                    out.push_str(&format!("  prompt: {}\n", lines.next().unwrap_or("")));
+                    for line in lines {
+                        out.push_str(format!("    {line}").trim_end());
+                        out.push('\n');
+                    }
                 }
                 if let Some(t) = &g.timeout {
                     out.push_str(&format!("  timeout: {t}\n"));
@@ -2098,6 +2103,29 @@ mod tests {
         assert!(text.contains("  plan: /x/PLAN.md"));
         assert!(text.contains("  context:\n    Questions:\n    1. Q\n       Default: D\n"));
         assert!(text.contains("conductor workflow gate-approve kid1"));
+    }
+
+    #[test]
+    fn format_gate_waiting_indents_a_multi_line_prompt() {
+        let mut s = summary(WaitOutcome::GateWaiting);
+        s.gates = vec![WaitGateSummary {
+            run_id: "r".into(),
+            workflow_name: "wf".into(),
+            step_id: "s".into(),
+            step_name: "human_review".into(),
+            gate_type: "human_review".into(),
+            prompt: Some("1. Q\n   **Default:** D\n\n2. R".into()),
+            timeout: Some("72h".into()),
+            options: vec![],
+            plan_path: None,
+            context: None,
+            waiting_since: None,
+        }];
+        let text = format_wait_summary(&s);
+        assert!(
+            text.contains("  prompt: 1. Q\n       **Default:** D\n\n    2. R\n  timeout: 72h\n"),
+            "{text}"
+        );
     }
 
     #[test]

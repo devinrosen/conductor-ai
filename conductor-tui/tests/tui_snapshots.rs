@@ -712,6 +712,7 @@ fn snap_modal_gate_action() {
         options: vec![],
         selected: vec![],
         focused_option: 0,
+        scroll_offset: 0,
     };
     insta::assert_snapshot!(render_to_string(&state));
 }
@@ -727,12 +728,66 @@ fn gate_action_hints_survive_a_long_prompt() {
         options: vec![],
         selected: vec![],
         focused_option: 0,
+        scroll_offset: 0,
     };
     let screen = render_to_string(&state);
     assert!(
         screen.contains("Enter approve  Ctrl+R reject  Esc cancel"),
         "{screen}"
     );
+}
+
+fn gate_action_state(gate_prompt: &str, options: &[&str], scroll_offset: u16) -> AppState {
+    let mut state = make_state();
+    state.modal = Modal::GateAction {
+        run_id: "run1".into(),
+        step_id: "step1".into(),
+        gate_prompt: gate_prompt.into(),
+        feedback: "my answer".into(),
+        options: options.iter().map(|o| o.to_string()).collect(),
+        selected: vec![false; options.len()],
+        focused_option: 0,
+        scroll_offset,
+    };
+    state
+}
+
+#[test]
+fn gate_action_keeps_the_prompts_line_breaks() {
+    let prompt = "1. Use bats?\n   **Default:** no\n\n2. Port now?\n   **Default:** yes";
+    let screen = render_to_string(&gate_action_state(prompt, &[], 0));
+    let row = |text: &str| {
+        screen
+            .lines()
+            .position(|l| l.contains(text))
+            .unwrap_or_else(|| panic!("{text:?} is not shown:\n{screen}"))
+    };
+    let first = row("│1. Use bats?");
+    assert_eq!(row("│   **Default:** no"), first + 1);
+    assert_eq!(row("│2. Port now?"), first + 3);
+    assert_eq!(row("│   **Default:** yes"), first + 4);
+    assert!(!screen.contains("PgUp/PgDn"), "{screen}");
+}
+
+#[test]
+fn gate_action_long_prompt_scrolls_above_the_answer() {
+    let prompt: String = (0..60).map(|i| format!("prompt line {i}.\n")).collect();
+    let cases: [(&[&str], &str); 2] = [
+        (&[], "> my answer_"),
+        (&["first", "second"], "[ ] first"),
+    ];
+    for (options, answer) in cases {
+        let top = render_to_string(&gate_action_state(&prompt, options, 0));
+        assert!(top.contains("prompt line 0."), "{top}");
+        assert!(top.contains(answer), "{top}");
+        assert!(top.contains("PgUp/PgDn scroll"), "{top}");
+
+        // Past the end: the last line is shown and the text can't scroll away.
+        let end = render_to_string(&gate_action_state(&prompt, options, 500));
+        assert!(end.contains("prompt line 59."), "{end}");
+        assert!(end.contains("prompt line 58."), "{end}");
+        assert!(end.contains(answer), "{end}");
+    }
 }
 
 #[test]
@@ -746,6 +801,7 @@ fn gate_action_checklist_hints_match_its_keys() {
         options: vec!["first".into(), "second".into()],
         selected: vec![false, true],
         focused_option: 0,
+        scroll_offset: 0,
     };
     let screen = render_to_string(&state);
     assert!(screen.contains("Enter = submit"), "{screen}");

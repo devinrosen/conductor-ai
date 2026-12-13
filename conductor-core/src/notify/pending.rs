@@ -421,6 +421,33 @@ mod tests {
     }
 
     #[test]
+    fn a_single_gate_alert_carries_the_gates_prompt() {
+        let fx = Fixture::new();
+        let id = fx.gate("run1", "human_review");
+        let prompt = "1. Use \"bats\"?\n   **Default:** `no` $HOME\n\n2. Next?";
+        set_step_gate_info(&fx.tui, &id, &GateType::HumanReview, Some(prompt), "72h").unwrap();
+        let out = fx.dir.path().join("prompt");
+        let hook = HookConfig::shell(
+            "gate.waiting",
+            format!(
+                "printf '%s' \"$RUNKON_NOTIFY_FIELD_GATE_PROMPT\" > '{0}.tmp' && mv '{0}.tmp' '{0}'",
+                out.display()
+            ),
+        );
+        let hooks = NotifyHooks::user_only(std::slice::from_ref(&hook));
+        let cfg = NotificationConfig::default();
+        let gates = fx.view(&[&id]);
+        PendingNotifier::new().poll(&fx.tui, &cfg, hooks, Utc::now(), &[], &gates);
+
+        // Hooks run on detached threads.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !out.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), prompt);
+    }
+
+    #[test]
     fn later_gates_in_a_grouped_run_are_announced() {
         let fx = Fixture::new();
         let (g1, g2) = (fx.gate("run1", "g1"), fx.gate("run1", "g2"));
