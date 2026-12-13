@@ -19,7 +19,10 @@ parking and retry (#3497) for what fails.
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
   `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is the run
-  to answer, a child run's when the gate is in one.
+  to answer, a child run's when the gate is in one. For a `ready` item held by a merge into its
+  base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
+  `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
+  otherwise).
 - `conductor queue approve <ticket>` signs off on an item parked because its PR's review was
   posted as a COMMENT (see [Merging](#merging)). `queue status` shows such an item as `sign-off`.
 - `conductor queue retry <ticket> [--from-step <step>]` re-queues a parked item (see
@@ -60,7 +63,8 @@ poll_secs = 10       # seconds between polls
    unblocks its dependents.
 5. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
    usage admission check (#3491), a worktree from the item's base branch, then the item's
-   workflow through `workflow launch-detached`. A refusal leaves the item `ready` and holds
+   workflow through `workflow launch-detached`. An item is skipped while another one with the
+   same repo and base is `approved` or `merging` (see [Merging](#merging)). A refusal leaves the item `ready` and holds
    starts until the window resets (15 minutes when the refusal names no reset time); the hold
    shows in `queue status`. An item readied by `queue retry --from-step` resumes its run
    instead (see below), through the same checks. A start that fails before its run exists
@@ -86,6 +90,14 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   waiting at a gate (a criterion that needs a person, or an `iterate-pr` pushback or review stop
   after a base merge) keeps the lane, so later merges wait for the answer. The item stays
   `merging`, and `queue status` shows that it waits for a person.
+- **Ready items for the same base wait.** A `ready` item doesn't start while another item with
+  the same repo and base is `approved` or `merging`, wherever the two are in the queue: its
+  worktree would be cut from a base that lacks that PR (#3806). It stays `ready`, and
+  `queue status` names the merge it waits for. Items for another repo or base still start. The
+  hold ends when the merge finishes or parks (for a sign-off too), and returns when a retry or
+  `queue approve` makes the parked item `approved` again. A merge run waiting at a gate, or for
+  a usage-limit resume, is still `merging` and keeps holding. A `queue retry --from-step` resume
+  waits like any start. Items already running are left alone.
 - **Admission.** The merge launch goes through the same usage admission check as a start (the
   workflow runs agents). A refusal holds launches until the window resets, and the item stays
   `approved`.
@@ -93,6 +105,9 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   worktree; its run is recorded as `merge_run_id` (the ticket run stays in `workflow_run_id`).
   An item with no recorded merge run is matched to the run started in its worktree, or goes
   back to `approved` after a minute.
+- **A merge that can't start** parks its item by the same rule as a start: at once when the
+  failure is permanent (the repo has no `verify-and-merge`, say), after 5 consecutive failures
+  when it is transient. Otherwise it would hold its base forever.
 
 | The `verify-and-merge` run | The item becomes |
 |---|---|
@@ -148,7 +163,7 @@ An item that needs a person is *parked* with a reason, and the lane that parked 
 | Lane | Parked when |
 |---|---|
 | `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review, or couldn't start (`couldn't start: <error>`) |
-| `merge` | `verify-and-merge` refused, a sign-off is needed, or the item has no worktree |
+| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error parks after 5 attempts) |
 | `dependency` | an item it waits on is parked (`waiting on parked <repo>#<n>`) |
 
 **Dependents.** Every queued item downstream of a parked item (a `blocks` edge, transitively,

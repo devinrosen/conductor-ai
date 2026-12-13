@@ -16,7 +16,12 @@
 //! A start that fails before its run exists (admission, worktree, launch) parks the item: at
 //! once when the failure is permanent (a missing workflow or checkout), after
 //! [`MAX_START_FAILURES`] consecutive transient failures otherwise. Either way the runner
-//! moves on to the next ready item (#3533).
+//! moves on to the next ready item (#3533). A merge that can't start parks by the same rule.
+//!
+//! A `ready` item is not started while another item with the same repo and base branch is
+//! `approved` or `merging` ([`readiness::merge_ahead`], #3806): its worktree would be cut from
+//! a base that lacks that PR. Items for another repo or base still start, and a merge that
+//! parks stops holding the others.
 //!
 //! The merge lane takes an `approved` item to `merging` by launching `verify-and-merge` on
 //! its PR, one item at a time machine-wide so each merge sees the previous one's base, and
@@ -431,7 +436,8 @@ pub struct RunnerState {
     /// Whether the previous tick left something to run; `None` before the first tick, so a
     /// runner started on an idle queue says nothing.
     was_busy: Option<bool>,
-    /// Consecutive transient start failures per item id, in memory (a restart resets them).
+    /// Consecutive transient failures to start a `ready` item's run or an `approved` item's
+    /// merge, per item id, in memory (a restart resets them).
     start_failures: HashMap<String, u32>,
 }
 
@@ -440,6 +446,25 @@ pub struct RunnerState {
 pub(super) const MAX_START_FAILURES: u32 = 5;
 
 impl RunnerState {
+    /// Why `item_id` has to be parked after a failed start, or `None` to try again at the next
+    /// tick. A failure that can't be fixed by waiting parks at once; a transient one is
+    /// counted and parks at the [`MAX_START_FAILURES`]th in a row. `what` opens the reason.
+    fn park_reason(
+        &mut self,
+        item_id: &str,
+        what: &str,
+        message: &str,
+        transient: bool,
+    ) -> Option<String> {
+        if !transient {
+            return Some(format!("{what}: {message}"));
+        }
+        let n = self.start_failures.entry(item_id.to_string()).or_insert(0);
+        *n += 1;
+        (*n >= MAX_START_FAILURES)
+            .then(|| format!("{what} after {MAX_START_FAILURES} attempts: {message}"))
+    }
+
     #[cfg(test)]
     pub(super) fn start_failures_is_empty(&self) -> bool {
         self.start_failures.is_empty()
@@ -465,7 +490,8 @@ pub struct TickReport {
 
 /// One pass: heartbeat, watch the running, gated and merging items, start the next merge,
 /// then start ready items while fewer than `[queue] max_concurrent` are running. Merges go
-/// first because a merged item unblocks its dependents. `pid` is this runner's claimed PID.
+/// first because a merged item unblocks its dependents, and an approved or merging one holds
+/// the ready items for the same repo and base. `pid` is this runner's claimed PID.
 pub fn tick(
     conn: &Connection,
     config: &Config,
@@ -519,7 +545,7 @@ pub fn tick(
         return Ok(report);
     }
 
-    start_merge(conn, config, host, pid, &mut report)?;
+    start_merge(conn, config, host, pid, state, &mut report)?;
     if report.lost {
         return Ok(report);
     }
@@ -1029,12 +1055,14 @@ fn admission_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
 
 /// Start the next merge: when no item is `merging`, the first `approved` one in queue order.
 /// One at a time, so each merge sees the previous one's base; the lane is outside
-/// `max_concurrent`.
+/// `max_concurrent`. A merge that can't start parks its item like a start that can't
+/// ([`RunnerState::park_reason`]); left `approved`, it would hold its base forever.
 fn start_merge(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
     pid: u32,
+    state: &mut RunnerState,
     report: &mut TickReport,
 ) -> Result<()> {
     let items = list_items(conn)?;
@@ -1051,10 +1079,34 @@ fn start_merge(
         return Ok(());
     }
     match merge_item(conn, config, host, item) {
-        Ok(true) => report.merges_started.push(item.id.clone()),
-        Ok(false) => report.moved.push(item.id.clone()),
+        Ok(true) => {
+            state.start_failures.remove(&item.id);
+            report.merges_started.push(item.id.clone());
+        }
+        // Parked instead of started.
+        Ok(false) => {
+            state.start_failures.remove(&item.id);
+            report.moved.push(item.id.clone());
+        }
         Err(StartError::Held) => {}
-        Err(StartError::Failed { message, .. }) => note_error(report, message),
+        Err(StartError::Failed { message, transient }) => {
+            let Some(reason) =
+                state.park_reason(&item.id, "couldn't start the merge", &message, transient)
+            else {
+                note_error(report, message);
+                return Ok(());
+            };
+            // After `queue approve` the item still has the refused run's id; this merge has none.
+            set_merge_run(conn, &item.id, None)?;
+            let item = super::get_item(conn, &item.id)?;
+            match park_merge(conn, config, host, &item, &reason, false) {
+                Ok(()) => {
+                    state.start_failures.remove(&item.id);
+                    report.moved.push(item.id.clone());
+                }
+                Err(e) => note_error(report, format!("parking {} ({reason}): {e}", item.label())),
+            }
+        }
     }
     Ok(())
 }
@@ -1111,7 +1163,9 @@ fn merge_item(
     }
 }
 
-/// Start `ready` items, in queue order, while fewer than `max_concurrent` are running.
+/// Start `ready` items, in queue order, while fewer than `max_concurrent` are running. An item
+/// held by a merge into its base ([`readiness::merge_ahead`]) is skipped, a resume included;
+/// the ones behind it still start.
 fn start_ready(
     conn: &Connection,
     config: &Config,
@@ -1160,12 +1214,15 @@ fn start_ready(
     state.start_failures.retain(|id, _| {
         items
             .iter()
-            .any(|i| i.id == *id && i.state == QueueState::Ready)
+            .any(|i| i.id == *id && matches!(i.state, QueueState::Ready | QueueState::Approved))
     });
     let mut running_now = running(&items);
     for item in items.iter().filter(|i| i.state == QueueState::Ready) {
         if running_now >= max {
             break;
+        }
+        if readiness::merge_ahead(&items, item).is_some() {
+            continue;
         }
         if !beat(conn, host, pid, report)? {
             break;
@@ -1185,16 +1242,7 @@ fn start_ready(
             Err(StartError::Failed { message, transient }) => {
                 // A failure that can't be fixed by waiting, or one that keeps happening, parks
                 // the item so the ones behind it still start.
-                let reason = if !transient {
-                    Some(format!("couldn't start: {message}"))
-                } else {
-                    let n = state.start_failures.entry(item.id.clone()).or_insert(0);
-                    *n += 1;
-                    (*n >= MAX_START_FAILURES).then(|| {
-                        format!("couldn't start after {MAX_START_FAILURES} attempts: {message}")
-                    })
-                };
-                match reason {
+                match state.park_reason(&item.id, "couldn't start", &message, transient) {
                     Some(reason) => {
                         // A resume keeps its run id; a fresh start has none to report.
                         let run_id = item
@@ -1221,7 +1269,7 @@ fn start_ready(
 }
 
 enum StartError {
-    /// Admission refused: starts are held, the item stays `ready`.
+    /// Admission refused: starts are held, the item stays `ready` (`approved`).
     Held,
     /// The start failed before a run existed. `transient` failures are retried a bounded
     /// number of times; the others park the item at once.
