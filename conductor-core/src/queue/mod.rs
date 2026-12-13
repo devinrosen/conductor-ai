@@ -1117,6 +1117,14 @@ pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Va
                     "reason": w.reason,
                     "origin": w.origin,
                 })).collect::<Vec<_>>(),
+                // `run_id` is the run that owns the gate (a child's, maybe): the one to answer.
+                "waiting_gate": e.waiting_gate.as_ref().map(|g| json!({
+                    "run_id": g.run_id,
+                    "step_name": g.step_name,
+                    "gate_type": g.gate_type,
+                    "prompt": g.prompt,
+                    "waiting_since": g.waiting_since,
+                })),
             })
         })
         .collect();

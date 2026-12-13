@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
+use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
 pub trait MergeLookup {
@@ -152,6 +153,9 @@ pub struct Readiness {
 pub struct StatusEntry {
     pub item: QueueItem,
     pub waiting_on: Vec<WaitingOn>,
+    /// The gate where the item's live run waits for a person, if any (#3778). Read from the
+    /// run each time, never stored: the item's state stays `gated` or `merging`.
+    pub waiting_gate: Option<WaitGateSummary>,
 }
 
 struct Blocker {
@@ -251,9 +255,33 @@ fn github_done(lookup: &dyn MergeLookup, repo: &Repo, source_id: &str, base: &st
     lookup.closed_as_completed(repo, source_id)
 }
 
+/// The oldest gate in the run of a `gated` or `merging` item that waits for a person. Gates
+/// conductor decides itself (`pr_checks`, `quality_gate`) don't count. A failed lookup is
+/// logged and gives `None`: it must not fail `queue status`.
+fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> {
+    let run_id = match item.state {
+        QueueState::Merging => item.merge_run_id.as_deref(),
+        QueueState::Gated => item.workflow_run_id.as_deref(),
+        _ => None,
+    }?;
+    waiting_gates_in_tree(conn, run_id)
+        .unwrap_or_else(|e| {
+            tracing::warn!(run_id, "waiting gate lookup failed: {e}");
+            Vec::new()
+        })
+        .into_iter()
+        .find(|g| {
+            !matches!(
+                GateType::from(g.gate_type.as_str()),
+                GateType::PrChecks | GateType::QualityGate
+            )
+        })
+}
+
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
-/// belongs to the runner and is left alone, with no lookups made for it.
+/// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
+/// `merging` item also gets the gate its run waits at.
 pub fn refresh(
     conn: &Connection,
     config: &Config,
@@ -275,7 +303,12 @@ pub fn refresh(
             }
             waiting_on = readiness.waiting_on;
         }
-        out.push(StatusEntry { item, waiting_on });
+        let waiting_gate = waiting_gate(conn, &item);
+        out.push(StatusEntry {
+            item,
+            waiting_on,
+            waiting_gate,
+        });
     }
     Ok(out)
 }

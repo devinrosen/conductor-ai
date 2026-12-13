@@ -543,6 +543,28 @@ mod tests {
         assert_eq!(fx.claims(), 1);
     }
 
+    /// verify-and-merge's gate before the merge (#3778), with the human gates on (the default).
+    #[test]
+    fn a_human_review_gate_of_a_merge_run_is_announced_once() {
+        let fx = Fixture::new();
+        insert_test_wf_run(&fx.tui, "merge", "verify-and-merge", "waiting", None);
+        let gate = fx.add_gate("merge", "human_review", GateType::HumanReview);
+        let cfg = NotificationConfig {
+            enabled: true,
+            workflows: Some(WorkflowNotificationConfig::default()),
+            ..Default::default()
+        };
+        let (mut tui, mut web) = (PendingNotifier::new(), PendingNotifier::new());
+        let gates = fx.view(&[&gate]);
+        let poll = |n: &mut PendingNotifier, conn: &Connection| {
+            n.poll(conn, &cfg, NotifyHooks::none(), Utc::now(), &[], &gates)
+                .gates
+        };
+        assert_eq!(poll(&mut tui, &fx.tui), vec![vec![gate.clone()]]);
+        assert!(poll(&mut tui, &fx.tui).is_empty());
+        assert!(poll(&mut web, &fx.web).is_empty());
+    }
+
     #[test]
     fn a_failed_claim_rolls_back_the_run_and_is_retried() {
         let fx = Fixture::new();

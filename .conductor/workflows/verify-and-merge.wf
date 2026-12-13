@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.7.0
+// Generated from template: verify-and-merge v1.8.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -114,11 +114,38 @@ workflow verify-and-merge {
     }
   }
 
-  if confirm {
+  // One gate before the merge (#3778), when a criterion needs a person, with confirm, or both.
+  // The script combines the two, because conditions have no `or`, and writes the prompt: each
+  // criterion with what to check.
+  script merge-gate {
+    run = ".conductor/scripts/merge-gate.sh"
+    env = { PRIOR_CONTEXTS = "{{prior_contexts}}" CONFIRM = "{{confirm}}" PR_NUMBER = "{{pr_number}}" }
+  }
+
+  if merge-gate.ask_person {
+    // on_reject = continue, so that a rejection can be posted on the PR too: record-rejection
+    // then refuses with the note as the reason, and the run never reaches squash-merge.
     gate human_review {
-      prompt     = "verify-and-merge posted its verification report on the PR (see the post-verification step). The Summary may have been refreshed from the final diff. Approve to squash-merge, or reject to leave the PR open."
+      prompt     = "{{merge_gate_prompt}}"
       timeout    = "72h"
       on_timeout = fail
+      on_reject  = continue
+    }
+
+    if human_review.rejected {
+      script record-rejection {
+        run = ".conductor/scripts/record-gate-answer.sh"
+        as  = "reviewer"
+        env = { DECISION = "rejected" NOTE = "{{human_review.feedback}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+      }
+    }
+
+    unless human_review.rejected {
+      script record-approval {
+        run = ".conductor/scripts/record-gate-answer.sh"
+        as  = "reviewer"
+        env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+      }
     }
   }
 
