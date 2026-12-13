@@ -196,7 +196,7 @@ Spike A measured launch at **0.6 s to the prompt** for a fresh session and **1.7
 - **#3153:** the `feedback.requested` payload doesn't name the worktree, and its `run_id` field holds the request id.
 - **#3162:** Web Push never fires for gates, and fires for feedback only through the web's own route. Database-written requests never reach the event bus.
 
-**Permission prompts** use the existing `feedback.requested` kind, so they reach notification hooks and Web Push as headless feedback requests do, once those fixes land.
+**Permission prompts** use the existing `feedback.requested` kind, so they reach notification hooks as headless feedback requests do, once those fixes land. (Web Push, mentioned in this section, was removed in #3805.)
 
 **`session.idle`** is a new event kind for "the turn ended, it's your move" (#3159):
 - **When it fires:** after `delay_secs` of continuous idle. That's `[notifications.session_idle] delay_secs`, default 30 s; `0` fires immediately.
@@ -205,7 +205,7 @@ Spike A measured launch at **0.6 s to the prompt** for a fresh session and **1.7
 - **Background tasks:** it still fires when they're running, and carries their count.
 - **Who fires it:** the pollers, not the hook, with the same gate fix as #3152.
 - **Payload:** the worktree, branch, `session_id`, a prompt preview and a last-message preview.
-- **Web Push:** opt-in with `web_push = true`. By default Web Push sends only `feedback.requested` and gate-waiting. Hooks choose events with their own `on` filter, and there is no other toggle.
+- **No other toggle:** the `web_push` option went with Web Push in #3805. Hooks choose events with their own `on` filter.
 
 **`agent_run.completed` is suppressed for interactive runs.** Every `SessionEnd` would otherwise fire "Agent completed" for a session the developer just closed. **`agent_run.failed` still fires**, which for interactive runs means the session crashed and was reaped. The pollers' `detect_agent_terminal_transitions` callers skip `completed` transitions when `runtime = 'interactive'`.
 

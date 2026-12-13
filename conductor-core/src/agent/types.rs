@@ -414,18 +414,6 @@ pub struct TicketAgentTotals {
     pub total_cache_creation_tokens: i64,
 }
 
-/// Aggregated stats for a run tree (parent + all descendants).
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RunTreeTotals {
-    pub total_runs: i64,
-    pub total_cost: f64,
-    pub total_turns: i64,
-    pub total_duration_ms: i64,
-    pub total_input_tokens: i64,
-    pub total_output_tokens: i64,
-}
-
 /// A single phase in the cost breakdown (initial run, review fix #N, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostPhase {

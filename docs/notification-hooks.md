@@ -53,7 +53,7 @@ flowchart TD
     end
 ```
 
-The `EVENTS` registry in `conductor-core/src/notify/catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. The hook × event matrix UI uses the non-threshold events; `workflow_run.cost_spike`, `workflow_run.duration_spike`, and `gate.pending_too_long` require threshold filter fields and are excluded from it.
+The `EVENTS` registry in `conductor-core/src/notify/catalog.rs` is the single list of events a hook can match, with each event's fields; `conductor notify events` prints it and the field tables below are generated from it. Drift tests build every event through the real producers and fail when a kind or field is missing from the registry. `workflow_run.cost_spike`, `workflow_run.duration_spike` and `gate.pending_too_long` need a threshold field on the hook.
 
 A run that stopped on purpose fires `workflow_run.stopped`, not `workflow_run.failed`. That is a run with status `stopped` (#3747): a script that exited non-zero with a final `FLOW_STOP: <reason>` stderr line, a workflow's `stop "reason"` statement, or a `call workflow` child that stopped; the reason is the run's error. A `failed` run that stopped the older way still maps to it too (#3611): a script of a pipeline base older than 0.28.0 that wrote a final `conductor-stop: <reason>` line, or a gate a person rejected. It is gated by the same failure setting, but a hook that lists only `workflow_run.failed` doesn't see it; list `workflow_run.stopped` too, or use `workflow_run.*`.
 
@@ -100,7 +100,6 @@ graph LR
 
     TUI --> FWTC
     TUI --> FWTR
-    WEB --> FWTC
     WEB --> FWTR
     CLI -->|"worktree create"| FWTC
     CLI -->|"worktree delete / cleanup / purge"| FWTR
@@ -270,7 +269,7 @@ erDiagram
 
 1. `notification_log` — written via `INSERT OR IGNORE` inside `SqliteDedupStore::try_claim`. Composite PK `(entity_id, event_type)` is the cross-process lock. If a row already exists for `(run_id, "workflow_run.completed")`, the second caller's insert returns 0 rows and `fire_with_dedup` skips hook execution entirely.
 2. `gate.waiting` claims `(step_id, "gate_waiting")` for every gate, whether it is announced alone or in a group. A poller claims all the new gates of a run in one transaction, commits, then fires one alert for the gates it won: the single form for one, the grouped form for more. A gate already announced is left out of a later group, so the TUI and conductor-web can see a run's gates at different moments without announcing one twice. `feedback.requested` claims `(request_id, "feedback_requested")`. If a claim fails, nothing fires for that item and the next poll retries it.
-3. Web Push and SSE claim their own `web_event.*` event types, so hooks and browser notifications never suppress each other.
+3. conductor-web's live events (SSE) claim their own `web_event.*` event types, so hooks and live events never suppress each other.
 
 **Indexes** (migration `046_notifications.sql`):
 - `idx_notification_log` on `notification_log(entity_id, event_type)` — dedup lookup
@@ -616,10 +615,7 @@ Firing rules:
 ```toml
 [notifications.session_idle]
 delay_secs = 30     # default; 0 fires immediately
-web_push = false    # default; true also sends a Web Push
 ```
-
-Web Push sends `feedback.requested` and gate-waiting by default but not `session.idle`; set `web_push = true` to opt in. Hooks are unaffected by `web_push`.
 
 `agent_run.completed` no longer fires for interactive sessions (closing one is not news); `agent_run.failed` still does.
 

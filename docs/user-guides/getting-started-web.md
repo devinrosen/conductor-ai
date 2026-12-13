@@ -19,6 +19,39 @@ conductor-web
 
 The server starts at **http://localhost:3000**. Check it with `curl http://localhost:3000/health`. The API reference is at http://localhost:3000/api/docs, and the OpenAPI document at `/api/openapi.json`.
 
+## Routes
+
+The server has only the routes the iPhone app calls, plus `/health` and the API reference:
+
+| Method | Path |
+|---|---|
+| GET | `/api/events` (live events, as server-sent events) |
+| GET | `/api/repos` |
+| GET | `/api/repos/{id}/worktrees` |
+| GET | `/api/worktrees/{id}` |
+| POST | `/api/repos/{id}/sessions` (same machine only) |
+| GET | `/api/sessions/{handle}` (same machine only) |
+| GET | `/api/workflows/runs` |
+| GET | `/api/workflows/runs/{id}` |
+| GET | `/api/workflows/runs/{id}/steps` |
+| GET | `/api/workflows/runs/{id}/steps/{step_name}/log` |
+| POST | `/api/workflows/runs/{id}/cancel` |
+| POST | `/api/workflows/runs/{id}/resume` |
+| GET | `/api/workflows/runs/{id}/gate/plan` |
+| POST | `/api/workflows/runs/{id}/gate/approve` |
+| POST | `/api/workflows/runs/{id}/gate/reject` |
+| GET | `/api/agent/runs` |
+| GET | `/api/agent/runs/{id}` |
+| GET | `/api/agent/runs/{id}/feedback` |
+| POST | `/api/worktrees/{id}/agent/feedback/{feedback_id}/respond` |
+
+For anything else, such as registering repos, creating worktrees, syncing tickets or starting runs, use the CLI, the TUI or the MCP server.
+
+## Upgrading to 0.30.0
+
+- **Install iPhone app 1.1.0 or later first.** Older builds call routes that conductor 0.30.0 removed.
+- **Browser push is gone.** A `[web.push]` section in `~/.conductor/config.toml` is ignored; you can delete it. For alerts, use [notification hooks](../notification-hooks.md).
+
 ## Custom Bind Address
 
 By default, the server binds to `127.0.0.1:3000` (localhost only). You can override the host and port with environment variables:

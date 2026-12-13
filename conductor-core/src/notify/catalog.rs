@@ -1,7 +1,7 @@
 //! The registry of every event a `[[notify.hooks]]` entry can match.
 //!
 //! One table ([`EVENTS`]) feeds `conductor notify events`, the generated block in
-//! `docs/notification-hooks.md`, the web hook × event matrix, the synthetic test events and
+//! `docs/notification-hooks.md`, the synthetic test events and
 //! the config-load warning for an `on` arm that matches nothing. Drift tests in
 //! `notify/tests.rs` build every event through the real producers and compare the kind and
 //! field keys with this table, so a new event or field can't ship unlisted.
@@ -39,11 +39,9 @@ pub struct EventField {
 #[derive(Debug, Clone, Copy)]
 pub struct EventSpec {
     pub name: &'static str,
-    /// Short label for the web hook × event matrix.
-    pub label: &'static str,
     /// One line: what fires it.
     pub description: &'static str,
-    /// A `workflow_run.*` event (the web matrix offers the `:root` modifier for these).
+    /// A `workflow_run.*` event.
     pub is_workflow: bool,
     pub fields: &'static [EventField],
 }
@@ -55,8 +53,7 @@ impl EventSpec {
     }
 
     /// True when a hook needs a threshold for this event (`threshold_multiple` or
-    /// `gate_pending_ms`), so the web matrix leaves it out. Derived from
-    /// [`Self::threshold_setting`] so the two can't disagree.
+    /// `gate_pending_ms`). Derived from [`Self::threshold_setting`] so the two can't disagree.
     pub fn needs_threshold(&self) -> bool {
         self.threshold_setting().is_some()
     }
@@ -369,21 +366,18 @@ const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
 pub const EVENTS: &[EventSpec] = &[
     EventSpec {
         name: WORKFLOW_RUN_COMPLETED,
-        label: "Workflow completed",
         description: "A workflow run finished successfully",
         is_workflow: true,
         fields: WORKFLOW_COMPLETED_FIELDS,
     },
     EventSpec {
         name: WORKFLOW_RUN_FAILED,
-        label: "Workflow failed",
         description: "A workflow run failed",
         is_workflow: true,
         fields: WORKFLOW_FAILED_FIELDS,
     },
     EventSpec {
         name: WORKFLOW_RUN_STOPPED,
-        label: "Workflow stopped",
         description:
             "A workflow run stopped on purpose (a script's FLOW_STOP: refusal, a stop statement, a stopped child or a rejected gate), with its reason",
         is_workflow: true,
@@ -391,35 +385,30 @@ pub const EVENTS: &[EventSpec] = &[
     },
     EventSpec {
         name: WORKFLOW_RUN_REAPED,
-        label: "Dead workflow detected",
         description: "A stuck workflow run was reaped and could not be auto-resumed",
         is_workflow: true,
         fields: REAPED_FIELDS,
     },
     EventSpec {
         name: WORKFLOW_RUN_ORPHAN_RESUMED,
-        label: "Orphaned workflows resumed",
         description: "Orphaned or stuck workflow runs were automatically resumed on startup",
         is_workflow: true,
         fields: ORPHAN_RESUMED_FIELDS,
     },
     EventSpec {
         name: WORKFLOW_RUN_COST_SPIKE,
-        label: "Workflow cost spike",
         description: "A completed workflow run cost a multiple of its baseline",
         is_workflow: true,
         fields: COST_SPIKE_FIELDS,
     },
     EventSpec {
         name: WORKFLOW_RUN_DURATION_SPIKE,
-        label: "Workflow duration spike",
         description: "A completed workflow run took a multiple of its baseline duration",
         is_workflow: true,
         fields: DURATION_SPIKE_FIELDS,
     },
     EventSpec {
         name: AGENT_RUN_COMPLETED,
-        label: "Agent completed",
         description:
             "A standalone agent run finished successfully (not fired for interactive sessions)",
         is_workflow: false,
@@ -427,63 +416,54 @@ pub const EVENTS: &[EventSpec] = &[
     },
     EventSpec {
         name: AGENT_RUN_FAILED,
-        label: "Agent failed",
         description: "A standalone agent run failed",
         is_workflow: false,
         fields: AGENT_FAILED_FIELDS,
     },
     EventSpec {
         name: GATE_WAITING,
-        label: "Gate waiting",
         description: "A workflow gate is waiting for a person (approval, review, CI)",
         is_workflow: false,
         fields: GATE_WAITING_FIELDS,
     },
     EventSpec {
         name: GATE_PENDING_TOO_LONG,
-        label: "Gate pending too long",
         description: "A gate has been waiting longer than `gate_pending_ms` (default 30 minutes)",
         is_workflow: false,
         fields: GATE_PENDING_FIELDS,
     },
     EventSpec {
         name: FEEDBACK_REQUESTED,
-        label: "Feedback requested",
         description: "An agent asked for feedback and is blocked on the answer",
         is_workflow: false,
         fields: FEEDBACK_FIELDS,
     },
     EventSpec {
         name: SESSION_IDLE,
-        label: "Session idle",
         description: "An interactive session finished a turn and has stayed idle for `delay_secs`",
         is_workflow: false,
         fields: SESSION_IDLE_FIELDS,
     },
     EventSpec {
         name: WORKTREE_CREATED,
-        label: "Worktree created",
         description: "A worktree checkout was created (not fired when an existing checkout is adopted)",
         is_workflow: false,
         fields: WORKTREE_CREATED_FIELDS,
     },
     EventSpec {
         name: WORKTREE_REMOVED,
-        label: "Worktree removed",
         description: "A worktree's folder and branch were removed (delete, cleanup, ticket sync or purge); fires once per worktree",
         is_workflow: false,
         fields: WORKTREE_REMOVED_FIELDS,
     },
     EventSpec {
         name: QUEUE_ITEM_PARKED,
-        label: "Queue item parked",
         description: "The milestone queue parked an item for a person: its ticket run failed, its review was a COMMENT, or `verify-and-merge` refused to merge its PR",
         is_workflow: false,
         fields: QUEUE_ITEM_PARKED_FIELDS,
     },
     EventSpec {
         name: QUEUE_EMPTY,
-        label: "Queue empty",
         description: "The milestone queue has nothing left to run: every item merged, parked or cancelled",
         is_workflow: false,
         fields: QUEUE_EMPTY_FIELDS,
@@ -493,11 +473,6 @@ pub const EVENTS: &[EventSpec] = &[
 /// Look up an event by exact name.
 pub fn event_spec(name: &str) -> Option<&'static EventSpec> {
     EVENTS.iter().find(|e| e.name == name)
-}
-
-/// The events the web hook × event matrix offers: every one without a threshold.
-pub fn matrix_events() -> impl Iterator<Item = &'static EventSpec> {
-    EVENTS.iter().filter(|e| !e.needs_threshold())
 }
 
 /// Comma-separated list of every event name, for error and warning messages.
@@ -684,14 +659,6 @@ mod tests {
     #[test]
     fn stale_is_not_an_event() {
         assert!(event_spec("workflow_run.stale").is_none());
-    }
-
-    #[test]
-    fn matrix_events_exclude_threshold_events() {
-        let names: Vec<_> = matrix_events().map(|e| e.name).collect();
-        assert!(names.contains(&GATE_WAITING));
-        assert!(!names.contains(&WORKFLOW_RUN_COST_SPIKE));
-        assert!(!names.contains(&GATE_PENDING_TOO_LONG));
     }
 
     #[test]

@@ -108,17 +108,11 @@ pub enum ConductorError {
     #[error("workflow run not found: {id}")]
     WorkflowRunNotFound { id: String },
 
-    #[error("workflow step not found: {id}")]
-    WorkflowStepNotFound { id: String },
-
     #[error("gate plan unavailable: {reason}")]
     GatePlanUnavailable { reason: String },
 
     #[error("plan_path is outside the run's worktree and git dir: {path}")]
     PathNotAllowed { path: String },
-
-    #[error("workflow step {step_id} does not belong to run {run_id}")]
-    WorkflowStepNotInRun { step_id: String, run_id: String },
 
     #[error("agent config error: {0}")]
     AgentConfig(String),
@@ -168,7 +162,8 @@ impl ConductorError {
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
     ///
-    /// Codes 53 and 55-58 belonged to errors that were removed (#3795). Don't reuse them.
+    /// Codes 53 and 55-58 (#3795) and 63-64 (#3805) belonged to errors that were removed.
+    /// Don't reuse them.
     ///
     /// Part of: semantic-exit-code-convention@1.0.0
     pub fn exit_code(&self) -> i32 {
@@ -198,8 +193,6 @@ impl ConductorError {
             Self::WorkflowLeaseLost => 68,
             Self::WorkflowRunAlreadyActive { .. } => 61,
             Self::WorkflowRunNotFound { .. } => 62,
-            Self::WorkflowStepNotFound { .. } => 63,
-            Self::WorkflowStepNotInRun { .. } => 64,
             Self::PathNotAllowed { .. } => 66,
             Self::GatePlanUnavailable { .. } => 67,
             Self::UnknownSourceType(_) => 43,
@@ -273,7 +266,7 @@ mod tests {
         for variant in all_variants() {
             let code = variant.exit_code();
             assert!(
-                !matches!(code, 53 | 55..=58),
+                !matches!(code, 53 | 55..=58 | 63..=64),
                 "{variant:?} reuses retired exit code {code}"
             );
         }

@@ -66,22 +66,13 @@ pub fn resumable_session_id(conn: &Connection, session_id: Option<&str>) -> Resu
 
 /// The one rule for whether a headless run may resume its own session, given whether a human
 /// has taken it over: `None` for an interactive run, a taken-over run, or a missing/empty
-/// session id. [`resumable_session_for_run`] feeds it from the database; the TUI feeds it from
-/// its poller-loaded takeover links so the render thread never queries.
+/// session id. The TUI feeds it from its poller-loaded takeover links so the render thread
+/// never queries.
 pub fn headless_resumable_session_id(run: &AgentRun, taken_over: bool) -> Option<String> {
     if run.is_interactive() || taken_over {
         return None;
     }
     run.session_id.clone().filter(|s| !s.is_empty())
-}
-
-/// [`headless_resumable_session_id`] for `run`, with ownership read from the database.
-pub fn resumable_session_for_run(conn: &Connection, run: &AgentRun) -> Result<Option<String>> {
-    let taken_over = match run.session_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(id) if !run.is_interactive() => session_owner(conn, id)?.is_some(),
-        _ => false,
-    };
-    Ok(headless_resumable_session_id(run, taken_over))
 }
 
 // ---------------------------------------------------------------------------
@@ -948,27 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn resumable_session_for_run_applies_the_shared_rule() {
-        let (conn, _config) = setup();
-        add_headless(&conn, "h1", "completed", Some("sess-1"));
-        add_headless(&conn, "h2", "completed", None);
-        let mgr = AgentManager::new(&conn);
-        let h1 = mgr.get_run("h1").unwrap().unwrap();
-        let h2 = mgr.get_run("h2").unwrap().unwrap();
-        assert_eq!(
-            resumable_session_for_run(&conn, &h1).unwrap().as_deref(),
-            Some("sess-1")
-        );
-        assert_eq!(resumable_session_for_run(&conn, &h2).unwrap(), None);
-        assert_eq!(headless_resumable_session_id(&h1, true), None);
-
-        let tmux = FakeTmux::new();
-        take(&conn, &Config::default(), &req("h1"), &tmux, false).unwrap();
-        assert_eq!(resumable_session_for_run(&conn, &h1).unwrap(), None);
-    }
-
-    #[test]
-    fn resumable_session_for_run_guards_interactive_and_empty_ids() {
+    fn headless_resumable_session_id_guards_taken_over_interactive_and_empty_ids() {
         let (conn, _config) = setup();
         add_headless(&conn, "h1", "completed", Some("sess-1"));
         add_headless(&conn, "h2", "completed", Some(""));
@@ -983,12 +954,13 @@ mod tests {
         let h2 = mgr.get_run("h2").unwrap().unwrap();
         let h3 = mgr.get_run("h3").unwrap().unwrap();
         assert!(h3.is_interactive());
-        // Unowned headless session resumes; empty id and interactive runs never do.
+        // An unowned headless session resumes; taken-over, empty-id and interactive runs never do.
         assert_eq!(
-            resumable_session_for_run(&conn, &h1).unwrap().as_deref(),
+            headless_resumable_session_id(&h1, false).as_deref(),
             Some("sess-1")
         );
-        assert_eq!(resumable_session_for_run(&conn, &h2).unwrap(), None);
-        assert_eq!(resumable_session_for_run(&conn, &h3).unwrap(), None);
+        assert_eq!(headless_resumable_session_id(&h1, true), None);
+        assert_eq!(headless_resumable_session_id(&h2, false), None);
+        assert_eq!(headless_resumable_session_id(&h3, false), None);
     }
 }

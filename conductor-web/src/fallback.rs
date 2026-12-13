@@ -1,14 +1,20 @@
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
 use crate::error::ApiError;
+use crate::openapi::ApiDoc;
 use crate::routes::api_router;
 use crate::state::AppState;
 
-/// The API routes plus the 404 fallback, shared by the server and its tests.
+/// The API routes, the OpenAPI document with its Swagger page, and the 404 fallback, shared by
+/// the server and its tests.
 pub fn app_router() -> Router<AppState> {
-    api_router().fallback(not_found)
+    api_router()
+        .merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", ApiDoc::openapi()))
+        .fallback(not_found)
 }
 
 /// True for `/api` and anything under `/api/`, but not `/apiary` or `/api-docs`.

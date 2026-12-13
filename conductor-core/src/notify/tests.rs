@@ -3,9 +3,7 @@ use std::sync::Arc;
 use runkon_notify::DedupStore;
 
 use super::*;
-use crate::config::{
-    hooks_as_runkon, HookConfig, NotificationConfig, SlackConfig, WorkflowNotificationConfig,
-};
+use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig, WorkflowNotificationConfig};
 use crate::notify::dedup::SqliteDedupStore;
 use crate::notify::event::{build_synthetic_event, build_synthetic_for_pattern};
 use crate::workflow::GateType;
@@ -21,7 +19,6 @@ fn config(enabled: bool, on_success: bool, on_failure: bool) -> NotificationConf
             on_gate_pr_review: true,
             on_stale: true,
         }),
-        slack: SlackConfig::default(),
         web_url: None,
         session_idle: Default::default(),
     }

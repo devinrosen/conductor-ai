@@ -33,15 +33,6 @@ impl KnownModel {
             ModelTier::Powerful => "★★★",
         }
     }
-
-    /// Returns the tier label (e.g. "Fast", "Balanced", "Powerful").
-    pub fn tier_label(&self) -> &'static str {
-        match self.tier {
-            ModelTier::Fast => "Fast",
-            ModelTier::Balanced => "Balanced",
-            ModelTier::Powerful => "Powerful",
-        }
-    }
 }
 
 /// Curated list of known Claude models, ordered by tier (powerful → fast).
@@ -263,12 +254,5 @@ mod tests {
         assert_eq!(KNOWN_MODELS[0].tier_stars(), "★★★");
         assert_eq!(KNOWN_MODELS[1].tier_stars(), "★★");
         assert_eq!(KNOWN_MODELS[2].tier_stars(), "★");
-    }
-
-    #[test]
-    fn test_tier_labels() {
-        assert_eq!(KNOWN_MODELS[0].tier_label(), "Powerful");
-        assert_eq!(KNOWN_MODELS[1].tier_label(), "Balanced");
-        assert_eq!(KNOWN_MODELS[2].tier_label(), "Fast");
     }
 }

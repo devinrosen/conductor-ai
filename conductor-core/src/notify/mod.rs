@@ -17,7 +17,7 @@ pub mod transitions;
 pub mod worktree;
 
 pub use anomalies::*;
-pub use catalog::{event_spec, matrix_events, EventField, EventSpec, EVENTS};
+pub use catalog::{event_spec, EventField, EventSpec, EVENTS};
 pub use dedup::{try_claim_notification, SqliteDedupStore};
 pub use event::{build_synthetic_event, build_synthetic_for_pattern};
 pub use gates::*;
@@ -31,7 +31,7 @@ pub use transitions::*;
 pub use worktree::*;
 
 /// Items older than this when first seen are not announced, so a first start doesn't burst
-/// for months-old ones. Applies to feedback requests, idle sessions and Web Push for gates.
+/// for months-old ones. Applies to feedback requests, idle sessions and the live events for gates.
 /// `gate.waiting` hooks have no cutoff: a gate that still waits is announced at any age.
 pub const NOTIFY_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
