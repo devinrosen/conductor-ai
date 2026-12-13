@@ -38,24 +38,11 @@ exclude = [
   "agents/review-doc-accuracy.md",
   # Test those two detect scripts.
   "tests/test-detect-conductor-scripts.sh",
-  # Hardcode cargo or conductor-web.
-  "scripts/build-web.sh",
-  "scripts/capture-screenshots.sh",
+  # Runs cargo audit (Rust only).
   "scripts/cargo-audit.sh",
-  # Workflows that run those scripts, with the agents only they use: security-audit runs
-  # cargo audit and files RUSTSEC advisories (Rust only); mobile-ux-audit builds and
-  # screenshots conductor-web.
+  # The workflow that runs it and files RUSTSEC advisories, with the agent only it uses.
   "workflows/security-audit.wf",
   "agents/file-vulnerability-issues.md",
-  "workflows/mobile-ux-audit.wf",
-  "agents/analyze-mobile-ux.md",
-  "agents/file-ux-issues.md",
-  # evaluate-desktop-ux: its agents evaluate conductor's own Tauri desktop app and theme.
-  "workflows/evaluate-desktop-ux.wf",
-  "agents/eval-ux-layout.md",
-  "agents/eval-ux-visual.md",
-  "agents/eval-ux-interaction.md",
-  "agents/eval-ux-synthesizer.md",
   # Test conductor-ai's own release scripts (scripts/release/*) and the packaging of the base.
   "tests/test-release-bump.sh",
   "tests/test-release-finish.sh",

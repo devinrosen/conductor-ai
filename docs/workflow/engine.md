@@ -1476,12 +1476,6 @@ Workflows tab with list view and step detail pane. Shows per-step status,
 iteration count, markers, retry count, cost, and turns. Gates show inline
 approve/reject/feedback actions.
 
-### Web UI
-
-`/workflows` list page and `/workflows/<name>` detail page with step
-visualization (parallel branches, loop indicators, gate nodes). Pending gates
-show an inline approval form.
-
 ---
 
 ## AST representation

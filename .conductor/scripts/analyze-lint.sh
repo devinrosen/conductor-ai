@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Lint checks for a changed workspace: clippy (per changed crate, or the whole workspace
 # when no crate changed), fmt, and `workflow validate` of each changed .wf file. The
-# crates, the conductor command and the pre-build (conductor-ai's frontend build) come
+# crates, the conductor command and any pre-build (a frontend build, say) come
 # from .conductor/verify.toml (lib-verify-config.sh, #3569); a config error emits
 # has_lint_errors. A changed file under a [path_crates] path adds the crates it lists to
 # the per-crate clippy runs (#3607).
@@ -82,8 +82,8 @@ if vc_command_mode; then
     CHECK_DISPLAY="$cmd" run_check "$name" bash -c "$cmd" < /dev/null
   done < <(vc_cmd_checks lint)
 else
-  # Run the configured pre-build if its output is missing (conductor-web needs the
-  # frontend built to compile).
+  # Run the configured pre-build if its output is missing (a crate may need
+  # generated files to compile).
   vc_run_prebuild
 
   # Detect which workspace crates have changed files (against DIFF_TARGET above).

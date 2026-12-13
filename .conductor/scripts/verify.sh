@@ -29,7 +29,7 @@
 # <templates>/*.wft template also runs the dry-run smokes CLAUDE.md
 # requires, through smoke-workflows.sh (#3453): `conductor workflow validate --dry-run`
 # of each changed workflow and of each workflow that calls one, directly or through others. Anything else (.md,
-# frontend files) that no [path_crates] key maps skips the checks.
+# other non-Rust files) that no [path_crates] key maps skips the checks.
 #
 # Command mode (#3625): when verify.toml has a [commands] table, no cargo runs and the
 # repo needs no Cargo.toml. A changed file outside .conductor/ that isn't Markdown runs

@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use conductor_web::config::WebConfig;
 use conductor_web::events::EventBus;
-use conductor_web::routes::api_router;
+use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
 
 /// Spawn a test server on a random port and return the base URL.
@@ -36,9 +36,7 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
         opened_sessions: Default::default(),
     };
 
-    let app = api_router()
-        .fallback(conductor_web::assets::static_handler)
-        .with_state(state);
+    let app = app_router().with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -198,6 +196,15 @@ async fn test_unknown_api_route_returns_json_404() {
     assert!(ct.starts_with("application/json"), "content-type: {ct}");
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"], "no such API route: GET /api/notifications");
+}
+
+#[tokio::test]
+async fn test_root_returns_plain_404() {
+    let base = spawn_test_server().await;
+
+    let resp = reqwest::get(format!("{base}/")).await.unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_eq!(resp.text().await.unwrap(), "");
 }
 
 #[tokio::test]

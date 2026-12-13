@@ -1,7 +1,7 @@
 %% Generated 2026-03-15 — API surface and endpoint dependency graph for conductor-web
 graph LR
-    subgraph Client["Web Client (React)"]
-        FE["Frontend\nVite + Tailwind"]
+    subgraph Client["API Client"]
+        APP["iPhone app"]
     end
 
     subgraph API["conductor-web API (axum)"]
@@ -80,8 +80,8 @@ graph LR
         CFG["Config"]
     end
 
-    FE -->|"HTTP REST"| RepoAPI & WorktreeAPI & TicketAPI & AgentAPI & WorkflowAPI & ConfigAPI
-    FE -->|"SSE stream"| E1
+    APP -->|"HTTP REST"| RepoAPI & WorktreeAPI & TicketAPI & AgentAPI & WorkflowAPI & ConfigAPI
+    APP -->|"SSE stream"| E1
 
     RepoAPI --> RM
     WorktreeAPI --> WM
@@ -89,4 +89,4 @@ graph LR
     AgentAPI --> AM
     WorkflowAPI --> WFM
     ConfigAPI --> CFG
-    E1 -->|"EventBus broadcast"| FE
+    E1 -->|"EventBus broadcast"| APP

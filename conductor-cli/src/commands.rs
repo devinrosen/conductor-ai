@@ -194,7 +194,7 @@ pub enum DevCommands {
         /// Reinstall even when workflow runs are active
         #[arg(long)]
         force: bool,
-        /// Also build the frontend and install conductor-web
+        /// Also install conductor-web
         #[arg(long)]
         web: bool,
         /// Path to the conductor-ai checkout (default: git toplevel of the cwd)

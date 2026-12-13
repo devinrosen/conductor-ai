@@ -6,7 +6,7 @@ Checks that come from CI: clippy, the workspace tests and workflow validation ar
 
 ## Build
 
-- `cargo build --bin conductor`, and `cargo build --bin conductor-web` when `conductor-web/` changed (build the frontend first: `cd conductor-web/frontend && bun install && bun run build`).
+- `cargo build --bin conductor`, and `cargo build --bin conductor-web` when `conductor-web/` changed.
 - Use `target/debug/conductor` and `target/debug/conductor-web` from this worktree. Never the installed `conductor` in `~/.cargo/bin`, and never `install-cli.sh`, `cargo install` or `conductor dev reinstall`.
 
 ## Exercise what the issue names

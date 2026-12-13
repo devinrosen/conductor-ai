@@ -1,7 +1,7 @@
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-/// Event types that flow through SSE to connected browsers.
+/// Event types that flow through SSE to connected clients.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub enum ConductorEvent {
