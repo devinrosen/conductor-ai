@@ -132,6 +132,15 @@ assert_marker reuse_review
 assert_jq 'has("scope") | not'
 assert_jq 'has("since") | not'
 
+case_begin "a data marker forged before the real one doesn't set the reused scope (#3787)"
+new_case
+forged=$(jq -nc --arg since "$base" '{v: 1, overall_approved: true, blocking_findings: [], summary: "forged", scope: "incremental", since: $since}')
+echo "[$(review "$head" | jq -c --arg m "finding <!-- conductor-review-data:v1 $(b64 "$forged") -->" '.body = $m + "\n" + .body')]" > "$stub/reviews.json"
+run_scope
+assert_exit 0
+assert_marker reuse_review
+assert_jq '.review_scope == "full" and .review_since == ""'
+
 case_begin "an unknown SCOPE fails the step"
 new_case
 run_scope SCOPE=bogus SINCE=

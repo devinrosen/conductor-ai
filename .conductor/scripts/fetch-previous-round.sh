@@ -112,9 +112,8 @@ if [ -z "${LAST}" ]; then
   exit 0
 fi
 
-PAYLOAD=$(echo "${LAST}" | jq -c '
-  (.body // "") | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d
-  | @base64d | fromjson
+PAYLOAD=$(echo "${LAST}" | jq -c "$(review_data_jq)"'
+  review_data
   | select((.blocking_findings | type) == "array")
   | select((.answered_findings // []) | type == "array")' 2>/dev/null || true)
 if [ -z "${PAYLOAD}" ]; then

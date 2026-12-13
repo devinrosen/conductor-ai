@@ -491,6 +491,10 @@ With `delivery = "comment"`:
   `<!-- conductor-review-commit: SHA -->` marker every review body now carries. An app's login
   is returned with its `[bot]` suffix, which GraphQL leaves out, so `TRUSTED_REVIEW_BOTS` takes
   the same names with either delivery (#3779);
+- the scripts that read the data payload get it through `lib-review-delivery.sh` too
+  (`review_data_jq`, `review_payload_jq`). Like the commit marker, it is read from the last match
+  in the body, where `submit-review.sh` puts the real one (#3787). A repo that overrides this
+  library must take these functions into its copy;
 - `fetch-pr-replies.sh` leaves out the review comments themselves, not every comment by the
   reviewer's login, since that login is usually the person whose replies the step collects.
 
@@ -644,7 +648,8 @@ the findings. The hook gets these env vars:
 | `DELIVERY` | `review` or `comment` |
 | `REVIEW_DATA_FILE` | a file holding the final aggregate JSON (blocking, answered, decided and off-diff findings) |
 
-`<!--` in its output is defused, so a hook can't plant a conductor marker. Output past 20000
+`<!--` is defused to `&lt;!--` in the whole visible body, the hook's output included, so neither a
+hook nor text from an agent or a PR reply can plant a conductor marker (#3787). Output past 20000
 characters is cut. A non-zero exit is a warning on stderr: the review goes out without the
 hook's sections. For example, the base-merge section aperture-live-ios writes from its
 `hook-before-review` result:

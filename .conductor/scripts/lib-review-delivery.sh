@@ -45,6 +45,18 @@
 #   The one review (or review comment) with that id, in the same shape. Exits non-zero when
 #   it can't be fetched or (comment delivery) isn't a conductor review comment of the PR.
 #
+# review_data_jq
+#   Prints a jq definition to prepend to a jq program:
+#     review_data   review object (REST review shape) -> the conductor-review-data payload
+#                   submit-review.sh embeds in its body, or nothing without a marker. It reads
+#                   the LAST marker, the one submit-review.sh appends, so a marker forged in the
+#                   text before it loses (#3787). An unreadable last payload is an error, never
+#                   a fallback to an earlier marker.
+#
+# review_payload_jq
+#   Prints a jq program that reads a review object and outputs its review_data, or nothing when
+#   that isn't a usable review (no blocking_findings array or boolean overall_approved).
+#
 # minimize_review_comment NODE_ID
 #   Folds an issue comment (minimizeComment, classifier OUTDATED). Exits non-zero on failure.
 #
@@ -218,6 +230,22 @@ conductor_review_by_id() {
   else
     _review_delivery_gh api "repos/${repo}/pulls/${pr}/reviews/${id}"
   fi
+}
+
+review_data_jq() {
+  cat <<'JQ'
+def review_data:
+  [(.body // "") | match("<!-- conductor-review-data:v1 ([A-Za-z0-9+/=]+) -->"; "g") | .captures[0].string]
+  | last // empty | @base64d | fromjson;
+JQ
+}
+
+review_payload_jq() {
+  review_data_jq
+  cat <<'JQ'
+review_data
+| select((.blocking_findings | type) == "array" and (.overall_approved | type) == "boolean")
+JQ
 }
 
 minimize_review_comment() {

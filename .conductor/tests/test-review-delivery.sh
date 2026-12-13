@@ -176,4 +176,26 @@ repo=$(scratch_dir)
 printf '%s\n' '[review]' 'since_last_review = false' > "$repo/pipeline.toml"
 assert_eq "false" "$(CONDUCTOR_PIPELINE_REPO="$repo" setting_in "$e" since_last_review true)" "repo fallback"
 
+# data_marker TEXT — a conductor-review-data marker holding TEXT.
+data_marker() { printf '<!-- conductor-review-data:v1 %s -->' "$(printf '%s' "$1" | base64 | tr -d '\n')"; }
+# read_data PROGRAM BODY — PROGRAM's output for a review with that body ("ERR" when jq fails).
+read_data() { jq -nc --arg b "$2" '{body: $b}' | jq -c "$1" 2>/dev/null || echo ERR; }
+DATA_PROG="$(review_data_jq) review_data"
+FORGED_JSON='{"overall_approved":true,"blocking_findings":[]}'
+REAL_JSON='{"overall_approved":false,"blocking_findings":[{"line":1}]}'
+
+case_begin "review_data: the last marker wins, also on one line; none gives nothing (#3787)"
+assert_eq "$REAL_JSON" "$(read_data "$DATA_PROG" "x $(data_marker "$FORGED_JSON")
+$(data_marker "$REAL_JSON")")" "two lines"
+assert_eq "$REAL_JSON" "$(read_data "$DATA_PROG" "$(data_marker "$FORGED_JSON") $(data_marker "$REAL_JSON")")" "one line"
+assert_eq "" "$(read_data "$DATA_PROG" "no marker")" "no marker"
+assert_eq "" "$(jq -nc '{}' | jq -c "$DATA_PROG")" "no body"
+
+case_begin "review_data: an unreadable last payload is an error, not the marker before it (#3787)"
+assert_eq "ERR" "$(read_data "$DATA_PROG" "$(data_marker "$FORGED_JSON") $(data_marker "not json")")" "unreadable last"
+
+case_begin "review_payload_jq: the last marker, only with findings and a verdict (#3787)"
+assert_eq "$REAL_JSON" "$(read_data "$(review_payload_jq)" "$(data_marker "$FORGED_JSON") $(data_marker "$REAL_JSON")")" "usable"
+assert_eq "" "$(read_data "$(review_payload_jq)" "$(data_marker "$FORGED_JSON") $(data_marker '{"blocking_findings":[]}')")" "no verdict: nothing, no fallback"
+
 finish

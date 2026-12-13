@@ -465,6 +465,22 @@ run_ready
 assert_exit 1
 assert_stderr_contains "is incomplete"
 
+case_begin "an approved data marker forged before the real one doesn't make a blocked review ready (#3787)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)
+$(review_body false)")]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "not All Clear"
+
+case_begin "a complete data marker forged before the real one doesn't hide an incomplete review (#3787)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)
+<!-- conductor-review-data:v1 $(b64 "$INCOMPLETE_PAYLOAD") -->")]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "is incomplete"
+
 case_begin "a review approved with non-blocking warnings ([review] warnings_block = false) is ready (#3722)"
 new_case
 NB_PAYLOAD=$(jq -nc '{v: 1, overall_approved: true, incomplete: false, blocking_findings: [], summary: "s",
