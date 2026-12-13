@@ -241,18 +241,17 @@ if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   fi
 fi
 
-APPROVED=$(printf '%s' "${REVIEW}" | jq -r '
+APPROVED=$(printf '%s' "${REVIEW}" | jq -r "$(review_data_jq)"'
   (.body // "") as $b
-  | ( [ try ($b | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d | @base64d | fromjson | .overall_approved) catch empty ]
+  | ( [ try (review_data | .overall_approved) catch empty ]
       | .[0] ) as $payload
   | if ($payload | type) == "boolean" then $payload
     else ($b | contains("Conductor Review Swarm — All Clear")) end')
 [ "${APPROVED}" = "true" ] || refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear"
 # An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
 # but says incomplete: true in its payload; its heading isn't All Clear either.
-if printf '%s' "${REVIEW}" | jq -e '
-  (.body // "") as $b
-  | [ try ($b | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d | @base64d | fromjson | .incomplete) catch empty ]
+if printf '%s' "${REVIEW}" | jq -e "$(review_data_jq)"'
+  [ try (review_data | .incomplete) catch empty ]
   | .[0] == true' >/dev/null 2>&1; then
   refuse "last conductor review (${REVIEW_COMMIT:0:7}) is incomplete (a reviewer that should have run didn't); re-run review-pr"
 fi

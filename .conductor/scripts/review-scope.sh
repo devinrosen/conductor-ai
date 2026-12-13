@@ -143,10 +143,7 @@ if [ "$(git rev-parse HEAD)" = "$(git rev-parse "${SINCE}")" ]; then
     emit full "" "The last conductor review (${SINCE:0:8}) is not from a trusted author; reviewing the full PR."
     exit 0
   fi
-  PAYLOAD=$(echo "${LATEST}" | jq -c '
-    (.body // "") | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d
-    | @base64d | fromjson
-    | select((.blocking_findings | type) == "array" and (.overall_approved | type) == "boolean")' 2>/dev/null || true)
+  PAYLOAD=$(echo "${LATEST}" | jq -c "$(review_payload_jq)" 2>/dev/null || true)
   if [ -z "${REVIEW_ID}" ] || [ -z "${PAYLOAD}" ]; then
     emit full "" "The last conductor review (${SINCE:0:8}) has no reusable review data; reviewing the full PR."
     exit 0

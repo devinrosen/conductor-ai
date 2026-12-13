@@ -35,7 +35,10 @@
 # Hook: a repo's review-body-sections.sh (found through lib_path; the base ships none) runs
 # with PR_NUMBER, BASE_BRANCH, SCOPE, SINCE, REVIEWED_SHA, OVERALL_APPROVED, DELIVERY and
 # REVIEW_DATA_FILE (the final aggregate JSON). Its stdout goes in the body before the
-# findings, with any "<!--" defused; a failing hook is only a warning.
+# findings; a failing hook is only a warning.
+#
+# Any "<!--" in the visible text (findings, replies, reasons, hook output) is defused to
+# "&lt;!--", so that text can't plant a conductor marker; the real markers come after it (#3787).
 #
 # The review body ends with a hidden payload, <!-- conductor-review-data:v1 BASE64 -->,
 # holding the final verdict, findings and scope. review-scope.sh and reuse-review.sh
@@ -719,8 +722,8 @@ fi
 
 # A repo's own sections (#3665): review-body-sections.sh in the repo's scripts (the base ships
 # none), for what only the repo knows, such as the result of its hook-before-review check.
-# Its stdout goes here, before the findings; "<!--" is defused so it can't plant a conductor
-# marker, and output past HOOK_MAX_CHARS is cut. A failing hook is a warning, never a failure.
+# Its stdout goes here, before the findings; output past HOOK_MAX_CHARS is cut. Like all visible
+# text, it is defused below, before the markers. A failing hook is a warning, never a failure.
 HOOK_MAX_CHARS=20000
 if HOOK_SCRIPT=$(lib_path review-body-sections.sh 2>/dev/null); then # lib_path-optional
   REVIEW_DATA_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_data.XXXXXXXXXX")
@@ -733,7 +736,6 @@ if HOOK_SCRIPT=$(lib_path review-body-sections.sh 2>/dev/null); then # lib_path-
       echo "Warning: review-body-sections.sh printed ${#HOOK_OUT} characters; keeping the first ${HOOK_MAX_CHARS}." >&2
       HOOK_OUT="${HOOK_OUT:0:${HOOK_MAX_CHARS}}"
     fi
-    HOOK_OUT=$(printf '%s' "${HOOK_OUT}" | sed 's/<!--/\&lt;!--/g')
     if [ -n "${HOOK_OUT}" ]; then
       REVIEW_BODY="${REVIEW_BODY}
 
@@ -820,10 +822,6 @@ Not filed as issues (no file location): ${UNFILED_NO_LOCATION}"
 ${WARNINGS_SECTION}"
 fi
 
-REVIEW_BODY="${REVIEW_BODY}
-
-<!-- conductor-review -->"
-
 if [ -n "${FILED_ISSUES}" ]; then
   REVIEW_BODY="${REVIEW_BODY}
 
@@ -844,6 +842,16 @@ if [ -n "${IN_PR_OFF_DIFF}" ]; then
 ### Notes on code this PR added (reported as off-diff, not filed, not blocking)
 ${IN_PR_OFF_DIFF}"
 fi
+
+# All visible text goes above this line; only conductor markers go below it. The text comes from
+# agents, PR replies and the repo's hook, so "<!--" is defused once over the whole body: a marker
+# forged in any of it can't pass for one of the real ones (#3787). LC_ALL=C: BSD sed fails on an
+# invalid byte in a UTF-8 locale.
+REVIEW_BODY=$(printf '%s' "${REVIEW_BODY}" | LC_ALL=C sed 's/<!--/\&lt;!--/g')
+
+REVIEW_BODY="${REVIEW_BODY}
+
+<!-- conductor-review -->"
 
 if [ -n "${REVIEWED_SHA}" ]; then
   REVIEW_BODY="${REVIEW_BODY}
