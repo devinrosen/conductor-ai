@@ -974,7 +974,6 @@ fn transition_run(status: crate::agent::AgentRunStatus, runtime: &str) -> crate:
         cache_read_input_tokens: None,
         cache_creation_input_tokens: None,
         bot_name: None,
-        conversation_id: None,
         subprocess_pid: None,
         subprocess_started_at: None,
         usage_estimated: false,

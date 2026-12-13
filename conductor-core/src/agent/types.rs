@@ -48,7 +48,7 @@ impl Default for PlanStep {
 /// A single agent run as conductor persists it.
 ///
 /// Defined natively here (not re-exported from runkon-runtimes) so that
-/// conductor-domain fields (`worktree_id`, `repo_id`, `conversation_id`,
+/// conductor-domain fields (`worktree_id`, `repo_id`,
 /// `parent_run_id`, `bot_name`, `plan`) and the conductor-only
 /// `WaitingForFeedback` status stay out of the portable crate. The runtime
 /// layer sees a [`runkon_runtimes::RunHandle`] subset; conversion happens at
@@ -77,7 +77,6 @@ pub struct AgentRun {
     pub cache_read_input_tokens: Option<i64>,
     pub cache_creation_input_tokens: Option<i64>,
     pub bot_name: Option<String>,
-    pub conversation_id: Option<String>,
     pub subprocess_pid: Option<i64>,
     /// Start time of the process in `subprocess_pid`, used by the reaper's PID-reuse guard.
     /// `None` for rows written before migration 087 / before this was recorded.
@@ -167,7 +166,7 @@ impl AgentRun {
     /// Project this conductor record into the portable [`runkon_runtimes::RunHandle`]
     /// subset consumed by the runtime layer (`AgentRuntime` / `RunTracker` traits).
     /// Drops conductor-domain fields (`worktree_id`, `repo_id`, `prompt`, `plan`,
-    /// `parent_run_id`, `bot_name`, `conversation_id`) and collapses
+    /// `parent_run_id`, `bot_name`) and collapses
     /// `WaitingForFeedback` to `Running`.
     pub fn to_run_handle(&self) -> runkon_runtimes::RunHandle {
         runkon_runtimes::RunHandle {
@@ -498,7 +497,6 @@ mod tests {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             bot_name: None,
-            conversation_id: None,
             subprocess_pid: None,
             runtime: "claude".into(),
             idle_since: None,
@@ -546,7 +544,6 @@ mod tests {
             cache_read_input_tokens: Some(20),
             cache_creation_input_tokens: Some(10),
             bot_name: Some("conductor-bot".into()),
-            conversation_id: Some("conv-1".into()),
             subprocess_pid: Some(12345),
             runtime: "claude".into(),
             idle_since: None,
