@@ -92,9 +92,8 @@ Every PR to `main` must pass:
 
 ### Releasing
 
-The `release: X.Y.Z` commit bumps the workspace version in `Cargo.toml` (and `Cargo.lock`)
-**and** `version` in `plugin/.claude-plugin/plugin.json`, so the plugin and binary from one
-release agree on the hook contract. A test in `conductor-cli/tests/plugin_tests.rs` fails if they differ.
+See [docs/releasing.md](docs/releasing.md). `scripts/release/bump.sh` makes the `release: X.Y.Z` commit, which
+bumps every version file, `plugin/.claude-plugin/plugin.json` included.
 
 ---
 

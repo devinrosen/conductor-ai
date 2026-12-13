@@ -25,27 +25,92 @@ cargo fmt --all                 # Auto-format
 cargo fmt --all --check         # Check formatting (CI gate)
 ```
 
-## Shared cargo target directory
+## Cargo target directories
 
-All git worktrees share the same `target/` directory (Cargo resolves it relative to the workspace `Cargo.toml`). This has tradeoffs:
+Each worktree has its own `target/` (Cargo's default), so parallel worktrees don't fight over a build lock. The cost is that each one recompiles the same crates, which sccache avoids. A worktree's `target/` is deleted with the worktree.
 
-**Benefits**
-- Incremental compilation is shared — switching between worktrees reuses cached artifacts.
-- Disk usage stays low — no duplicate `target/` per worktree.
+### Sharing compiled crates with sccache (recommended)
 
-**Drawbacks**
-- Concurrent builds across worktrees can race on the same binary. If two worktrees build `conductor` simultaneously, one may read a partially-written binary and fail with `No such file or directory`.
-- This shows up most visibly in workflow runs: a review or lint step that spawns `conductor headless` can fail if another worktree's build is in progress at the same moment. Resuming the failed run after the build finishes resolves it.
-
-**Per-worktree isolation (opt-in)**
-
-If you need fully isolated builds (e.g. long-running parallel CI), set `CARGO_TARGET_DIR` to a worktree-specific path:
+Set up `sccache` once per machine to share compiled artifacts across worktrees, while each keeps its own `target/` for linking:
 
 ```bash
-export CARGO_TARGET_DIR=~/.conductor/workspaces/conductor-ai/<worktree-slug>/target
+brew install sccache
+
+# Make it apply to every cargo invocation, in every shell, without polluting env.
+mkdir -p ~/.cargo
+cat >> ~/.cargo/config.toml <<'EOF'
+[build]
+rustc-wrapper = "sccache"
+incremental = false
+EOF
+
+sccache --show-stats   # after a cargo clean + build, "Cache misses" > 0
 ```
 
-This eliminates races but loses incremental compilation sharing and uses significantly more disk.
+`incremental = false` is required. sccache treats incremental builds as non-cacheable, because the incremental state isn't deterministic, so without it every invocation shows up under `Non-cacheable calls` and nothing is stored. The shared cache more than pays for the lost incremental speedup inside one worktree.
+
+The first worktree pays the full compile cost, and later ones pull unchanged crates from the cache. Each `target/` still grows with its own linker output.
+
+### The scripts' shared target directory
+
+`build.sh`, `restart.sh`, `install-cli.sh`, `install-web.sh` and `trace.sh` share `CARGO_TARGET_DIR=~/.conductor/cargo-target`, unless the variable is already set. Deleting a worktree doesn't clean it. Builds that run these scripts at the same time, from different checkouts, wait for each other's lock and overwrite the same binaries in `debug/`.
+
+Before it builds, `build.sh` (and so `restart.sh`) runs `scripts/prune-cargo-target.sh`:
+
+- **Deletes** `debug/` build units untouched for 14 days, and prints how many it removed and the space freed. A unit is one crate build's `deps`, `build`, `.fingerprint` and `incremental` entries, grouped by cargo's hash.
+- **Never touches** `release/` or the top-level binaries.
+- **Skips** while a cargo build holds `debug/.cargo-lock` (without perl, while any cargo process runs).
+- **Never fails the build** when the prune itself fails.
+
+`CONDUCTOR_CARGO_PRUNE_DAYS=N` sets the age, and `0` turns the prune off. Run it by hand with `--dry-run`, `--days N` or `--target-dir DIR`.
+
+## CI and branch rules
+
+GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`. Each job has a path filter and reports success, or is skipped, when the PR changes nothing it covers.
+
+| Job | What it runs |
+|---|---|
+| **Format** | `cargo fmt --all --check` |
+| **Clippy** | `cargo clippy --workspace --all-targets -- -D warnings` |
+| **Test** | `cargo nextest run` for the changed crates and the crates that depend on them |
+| **Validate Workflows** | `conductor workflow validate --all --templates` |
+| **Pipeline Scripts** | `.conductor/tests/run.sh`, after building conductor, which `vc_load` needs; then the `fetch-pipeline-base` action against release 0.25.1, as a smoke |
+| **Schema Diagram Count**, **Schema Diagram Sync** | on a migration change, that `docs/diagrams/database-schema.mmd` is up to date (`cargo run --bin gen-schema-diagram`) |
+
+**Pipeline Scripts** holds the fixture tests for `.conductor/scripts/*`, `scripts/release/bump.sh`, `package-base.sh` and `smoke-downstream.sh`, and it runs the packaged pipeline base's own fixture tests (`test-pipeline-base.sh`). It runs when one of these changes: `.conductor/scripts/**`, `.conductor/tests/**`, `pipeline/**`, `scripts/release/**`, `scripts/prune-cargo-target.sh`, `.github/actions/**`, `ci.yml`, or the sources of `conductor pipeline verify-config` and `verify-plan`.
+
+Rulesets:
+
+- **`main`:** PRs required, linear history (squash or rebase only), and `Clippy`, `Test` and `Validate Workflows` must pass.
+- **`release/**`:** `Clippy`, `Test` and `Validate Workflows` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
+- **Tags:** `v*` tags can't be deleted or overwritten.
+
+## Test isolation
+
+Tests never touch the real conductor home (`~/.conductor`).
+
+- **Every test binary** sets `CONDUCTOR_HOME` to its own temp dir before `main` runs, through `conductor_core::isolate_test_home!()`. A new test binary (a new `tests/*.rs` file or a new crate) must invoke `conductor_core::isolate_test_home!();` at the top level, which needs conductor-core's `test-helpers` feature. Under nextest, `conductor_dir()` panics when `CONDUCTOR_HOME` is unset, so a binary without it fails CI.
+- **Code that spawns a thread** which opens its own connection must pass the caller's database path down (`db::connection_db_path(conn)`, `Conductor::conn_db_path()`), never fall back to `config::db_path()`. Before this was enforced, such threads made `cargo test` migrate the developer's real database.
+- **Test databases** come from `test_helpers::create_test_conn()` (in-memory) and `test_helpers::open_test_db_file(path)` (a fresh temp file). Both copy a per-build migrated template instead of running every migration. The template lives in the system temp dir, never under `CONDUCTOR_HOME`, so nextest's per-test processes share it. A test of the migrations themselves calls `migrations::run` on a fresh connection.
+- **Tests that spawn the `conductor` binary** build the command with `conductor_cmd()` from `conductor-cli/tests/common/mod.rs`. It clears the environment and pins `PATH` to `/usr/bin:/bin`, so output doesn't depend on which tools (`gh`, `tmux`, `claude`) or variables (`TMUX`, `CLAUDE_PID`, `CONDUCTOR_DB_PATH`) the developer has. A test that needs a variable sets it explicitly. Without this, a test can pass locally and fail only in CI.
+
+## Pipeline changes
+
+**Scripts.** A change to `.conductor/scripts/*` needs `.conductor/tests/run.sh` to pass, and a fixture case for any new decision logic ([.conductor/tests/README.md](../.conductor/tests/README.md)).
+
+**Workflows and templates.** A PR that changes a `.conductor/workflows/*.wf` file or a workflow template (`conductor-core/templates/*.wft`) needs a passing smoke of each changed workflow before merge, with its run ID in the PR description:
+
+```bash
+conductor workflow validate --dry-run <name>   # from the PR's worktree; --input k=v for required inputs
+```
+
+For a changed child workflow, smoke the child and the workflows that call it. The command runs the static checks, then starts a recorded engine dry run that skips every script step, auto-approves gates and cancels at the first agent step, so it makes no model calls and has no side effects.
+
+**The pipeline runs these smokes for you.** `ticket-to-pr`, `iterate-pr` and `quick-fix-pr` run `verify.sh` through `verify.wf`. When the diff changes a `.wf` or `.wft` file, it smokes each changed workflow and each workflow that calls one, directly or through another workflow. A failing smoke fails verify. The PR body's `## Smokes` section lists each workflow, its result and its run ID, and `iterate-pr` and `quick-fix-pr` update it after a push.
+
+Run a smoke by hand only for a workflow that section lists as skipped (a required input with no value), or for a PR the pipeline didn't open.
+
+**The pipeline base.** Most of `.conductor/` ships to other repos. [pipeline/README.md](../pipeline/README.md) says what is in the base and what a change to it must keep.
 
 ## Tracing SQLite write-lock holders
 
