@@ -170,6 +170,66 @@ mod tests {
         assert!(json.contains("\"repo_id\":\"r1\""));
     }
 
+    /// The exact JSON of the events the iPhone app decodes, and their siblings (#3805).
+    #[test]
+    fn kept_events_serialize_exactly() {
+        use serde_json::json;
+        for (event, data) in [
+            (
+                ConductorEvent::FeedbackRequested {
+                    run_id: "r".into(),
+                    worktree_id: "w".into(),
+                    feedback_id: "f".into(),
+                },
+                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f"}),
+            ),
+            (
+                ConductorEvent::FeedbackSubmitted {
+                    run_id: "r".into(),
+                    worktree_id: "w".into(),
+                    feedback_id: "f".into(),
+                },
+                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f"}),
+            ),
+            (
+                ConductorEvent::WorkflowRunStatusChanged {
+                    run_id: "r".into(),
+                    worktree_id: None,
+                    status: "running".into(),
+                },
+                json!({"run_id": "r", "worktree_id": null, "status": "running"}),
+            ),
+            (
+                ConductorEvent::WorkflowStepStatusChanged {
+                    run_id: "r".into(),
+                    step_id: "s".into(),
+                    status: "failed".into(),
+                },
+                json!({"run_id": "r", "step_id": "s", "status": "failed"}),
+            ),
+            (
+                ConductorEvent::WorkflowGateWaiting {
+                    run_id: "r".into(),
+                    step_id: "s".into(),
+                },
+                json!({"run_id": "r", "step_id": "s"}),
+            ),
+            (
+                ConductorEvent::AgentStep {
+                    agent_run_id: "a".into(),
+                    description: "d".into(),
+                    step_index: Some(3),
+                },
+                json!({"agentRunId": "a", "description": "d", "stepIndex": 3}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&event).unwrap(),
+                json!({"event": event.event_name(), "data": data})
+            );
+        }
+    }
+
     #[test]
     fn event_name_matches_all_variants() {
         let cases: Vec<(ConductorEvent, &str)> = vec![

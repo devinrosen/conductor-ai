@@ -1906,7 +1906,7 @@ pub async fn resume_workflow_endpoint(
             runtime: None,
             from_step,
             restart,
-            db_path: None,
+            db_path: Some(state_clone.db_path.clone()),
             conductor_bin_dir: conductor_core::workflow::resolve_conductor_bin_dir(),
             shutdown: None,
             event_sinks: vec![],
@@ -3444,8 +3444,19 @@ mod tests {
         let (status, body) =
             get_response(&format!("/api/workflows/runs/{run_id}/gate/plan"), state).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["content"], "# the plan");
-        assert_eq!(body["truncated"], false);
+        // The exact JSON the iPhone app decodes (#3805).
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "run_id": run_id,
+                "step_id": "g1",
+                "step_name": "human_review",
+                "plan_path": plan.to_str().unwrap(),
+                "content": "# the plan",
+                "size_bytes": 10,
+                "truncated": false,
+            })
+        );
     }
 
     #[tokio::test]
@@ -3644,7 +3655,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["log"], "hello from the agent");
+        assert_eq!(body, serde_json::json!({ "log": "hello from the agent" }));
     }
 
     #[tokio::test]
