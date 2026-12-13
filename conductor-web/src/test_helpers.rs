@@ -1,10 +1,6 @@
-use std::sync::Arc;
-
 use conductor_core::config::Config;
 use tempfile::NamedTempFile;
-use tokio::sync::{Mutex, RwLock};
 
-use crate::events::EventBus;
 use crate::state::AppState;
 
 /// Create an AppState backed by a temporary on-disk SQLite database.
@@ -18,13 +14,7 @@ fn state_with_file_db(setup: impl FnOnce(&rusqlite::Connection)) -> (AppState, N
     let conn = conductor_core::db::open_database(tmp.path()).expect("open temp db");
     setup(&conn);
     let db_path = tmp.path().to_path_buf();
-    let state = AppState {
-        db: Arc::new(Mutex::new(conn)),
-        config: Arc::new(RwLock::new(Config::default())),
-        events: EventBus::new(1),
-        db_path,
-        opened_sessions: Default::default(),
-    };
+    let state = AppState::new(conn, Config::default(), db_path, 1);
     (state, tmp)
 }
 

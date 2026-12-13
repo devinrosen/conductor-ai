@@ -5,11 +5,10 @@ use axum::http::{header, HeaderValue, Method};
 use conductor_core::agent::AgentManager;
 use conductor_core::config::db_path;
 use conductor_core::Conductor;
-use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use conductor_web::events::{ConductorEvent, EventBus};
+use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
 
@@ -105,13 +104,7 @@ async fn main() -> Result<()> {
 
     // Install the conductor's connection and config in Axum router state.
     let Conductor { conn, config } = conductor;
-    let state = AppState {
-        db: Arc::new(Mutex::new(conn)),
-        config: Arc::new(RwLock::new(config)),
-        events: EventBus::new(64),
-        db_path: db_path(),
-        opened_sessions: Default::default(),
-    };
+    let state = AppState::new(conn, config, db_path(), 64);
 
     // Spawn a background task that periodically reaps orphaned runs,
     // stale worktrees, and detects agent run terminal transitions for

@@ -1,16 +1,13 @@
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
 use conductor_core::config::Config;
 use conductor_core::tickets::TicketSyncer;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, RwLock};
 
-use conductor_web::events::EventBus;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
 
@@ -40,13 +37,7 @@ impl TestServer {
         let conn = conductor_core::db::open_database(&db_path).expect("open temp db");
         setup(&conn);
 
-        let state = AppState {
-            db: Arc::new(Mutex::new(conn)),
-            config: Arc::new(RwLock::new(Config::default())),
-            events: EventBus::new(64),
-            db_path: db_path.clone(),
-            opened_sessions: Default::default(),
-        };
+        let state = AppState::new(conn, Config::default(), db_path.clone(), 64);
 
         let app = app_router().with_state(state);
 
