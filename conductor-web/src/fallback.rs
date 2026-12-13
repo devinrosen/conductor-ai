@@ -1,7 +1,15 @@
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use axum::Router;
 
 use crate::error::ApiError;
+use crate::routes::api_router;
+use crate::state::AppState;
+
+/// The API routes plus the 404 fallback, shared by the server and its tests.
+pub fn app_router() -> Router<AppState> {
+    api_router().fallback(not_found)
+}
 
 /// True for `/api` and anything under `/api/`, but not `/apiary` or `/api-docs`.
 fn is_api_path(path: &str) -> bool {
@@ -9,7 +17,7 @@ fn is_api_path(path: &str) -> bool {
 }
 
 /// Fallback for requests no route matches: a JSON 404 under `/api`, a plain 404 elsewhere.
-pub async fn not_found(method: Method, uri: Uri) -> Response {
+async fn not_found(method: Method, uri: Uri) -> Response {
     // Clients read the JSON body to tell that a route is missing. Echo the path
     // only (not the query string) so query values aren't reflected back.
     if is_api_path(uri.path()) {

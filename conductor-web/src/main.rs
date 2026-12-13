@@ -12,10 +12,9 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use conductor_web::events::{ConductorEvent, EventBus};
-use conductor_web::fallback::not_found;
+use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
 use conductor_web::push::{self, PushPayload};
-use conductor_web::routes::api_router;
 use conductor_web::state::AppState;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
@@ -895,9 +894,8 @@ async fn main() -> Result<()> {
         ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    let app = api_router()
+    let app = app_router()
         .merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", ApiDoc::openapi()))
-        .fallback(not_found)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);

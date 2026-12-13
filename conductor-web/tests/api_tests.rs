@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use conductor_web::config::WebConfig;
 use conductor_web::events::EventBus;
-use conductor_web::routes::api_router;
+use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
 
 /// Spawn a test server on a random port and return the base URL.
@@ -36,9 +36,7 @@ async fn spawn_test_server_with_setup(setup: impl Fn(&Connection)) -> String {
         opened_sessions: Default::default(),
     };
 
-    let app = api_router()
-        .fallback(conductor_web::fallback::not_found)
-        .with_state(state);
+    let app = app_router().with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
