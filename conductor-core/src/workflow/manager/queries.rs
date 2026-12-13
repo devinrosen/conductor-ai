@@ -16,8 +16,16 @@ use crate::workflow::constants::{
     REGRESSION_FAILURE_RATE_THRESHOLD_PP, RUN_COLUMNS, STEP_COLUMNS_WITH_PREFIX,
     TERMINAL_RUN_STATUSES_SQL,
 };
+use crate::workflow::estimation::{
+    CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
+};
 use crate::workflow::helpers::gate_step_sql;
 use rusqlite::Connection;
+
+/// SQL for the whole milliseconds from the timestamp `from` to the timestamp `to`.
+fn ms_between_sql(from: &str, to: &str) -> String {
+    format!("CAST(ROUND((julianday({to}) - julianday({from})) * 86400000) AS INTEGER)")
+}
 
 type WorkflowRunQueryResult = (String, String, String, String, Option<String>);
 
@@ -1496,29 +1504,92 @@ pub fn is_workflow_cancelled(conn: &Connection, run_id: &str) -> Result<bool> {
     Ok(status.as_deref() == Some("cancelled"))
 }
 
-/// Return `total_duration_ms` values for the most recent completed runs of
-/// the given workflow name. Returns up to `limit` durations, newest first.
-pub fn get_completed_run_durations(
+/// Load the history that time estimates for `workflow_name` are built from.
+pub fn load_workflow_history(conn: &Connection, workflow_name: &str) -> Result<WorkflowHistory> {
+    get_completed_run_timelines(conn, workflow_name, HISTORY_RUN_LIMIT)
+        .map(WorkflowHistory::from_timelines)
+}
+
+/// The newest completed runs of a workflow as `(run_id, duration_ms)`, without dry runs and
+/// runs whose timestamps don't give a positive duration.
+fn recent_completed_runs(
     conn: &Connection,
     workflow_name: &str,
     limit: usize,
-) -> Result<Vec<i64>> {
-    let sql = "SELECT total_duration_ms FROM workflow_runs \
-                   WHERE workflow_name = :workflow_name \
-                     AND status = 'completed' \
-                     AND total_duration_ms IS NOT NULL \
-                   ORDER BY ended_at DESC \
-                   LIMIT :limit";
-    let mut stmt = conn.prepare_cached(sql)?;
+) -> Result<Vec<(String, i64)>> {
+    let duration_ms = ms_between_sql("started_at", "ended_at");
+    let sql = format!(
+        "SELECT id, {duration_ms} AS duration_ms \
+         FROM workflow_runs \
+         WHERE workflow_name = :workflow_name \
+           AND status = 'completed' \
+           AND {NOT_DRY_RUN} \
+           AND julianday(ended_at) > julianday(started_at) \
+         ORDER BY ended_at DESC \
+         LIMIT :limit"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         named_params! { ":workflow_name": workflow_name, ":limit": limit as i64 },
-        |row| row.get("total_duration_ms"),
+        |row| Ok((row.get("id")?, row.get("duration_ms")?)),
     )?;
-    let mut durations = Vec::new();
-    for row in rows {
-        durations.push(row?);
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Return when each completed step ran in the most recent completed runs of a workflow,
+/// newest run first, with steps ordered by start. Dry runs are excluded.
+///
+/// Offsets are milliseconds since the run's `started_at`.
+pub fn get_completed_run_timelines(
+    conn: &Connection,
+    workflow_name: &str,
+    limit_runs: usize,
+) -> Result<Vec<CompletedRunTimeline>> {
+    let runs = recent_completed_runs(conn, workflow_name, limit_runs)?;
+    if runs.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(durations)
+
+    let placeholders = sql_placeholders(runs.len());
+    let started_ms = ms_between_sql("r.started_at", "s.started_at");
+    let ended_ms = ms_between_sql("r.started_at", "s.ended_at");
+    let step_sql = format!(
+        "SELECT s.workflow_run_id, s.step_name, \
+                {started_ms} AS started_ms, \
+                {ended_ms} AS ended_ms \
+         FROM workflow_run_steps s \
+         JOIN workflow_runs r ON r.id = s.workflow_run_id \
+         WHERE s.workflow_run_id IN ({placeholders}) \
+           AND s.status = 'completed' \
+           AND julianday(s.ended_at) >= julianday(s.started_at) \
+         ORDER BY started_ms, s.position"
+    );
+    let mut stmt = conn.prepare(&step_sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(runs.iter().map(|(id, _)| id)),
+        |row| {
+            let run_id: String = row.get("workflow_run_id")?;
+            let step = TimelineStep {
+                step_name: row.get("step_name")?,
+                started_ms: row.get("started_ms")?,
+                ended_ms: row.get("ended_ms")?,
+            };
+            Ok((run_id, step))
+        },
+    )?;
+    let mut steps_by_run: HashMap<String, Vec<TimelineStep>> = HashMap::new();
+    for row in rows {
+        let (run_id, step) = row?;
+        steps_by_run.entry(run_id).or_default().push(step);
+    }
+
+    Ok(runs
+        .into_iter()
+        .map(|(id, ended_ms)| CompletedRunTimeline {
+            ended_ms,
+            steps: steps_by_run.remove(&id).unwrap_or_default(),
+        })
+        .collect())
 }
 
 /// Batch-fetch the LLM `estimated_minutes` from plan-step structured output
@@ -1560,64 +1631,6 @@ pub fn get_plan_estimates_for_runs(
             if let Some(minutes) = val.get("estimated_minutes").and_then(|v| v.as_f64()) {
                 result.insert(run_id, (minutes * 60_000.0) as i64);
             }
-        }
-    }
-    Ok(result)
-}
-
-/// Return historical step durations grouped by step_name for a given workflow.
-///
-/// Queries completed steps from the most recent completed runs. Duration is
-/// computed from `started_at`/`ended_at` timestamps since there is no
-/// pre-computed duration column on steps.
-///
-/// Returns `step_name → Vec<duration_ms>`.
-pub fn get_completed_step_durations(
-    conn: &Connection,
-    workflow_name: &str,
-    limit_runs: usize,
-) -> Result<HashMap<String, Vec<i64>>> {
-    // Phase 1: get IDs of recent completed runs
-    let run_sql = "SELECT id FROM workflow_runs \
-                       WHERE workflow_name = :workflow_name \
-                         AND status = 'completed' \
-                       ORDER BY ended_at DESC \
-                       LIMIT :limit";
-    let mut run_stmt = conn.prepare_cached(run_sql)?;
-    let run_ids: Vec<String> = run_stmt
-        .query_map(
-            named_params! { ":workflow_name": workflow_name, ":limit": limit_runs as i64 },
-            |row| row.get("id"),
-        )?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-
-    if run_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    // Phase 2: get step durations from those runs
-    let placeholders = sql_placeholders(run_ids.len());
-    let step_sql = format!(
-            "SELECT step_name, \
-                    CAST((julianday(ended_at) - julianday(started_at)) * 86400000 AS INTEGER) AS duration_ms \
-             FROM workflow_run_steps \
-             WHERE workflow_run_id IN ({placeholders}) \
-               AND status = 'completed' \
-               AND started_at IS NOT NULL \
-               AND ended_at IS NOT NULL"
-        );
-    let mut step_stmt = conn.prepare(&step_sql)?;
-    let rows = step_stmt.query_map(rusqlite::params_from_iter(run_ids.iter()), |row| {
-        let name: String = row.get("step_name")?;
-        let dur: i64 = row.get("duration_ms")?;
-        Ok((name, dur))
-    })?;
-
-    let mut result: HashMap<String, Vec<i64>> = HashMap::new();
-    for row in rows {
-        let (name, dur) = row?;
-        if dur > 0 {
-            result.entry(name).or_default().push(dur);
         }
     }
     Ok(result)
@@ -2175,12 +2188,13 @@ pub fn get_gate_analytics(
     workflow_name: &str,
     days: u32,
 ) -> Result<Vec<GateAnalyticsRow>> {
-    let mut stmt = conn.prepare_cached(
-            "WITH gate_rows AS ( \
+    let wait_ms = ms_between_sql("wrs.started_at", "wrs.ended_at");
+    let mut stmt = conn.prepare_cached(&format!(
+        "WITH gate_rows AS ( \
                SELECT \
                  wrs.step_name, \
                  wrs.status, \
-                 ROUND((julianday(wrs.ended_at) - julianday(wrs.started_at)) * 86400000) AS wait_ms, \
+                 {wait_ms} AS wait_ms, \
                  wrs.gate_feedback \
                FROM workflow_runs wr \
                JOIN workflow_run_steps wrs ON wrs.workflow_run_id = wr.id \
@@ -2212,8 +2226,8 @@ pub fn get_gate_analytics(
                AVG(CAST(LENGTH(gate_feedback) AS REAL)) AS avg_feedback_length \
              FROM ranked \
              GROUP BY step_name \
-             ORDER BY total_gate_hits DESC, step_name",
-        )?;
+             ORDER BY total_gate_hits DESC, step_name"
+    ))?;
     let rows = stmt.query_map(
         named_params! { ":workflow_name": workflow_name, ":days": days },
         |row| {
@@ -2236,8 +2250,9 @@ pub fn get_gate_analytics(
 /// Cross-workflow snapshot of all currently-waiting gate steps, ordered by `started_at` ASC
 /// (longest-waiting first). `wait_ms_so_far` is computed via julianday arithmetic.
 pub fn get_all_pending_gates(conn: &Connection) -> Result<Vec<PendingGateAnalyticsRow>> {
+    let wait_ms_so_far = ms_between_sql("COALESCE(wrs.started_at, datetime('now'))", "'now'");
     let sql = format!(
-            "SELECT \
+        "SELECT \
                wrs.id AS step_id, \
                wrs.step_name, \
                COALESCE(wrs.gate_type, wrs.step_name) AS gate_type, \
@@ -2245,14 +2260,14 @@ pub fn get_all_pending_gates(conn: &Connection) -> Result<Vec<PendingGateAnalyti
                wr.workflow_name, \
                wr.id AS workflow_run_id, \
                COALESCE(wrs.started_at, datetime('now')) AS started_at, \
-               CAST(ROUND((julianday('now') - julianday(COALESCE(wrs.started_at, datetime('now')))) * 86400000) AS INTEGER) AS wait_ms_so_far \
+               {wait_ms_so_far} AS wait_ms_so_far \
              FROM workflow_run_steps wrs \
              JOIN workflow_runs wr ON wr.id = wrs.workflow_run_id \
              WHERE wrs.status = 'waiting' \
                AND {gate_pred} \
              ORDER BY wrs.started_at ASC",
-            gate_pred = gate_step_sql("wrs"),
-        );
+        gate_pred = gate_step_sql("wrs"),
+    );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map([], |row| {
         Ok(PendingGateAnalyticsRow {

@@ -5825,3 +5825,151 @@ fn test_list_active_workflow_runs_keeps_dry_runs_and_breaks_ties_by_id() {
         crate::workflow::list_active_workflow_runs(&conn, &[WorkflowRunStatus::Running]).unwrap();
     assert!(running.is_empty());
 }
+
+// ── Estimation history ───────────────────────────────────────────────
+
+// Set a run's status and timestamps directly; `ended_at` NULL leaves it unfinished.
+fn set_run_times(
+    conn: &rusqlite::Connection,
+    id: &str,
+    status: &str,
+    started_at: &str,
+    ended_at: Option<&str>,
+) {
+    conn.execute(
+        "UPDATE workflow_runs SET status = ?1, started_at = ?2, ended_at = ?3 WHERE id = ?4",
+        rusqlite::params![status, started_at, ended_at, id],
+    )
+    .unwrap();
+}
+
+fn insert_timed_step(
+    conn: &rusqlite::Connection,
+    run_id: &str,
+    name: &str,
+    position: i64,
+    status: &str,
+    started_at: Option<&str>,
+    ended_at: Option<&str>,
+) {
+    conn.execute(
+        "INSERT INTO workflow_run_steps \
+         (id, workflow_run_id, step_name, role, status, position, started_at, ended_at, iteration) \
+         VALUES (?1, ?2, ?3, 'actor', ?4, ?5, ?6, ?7, 0)",
+        rusqlite::params![
+            format!("{run_id}-{position}"),
+            run_id,
+            name,
+            status,
+            position,
+            started_at,
+            ended_at
+        ],
+    )
+    .unwrap();
+}
+
+/// Two completed runs (10 and 20 minutes, the second newer), plus a dry run, a running run and a
+/// failed run that must not count. Returns the two completed runs' IDs, oldest first.
+fn seed_estimation_history(conn: &rusqlite::Connection) -> (String, String) {
+    let new_run = || create_named_worktree_run(conn, "w1", "est-wf").id.clone();
+    let (older, newer) = (new_run(), new_run());
+    let (dry, running, failed) = (new_run(), new_run(), new_run());
+    let (t0, t1) = ("2024-01-01T00:00:00Z", "2024-01-01T00:10:00Z");
+    set_run_times(conn, &older, "completed", t0, Some(t1));
+    set_run_times(
+        conn,
+        &newer,
+        "completed",
+        "2024-01-02T00:00:00Z",
+        Some("2024-01-02T00:20:00Z"),
+    );
+    set_run_times(conn, &dry, "completed", t0, Some("2024-01-01T00:00:01Z"));
+    conn.execute("UPDATE workflow_runs SET dry_run = 1 WHERE id = ?1", [&dry])
+        .unwrap();
+    set_run_times(conn, &running, "running", t0, None);
+    set_run_times(conn, &failed, "failed", t0, Some(t1));
+    for id in [&dry, &running, &failed] {
+        insert_timed_step(conn, id, "plan", 0, "completed", Some(t0), Some(t1));
+    }
+    (older, newer)
+}
+
+#[test]
+fn test_load_workflow_history_counts_only_completed_runs() {
+    let conn = setup_db();
+    seed_estimation_history(&conn);
+
+    let history = crate::workflow::load_workflow_history(&conn, "est-wf").unwrap();
+    let est = history.estimate_run(&[], None, "2024-01-03T00:00:00Z");
+    // The median of the 10- and 20-minute runs.
+    assert_eq!(est.whole_run.unwrap().point_ms, 900_000);
+    assert!(
+        history.step_estimates().is_empty(),
+        "got {:?}",
+        history.step_estimates()
+    );
+}
+
+#[test]
+fn test_completed_run_timelines_offsets_and_order() {
+    let conn = setup_db();
+    let (older, _newer) = seed_estimation_history(&conn);
+    // Inserted out of order, with a skipped and a failed step that don't count.
+    insert_timed_step(
+        &conn,
+        &older,
+        "implement",
+        3,
+        "completed",
+        Some("2024-01-01T00:03:00Z"),
+        Some("2024-01-01T00:09:00Z"),
+    );
+    insert_timed_step(&conn, &older, "skipped", 2, "skipped", None, None);
+    insert_timed_step(
+        &conn,
+        &older,
+        "broken",
+        1,
+        "failed",
+        Some("2024-01-01T00:02:00Z"),
+        Some("2024-01-01T00:03:00Z"),
+    );
+    insert_timed_step(
+        &conn,
+        &older,
+        "plan",
+        0,
+        "completed",
+        Some("2024-01-01T00:00:01Z"),
+        Some("2024-01-01T00:02:00Z"),
+    );
+
+    let step = |name: &str, started_ms, ended_ms| crate::workflow::TimelineStep {
+        step_name: name.to_string(),
+        started_ms,
+        ended_ms,
+    };
+    let timelines = crate::workflow::get_completed_run_timelines(&conn, "est-wf", 10).unwrap();
+    assert_eq!(
+        timelines,
+        vec![
+            crate::workflow::CompletedRunTimeline {
+                ended_ms: 1_200_000,
+                steps: vec![],
+            },
+            crate::workflow::CompletedRunTimeline {
+                ended_ms: 600_000,
+                steps: vec![
+                    step("plan", 1_000, 120_000),
+                    step("implement", 180_000, 540_000),
+                ],
+            },
+        ]
+    );
+    assert!(
+        crate::workflow::get_completed_run_timelines(&conn, "other-wf", 10)
+            .unwrap()
+            .is_empty()
+    );
+}

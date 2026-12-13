@@ -1632,4 +1632,105 @@ async fn test_delete_conversation_returns_409_when_active_run_exists() {
     assert_eq!(resp.status(), 200);
 }
 
+/// Early in a run only its first steps have rows. The remaining time still covers the steps
+/// that haven't started (#3765).
+#[tokio::test]
+async fn test_list_runs_remaining_estimate_covers_unstarted_steps() {
+    const MIN: i64 = 60_000;
+
+    let base = spawn_test_server_with_setup(|conn| {
+        seed_repo_and_worktree(conn);
+        let parent = AgentManager::new(conn)
+            .create_run(Some("w1"), "workflow", None)
+            .unwrap()
+            .id;
+        let now = chrono::Utc::now();
+        let ago = |min: i64| (now - chrono::Duration::minutes(min)).to_rfc3339();
+        // `start` is minutes ago; steps are `(name, start, end)` in minutes since the run's start.
+        let seed_run = |start: i64, end: Option<i64>, steps: &[(&str, i64, Option<i64>)]| {
+            let status = |end: Option<i64>| if end.is_some() { "completed" } else { "running" };
+            let run = conductor_core::workflow::create_workflow_run(
+                conn,
+                "est-wf",
+                Some("w1"),
+                &parent,
+                false,
+                "manual",
+                None,
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE workflow_runs SET status = ?1, started_at = ?2, ended_at = ?3 WHERE id = ?4",
+                rusqlite::params![status(end), ago(start), end.map(|e| ago(start - e)), run.id],
+            )
+            .unwrap();
+            for (pos, (name, s, e)) in steps.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO workflow_run_steps \
+                     (id, workflow_run_id, step_name, role, status, position, started_at, ended_at, iteration) \
+                     VALUES (?1, ?2, ?3, 'actor', ?4, ?5, ?6, ?7, 0)",
+                    rusqlite::params![
+                        format!("{}-{pos}", run.id),
+                        run.id,
+                        name,
+                        status(*e),
+                        pos as i64,
+                        ago(start - s),
+                        e.map(|e| ago(start - e)),
+                    ],
+                )
+                .unwrap();
+            }
+        };
+
+        // Past runs: plan 5, implement 6, then a review of 20, 30 or 40 minutes.
+        for (i, review) in [20, 30, 40].into_iter().enumerate() {
+            seed_run(
+                1_000 * (i as i64 + 1),
+                Some(11 + review),
+                &[
+                    ("plan", 0, Some(5)),
+                    ("implement", 5, Some(11)),
+                    ("review", 11, Some(11 + review)),
+                ],
+            );
+        }
+        // The live run is 2 minutes into `implement`.
+        seed_run(7, None, &[("plan", 0, Some(5)), ("implement", 5, None)]);
+    })
+    .await;
+
+    let runs: Vec<serde_json::Value> =
+        reqwest::get(format!("{base}/api/workflows/runs?status=running"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    let ms = |field: &str| {
+        run[field]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{field} missing: {run}"))
+    };
+
+    // 4 minutes left in `implement` plus a median review of 30, less the test's own run time.
+    let (low, point, high) = (
+        ms("estimated_remaining_low_ms"),
+        ms("estimated_remaining_ms"),
+        ms("estimated_remaining_high_ms"),
+    );
+    assert!(point > 33 * MIN && point <= 34 * MIN + 10, "got {point}");
+    assert!(low > 20 * MIN, "low bound covers the review: {low}");
+    assert!(low <= point && point <= high, "{low} <= {point} <= {high}");
+
+    // The current step's own estimate stays available.
+    let implement = run["step_estimates"]["implement"]["point_ms"]
+        .as_i64()
+        .expect("step_estimates set");
+    assert!((implement - 6 * MIN).abs() <= 10, "got {implement}");
+    assert!((ms("estimated_duration_ms") - 41 * MIN).abs() <= 10);
+}
+
 conductor_core::isolate_test_home!();

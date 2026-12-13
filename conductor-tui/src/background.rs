@@ -658,57 +658,26 @@ pub fn poll_data(
             conductor_core::workflow::get_steps_for_runs(&conn, &active_est_run_id_refs)
                 .unwrap_or_default();
 
-        // Cache step histories per workflow name to avoid redundant queries
-        let mut step_history_cache: std::collections::HashMap<
-            String,
-            std::collections::HashMap<String, Vec<i64>>,
-        > = std::collections::HashMap::new();
+        // Cache each workflow's history to avoid redundant queries.
+        let mut history_cache = std::collections::HashMap::new();
 
         for run in &active_runs {
-            let step_histories = step_history_cache
-                .entry(run.workflow_name.clone())
-                .or_insert_with(|| {
-                    conductor_core::workflow::get_completed_step_durations(
-                        &conn,
-                        &run.workflow_name,
-                        20,
-                    )
-                    .unwrap_or_default()
-                });
+            let name = run.workflow_name.as_str();
+            let history = history_cache.entry(name).or_insert_with(|| {
+                conductor_core::workflow::load_workflow_history(&conn, name).unwrap_or_default()
+            });
 
-            if step_histories.is_empty() {
-                // Fall back to workflow-level estimate
-                let hist = conductor_core::workflow::get_completed_run_durations(
-                    &conn,
-                    &run.workflow_name,
-                    20,
-                )
-                .unwrap_or_default();
-                if let Some(est) = estimation::estimate_with_confidence(None, &hist) {
-                    let remaining =
-                        estimation::estimated_remaining_ms(est.point_ms, &run.started_at);
-                    let remaining_low =
-                        estimation::estimated_remaining_ms(est.low_ms, &run.started_at);
-                    let remaining_high =
-                        estimation::estimated_remaining_ms(est.high_ms, &run.started_at);
-                    estimates.insert(
-                        run.id.clone(),
-                        conductor_core::workflow::LiveEstimate {
-                            remaining_ms: remaining,
-                            low_remaining_ms: remaining_low,
-                            high_remaining_ms: remaining_high,
-                            confidence: est.confidence,
-                        },
-                    );
-                }
-                continue;
-            }
-
-            let step_ests = estimation::estimate_all_steps(step_histories);
-            let empty = vec![];
-            let steps = all_steps_by_run.get(&run.id).unwrap_or(&empty);
-            if let Some(live_est) = estimation::live_remaining_estimate(steps, &step_ests) {
-                estimates.insert(run.id.clone(), live_est);
+            let steps = all_steps_by_run
+                .get(&run.id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let estimate = history.estimate_run(
+                steps,
+                estimation::extract_llm_estimate_ms(steps),
+                &run.started_at,
+            );
+            if let Some(est) = estimate.remaining {
+                estimates.insert(run.id.clone(), est);
             }
         }
         estimates

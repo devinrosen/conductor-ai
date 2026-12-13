@@ -13,7 +13,7 @@ use conductor_core::workflow::{
     validate_resume_preconditions, ConductorWorkflowRun, FanOutItemRow, GateAnalyticsRow,
     InputDecl, PendingGateAnalyticsRow, RunIdSlot, StepFailureHeatmapRow, StepRetryAnalyticsRow,
     StepTokenHeatmapRow, TimeGranularity, WorkflowDef, WorkflowExecConfig, WorkflowExecStandalone,
-    WorkflowFailureRateTrendRow, WorkflowPercentiles, WorkflowRegressionSignal,
+    WorkflowFailureRateTrendRow, WorkflowHistory, WorkflowPercentiles, WorkflowRegressionSignal,
     WorkflowResumeStandalone, WorkflowRun, WorkflowRunMetricsRow, WorkflowRunStatus,
     WorkflowRunStep, WorkflowStepStatus, WorkflowTokenAggregate, WorkflowTokenTrendRow,
     REGRESSION_MIN_RECENT_RUNS,
@@ -181,19 +181,23 @@ pub struct WorkflowRunResponse {
     /// Estimated total workflow duration in milliseconds (hybrid: LLM + historical).
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_duration_ms: Option<i64>,
-    /// Estimated remaining milliseconds for in-progress runs.
+    /// Estimated milliseconds left in the whole run, for in-progress runs. Includes the steps
+    /// that haven't started. For the time left in the current step, use `step_estimates` and
+    /// the active step's `started_at`.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_ms: Option<i64>,
-    /// Confidence level for the time estimate.
+    /// Confidence level for the remaining-time estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimate_confidence: Option<conductor_core::workflow::Confidence>,
-    /// Lower bound (p25) of estimated remaining ms.
+    /// Lower bound (p25) of `estimated_remaining_ms`, covering the same steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_low_ms: Option<i64>,
-    /// Upper bound (p75) of estimated remaining ms.
+    /// Upper bound (p75) of `estimated_remaining_ms`, covering the same steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     estimated_remaining_high_ms: Option<i64>,
-    /// Per-step time estimates for active runs (step_name → estimate).
+    /// Per-step time estimates for active runs (step_name → estimate), set whenever the
+    /// workflow has step history. A step's estimate less the time since its `started_at` is
+    /// the time left in that step.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_estimates: Option<HashMap<String, conductor_core::workflow::Estimate>>,
 }
@@ -1161,7 +1165,7 @@ pub async fn list_all_workflow_runs_handler(
         .map(|wt| (wt.id, wt.slug))
         .collect();
 
-    // ── Time estimation: batch-fetch historical durations, step histories, and LLM estimates ──
+    // ── Time estimation: batch-fetch workflow histories and LLM estimates ──
     let active_run_ids: Vec<&str> = runs
         .iter()
         .filter(|r| {
@@ -1187,31 +1191,21 @@ pub async fn list_all_workflow_runs_handler(
         .map(|r| r.workflow_name.as_str())
         .collect();
 
-    // Batch-fetch historical durations (workflow-level) and step histories
-    let historical_durations: HashMap<String, Vec<i64>> = active_workflow_names
-        .iter()
-        .filter_map(|name| {
-            match conductor_core::workflow::get_completed_run_durations(&db, name, 15) {
-                Ok(d) => Some((name.to_string(), d)),
-                Err(e) => {
-                    tracing::warn!(workflow = %name, "get_completed_run_durations failed: {e}");
-                    None
-                }
-            }
-        })
-        .collect();
-    let step_histories: HashMap<String, HashMap<String, Vec<i64>>> = active_workflow_names
+    // Batch-fetch each workflow's history
+    // (owned keys: `runs` is consumed while the histories are still in use)
+    let histories: HashMap<String, WorkflowHistory> = active_workflow_names
         .into_iter()
-        .filter_map(|name| {
-            match conductor_core::workflow::get_completed_step_durations(&db, name, 20) {
-                Ok(d) => Some((name.to_string(), d)),
+        .filter_map(
+            |name| match conductor_core::workflow::load_workflow_history(&db, name) {
+                Ok(history) => Some((name.to_owned(), history)),
                 Err(e) => {
-                    tracing::warn!(workflow = %name, "get_completed_step_durations failed: {e}");
+                    tracing::warn!(workflow = %name, "load_workflow_history failed: {e}");
                     None
                 }
-            }
-        })
+            },
+        )
         .collect();
+    let no_history = WorkflowHistory::default();
 
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
@@ -1269,54 +1263,27 @@ pub async fn list_all_workflow_runs_handler(
                 estimated_remaining_high_ms,
                 step_estimates_out,
             ) = if is_active {
-                let llm_est = plan_estimates.get(&run.id).copied();
-                let hist = historical_durations
-                    .get(&run.workflow_name)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[]);
-
-                // Try per-step live estimation first
-                let sh = step_histories.get(&run.workflow_name);
+                let history = histories
+                    .get(run.workflow_name.as_str())
+                    .unwrap_or(&no_history);
                 let run_steps = all_active_run_steps.remove(&run.id).unwrap_or_default();
-                let step_ests = sh.map(estimation::estimate_all_steps);
-                let live = step_ests
-                    .as_ref()
-                    .and_then(|se| estimation::live_remaining_estimate(&run_steps, se));
-
-                if let Some(ref live_est) = live {
-                    // Use per-step live estimate
-                    let wf_est = estimation::estimate_with_confidence(llm_est, hist);
-                    (
-                        wf_est.as_ref().map(|e| e.point_ms),
-                        Some(live_est.remaining_ms),
-                        Some(live_est.confidence),
-                        Some(live_est.low_remaining_ms),
-                        Some(live_est.high_remaining_ms),
-                        step_ests,
-                    )
-                } else {
-                    // Fall back to workflow-level estimate with confidence
-                    let wf_est = estimation::estimate_with_confidence(llm_est, hist);
-                    match wf_est {
-                        Some(ref est) => {
-                            let remaining =
-                                estimation::estimated_remaining_ms(est.point_ms, &run.started_at);
-                            let remaining_low =
-                                estimation::estimated_remaining_ms(est.low_ms, &run.started_at);
-                            let remaining_high =
-                                estimation::estimated_remaining_ms(est.high_ms, &run.started_at);
-                            (
-                                Some(est.point_ms),
-                                Some(remaining),
-                                Some(est.confidence),
-                                Some(remaining_low),
-                                Some(remaining_high),
-                                None,
-                            )
-                        }
-                        None => (None, None, None, None, None, None),
-                    }
-                }
+                let estimation::RunEstimate {
+                    whole_run,
+                    remaining,
+                } = history.estimate_run(
+                    &run_steps,
+                    plan_estimates.get(&run.id).copied(),
+                    &run.started_at,
+                );
+                let step_ests = history.step_estimates();
+                (
+                    whole_run.map(|e| e.point_ms),
+                    remaining.as_ref().map(|e| e.remaining_ms),
+                    remaining.as_ref().map(|e| e.confidence),
+                    remaining.as_ref().map(|e| e.low_remaining_ms),
+                    remaining.as_ref().map(|e| e.high_remaining_ms),
+                    (!step_ests.is_empty()).then(|| step_ests.clone()),
+                )
             } else {
                 (None, None, None, None, None, None)
             };
