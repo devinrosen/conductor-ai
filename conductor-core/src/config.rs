@@ -2486,7 +2486,10 @@ bot_name = "my-bot"
         assert!(is_redundant_db_override(&db, home.path()));
         // Nothing on disk to resolve: compared as written.
         let missing = Path::new("/nonexistent/conductor-home");
-        assert!(is_redundant_db_override(&missing.join("conductor.db"), missing));
+        assert!(is_redundant_db_override(
+            &missing.join("conductor.db"),
+            missing
+        ));
     }
 
     #[cfg(unix)]
