@@ -234,11 +234,6 @@ fn run(cli: Cli) -> Result<()> {
                 },
             )?,
         },
-        Commands::Conversation { command } => handlers::conversation::handle_conversation(
-            command,
-            &conductor.conn,
-            &conductor.config,
-        )?,
     }
 
     Ok(())

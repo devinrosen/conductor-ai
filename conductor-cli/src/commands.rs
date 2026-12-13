@@ -79,11 +79,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: NotificationsCommands,
     },
-    /// Manage conversations
-    Conversation {
-        #[command(subcommand)]
-        command: ConversationCommands,
-    },
     /// Interactive Claude Code sessions: open, resume or focus one in tmux
     Session {
         #[command(subcommand)]
@@ -136,20 +131,6 @@ pub enum SessionCommands {
         /// Print the outcome as JSON
         #[arg(long)]
         json: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum ConversationCommands {
-    /// Clear (hard-delete) the conversation and all its agent runs for a worktree.
-    Clear {
-        /// Repo slug
-        repo: String,
-        /// Worktree slug
-        worktree: String,
-        /// Skip confirmation prompt
-        #[arg(long, short = 'y')]
-        yes: bool,
     },
 }
 

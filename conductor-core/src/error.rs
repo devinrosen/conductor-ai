@@ -87,20 +87,8 @@ pub enum ConductorError {
     #[error("agent run not found: {id}")]
     AgentRunNotFound { id: String },
 
-    #[error("agent run {run_id} does not belong to conversation {conversation_id}")]
-    AgentRunNotInConversation {
-        run_id: String,
-        conversation_id: String,
-    },
-
     #[error("feedback request not found: {id}")]
     FeedbackNotFound { id: String },
-
-    #[error("feedback {feedback_id} does not belong to run {run_id}")]
-    FeedbackRunMismatch { feedback_id: String, run_id: String },
-
-    #[error("no pending feedback request for run {run_id}")]
-    NoPendingFeedbackForRun { run_id: String },
 
     #[error("feedback request {id} is not pending (current status: {status})")]
     FeedbackNotPending { id: String, status: String },
@@ -147,12 +135,6 @@ pub enum ConductorError {
     #[error("unknown ticket source type: {0}")]
     UnknownSourceType(String),
 
-    #[error("conversation not found: {id}")]
-    ConversationNotFound { id: String },
-
-    #[error("cannot delete conversation {id}: it has an active or waiting agent run")]
-    ConversationHasActiveRun { id: String },
-
     /// The usage admission check refused to start a run (#3491). The message is
     /// the full refusal sentence, naming the numbers and `--force`.
     #[error("{}", .0.message)]
@@ -186,6 +168,8 @@ impl ConductorError {
     ///   50-59  = agent subsystem
     ///   60-69  = workflow subsystem
     ///
+    /// Codes 53 and 55-58 belonged to errors that were removed (#3795). Don't reuse them.
+    ///
     /// Part of: semantic-exit-code-convention@1.0.0
     pub fn exit_code(&self) -> i32 {
         match self {
@@ -208,10 +192,7 @@ impl ConductorError {
             Self::Agent(_) => 50,
             Self::FeedbackNotPending { .. } => 51,
             Self::AgentRunNotFound { .. } => 52,
-            Self::AgentRunNotInConversation { .. } => 53,
             Self::FeedbackNotFound { .. } => 54,
-            Self::FeedbackRunMismatch { .. } => 55,
-            Self::NoPendingFeedbackForRun { .. } => 56,
             Self::Workflow(_) => 60,
             Self::WorkflowCancelled => 65,
             Self::WorkflowLeaseLost => 68,
@@ -222,8 +203,6 @@ impl ConductorError {
             Self::PathNotAllowed { .. } => 66,
             Self::GatePlanUnavailable { .. } => 67,
             Self::UnknownSourceType(_) => 43,
-            Self::ConversationNotFound { .. } => 57,
-            Self::ConversationHasActiveRun { .. } => 58,
             Self::Notification(_) => 70,
             Self::UsageAdmissionRefused(_) => 71,
         }
@@ -260,16 +239,7 @@ mod tests {
             ConductorError::Schema("schema".into()),
             ConductorError::Agent("agent".into()),
             ConductorError::AgentRunNotFound { id: "id".into() },
-            ConductorError::AgentRunNotInConversation {
-                run_id: "r".into(),
-                conversation_id: "c".into(),
-            },
             ConductorError::FeedbackNotFound { id: "id".into() },
-            ConductorError::FeedbackRunMismatch {
-                feedback_id: "f".into(),
-                run_id: "r".into(),
-            },
-            ConductorError::NoPendingFeedbackForRun { run_id: "r".into() },
             ConductorError::FeedbackNotPending {
                 id: "id".into(),
                 status: "done".into(),
@@ -281,8 +251,6 @@ mod tests {
             ConductorError::WorkflowRunNotFound { id: "id".into() },
             ConductorError::PathNotAllowed { path: "p".into() },
             ConductorError::UnknownSourceType("jira".into()),
-            ConductorError::ConversationNotFound { id: "id".into() },
-            ConductorError::ConversationHasActiveRun { id: "id".into() },
             ConductorError::Notification("notif".into()),
         ]
     }
@@ -297,6 +265,17 @@ mod tests {
                 panic!("duplicate exit code {}: {} and {}", code, existing, name);
             }
             seen.insert(code, name);
+        }
+    }
+
+    #[test]
+    fn retired_exit_codes_are_not_reused() {
+        for variant in all_variants() {
+            let code = variant.exit_code();
+            assert!(
+                !matches!(code, 53 | 55..=58),
+                "{variant:?} reuses retired exit code {code}"
+            );
         }
     }
 

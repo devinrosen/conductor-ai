@@ -292,7 +292,7 @@ As with any migration, installed binaries older than the release that adds 087 c
 4. **Transcript format stability.** Metrics and denial detection depend on an undocumented format that has changed before. Pin a tested Claude Code version range in the parser and degrade gracefully outside it?
 5. **#3163's questions** (resolved 2026-11-04, implemented in #3163):
    - **Running runs are refused.** Only `completed`, `failed` and `cancelled` runs can be taken over. There is no stop-and-take-over flow.
-   - **The interactive row owns the `session_id`.** After a takeover, no headless path resumes that `session_id` (runkon's correction, conversation chaining, the finish-turn resume, the TUI and web prompts); each starts a fresh session. The guard covers every interactive row with that `session_id`, not only takeover rows.
+   - **The interactive row owns the `session_id`.** After a takeover, no headless path resumes that `session_id` (runkon's correction, the finish-turn resume, the TUI and web prompts); each starts a fresh session. The guard covers every interactive row with that `session_id`, not only takeover rows.
    - **The developer's own permission mode.** The takeover passes no permission flag and ignores `agent_permission_mode`.
    - **Display.** The headless run shows "taken over → interactive session"; the interactive run shows "from step '<name>'" or "from run <id>".
 

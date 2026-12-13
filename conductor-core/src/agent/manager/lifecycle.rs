@@ -14,7 +14,7 @@ impl<'a> AgentManager<'a> {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<AgentRun> {
-        self.create_run_with_parent(worktree_id, None, prompt, model, None, None, None, None)
+        self.create_run_with_parent(worktree_id, None, prompt, model, None, None, None)
     }
 
     /// Create a run scoped to a repo (no worktree). Used for read-only repo agents.
@@ -24,7 +24,7 @@ impl<'a> AgentManager<'a> {
         prompt: &str,
         model: Option<&str>,
     ) -> Result<AgentRun> {
-        self.create_run_with_parent(None, Some(repo_id), prompt, model, None, None, None, None)
+        self.create_run_with_parent(None, Some(repo_id), prompt, model, None, None, None)
     }
 
     pub fn create_child_run(
@@ -43,47 +43,6 @@ impl<'a> AgentManager<'a> {
             Some(parent_run_id),
             bot_name,
             None,
-            None,
-        )
-    }
-
-    /// Create a worktree-scoped run linked to a conversation.
-    pub fn create_run_for_conversation(
-        &self,
-        worktree_id: &str,
-        prompt: &str,
-        model: Option<&str>,
-        conversation_id: &str,
-    ) -> Result<AgentRun> {
-        self.create_run_with_parent(
-            Some(worktree_id),
-            None,
-            prompt,
-            model,
-            None,
-            None,
-            None,
-            Some(conversation_id),
-        )
-    }
-
-    /// Create a repo-scoped run linked to a conversation.
-    pub fn create_repo_run_for_conversation(
-        &self,
-        repo_id: &str,
-        prompt: &str,
-        model: Option<&str>,
-        conversation_id: &str,
-    ) -> Result<AgentRun> {
-        self.create_run_with_parent(
-            None,
-            Some(repo_id),
-            prompt,
-            model,
-            None,
-            None,
-            None,
-            Some(conversation_id),
         )
     }
 
@@ -97,7 +56,6 @@ impl<'a> AgentManager<'a> {
         parent_run_id: Option<&str>,
         bot_name: Option<&str>,
         log_file: Option<&str>,
-        conversation_id: Option<&str>,
     ) -> Result<AgentRun> {
         let id = crate::new_id();
         let now = Utc::now().to_rfc3339();
@@ -124,7 +82,6 @@ impl<'a> AgentManager<'a> {
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             bot_name: bot_name.map(String::from),
-            conversation_id: conversation_id.map(String::from),
             subprocess_pid: None,
             runtime: "claude".to_string(),
             idle_since: None,
@@ -135,9 +92,9 @@ impl<'a> AgentManager<'a> {
         self.conn.execute(
             "INSERT INTO agent_runs \
              (id, worktree_id, repo_id, prompt, status, started_at, model, \
-              parent_run_id, bot_name, log_file, conversation_id, runtime) \
+              parent_run_id, bot_name, log_file, runtime) \
              VALUES (:id, :worktree_id, :repo_id, :prompt, :status, :started_at, \
-                     :model, :parent_run_id, :bot_name, :log_file, :conversation_id, :runtime)",
+                     :model, :parent_run_id, :bot_name, :log_file, :runtime)",
             named_params! {
                 ":id": run.id,
                 ":worktree_id": run.worktree_id,
@@ -149,7 +106,6 @@ impl<'a> AgentManager<'a> {
                 ":parent_run_id": run.parent_run_id,
                 ":bot_name": run.bot_name,
                 ":log_file": run.log_file,
-                ":conversation_id": run.conversation_id,
                 ":runtime": run.runtime,
             },
         )?;
@@ -558,18 +514,6 @@ impl<'a> AgentManager<'a> {
         Ok(())
     }
 
-    /// Delete all agent runs for a conversation.
-    ///
-    /// Child tables (`agent_run_events`, `agent_run_steps`, etc.) are removed
-    /// automatically via their `ON DELETE CASCADE` FK constraints.
-    pub fn delete_runs_for_conversation(&self, conversation_id: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM agent_runs WHERE conversation_id = :conversation_id",
-            named_params! { ":conversation_id": conversation_id },
-        )?;
-        Ok(())
-    }
-
     /// Create a new run by cloning the prompt/config from a failed run.
     ///
     /// The original run must be in a terminal state (failed or cancelled).
@@ -595,7 +539,6 @@ impl<'a> AgentManager<'a> {
             original.model.as_deref(),
             Some(run_id),
             original.bot_name.as_deref(),
-            None,
             None,
         )
     }
@@ -646,6 +589,53 @@ mod tests {
         let runs = mgr.list_for_worktree("w1").unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id, run.id);
+    }
+
+    /// The `conversations` table and `agent_runs.conversation_id` outlived their feature (#3795):
+    /// the column's foreign key names the table, so inserts fail if only the table goes.
+    /// Runs the real migrations, not the shared test template.
+    #[test]
+    fn runs_are_created_on_a_fully_migrated_database() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        crate::db::migrations::run(&conn).unwrap();
+        let foreign_keys: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1, "migrations must leave foreign keys on");
+        crate::test_helpers::insert_test_repo(&conn, "r1", "repo", "/tmp/repo");
+        crate::test_helpers::insert_test_worktree(&conn, "w1", "r1", "feat-a", "/tmp/ws/feat-a");
+        let mgr = AgentManager::new(&conn);
+
+        let worktree_run = mgr.create_run(Some("w1"), "worktree", None).unwrap();
+        let repo_run = mgr.create_repo_run("r1", "repo", None).unwrap();
+        let child_run = mgr
+            .create_child_run(Some("w1"), "child", None, &worktree_run.id, None)
+            .unwrap();
+
+        for run in [&worktree_run, &repo_run, &child_run] {
+            let fetched = mgr.get_run(&run.id).unwrap().unwrap();
+            assert_eq!(fetched.prompt, run.prompt);
+
+            let conversation_id: Option<String> = conn
+                .query_row(
+                    "SELECT conversation_id FROM agent_runs WHERE id = :id",
+                    rusqlite::named_params! { ":id": run.id },
+                    |row| row.get("conversation_id"),
+                )
+                .unwrap();
+            assert_eq!(conversation_id, None);
+
+            let json = serde_json::to_value(&fetched).unwrap();
+            assert!(json.get("conversation_id").is_none());
+        }
+
+        let conversations: i64 = conn
+            .query_row("SELECT COUNT(*) AS cnt FROM conversations", [], |row| {
+                row.get("cnt")
+            })
+            .unwrap();
+        assert_eq!(conversations, 0);
     }
 
     #[test]
@@ -971,7 +961,6 @@ mod tests {
                 None,
                 None,
                 Some("/tmp/agent-logs/run.log"),
-                None,
             )
             .unwrap();
 

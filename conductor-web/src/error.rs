@@ -12,8 +12,6 @@ pub enum ApiError {
     NotFound(String),
     /// 503 Service Unavailable (e.g. optional feature not configured).
     ServiceUnavailable(String),
-    /// 415 Unsupported Media Type (unexpected Content-Type header).
-    UnsupportedMediaType(String),
     /// 422 Unprocessable Entity (malformed or incomplete request body).
     UnprocessableEntity(String),
 }
@@ -26,7 +24,6 @@ impl IntoResponse for ApiError {
             }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
-            ApiError::UnsupportedMediaType(msg) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg),
             ApiError::UnprocessableEntity(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
             ApiError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal request error");
@@ -42,23 +39,18 @@ impl IntoResponse for ApiError {
                     | ConductorError::GatePlanUnavailable { .. }
                     | ConductorError::WorkflowStepNotInRun { .. }
                     | ConductorError::AgentRunNotFound { .. }
-                    | ConductorError::FeedbackNotFound { .. }
-                    | ConductorError::AgentRunNotInConversation { .. }
-                    | ConductorError::FeedbackRunMismatch { .. }
-                    | ConductorError::ConversationNotFound { .. } => StatusCode::NOT_FOUND,
+                    | ConductorError::FeedbackNotFound { .. } => StatusCode::NOT_FOUND,
                     ConductorError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,
                     ConductorError::RepoAlreadyExists { .. }
                     | ConductorError::WorktreeAlreadyExists { .. }
                     | ConductorError::IssueSourceAlreadyExists { .. }
                     | ConductorError::TicketAlreadyLinked
                     | ConductorError::WorkflowRunAlreadyActive { .. }
-                    | ConductorError::ConversationHasActiveRun { .. }
                     | ConductorError::UsageAdmissionRefused(_) => StatusCode::CONFLICT,
                     ConductorError::TicketSync(_) => StatusCode::BAD_GATEWAY,
                     ConductorError::Agent(_)
                     | ConductorError::InvalidInput(_)
-                    | ConductorError::UnknownSourceType(_)
-                    | ConductorError::NoPendingFeedbackForRun { .. } => StatusCode::BAD_REQUEST,
+                    | ConductorError::UnknownSourceType(_) => StatusCode::BAD_REQUEST,
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
                 let msg = err.to_string();
