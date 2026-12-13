@@ -1745,6 +1745,8 @@ impl<'a> GateActionView<'a> {
 
     /// The scroll offset after paging the prompt in a terminal of size `area`. It never goes
     /// past the end, so paging back up moves at once.
+    // Used by the binary (`app`), which the lib target doesn't compile.
+    #[allow(dead_code)]
     pub fn paged_offset(&self, area: Rect, theme: &Theme, down: bool) -> u16 {
         let layout = self.layout(area, theme);
         // Keep one row of the previous page in view.
