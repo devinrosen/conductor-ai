@@ -162,3 +162,47 @@ fn verify_feedback_ownership(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use conductor_core::agent::StepStatus;
+    use conductor_core::test_helpers::insert_test_plan_step;
+    use tower::ServiceExt;
+
+    use crate::routes::api_router;
+    use crate::state::AppState;
+    use crate::test_helpers::seeded_state_with_agent_run;
+
+    async fn get_json(uri: &str, state: AppState) -> serde_json::Value {
+        let response = api_router()
+            .with_state(state)
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Runs made before 0.30.0 have a plan, which only the TUI shows (#3810).
+    #[tokio::test]
+    async fn agent_run_responses_have_no_plan() {
+        let (state, _tmp) = seeded_state_with_agent_run();
+        {
+            let db = state.db.lock().await;
+            insert_test_plan_step(&db, "ar1", 0, "Old step", StepStatus::Pending);
+        }
+
+        let list = get_json("/api/agent/runs", state.clone()).await;
+        let one = get_json("/api/agent/runs/ar1", state).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        for run in [&list[0], &one] {
+            assert_eq!(run["id"], "ar1");
+            assert!(run.get("plan").is_none(), "{run}");
+        }
+    }
+}

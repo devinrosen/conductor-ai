@@ -88,4 +88,14 @@ mod tests {
             assert!(doc.pointer(pointer).is_some(), "{r} does not resolve");
         }
     }
+
+    #[test]
+    fn agent_run_schema_has_no_plan() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let properties = &schemas["AgentRun"]["properties"];
+        assert!(properties.get("id").is_some(), "{properties}");
+        assert!(properties.get("plan").is_none(), "{properties}");
+        assert!(schemas.get("PlanStep").is_none());
+    }
 }

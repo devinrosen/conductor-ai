@@ -44,9 +44,9 @@ fn git_recent_commits(worktree_path: &str) -> Vec<String> {
 
 /// Build a startup context block to prepend to the agent prompt.
 ///
-/// Pulls worktree info, linked ticket, prior run plans, recent commits,
-/// and prior run summaries from the database. Always includes the feedback
-/// protocol so agents know how to request human input mid-run.
+/// Pulls worktree info, linked ticket, recent commits, and prior run summaries
+/// from the database. Always includes the feedback protocol so agents know how
+/// to request human input mid-run.
 pub fn build_startup_context(
     conn: &Connection,
     config: &Config,
@@ -92,26 +92,6 @@ pub fn build_startup_context(
     let mgr = AgentManager::new(conn);
     if let Ok(runs) = mgr.list_for_worktree(wt_id) {
         let prior_runs: Vec<_> = runs.iter().filter(|r| r.id != current_run_id).collect();
-
-        // Plan steps from the most recent run that has a plan
-        if let Some(run_with_plan) = prior_runs.iter().find(|r| r.plan.is_some()) {
-            if let Some(ref plan) = run_with_plan.plan {
-                let plan_lines: Vec<String> = plan
-                    .iter()
-                    .enumerate()
-                    .map(|(i, step)| {
-                        let marker = if step.done { "✅" } else { "⏳" };
-                        format!("{}. {} {}", i + 1, marker, step.description)
-                    })
-                    .collect();
-                if !plan_lines.is_empty() {
-                    sections.push(format!(
-                        "**Plan steps (from prior run):**\n{}",
-                        plan_lines.join("\n")
-                    ));
-                }
-            }
-        }
 
         // Prior run summary (from last completed or failed run)
         if let Some(last_run) = prior_runs
@@ -173,8 +153,8 @@ mod tests {
     use super::*;
     use crate::agent::manager::AgentManager;
     use crate::agent::status::{AgentRunStatus, StepStatus};
-    use crate::agent::types::PlanStep;
     use crate::config::Config;
+    use crate::test_helpers::insert_test_plan_step;
 
     fn setup_conn() -> rusqlite::Connection {
         crate::agent::manager::setup_db()
@@ -276,31 +256,20 @@ mod tests {
     }
 
     #[test]
-    fn test_startup_context_includes_prior_plan_steps() {
+    fn test_startup_context_omits_prior_plan_steps() {
         let conn = setup_conn();
         let mgr = AgentManager::new(&conn);
 
-        // Create a prior completed run with a plan
+        // A completed run from before 0.30.0, when runs still had a plan
         let prior = mgr.create_run(Some("w1"), "Prior work", None).unwrap();
-        let steps = vec![
-            PlanStep {
-                description: "Read the code".to_string(),
-                done: true,
-                status: StepStatus::Completed,
-                ..Default::default()
-            },
-            PlanStep {
-                description: "Write tests".to_string(),
-                done: true,
-                status: StepStatus::Completed,
-                ..Default::default()
-            },
-            PlanStep {
-                description: "Implement feature".to_string(),
-                ..Default::default()
-            },
-        ];
-        mgr.update_run_plan(&prior.id, &steps).unwrap();
+        insert_test_plan_step(&conn, &prior.id, 0, "Read the code", StepStatus::Completed);
+        insert_test_plan_step(
+            &conn,
+            &prior.id,
+            1,
+            "Implement feature",
+            StepStatus::Pending,
+        );
         mgr.update_run_completed(
             &prior.id,
             None,
@@ -319,10 +288,13 @@ mod tests {
         let current = mgr.create_run(Some("w1"), "Continue work", None).unwrap();
 
         let ctx = build_startup_context(&conn, &Config::default(), Some("w1"), &current.id, "/tmp");
-        assert!(ctx.contains("**Plan steps (from prior run):**"));
-        assert!(ctx.contains("1. ✅ Read the code"));
-        assert!(ctx.contains("2. ✅ Write tests"));
-        assert!(ctx.contains("3. ⏳ Implement feature"));
+        assert!(!ctx.contains("Plan steps"), "{ctx}");
+        assert!(!ctx.contains("Read the code"), "{ctx}");
+        assert!(!ctx.contains("Implement feature"), "{ctx}");
+        assert!(
+            ctx.contains("**Prior run outcome (completed):** All done"),
+            "{ctx}"
+        );
     }
 
     #[test]
