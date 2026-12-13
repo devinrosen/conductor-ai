@@ -81,9 +81,6 @@ fn install_commands(checkout: &Path, web: bool) -> Vec<InstallStep> {
         cargo_install("conductor-tui"),
     ];
     if web {
-        let frontend = checkout.join("conductor-web").join("frontend");
-        steps.push((frontend.clone(), vec!["bun".into(), "install".into()]));
-        steps.push((frontend, vec!["bun".into(), "run".into(), "build".into()]));
         steps.push(cargo_install("conductor-web"));
     }
     steps
@@ -315,12 +312,12 @@ mod tests {
     #[test]
     fn install_commands_with_web() {
         let steps = install_commands(Path::new("/repo"), true);
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 3);
         assert_eq!(steps[1].1[3], "conductor-tui");
-        assert_eq!(steps[2].1, ["bun", "install"]);
-        assert_eq!(steps[3].1, ["bun", "run", "build"]);
-        assert!(steps[2].0.ends_with("conductor-web/frontend"));
-        assert!(steps[4].1.contains(&"conductor-web".to_string()));
+        assert_eq!(steps[2].1[3], "conductor-web");
+        assert!(steps
+            .iter()
+            .all(|(cwd, a)| cwd == Path::new("/repo") && a[0] == "cargo"));
     }
 
     fn record(pid: u32, kind: ProcessKind) -> ProcessRecord {

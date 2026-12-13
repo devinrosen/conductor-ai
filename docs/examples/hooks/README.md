@@ -86,8 +86,6 @@ Additional variables for specific events:
    conductor notifications test workflow_run.completed
    ```
 
-   Or from the web UI: **Settings → Notification Hooks → Send test event**.
-
 ## Event Names
 
 | Event | Fires when |

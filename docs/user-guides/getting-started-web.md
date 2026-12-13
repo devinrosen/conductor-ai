@@ -1,23 +1,23 @@
-# Getting Started with Conductor Web
+# Getting Started with the Conductor API Server
 
-This guide covers running the `conductor-web` UI — a browser-based interface for managing repos, worktrees, tickets, and workflow runs.
+This guide covers running `conductor-web`, the API server behind the [iPhone app](https://github.com/devinrosen/conductor-mobile-ios). It serves the `/api` routes and live events (`/api/events`), and runs background jobs such as gate and feedback alerts. It has no web pages: any path outside its routes returns a 404.
 
 ## Prerequisites
 
 - Everything listed in [Getting Started with the CLI](getting-started-cli.md)
-- **[Bun](https://bun.sh/)** — for building the frontend
 
 ## Build & Run
 
 ```bash
-# Build the React frontend (must be done first)
-cd conductor-web/frontend && bun install && bun run build && cd ../..
-
-# Build and run the web server
+# From a checkout
 cargo run --bin conductor-web
+
+# Or install it into ~/.cargo/bin and run it from anywhere
+./install-web.sh
+conductor-web
 ```
 
-The server starts at **http://localhost:3000**.
+The server starts at **http://localhost:3000**. Check it with `curl http://localhost:3000/health`. The API reference is at http://localhost:3000/api/docs, and the OpenAPI document at `/api/openapi.json`.
 
 ## Custom Bind Address
 
@@ -42,7 +42,7 @@ CONDUCTOR_PORT=8080 cargo run --bin conductor-web
 
 ## Remote Access via Tailscale
 
-If you want to access the web UI from another device on your [Tailscale](https://tailscale.com/) network, use `tailscale serve` to proxy traffic to the local server:
+If you want to reach the server from your phone or another device on your [Tailscale](https://tailscale.com/) network, use `tailscale serve` to proxy traffic to the local server:
 
 ```bash
 tailscale serve --bg 3000

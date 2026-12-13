@@ -10,7 +10,7 @@ Prior step context: {{prior_context}}
 Full context history: {{prior_contexts}}
 
 Focus exclusively on:
-- Crate boundaries: conductor-core is the library; CLI/TUI/web/desktop are thin consumers
+- Crate boundaries: conductor-core is the library; CLI/TUI/web are thin consumers
 - Manager pattern consistency: all domain logic uses `Manager::new(&Connection, &Config)` with CRUD methods
 - API surface consistency across managers (RepoManager, WorktreeManager, AgentManager, etc.)
 - Layer violations: binary crates must not reach into internal DB logic or bypass managers

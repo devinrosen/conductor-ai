@@ -26,7 +26,7 @@ A stopgap exists outside conductor: a personal Claude Code plugin (`devinrosen/c
 - Typing into a session from conductor, beyond the start prompt at launch.
 - Tracking sessions outside conductor worktrees. (Originally this included a repo's main checkout; since #3763 those sessions are recorded, see decision 8.)
 - Interactive tools other than Claude Code.
-- A terminal in the web UI.
+- A terminal in the iPhone app.
 
 ## Proposed Design
 
@@ -326,7 +326,7 @@ The phases are ordered so that each one ships something usable. Each phase has a
 
 ## Future
 
-- **Answering from the phone.** A `PermissionRequest` hook can return an allow or deny decision, and conductor's feedback mechanism could carry it: the web or a phone answers, and the hook returns the answer. But a hook that waits for an answer blocks the session by design, which conflicts with section 3. That needs its own design: a bounded wait that falls back to the terminal prompt, and a way to cancel the remote request when the developer answers locally first. TASTE.md requires interactive features to work from a phone browser, so this is the next RFC after this one ships.
+- **Answering from the phone.** A `PermissionRequest` hook can return an allow or deny decision, and conductor's feedback mechanism could carry it: the web or a phone answers, and the hook returns the answer. But a hook that waits for an answer blocks the session by design, which conflicts with section 3. That needs its own design: a bounded wait that falls back to the terminal prompt, and a way to cancel the remote request when the developer answers locally first. TASTE.md requires interactive features to work from a phone, so this is the next RFC after this one ships.
 - **Other interactive tools,** for any that expose comparable hooks.
 
 ## Related
@@ -460,7 +460,7 @@ The worktree detail pane reads `Agent: [running] 0 turns · 41.7s (4 runs) — p
 
 #### Web Attention Required
 
-`conductor-web` built after `bun install && bun run build` (`frontend/dist` was empty). Attention Required is driven by the worktree's `agent_status == waiting_for_feedback` plus `GET /api/worktrees/{id}/agent/feedback`. Both returned the interactive run's pending request ("Permission: Bash touch …", and "Idle: ready" when idle used feedback), so the section shows interactive sessions with no change. Checked through the API, not in a browser. Its Respond and Dismiss buttons would write a response nothing reads; notify-only would need to hide them for interactive runs.
+(The web frontend this section describes was removed in #3804; the API it was checked through remains.) Attention Required is driven by the worktree's `agent_status == waiting_for_feedback` plus `GET /api/worktrees/{id}/agent/feedback`. Both returned the interactive run's pending request ("Permission: Bash touch …", and "Idle: ready" when idle used feedback), so the section shows interactive sessions with no change. Checked through the API, not in a browser. Its Respond and Dismiss buttons would write a response nothing reads; notify-only would need to hide them for interactive runs.
 
 #### Denied permission and resume
 

@@ -11,11 +11,10 @@ use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use conductor_web::assets::static_handler;
 use conductor_web::events::{ConductorEvent, EventBus};
+use conductor_web::fallback::app_router;
 use conductor_web::openapi::ApiDoc;
 use conductor_web::push::{self, PushPayload};
-use conductor_web::routes::api_router;
 use conductor_web::state::AppState;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
@@ -875,7 +874,7 @@ async fn main() -> Result<()> {
         );
     }
 
-    let mut origins: Vec<HeaderValue> = vec![
+    let origins: Vec<HeaderValue> = vec![
         format!("http://localhost:{port}")
             .parse()
             .expect("localhost CORS origin is always valid for a u16 port"),
@@ -883,12 +882,6 @@ async fn main() -> Result<()> {
             .parse()
             .expect("localhost CORS origin is always valid for a u16 port"),
     ];
-    if let Ok(v) = "http://localhost:5173".parse() {
-        origins.push(v);
-    }
-    if let Ok(v) = "http://127.0.0.1:5173".parse() {
-        origins.push(v);
-    }
 
     let cors = CorsLayer::new()
         .allow_origin(origins)
@@ -901,9 +894,8 @@ async fn main() -> Result<()> {
         ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
-    let app = api_router()
+    let app = app_router()
         .merge(SwaggerUi::new("/api/docs").url("/api/openapi.json", ApiDoc::openapi()))
-        .fallback(static_handler)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state);

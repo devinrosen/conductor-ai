@@ -22,8 +22,8 @@
 #   3. For every later `release/*` branch with no `v` tag, fast-forward it to main when it
 #      has no commits of its own (a plain, non-force push). Otherwise print that main needs
 #      merging in; this script never merges or force-pushes.
-#   4. `./install-cli.sh`, then `./install-web.sh` (builds the frontend with bun and installs
-#      conductor-web; a failure is left over, not fatal). After a web install, each running
+#   4. `./install-cli.sh`, then `./install-web.sh` (installs conductor-web;
+#      a failure is left over, not fatal). After a web install, each running
 #      conductor-web that predates it (`conductor dev processes --json`, kind web, stale) is
 #      reported as a manual restart step with its PID, where it runs (tmux pane or tty, when
 #      known) and why it's stale; nothing is signalled. Then
@@ -359,12 +359,12 @@ else
   ./install-cli.sh
   if [[ ! -x ./install-web.sh ]]; then
     echo "warning: no ./install-web.sh in this checkout; conductor-web not installed"
-    leftover "install conductor-web: build conductor-web/frontend with bun, then cargo install --path conductor-web --locked --force"
+    leftover "install conductor-web: cargo install --path conductor-web --locked --force"
   elif ./install-web.sh; then
     report_stale_web
   else
     echo "warning: ./install-web.sh failed; conductor-web not installed"
-    leftover "install conductor-web: ./install-web.sh (needs bun)"
+    leftover "install conductor-web: ./install-web.sh"
   fi
   if [[ $base_ok == 0 ]]; then
     echo "skipping conductor pipeline fetch $v: the release assets are missing"

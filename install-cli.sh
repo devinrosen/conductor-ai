@@ -7,7 +7,7 @@
 # `conductor dev reinstall`.
 #
 # Usage: ./install-cli.sh [--web]
-#   --web  also build the frontend and install conductor-web (./install-web.sh, needs bun)
+#   --web  also install conductor-web (./install-web.sh)
 set -e
 
 web=0

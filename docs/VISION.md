@@ -22,7 +22,7 @@ Developer workflows that span multiple repositories need a consistent way to:
 - See issues and tickets from GitHub and Jira in one place, tied to the repo they belong to
 - Orchestrate AI-assisted development (planning, implementation, review) against any registered repo
 
-Today this is done ad-hoc with shell scripts, per-project CLAUDE.md files, and manual context switching. Conductor productizes this into a local-first service with a TUI (primary) and optional desktop/web app.
+Today this is done ad-hoc with shell scripts, per-project CLAUDE.md files, and manual context switching. Conductor productizes this into a local-first service with a TUI (primary) and an API server for the iPhone app.
 
 ## Core Concepts
 
@@ -127,9 +127,9 @@ Primary interface. Built with Ratatui + Crossterm. Imports `conductor-core` dire
 
 The TUI polls the SQLite database on a short interval (1-2s) to detect changes made by CLI commands in other terminals. This is cheap — SQLite reads from WAL are fast and the query set is small.
 
-### App (future, optional)
+### iPhone app
 
-A Tauri v2 desktop app or a localhost web UI. Would require the v2 daemon to avoid SQLite contention with the TUI. Not in scope for v1.
+An iPhone app, served by the `conductor-web` API server. An earlier web UI and Tauri desktop app were removed in #3804.
 
 ## Data Model
 
@@ -422,7 +422,7 @@ The library-first architecture is the right choice for v1, but several limitatio
 
 The daemon becomes necessary when any of these are true:
 
-1. **Multiple concurrent clients.** A desktop/web app needs to access the same state as the TUI — two processes doing direct SQLite writes will cause contention beyond what WAL mode handles gracefully.
+1. **Multiple concurrent clients.** An app needs to access the same state as the TUI — two processes doing direct SQLite writes will cause contention beyond what WAL mode handles gracefully.
 2. **Real-time reactivity.** You want file watchers (detect new commits), webhook listeners (GitHub/Jira push events), or CI status polling running continuously, not just when the TUI is open.
 3. **Background sync is critical.** Cron-based `conductor tickets sync` isn't sufficient — you need sub-minute freshness or want push-based updates.
 4. **AI agents as clients.** Orchestration agents need to create worktrees, read tickets, and update session state concurrently with a human using the TUI.
