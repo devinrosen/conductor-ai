@@ -750,14 +750,16 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
 The Rust tests replay the old scripts' recorded outputs byte for byte, including one quirk kept
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
-**How scripts call `conductor pipeline`.** Every script call to a `conductor pipeline` subcommand
-(`verify-config`, `verify-plan`, `review-state`, `hook-context`, `commit-message`, `pr-body`) goes
-through `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
+**How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
+`review-state`, `hook-context`, `commit-message` and `pr-body` subcommands go through
+`pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
 subcommand is missing (an older conductor, or none), so it can fail closed or fall back as
-described above. A base script that starts calling a new subcommand also needs `min_conductor`
-raised ([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
+described above. The exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
+directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it. A base
+script that starts calling a new subcommand also needs `min_conductor` raised
+([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
 **Disputed-only re-review (#3720).** After a pushback-only cycle (triage pushed back on every
 remaining finding, nothing to address), `iterate-pr` and `quick-fix-pr` re-run `review-pr` so the
