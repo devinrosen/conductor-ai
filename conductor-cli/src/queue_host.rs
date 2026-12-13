@@ -442,4 +442,27 @@ mod tests {
         assert!(err.contains("failed to start"), "{err}");
         assert!(dir.path().join("logs").join("queue-runner.log").exists());
     }
+
+    /// The runner gets the caller's database as `CONDUCTOR_DB_PATH`. What its runs then do
+    /// with it is covered by `scratch_home_in_agent_step` in `tests/cli_tests.rs` (#3828).
+    #[test]
+    fn the_runner_is_started_on_the_callers_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("conductor-stub");
+        std::fs::write(&exe, "#!/bin/sh\necho \"db=$CONDUCTOR_DB_PATH args=$*\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = dir.path().join("conductor.db");
+        let log = dir.path().join("queue-runner.log");
+        spawn_queue_runner(&exe, Some(&db), &log).unwrap();
+
+        let want = format!("db={} args=queue run --foreground\n", db.display());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut got = String::new();
+        while got != want && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            got = std::fs::read_to_string(&log).unwrap();
+        }
+        assert_eq!(got, want);
+    }
 }

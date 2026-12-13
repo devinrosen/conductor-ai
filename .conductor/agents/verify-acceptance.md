@@ -31,7 +31,7 @@ Rules:
 - Never edit tracked files, commit, push, comment on, merge or close anything.
 - Leave the working tree clean: put scratch output under `$TMPDIR`. A tree you changed is refused after you finish.
 - Never install binaries over the user's own (a repo's install script, `cargo install`, `npm install -g` and the like); run the binaries built in this worktree.
-- Follow the recipe's data-safety rules exactly. When unsure whether something touches real data, use a scratch home or skip it and say so.
+- Follow the recipe's data-safety rules exactly. When unsure whether something touches real data, use a scratch home or skip it and say so. For `conductor`, a scratch home means setting `CONDUCTOR_HOME` to a temp dir and unsetting `CONDUCTOR_DB_PATH`, which otherwise wins and can name the real database.
 - Report what happened, including failures. Do not soften a failed criterion.
 - Never record a check as `pass` from CI unless the reader reports it passed on the same commit as `HEAD`.
 - The Bash tool stops a command after 10 minutes. Start any check that may run longer (a full test or fixture suite, or one the recipe says to run detached) in the background, with its output in a file under `$TMPDIR`: for example `log=$(mktemp "${TMPDIR:-/tmp}/check.XXXXXX"); nohup <cmd> > "$log" 2>&1 & echo "pid=$! log=$log"`. Then poll the log with commands that each return within about 9 minutes, such as a loop that waits for the check's result line or for the PID to exit, or repeated short `grep`/`tail` calls. Repeat until the check ends. Stay in the foreground the whole time: never end your turn while a check is still running. Take the result from the log (its summary line and the check's own outcome), not from the polling command.

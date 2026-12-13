@@ -79,7 +79,7 @@ Background: [Test isolation](docs/development.md#test-isolation).
 
 A binary refuses to open a database whose schema version is newer than it knows. The first binary with a new migration that opens `~/.conductor/conductor.db` migrates it and locks out every older installed binary: the MCP server, TUI, web server and the `conductor` that workflow script steps call.
 
-- **Never run a new-migration branch's build against the real home.** Use a scratch `CONDUCTOR_HOME`.
+- **Never run a new-migration branch's build against the real home.** Use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset ([it wins](docs/architecture.md#schema-compatibility)).
 - Upgrade all installed binaries together.
 - **Don't drop the unused tables and columns:** `conversations`, `agent_runs.conversation_id`, `agent_run_steps`, `agent_runs.plan`, `push_subscriptions`. Dropping `conversations` makes every insert into `agent_runs` fail. [Why each stays](docs/architecture.md#unused-tables-and-columns-that-stay).
 
@@ -122,7 +122,7 @@ Read [docs/releasing.md](docs/releasing.md) before doing any of steps 3 to 6.
 
 1. **Per-issue PRs** target the release branch and are squash-merged, one issue per PR, with a written commit message. The `verify-and-merge` workflow does this for a reviewed PR.
 2. **After each merge,** merge the release branch into the next open PR, build and test it, and let CI run again. Parallel PRs can break each other without a textual conflict.
-3. **Smoke** `ticket-to-pr`, `iterate-pr` and `review-pr`, and the downstream repos (`scripts/release/smoke-downstream.sh`), with the binary built from the release branch. Try a migration against a scratch `CONDUCTOR_HOME`.
+3. **Smoke** `ticket-to-pr`, `iterate-pr` and `review-pr`, and the downstream repos (`scripts/release/smoke-downstream.sh`), with the binary built from the release branch. Try a migration against a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
 4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. If a change must land after it, merge the change and run `bump.sh --remake X.Y.Z`.
 5. **Release PR:** `release/X.Y.Z` → `main`, **rebase-merged**. Its description becomes the release notes. The Release workflow then tags `vX.Y.Z`.
 6. **Finish:** run `scripts/release/finish.sh X.Y.Z` from the main checkout, then do the manual steps it prints.

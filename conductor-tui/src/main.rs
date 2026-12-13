@@ -19,6 +19,8 @@ use config::{ensure_tui_dirs, load_tui_config};
 use theme::Theme;
 
 fn main() -> Result<()> {
+    // First, while this is the only thread: it can change the environment.
+    conductor_core::config::drop_redundant_db_path_env();
     conductor_core::build_info::init(conductor_core::git_build_info!());
 
     // Handled before touching the terminal; `conductor dev reinstall` uses it.

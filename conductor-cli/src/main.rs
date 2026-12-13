@@ -18,6 +18,8 @@ use commands::{
 };
 
 fn main() -> Result<()> {
+    // First, while this is the only thread: it can change the environment.
+    conductor_core::config::drop_redundant_db_path_env();
     conductor_core::build_info::init(conductor_core::git_build_info!());
 
     let cli = Cli::parse();
