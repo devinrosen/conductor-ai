@@ -622,7 +622,6 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
         // early-return at the top of map_key — see the early branch.
 
         match key.code {
-            KeyCode::Char('X') if !is_active => return Action::ClearConversation,
             KeyCode::Char('x') if is_active => return Action::StopAgent,
             KeyCode::Char('R') if is_failed => return Action::RestartAgent,
             KeyCode::Char('f') if is_waiting_for_feedback => return Action::SubmitFeedback,
@@ -1394,6 +1393,15 @@ mod tests {
         assert!(!matches!(
             map_key(key(KeyCode::Char('p')), &state),
             Action::LaunchAgent
+        ));
+    }
+
+    #[test]
+    fn worktree_detail_shift_x_is_unbound_without_active_run() {
+        let state = worktree_detail_state_with_focus(WorktreeDetailFocus::InfoPanel);
+        assert!(matches!(
+            map_key(key(KeyCode::Char('X')), &state),
+            Action::None
         ));
     }
 

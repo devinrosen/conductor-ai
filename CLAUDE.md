@@ -119,7 +119,7 @@ All git operations and GitHub sync use `std::process::Command` (synchronous subp
 SQLite at `~/.conductor/conductor.db` with WAL mode, foreign keys on, 5s busy timeout. Schema managed via versioned migrations in `conductor-core/src/db/migrations/`. Key tables by domain:
 - **Repos/worktrees:** `repos`, `repo_issue_sources`, `worktrees`
 - **Tickets:** `tickets`, `ticket_labels`, `ticket_dependencies`
-- **Agent runs:** `agent_runs`, `agent_run_events`, `agent_created_issues`, `conversations`
+- **Agent runs:** `agent_runs`, `agent_run_events`, `agent_created_issues`. The `conversations` table and `agent_runs.conversation_id` are unused but stay: dropping the table makes every insert into `agent_runs` fail on its foreign key (#3795)
 - **Workflows:** `workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`
 - **Queue:** `queue_items` (the machine-wide milestone queue: one live item per ticket, ordered by `position`), `queue_runner` (one row: the runner's PID, heartbeat, stop request, admission hold and last error)
 - **Misc:** `notification_log`, `push_subscriptions`, `usage_readings`

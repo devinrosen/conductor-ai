@@ -1,5 +1,4 @@
 pub mod agent;
-pub mod conversation;
 pub mod dev;
 pub mod mcp;
 pub mod notifications;

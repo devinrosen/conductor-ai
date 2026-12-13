@@ -15,7 +15,7 @@ pub(super) const AGENT_RUN_SELECT: &str =
      cost_usd, num_turns, duration_ms, started_at, ended_at, log_file, \
      model, plan, parent_run_id, \
      input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, \
-     bot_name, conversation_id, subprocess_pid, \
+     bot_name, subprocess_pid, \
      COALESCE(runtime, 'claude') AS runtime, idle_since, \
      subprocess_started_at, COALESCE(usage_estimated, 0) AS usage_estimated FROM agent_runs";
 
@@ -86,8 +86,6 @@ macro_rules! agent_run_cols {
             $alias,
             "bot_name, ",
             $alias,
-            "conversation_id, ",
-            $alias,
             "subprocess_pid, ",
             "COALESCE(",
             $alias,
@@ -142,8 +140,6 @@ macro_rules! agent_run_cols {
             "cache_creation_input_tokens, ",
             $alias,
             "bot_name, ",
-            $alias,
-            "conversation_id, ",
             $alias,
             "subprocess_pid, ",
             "COALESCE(",
@@ -258,7 +254,6 @@ pub(super) fn row_to_agent_run(row: &rusqlite::Row) -> rusqlite::Result<AgentRun
         cache_read_input_tokens: row.get("cache_read_input_tokens")?,
         cache_creation_input_tokens: row.get("cache_creation_input_tokens")?,
         bot_name: row.get("bot_name")?,
-        conversation_id: row.get("conversation_id")?,
         subprocess_pid: row.get("subprocess_pid")?,
         runtime: row.get("runtime")?,
         idle_since: row.get("idle_since")?,
@@ -319,7 +314,6 @@ mod tests {
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
         "bot_name",
-        "conversation_id",
         "subprocess_pid",
         "runtime",
         "idle_since",
@@ -463,7 +457,6 @@ mod tests {
         assert_eq!(run.cache_read_input_tokens, Some(500));
         assert_eq!(run.cache_creation_input_tokens, Some(100));
         assert_eq!(run.bot_name.as_deref(), Some("my-bot"));
-        assert!(run.conversation_id.is_none());
         assert!(run.subprocess_pid.is_none());
     }
 
@@ -498,7 +491,6 @@ mod tests {
         assert!(run.cache_read_input_tokens.is_none());
         assert!(run.cache_creation_input_tokens.is_none());
         assert!(run.bot_name.is_none());
-        assert!(run.conversation_id.is_none());
         assert!(run.subprocess_pid.is_none());
     }
 
