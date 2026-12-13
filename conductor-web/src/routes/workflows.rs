@@ -1100,7 +1100,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for base in [
             "/api/workflows/runs?status=completed",
-            "/api/workflows/runs?worktree=w1",
+            "/api/workflows/runs?status=completed&worktree=w1",
         ] {
             let sep = if base.contains('?') { '&' } else { '?' };
             let (status, body) = rt.block_on(get_response(base, state.clone()));
