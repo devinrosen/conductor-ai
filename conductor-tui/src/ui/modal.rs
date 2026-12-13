@@ -1616,58 +1616,72 @@ fn format_source_config_lines(source: &IssueSource) -> Vec<String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_gate_action(
-    frame: &mut Frame,
-    area: Rect,
-    gate_prompt: &str,
-    feedback: &str,
-    options: &[String],
-    selected: &[bool],
-    focused_option: usize,
-    theme: &Theme,
-) {
-    let height = if options.is_empty() { 40 } else { 60 };
-    let popup = centered_rect(60, height, area);
-    frame.render_widget(Clear, popup);
+/// What the gate modal shows.
+pub struct GateActionView<'a> {
+    pub gate_prompt: &'a str,
+    pub feedback: &'a str,
+    pub options: &'a [String],
+    pub selected: &'a [bool],
+    pub focused_option: usize,
+    /// First visible row of the wrapped prompt; limited to the prompt's length when drawn.
+    pub scroll_offset: u16,
+}
 
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "Gate Prompt:",
-            Style::default()
-                .fg(theme.group_header)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::raw(gate_prompt)),
-        Line::from(""),
-    ];
+/// Where the parts of the gate modal go.
+struct GateActionLayout {
+    popup: Rect,
+    heading: Rect,
+    prompt: Rect,
+    /// The feedback input or the checklist, always below the prompt.
+    answer: Rect,
+    /// Highest scroll offset that still fills the prompt area; 0 when the prompt fits.
+    max_scroll: u16,
+}
 
-    if options.is_empty() {
-        // Binary approve/reject mode.
-        lines.push(Line::from(Span::styled(
-            "Feedback (optional):",
-            Style::default().fg(theme.label_secondary),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled("> ", Style::default().fg(theme.border_focused)),
-            Span::styled(
-                feedback,
-                Style::default().add_modifier(Modifier::UNDERLINED),
-            ),
-            Span::styled("_", Style::default().fg(theme.border_focused)),
-        ]));
-    } else {
+/// Rows `paragraph` takes when wrapped to `width`.
+fn wrapped_rows(paragraph: &Paragraph, width: u16) -> u16 {
+    u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX)
+}
+
+fn wrapped(lines: Vec<Line<'_>>) -> Paragraph<'_> {
+    Paragraph::new(lines).wrap(Wrap { trim: false })
+}
+
+impl<'a> GateActionView<'a> {
+    fn prompt(&self) -> Paragraph<'a> {
+        wrapped(self.gate_prompt.lines().map(Line::from).collect())
+    }
+
+    /// The feedback input or the checklist.
+    fn answer_lines(&self, theme: &Theme) -> Vec<Line<'a>> {
+        if self.options.is_empty() {
+            // Binary approve/reject mode.
+            return vec![
+                Line::from(Span::styled(
+                    "Feedback (optional):",
+                    Style::default().fg(theme.label_secondary),
+                )),
+                Line::from(vec![
+                    Span::styled("> ", Style::default().fg(theme.border_focused)),
+                    Span::styled(
+                        self.feedback,
+                        Style::default().add_modifier(Modifier::UNDERLINED),
+                    ),
+                    Span::styled("_", Style::default().fg(theme.border_focused)),
+                ]),
+            ];
+        }
         // Checklist mode.
-        lines.push(Line::from(Span::styled(
-            "Select items (Space to toggle):",
-            Style::default().fg(theme.label_secondary),
-        )));
-        lines.push(Line::from(""));
-        for (i, (opt, &chk)) in options.iter().zip(selected.iter()).enumerate() {
-            let is_focused = i == focused_option;
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "Select items (Space to toggle):",
+                Style::default().fg(theme.label_secondary),
+            )),
+            Line::from(""),
+        ];
+        for (i, (opt, &chk)) in self.options.iter().zip(self.selected).enumerate() {
             let checkbox = if chk { "[x] " } else { "[ ] " };
-            let row_style = if is_focused {
+            let row_style = if i == self.focused_option {
                 Style::default()
                     .fg(theme.border_focused)
                     .add_modifier(Modifier::BOLD)
@@ -1697,13 +1711,73 @@ pub fn render_gate_action(
             Span::styled("Esc", Style::default().fg(theme.label_secondary)),
             Span::raw(" = cancel"),
         ]));
+        lines
     }
+
+    fn layout(&self, area: Rect, theme: &Theme) -> GateActionLayout {
+        let height = if self.options.is_empty() { 40 } else { 60 };
+        let popup = centered_rect(60, height, area);
+        let inner = Block::bordered().inner(popup);
+        let prompt_rows = wrapped_rows(&self.prompt(), inner.width);
+        let answer_rows = wrapped_rows(&wrapped(self.answer_lines(theme)), inner.width);
+
+        // A blank line and the heading above the prompt, a blank line below it. The answer
+        // gets the rows it needs, but a long one leaves a few for the prompt.
+        let free = inner.height.saturating_sub(3);
+        let answer_height = answer_rows.min(free - prompt_rows.min(3).min(free / 2));
+        let prompt_height = prompt_rows.min(free - answer_height);
+        let [heading, prompt, _, answer] = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Length(prompt_height),
+            Constraint::Length(1),
+            Constraint::Length(answer_height),
+        ])
+        .flex(Flex::Start)
+        .areas(inner);
+        GateActionLayout {
+            popup,
+            heading,
+            prompt,
+            answer,
+            max_scroll: prompt_rows - prompt_height,
+        }
+    }
+
+    /// The scroll offset after paging the prompt in a terminal of size `area`. It never goes
+    /// past the end, so paging back up moves at once.
+    // Used by the binary (`app`), which the lib target doesn't compile.
+    #[allow(dead_code)]
+    pub fn paged_offset(&self, area: Rect, theme: &Theme, down: bool) -> u16 {
+        let layout = self.layout(area, theme);
+        // Keep one row of the previous page in view.
+        let page = layout.prompt.height.saturating_sub(1).max(1);
+        let offset = self.scroll_offset.min(layout.max_scroll);
+        if down {
+            offset.saturating_add(page).min(layout.max_scroll)
+        } else {
+            offset.saturating_sub(page)
+        }
+    }
+}
+
+pub fn render_gate_action(frame: &mut Frame, area: Rect, view: &GateActionView<'_>, theme: &Theme) {
+    let layout = view.layout(area, theme);
+    frame.render_widget(Clear, layout.popup);
 
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.label_warning))
         .title(" Gate Action ");
-    if options.is_empty() {
+    if layout.max_scroll > 0 {
+        block = block.title_top(
+            Line::from(vec![
+                Span::styled(" PgUp/PgDn", Style::default().fg(theme.label_secondary)),
+                Span::raw(" scroll "),
+            ])
+            .right_aligned(),
+        );
+    }
+    if view.options.is_empty() {
         // On the border, so a long prompt or note can't push the hints out of view.
         block = block.title_bottom(Line::from(vec![
             Span::styled(
@@ -1724,12 +1798,31 @@ pub fn render_gate_action(
             Span::raw(" cancel "),
         ]));
     }
+    frame.render_widget(block, layout.popup);
 
-    let content = Paragraph::new(lines)
-        .block(block)
-        .wrap(ratatui::widgets::Wrap { trim: false });
+    let heading = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "Gate Prompt:",
+            Style::default()
+                .fg(theme.group_header)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(heading), layout.heading);
+    let offset = view.scroll_offset.min(layout.max_scroll);
+    frame.render_widget(view.prompt().scroll((offset, 0)), layout.prompt);
 
-    frame.render_widget(content, popup);
+    // When the answer doesn't fit, keep the end of the note or the focused option in view.
+    let lines = view.answer_lines(theme);
+    let shown = if view.options.is_empty() {
+        lines.len()
+    } else {
+        (view.focused_option + 3).min(lines.len())
+    };
+    let last_row = wrapped_rows(&wrapped(lines[..shown].to_vec()), layout.answer.width);
+    let answer_offset = last_row.saturating_sub(layout.answer.height);
+    frame.render_widget(wrapped(lines).scroll((answer_offset, 0)), layout.answer);
 }
 
 /// Render the in-TUI theme picker modal.
@@ -1886,6 +1979,59 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
+
+    fn gate_view(gate_prompt: &str, scroll_offset: u16) -> GateActionView<'_> {
+        GateActionView {
+            gate_prompt,
+            feedback: "",
+            options: &[],
+            selected: &[],
+            focused_option: 0,
+            scroll_offset,
+        }
+    }
+
+    #[test]
+    fn gate_prompt_paging_stops_at_both_ends() {
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 120, 40);
+        let long: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let max = gate_view(&long, 0).layout(area, &theme).max_scroll;
+        assert!(max > 0);
+
+        let mut offset = 0;
+        for _ in 0..60 {
+            offset = gate_view(&long, offset).paged_offset(area, &theme, true);
+        }
+        assert_eq!(offset, max, "paging past the end stops at the last page");
+        let up = gate_view(&long, offset).paged_offset(area, &theme, false);
+        assert!(up < max, "one page up moves at once");
+        // An offset left over from a smaller terminal is past the end.
+        let stale = gate_view(&long, u16::MAX).paged_offset(area, &theme, false);
+        assert_eq!(stale, up);
+        for _ in 0..60 {
+            offset = gate_view(&long, offset).paged_offset(area, &theme, false);
+        }
+        assert_eq!(offset, 0);
+
+        assert_eq!(
+            gate_view("Approve?", 0).paged_offset(area, &theme, true),
+            0,
+            "a prompt that fits doesn't scroll"
+        );
+    }
+
+    #[test]
+    fn gate_layout_survives_a_tiny_terminal() {
+        let theme = Theme::default();
+        let long = "word ".repeat(200);
+        for (w, h) in [(1, 1), (4, 3), (10, 6), (30, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| render_gate_action(f, f.area(), &gate_view(&long, 7), &theme))
+                .unwrap();
+        }
+    }
 
     /// With a find query on a long body, only the lines on screen run
     /// `match_ranges`, and those still show the match style (#3714).

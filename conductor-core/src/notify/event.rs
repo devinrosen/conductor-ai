@@ -145,7 +145,7 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             workflow_name: "Test Run",
             target_label: None,
             gate_type: None,
-            gate_prompt: None,
+            gate_prompt: Some("1. Test question?\n   **Default:** yes"),
             repo_slug: "test-repo",
             branch: "main",
             ticket_url: Some(ticket_url),

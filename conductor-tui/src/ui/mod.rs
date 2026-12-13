@@ -3,7 +3,7 @@ mod dashboard;
 pub mod graph;
 mod help;
 pub(crate) mod helpers;
-mod modal;
+pub(crate) mod modal;
 mod pending_gates;
 mod repo_detail;
 pub(crate) mod settings;
@@ -152,15 +152,19 @@ pub fn render(frame: &mut Frame, state: &AppState) {
             options,
             selected,
             focused_option,
+            scroll_offset,
             ..
         } => modal::render_gate_action(
             frame,
             area,
-            gate_prompt,
-            feedback,
-            options,
-            selected,
-            *focused_option,
+            &modal::GateActionView {
+                gate_prompt,
+                feedback,
+                options,
+                selected,
+                focused_option: *focused_option,
+                scroll_offset: *scroll_offset,
+            },
             &state.theme,
         ),
         Modal::EventDetail {

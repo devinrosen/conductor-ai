@@ -857,6 +857,8 @@ impl App {
                     }
                 }
             }
+            Action::GatePromptPageUp => self.page_gate_prompt(false),
+            Action::GatePromptPageDown => self.page_gate_prompt(true),
             Action::WorkflowDataRefreshed(payload) => {
                 if let Some(defs) = payload.workflow_defs {
                     self.state.data.workflow_defs = defs;

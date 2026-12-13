@@ -253,6 +253,8 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
                     KeyCode::Char('r') | KeyCode::Char('R') if ctrl => Action::RejectGate,
                     KeyCode::Esc => Action::DismissModal,
                     KeyCode::Backspace => Action::GateInputBackspace,
+                    KeyCode::PageUp => Action::GatePromptPageUp,
+                    KeyCode::PageDown => Action::GatePromptPageDown,
                     KeyCode::Char(c) if !ctrl => Action::GateInputChar(c),
                     _ => Action::None,
                 };
@@ -264,6 +266,8 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
                     KeyCode::Char(' ') => Action::GateToggleOption,
                     KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => Action::ApproveGate,
                     KeyCode::Char('n') | KeyCode::Char('N') => Action::RejectGate,
+                    KeyCode::PageUp => Action::GatePromptPageUp,
+                    KeyCode::PageDown => Action::GatePromptPageDown,
                     KeyCode::Esc => Action::DismissModal,
                     _ => Action::None,
                 };
@@ -2373,6 +2377,7 @@ mod tests {
             options: options.iter().map(|o| o.to_string()).collect(),
             selected: vec![false; options.len()],
             focused_option: 0,
+            scroll_offset: 0,
         };
         state
     }
@@ -2413,6 +2418,20 @@ mod tests {
             Action::GateInputBackspace
         ));
         assert!(matches!(map_key(ctrl('s'), &state), Action::None));
+    }
+
+    #[test]
+    fn gate_page_keys_scroll_the_prompt_in_both_modes() {
+        for state in [gate_action_state(&[]), gate_action_state(&["a", "b"])] {
+            assert!(matches!(
+                map_key(key(KeyCode::PageUp), &state),
+                Action::GatePromptPageUp
+            ));
+            assert!(matches!(
+                map_key(key(KeyCode::PageDown), &state),
+                Action::GatePromptPageDown
+            ));
+        }
     }
 
     #[test]

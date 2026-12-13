@@ -2,6 +2,7 @@ use runkon_notify::{Event, Severity};
 
 use crate::config::NotificationConfig;
 
+use crate::workflow::step_log::truncate_utf8;
 use crate::workflow::GateType;
 
 use super::catalog::GATE_WAITING;
@@ -94,10 +95,20 @@ pub fn should_notify_gate(config: &NotificationConfig, gate_type: Option<&GateTy
     }
 }
 
+/// Longest `gate_prompt` field, in bytes: shell hooks get it as an environment variable.
+pub(crate) const MAX_GATE_PROMPT_BYTES: usize = 8 * 1024;
+
 /// Build the `gate.waiting` event for one gate. `run_id` holds the workflow step id.
+/// `gate_prompt` is left out when the gate has no prompt.
 pub(crate) fn gate_event(params: &GateNotificationParams<'_>) -> Event {
     let label = notification_body(params.workflow_name, params.target_label);
     let now = chrono::Utc::now().to_rfc3339();
+    let prompt = params.gate_prompt.filter(|p| !p.is_empty()).map(|p| {
+        (
+            "gate_prompt".to_string(),
+            truncate_utf8(p, MAX_GATE_PROMPT_BYTES),
+        )
+    });
 
     Event {
         kind: GATE_WAITING.into(),
@@ -116,6 +127,7 @@ pub(crate) fn gate_event(params: &GateNotificationParams<'_>) -> Event {
             ("timestamp".into(), now),
         ]
         .into_iter()
+        .chain(prompt)
         .collect(),
     }
 }

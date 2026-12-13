@@ -110,6 +110,22 @@ mod tests {
         assert_eq!(substitute_variables(t, &vars), "B");
     }
 
+    /// The shape of ticket-to-pr's plan gate prompt (#3784).
+    #[test]
+    fn a_question_in_a_conditional_gate_prompt_stays_literal() {
+        let t = "{{#if plan_gate_prompt}}{{plan_gate_prompt}}{{else}}See {{plan_path}}.{{/if}}";
+        let mut vars = HashMap::new();
+        vars.insert("plan_path", "/x/PLAN.md");
+        assert_eq!(substitute_variables(t, &vars), "See /x/PLAN.md.");
+        vars.insert("plan_gate_prompt", "");
+        assert_eq!(substitute_variables(t, &vars), "See /x/PLAN.md.");
+
+        let question = "1. Rename \"{{plan_path}}\" or `{{/if}}`?\n   {{else}} {{#if x}}";
+        vars.insert("plan_gate_prompt", question);
+        assert_eq!(substitute_variables(t, &vars), question);
+        assert_eq!(substitute_variables_keep_literal(t, &vars), question);
+    }
+
     #[test]
     fn non_names_are_kept_in_both_modes() {
         let vars = HashMap::new();
