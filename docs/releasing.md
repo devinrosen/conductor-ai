@@ -1,0 +1,109 @@
+# Releasing
+
+How a conductor release is planned, built and finished. `CLAUDE.md` has the short list; this is the detail behind it.
+
+Each release has a GitHub milestone and a `release/X.Y.Z` branch cut from `main`.
+
+## Choosing the version
+
+The rule for a minor (0.X.0) or patch (0.X.Y) release is in [CLAUDE.md](../CLAUDE.md#choosing-the-version). The migration part was already the practice: from v0.16.0 to v0.29.2 the schema version changed only in 0.X.0 releases (0.17.0, 0.18.0, 0.23.0, 0.24.0 and 0.28.0).
+
+## Per-issue PRs
+
+Per-issue PRs target the release branch and are squash-merged, one issue per PR, with a written commit message (not the default list of commits). The `verify-and-merge` workflow verifies a reviewed PR against its issue and squash-merges it ([workflow/verify-and-merge.md](workflow/verify-and-merge.md)).
+
+**Parallel PRs can conflict without a textual conflict.** GitHub's mergeability check doesn't compile anything. After one PR merges into the release branch, merge the release branch into the next PR, build and test it, and let CI run again before merging. Two examples that both show as cleanly mergeable:
+
+- two PRs that each add the same constant;
+- one PR that adds a struct field, and another whose test builds that struct without it.
+
+A PR that changes a pipeline script, a workflow or a template has extra checks: see [Pipeline changes](development.md#pipeline-changes).
+
+## Smoke before releasing
+
+Before the release commit, using the `conductor` binary built from the release branch:
+
+1. Smoke-start `ticket-to-pr`, `iterate-pr` and `review-pr` on the release branch with `conductor workflow validate --dry-run <name>` (`--input ticket_id=…` as needed).
+2. Smoke the downstream repos against the release branch's pipeline base:
+
+   ```bash
+   CONDUCTOR_BIN=<that binary> scripts/release/smoke-downstream.sh
+   ```
+
+   It packages the base from the branch, unpacks it and runs `conductor pipeline smoke`, which runs `validate --all` and the dry-run smokes against that package, in a throwaway worktree of each registered repo that pins a base. It exits 1 on any failure. Fix a failure before the release commit. The options are in [Testing an unreleased base](../pipeline/README.md#testing-an-unreleased-base).
+3. If the release adds a migration, run the branch's binary against a scratch `CONDUCTOR_HOME`, not the real home ([why](architecture.md#schema-compatibility)).
+
+## Release commit
+
+The last commit on the release branch is `release: X.Y.Z`, made with:
+
+```bash
+scripts/release/bump.sh X.Y.Z
+```
+
+It bumps the version in three places and refreshes the lockfile:
+
+- `[workspace.package] version` in `Cargo.toml`;
+- `version` in `plugin/.claude-plugin/plugin.json`, so the plugin and binary of one release agree on the hook contract (`conductor-cli/tests/plugin_tests.rs` fails when the two differ);
+- `version` in `pipeline/base.toml`, the [pipeline base](../pipeline/README.md#release)'s version;
+- `Cargo.lock`, through `cargo update -w --offline`. The script fails if the lockfile changes anything beyond the workspace crates' own versions.
+
+It then commits only those four files as `release: X.Y.Z`, checks the commit's subject and files, and prints `git push origin HEAD:release/X.Y.Z` without running it. It refuses to start when anything is staged, or when one of the files it edits has uncommitted changes. When a check fails, the edits stay in place for inspection and it prints the undo command.
+
+- `--no-commit` stops before the commit and prints the commit command.
+- `--remake X.Y.Z` is for a change that must land after the release commit. Merge the change, then run it: with every version file already at X.Y.Z and an earlier `release: X.Y.Z` in the history, it adds an empty `release: X.Y.Z` commit on top. The release commit is then the last again, with no revert and no force push. `finish.sh` and the Release workflow use the newest one. If the release PR's rebase-merge drops the empty commit, run the Release workflow by hand with `workflow_dispatch`.
+
+When you need a worktree for the release commit, name it `chore-bump-XYZ`: a worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with it.
+
+## Release PR
+
+Open `release/X.Y.Z` → `main`.
+
+- **The description becomes the GitHub release notes**, so write it as the notes, following the previous release's format.
+- **Text meant only for this PR** (the rebase-merge instruction and the like) goes between `<!-- release-pr-only -->` and `<!-- /release-pr-only -->`. `conductor pipeline bump` drops that section, and the known merge-instruction and footer lines, when it quotes the notes in another repo's PR.
+- **Rebase-merge it**, so each issue's commit lands on `main` individually.
+
+The Release workflow (`.github/workflows/release.yml`) runs when a `release: ` commit reaches `main`. It packages the pipeline base, tags `vX.Y.Z` and creates the GitHub release with the base's two files attached. It fails before tagging when `pipeline/base.toml`'s version isn't X.Y.Z.
+
+## Finishing
+
+After the release PR merges, run this from the main checkout, on `main`, with no uncommitted changes:
+
+```bash
+scripts/release/finish.sh X.Y.Z
+```
+
+It pulls main first and re-runs itself when the pull changed `finish.sh`, so the release's own script changes take effect. (When the previous release's script lacks this, run `git pull --ff-only origin main` first.) Then it:
+
+1. waits for the Release workflow, verifies the `vX.Y.Z` tag and the GitHub release, and checks the release has the pipeline base assets;
+2. closes the `X.Y.Z` milestone, unless it still has open issues;
+3. fast-forwards each later unreleased `release/*` branch that has no commits of its own, and says which ones need main merged in instead;
+4. runs `./install-cli.sh`, then `./install-web.sh` (installs `conductor-web`);
+5. reports each running `conductor-web` that predates the install (`conductor dev processes` marks it stale) with its PID, tmux pane or tty, and the reason. It signals nothing;
+6. runs `conductor pipeline fetch X.Y.Z`;
+7. updates the conductor plugin (`claude plugin marketplace update conductor-ai`, `claude plugin update conductor@conductor-ai`) and checks it is at `X.Y.Z`;
+8. prints what is left by hand.
+
+| Outcome | Examples | Exit status |
+|---|---|---|
+| Left over | open issues in the milestone, a `release/*` branch that needs main merged in, a failed `install-web.sh`, a missing base asset or failed fetch, a missing `claude` or failed plugin update | 1 |
+| Manual step | restart Claude Code or run `/mcp`, restart a stale `conductor-web` | unchanged |
+
+`--dry-run` shows the actions without taking them. A re-run skips what is already done.
+
+## After pulling a release
+
+`finish.sh` does this for the release it finishes. On another checkout or machine, do it by hand:
+
+1. Run `./install-cli.sh`. `./install-cli.sh --web` also installs `conductor-web`; restart a running web server afterwards (`conductor dev processes` flags it as stale).
+2. Reconnect the conductor MCP server (`/mcp`) to pick up new MCP tools.
+
+What runs which build:
+
+- The installed `conductor` in `~/.cargo/bin` is also the MCP server.
+- Runs started through MCP (`conductor_run_workflow`, `conductor_resume_run`) execute in their own process on the installed binary, so they use the new build without a reconnect and survive one.
+- `./restart.sh` only rebuilds and launches the TUI. It warns when the installed CLI is stale.
+- `conductor dev reinstall` does the same as `./install-cli.sh`, from an installed 0.17.1 or later.
+- `conductor dev processes` lists running processes on an older build.
+
+Upgrade every installed binary together when the release has a migration ([schema compatibility](architecture.md#schema-compatibility)).
