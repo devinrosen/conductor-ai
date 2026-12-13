@@ -6,8 +6,6 @@ use conductor_core::agent::{
     FeedbackStatus, FeedbackType, PlanStep, RunTreeTotals, StepStatus, TicketAgentTotals,
 };
 #[allow(unused_imports)]
-use conductor_core::conversation::{Conversation, ConversationScope, ConversationWithRuns};
-#[allow(unused_imports)]
 use conductor_core::github::{DiscoveredRepo, GithubPr};
 #[allow(unused_imports)]
 use conductor_core::issue_source::IssueSource;
@@ -25,11 +23,6 @@ use conductor_core::workflow::{
 #[allow(unused_imports)]
 use conductor_core::worktree::{Worktree, WorktreeStatus, WorktreeWithStatus};
 
-#[allow(unused_imports)]
-use crate::routes::conversations::{
-    CreateConversationRequest, ListConversationsQuery, RespondToFeedbackByIdRequest,
-    RespondToFeedbackRequest, SendMessageRequest,
-};
 #[allow(unused_imports)]
 use crate::routes::hooks::{HookEventEntry, HookSummary, PatchHookOnRequest, TestHookRequest};
 #[allow(unused_imports)]
@@ -135,14 +128,6 @@ use conductor_core::stats::ThemeUnlockStats;
         crate::routes::agents::submit_feedback,
         crate::routes::agents::dismiss_feedback,
         crate::routes::agents::list_run_feedback,
-        // Conversations
-        crate::routes::conversations::list_conversations,
-        crate::routes::conversations::create_conversation,
-        crate::routes::conversations::get_conversation,
-        crate::routes::conversations::delete_conversation,
-        crate::routes::conversations::send_message,
-        crate::routes::conversations::respond_to_run_feedback,
-        crate::routes::conversations::respond_to_feedback,
         // Workflows
         crate::routes::workflows::list_repo_workflow_defs,
         crate::routes::workflows::list_workflow_defs,
@@ -213,10 +198,6 @@ use conductor_core::stats::ThemeUnlockStats;
             AgentCreatedIssue,
             TicketAgentTotals,
             RunTreeTotals,
-            // Conversation types
-            Conversation,
-            ConversationScope,
-            ConversationWithRuns,
             // Workflow types
             WorkflowRun,
             conductor_core::workflow::GatePlan,
@@ -264,11 +245,6 @@ use conductor_core::stats::ThemeUnlockStats;
             TicketListResponse,
             SyncResult,
             TicketDetail,
-            CreateConversationRequest,
-            ListConversationsQuery,
-            SendMessageRequest,
-            RespondToFeedbackRequest,
-            RespondToFeedbackByIdRequest,
             WorkflowDefSummary,
             InputDeclSummary,
             RunWorkflowRequest,

@@ -251,7 +251,6 @@ impl App {
             Action::Create => self.handle_create(),
             Action::AdoptWorktree => self.handle_adopt_worktree(),
             Action::Delete => self.handle_delete(),
-            Action::ClearConversation => self.handle_clear_conversation(),
             Action::Push => self.handle_push(),
             Action::OpenSession => self.handle_open_session(),
             Action::TakeOverRun => self.handle_take_over_run(),
@@ -1295,24 +1294,6 @@ impl App {
                     };
                 }
             },
-            Action::ClearConversationComplete {
-                repo_slug,
-                wt_slug,
-                result,
-            } => {
-                self.state.modal = Modal::None;
-                match result {
-                    Ok(()) => {
-                        self.state.status_message =
-                            Some(format!("Conversation cleared for {repo_slug}/{wt_slug}."));
-                    }
-                    Err(e) => {
-                        self.state.modal = Modal::Error {
-                            message: format!("Clear conversation failed: {e}"),
-                        };
-                    }
-                }
-            }
             Action::RepoUnregisterComplete { repo_slug, result } => {
                 self.state.modal = Modal::None;
                 match result {

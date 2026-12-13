@@ -149,7 +149,7 @@ impl App {
     ///
     /// Use this as a guard at the top of any action that requires the background
     /// channel (any action that spawns a thread). The three call sites in
-    /// `modal_dialog.rs` (DeleteWorktree, UnregisterRepo, ClearConversation) all
+    /// `modal_dialog.rs` (DeleteWorktree, UnregisterRepo, CancelWorkflow) all
     /// follow the same pattern — this method eliminates that duplication.
     pub(super) fn require_bg_tx(&mut self) -> Option<crate::event::BackgroundSender> {
         match self.bg_tx.clone() {

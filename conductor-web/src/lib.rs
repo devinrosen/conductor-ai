@@ -1,4 +1,3 @@
-pub mod attachments;
 pub mod config;
 pub mod db_events;
 pub mod error;
