@@ -19,8 +19,10 @@ pub(crate) fn slugify(s: &str) -> String {
 
 /// Derive a worktree name from a ticket's source_id and title.
 /// Format: `feat-{source_id}-{slug}`, capped at 60 chars on a char boundary,
-/// trailing hyphens stripped.
+/// trailing hyphens stripped. A `/` in the source_id becomes `-`, because a worktree name
+/// can't contain one.
 pub fn worktree_name_for_ticket(source_id: &str, title: &str) -> String {
+    let source_id = source_id.replace('/', "-");
     let title_slug = slugify(title);
     let raw = format!("feat-{source_id}-{title_slug}");
     let end = raw.char_indices().nth(60).map_or(raw.len(), |(i, _)| i);
@@ -157,6 +159,20 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    // ── worktree_name_for_ticket ──────────────────────────────────────────────
+
+    #[test]
+    fn worktree_name_for_ticket_replaces_slashes_in_the_source_id() {
+        assert_eq!(
+            worktree_name_for_ticket("team/proj/7", "Fix it"),
+            "feat-team-proj-7-fix-it"
+        );
+        assert_eq!(
+            worktree_name_for_ticket("PROJ-7", "Fix it"),
+            "feat-PROJ-7-fix-it"
+        );
+    }
 
     // ── validate_run_id ───────────────────────────────────────────────────────
 

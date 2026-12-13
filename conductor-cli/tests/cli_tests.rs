@@ -247,6 +247,73 @@ fn worktree_create_unknown_ticket_changes_nothing() {
     assert!(!home.path().join("workspaces/proj/fix-999-x").exists());
 }
 
+/// Register `proj` with PR #7 on branch `feature/pr-thing`, and put a `gh` in `stub` that
+/// answers `pr view` with it.
+#[cfg(unix)]
+fn register_repo_with_pr(home: &std::path::Path, src: &std::path::Path, stub: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    register_repo_with_ticket(home, src);
+    let bare = src.join("proj.git");
+    git_fixture(&bare, &["branch", "feature/pr-thing", "main"]);
+    let gh = stub.join("gh");
+    std::fs::write(
+        &gh,
+        "#!/bin/sh\ncase \"$1 $2\" in\n  \"pr view\") echo 'feature/pr-thing|main|example/proj|false' ;;\n  *) echo '[]' ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// With `--from-pr` the branch comes from the PR, so git never checks the name (#3793).
+#[cfg(unix)]
+#[test]
+fn worktree_create_from_pr_refuses_a_name_that_leaves_the_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let stub = tempfile::tempdir().unwrap();
+    register_repo_with_pr(home.path(), src.path(), stub.path());
+
+    let mut cmd = Command::cargo_bin("conductor").unwrap();
+    common::apply_fixed_env(&mut cmd, home.path(), &[stub.path()])
+        .args(["worktree", "create", "proj", "x/../../../y"])
+        .args(["--from-pr", "7"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("use \"x-y\""));
+
+    // Where `workspaces/proj/feat-x/../../../y` resolves to.
+    assert!(!home.path().join("y").exists());
+    let workspace: Vec<_> = std::fs::read_dir(home.path().join("workspaces/proj"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(workspace, ["main"]);
+    let checkout = home.path().join("workspaces/proj/main");
+    assert!(!local_branch_exists(&checkout, "feature/pr-thing"));
+}
+
+/// Only the worktree's name may not contain `/`; the PR's branch may (#3793).
+#[cfg(unix)]
+#[test]
+fn worktree_create_from_pr_accepts_a_branch_with_a_slash() {
+    let home = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let stub = tempfile::tempdir().unwrap();
+    register_repo_with_pr(home.path(), src.path(), stub.path());
+
+    let mut cmd = Command::cargo_bin("conductor").unwrap();
+    common::apply_fixed_env(&mut cmd, home.path(), &[stub.path()])
+        .args(["worktree", "create", "proj", "pr-7-thing"])
+        .args(["--from-pr", "7"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Created worktree: feat-pr-7-thing (feature/pr-thing)",
+        ));
+    assert!(home.path().join("workspaces/proj/feat-pr-7-thing").exists());
+}
+
 #[test]
 fn worktree_create_stack_rejects_empty_tickets() {
     let dir = tempfile::tempdir().unwrap();

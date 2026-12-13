@@ -772,7 +772,7 @@ pub enum WorktreeCommands {
     Create {
         /// Repo slug
         repo: String,
-        /// Worktree name (e.g., smart-playlists, fix-scan-crash)
+        /// Worktree name, without `/` (e.g., smart-playlists, fix-scan-crash)
         name: String,
         /// Base branch
         #[arg(long, short, conflicts_with_all = &["from_pr"])]

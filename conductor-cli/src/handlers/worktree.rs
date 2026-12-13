@@ -6,7 +6,8 @@ use conductor_core::config::Config;
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::{build_agent_prompt, TicketSyncer};
 use conductor_core::worktree::{
-    MergedCleanup, WorktreeAdoptOptions, WorktreeCreateOptions, WorktreeManager,
+    ensure_safe_worktree_name, MergedCleanup, WorktreeAdoptOptions, WorktreeCreateOptions,
+    WorktreeManager,
 };
 
 use crate::commands::WorktreeCommands;
@@ -34,6 +35,9 @@ pub fn handle_worktree(
             auto_agent,
             force,
         } => {
+            // `create` checks this too; here it comes before the prompt below.
+            ensure_safe_worktree_name(&name)?;
+
             let effective_from = from;
 
             let mgr = WorktreeManager::new(conn, config);
