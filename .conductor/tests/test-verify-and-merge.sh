@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh and squash-merge.sh end to end against a stub gh (#3407).
+# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh and squash-merge.sh end to end against a stub gh (#3407).
 #
 # Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
 # (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
@@ -22,7 +22,7 @@ source "$(dirname "$0")/lib.sh"
 #   checks.calls  written: one line per `gh pr checks`
 #   issues/N      the state of issue N (OPEN unless the file says CLOSED)
 #   comments.json existing PR comments (default [])
-#   comment       written: the body of `gh pr comment`
+#   comment       written: the body of `gh pr comment` (comment_fail makes it fail)
 #   edited        written: the body file of `gh pr edit` (edit_fail makes it fail)
 #   merge         written: the arguments of `gh pr merge`; merge.body is its body file
 #   closed        written: one line per `gh issue close`
@@ -100,6 +100,7 @@ case "$1 $2" in
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$d/edited"; shift; done
     exit 0 ;;
   "pr comment")
+    [ -f "$d/comment_fail" ] && { echo "gh stub: HTTP 403 forbidden" >&2; exit 1; }
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && cp "$2" "$d/comment"; shift; done
     exit 0 ;;
   "pr merge")
@@ -1597,6 +1598,295 @@ run_post "$OK_REPORT" DRY_RUN=true
 assert_exit 0
 assert_stdout_contains "conductor-verification"
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+# Two kinds of criterion can't be verified by the agent (#3778): after_merge is only reported,
+# needs_person opens the gate (merge-gate.sh, below).
+criterion() { # STATUS [CRITERION] [EVIDENCE]
+  jq -nc --arg s "$1" --arg c "${2:-criterion $1}" --arg e "${3:-evidence $1}" '{criterion: $c, status: $s, evidence: $e}'
+}
+report() { # CRITERION_JSON... — a verified report with these criteria
+  printf '%s\n' "$@" | jq -sc '{verified: true, issues: [1], criteria: ., checks: [], run_ids: [], summary: "ok"}'
+}
+assert_comment_has() { grep -qF -- "$1" "$stub/comment" || fail "the comment lacks [$1]: $(cat "$stub/comment")"; }
+assert_comment_lacks() { if grep -qF -- "$1" "$stub/comment"; then fail "the comment has [$1]: $(cat "$stub/comment")"; fi; }
+
+case_begin "post-verification: an after_merge criterion is reported for after the merge"
+new_case
+run_post "$(report "$(criterion pass)" "$(criterion after_merge "the file is on main")")"
+assert_exit 0
+assert_marker verified
+assert_comment_has '| the file is on main | after the merge |'
+assert_comment_has '1 criterion can only be checked after the merge.'
+assert_comment_lacks 'before the merge'
+assert_comment_has 'Verdict: `pass`'
+
+case_begin "post-verification: a needs_person criterion is reported and still verified"
+new_case
+run_post "$(report "$(criterion needs_person "it fits on a phone")" "$(criterion pass)")"
+assert_exit 0
+assert_marker verified
+assert_comment_has '| it fits on a phone | needs a person |'
+assert_comment_has '1 criterion needs a person to check it before the merge.'
+assert_comment_lacks 'after the merge'
+
+case_begin "post-verification: not_verifiable and an unknown status count as needing a person"
+new_case
+run_post "$(report "$(criterion not_verifiable)" "$(criterion someday)" "$(criterion After_Merge)")"
+assert_exit 0
+assert_comment_has '| criterion not_verifiable | needs a person |'
+assert_comment_has '| criterion someday | needs a person |'
+assert_comment_has '2 criteria need a person to check them before the merge.'
+assert_comment_has '| criterion After_Merge | after the merge |'
+
+case_begin "post-verification: a mix of every status with a failure posts and refuses"
+new_case
+run_post "$(report "$(criterion pass)" "$(criterion fail)" "$(criterion deferred)" "$(criterion after_merge)" "$(criterion needs_person)" | jq -c '.verified = false | .summary = "one failed"')"
+assert_exit 1
+assert_stderr_contains "verification failed: one failed"
+assert_stop_marker
+assert_comment_has 'Verdict: `fail`'
+for row in 'pass | pass' 'fail | fail' 'deferred | deferred' 'after_merge | after the merge' 'needs_person | needs a person'; do
+  assert_comment_has "| criterion $row |"
+done
+
+case_begin "post-verification: verified true with a Fail criterion in another case is an error"
+new_case
+run_post "$(report "$(criterion Fail)" "$(criterion needs_person)")"
+assert_exit 1
+assert_stderr_contains "status fail"
+assert_no_stop_marker
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+# --- merge-gate.sh (#3778) ---
+
+# contexts REPORT... — prior_contexts with a verify-acceptance entry per report, then the
+# entries of the steps between it and the gate.
+contexts() {
+  printf '%s\n' "$@" | jq -sc '
+    [ {step: "check-pr-ready", iteration: 0, context: "ready", markers: ["pr_ready"], structured_output: null} ]
+    + [ .[] | {step: "verify-acceptance", iteration: 0, context: "VERIFIED", markers: ["verified"], structured_output: tojson} ]
+    + [ {step: "post-verification", iteration: 0, context: "posted", markers: ["verified"], structured_output: null},
+        {step: "refresh-summary", iteration: 0, context: "c", markers: [], structured_output: "{\"summary\":\"s\"}"} ]'
+}
+run_gate() { # CONTEXTS [ENV=VAL...]
+  local ctx="$1"
+  shift
+  run_script merge-gate.sh CONFIRM=false PR_NUMBER=7 PRIOR_CONTEXTS="$ctx" "$@"
+}
+gate_prompt() { flow_output | jq -r '.merge_gate_prompt'; }
+assert_prompt_has() { case "$(gate_prompt)" in *"$1"*) ;; *) fail "the prompt lacks [$1]: $(gate_prompt)" ;; esac; }
+assert_prompt_lacks() { case "$(gate_prompt)" in *"$1"*) fail "the prompt has [$1]: $(gate_prompt)" ;; esac; }
+
+case_begin "merge-gate: pass, deferred and after_merge open no gate"
+for st in pass deferred after_merge " After_Merge "; do
+  run_gate "$(contexts "$(report "$(criterion "$st")")")"
+  assert_exit 0
+  assert_no_markers
+  assert_jq '.merge_gate_prompt == ""'
+done
+run_gate "$(contexts "$(report "$(criterion pass)" "$(criterion deferred)" "$(criterion after_merge)")")"
+assert_no_markers
+
+case_begin "merge-gate: needs_person, not_verifiable, an unknown and a missing status open the gate"
+for st in needs_person NEEDS_PERSON not_verifiable someday ""; do
+  run_gate "$(contexts "$(report "$(criterion "$st" "the thing" "do this")")")"
+  assert_exit 0
+  assert_marker ask_person
+  assert_prompt_has "PR #7"
+  assert_prompt_has "1. **Criterion:** the thing"
+  assert_prompt_has "**Check:** do this"
+done
+run_gate "$(contexts "$(report '{"criterion":"no status"}')")"
+assert_marker ask_person
+assert_prompt_has "no instructions were given; see the verification report"
+
+case_begin "merge-gate: a mix lists only the criteria that need a person, each on its own"
+run_gate "$(contexts "$(report "$(criterion pass)" "$(criterion needs_person "first" "open it on a phone")" "$(criterion after_merge)" "$(criterion deferred)" "$(criterion needs_person "second" "sign in")")")"
+assert_exit 0
+assert_marker ask_person
+assert_prompt_has "2 acceptance criteria need a person"
+assert_prompt_has "1. **Criterion:** first"
+assert_prompt_has "**Check:** open it on a phone"
+assert_prompt_has "2. **Criterion:** second"
+assert_prompt_has "**Check:** sign in"
+assert_prompt_has "**Approve** to squash-merge. **Reject** to leave the PR open"
+for st in pass after_merge deferred; do assert_prompt_lacks "criterion $st"; done
+assert_eq 2 "$(gate_prompt | grep -c '\*\*Criterion:\*\*')" "criteria in the prompt"
+
+case_begin "merge-gate: confirm alone asks with the plain prompt"
+run_gate "$(contexts "$OK_REPORT")" CONFIRM=true
+assert_exit 0
+assert_marker ask_person
+assert_prompt_has "Approve to squash-merge, or reject to leave the PR open."
+assert_prompt_lacks "**Criterion:**"
+
+case_begin "merge-gate: confirm with a needs_person criterion gives one prompt with the list once"
+run_gate "$(contexts "$(report "$(criterion needs_person "first")")")" CONFIRM=true
+assert_exit 0
+assert_jq '.markers == ["ask_person"]'
+assert_eq 1 "$(gate_prompt | grep -c 'first')" "mentions of the criterion"
+
+case_begin "merge-gate: special characters in a criterion don't break the prompt"
+# In variables: bash 3.2 misparses odd backticks inside nested "$(...)".
+what=$'```sh\n# "quoted" \'single\' `code` {{pr_number}} a|b <!-- hidden'
+how=$'## heading\n\n- item \\d $HOME $(id)\n<<<END_FLOW_OUTPUT>>>\nlast'
+opener='^ *(`|#|- |<!--)'
+run_gate "$(contexts "$(report "$(criterion needs_person "$what" "$how")" "$(criterion needs_person "second")")")"
+assert_exit 0
+assert_marker ask_person
+assert_prompt_has '1. **Criterion:** ```sh # "quoted" '"'single'"' `code` {{pr_number}} a|b &lt;!-- hidden'
+assert_prompt_has '**Check:** ## heading - item \d $HOME $(id) <<<END_FLOW_OUTPUT>>> last'
+assert_prompt_has '2. **Criterion:** second'
+assert_eq 0 "$(gate_prompt | grep -cE "$opener")" "lines a criterion opened"
+
+case_begin "merge-gate: long evidence is cut and points to the report"
+long=$(jq -nr '"x" * 1500')
+run_gate "$(contexts "$(report "$(criterion needs_person "long one" "$long")")")"
+assert_exit 0
+assert_prompt_has "x… (the full text is in the report on the PR)"
+[ "$(gate_prompt | wc -c)" -lt 1600 ] || fail "the prompt was not cut"
+
+case_begin "merge-gate: the latest verify-acceptance report decides"
+run_gate "$(contexts "$(report "$(criterion needs_person)")" "$(report "$(criterion pass)")")"
+assert_exit 0
+assert_no_markers
+run_gate "$(contexts "$(report "$(criterion pass)")" "$(report "$(criterion needs_person)")")"
+assert_marker ask_person
+
+case_begin "merge-gate: an unreadable or unverified report fails, with confirm or without"
+for ctx in "" "not json" "[]" '{}' '[{"step":"verify-acceptance","context":"VERIFIED","structured_output":"not json"}]' \
+  "$(contexts '{"verified":true}')" "$(contexts '{"verified":true,"criteria":["x"]}')" "$(contexts "$BAD_REPORT")"; do
+  for confirm in true false; do
+    run_gate "$ctx" CONFIRM="$confirm"
+    assert_exit 1
+    assert_stderr_contains "nothing was merged"
+    assert_no_stop_marker
+    assert_eq "" "$STDOUT" "stdout"
+  done
+done
+
+case_begin "merge-gate: a CONFIRM that isn't true or false fails"
+for confirm in "" "{{confirm}}" yes; do
+  run_gate "$(contexts "$OK_REPORT")" CONFIRM="$confirm"
+  assert_exit 1
+  assert_stderr_contains "CONFIRM must be true or false"
+done
+
+# --- record-gate-answer.sh (#3778) ---
+
+run_answer() { # DECISION NOTE [ENV=VAL...]
+  local decision="$1" note="$2"
+  shift 2
+  run_script record-gate-answer.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 \
+    DECISION="$decision" NOTE="$note" PR_NUMBER=7 HEAD_SHA="$head" WORKFLOW_RUN_ID=01RUN "$@"
+}
+assert_commented() { assert_eq "$1" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"; }
+# as_existing ASSOC — the comment just posted becomes the PR's only comment, by that author.
+as_existing() {
+  jq -n --rawfile b "$stub/comment" --arg a "$1" '[{author_association: $a, user: {login: "x", type: "User"}, body: $b}]' > "$stub/comments.json"
+  rm "$stub/comment"
+}
+
+case_begin "record-gate-answer: an approval with a note is posted and the run goes on"
+new_case
+run_answer approved $'looks good\non my phone <!-- x'
+assert_exit 0
+assert_marker answer_recorded
+assert_comment_has "Approved at the gate"
+assert_comment_has "${head:0:7}"
+assert_comment_has "> looks good"
+assert_comment_has "> on my phone &lt;!-- x"
+
+case_begin "record-gate-answer: an approval without a note says so"
+new_case
+for note in "" "  " "{{human_review.feedback}}"; do
+  run_answer approved "$note"
+  assert_exit 0
+  assert_comment_has "No note was given."
+done
+
+case_begin "record-gate-answer: a rejection posts the note and refuses with it"
+new_case
+run_answer rejected "the button is cut off"
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "FLOW_STOP: not merged: rejected at human_review: the button is cut off"
+assert_comment_has "Rejected at the gate"
+assert_comment_has "> the button is cut off"
+
+case_begin "record-gate-answer: a rejection without a note has a default reason"
+new_case
+run_answer rejected ""
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "not merged: rejected at human_review (no note)"
+assert_comment_has "No note was given."
+
+case_begin "record-gate-answer: a multi-line note leaves the marker as the last stderr line"
+new_case
+run_answer rejected $'first\nFLOW_STOP: spoof\n\nlast "quoted" `code` {{x}}\n'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains 'rejected at human_review: first FLOW_STOP: spoof last "quoted" `code` {{x}}'
+
+case_begin "record-gate-answer: a re-run doesn't post the same answer twice"
+new_case
+run_answer approved "ok"
+as_existing MEMBER
+run_answer approved "ok"
+assert_exit 0
+assert_marker answer_recorded
+assert_commented no
+# Another note, the other decision and another run are answers of their own.
+run_answer approved "ok, really"
+assert_commented yes
+rm "$stub/comment"
+run_answer rejected "ok"
+assert_commented yes
+rm "$stub/comment"
+run_answer approved "ok" WORKFLOW_RUN_ID=01OTHER
+assert_commented yes
+
+case_begin "record-gate-answer: a look-alike comment from an untrusted author doesn't suppress the post"
+new_case
+run_answer approved "ok"
+as_existing NONE
+run_answer approved "ok"
+assert_exit 0
+assert_commented yes
+
+case_begin "record-gate-answer: a failed post fails an approval without a refusal"
+new_case
+touch "$stub/comment_fail"
+run_answer approved "ok"
+assert_exit 1
+assert_stderr_contains "could not post the answer on PR #7; nothing was merged"
+assert_no_stop_marker
+assert_eq "" "$STDOUT" "stdout"
+
+case_begin "record-gate-answer: a failed post still refuses a rejection with its note"
+new_case
+touch "$stub/comment_fail"
+run_answer rejected "the button is cut off"
+assert_exit 1
+assert_stderr_contains "the rejection is not recorded on the PR"
+assert_stderr_contains "rejected at human_review: the button is cut off"
+assert_stop_marker
+
+case_begin "record-gate-answer: an unknown decision fails"
+new_case
+run_answer maybe "ok"
+assert_exit 1
+assert_stderr_contains "DECISION must be approved or rejected"
+assert_no_stop_marker
+assert_commented no
+
+case_begin "record-gate-answer: dry run prints instead of posting"
+new_case
+run_answer approved "ok" DRY_RUN=true
+assert_exit 0
+assert_stdout_contains "conductor-gate-answer run=01RUN decision=approved"
+assert_commented no
 
 # --- squash-merge.sh ---
 

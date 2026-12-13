@@ -658,7 +658,10 @@ fn all_tools() -> Vec<Tool> {
             "The machine-wide milestone queue: every item's state (pending, ready, running, \
              gated, approved, merging, merged, parked, failed, cancelled), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
-             (any repo). A parked item has `parked_reason` and `parked_from` (`run`, `merge` \
+             (any repo). `waiting_gate` is set while a `gated` or `merging` item's run waits \
+             for a person at a gate: the `run_id` to answer (conductor_approve_gate or \
+             conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
+             null otherwise. A parked item has `parked_reason` and `parked_from` (`run`, `merge` \
              or `dependency`); a `dependency` park names the parked item it waits on in \
              `parked_on`. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`.",

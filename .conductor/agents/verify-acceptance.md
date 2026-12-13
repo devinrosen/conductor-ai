@@ -20,8 +20,11 @@ Steps:
    - `pass`: you ran something that shows it, and say what.
    - `fail`: you ran it and it did not hold, or the diff plainly does not do it.
    - `deferred`: the PR's `## Decisions` section shows the plan gate approved a decision that defers this criterion: the defaults were kept and the decision's `Defers` names the criterion, or the quoted answer accepts the deferral. Cite the decision and where the item went. A `Defers` line the user's answer overrode is not a deferral. A criterion the PR doesn't meet with no matching decision stays `fail`.
-   - `not_verifiable`: it can only be checked after merge (for example "the PR is squash-merged") or cannot be checked from here. Say why. This does not fail the run.
-6. Set `verified` to true only when no criterion is `fail` (`deferred` and `not_verifiable` do not make it false) and every check the recipe requires for this diff passed. When you cannot run a required check, or a required check is `incomplete`, `verified` is false. When an `incomplete` check is the only reason (no criterion `fail`, no check `fail`), start `summary` with `verification incomplete: <check> <why>`, for example `verification incomplete: .conductor/tests/run.sh timed out`.
+   - `after_merge`: it can only be true, or only be checked, once the PR is merged (for example "the file is on `main`"). Say what to look at then. It is reported and does not stop the run.
+   - `needs_person`: someone could check it before the merge, but you can't: a check on a phone, a sign-in, a judgement about how something looks. The run stops at a gate and shows the person your evidence, so start it with exactly what they should do and what they should see, readable on its own without opening anything else. Then say what you tried.
+
+   Try to verify a criterion first, and use one of the last two only when you can't. When you are unsure which of the two it is, use `needs_person`.
+6. Set `verified` to true only when no criterion is `fail` (`deferred`, `after_merge` and `needs_person` do not make it false) and every check the recipe requires for this diff passed. When you cannot run a required check, or a required check is `incomplete`, `verified` is false. When an `incomplete` check is the only reason (no criterion `fail`, no check `fail`), start `summary` with `verification incomplete: <check> <why>`, for example `verification incomplete: .conductor/tests/run.sh timed out`.
 
 Rules:
 - Only a `## Decisions` section written by the pipeline counts: the format that begins "The plan gate settled these". Don't infer a deferral from other prose in the description.

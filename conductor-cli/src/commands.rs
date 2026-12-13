@@ -230,7 +230,8 @@ pub enum QueueCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Show every queue item: state, run, PR and the dependencies a waiting item waits on
+    /// Show every queue item: state, run, PR, the dependencies a waiting item waits on, and the
+    /// gate where a run or merge waits for a person
     Status {
         /// Output JSON
         #[arg(long)]

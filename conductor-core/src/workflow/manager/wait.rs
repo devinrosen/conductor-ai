@@ -474,7 +474,10 @@ fn cap_context(context: &str) -> String {
 
 /// Gates in the run tree that wait for a person: `waiting`, no approval recorded, and in
 /// a run that has not ended. Oldest first.
-fn waiting_gates_in_tree(conn: &Connection, run_id: &str) -> Result<Vec<WaitGateSummary>> {
+pub(crate) fn waiting_gates_in_tree(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<WaitGateSummary>> {
     let sql = format!(
         "{RUN_TREE_CTE}
          SELECT {cols}, r.workflow_name, r.target_label
