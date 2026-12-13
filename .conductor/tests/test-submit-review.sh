@@ -556,7 +556,7 @@ case "$body" in *"Couldn't compute what changed in the base (the pin could not b
 assert_stderr_contains "Warning: couldn't compute what changed in the base pin (the pin could not be read"
 
 # --- review body sections and the review-body-sections.sh hook (#3665) ---
-payload_of() { printf '%s' "$1" | sed -n 's/.*conductor-review-data:v1 \([A-Za-z0-9+\/=]*\) -->.*/\1/p' | base64 -d 2>/dev/null; }
+payload_of() { printf '%s' "$1" | sed -n 's/.*<!-- conductor-review-data:v1 \([A-Za-z0-9+\/=]*\) -->.*/\1/p' | base64 -d 2>/dev/null; }
 CLEAN='{"overall_approved":true,"reviewed_by":"Architecture, DRY Abstraction","summary":"s","blocking_findings":[],"off_diff_findings":[]}'
 
 case_begin "no code in the diff: partial All Clear heading, the skipped reviewers listed, still approved"
