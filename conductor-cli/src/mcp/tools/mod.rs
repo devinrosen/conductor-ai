@@ -661,7 +661,10 @@ fn all_tools() -> Vec<Tool> {
              (any repo). `waiting_gate` is set while a `gated` or `merging` item's run waits \
              for a person at a gate: the `run_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
-             null otherwise. A parked item has `parked_reason` and `parked_from` (`run`, `merge` \
+             null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
+             one waits for, because both have the same repo and base (`repo`, `ticket`, \
+             `base_branch`, `state`, `pr_number`); null otherwise. A parked item has \
+             `parked_reason` and `parked_from` (`run`, `merge` \
              or `dependency`); a `dependency` park names the parked item it waits on in \
              `parked_on`. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`.",
