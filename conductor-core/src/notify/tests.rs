@@ -3,9 +3,7 @@ use std::sync::Arc;
 use runkon_notify::DedupStore;
 
 use super::*;
-use crate::config::{
-    hooks_as_runkon, HookConfig, NotificationConfig, WorkflowNotificationConfig,
-};
+use crate::config::{hooks_as_runkon, HookConfig, NotificationConfig, WorkflowNotificationConfig};
 use crate::notify::dedup::SqliteDedupStore;
 use crate::notify::event::{build_synthetic_event, build_synthetic_for_pattern};
 use crate::workflow::GateType;

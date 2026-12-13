@@ -8,9 +8,7 @@ use crate::db::{query_collect, sql_placeholders, with_in_clause};
 use crate::error::{ConductorError, Result};
 use crate::github::{merged_branches_for_repo, MergedPr};
 
-use super::query::{
-    map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE,
-};
+use super::query::{map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE};
 use super::{
     ticket_not_found, ReadyTicket, Ticket, TicketDependencies, TicketFilter, TicketInput,
     TicketLabel, VALID_TICKET_STATES,

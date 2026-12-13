@@ -704,7 +704,8 @@ pub async fn resume_workflow_endpoint(
         )
     }; // DB lock released here
 
-    let usage_admission = check_resume_admission(&state, &config, resume_run, req.force.unwrap_or(false)).await?;
+    let usage_admission =
+        check_resume_admission(&state, &config, resume_run, req.force.unwrap_or(false)).await?;
 
     // Spawn blocking task with its own DB connection
     let state_clone = state.clone();

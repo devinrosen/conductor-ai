@@ -972,13 +972,7 @@ mod tests {
         cands: &[IdleCandidate],
         now: DateTime<Utc>,
     ) -> usize {
-        n.poll_candidates(
-            conn,
-            NotifyHooks::none(),
-            store.clone(),
-            now,
-            cands,
-        )
+        n.poll_candidates(conn, NotifyHooks::none(), store.clone(), now, cands)
     }
 
     #[test]

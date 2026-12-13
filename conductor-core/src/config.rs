@@ -2827,8 +2827,7 @@ vapid_subject = "mailto:test@example.com"
         assert_eq!(config.notifications.session_idle.delay_secs, 7);
 
         save_config_to(&config, &path).unwrap();
-        let saved: toml::Value =
-            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let expected: toml::Value = toml::from_str(web_push).unwrap();
         assert_eq!(saved["web"], expected["web"]);
         load_config_from(&path).unwrap();
