@@ -465,6 +465,30 @@ impl RunnerState {
             .then(|| format!("{what} after {MAX_START_FAILURES} attempts: {message}"))
     }
 
+    /// Handle a failed start of `item`, a run's or a merge's: once [`Self::park_reason`] gives
+    /// a reason, `park` it with that; until then, note the error and leave it for the next tick.
+    fn park_failed_start(
+        &mut self,
+        report: &mut TickReport,
+        item: &QueueItem,
+        what: &str,
+        message: String,
+        transient: bool,
+        park: impl FnOnce(&str) -> Result<()>,
+    ) {
+        let Some(reason) = self.park_reason(&item.id, what, &message, transient) else {
+            note_error(report, message);
+            return;
+        };
+        match park(&reason) {
+            Ok(()) => {
+                self.start_failures.remove(&item.id);
+                report.moved.push(item.id.clone());
+            }
+            Err(e) => note_error(report, format!("parking {} ({reason}): {e}", item.label())),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn start_failures_is_empty(&self) -> bool {
         self.start_failures.is_empty()
@@ -1089,24 +1113,20 @@ fn start_merge(
             report.moved.push(item.id.clone());
         }
         Err(StartError::Held) => {}
-        Err(StartError::Failed { message, transient }) => {
-            let Some(reason) =
-                state.park_reason(&item.id, "couldn't start the merge", &message, transient)
-            else {
-                note_error(report, message);
-                return Ok(());
-            };
-            // After `queue approve` the item still has the refused run's id; this merge has none.
-            set_merge_run(conn, &item.id, None)?;
-            let item = super::get_item(conn, &item.id)?;
-            match park_merge(conn, config, host, &item, &reason, false) {
-                Ok(()) => {
-                    state.start_failures.remove(&item.id);
-                    report.moved.push(item.id.clone());
-                }
-                Err(e) => note_error(report, format!("parking {} ({reason}): {e}", item.label())),
-            }
-        }
+        Err(StartError::Failed { message, transient }) => state.park_failed_start(
+            report,
+            item,
+            "couldn't start the merge",
+            message,
+            transient,
+            |reason| {
+                // After `queue approve` the item still has the refused run's id; this merge
+                // has none.
+                set_merge_run(conn, &item.id, None)?;
+                let item = super::get_item(conn, &item.id)?;
+                park_merge(conn, config, host, &item, reason, false)
+            },
+        ),
     }
     Ok(())
 }
@@ -1239,30 +1259,23 @@ fn start_ready(
                 report.moved.push(item.id.clone());
             }
             Err(StartError::Held) => break,
-            Err(StartError::Failed { message, transient }) => {
-                // A failure that can't be fixed by waiting, or one that keeps happening, parks
-                // the item so the ones behind it still start.
-                match state.park_reason(&item.id, "couldn't start", &message, transient) {
-                    Some(reason) => {
-                        // A resume keeps its run id; a fresh start has none to report.
-                        let run_id = item
-                            .resume_from_step
-                            .as_ref()
-                            .and(item.workflow_run_id.as_deref());
-                        match park_run(conn, config, host, item, run_id, &reason, None) {
-                            Ok(()) => {
-                                state.start_failures.remove(&item.id);
-                                report.moved.push(item.id.clone());
-                            }
-                            Err(e) => note_error(
-                                report,
-                                format!("parking {} ({reason}): {e}", item.label()),
-                            ),
-                        }
-                    }
-                    None => note_error(report, message),
-                }
-            }
+            // A failure that can't be fixed by waiting, or one that keeps happening, parks the
+            // item so the ones behind it still start.
+            Err(StartError::Failed { message, transient }) => state.park_failed_start(
+                report,
+                item,
+                "couldn't start",
+                message,
+                transient,
+                |reason| {
+                    // A resume keeps its run id; a fresh start has none to report.
+                    let run_id = item
+                        .resume_from_step
+                        .as_ref()
+                        .and(item.workflow_run_id.as_deref());
+                    park_run(conn, config, host, item, run_id, reason, None)
+                },
+            ),
         }
     }
     Ok(())
