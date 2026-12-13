@@ -623,6 +623,54 @@ fn gate_text_pr_approval_with_target_label() {
     assert_eq!(body, "release on main: PR needs review");
 }
 
+// --- gate_prompt field of gate.waiting ---
+
+fn gate_event_with_prompt(gate_prompt: Option<&str>) -> runkon_notify::Event {
+    super::gates::gate_event(&super::gates::GateNotificationParams {
+        step_id: "s",
+        step_name: "human_review",
+        workflow_name: "wf",
+        target_label: None,
+        gate_type: Some(&GateType::HumanReview),
+        gate_prompt,
+        repo_slug: "repo",
+        branch: "main",
+        ticket_url: None,
+    })
+}
+
+#[test]
+fn gate_event_carries_the_prompt_in_env_and_json() {
+    let prompt = "1. Use \"bats\" or `bash`?\n   **Default:** {{plan_path}}\n\n2. Next?";
+    let event = gate_event_with_prompt(Some(prompt));
+    assert_eq!(
+        event.to_env_vars()["RUNKON_NOTIFY_FIELD_GATE_PROMPT"],
+        prompt
+    );
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["fields"]["gate_prompt"], prompt);
+    assert!(!event.body.contains("bats"), "the body stays short");
+}
+
+#[test]
+fn gate_event_without_a_prompt_has_no_prompt_field() {
+    for prompt in [None, Some("")] {
+        let event = gate_event_with_prompt(prompt);
+        assert!(!event.fields.contains_key("gate_prompt"), "{prompt:?}");
+    }
+}
+
+#[test]
+fn gate_event_cuts_a_very_long_prompt_on_a_character_boundary() {
+    // Three-byte characters: the cap isn't a multiple of three.
+    let max = super::gates::MAX_GATE_PROMPT_BYTES;
+    let event = gate_event_with_prompt(Some(&"€".repeat(max)));
+    let got = &event.fields["gate_prompt"];
+    let kept = got.chars().take_while(|&c| c == '€').count();
+    assert_eq!(kept, max / 3);
+    assert!(got.contains("[truncated "), "{}", &got[kept * 3..]);
+}
+
 // --- should_notify_gate ---
 
 #[test]
@@ -1186,20 +1234,22 @@ fn every_produced_event_matches_registry() {
         }),
         "feedback_event",
     );
-    check(
-        gates::gate_event(&gates::GateNotificationParams {
-            step_id: "s",
-            step_name: "gate",
-            workflow_name: "wf",
-            target_label: None,
-            gate_type: None,
-            gate_prompt: None,
-            repo_slug: "repo",
-            branch: "main",
-            ticket_url: None,
-        }),
-        "gate_event",
-    );
+    for gate_prompt in [None, Some("Approve?")] {
+        check(
+            gates::gate_event(&gates::GateNotificationParams {
+                step_id: "s",
+                step_name: "gate",
+                workflow_name: "wf",
+                target_label: None,
+                gate_type: None,
+                gate_prompt,
+                repo_slug: "repo",
+                branch: "main",
+                ticket_url: None,
+            }),
+            "gate_event",
+        );
+    }
     check(
         gates::grouped_gate_event(&gates::GroupedGateNotificationParams {
             run_id: "r",

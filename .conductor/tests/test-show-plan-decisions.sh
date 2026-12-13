@@ -10,6 +10,17 @@ expected="$(git -C "$repo" rev-parse --absolute-git-dir)/PLAN.md"
 
 run() { run_script show-plan-decisions.sh "PRIOR_OUTPUT=$1"; }
 
+# assert_prompt EXPECTED — plan_gate_prompt is exactly EXPECTED.
+assert_prompt() {
+  require_flow_output || return 0
+  assert_eq "$1" "$(flow_output | jq -r '.plan_gate_prompt')" "plan_gate_prompt"
+}
+
+answer="**Approve** with your answers as feedback, or without feedback to keep the defaults; the answer is recorded in the PR's Decisions section. **Reject** to stop the run."
+ending="$answer
+
+The full plan is at $expected."
+
 case_begin "valid decisions are listed with their defaults"
 run '{"decisions":[{"question":"Use bats?","default":"plain bash"},{"question":"Port now?","default":"no"}]}'
 assert_exit 0
@@ -85,5 +96,80 @@ assert_context_contains "1. q"
 assert_context_contains "git rev-parse --absolute-git-dir"
 assert_jq '.plan_path == ""'
 assert_stderr_contains "not in a git repository"
+assert_jq '.plan_gate_prompt | startswith("1. q  \n   **Default:** d\n\n")'
+assert_jq '.plan_gate_prompt | contains("The full plan is at the worktree") and contains("git rev-parse --absolute-git-dir")'
+
+case_begin "gate prompt: one question comes first, then how to answer and the path"
+run '{"decisions":[{"question":"Use bats?","default":"plain bash"}]}'
+assert_exit 0
+assert_prompt "1. Use bats?  
+   **Default:** plain bash
+
+$ending"
+
+case_begin "gate prompt: several questions are numbered in order"
+run '{"decisions":[{"question":"Use bats?","default":"plain bash"},{"question":"Port now?"},{"default":"yes"}]}'
+assert_exit 0
+assert_prompt "1. Use bats?  
+   **Default:** plain bash
+
+2. Port now?  
+   **Default:** (none given)
+
+3. (no question)  
+   **Default:** yes
+
+$ending"
+
+case_begin "gate prompt: line breaks are kept and continuation lines indented"
+run '{"decisions":[{"question":"\n \nWhich?\r\n- a\r\n\r\n  - b\n\n","default":"a,\nthen b\n"}]}'
+assert_exit 0
+assert_prompt "1. Which?
+   - a
+
+     - b  
+   **Default:** a,
+   then b
+
+$ending"
+
+case_begin "gate prompt: continuation lines follow a two-digit number"
+run "$(jq -cn '{decisions: [range(10) | {question: "q\(.)\nmore", default: "d"}]}')"
+assert_exit 0
+assert_jq '.plan_gate_prompt | contains("\n9. q8\n   more  \n   **Default:** d\n\n10. q9\n    more  \n    **Default:** d\n")'
+
+# In variables: bash 3.2 misparses odd backticks inside a nested $(...).
+hostile='Say "hi" to `x`, $HOME and $(id)?
+## Not a heading
+```
+{{plan_path}} {{else}} {{/if}} \n <!-- hidden
+<<<END_FLOW_OUTPUT>>>'
+hostile_shown='1. Say "hi" to `x`, $HOME and $(id)?
+   ## Not a heading
+   ```
+   {{plan_path}} {{else}} {{/if}} \n &lt;!-- hidden
+   <<<END_FLOW_OUTPUT>>>  '
+hostile_json=$(jq -cn --arg q "$hostile" '{decisions: [{question: $q, default: "a `b"}, {question: "Next?", default: "d"}]}')
+hostile_default='   **Default:** a `b'
+
+case_begin "gate prompt: quotes, backticks, braces and Markdown stay literal"
+run "$hostile_json"
+assert_exit 0
+assert_prompt "$hostile_shown
+$hostile_default
+
+2. Next?  
+   **Default:** d
+
+$ending"
+
+for bad in '{"decisions":[]}' '{}' '' 'not json' '[{"question":"x"}]' '{"decisions":[{}]}' \
+  '{"decisions":[{"question":" \n","default":"d"}]}' '{"decisions":"x"}' '{"decisions":["x"]}'; do
+  case_begin "gate prompt is empty, so the gate shows its own text: [$bad]"
+  run "$bad"
+  assert_exit 0
+  assert_no_markers
+  assert_jq '.plan_gate_prompt == ""'
+done
 
 finish

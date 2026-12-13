@@ -502,6 +502,9 @@ pub enum Action {
     GateInputBackspace,
     /// Toggle the focused checklist option in a multi-select gate modal.
     GateToggleOption,
+    /// Scroll the prompt of the gate modal by a page.
+    GatePromptPageUp,
+    GatePromptPageDown,
     WorkflowDataRefreshed(Box<WorkflowDataPayload>),
 
     /// Background result: workflow defs loaded from disk for a picker.

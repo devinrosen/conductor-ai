@@ -236,6 +236,10 @@ const GATE_WAITING_FIELDS: &[EventField] = &[
         "Linked ticket URL, empty when none; single-gate notifications only",
     ),
     maybe(
+        "gate_prompt",
+        "The gate's prompt, cut after 8 KiB; single-gate notifications only, and only when the gate has one",
+    ),
+    maybe(
         "count",
         "Number of gates this notification announces; grouped notifications only",
     ),

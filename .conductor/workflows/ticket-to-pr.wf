@@ -53,7 +53,7 @@ workflow ticket-to-pr {
         env = { PRIOR_OUTPUT = "{{prior_output}}" }
       }
       gate human_review {
-        prompt     = "The plan has decisions for you; the questions and the plan's defaults are in the show-plan-decisions step. PLAN.md is in the worktree's git directory, not the worktree (path: {{plan_path}}). Approve with your answers as feedback (approving without feedback keeps the defaults; the answer is recorded in the PR's ## Decisions section), or reject to stop the run."
+        prompt     = "{{#if plan_gate_prompt}}{{plan_gate_prompt}}{{else}}The plan has decisions for you; the questions and the plan's defaults are in the show-plan-decisions step. PLAN.md is in the worktree's git directory, not the worktree (path: {{plan_path}}). Approve with your answers as feedback (approving without feedback keeps the defaults; the answer is recorded in the PR's ## Decisions section), or reject to stop the run.{{/if}}"
         timeout    = "72h"
         on_timeout = fail
       }
