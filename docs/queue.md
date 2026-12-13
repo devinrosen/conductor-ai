@@ -198,4 +198,5 @@ again).
 
 The runner opens `~/.conductor/conductor.db` like every binary does. Never run a branch's
 build against the real home when the branch adds a migration (the older installed binaries are
-then locked out); use a scratch `CONDUCTOR_HOME`.
+then locked out); use a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset
+([why](architecture.md#schema-compatibility)).

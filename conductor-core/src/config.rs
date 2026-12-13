@@ -951,13 +951,61 @@ mod resolve_conductor_dir_tests {
 /// ```sh
 /// CONDUCTOR_DB_PATH=/tmp/test.db conductor tickets list
 /// ```
+///
+/// It wins over `CONDUCTOR_HOME`, so a process that inherits it isn't isolated by a scratch
+/// `CONDUCTOR_HOME` alone. [`drop_redundant_db_path_env`] keeps conductor from passing it on
+/// when it only repeats the default.
 pub fn db_path() -> PathBuf {
-    if let Ok(custom) = std::env::var("CONDUCTOR_DB_PATH") {
-        if !custom.is_empty() {
-            return PathBuf::from(custom);
-        }
+    db_path_override().unwrap_or_else(|| conductor_dir().join(DB_FILE_NAME))
+}
+
+/// The database's file name in the conductor home.
+const DB_FILE_NAME: &str = "conductor.db";
+
+/// `CONDUCTOR_DB_PATH`, when set and non-empty.
+fn db_path_override() -> Option<PathBuf> {
+    std::env::var("CONDUCTOR_DB_PATH")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Remove `CONDUCTOR_DB_PATH` from this process's environment when it only repeats the
+/// default database of its own home (#3828).
+///
+/// This process opens the same database either way, but its children (agent steps, scripts,
+/// sessions) no longer inherit an override that beats a scratch `CONDUCTOR_HOME`. The queue
+/// runner, for example, is started with the variable set to the real database. A value that
+/// names any other file is kept and still inherited.
+///
+/// Every conductor binary calls this first in `main`: changing the environment is only safe
+/// before other threads start.
+pub fn drop_redundant_db_path_env() {
+    // Checked before `conductor_dir()`, which panics under nextest without a home.
+    let Some(custom) = db_path_override() else {
+        return;
+    };
+    if is_redundant_db_override(&custom, conductor_dir()) {
+        std::env::remove_var("CONDUCTOR_DB_PATH");
     }
-    conductor_dir().join("conductor.db")
+}
+
+/// Whether `custom` is the default database of `home`, also when the two paths differ by a
+/// symlink.
+///
+/// Never for a relative `home`: children run in other directories and would resolve the
+/// default differently, so they need the override.
+fn is_redundant_db_override(custom: &Path, home: &Path) -> bool {
+    home.is_absolute() && resolve_db_file(custom) == resolve_db_file(&home.join(DB_FILE_NAME))
+}
+
+/// `path` with symlinks resolved. The file may not exist yet, so fall back to resolving its
+/// directory, then to `path` as written.
+fn resolve_db_file(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .ok()
+        .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Returns the path to the config file.
@@ -2426,6 +2474,54 @@ bot_name = "my-bot"
         }
         // Should fall back to conductor_dir()/conductor.db
         assert_eq!(result, conductor_dir().join("conductor.db"));
+    }
+
+    #[test]
+    fn db_override_naming_the_homes_database_is_redundant() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("conductor.db");
+        // Before the database exists, and after.
+        assert!(is_redundant_db_override(&db, home.path()));
+        std::fs::write(&db, "").unwrap();
+        assert!(is_redundant_db_override(&db, home.path()));
+        // Nothing on disk to resolve: compared as written.
+        let missing = Path::new("/nonexistent/conductor-home");
+        assert!(is_redundant_db_override(&missing.join("conductor.db"), missing));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn db_override_through_a_symlinked_home_is_redundant() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let db = real.join("conductor.db");
+        assert!(is_redundant_db_override(&db, &link));
+        std::fs::write(&db, "").unwrap();
+        assert!(is_redundant_db_override(&db, &link));
+        assert!(is_redundant_db_override(&link.join("conductor.db"), &real));
+    }
+
+    #[test]
+    fn db_override_naming_another_file_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for custom in [
+            other.path().join("conductor.db"),
+            home.path().join("copy.db"),
+        ] {
+            assert!(!is_redundant_db_override(&custom, home.path()));
+            std::fs::write(&custom, "").unwrap();
+            assert!(!is_redundant_db_override(&custom, home.path()));
+        }
+    }
+
+    #[test]
+    fn db_override_is_kept_when_the_home_is_relative() {
+        let home = Path::new("some-home");
+        assert!(!is_redundant_db_override(&home.join("conductor.db"), home));
     }
 
     // -----------------------------------------------------------------------

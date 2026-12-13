@@ -12,8 +12,17 @@ use conductor_web::events::ConductorEvent;
 use conductor_web::fallback::app_router;
 use conductor_web::state::AppState;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// A plain function, not `#[tokio::main]`: the environment may only change before the
+/// runtime starts its worker threads.
+fn main() -> Result<()> {
+    conductor_core::config::drop_redundant_db_path_env();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+async fn serve() -> Result<()> {
     conductor_core::build_info::init(conductor_core::git_build_info!());
 
     tracing_subscriber::fmt()

@@ -18,10 +18,18 @@ Checks that come from CI: clippy, the workspace tests and workflow validation ar
 
 ## Data safety
 
-- If the diff adds a migration under `conductor-core/src/db/migrations/` (`git diff --name-only` against the base branch lists them), every command runs with `CONDUCTOR_HOME=$(mktemp -d)`. Never run the branch's build against `~/.conductor`: it migrates the database and locks out the installed binaries.
-- Use a scratch `CONDUCTOR_HOME` for anything that writes, migration or not.
+**A scratch home** is `CONDUCTOR_HOME` set to a temp dir **and** `CONDUCTOR_DB_PATH` unset. `CONDUCTOR_DB_PATH` wins over `CONDUCTOR_HOME`, and a run can inherit it set to the real database, so `CONDUCTOR_HOME` alone may still write there. Make one scratch dir (`mktemp -d`) and note its path. Each Bash call starts with the inherited environment again, so start every call that uses it with:
+
+```
+export CONDUCTOR_HOME=<scratch dir>; unset CONDUCTOR_DB_PATH
+```
+
+or run each command as `env -u CONDUCTOR_DB_PATH CONDUCTOR_HOME=<scratch dir> target/debug/conductor …`. Before the first write, in that same environment, check that `echo "${CONDUCTOR_DB_PATH:-$CONDUCTOR_HOME/conductor.db}"` prints a path under the scratch dir. Don't check with a `conductor` command: opening a database migrates it.
+
+- If the diff adds a migration under `conductor-core/src/db/migrations/` (`git diff --name-only` against the base branch lists them), every command runs in a scratch home, as above. Never run the branch's build against `~/.conductor`: it migrates the database and locks out the installed binaries.
+- Use a scratch home for anything that writes, migration or not.
 - Never touch real repos' worktrees or tickets, and never run a workflow that makes model calls.
-- Never push to, or delete branches or tags on, the real GitHub remote. That includes indirect pushes such as `conductor worktree cleanup` and `conductor worktree delete`, which run `git push origin --delete`. A scratch repo or worktree used to exercise such commands gets a local bare repo as `origin` (`git init --bare "$(mktemp -d)"`, then `git remote set-url origin <it>`), registered under a scratch `CONDUCTOR_HOME`. Reads of the real remote (`gh pr view`, `gh issue view`, `git fetch`) are fine.
+- Never push to, or delete branches or tags on, the real GitHub remote. That includes indirect pushes such as `conductor worktree cleanup` and `conductor worktree delete`, which run `git push origin --delete`. A scratch repo or worktree used to exercise such commands gets a local bare repo as `origin` (`git init --bare "$(mktemp -d)"`, then `git remote set-url origin <it>`), registered in a scratch home. Reads of the real remote (`gh pr view`, `gh issue view`, `git fetch`) are fine.
 
 ## Pipeline changes
 
