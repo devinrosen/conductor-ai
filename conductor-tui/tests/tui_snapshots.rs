@@ -772,10 +772,7 @@ fn gate_action_keeps_the_prompts_line_breaks() {
 #[test]
 fn gate_action_long_prompt_scrolls_above_the_answer() {
     let prompt: String = (0..60).map(|i| format!("prompt line {i}.\n")).collect();
-    let cases: [(&[&str], &str); 2] = [
-        (&[], "> my answer_"),
-        (&["first", "second"], "[ ] first"),
-    ];
+    let cases: [(&[&str], &str); 2] = [(&[], "> my answer_"), (&["first", "second"], "[ ] first")];
     for (options, answer) in cases {
         let top = render_to_string(&gate_action_state(&prompt, options, 0));
         assert!(top.contains("prompt line 0."), "{top}");
