@@ -418,7 +418,6 @@ const AGENT_RUN_KEYS: &[&str] = &[
     "ended_at",
     "log_file",
     "model",
-    "plan",
     "parent_run_id",
     "input_tokens",
     "output_tokens",
