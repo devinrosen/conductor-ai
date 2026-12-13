@@ -970,11 +970,6 @@ pub fn agent_log_dir() -> PathBuf {
     conductor_dir().join("agent-logs")
 }
 
-/// Returns the directory for user-supplied hook scripts: ~/.conductor/hooks/
-pub fn hooks_dir() -> PathBuf {
-    conductor_dir().join("hooks")
-}
-
 /// Returns the log file path for a given agent run ID.
 ///
 /// Convention: `~/.conductor/agent-logs/{run_id}.log`

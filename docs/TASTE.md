@@ -52,7 +52,7 @@ Any feature that involves user interaction must be usable from a phone: the iPho
 
 **Reasoning:** The iPhone app is the primary remote access path. Features that only work from a terminal exclude the most common "quick check from phone" use case.
 
-**Example:** Chose workflows over Claude Code skills for GH issue creation (#1445) because skills require a CLI session, while workflows are triggerable from conductor-web.
+**Example:** Chose workflows over Claude Code skills for GH issue creation (#1445) because skills require a CLI session, while a workflow run can be watched, answered and resumed from the iPhone app.
 
 ### Agent-assisted over manual configuration
 

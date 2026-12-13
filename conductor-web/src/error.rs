@@ -32,9 +32,7 @@ impl IntoResponse for ApiError {
                     | ConductorError::WorktreeNotFound { .. }
                     | ConductorError::TicketNotFound { .. }
                     | ConductorError::WorkflowRunNotFound { .. }
-                    | ConductorError::WorkflowStepNotFound { .. }
                     | ConductorError::GatePlanUnavailable { .. }
-                    | ConductorError::WorkflowStepNotInRun { .. }
                     | ConductorError::AgentRunNotFound { .. }
                     | ConductorError::FeedbackNotFound { .. } => StatusCode::NOT_FOUND,
                     ConductorError::PathNotAllowed { .. } => StatusCode::FORBIDDEN,

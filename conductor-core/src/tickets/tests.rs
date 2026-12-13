@@ -1,4 +1,4 @@
-use super::query::{query_dep_pairs, query_dep_pairs_for_repo};
+use super::query::query_dep_pairs;
 use super::syncer::CLOSED_TICKET_ARTIFACTS_SQL;
 use super::*;
 use rusqlite::Connection;
@@ -2263,7 +2263,7 @@ fn test_blocks_delete_does_not_contaminate_parent_of() {
     );
 }
 
-// ── get_dependencies / get_all_dependencies tests ───────────────────────
+// ── get_all_dependencies tests ──────────────────────────────────────────
 
 /// Returns the source_ids of a ticket slice for readable assertions.
 fn source_ids(tickets: &[Ticket]) -> Vec<&str> {
@@ -2280,7 +2280,7 @@ fn get_ticket_id(conn: &Connection, source_id: &str) -> String {
 }
 
 #[test]
-fn test_get_dependencies_blocked_by_and_blocks() {
+fn test_dependencies_of_one_ticket_blocked_by_and_blocks() {
     let conn = setup_db();
     let syncer = TicketSyncer::new(&conn);
 
@@ -2294,7 +2294,7 @@ fn test_get_dependencies_blocked_by_and_blocks() {
 
     let deps = syncer
         .get_dependencies_by_source_id("r1", "1")
-        .expect("get_dependencies for ticket 1");
+        .expect("dependencies of ticket 1");
 
     // Ticket 1 blocks ticket 2
     assert_eq!(
@@ -2309,7 +2309,7 @@ fn test_get_dependencies_blocked_by_and_blocks() {
 
     let deps2 = syncer
         .get_dependencies_by_source_id("r1", "2")
-        .expect("get_dependencies for ticket 2");
+        .expect("dependencies of ticket 2");
 
     // Ticket 2 is blocked by ticket 1
     assert_eq!(
@@ -2324,7 +2324,7 @@ fn test_get_dependencies_blocked_by_and_blocks() {
 }
 
 #[test]
-fn test_get_dependencies_parent_and_children() {
+fn test_dependencies_of_one_ticket_parent_and_children() {
     let conn = setup_db();
     let syncer = TicketSyncer::new(&conn);
 
@@ -2340,7 +2340,7 @@ fn test_get_dependencies_parent_and_children() {
 
     let parent_deps = syncer
         .get_dependencies_by_source_id("r1", "10")
-        .expect("get_dependencies for parent ticket");
+        .expect("dependencies of parent ticket");
 
     let mut child_ids = source_ids(&parent_deps.children);
     child_ids.sort();
@@ -2356,7 +2356,7 @@ fn test_get_dependencies_parent_and_children() {
 
     let child1_deps = syncer
         .get_dependencies_by_source_id("r1", "11")
-        .expect("get_dependencies for child 1");
+        .expect("dependencies of child 1");
 
     assert_eq!(
         child1_deps.parent.as_ref().map(|t| t.source_id.as_str()),
@@ -2367,7 +2367,7 @@ fn test_get_dependencies_parent_and_children() {
 }
 
 #[test]
-fn test_get_dependencies_empty_when_no_deps() {
+fn test_dependencies_of_one_ticket_empty_when_no_deps() {
     let conn = setup_db();
     let syncer = TicketSyncer::new(&conn);
     syncer
@@ -2376,7 +2376,7 @@ fn test_get_dependencies_empty_when_no_deps() {
 
     let deps = syncer
         .get_dependencies_by_source_id("r1", "99")
-        .expect("get_dependencies for standalone ticket");
+        .expect("dependencies of standalone ticket");
 
     assert!(deps.blocked_by.is_empty());
     assert!(deps.blocks.is_empty());
@@ -2440,7 +2440,7 @@ fn ticket_id_for_source(conn: &Connection, source_id: &str) -> String {
     .expect("ticket not found")
 }
 
-/// Helper: call get_dependencies by source_id (resolves ULID internally).
+/// Helper: one ticket's entry in get_all_dependencies, by source_id.
 impl TicketSyncer<'_> {
     fn get_dependencies_by_source_id(
         &self,
@@ -2455,7 +2455,10 @@ impl TicketSyncer<'_> {
                 |row| row.get("id"),
             )
             .map_err(ConductorError::Database)?;
-        self.get_dependencies(&ticket_id)
+        Ok(self
+            .get_all_dependencies()?
+            .remove(&ticket_id)
+            .unwrap_or_default())
     }
 }
 
@@ -2659,75 +2662,6 @@ fn test_batch_upsert_new_tickets_none_raw_json_defaults_to_empty() {
             "new ticket with None raw_json should default to '{{}}'"
         );
     }
-}
-
-#[test]
-fn test_get_all_dependencies_for_repo_maps_both_directions() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    // ticket "A" blocks ticket "B", both in "r1"
-    let ta = make_ticket("A", "Blocker");
-    let mut tb = make_ticket("B", "Blocked");
-    tb.blocked_by = vec!["A".to_string()];
-
-    // ticket "P" is parent of "C", both in "r1"
-    let tc = make_ticket("C", "Child");
-    let mut tp = make_ticket("P", "Parent");
-    tp.children = vec!["C".to_string()];
-
-    syncer.upsert_tickets("r1", &[ta, tb, tc, tp]).unwrap();
-
-    let all = syncer
-        .get_all_dependencies_for_repo("r1")
-        .expect("get_all_dependencies_for_repo");
-
-    let id_a = ticket_id_for_source(&conn, "A");
-    let id_b = ticket_id_for_source(&conn, "B");
-    let id_p = ticket_id_for_source(&conn, "P");
-    let id_c = ticket_id_for_source(&conn, "C");
-
-    let deps_b = all.get(&id_b).expect("entry for ticket B");
-    assert_eq!(source_ids(&deps_b.blocked_by), vec!["A"], "B blocked_by A");
-    assert!(deps_b.blocks.is_empty(), "B blocks nothing");
-
-    let deps_a = all.get(&id_a).expect("entry for ticket A");
-    assert_eq!(source_ids(&deps_a.blocks), vec!["B"], "A blocks B");
-    assert!(deps_a.blocked_by.is_empty(), "A is not blocked");
-
-    let deps_c = all.get(&id_c).expect("entry for ticket C");
-    assert_eq!(
-        deps_c.parent.as_ref().map(|t| t.source_id.as_str()),
-        Some("P"),
-        "C parent is P"
-    );
-    assert!(deps_c.children.is_empty());
-
-    let deps_p = all.get(&id_p).expect("entry for ticket P");
-    assert_eq!(source_ids(&deps_p.children), vec!["C"], "P children: C");
-    assert!(deps_p.parent.is_none());
-}
-
-#[test]
-fn test_get_all_dependencies_for_repo_empty_when_no_deps() {
-    let conn = setup_db();
-    let syncer = TicketSyncer::new(&conn);
-
-    // Tickets with no dependency edges — map should be empty.
-    syncer
-        .upsert_tickets("r1", &[make_ticket("X", "Solo")])
-        .unwrap();
-
-    let result = syncer
-        .get_all_dependencies_for_repo("r1")
-        .expect("get_all_dependencies_for_repo");
-    assert!(result.is_empty(), "no deps means empty map");
-
-    // Unknown repo also returns empty map without error.
-    let empty = syncer
-        .get_all_dependencies_for_repo("nonexistent-repo")
-        .expect("nonexistent repo returns Ok");
-    assert!(empty.is_empty(), "unknown repo returns empty map");
 }
 
 #[test]
@@ -3081,66 +3015,6 @@ fn test_query_dep_pairs_returns_ticket_pair() {
     assert_eq!(got_to_id, &to_id);
     assert_eq!(from_ticket.source_id, "t1");
     assert_eq!(to_ticket.source_id, "t2");
-}
-
-/// query_dep_pairs_for_repo includes cross-repo edges where at least one endpoint
-/// belongs to the requested repo, and excludes edges between two other repos.
-#[test]
-fn test_query_dep_pairs_for_repo_cross_repo() {
-    let conn = setup_db();
-    // setup_db() creates repo "r1"; add "r2" and "r3" for the cross-repo scenario.
-    crate::test_helpers::insert_test_repo(&conn, "r2", "repo-two", "/tmp/r2");
-    crate::test_helpers::insert_test_repo(&conn, "r3", "repo-three", "/tmp/r3");
-    let syncer = TicketSyncer::new(&conn);
-
-    // r1 ticket blocks an r2 ticket — cross-repo edge
-    syncer
-        .upsert_tickets("r1", &[make_ticket("a1", "R1 Blocker")])
-        .unwrap();
-    syncer
-        .upsert_tickets("r2", &[make_ticket("b1", "R2 Blocked")])
-        .unwrap();
-    // r3-only edge — should NOT appear when querying for r1
-    syncer
-        .upsert_tickets(
-            "r3",
-            &[make_ticket("c1", "R3 From"), make_ticket("c2", "R3 To")],
-        )
-        .unwrap();
-
-    let a1 = get_ticket_id(&conn, "a1");
-    let b1 = get_ticket_id(&conn, "b1");
-    let c1 = get_ticket_id(&conn, "c1");
-    let c2 = get_ticket_id(&conn, "c2");
-
-    conn.execute(
-        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) VALUES (:f, :t, 'blocks')",
-        rusqlite::named_params! { ":f": a1, ":t": b1 },
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO ticket_dependencies (from_ticket_id, to_ticket_id, dep_type) VALUES (:f, :t, 'blocks')",
-        rusqlite::named_params! { ":f": c1, ":t": c2 },
-    )
-    .unwrap();
-
-    // Querying for r1 must return the cross-repo r1→r2 edge and nothing else.
-    let pairs = query_dep_pairs_for_repo(&conn, "blocks", "r1").unwrap();
-    assert_eq!(
-        pairs.len(),
-        1,
-        "only the r1-involving edge should be returned"
-    );
-    let (got_from, got_to, from_ticket, to_ticket) = &pairs[0];
-    assert_eq!(got_from, &a1);
-    assert_eq!(got_to, &b1);
-    assert_eq!(from_ticket.source_id, "a1");
-    assert_eq!(to_ticket.source_id, "b1");
-
-    // Querying for r3 must return the r3-only edge and nothing else.
-    let r3_pairs = query_dep_pairs_for_repo(&conn, "blocks", "r3").unwrap();
-    assert_eq!(r3_pairs.len(), 1);
-    assert_eq!(r3_pairs[0].2.source_id, "c1");
 }
 
 #[test]

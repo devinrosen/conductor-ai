@@ -283,7 +283,7 @@ pub fn parse_events_from_line(line: &str) -> Vec<AgentEvent> {
 
 /// Parse a pre-parsed JSON value into zero or more display events.
 ///
-/// Used by [`drain_stream_json`] to avoid double-parsing the same JSON line.
+/// For callers that already parsed the line, so it is not parsed twice.
 pub fn parse_events_from_value(value: &serde_json::Value) -> Vec<AgentEvent> {
     let mut events = Vec::new();
     let event_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");

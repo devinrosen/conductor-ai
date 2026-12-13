@@ -1049,15 +1049,6 @@ impl<'a> WorktreeManager<'a> {
             .flatten()
     }
 
-    pub fn list_by_ticket(&self, ticket_id: &str) -> Result<Vec<Worktree>> {
-        query_collect(
-            self.conn,
-            &format!("SELECT {WORKTREE_COLUMNS} FROM worktrees WHERE ticket_id = :ticket_id ORDER BY created_at DESC"),
-            named_params![":ticket_id": ticket_id],
-            map_worktree_row,
-        )
-    }
-
     pub fn list_by_repo_id(&self, repo_id: &str, active_only: bool) -> Result<Vec<Worktree>> {
         let status_filter = if active_only {
             " AND status = 'active'"
@@ -1162,52 +1153,12 @@ impl<'a> WorktreeManager<'a> {
         self.list_inner(repo_slug, active_only, Some((limit, offset)))
     }
 
-    /// List all worktrees joined with the status of each worktree's latest agent run.
-    ///
-    /// Uses a LEFT JOIN so worktrees with no agent runs still appear (with `agent_status = None`).
-    /// Uses the INNER JOIN subquery pattern to avoid duplicate rows when two runs share
-    /// the same MAX(started_at) timestamp.
-    pub fn list_all_with_status(&self, active_only: bool) -> Result<Vec<WorktreeWithStatus>> {
-        let status_filter = if active_only {
-            " AND w.status = 'active'"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "{base} \
-             WHERE 1=1{status_filter} \
-             ORDER BY CASE WHEN w.status = 'active' THEN 0 ELSE 1 END, w.created_at",
-            base = enriched_worktree_base(),
-            status_filter = status_filter,
-        );
-        query_collect(self.conn, &sql, [], map_enriched_row)
-    }
-
     /// Fetch a worktree by ID, returning a `WorktreeWithStatus` with ticket info populated.
     pub fn get_by_id_enriched(&self, id: &str) -> Result<WorktreeWithStatus> {
         self.conn
             .query_row(
                 &format!("{base} WHERE w.id = :id", base = enriched_worktree_base()),
                 named_params![":id": id],
-                map_enriched_row,
-            )
-            .map_err(worktree_not_found(id))
-    }
-
-    /// Fetch a worktree by ID and repo, returning a `WorktreeWithStatus` with ticket info.
-    /// Returns `WorktreeNotFound` if the worktree does not exist or belongs to a different repo.
-    pub fn get_by_id_for_repo_enriched(
-        &self,
-        id: &str,
-        repo_id: &str,
-    ) -> Result<WorktreeWithStatus> {
-        self.conn
-            .query_row(
-                &format!(
-                    "{base} WHERE w.id = :id AND w.repo_id = :repo_id",
-                    base = enriched_worktree_base(),
-                ),
-                named_params![":id": id, ":repo_id": repo_id],
                 map_enriched_row,
             )
             .map_err(worktree_not_found(id))
@@ -1275,15 +1226,6 @@ impl<'a> WorktreeManager<'a> {
 
     pub fn delete_by_id(&self, worktree_id: &str) -> Result<Worktree> {
         let worktree = self.get_by_id(worktree_id)?;
-        let repo_mgr = RepoManager::new(self.conn, self.config);
-        let repo = repo_mgr.get_by_id(&worktree.repo_id)?;
-        self.delete_internal(&repo, worktree, None)
-    }
-
-    /// Delete a worktree by ID, enforcing that it belongs to `repo_id`.
-    /// Returns `WorktreeNotFound` if the worktree does not exist or belongs to a different repo.
-    pub fn delete_by_id_for_repo(&self, id: &str, repo_id: &str) -> Result<Worktree> {
-        let worktree = self.get_by_id_for_repo(id, repo_id)?;
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_id(&worktree.repo_id)?;
         self.delete_internal(&repo, worktree, None)

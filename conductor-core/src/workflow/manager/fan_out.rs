@@ -64,26 +64,6 @@ pub fn insert_fan_out_item_with_context(
     Ok(id)
 }
 
-pub fn get_fan_out_items_checked(
-    conn: &Connection,
-    run_id: &str,
-    step_id: &str,
-    status_filter: Option<&str>,
-) -> Result<Vec<FanOutItemRow>> {
-    let step = super::queries::get_step_by_id(conn, step_id)?.ok_or_else(|| {
-        ConductorError::WorkflowStepNotFound {
-            id: step_id.to_string(),
-        }
-    })?;
-    if step.workflow_run_id != run_id {
-        return Err(ConductorError::WorkflowStepNotInRun {
-            step_id: step_id.to_string(),
-            run_id: run_id.to_string(),
-        });
-    }
-    get_fan_out_items(conn, step_id, status_filter)
-}
-
 pub fn get_fan_out_items(
     conn: &Connection,
     step_run_id: &str,

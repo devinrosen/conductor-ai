@@ -47,11 +47,7 @@ pub use batch_validate::{
 };
 
 // Re-export all public types and functions to preserve existing import paths.
-pub use constants::{
-    REGRESSION_COST_THRESHOLD_PCT, REGRESSION_DURATION_THRESHOLD_PCT,
-    REGRESSION_FAILURE_RATE_THRESHOLD_PP, REGRESSION_MIN_RECENT_RUNS, STEP_ROLE_FOREACH,
-    STEP_ROLE_WORKFLOW,
-};
+pub use constants::{STEP_ROLE_FOREACH, STEP_ROLE_WORKFLOW};
 pub use runkon_flow::constants::FLOW_OUTPUT_INSTRUCTION;
 /// Returns the list of variable keys that the workflow engine injects automatically
 /// from run context (ticket and repo metadata, plus `workflow_run_id`).
@@ -72,8 +68,8 @@ pub use estimation::{
     TimelineStep, WorkflowHistory,
 };
 pub use manager::definitions::{
-    list_defs, list_defs_with_pipeline, list_defs_with_validation, load_def_by_name,
-    load_def_by_name_with_pipeline, load_def_for_run, load_def_for_validation, validate_single,
+    list_defs, list_defs_with_pipeline, load_def_by_name, load_def_by_name_with_pipeline,
+    load_def_for_run, load_def_for_validation, validate_single,
 };
 pub use manager::failure_chain::{
     chain_or_empty, child_failure_chain, failed_call_step_chain, format_failure_cause,
@@ -83,10 +79,9 @@ pub use manager::failure_chain::{
 };
 pub use manager::fan_out::{
     cancel_fan_out_items, get_existing_fan_out_item_ids, get_fan_out_items,
-    get_fan_out_items_checked, get_fan_out_items_for_steps, insert_fan_out_item,
-    insert_fan_out_item_with_context, refresh_fan_out_counters,
-    reset_running_items_without_child_run, set_fan_out_total, skip_fan_out_items_by_item_ids,
-    update_fan_out_item_running, update_fan_out_item_terminal,
+    get_fan_out_items_for_steps, insert_fan_out_item, insert_fan_out_item_with_context,
+    refresh_fan_out_counters, reset_running_items_without_child_run, set_fan_out_total,
+    skip_fan_out_items_by_item_ids, update_fan_out_item_running, update_fan_out_item_terminal,
 };
 pub use manager::gate_plan::{
     read_gate_plan, resolve_gate_plan_target, GatePlan, GatePlanTarget, GATE_PLAN_MAX_BYTES,
@@ -98,25 +93,22 @@ pub use manager::lifecycle::{
     set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
     set_workflow_run_pipeline, update_workflow_status, RecordedPipeline,
 };
+#[cfg(test)]
+pub use manager::queries::get_step_by_id;
 pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
-    get_active_steps_for_runs, get_all_pending_gates, get_completed_run_timelines,
-    get_current_step_attempts_for_runs, get_gate_analytics, get_plan_estimates_for_runs,
-    get_progress_steps_for_runs, get_run_metrics, get_step_by_id, get_step_failure_heatmap,
-    get_step_retry_analytics, get_step_summaries_and_attempts_for_runs,
-    get_step_summaries_for_runs, get_step_token_heatmap, get_steps_for_runs,
-    get_workflow_failure_rate_trend, get_workflow_percentiles, get_workflow_regression_signals,
+    get_active_steps_for_runs, get_completed_run_timelines, get_current_step_attempts_for_runs,
+    get_plan_estimates_for_runs, get_progress_steps_for_runs,
+    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
     get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
-    get_workflow_spike_baseline, get_workflow_steps, get_workflow_token_aggregates,
-    get_workflow_token_trend, is_run_cancelled, is_workflow_cancelled,
+    get_workflow_spike_baseline, get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
     list_active_non_worktree_workflow_runs, list_active_workflow_runs,
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
-    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
-    list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status,
-    list_waiting_gate_steps_for_repo, list_workflow_runs, list_workflow_runs_by_repo_id,
-    list_workflow_runs_by_repo_id_filtered, list_workflow_runs_filtered,
-    list_workflow_runs_filtered_paginated, list_workflow_runs_for_repo,
+    list_all_workflow_runs_filtered_paginated, list_child_workflow_runs, list_pending_usage_resumes,
+    list_root_workflow_runs, list_runs_by_status, list_waiting_gate_steps_for_repo,
+    list_workflow_runs, list_workflow_runs_by_repo_id, list_workflow_runs_by_repo_id_filtered,
+    list_workflow_runs_filtered, list_workflow_runs_filtered_paginated, list_workflow_runs_for_repo,
     list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
     list_workflow_runs_paginated, load_workflow_history, resolve_run_context, RunListFlags,
     WorkflowRunListFilter,
@@ -149,7 +141,6 @@ pub use manager::wait::{
     wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
     WaitProgress, WaitStepSummary, WaitSummary,
 };
-pub use manager::InvalidWorkflowEntry;
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{
     flow_output_excerpt, is_output_parse_error, script_stderr_block, script_stderr_excerpt,
@@ -178,12 +169,9 @@ pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ConductorWorkflowRun,
-    GateAnalyticsRow, PendingGateAnalyticsRow, PendingGateRow, RunIdSlot, SpikeBaseline,
-    StepFailureHeatmapRow, StepRetryAnalyticsRow, StepTokenHeatmapRow, TimeGranularity,
-    UsageLimitState, WorkflowExecInput, WorkflowExecStandalone, WorkflowFailureRateTrendRow,
-    WorkflowPercentiles, WorkflowRegressionSignal, WorkflowResumeInput, WorkflowResumeStandalone,
-    WorkflowRunContext, WorkflowRunMetricsRow, WorkflowRunStepWithMetrics, WorkflowTokenAggregate,
-    WorkflowTokenTrendRow,
+    PendingGateRow, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
+    WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
+    WorkflowRunStepWithMetrics,
 };
 
 // Re-export DSL types and helpers that downstream crates (conductor-web,

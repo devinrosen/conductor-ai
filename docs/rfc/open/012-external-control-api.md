@@ -19,7 +19,7 @@ Conductor can be operated via TUI, CLI, the iPhone app (through conductor-web), 
 - **Generic webhooks** — GitHub, GitLab, custom internal systems that can only POST JSON
 - **Shell-script CI / `curl` one-liners** — need something simpler than an MCP client
 
-The current Slack handler (`conductor-web/src/routes/slack.rs`) is the only existing adapter of this kind, and it talks directly to the database. As we add more such adapters, they should all share a common backing surface rather than each reinventing DB access.
+No such adapter exists today: the earlier Slack handler, which talked directly to the database, was removed in #3805 because nothing used it. As we add adapters, they should all share a common backing surface rather than each reinventing DB access.
 
 This is the inbound complement to RFC 011 (notification hooks). RFC 011 covers **Conductor → world** (outbound events). This RFC covers **non-MCP world → Conductor** (HTTP adapters over MCP).
 
@@ -51,12 +51,12 @@ Only the HTTP adapter layer for non-MCP callers. Two concrete shapes, not mutual
 Purpose-built adapters live in `conductor-web/src/routes/` and call MCP tools internally. Each adapter is fit-for-purpose: it speaks the caller's protocol (Slack slash, webhook signature scheme, CI-friendly shell response) and maps to one or more MCP calls.
 
 ```
-POST /slack/slash/command        — existing Slack handler, refactored to call MCP
+POST /slack/slash/command        — a new Slack handler that calls MCP
 POST /webhook/{name}             — generic signed-webhook receiver with name-indexed dispatch
 POST /ci/trigger/{workflow}      — simple token-auth wrapper for CI scripts
 ```
 
-Existing Slack handler stays in place; it gets refactored to call MCP internally rather than the DB directly. Removes one source of direct DB access from conductor-web.
+A new Slack handler would call MCP internally rather than the DB directly.
 
 ### 2. Generic MCP-over-HTTP proxy (optional, lower priority)
 
@@ -107,7 +107,7 @@ This is cheaper to build than many purpose-built adapters but has worse ergonomi
 
 Stub. Blocked on:
 
-- A concrete second adapter use case (beyond the existing Slack handler) to validate the shape
+- A concrete second adapter use case (beyond Slack) to validate the shape
 - Token auth and storage design (small but needed before any adapter can be added generically)
 
 Not blocked on the generic MCP-over-HTTP proxy — that's build-on-demand.

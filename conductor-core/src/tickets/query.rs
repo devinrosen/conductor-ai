@@ -1,6 +1,5 @@
 use rusqlite::Connection;
 
-use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 
 use super::Ticket;
@@ -10,8 +9,6 @@ pub(super) const TICKET_COLS: &str = "t.id, t.repo_id, t.source_type, t.source_i
 /// Ticket columns for SELECT queries without a table alias.
 pub(super) const TICKET_COLS_BARE: &str = "id, repo_id, source_type, source_id, title, body, state, labels, assignee, priority, url, synced_at, raw_json, workflow, agent_map";
 /// Aliased column projection for dep-pair JOIN queries (tf_ prefix = from, tt_ prefix = to).
-/// Shared between query_dep_pairs and query_dep_pairs_for_repo so adding a Ticket field
-/// only requires updating this one constant.
 const DEP_PAIR_COLS: &str = "d.from_ticket_id, d.to_ticket_id, \
      tf.id AS tf_id, tf.repo_id AS tf_repo_id, tf.source_type AS tf_source_type, tf.source_id AS tf_source_id, \
      tf.title AS tf_title, tf.body AS tf_body, tf.state AS tf_state, \
@@ -93,35 +90,6 @@ pub(super) fn query_dep_pairs(
         }
     }
     Ok(result)
-}
-
-/// Like `query_dep_pairs` but scoped to a single repo (edges where at least one
-/// endpoint belongs to `repo_id`). Uses INNER JOIN so orphaned edges are silently
-/// excluded rather than returning an error — acceptable for display-only paths.
-pub(super) fn query_dep_pairs_for_repo(
-    conn: &Connection,
-    dep_type: &str,
-    repo_id: &str,
-) -> Result<Vec<(String, String, Ticket, Ticket)>> {
-    let sql = format!(
-        "SELECT {} FROM ticket_dependencies d \
-         JOIN tickets tf ON tf.id = d.from_ticket_id \
-         JOIN tickets tt ON tt.id = d.to_ticket_id \
-         WHERE d.dep_type = :dep_type AND (tf.repo_id = :repo_id OR tt.repo_id = :repo_id)",
-        DEP_PAIR_COLS
-    );
-    query_collect(
-        conn,
-        &sql,
-        rusqlite::named_params! { ":dep_type": dep_type, ":repo_id": repo_id },
-        |row| {
-            let from_id: String = row.get("from_ticket_id")?;
-            let to_id: String = row.get("to_ticket_id")?;
-            let from_ticket = map_ticket_row_aliased(row, "tf_")?;
-            let to_ticket = map_ticket_row_aliased(row, "tt_")?;
-            Ok((from_id, to_id, from_ticket, to_ticket))
-        },
-    )
 }
 
 /// Map a ticket from a row where columns have a prefix alias (e.g. "tf_id", "tf_repo_id").
