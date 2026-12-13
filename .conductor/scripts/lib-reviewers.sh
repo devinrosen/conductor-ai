@@ -18,11 +18,6 @@
 #                       lower-cased name with spaces as "-". A name that already is a reviewer
 #                       step name is kept. "" when the result is not a reviewer step (the
 #                       aggregator's synthetic "Aggregator" findings).
-#
-# review_payload_jq
-#   Prints a jq program that reads a conductor review object (REST review shape) and outputs
-#   the conductor-review-data payload submit-review.sh embeds in its body, or nothing when the
-#   body has none or it is unreadable (no blocking_findings array or boolean overall_approved).
 # Bash 3.2 compatible.
 
 reviewers_jq() {
@@ -67,13 +62,5 @@ def reviewer_step:
        // ("review-" + ($n | ascii_downcase | gsub("\\s+"; "-"))))
       | if is_reviewer_step then . else "" end
     end;
-JQ
-}
-
-review_payload_jq() {
-  cat <<'JQ'
-(.body // "") | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d
-| @base64d | fromjson
-| select((.blocking_findings | type) == "array" and (.overall_approved | type) == "boolean")
 JQ
 }

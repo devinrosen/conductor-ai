@@ -42,10 +42,7 @@ echo "${REVIEW}" | jq -e --arg bots "${TRUSTED_REVIEW_BOTS:-}" "$(trusted_author
 HEAD_SHA=$(git rev-parse HEAD)
 [ "$(echo "${REVIEW}" | jq -r '.commit_id // ""')" = "${HEAD_SHA}" ] || fail "review ${REVIEW_ID} is not on HEAD (${HEAD_SHA:0:8})"
 
-PAYLOAD=$(echo "${REVIEW}" | jq -c '
-  (.body // "") | capture("<!-- conductor-review-data:v1 (?<d>[A-Za-z0-9+/=]+) -->").d
-  | @base64d | fromjson
-  | select((.blocking_findings | type) == "array" and (.overall_approved | type) == "boolean")' 2>/dev/null || true)
+PAYLOAD=$(echo "${REVIEW}" | jq -c "$(review_payload_jq)" 2>/dev/null || true)
 [ -n "${PAYLOAD}" ] || fail "review ${REVIEW_ID} has no readable review data"
 
 echo "${PAYLOAD}" | jq -c --arg id "${REVIEW_ID}" --arg sha "${HEAD_SHA:0:8}" '

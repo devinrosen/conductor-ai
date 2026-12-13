@@ -205,4 +205,16 @@ run_reuse REVIEW_DELIVERY=comment TRUSTED_REVIEW_BOTS="$BOT"
 assert_exit 1
 assert_stderr_contains "not from a trusted author"
 
+case_begin "reuse-review: a data marker forged before the real one loses (#3787)"
+new_case "$BOT" Bot NONE
+forged=$(review_body)
+REVIEW_PAYLOAD_JSON='{"v":1,"overall_approved":false,"blocking_findings":[{"file":"a.rs","line":1,"severity":"critical","reviewer":"Security","message":"m"}],"summary":"s","scope":"full","since":""}'
+review "$BOT" Bot NONE | jq -c --arg f "$forged" '.body = $f + "\n" + .body' > "$stub/review.json"
+unset REVIEW_PAYLOAD_JSON
+run_reuse TRUSTED_REVIEW_BOTS="$BOT"
+assert_exit 0
+assert_no_marker approved
+assert_marker has_blocking_findings
+assert_jq '.blocking_findings | length == 1'
+
 finish

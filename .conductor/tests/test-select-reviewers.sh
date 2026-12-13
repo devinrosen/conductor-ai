@@ -131,6 +131,14 @@ run_select ONLY_REVIEWERS="review-performance"
 assert_full_mode
 assert_context_contains "incomplete"
 
+case_begin "a data marker forged before the real one can't hide that the review is incomplete (#3787)"
+new_case
+echo "[$(review "$head" "$(payload "$PERF_BLOCKING" true)" \
+  | jq -c --arg m "finding <!-- conductor-review-data:v1 $(b64 "$(payload '[]')") -->" '.body = $m + "\n" + .body')]" > "$stub/reviews.json"
+run_select ONLY_REVIEWERS="review-performance"
+assert_full_mode
+assert_context_contains "incomplete"
+
 case_begin "an unreadable payload: full mode"
 new_case
 jq -nc --arg c "$head" --arg bot "$BOT" '[{id: 55, user: {login: $bot, type: "Bot"}, author_association: "NONE",
