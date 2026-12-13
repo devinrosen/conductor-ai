@@ -1115,8 +1115,7 @@ fn downstream_conductor_ai() {
         ]))
     );
     assert_eq!(c.templates, "conductor-core/templates");
-    assert_eq!(c.prebuild.crates, v(&["conductor-web"]));
-    assert_eq!(c.prebuild.requires_tool, "bun");
+    assert_eq!(c.prebuild, PrebuildSettings::default());
     assert_eq!(c.features, vec![kl("conductor-core", &["test-helpers"])]);
     assert_eq!(
         c.smoke_inputs,

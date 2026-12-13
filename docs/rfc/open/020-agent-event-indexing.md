@@ -27,7 +27,7 @@ Agent logs are written as NDJSON flat files at `~/.conductor/agent-logs/{run_id}
 - Answer cross-run questions from the CLI, TUI, and MCP without reading log files
 - Support retention policies (expire events by age or run count) independently of flat files
 - Enable filtered log retrieval by event type, turn number, or tool name
-- Lay the foundation for an agent activity feed in the TUI and web UI
+- Lay the foundation for an agent activity feed in the TUI and iPhone app
 
 ## Non-Goals
 

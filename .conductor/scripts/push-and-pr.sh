@@ -42,7 +42,7 @@ if [ "$ahead" -eq 0 ]; then
   exit 0
 fi
 
-SKIP_E2E=1 git_push_retry -u origin "$current_branch"
+git_push_retry -u origin "$current_branch"
 
 # With more than one commit, `gh pr create --fill` titles the PR from the branch
 # name, and the squash merge makes that title the commit on base. Title it from

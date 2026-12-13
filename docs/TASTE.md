@@ -48,9 +48,9 @@ Separate the planning/analysis phase from the execution phase. The thinker and t
 
 ### Phone/remote accessible is a hard requirement
 
-Any feature that involves user interaction must be usable from a phone browser via Tailscale. CLI-only solutions are insufficient for interactive workflows.
+Any feature that involves user interaction must be usable from a phone: the iPhone app, through conductor-web's API over Tailscale. CLI-only solutions are insufficient for interactive workflows.
 
-**Reasoning:** The web UI via Tailscale is the primary remote access path. Features that only work from a terminal exclude the most common "quick check from phone" use case.
+**Reasoning:** The iPhone app is the primary remote access path. Features that only work from a terminal exclude the most common "quick check from phone" use case.
 
 **Example:** Chose workflows over Claude Code skills for GH issue creation (#1445) because skills require a CLI session, while workflows are triggerable from conductor-web.
 

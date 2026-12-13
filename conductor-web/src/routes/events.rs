@@ -28,7 +28,7 @@ pub async fn event_stream(
         }
         Err(_) => {
             // Client fell behind the broadcast buffer. Send a hint so the
-            // frontend knows to re-fetch all data, then continue the stream.
+            // client knows to re-fetch all data, then continue the stream.
             Some(Ok(Event::default()
                 .event("lagged")
                 .data("{\"missed\":true}")))

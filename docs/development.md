@@ -3,7 +3,7 @@
 ## One-time setup
 
 ```bash
-# Enable git hooks (pre-commit fmt check + pre-push E2E tests)
+# Enable git hooks (pre-commit fmt check + pre-push workflow validation)
 git config core.hooksPath .githooks
 ```
 
@@ -14,10 +14,7 @@ cargo build                     # Build all crates
 cargo build --release           # Release build
 cargo build --bin conductor     # Build CLI only
 cargo build --bin conductor-tui # Build TUI only
-cargo build --bin conductor-web # Build web UI (requires frontend built first)
-
-# Web frontend
-cd conductor-web/frontend && bun install && bun run build
+cargo build --bin conductor-web # Build the API server only
 
 cargo test                      # Run all tests
 cargo test --lib github         # Run specific module tests
@@ -26,18 +23,6 @@ cargo test -p conductor-core    # Test a single crate
 cargo clippy -- -D warnings     # Lint (CI enforces -D warnings)
 cargo fmt --all                 # Auto-format
 cargo fmt --all --check         # Check formatting (CI gate)
-```
-
-## E2E tests
-
-Playwright E2E tests run automatically on push when `conductor-web` files change.
-
-```bash
-# Skip on push
-SKIP_E2E=1 git push
-
-# Run manually
-cd conductor-web/frontend && bun run test:e2e
 ```
 
 ## Shared cargo target directory

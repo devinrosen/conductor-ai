@@ -24,8 +24,7 @@ case "$1" in
     list="conductor-core conductor-core
 conductor-cli conductor-cli
 conductor-tui conductor-tui
-conductor-web conductor-web
-conductor-desktop conductor-desktop"
+conductor-web conductor-web"
     [ -f "$CARGO_STUB_DIR/crates" ] && list=$(cat "$CARGO_STUB_DIR/crates")
     printf '%s\n' "$list" | jq -R -s --arg root "$PWD" '{workspace_root: $root, packages: (split("\n") | map(select(. != "") | split(" ") | {name: .[0], manifest_path: (if .[1] == "." then $root + "/Cargo.toml" else $root + "/" + .[1] + "/Cargo.toml" end)}))}'
     exit 0

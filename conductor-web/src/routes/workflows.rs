@@ -152,7 +152,7 @@ impl WorkflowRunStepView {
 }
 
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
-/// Preserves the exact JSON shape the frontend expects (active_steps is omitted when empty).
+/// Preserves the exact JSON shape clients expect (active_steps is omitted when empty).
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct WorkflowRunResponse {
     #[serde(flatten)]

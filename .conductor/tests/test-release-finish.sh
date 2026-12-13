@@ -248,7 +248,7 @@ export CALLS
 GH_ASSETS="$ASSETS" INSTALL_WEB_RC=1 run_release_finish 0.9.9
 assert_exit 1
 assert_stdout_contains "./install-web.sh failed"
-assert_stdout_contains "install conductor-web: ./install-web.sh (needs bun)"
+assert_stdout_contains "install conductor-web: ./install-web.sh"
 assert_stdout_contains "plugin conductor@conductor-ai: already at 0.9.9"
 assert_eq "install-cli
 install-web

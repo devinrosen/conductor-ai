@@ -2,7 +2,7 @@
 
 ### All reviewers
 
-conductor-ai is a Rust workspace: `conductor-core` (all domain logic, a library), `conductor-cli`, `conductor-tui`, `conductor-web` and `conductor-desktop` (thin consumers of core). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
+conductor-ai is a Rust workspace: `conductor-core` (all domain logic, a library), `conductor-cli`, `conductor-tui` and `conductor-web` (thin consumers of core; `conductor-web` is the API server behind the iPhone app and has no pages). It is library-first, with SQLite storage, and the tool manages git repos and spawns AI agents.
 
 ### Architecture
 

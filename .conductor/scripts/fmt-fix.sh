@@ -22,7 +22,7 @@ source "$(lib_path lib-verify-config.sh)"
 # artifacts that aren't gitignored, and they must not abort an otherwise clean
 # run. They are never committed (git add -u below skips them).
 #
-# Lockfiles are the exception (#3185). Implement agents don't run cargo or bun,
+# Lockfiles are the exception (#3185). Implement agents don't run cargo,
 # so when a change adds a dependency, the lockfile is first rewritten by a later
 # build or verify step. Those changes are committed on their own as
 # "chore(deps): update lockfiles" instead of failing the step.
@@ -31,7 +31,7 @@ source "$(lib_path lib-verify-config.sh)"
 # format the code (usually a parse error), leave it for verify to report instead of
 # failing the run. It does not relax the tracked-changes check.
 
-LOCKFILES=(Cargo.lock conductor-web/frontend/bun.lock)
+LOCKFILES=(Cargo.lock)
 lock_excludes=()
 for f in "${LOCKFILES[@]}"; do
   lock_excludes+=(":(exclude)${f}")
