@@ -133,7 +133,11 @@ fn make_tickets(repos: &[Repo]) -> Vec<Ticket> {
 }
 
 fn render_to_string(state: &AppState) -> String {
-    let backend = TestBackend::new(120, 40);
+    render_sized(state, 120, 40)
+}
+
+fn render_sized(state: &AppState, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("failed to create terminal");
     terminal
         .draw(|frame| ui::render(frame, state))
@@ -785,6 +789,30 @@ fn gate_action_long_prompt_scrolls_above_the_answer() {
         assert!(end.contains("prompt line 58."), "{end}");
         assert!(end.contains(answer), "{end}");
     }
+}
+
+#[test]
+fn gate_action_scrolls_to_the_focused_option() {
+    let options: Vec<String> = (0..30).map(|i| format!("option {i:02}")).collect();
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let mut state = gate_action_state("Pick the findings to fix.", &options, 0);
+    if let Modal::GateAction { focused_option, .. } = &mut state.modal {
+        *focused_option = options.len() - 1;
+    }
+    let screen = render_to_string(&state);
+    assert!(screen.contains("[ ] option 29"), "{screen}");
+    assert!(!screen.contains("[ ] option 00"), "{screen}");
+}
+
+#[test]
+fn gate_action_shows_the_end_of_a_long_note() {
+    let mut state = gate_action_state("Approve?", &[], 0);
+    if let Modal::GateAction { feedback, .. } = &mut state.modal {
+        *feedback = format!("note-start {}note-end", "word ".repeat(80));
+    }
+    let screen = render_sized(&state, 120, 20);
+    assert!(screen.contains("note-end_"), "{screen}");
+    assert!(!screen.contains("note-start"), "{screen}");
 }
 
 #[test]
