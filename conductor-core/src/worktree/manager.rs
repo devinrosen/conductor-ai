@@ -39,18 +39,53 @@ pub fn label_to_branch_prefix(labels: &[&str]) -> &'static str {
     "feat"
 }
 
-/// Refuse a new worktree name with a character outside letters, digits and `- _ . / + @`. The
-/// name becomes a directory and a branch, which reach tmux and shells (#3773). Letters and
-/// digits are Unicode, because `text_util::slugify` keeps them in names built from ticket titles.
-pub(super) fn ensure_safe_worktree_name(name: &str) -> Result<()> {
-    let allowed = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '@');
-    match name.chars().find(|&c| !allowed(c)) {
-        None => Ok(()),
-        Some(c) => Err(ConductorError::InvalidInput(format!(
-            "worktree name {name:?} contains {c:?}; \
-             use only letters, digits, '-', '_', '.', '/', '+' and '@'"
-        ))),
+/// Refuse a new worktree name with a character outside letters, digits and `- _ . + @`, or one
+/// that is only `.` or `..`. The name becomes a directory and a branch, which reach tmux and
+/// shells (#3773). A `/` is refused because a worktree is one folder: `x/../../../y` would land
+/// outside the workspace (#3793). Letters and digits are Unicode, because `text_util::slugify`
+/// keeps them in names built from ticket titles.
+///
+/// [`WorktreeManager::create`] always runs this. It is public so a caller can refuse a name
+/// before it prompts the user.
+pub fn ensure_safe_worktree_name(name: &str) -> Result<()> {
+    if matches!(name, "." | "..") {
+        return Err(ConductorError::InvalidInput(format!(
+            "worktree name {name:?} is a relative path, not a name"
+        )));
     }
+    let Some(c) = name.chars().find(|&c| !allowed_in_worktree_name(c)) else {
+        return Ok(());
+    };
+    let message = match suggest_worktree_name(name) {
+        Some(suggestion) => format!(
+            "worktree name {name:?} contains '/'; a worktree is one folder and its name's \
+             prefix sets the branch: use {suggestion:?}"
+        ),
+        None => format!(
+            "worktree name {name:?} contains {c:?}; \
+             use only letters, digits, '-', '_', '.', '+' and '@'"
+        ),
+    };
+    Err(ConductorError::InvalidInput(message))
+}
+
+fn allowed_in_worktree_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | '@')
+}
+
+/// The name to use instead of one containing `/`: its parts joined with `-`, without empty, `.`
+/// and `..` parts. `None` when `name` has no `/` or the result would be refused too.
+fn suggest_worktree_name(name: &str) -> Option<String> {
+    if !name.contains('/') {
+        return None;
+    }
+    let suggestion = name
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "." | ".."))
+        .collect::<Vec<_>>()
+        .join("-");
+    (!suggestion.is_empty() && suggestion.chars().all(allowed_in_worktree_name))
+        .then_some(suggestion)
 }
 
 fn worktree_not_found(slug: impl Into<String>) -> impl FnOnce(rusqlite::Error) -> ConductorError {
@@ -402,8 +437,9 @@ impl<'a> WorktreeManager<'a> {
     /// the redundant `git status --porcelain` call inside `ensure_base_up_to_date()` is
     /// skipped. Callers that already ran `check_main_health()` should pass the result here.
     ///
-    /// A `name` with characters other than letters, digits and `- _ . / + @` is refused with
-    /// `InvalidInput` before anything changes, also with `from_pr`.
+    /// A `name` with characters other than letters, digits and `- _ . + @`, or that is only `.`
+    /// or `..`, is refused with `InvalidInput` before anything changes, also with `from_pr`.
+    /// The PR's branch may contain `/`; only the worktree's name may not.
     pub fn create(
         &self,
         repo_slug: &str,

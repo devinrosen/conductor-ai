@@ -11,9 +11,9 @@ pub(crate) use git_helpers::{
 };
 pub use git_helpers::{list_remote_branches, MainHealthStatus};
 pub use manager::{
-    get_ticket_id_by_branch, label_to_branch_prefix, ActiveRunBaseNotice, KeptWorktree,
-    MergedCleanup, SetBaseBranchOptions, SetBaseBranchOutcome, WorktreeAdoptOptions,
-    WorktreeCreateOptions, WorktreeManager,
+    ensure_safe_worktree_name, get_ticket_id_by_branch, label_to_branch_prefix,
+    ActiveRunBaseNotice, KeptWorktree, MergedCleanup, SetBaseBranchOptions, SetBaseBranchOutcome,
+    WorktreeAdoptOptions, WorktreeCreateOptions, WorktreeManager,
 };
 pub(crate) use types::{map_worktree_with_repo_row, worktree_with_repo_select, WorktreeWithRepo};
 pub use types::{Worktree, WorktreeStatus, WorktreeWithStatus};

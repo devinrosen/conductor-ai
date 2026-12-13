@@ -3581,15 +3581,29 @@ fn test_create_refuses_unsafe_names_and_changes_nothing() {
         ("fix-a;b", "';'"),
         ("fix-$(id)", "'$'"),
         ("fix-a b", "' '"),
+        ("fix/ed-418-foo", "'/'"),
+        ("feat-a/b", "'/'"),
+        ("x/../../../y", "'/'"),
+        ("a//b", "'/'"),
+        ("/", "'/'"),
+        (".", "relative path"),
+        ("..", "relative path"),
     ] {
-        let err = mgr
-            .create("unsafe-name", name, WorktreeCreateOptions::default())
-            .unwrap_err();
-        assert!(
-            matches!(err, ConductorError::InvalidInput(_)),
-            "{name}: {err:?}"
-        );
-        assert!(err.to_string().contains(rejected), "{name}: {err}");
+        for from_pr in [None, Some(7)] {
+            let opts = WorktreeCreateOptions {
+                from_pr,
+                ..Default::default()
+            };
+            let err = mgr.create("unsafe-name", name, opts).unwrap_err();
+            assert!(
+                matches!(err, ConductorError::InvalidInput(_)),
+                "{name} {from_pr:?}: {err:?}"
+            );
+            assert!(
+                err.to_string().contains(rejected),
+                "{name} {from_pr:?}: {err}"
+            );
+        }
     }
 
     assert_eq!(worktree_list(&local), worktrees_before);
@@ -3615,13 +3629,61 @@ fn test_safe_worktree_names_are_accepted() {
     for name in [
         "fix-1-thing",
         "release-0.4.2",
-        "feat-a/b",
         "feat-a_b+c@2",
         "feat-12-é",
         from_ticket.as_str(),
     ] {
         assert!(ensure_safe_worktree_name(name).is_ok(), "{name}");
     }
+}
+
+#[test]
+fn test_name_with_a_slash_suggests_the_name_to_use() {
+    use super::manager::ensure_safe_worktree_name;
+    for (name, suggestion) in [
+        ("fix/ed-418-foo", "fix-ed-418-foo"),
+        ("x/../../../y", "x-y"),
+        ("a//b/", "a-b"),
+    ] {
+        let err = ensure_safe_worktree_name(name).unwrap_err().to_string();
+        assert!(err.contains(&format!("use {suggestion:?}")), "{err}");
+    }
+    // Nothing usable is left, or the result would be refused too.
+    for name in ["/", "../..", "fix/a b"] {
+        let err = ensure_safe_worktree_name(name).unwrap_err().to_string();
+        assert!(err.contains("use only letters"), "{err}");
+    }
+}
+
+/// Worktrees made before `/` was refused keep working (#3793).
+#[test]
+fn test_existing_worktree_with_a_slash_is_listed_and_deleted() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (tmp, _remote, local) = setup_repo_and_register(&conn, &config, "slash-name");
+    let repo = crate::repo::RepoManager::new(&conn, &config)
+        .get_by_slug("slash-name")
+        .unwrap();
+    let slug = "feat-fix/ed-418-x";
+    let branch = "feat/fix/ed-418-x";
+    let wt_path = tmp.path().join("workspaces/slash-name").join(slug);
+    let wt_str = wt_path.to_str().unwrap();
+    git(&["worktree", "add", wt_str, "-b", branch], &local);
+    insert_worktree_row(&conn, "wt-slash", &repo.id, slug, branch, wt_str);
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    let listed = mgr.list(Some("slash-name"), true).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].slug, slug);
+    assert_eq!(
+        mgr.get_by_slug_or_branch(&repo.id, slug).unwrap().id,
+        "wt-slash"
+    );
+
+    let deleted = mgr.delete("slash-name", slug).unwrap();
+    assert!(deleted.status.is_done());
+    assert!(!wt_path.exists());
+    assert!(mgr.list(Some("slash-name"), true).unwrap().is_empty());
 }
 
 #[test]

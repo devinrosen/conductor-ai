@@ -180,7 +180,7 @@ fn all_tools() -> Vec<Tool> {
                 ("repo", "Repo slug", true),
                 (
                     "name",
-                    "Worktree name (e.g. feat-my-feature or fix-bug-123)",
+                    "Worktree name, without '/' (e.g. feat-my-feature or fix-bug-123)",
                     true,
                 ),
                 (
@@ -1246,6 +1246,23 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("did you mean \"from_branch\"?"), "{text}");
+        let count: i64 = conductor
+            .conn
+            .query_row("SELECT COUNT(*) FROM worktrees", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn create_worktree_refuses_a_slash_and_suggests_a_name() {
+        let (_f, conductor) = make_test_conductor();
+        let mut args = serde_json::Map::new();
+        args.insert("repo".into(), json!("test-repo"));
+        args.insert("name".into(), json!("fix/ed-418-foo"));
+        let result = dispatch_tool(&conductor, "conductor_create_worktree", &args, None);
+        assert_eq!(result.is_error, Some(true));
+        let text = text_of(&result);
+        assert!(text.contains("use \"fix-ed-418-foo\""), "{text}");
         let count: i64 = conductor
             .conn
             .query_row("SELECT COUNT(*) FROM worktrees", [], |r| r.get(0))
