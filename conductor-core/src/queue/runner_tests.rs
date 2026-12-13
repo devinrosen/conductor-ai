@@ -442,7 +442,7 @@ impl Fixture {
 }
 
 #[test]
-fn one_run_at_a_time_and_the_next_starts_when_it_finishes() {
+fn one_run_at_a_time_and_the_next_starts_when_it_has_merged() {
     let f = Fixture::new(3);
     assert_eq!(f.tick().started, vec![f.item(1).id]);
     assert_eq!(f.launches(), 1);
@@ -465,6 +465,15 @@ fn one_run_at_a_time_and_the_next_starts_when_it_finishes() {
     assert_eq!(first.state, QueueState::Merging);
     assert_eq!(first.pr_number, Some(42));
     assert_eq!(report.merges_started, vec![first.id.clone()]);
+    // The next item waits for that merge: its worktree would lack the PR.
+    assert!(report.started.is_empty());
+    assert!(f.tick().started.is_empty());
+    assert_eq!(f.item(2).state, QueueState::Ready);
+    assert_eq!(f.launches(), 1);
+
+    f.set_run_status(&first.merge_run_id.unwrap(), "completed");
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
     assert_eq!(report.started, vec![f.item(2).id]);
     assert_eq!(f.item(2).state, QueueState::Running);
     assert_eq!(f.item(3).state, QueueState::Ready);
@@ -1375,6 +1384,171 @@ fn a_stop_request_starts_no_merge() {
     assert!(report.stop);
     assert_eq!(f.item(1).state, QueueState::Approved);
     assert!(f.host.merge_launches.borrow().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Holding ready items while a PR merges into their base (#3806)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// End item `n`'s ticket run as completed with an approved review.
+    fn finish_approved(&self, n: usize) {
+        let run = self.item(n).workflow_run_id.unwrap();
+        self.set_run_status(&run, "completed");
+        self.review(&run, true);
+    }
+}
+
+#[test]
+fn the_end_of_a_usage_hold_releases_the_merge_but_not_the_next_item() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_approved(1);
+    let resets = f.host.now() + chrono::Duration::seconds(600);
+    *f.host.refuse.borrow_mut() = Some(Some(resets));
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+
+    *f.host.refuse.borrow_mut() = None;
+    f.host.advance(601);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+    assert!(report.started.is_empty());
+    for _ in 0..3 {
+        assert!(f.tick().started.is_empty());
+    }
+    assert_eq!(f.item(2).state, QueueState::Ready);
+
+    f.set_run_status(&f.item(1).merge_run_id.unwrap(), "completed");
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    assert_eq!(report.started, vec![f.item(2).id]);
+}
+
+#[test]
+fn a_merge_that_parks_stops_holding_the_next_item() {
+    let f = Fixture::new(2);
+    let run = f.to_merging(1);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+
+    f.fail_merge(&run, "verify-and-merge: required checks failing: Test");
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(report.started, vec![f.item(2).id]);
+}
+
+#[test]
+fn a_merge_holds_only_items_with_its_repo_and_base() {
+    let mut f = Fixture::new(3);
+    f.add_beta(1);
+    f.conn
+        .execute(
+            "UPDATE queue_items SET base_branch = 'release/1.0' WHERE id = ?1",
+            [f.item(3).id],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.launches(), 1);
+    f.config.queue.max_concurrent = 2;
+    f.finish_approved(1);
+
+    // alpha#2 is held; the items queued behind it start.
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+    assert_eq!(report.started, vec![f.item(3).id, f.item_of("beta#1").id]);
+    // Three starts and the merge: the held item cost no admission check.
+    assert_eq!(f.host.admit_calls.get(), 4);
+}
+
+#[test]
+fn a_merge_waiting_at_a_gate_keeps_holding_the_next_item() {
+    let f = Fixture::new(2);
+    let run = f.to_merging(1);
+    f.gate(&run, true);
+    for _ in 0..3 {
+        assert!(f.tick().started.is_empty());
+    }
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+}
+
+#[test]
+fn a_resume_from_a_step_waits_for_the_merge_too() {
+    let mut f = Fixture::new(2);
+    f.config.queue.max_concurrent = 2;
+    f.tick();
+    let run = f.item(2).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "checks failed", 0);
+    let merge_run = f.to_merging(1);
+    assert_eq!(f.item(2).state, QueueState::Parked);
+
+    retry_item(&f.conn, "alpha#2", Some("verify")).unwrap();
+    assert!(f.tick().started.is_empty());
+    assert!(f.host.resumes.borrow().is_empty());
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Ready);
+    assert_eq!(two.resume_from_step.as_deref(), Some("verify"));
+
+    f.set_run_status(&merge_run, "completed");
+    assert_eq!(f.tick().started, vec![two.id]);
+    assert_eq!(*f.host.resumes.borrow(), vec![(run, "verify".into())]);
+}
+
+#[test]
+fn a_merge_whose_workflow_is_missing_parks_at_once_and_the_next_item_starts() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_approved(1);
+    // Left from a refused merge that `queue approve` signed off on.
+    let old_run = f.item(1).workflow_run_id;
+    set_merge_run(&f.conn, &f.item(1).id, old_run.as_deref()).unwrap();
+    f.host
+        .missing_workflows
+        .borrow_mut()
+        .insert(MERGE_WORKFLOW.into());
+
+    let report = f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(one.sign_off, None);
+    let reason = one.parked_reason.unwrap();
+    assert!(
+        reason.starts_with("couldn't start the merge: ") && reason.contains("not found"),
+        "{reason}"
+    );
+    assert!(report.moved.contains(&one.id));
+    assert_eq!(f.host.parked.borrow().len(), 1);
+    assert_eq!(f.host.park_details.borrow()[0].0, None, "no run to name");
+    assert_eq!(report.started, vec![f.item(2).id]);
+}
+
+#[test]
+fn a_merge_that_keeps_failing_to_launch_parks_after_the_limit() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_approved(1);
+    f.host.launch_fails.set(true);
+    for _ in 0..MAX_START_FAILURES - 1 {
+        f.tick();
+        assert_eq!(f.item(1).state, QueueState::Approved);
+        assert_eq!(f.item(2).state, QueueState::Ready);
+    }
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    assert!(one
+        .parked_reason
+        .unwrap()
+        .contains("couldn't start the merge after 5 attempts"));
+    assert_eq!(f.host.parked.borrow().len(), 1);
+
+    f.host.launch_fails.set(false);
+    assert_eq!(f.tick().started, vec![f.item(2).id]);
+    assert!(f.state.borrow().start_failures_is_empty());
 }
 
 // ---------------------------------------------------------------------------------------

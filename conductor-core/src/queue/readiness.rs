@@ -148,6 +148,47 @@ pub struct Readiness {
     pub waiting_on: Vec<WaitingOn>,
 }
 
+/// The merge a `ready` item is held by (see [`merge_ahead`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingForMerge {
+    pub item_id: String,
+    pub repo_slug: String,
+    pub source_id: String,
+    pub base_branch: String,
+    /// `approved` or `merging`.
+    pub state: QueueState,
+    pub pr_number: Option<i64>,
+}
+
+impl From<&QueueItem> for WaitingForMerge {
+    fn from(item: &QueueItem) -> Self {
+        WaitingForMerge {
+            item_id: item.id.clone(),
+            repo_slug: item.repo_slug.clone(),
+            source_id: item.ticket_source_id.clone(),
+            base_branch: item.base_branch.clone(),
+            state: item.state,
+            pr_number: item.pr_number,
+        }
+    }
+}
+
+/// The item whose PR has to merge before `item` may start: another one with the same repo and
+/// base branch that is `merging`, else the first `approved` one in queue order (#3806). A
+/// worktree cut before that merge would lack its changes. Where the two are in the queue
+/// doesn't matter. The runner and `queue status` both ask this, so they agree.
+pub fn merge_ahead<'a>(items: &'a [QueueItem], item: &QueueItem) -> Option<&'a QueueItem> {
+    let in_state = |state: QueueState| {
+        items.iter().find(|i| {
+            i.state == state
+                && i.id != item.id
+                && i.repo_id == item.repo_id
+                && i.base_branch == item.base_branch
+        })
+    };
+    in_state(QueueState::Merging).or_else(|| in_state(QueueState::Approved))
+}
+
 /// A queue item with what it waits on, as `queue status` shows it.
 #[derive(Debug, Clone)]
 pub struct StatusEntry {
@@ -156,6 +197,9 @@ pub struct StatusEntry {
     /// The gate where the item's live run waits for a person, if any (#3778). Read from the
     /// run each time, never stored: the item's state stays `gated` or `merging`.
     pub waiting_gate: Option<WaitGateSummary>,
+    /// The merge a `ready` item is held by, if any (#3806). Derived from the items' states
+    /// each time, never stored: the item's state stays `ready`.
+    pub waiting_for_merge: Option<WaitingForMerge>,
 }
 
 struct Blocker {
@@ -281,17 +325,19 @@ fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> 
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
 /// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
-/// `merging` item also gets the gate its run waits at.
+/// `merging` item also gets the gate its run waits at, and a `ready` one the merge that holds
+/// it ([`merge_ahead`]).
 pub fn refresh(
     conn: &Connection,
     config: &Config,
     lookup: &dyn MergeLookup,
 ) -> Result<Vec<StatusEntry>> {
-    let mut out = Vec::new();
-    for mut item in list_items(conn)? {
+    let mut items = list_items(conn)?;
+    let mut blockers = Vec::with_capacity(items.len());
+    for item in &mut items {
         let mut waiting_on = Vec::new();
         if matches!(item.state, QueueState::Pending | QueueState::Ready) {
-            let readiness = evaluate(conn, config, &item, lookup)?;
+            let readiness = evaluate(conn, config, item, lookup)?;
             let want = if readiness.ready {
                 QueueState::Ready
             } else {
@@ -303,12 +349,26 @@ pub fn refresh(
             }
             waiting_on = readiness.waiting_on;
         }
-        let waiting_gate = waiting_gate(conn, &item);
-        out.push(StatusEntry {
+        blockers.push(waiting_on);
+    }
+    // After the loop, so it sees the states the loop settled.
+    let merges: Vec<Option<WaitingForMerge>> = items
+        .iter()
+        .map(|item| {
+            (item.state == QueueState::Ready)
+                .then(|| merge_ahead(&items, item).map(WaitingForMerge::from))
+                .flatten()
+        })
+        .collect();
+    Ok(items
+        .into_iter()
+        .zip(blockers)
+        .zip(merges)
+        .map(|((item, waiting_on), waiting_for_merge)| StatusEntry {
+            waiting_gate: waiting_gate(conn, &item),
             item,
             waiting_on,
-            waiting_gate,
-        });
-    }
-    Ok(out)
+            waiting_for_merge,
+        })
+        .collect())
 }

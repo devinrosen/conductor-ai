@@ -214,6 +214,14 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
                 "a person, at gate {} (conductor workflow gate-approve {})",
                 g.step_name, g.run_id
             )
+        } else if let Some(m) = &e.waiting_for_merge {
+            // Always the item's own repo, so the number alone is clear.
+            let resume = i
+                .resume_from_step
+                .as_deref()
+                .map(|step| format!(", then resume from step {step}"))
+                .unwrap_or_default();
+            format!("waiting for #{} to merge{resume}", m.source_id)
         } else if e.waiting_on.is_empty() {
             match (
                 i.state,
@@ -267,6 +275,7 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::queue::WaitingForMerge;
     use conductor_core::workflow::WaitGateSummary;
 
     #[test]
@@ -324,6 +333,7 @@ mod tests {
             },
             waiting_on: vec![],
             waiting_gate: None,
+            waiting_for_merge: None,
         }
     }
 
@@ -393,6 +403,30 @@ mod tests {
         resuming.item.resume_from_step = Some("verify".into());
         let text = render_status_text(&[resuming]);
         assert!(text.contains("resume from step verify"), "{text}");
+    }
+
+    #[test]
+    fn status_text_names_the_merge_a_ready_item_waits_for() {
+        let mut held = entry(QueueState::Ready, None);
+        held.item.parked_reason = None;
+        held.waiting_for_merge = Some(WaitingForMerge {
+            item_id: "j".into(),
+            repo_slug: "alpha".into(),
+            source_id: "298".into(),
+            base_branch: "main".into(),
+            state: QueueState::Merging,
+            pr_number: Some(12),
+        });
+        let text = render_status_text(std::slice::from_ref(&held));
+        assert!(text.contains("ready"), "{text}");
+        assert!(text.ends_with("waiting for #298 to merge"), "{text}");
+
+        held.item.resume_from_step = Some("verify".into());
+        let text = render_status_text(&[held]);
+        assert!(
+            text.ends_with("waiting for #298 to merge, then resume from step verify"),
+            "{text}"
+        );
     }
 
     #[test]
