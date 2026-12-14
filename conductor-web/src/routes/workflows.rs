@@ -1876,6 +1876,48 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    // --- get_workflow_steps tests ---
+
+    /// The iPhone app reads a review round's numbers from here (#3833).
+    #[tokio::test]
+    async fn steps_return_the_review_stop_counts_in_structured_output() {
+        let state = empty_state();
+        let run_id = seed_workflow_fixtures(&state).await;
+        let out = serde_json::json!({
+            "markers": ["stop_for_review"],
+            "review_rounds": "2",
+            "review_blocking": "1",
+            "review_repeated": "1",
+            "review_max_rounds": "3",
+        })
+        .to_string();
+        state
+            .db
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO workflow_run_steps \
+                 (id, workflow_run_id, step_name, role, position, status, started_at, structured_output) \
+                 VALUES ('rs1', ?1, 'review-stop', 'script', 0, 'completed', '2026-01-01T00:00:00Z', ?2)",
+                rusqlite::params![run_id, out],
+            )
+            .unwrap();
+        let (status, body) =
+            get_response(&format!("/api/workflows/runs/{run_id}/steps"), state).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let step = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["step_name"] == "review-stop")
+            .expect("review-stop step");
+        let output: serde_json::Value =
+            serde_json::from_str(step["structured_output"].as_str().unwrap()).unwrap();
+        assert_eq!(output["review_blocking"], "1");
+        assert_eq!(output["review_repeated"], "1");
+        assert_eq!(output["review_max_rounds"], "3");
+    }
+
     #[tokio::test]
     async fn step_log_run_not_found_returns_error() {
         let (status, _) = get_response(

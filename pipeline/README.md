@@ -795,6 +795,11 @@ earlier one (or either line is 0), or any line when the aggregator carried it (`
 Change requests don't count. **The round cap:** the `max_review_rounds` input (default `"3"`,
 counting the first review; every `review-aggregator` of the run counts, reused reviews and
 pushback re-reviews included, as `review_rounds` does) is reached and blocking findings remain.
+Besides its markers and context, the step outputs `review_stop_reason`, `review_stop_prompt`,
+`review_rounds`, `review_blocking` (blocking findings in the latest review), `review_repeated`
+(how many of them are repeats) and `review_max_rounds` (the cap in effect). All are strings. The
+last three are set whenever a review was read, stop or no stop (`"0"` for no findings), and are
+`""` when none was (#3833).
 The gate prompt lists each repeated finding with the triage outcome and reason that came before
 it and the rounds it appeared in, and at the cap every open blocking finding. The gate has
 `on_reject = continue` (#3724), so its three answers are: **approve** (with or without a note)
