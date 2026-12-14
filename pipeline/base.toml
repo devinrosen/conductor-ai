@@ -15,6 +15,9 @@ version = "0.30.2"
 # values), and squash-merge.sh, pr-body.sh and update-pr-smokes.sh call `conductor pipeline
 # commit-message` and `pr-body` (#3708; an older conductor merges nothing and opens PRs with
 # --fill bodies).
+# Raise it to "0.31.0" with the 0.31.0 release: check-pr-ready.sh and
+# record-review-acceptance.sh call `conductor pipeline review-acceptance` (#3853; with an older
+# conductor no findings are accepted). It can't be above `version` before that.
 min_conductor = "0.29.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

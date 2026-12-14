@@ -13,8 +13,9 @@ use super::runner::{
 use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
-    create_test_conn, insert_test_repo, insert_test_worktree, make_ticket,
-    seed_workflow_run_on_worktree,
+    create_test_conn, insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+    insert_test_review_stop, insert_test_worktree, make_ticket, seed_workflow_run_on_worktree,
+    test_review_stop_output,
 };
 use crate::usage::admission::{
     AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
@@ -697,6 +698,136 @@ fn a_run_that_ends_without_approval_parks_the_item_with_a_reason() {
     // Their slots are free: the next two items started.
     assert_eq!(f.item(3).state, QueueState::Running);
     assert_eq!(f.item(4).state, QueueState::Running);
+}
+
+impl Fixture {
+    /// End item 1's run as `iterate-pr` does after a person answered its review stop: a
+    /// blocking review, then an `iterate-pr` child with the stop, the gate and the step that
+    /// posts the acceptance. Returns the ticket run.
+    fn finish_at_review_stop(&self) -> String {
+        self.tick();
+        let item = self.item(1);
+        let run = item.workflow_run_id.unwrap();
+        self.review(&run, false);
+        let iterate = seed_workflow_run_on_worktree(
+            &self.conn,
+            &item.worktree_id.unwrap(),
+            "iterate-pr",
+            WorkflowRunStatus::Completed,
+            Some(&run),
+            None,
+        );
+        let output = test_review_stop_output(42, &"a".repeat(40), "false");
+        // After the review: it started just now.
+        let at = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+        let id = |step: &str| format!("{iterate}-{step}");
+        insert_test_review_stop(&self.conn, &id("stop"), &iterate, 1, &at, &output);
+        insert_test_approval_gate(
+            &self.conn,
+            &id("gate"),
+            &iterate,
+            2,
+            &at,
+            "completed",
+            Some("devin"),
+            Some(&at),
+            None,
+        );
+        insert_test_acceptance_record(&self.conn, &id("record"), &iterate, 3, &at);
+        self.set_run_status(&run, "completed");
+        run
+    }
+
+    /// Item 1 was parked by its run, with no merge started. Returns the reason.
+    fn parked_without_a_merge(&self) -> String {
+        let item = self.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{item:?}");
+        assert_eq!(item.parked_from, Some(ParkedFrom::Run));
+        assert!(self.host.merge_launches.borrow().is_empty());
+        let reason = item.parked_reason.unwrap();
+        assert!(
+            reason.starts_with("the run completed without an approved review"),
+            "{reason}"
+        );
+        reason
+    }
+}
+
+#[test]
+fn an_approved_review_stop_goes_on_to_the_merge() {
+    let f = Fixture::new(1);
+    f.finish_at_review_stop();
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Merging, "{item:?}");
+    assert_eq!(item.pr_number, Some(42));
+    let launches = f.host.merge_launches.borrow().clone();
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].1.is_empty(), "it is not a sign-off");
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_review_stop_that_is_no_acceptance_parks_the_item() {
+    // (change to the gate or the steps around it, what the reason names)
+    for (sql, cause) in [
+        // Rejected (on_reject = continue completes the row).
+        (
+            "UPDATE workflow_run_steps SET gate_approved_at = NULL \
+             WHERE step_name = 'human_approval'",
+            None,
+        ),
+        (
+            "UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:human_approval' \
+             WHERE step_name = 'human_approval'",
+            Some("not approved by a person"),
+        ),
+        (
+            "UPDATE workflow_run_steps SET structured_output = \
+             json_set(structured_output, '$.review_stop_incomplete', 'true') \
+             WHERE step_name = 'review-stop'",
+            Some("incomplete review"),
+        ),
+        (
+            "UPDATE workflow_run_steps SET status = 'failed' \
+             WHERE step_name = 'record-review-acceptance'",
+            Some("not posted on the PR"),
+        ),
+    ] {
+        let f = Fixture::new(1);
+        f.finish_at_review_stop();
+        f.conn.execute(sql, []).unwrap();
+        f.tick();
+        let reason = f.parked_without_a_merge();
+        match cause {
+            Some(cause) => assert!(reason.contains(cause), "{reason}"),
+            None => assert_eq!(reason, "the run completed without an approved review"),
+        }
+    }
+}
+
+#[test]
+fn a_newer_review_after_an_approved_review_stop_decides() {
+    for approved in [false, true] {
+        let f = Fixture::new(1);
+        let run = f.finish_at_review_stop();
+        f.review(&run, approved);
+        let later = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET started_at = ?1 WHERE id = \
+                 (SELECT id FROM workflow_runs WHERE workflow_name = 'review-pr' \
+                  ORDER BY rowid DESC LIMIT 1)",
+                [later],
+            )
+            .unwrap();
+        f.tick();
+        if approved {
+            assert_eq!(f.item(1).state, QueueState::Merging);
+        } else {
+            assert!(f.parked_without_a_merge().contains("a newer review"));
+        }
+    }
 }
 
 #[test]

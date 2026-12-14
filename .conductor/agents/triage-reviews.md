@@ -32,7 +32,7 @@ The conductor review is posted as the Developer context's *Reviews* section says
 
 ### 1. Gather context
 
-Find the latest `review-aggregator` entry in the full context history above. Parse its `structured_output` (it is a JSON string) and read the `blocking_findings` array. Each finding has:
+Find the latest `review-aggregator` entry in the full context history above. Parse its `structured_output` (it is a JSON string) and read the `blocking_findings` array. Also count as blocking findings every entry of its `answered_findings` array with `reviewer` `"Security"` and `answered_by_person` not `true`: a bot's reply can't answer a Security finding, so the posted review and the review gate still carry it. Wherever this brief says `blocking_findings`, it means both. Each finding has:
 
 - `file` — path relative to repo root
 - `line` — line number in the current diff

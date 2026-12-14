@@ -62,6 +62,17 @@ run_disputed "$(agg_entry '[]' | arr)"
 assert_exit 0
 assert_jq '.only_reviewers == ""'
 
+case_begin "a bot-answered Security finding is disputed; a person's answer isn't (#3853)"
+for person in false true; do
+  run_disputed "$(agg_entry "[$(bf Performance)]" | jq -c --argjson a "[$(bf Security)]" --argjson p "$person" \
+    '.structured_output |= (fromjson + {answered_findings: ($a | map(. + {answered_by_person: $p}))} | tojson)' | arr)"
+  if [ "$person" = false ]; then
+    assert_jq '.only_reviewers == "review-performance,review-security"'
+  else
+    assert_jq '.only_reviewers == "review-performance"'
+  fi
+done
+
 case_begin "no prior contexts: the full review, not a failure"
 run_disputed ""
 assert_exit 0
