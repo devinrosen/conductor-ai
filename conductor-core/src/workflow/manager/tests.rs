@@ -3211,8 +3211,7 @@ fn get_gate_approval_state_returns_approved_after_approval() {
     let step_id =
         crate::workflow::insert_step(&conn, &run.id, "approval-gate", "gate", false, 0, 0).unwrap();
     set_step_status(&conn, &step_id, WorkflowStepStatus::Waiting);
-    crate::workflow::approve_gate(&conn, &step_id, "alice", Some("looks good"), None)
-        .unwrap();
+    crate::workflow::approve_gate(&conn, &step_id, "alice", Some("looks good"), None).unwrap();
     let state = crate::workflow::get_gate_approval_state(&conn, &step_id).unwrap();
     assert!(
         matches!(

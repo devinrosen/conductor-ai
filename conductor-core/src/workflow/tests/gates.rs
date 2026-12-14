@@ -37,8 +37,7 @@ fn test_gate_approve() {
     assert_eq!(waiting.unwrap().id, step_id);
 
     // Approve
-    crate::workflow::approve_gate(&conn, &step_id, "user", Some("Looks good!"), None)
-        .unwrap();
+    crate::workflow::approve_gate(&conn, &step_id, "user", Some("Looks good!"), None).unwrap();
 
     // Verify
     let steps = crate::workflow::get_workflow_steps(&conn, &run.id).unwrap();
@@ -108,14 +107,8 @@ fn test_gate_pr_approval_approve() {
         .unwrap();
     set_step_status(&conn, &step_id, WorkflowStepStatus::Waiting);
 
-    crate::workflow::approve_gate(
-        &conn,
-        &step_id,
-        "reviewer-bot",
-        Some("PR approved"),
-        None,
-    )
-    .unwrap();
+    crate::workflow::approve_gate(&conn, &step_id, "reviewer-bot", Some("PR approved"), None)
+        .unwrap();
 
     let step = crate::workflow::get_step_by_id(&conn, &step_id)
         .unwrap()
@@ -181,14 +174,8 @@ fn test_gate_pr_checks_approve() {
     crate::workflow::set_step_gate_info(&conn, &step_id, &GateType::PrChecks, None, "1h").unwrap();
     set_step_status(&conn, &step_id, WorkflowStepStatus::Waiting);
 
-    crate::workflow::approve_gate(
-        &conn,
-        &step_id,
-        "ci-bot",
-        Some("All checks passed"),
-        None,
-    )
-    .unwrap();
+    crate::workflow::approve_gate(&conn, &step_id, "ci-bot", Some("All checks passed"), None)
+        .unwrap();
 
     let step = crate::workflow::get_step_by_id(&conn, &step_id)
         .unwrap()
@@ -241,14 +228,7 @@ fn test_gate_multiselect_options_and_approval() {
 
     // Approve with a subset of selections
     let selections = vec!["finding-a".to_string(), "finding-c".to_string()];
-    crate::workflow::approve_gate(
-        &conn,
-        &step_id,
-        "user",
-        None,
-        Some(&selections),
-    )
-    .unwrap();
+    crate::workflow::approve_gate(&conn, &step_id, "user", None, Some(&selections)).unwrap();
 
     // Verify post-approval state
     let step = crate::workflow::get_step_by_id(&conn, &step_id)

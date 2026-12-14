@@ -178,9 +178,7 @@ impl GateApprovalStore for SlotHoldPersistence {
         feedback: Option<&str>,
         selections: Option<&[String]>,
     ) -> Result<()> {
-        self.decide(|conn| {
-            super::approve_gate(conn, step_id, approved_by, feedback, selections)
-        })
+        self.decide(|conn| super::approve_gate(conn, step_id, approved_by, feedback, selections))
     }
 
     fn reject_gate(&self, step_id: &str, rejected_by: &str, feedback: Option<&str>) -> Result<()> {
