@@ -386,28 +386,16 @@ fn reviewed_after(conn: &Connection, root_run_id: &str, since: Option<&str>) -> 
 mod tests {
     use super::*;
     use crate::test_helpers::{
-        insert_test_repo, insert_test_wf_run, insert_test_wf_step, setup_db,
+        insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+        insert_test_review_stop, insert_test_step_output, insert_test_wf_run,
+        insert_test_worktree, setup_db, test_review_stop_output,
     };
-    use rusqlite::params;
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-    /// The output of a `review-stop` that stopped on PR #7 at `head`.
     fn stop_json(head: &str, incomplete: &str) -> String {
-        serde_json::json!({
-            "markers": ["stop_for_review"],
-            "context": "c",
-            "review_stop_pr": "7",
-            "review_stop_head": head,
-            "review_stop_review_id": "55",
-            "review_stop_incomplete": incomplete,
-            "review_stop_findings": [{
-                "reviewer": "Performance", "file": "src/a.rs", "line": 10,
-                "severity": "warning", "message": "allocates"
-            }],
-        })
-        .to_string()
+        test_review_stop_output(7, head, incomplete)
     }
 
     /// An `iterate-pr` run `id` of repo `r1`.
@@ -420,47 +408,18 @@ mod tests {
         .unwrap();
     }
 
-    /// A completed step of `run` with markers and output, at minute `position`.
-    fn step(
-        conn: &Connection,
-        run: &str,
-        name: &str,
-        role: &str,
-        position: i64,
-        markers: &str,
-        output: &str,
-    ) {
-        let id = format!("{run}-{position}");
-        let started = format!("2026-01-01T00:{position:02}:00Z");
-        insert_test_wf_step(
-            conn,
-            &id,
-            run,
-            name,
-            role,
-            "completed",
-            position,
-            &started,
-            None,
-            None,
-        );
-        conn.execute(
-            "UPDATE workflow_run_steps SET markers_out = ?2, structured_output = ?3 WHERE id = ?1",
-            params![id, markers, output],
+    /// The row ID and start time of `run`'s step at `position`, a minute each.
+    fn at(run: &str, position: i64) -> (String, String) {
+        (
+            format!("{run}-{position}"),
+            format!("2026-01-01T00:{position:02}:00Z"),
         )
-        .unwrap();
     }
 
     fn stop(conn: &Connection, run: &str, position: i64, head: &str, incomplete: &str) {
-        step(
-            conn,
-            run,
-            "review-stop",
-            "script",
-            position,
-            r#"["stop_for_review"]"#,
-            &stop_json(head, incomplete),
-        );
+        let (id, started) = at(run, position);
+        let output = stop_json(head, incomplete);
+        insert_test_review_stop(conn, &id, run, position, &started, &output);
     }
 
     /// A gate row; `approved` sets `gate_approved_at`, as only an approval does.
@@ -473,43 +432,24 @@ mod tests {
         approved: bool,
         note: Option<&str>,
     ) {
-        let id = format!("{run}-{position}");
-        let started = format!("2026-01-01T00:{position:02}:00Z");
-        insert_test_wf_step(
+        let (id, started) = at(run, position);
+        let approved_at = approved.then(|| format!("2026-01-01T00:{position:02}:30Z"));
+        insert_test_approval_gate(
             conn,
             &id,
             run,
-            "human_approval",
-            "gate",
-            status,
             position,
             &started,
-            None,
-            None,
+            status,
+            by,
+            approved_at.as_deref(),
+            note,
         );
-        conn.execute(
-            "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = ?2, \
-             gate_approved_at = ?3, gate_feedback = ?4 WHERE id = ?1",
-            params![
-                id,
-                by,
-                approved.then(|| format!("2026-01-01T00:{position:02}:30Z")),
-                note
-            ],
-        )
-        .unwrap();
     }
 
     fn record(conn: &Connection, run: &str, position: i64) {
-        step(
-            conn,
-            run,
-            "record-review-acceptance",
-            "script",
-            position,
-            r#"["acceptance_recorded"]"#,
-            "{}",
-        );
+        let (id, started) = at(run, position);
+        insert_test_acceptance_record(conn, &id, run, position, &started);
     }
 
     /// Run `i1`, stopped on PR #7 at [`HEAD`], approved by `devin` with a note and recorded.
@@ -663,6 +603,20 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_only_a_worktree_belongs_to_the_worktrees_repo() {
+        let conn = accepted();
+        insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        insert_test_worktree(&conn, "wt1", "r1", "feat-x", "/tmp/wt1");
+        conn.execute(
+            "UPDATE workflow_runs SET repo_id = NULL, worktree_id = 'wt1' WHERE id = 'i1'",
+            [],
+        )
+        .unwrap();
+        is_accepted(for_pr(&conn));
+        is_refused(acceptance_for_pr(&conn, "r2", 7, HEAD).unwrap(), false);
+    }
+
+    #[test]
     fn a_later_answer_at_the_same_commit_decides() {
         let conn = accepted();
         // Another run asked again about the same commit, and the person rejected it.
@@ -729,7 +683,18 @@ mod tests {
         iterate_run(&conn, "i1");
         let marker = r#"["stop_for_review"]"#;
         let out = stop_json(HEAD, "false");
-        step(&conn, "i1", "review-stop", "actor", 4, marker, &out);
+        let (id, started) = at("i1", 4);
+        insert_test_step_output(
+            &conn,
+            &id,
+            "i1",
+            "review-stop",
+            "actor",
+            4,
+            &started,
+            marker,
+            &out,
+        );
         gate(&conn, "i1", 5, "completed", Some("devin"), true, None);
         is_refused(for_pr(&conn), false);
         is_refused(acceptance_in_run(&conn, "i1").unwrap(), true);
@@ -755,16 +720,20 @@ mod tests {
         })
         .to_string();
         let marker = r#"["acceptance_recorded"]"#;
-        step(&conn, "i1", "triage-reviews", "actor", 6, marker, &claim);
-        step(
-            &conn,
-            "i1",
-            "record-review-acceptance",
-            "actor",
-            7,
-            marker,
-            &claim,
-        );
+        for (name, position) in [("triage-reviews", 6), ("record-review-acceptance", 7)] {
+            let (id, started) = at("i1", position);
+            insert_test_step_output(
+                &conn,
+                &id,
+                "i1",
+                name,
+                "actor",
+                position,
+                &started,
+                marker,
+                &claim,
+            );
+        }
         is_refused(for_pr(&conn), false);
         is_refused(acceptance_in_tree(&conn, "i1").unwrap(), false);
     }

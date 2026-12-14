@@ -13,8 +13,9 @@ use super::runner::{
 use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
-    create_test_conn, insert_test_repo, insert_test_worktree, make_ticket,
-    seed_workflow_run_on_worktree,
+    create_test_conn, insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+    insert_test_review_stop, insert_test_worktree, make_ticket, seed_workflow_run_on_worktree,
+    test_review_stop_output,
 };
 use crate::usage::admission::{
     AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
@@ -712,53 +713,23 @@ impl Fixture {
             Some(&run),
             None,
         );
-        let output = serde_json::json!({
-            "review_stop_pr": "42", "review_stop_head": "a".repeat(40),
-            "review_stop_review_id": "55", "review_stop_incomplete": "false",
-            "review_stop_findings": [{"reviewer": "Performance", "file": "src/a.rs", "line": 1,
-                                      "severity": "warning", "message": "allocates"}],
-        })
-        .to_string();
+        let output = test_review_stop_output(42, &"a".repeat(40), "false");
         // After the review: it started just now.
         let at = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
-        for (step, role, position, markers) in [
-            ("review-stop", "script", 1, r#"["stop_for_review"]"#),
-            ("human_approval", "gate", 2, "[]"),
-            (
-                "record-review-acceptance",
-                "script",
-                3,
-                r#"["acceptance_recorded"]"#,
-            ),
-        ] {
-            let id = format!("{iterate}-{step}");
-            crate::test_helpers::insert_test_wf_step(
-                &self.conn,
-                &id,
-                &iterate,
-                step,
-                role,
-                "completed",
-                position,
-                &at,
-                None,
-                None,
-            );
-            self.conn
-                .execute(
-                    "UPDATE workflow_run_steps SET markers_out = ?2, structured_output = ?3 \
-                     WHERE id = ?1",
-                    rusqlite::params![id, markers, output],
-                )
-                .unwrap();
-        }
-        self.conn
-            .execute(
-                "UPDATE workflow_run_steps SET gate_type = 'human_approval', \
-                 gate_approved_by = 'devin', gate_approved_at = ?2 WHERE id = ?1",
-                [format!("{iterate}-human_approval"), at],
-            )
-            .unwrap();
+        let id = |step: &str| format!("{iterate}-{step}");
+        insert_test_review_stop(&self.conn, &id("stop"), &iterate, 1, &at, &output);
+        insert_test_approval_gate(
+            &self.conn,
+            &id("gate"),
+            &iterate,
+            2,
+            &at,
+            "completed",
+            Some("devin"),
+            Some(&at),
+            None,
+        );
+        insert_test_acceptance_record(&self.conn, &id("record"), &iterate, 3, &at);
         self.set_run_status(&run, "completed");
         run
     }

@@ -3494,7 +3494,8 @@ fn review_acceptance(home: &std::path::Path, args: &[&str]) -> serde_json::Value
 #[test]
 fn pipeline_review_acceptance_reads_the_gate_from_the_database() {
     use conductor_core::test_helpers::{
-        insert_test_repo, insert_test_wf_run, insert_test_wf_step, open_test_db_file,
+        insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+        insert_test_review_stop, insert_test_wf_run, open_test_db_file, test_review_stop_output,
     };
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let home = tempfile::tempdir().unwrap();
@@ -3502,40 +3503,22 @@ fn pipeline_review_acceptance_reads_the_gate_from_the_database() {
     insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
     insert_test_wf_run(&conn, "i1", "iterate-pr", "completed", None);
     insert_test_wf_run(&conn, "vm", "verify-and-merge", "running", None);
-    for (id, name, role, position) in [
-        ("s1", "review-stop", "script", 1),
-        ("s2", "human_approval", "gate", 2),
-        ("s3", "record-review-acceptance", "script", 3),
-    ] {
-        let at = format!("2026-01-01T00:0{position}:00Z");
-        insert_test_wf_step(
-            &conn,
-            id,
-            "i1",
-            name,
-            role,
-            "completed",
-            position,
-            &at,
-            None,
-            None,
-        );
-    }
-    let shown = serde_json::json!({
-        "review_stop_pr": "7", "review_stop_head": HEAD, "review_stop_review_id": "55",
-        "review_stop_incomplete": "false",
-        "review_stop_findings": [{"reviewer": "Performance", "file": "src/a.rs", "line": 10,
-                                  "severity": "warning", "message": "allocates"}],
-    });
-    conn.execute_batch(&format!(
-        "UPDATE workflow_runs SET repo_id = 'r1';
-         UPDATE workflow_run_steps SET markers_out = '[\"stop_for_review\"]',
-           structured_output = '{shown}' WHERE id = 's1';
-         UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = 'devin',
-           gate_approved_at = '2026-01-01T00:02:30Z', gate_feedback = 'fine' WHERE id = 's2';
-         UPDATE workflow_run_steps SET markers_out = '[\"acceptance_recorded\"]' WHERE id = 's3';"
-    ))
-    .unwrap();
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let shown = test_review_stop_output(7, HEAD, "false");
+    insert_test_review_stop(&conn, "s1", "i1", 1, "2026-01-01T00:01:00Z", &shown);
+    insert_test_approval_gate(
+        &conn,
+        "s2",
+        "i1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "completed",
+        Some("devin"),
+        Some("2026-01-01T00:02:30Z"),
+        Some("fine"),
+    );
+    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
 
     let for_pr = |pr: &str, head: &str| {
         review_acceptance(
