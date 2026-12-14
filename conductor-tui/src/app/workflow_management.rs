@@ -1607,10 +1607,6 @@ impl App {
                         .collect(),
                 )
             };
-            let context_out = selections
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(conductor_core::workflow::helpers::format_gate_selection_context);
 
             self.state.modal = Modal::Progress {
                 message: "Approving gate…".into(),
@@ -1629,7 +1625,6 @@ impl App {
                     let answer = GateAnswer::Approve {
                         feedback: fb.as_deref(),
                         selections: selections.as_deref(),
-                        context_out,
                     };
                     answer_gate(&conn, &config, &run_id, Some(&step_id), "tui-user", answer)
                         .map(|gate| gate.after)
@@ -2781,7 +2776,7 @@ mod tests {
             app.state.modal
         );
 
-        approve_gate(&app.conn, "step1", "alice", Some("first"), None, None).unwrap();
+        approve_gate(&app.conn, "step1", "alice", Some("first"), None).unwrap();
         add_gate(&app.conn, "step2", 1);
         app.update(Action::ApproveGate);
         let result = bg_rx

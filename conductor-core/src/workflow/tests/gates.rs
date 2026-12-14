@@ -37,7 +37,7 @@ fn test_gate_approve() {
     assert_eq!(waiting.unwrap().id, step_id);
 
     // Approve
-    crate::workflow::approve_gate(&conn, &step_id, "user", Some("Looks good!"), None, None)
+    crate::workflow::approve_gate(&conn, &step_id, "user", Some("Looks good!"), None)
         .unwrap();
 
     // Verify
@@ -114,7 +114,6 @@ fn test_gate_pr_approval_approve() {
         "reviewer-bot",
         Some("PR approved"),
         None,
-        None,
     )
     .unwrap();
 
@@ -188,7 +187,6 @@ fn test_gate_pr_checks_approve() {
         "ci-bot",
         Some("All checks passed"),
         None,
-        None,
     )
     .unwrap();
 
@@ -243,14 +241,12 @@ fn test_gate_multiselect_options_and_approval() {
 
     // Approve with a subset of selections
     let selections = vec!["finding-a".to_string(), "finding-c".to_string()];
-    let context_out = crate::workflow::helpers::format_gate_selection_context(&selections);
     crate::workflow::approve_gate(
         &conn,
         &step_id,
         "user",
         None,
         Some(&selections),
-        Some(context_out),
     )
     .unwrap();
 
@@ -314,7 +310,7 @@ fn test_gate_approve_empty_selections() {
     set_step_status(&conn, &step_id, WorkflowStepStatus::Waiting);
 
     // Approve with empty selections (skip all)
-    crate::workflow::approve_gate(&conn, &step_id, "user", None, Some(&[]), None).unwrap();
+    crate::workflow::approve_gate(&conn, &step_id, "user", None, Some(&[])).unwrap();
 
     let step = crate::workflow::get_step_by_id(&conn, &step_id)
         .unwrap()
@@ -427,7 +423,7 @@ fn test_engine_gates_are_findable_and_approvable() {
     assert_eq!(first.gate_type.as_deref(), Some("human_approval"));
     assert_eq!(first.gate_prompt.as_deref(), Some("First approval"));
     assert_eq!(first.gate_timeout.as_deref(), Some("3600s"));
-    crate::workflow::approve_gate(&conn, &first.id, "test", None, None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &first.id, "test", None, None).unwrap();
 
     let second = loop {
         let s = wait_for_gate(&db_path, &run_id);
@@ -439,7 +435,7 @@ fn test_engine_gates_are_findable_and_approvable() {
     assert_eq!(second.gate_type.as_deref(), Some("human_review"));
     assert_eq!(second.gate_prompt.as_deref(), Some("Conditional approval"));
     assert_eq!(second.gate_timeout.as_deref(), Some("7200s"));
-    crate::workflow::approve_gate(&conn, &second.id, "test", None, None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &second.id, "test", None, None).unwrap();
 
     let result = handle
         .join()
@@ -468,7 +464,7 @@ fn test_engine_human_gate_manual_approval_keeps_approver() {
     let conn = crate::db::open_database(&db_path).unwrap();
 
     let gate = wait_for_gate(&db_path, &run_id);
-    crate::workflow::approve_gate(&conn, &gate.id, "alice", Some("lgtm"), None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &gate.id, "alice", Some("lgtm"), None).unwrap();
 
     let result = handle
         .join()
@@ -504,7 +500,7 @@ fn test_engine_same_type_gates_record_their_own_prompts() {
     assert_eq!(first.gate_type.as_deref(), Some("human_approval"));
     assert_eq!(first.gate_prompt.as_deref(), Some("First approval"));
     assert_eq!(first.gate_timeout.as_deref(), Some("3600s"));
-    crate::workflow::approve_gate(&conn, &first.id, "test", None, None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &first.id, "test", None, None).unwrap();
 
     let second = loop {
         let s = wait_for_gate(&db_path, &run_id);
@@ -516,7 +512,7 @@ fn test_engine_same_type_gates_record_their_own_prompts() {
     assert_eq!(second.gate_type.as_deref(), Some("human_approval"));
     assert_eq!(second.gate_prompt.as_deref(), Some("Second approval"));
     assert_eq!(second.gate_timeout.as_deref(), Some("7200s"));
-    crate::workflow::approve_gate(&conn, &second.id, "test", None, None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &second.id, "test", None, None).unwrap();
 
     let result = handle
         .join()
@@ -559,7 +555,7 @@ fn test_engine_rejected_gate_with_on_reject_continue_runs_the_rejected_branch() 
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert_eq!(next.gate_type.as_deref(), Some("human_review"));
-    crate::workflow::approve_gate(&conn, &next.id, "alice", None, None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &next.id, "alice", None, None).unwrap();
 
     let result = handle
         .join()
@@ -595,7 +591,7 @@ fn test_engine_approved_gate_with_on_reject_continue_skips_the_rejected_branch()
     let conn = crate::db::open_database(&db_path).unwrap();
 
     let gate = wait_for_gate(&db_path, &run_id);
-    crate::workflow::approve_gate(&conn, &gate.id, "alice", Some("ship it"), None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &gate.id, "alice", Some("ship it"), None).unwrap();
 
     let result = handle
         .join()
@@ -663,7 +659,7 @@ fn held_past_the_gate_timeout(answer: crate::queue::GateAnswer<'_>, answered_sta
     let next = wait_for_gate(&db_path, &run_id);
     assert_ne!(next.id, gate.id);
     assert_eq!(next.gate_prompt.as_deref(), Some("Note: my note"));
-    crate::workflow::approve_gate(&conn, &next.id, "alice", None, None, None).unwrap();
+    crate::workflow::approve_gate(&conn, &next.id, "alice", None, None).unwrap();
     let result = handle
         .join()
         .expect("workflow thread panicked")
@@ -677,7 +673,6 @@ fn test_engine_holds_an_approved_gate_past_its_timeout() {
         crate::queue::GateAnswer::Approve {
             feedback: Some("my note"),
             selections: None,
-            context_out: None,
         },
         "completed",
     );
@@ -713,7 +708,6 @@ fn test_engine_cancelled_while_held_keeps_the_answer() {
     let answer = crate::queue::GateAnswer::Approve {
         feedback: Some("go"),
         selections: None,
-        context_out: None,
     };
     let config = Config::default();
     crate::queue::answer_gate(&conn, &config, &run_id, Some(&gate.id), "alice", answer).unwrap();
@@ -737,7 +731,6 @@ fn test_engine_cancelled_while_held_keeps_the_answer() {
 const APPROVE: crate::queue::GateAnswer<'static> = crate::queue::GateAnswer::Approve {
     feedback: Some("yes"),
     selections: None,
-    context_out: None,
 };
 const REJECT: crate::queue::GateAnswer<'static> = crate::queue::GateAnswer::Reject {
     feedback: Some("no"),
@@ -846,7 +839,6 @@ fn a_late_answer_leaves_the_next_gate_waiting() {
     let with_selections = crate::queue::GateAnswer::Approve {
         feedback: None,
         selections: Some(&selections),
-        context_out: None,
     };
     for late in [APPROVE, REJECT, with_selections] {
         let r = refusal(answer(&conn, Some("plan-id"), "bob", late));
@@ -944,6 +936,32 @@ fn each_of_two_open_gates_is_answered_by_its_id() {
     let stored = answers(&conn);
     assert_eq!(stored[0].2.as_deref(), Some("alice"));
     assert_eq!(stored[1].2.as_deref(), Some("bob"));
+}
+
+/// `open_gates` falls back to the run's own gate when none counts as waiting.
+#[test]
+fn a_refusal_names_a_running_gate_and_a_gate_of_an_ended_run() {
+    for (run_status, step_status) in [
+        ("running", WorkflowStepStatus::Running),
+        ("failed", WorkflowStepStatus::Waiting),
+    ] {
+        let conn = setup_db();
+        crate::test_helpers::insert_test_wf_run(&conn, "run1", "wf", run_status, None);
+        insert_open_step(&conn, "run1", "plan", "gate", 0);
+        set_step_status(&conn, "plan-id", step_status);
+        let before = answers(&conn);
+
+        let r = refusal(answer(&conn, None, "alice", APPROVE));
+        assert_eq!(r.code(), "gate_step_id_required");
+        assert_eq!(r.waiting_gates.len(), 1, "{run_status}");
+        assert_eq!(r.waiting_gates[0].run_id, "run1");
+        assert_eq!(r.waiting_gates[0].step_id, "plan-id");
+        assert_eq!(r.waiting_gates[0].step_name, "plan");
+        assert_eq!(answers(&conn), before, "{run_status}");
+
+        answer(&conn, Some("plan-id"), "alice", APPROVE).unwrap();
+        assert_eq!(answers(&conn)[0].2.as_deref(), Some("alice"));
+    }
 }
 
 /// The gate is in a child run: an answer to the parent is refused and names the child.

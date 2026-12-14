@@ -34,14 +34,9 @@ pub(super) fn tool_approve_gate(
             });
 
     let conn = &conductor.conn;
-    let context_out = selections
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(conductor_core::workflow::helpers::format_gate_selection_context);
     let answer = GateAnswer::Approve {
         feedback,
         selections: selections.as_deref(),
-        context_out,
     };
     match answer_gate(conn, &conductor.config, run_id, step_id, "mcp", answer) {
         Ok(gate) => answered("approved", run_id, gate.after),

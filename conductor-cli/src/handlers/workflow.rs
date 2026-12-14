@@ -1511,7 +1511,6 @@ pub fn handle_workflow(
             let answer = GateAnswer::Approve {
                 feedback: None,
                 selections: None,
-                context_out: None,
             };
             let step_id = step_id.as_deref();
             answer_named_gate(conn, config, &run_id, step_id, answer, "approved")?;
@@ -1538,7 +1537,6 @@ pub fn handle_workflow(
             let answer = GateAnswer::Approve {
                 feedback: Some(&feedback),
                 selections: None,
-                context_out: None,
             };
             let step_id = step_id.as_deref();
             let done = "approved with feedback";

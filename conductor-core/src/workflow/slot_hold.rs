@@ -178,18 +178,8 @@ impl GateApprovalStore for SlotHoldPersistence {
         feedback: Option<&str>,
         selections: Option<&[String]>,
     ) -> Result<()> {
-        let context_out = selections
-            .filter(|s| !s.is_empty())
-            .map(super::helpers::format_gate_selection_context);
         self.decide(|conn| {
-            super::approve_gate(
-                conn,
-                step_id,
-                approved_by,
-                feedback,
-                selections,
-                context_out,
-            )
+            super::approve_gate(conn, step_id, approved_by, feedback, selections)
         })
     }
 
@@ -321,7 +311,7 @@ mod tests {
                 None,
             );
             let item_id = queued.then(|| seed_full_queue(&conn, "r1", "run1").0);
-            crate::workflow::approve_gate(&conn, "step1", "alice", Some("go"), None, None).unwrap();
+            crate::workflow::approve_gate(&conn, "step1", "alice", Some("go"), None).unwrap();
             let conn = Arc::new(Mutex::new(conn));
             let persistence = Arc::new(SlotHoldPersistence::with_timing(
                 Arc::clone(&conn),

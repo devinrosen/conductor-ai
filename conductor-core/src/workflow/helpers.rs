@@ -60,7 +60,7 @@ pub(crate) fn parse_gate_timeout_secs(s: &str) -> Option<i64> {
 }
 
 /// Format a list of gate selections into a human-readable context string.
-pub fn format_gate_selection_context(items: &[String]) -> String {
+pub(crate) fn format_gate_selection_context(items: &[String]) -> String {
     let mut out = String::from("User selected the following items:\n");
     for item in items {
         out.push_str("- ");

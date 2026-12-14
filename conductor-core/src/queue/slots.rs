@@ -41,7 +41,6 @@ pub enum GateAnswer<'a> {
     Approve {
         feedback: Option<&'a str>,
         selections: Option<&'a [String]>,
-        context_out: Option<String>,
     },
     Reject {
         feedback: Option<&'a str>,
@@ -363,9 +362,8 @@ pub(super) fn answer_gate_with(
         GateAnswer::Approve {
             feedback,
             selections,
-            context_out,
         } => {
-            crate::workflow::approve_gate(&tx, step_id, by, feedback, selections, context_out)?;
+            crate::workflow::approve_gate(&tx, step_id, by, feedback, selections)?;
         }
         GateAnswer::Reject { feedback } => {
             crate::workflow::reject_gate(&tx, step_id, by, feedback)?;

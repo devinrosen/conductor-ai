@@ -10,8 +10,9 @@ use chrono::{DateTime, Local, TimeZone};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::helpers::{gate_step_sql, open_gate_sql};
-use super::manager::wait::open_gates;
+use super::helpers::{gate_step_sql, gate_type_or_name, open_gate_sql};
+use super::manager::wait::{open_gates, WaitGateSummary};
+use super::WorkflowRunStep;
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
 
@@ -25,6 +26,28 @@ pub struct OpenGate {
     pub step_id: String,
     pub step_name: String,
     pub gate_type: String,
+}
+
+impl From<WaitGateSummary> for OpenGate {
+    fn from(gate: WaitGateSummary) -> Self {
+        Self {
+            run_id: gate.run_id,
+            step_id: gate.step_id,
+            step_name: gate.step_name,
+            gate_type: gate.gate_type,
+        }
+    }
+}
+
+impl From<WorkflowRunStep> for OpenGate {
+    fn from(step: WorkflowRunStep) -> Self {
+        Self {
+            gate_type: gate_type_or_name(&step).to_string(),
+            run_id: step.workflow_run_id,
+            step_id: step.id,
+            step_name: step.step_name,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

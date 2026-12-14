@@ -541,23 +541,10 @@ pub(crate) fn waiting_gates_in_tree(
 pub fn open_gates(conn: &Connection, run_id: &str) -> Result<Vec<OpenGate>> {
     let waiting = waiting_gates_in_tree(conn, run_id)?;
     if !waiting.is_empty() {
-        return Ok(waiting
-            .into_iter()
-            .map(|g| OpenGate {
-                run_id: g.run_id,
-                step_id: g.step_id,
-                step_name: g.step_name,
-                gate_type: g.gate_type,
-            })
-            .collect());
+        return Ok(waiting.into_iter().map(OpenGate::from).collect());
     }
     Ok(find_waiting_gate(conn, run_id)?
-        .map(|step| OpenGate {
-            gate_type: gate_type_or_name(&step).to_string(),
-            run_id: step.workflow_run_id,
-            step_id: step.id,
-            step_name: step.step_name,
-        })
+        .map(OpenGate::from)
         .into_iter()
         .collect())
 }

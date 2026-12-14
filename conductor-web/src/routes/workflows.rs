@@ -932,15 +932,9 @@ pub async fn approve_gate(
     let db = state.db.lock().await;
 
     let approved_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    let context_out = req
-        .selections
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(conductor_core::workflow::helpers::format_gate_selection_context);
     let answer = GateAnswer::Approve {
         feedback: req.feedback.as_deref(),
         selections: req.selections.as_deref(),
-        context_out,
     };
     let gate = answer_gate(
         &db,

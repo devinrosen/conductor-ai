@@ -4383,7 +4383,7 @@ fn workflow_gate_commands_refuse_an_answer_that_names_no_waiting_gate() {
             None,
         );
     }
-    conductor_core::workflow::approve_gate(&conn, "step1", "alice", None, None, None).unwrap();
+    conductor_core::workflow::approve_gate(&conn, "step1", "alice", None, None).unwrap();
 
     let cases: [(&str, &[&str]); 3] = [
         ("gate-approve", &[]),

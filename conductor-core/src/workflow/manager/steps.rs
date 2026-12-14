@@ -311,7 +311,6 @@ pub fn approve_gate(
     approved_by: &str,
     feedback: Option<&str>,
     selections: Option<&[String]>,
-    context_out: Option<String>,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
 
@@ -324,6 +323,11 @@ pub fn approve_gate(
     }
 
     let selections_json = crate::workflow::helpers::serialize_gate_selections(selections)?;
+
+    // What the steps after the gate see of the choice.
+    let context_out = selections
+        .filter(|s| !s.is_empty())
+        .map(crate::workflow::helpers::format_gate_selection_context);
 
     let changed = conn.execute(
         &format!(
