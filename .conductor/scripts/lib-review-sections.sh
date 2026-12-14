@@ -10,8 +10,9 @@
 #   either way. With none, a reviewer that should have run and didn't makes the review
 #   "Incomplete". Reviewers skipped because the diff didn't need them leave it partial, and
 #   the heading says so: an All Clear from two of six reviewers must not read like one from
-#   all six. Every All Clear keeps the "Conductor Review Swarm — All Clear" prefix, which
-#   check-pr-ready.sh reads when a review has no data payload.
+#   all six. When a review has no data payload, check-pr-ready.sh reads the verdict from the
+#   body's first line and accepts only the two All Clear forms below (#3835), so the heading
+#   must stay the first line and keep these exact forms.
 #
 # review_scope_line SCOPE SINCE COMMITS FILES
 #   The "**Scope:**" line: the full PR or the commits since the last review, with the commit

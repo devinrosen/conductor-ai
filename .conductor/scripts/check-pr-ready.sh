@@ -241,12 +241,17 @@ if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   fi
 fi
 
+# The verdict is the payload's. A body too long for its payload is posted without one: then
+# only the first line counts, the heading submit-review.sh writes (review_heading). The rest
+# of the body holds agents' text, which may quote the All Clear heading (#3835).
 APPROVED=$(printf '%s' "${REVIEW}" | jq -r "$(review_data_jq)"'
   (.body // "") as $b
   | ( [ try (review_data | .overall_approved) catch empty ]
       | .[0] ) as $payload
   | if ($payload | type) == "boolean" then $payload
-    else ($b | contains("Conductor Review Swarm — All Clear")) end')
+    else ($b | split("\n") | (.[0] // "") | rtrimstr("\r")
+          | . == "## Conductor Review Swarm — All Clear"
+            or startswith("## Conductor Review Swarm — All Clear (partial: ")) end')
 [ "${APPROVED}" = "true" ] || refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear"
 # An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
 # but says incomplete: true in its payload; its heading isn't All Clear either.
