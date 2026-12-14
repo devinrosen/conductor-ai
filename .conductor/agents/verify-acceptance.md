@@ -25,11 +25,11 @@ Steps:
 
    Try to verify a criterion first, and use one of the last two only when you can't. When you are unsure which of the two it is, use `needs_person`.
 
-   Number the criteria in the order you listed them. As soon as one is settled, write one line of plain text, on its own line:
+   Number the criteria in the order you listed them. As soon as one is settled, start your next Bash command with a line of its own that echoes:
 
-   `[PROGRESS] <settled so far>/<total> <criterion, shortened>: <status>`
+   `echo '[PROGRESS] <settled so far>/<total> <criterion, shortened>: <status>'`
 
-   for example `[PROGRESS] 7/12 Retry resumes the failed step: pass`, with one of the statuses above. Put the line in the same message as your next command: a message without a tool call ends your turn. Write no other text in that message: lines mixed with prose can be logged as thinking, and then the count doesn't show. When several settle together, write one line for each. Don't save the lines for the end; conductor shows the count while you work. They are provisional: the output below decides, and may differ when later evidence changes a status.
+   for example `echo '[PROGRESS] 7/12 Retry resumes the failed step: pass'`, with one of the statuses above. Use single quotes as shown, and leave quotes, backticks and line breaks out of the shortened criterion. When several settle together, write one such line for each. After the last criterion there may be no next command: then run the echo lines alone. Don't write the lines as message text, which can be logged as reworded thinking and lost, and don't save them for the end; conductor shows the count while you work. They are provisional: the output below decides, and may differ when later evidence changes a status.
 6. Set `verified` to true only when no criterion is `fail` (`deferred`, `after_merge` and `needs_person` do not make it false) and every check the recipe requires for this diff passed. When you cannot run a required check, or a required check is `incomplete`, `verified` is false. When an `incomplete` check is the only reason (no criterion `fail`, no check `fail`), start `summary` with `verification incomplete: <check> <why>`, for example `verification incomplete: .conductor/tests/run.sh timed out`.
 
 Rules:

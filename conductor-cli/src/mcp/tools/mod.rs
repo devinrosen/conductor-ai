@@ -443,7 +443,7 @@ fn all_tools() -> Vec<Tool> {
             "Get the status and step details of a workflow run. \
              A running agent step also shows the command it is running and for how long, its \
              latest text update, the elapsed time with the share spent in commands, and, when the \
-             agent writes `[PROGRESS]` lines, a provisional count. \
+             agent echoes `[PROGRESS]` lines, a provisional count. \
              For richer detail including the conversation log tail (last 20 messages from \
              the Claude Code session), read the `conductor://run/{run_id}` resource — \
              this context is not available from this tool. \

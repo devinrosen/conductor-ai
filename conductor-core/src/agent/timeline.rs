@@ -3,7 +3,8 @@
 //! Each tool call is paired with its own result, so a call's duration is right even when
 //! an agent makes several calls in one turn. The agent's top-level text updates head the
 //! sections of the timeline, and `[PROGRESS] n/m <label>: <status>` lines give a
-//! provisional count.
+//! provisional count. An agent echoes such a line at the start of a command: a command is
+//! logged as it was sent, while a text can be logged as reworded thinking.
 //!
 //! Most logs end in a repeated copy of their own last bytes, also while the agent runs,
 //! and new lines appear before that copy. So the scanner ignores lines it has already
@@ -411,6 +412,16 @@ impl TimelineScanner {
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
+        if name == "Bash" {
+            let command = block.pointer("/input/command").and_then(Value::as_str);
+            for line in command.unwrap_or("").lines() {
+                if let Some((n, total, label, status)) =
+                    echoed_text(line).and_then(parse_progress_line)
+                {
+                    self.add_progress(n, total, label, status);
+                }
+            }
+        }
         self.call_index.insert(id.to_string(), self.calls.len());
         self.calls.push(Call {
             id: id.to_string(),
@@ -639,6 +650,14 @@ fn undecorated(line: &str) -> &str {
         }
     }
     line
+}
+
+/// The quoted text of a command line that starts with `echo '<text>'` or `echo "<text>"`.
+/// More commands may follow the closing quote.
+fn echoed_text(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix("echo ")?.trim_start();
+    let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    rest[1..].split_once(quote).map(|(text, _)| text)
 }
 
 /// Parse `[PROGRESS] n/m <label>: <status>`. Anything that doesn't fit is `None`.
@@ -1083,6 +1102,69 @@ mod tests {
         assert_eq!(items, [("First", "pass"), ("Second", "pass")]);
         assert_eq!(tl.sections.len(), 2);
         assert_eq!(tl.latest_update.as_deref(), Some("Moving on"));
+    }
+
+    fn bash(secs: i64, id: &str, command: &str) -> String {
+        assistant(
+            Some(secs),
+            json!({"type": "tool_use", "id": id, "name": "Bash",
+                   "input": {"command": command, "description": format!("run {id}")}}),
+        )
+    }
+
+    /// The count shows while the command that carries the lines still runs.
+    #[test]
+    fn progress_lines_echoed_by_a_command_count_when_it_starts() {
+        let log = [
+            init(Some(0)),
+            bash(
+                1,
+                "a",
+                "echo '[PROGRESS] 1/4 First: pass'\necho '[PROGRESS] 2/4 Second: fail'\ncargo test",
+            ),
+            done(2, "a"),
+            bash(3, "b", "echo \"[PROGRESS] 3/4 Third: pass\" && cargo build"),
+        ]
+        .concat();
+        let tl = running(&log, 4);
+        assert_eq!(tl.current.unwrap().label, "[Bash] run b");
+        let progress = tl.progress.unwrap();
+        assert_eq!((progress.done, progress.total), (3, 4));
+        let items: Vec<_> = progress
+            .items
+            .iter()
+            .map(|i| (i.label.as_str(), i.status.as_str()))
+            .collect();
+        assert_eq!(
+            items,
+            [("First", "pass"), ("Second", "fail"), ("Third", "pass")]
+        );
+    }
+
+    /// Reading, searching or writing a file that holds such a line is not progress.
+    #[test]
+    fn only_an_echo_at_the_start_of_a_line_reports_progress() {
+        for command in [
+            "grep -rn '[PROGRESS] 1/2 x: pass' .",
+            "printf '%s' '[PROGRESS] 1/2 x: pass' > f",
+            "cat <<'E'\n[PROGRESS] 1/2 x: pass\nE",
+            "echo [PROGRESS] 1/2 x: pass",
+            "echo '[PROGRESS] 1/2 x: pass",
+            "echo 'see [PROGRESS] 1/2 x: pass'",
+            "echo ''",
+            "echo ",
+        ] {
+            let tl = ended(&[init(Some(0)), bash(1, "a", command), done(2, "a")].concat());
+            assert_eq!(tl.progress, None, "{command}");
+        }
+        // What a command prints is not read either.
+        let printed = stamp(
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "[PROGRESS] 1/2 x: pass"}]}}),
+            Some(2),
+        );
+        let tl = ended(&[init(Some(0)), bash(1, "a", "cat notes"), printed].concat());
+        assert_eq!(tl.progress, None);
     }
 
     #[test]
