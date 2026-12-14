@@ -106,6 +106,11 @@ the full list of events and the `RUNKON_NOTIFY_FIELD_*` variables each one sets
 (`--json` for scripts). A hook whose `on` matches no event logs a warning when
 the config loads.
 
+A `gate.waiting` hook has what an answer needs: the run in
+`RUNKON_NOTIFY_FIELD_WORKFLOW_RUN_ID` and the gate in `RUNKON_NOTIFY_FIELD_STEP_ID`
+(`RUNKON_NOTIFY_FIELD_STEP_IDS`, comma-separated, when one alert covers several gates). For
+example, `conductor workflow gate-approve <run-id> --step-id <step-id>`.
+
 ## HTTP Hooks
 
 For HTTP POST hooks (instead of shell scripts), use the `url` key:

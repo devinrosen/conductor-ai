@@ -977,6 +977,7 @@ fn a_merge_waiting_for_a_person_shows_its_gate_in_status() {
         gate_json(),
         json!({
             "run_id": "mrun",
+            "step_id": "mrun-human_review",
             "step_name": "human_review",
             "gate_type": "human_review",
             "prompt": "Check it on a phone",

@@ -267,8 +267,9 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             .unwrap_or_else(|| "-".into());
         let waits = if let Some(g) = &e.waiting_gate {
             format!(
-                "a person, at gate {} (conductor workflow gate-approve {})",
-                g.step_name, g.run_id
+                "a person, at gate {} ({})",
+                g.step_name,
+                g.approve_command()
             )
         } else if let Some(s) = &e.waiting_for_slot {
             format!("answered at gate {}; waiting for a free slot", s.step_name)
@@ -423,7 +424,7 @@ mod tests {
         waiting.waiting_gate = Some(WaitGateSummary {
             run_id: "GATERUN3".into(),
             workflow_name: "verify-and-merge".into(),
-            step_id: "s".into(),
+            step_id: "GATESTEP".into(),
             step_name: "human_review".into(),
             gate_type: "human_review".into(),
             prompt: Some("line one\nline two".into()),
@@ -540,7 +541,8 @@ mod tests {
         assert!(text.contains("merging"), "{text}");
         assert!(
             text.contains(
-                "a person, at gate human_review (conductor workflow gate-approve GATERUN3)"
+                "a person, at gate human_review (conductor workflow gate-approve GATERUN3 \
+                 --step-id GATESTEP)"
             ),
             "{text}"
         );

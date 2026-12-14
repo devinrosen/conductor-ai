@@ -508,8 +508,8 @@ fn all_tools() -> Vec<Tool> {
              shows no lease or step activity for stall_after_secs (stalled), or timeout_secs passes. Returns the outcome \
              (completed|failed|stopped|cancelled|timeout|stalled|gate_waiting; stopped is a run that ended on purpose, with stop_reason: its status is stopped, or failed for a legacy conductor-stop: refusal or a rejected gate), error, and the last step with its \
              context. gate_waiting means a step in the run or a child run waits at a gate for a person: \
-             the result lists each gate's run_id, step, type, prompt, timeout, options and plan path. \
-             Approve it (conductor_approve_gate with the gate's run_id), then call again. Pass \
+             the result lists each gate's run_id, step, step ID, type, prompt, timeout, options and plan path. \
+             Approve it (conductor_approve_gate with the gate's run_id and step_id), then call again. Pass \
              through_gates to keep waiting instead. Prefer this over polling conductor_get_run. Timeout and stalled do not mean the run ended: call conductor_wait_run again, or check \
              conductor_list_runs / `conductor workflow active`, before resuming or starting conflicting work. \
              A stalled result includes stall_reason, the lease age and the newest step activity. Without a progress token the wait is \
@@ -547,7 +547,10 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_approve_gate",
-            "Approve a waiting gate in a workflow run. \
+            "Approve a waiting gate in a workflow run, named by its step_id. The answer is refused \
+             and changes nothing without a step_id, or when that gate was already answered or \
+             isn't waiting; the error says by whom and which gate is waiting now. Read a newly \
+             waiting gate before answering it. \
              When the gate has multi-select options, pass the chosen values as `selections`. \
              An empty selections array means 'approve with nothing selected' (skip). \
              The run continues on its own once the gate is approved; don't call \
@@ -559,7 +562,8 @@ fn all_tools() -> Vec<Tool> {
                 let mut m = serde_json::Map::new();
                 m.insert("type".into(), json!("object"));
                 m.insert("properties".into(), json!({
-                    "run_id": { "type": "string", "description": "Workflow run ID" },
+                    "run_id": { "type": "string", "description": "Workflow run ID: the run that owns the gate" },
+                    "step_id": { "type": "string", "description": "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run or the queue tools' waiting_gate" },
                     "feedback": { "type": "string", "description": "Optional feedback or approval message" },
                     "selections": {
                         "type": "array",
@@ -567,17 +571,24 @@ fn all_tools() -> Vec<Tool> {
                         "description": "Optional list of selected option values for multi-select gates"
                     }
                 }));
-                m.insert("required".into(), json!(["run_id"]));
+                m.insert("required".into(), json!(["run_id", "step_id"]));
                 m
             }),
         ),
         Tool::new(
             "conductor_reject_gate",
-            "Reject a waiting gate in a workflow run. Like an approval, the answer is recorded \
+            "Reject a waiting gate in a workflow run, named by its step_id; refused like an \
+             approval when that gate isn't waiting. Like an approval, the answer is recorded \
              straight away, and the reply says so when a queue item's run has to wait for a free \
              slot before it acts on it.",
             schema(&[
-                ("run_id", "Workflow run ID", true),
+                ("run_id", "Workflow run ID: the run that owns the gate", true),
+                (
+                    "step_id",
+                    "Step ID of the gate to answer, from conductor_wait_run, conductor_get_run \
+                     or the queue tools' waiting_gate",
+                    true,
+                ),
                 ("feedback", "Optional feedback or rejection reason", false),
             ]),
         ),
@@ -673,7 +684,7 @@ fn all_tools() -> Vec<Tool> {
              (any repo). Finished (merged and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
              `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \
-             gate: the `run_id` to answer (conductor_approve_gate or \
+             gate: the `run_id` and `step_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
              null otherwise. `waiting_for_slot` is set while a `gated` item's gate is answered \
              and its run waits for a free `max_concurrent` slot (`run_id`, `step_name`, \
@@ -706,7 +717,8 @@ fn all_tools() -> Vec<Tool> {
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
              a failed item can do, the recommended option first). For a gate call \
-             conductor_approve_gate or conductor_reject_gate with that run_id; for a failed item \
+             conductor_approve_gate or conductor_reject_gate with `waiting_gate`'s `run_id` and \
+             `step_id`; for a failed item \
              conductor_queue_retry, or conductor_queue_approve when `sign_off` is `needed`. An \
              item left failed or unsigned makes the next wait return at once. Pass `repo` to count only those \
              repos' items. Prefer this over polling conductor_queue_status. Same JSON as \
