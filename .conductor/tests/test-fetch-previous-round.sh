@@ -390,6 +390,67 @@ rm -f "$stub/bin/mktemp"
 assert_exit 0
 assert_jq '.previous_blocking[0] | .diff_truncated == true and (.diff | endswith("[truncated]")) and (.diff | length) < 600'
 
+# --- what the evidence left out (#3866) ---
+case_begin "a related diff cut by its cap: related_diff_truncated, files_not_shown, evidence incomplete"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+run_prev3 PREV_ROUND_MAX_RELATED_DIFF_CHARS=300
+assert_exit 0
+# Added files first: src/moved.rs fits, tests/c_test.rs is cut, the rest isn't reached.
+assert_jq '.previous_blocking[0] | .related_diff_truncated == true and .evidence_complete == false
+  and .files_not_shown == ["tests/c_test.rs", "src/aa_lib.rs", "src/big.rs", "src/c.rs"]
+  and (.related_diff | startswith("diff --git a/src/moved.rs b/src/moved.rs") and endswith("[truncated]"))'
+
+case_begin "the cited diff cut off: evidence incomplete although every related file fits"
+at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+run_prev3 PREV_ROUND_MAX_DIFF_CHARS=500 PREV_ROUND_MAX_RELATED_DIFF_CHARS=100000
+assert_exit 0
+assert_jq '.previous_blocking[0] | .diff_truncated == true and .related_diff_truncated == false
+  and (has("files_not_shown") | not) and .evidence_complete == false'
+
+case_begin "everything fits: evidence complete, nothing listed as not shown"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+run_prev3 PREV_ROUND_MAX_RELATED_DIFF_CHARS=100000
+assert_exit 0
+assert_jq '.previous_blocking[0] | .diff_truncated == false and .related_diff_truncated == false
+  and (has("files_not_shown") | not) and .evidence_complete == true and (.related_diff | contains("big_179"))'
+
+case_begin "a related file's diff is shown once per base: a later finding refers to it"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Test Coverage","message":"m"},
+        {"file":"src/c.rs","line":1,"severity":"warning","reviewer":"Test Coverage","message":"n"}]'
+run_prev3 PREV_ROUND_MAX_RELATED_DIFF_CHARS=100000
+assert_exit 0
+assert_jq '.previous_blocking[0].related_diff | startswith("diff --git a/tests/c_test.rs b/tests/c_test.rs") and contains("c_returns_two")'
+assert_jq '.previous_blocking[1].related_diff | startswith("(diff of tests/c_test.rs shown with the finding at src/a.rs:5 above)\n")
+  and contains("\n(diff of src/aa_lib.rs shown with the finding at src/a.rs:5 above)\n")
+  and contains("\n(diff of src/big.rs shown with the finding at src/a.rs:5 above)\n")
+  and (contains("c_returns_two") | not) and (contains("big_179") | not)'
+# src/a.rs is the first finding's cited file, not one of its related files: shown in full here.
+assert_jq '.previous_blocking[1].related_diff | contains("diff --git a/src/a.rs b/src/a.rs")'
+assert_jq '.previous_blocking | all(.evidence_complete == true)'
+
+case_begin "a finding sharing the same file's evidence carries its flags"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"m"},
+        {"file":"src/a.rs","line":1,"severity":"warning","reviewer":"DRY Abstraction","message":"n"}]'
+run_prev3 PREV_ROUND_MAX_RELATED_DIFF_CHARS=300
+assert_exit 0
+assert_jq '.previous_blocking as $b | $b[1] | (.diff | startswith("(same as the finding at src/a.rs:5 above"))
+  and .evidence_complete == false and .related_diff_truncated == true and .files_not_shown == $b[0].files_not_shown'
+
+case_begin "past the evidence budget: evidence incomplete"
+at_a3 '[{"file":"src/big.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"},
+        {"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"n"}]'
+run_prev3 PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS=200
+assert_exit 0
+assert_jq '.previous_blocking | all(.evidence_complete == false and (.files_not_shown | length) > 0)'
+
+case_begin "no scratch dir: evidence incomplete"
+at_a3 '[{"file":"src/a.rs","line":5,"severity":"warning","reviewer":"Architecture","message":"m"}]'
+printf '#!/bin/sh\nexit 1\n' > "$stub/bin/mktemp"; chmod +x "$stub/bin/mktemp"
+run_prev3
+rm -f "$stub/bin/mktemp"
+assert_exit 0
+assert_jq '.previous_blocking[0] | .evidence_complete == false and (has("related_diff") | not)'
+
 # --- the fix is in another file, the cited one is unchanged (#3783) ---
 # A: the cited build scripts. B: a new test file, and an added file that sorts before it.
 R4=$(scratch_repo)
@@ -418,6 +479,7 @@ assert_jq '.previous_blocking[0] | .file_changed == false and .other_files_chang
 assert_jq '.previous_blocking[0] | (has("diff") or has("diff_truncated") or has("last_change")) | not'
 assert_jq '.previous_blocking[0].other_files | contains("tests/test-build.sh") and contains("added.md")'
 assert_jq '.previous_blocking[0].related_diff | startswith("diff --git a/tests/test-build.sh b/tests/test-build.sh") and contains("build_failure_exits_1")'
+assert_jq '.previous_blocking[0] | .evidence_complete == true and .related_diff_truncated == false and (has("files_not_shown") | not)'
 
 case_begin "unchanged cited files share one copy of the evidence, per order"
 at_a4 '[{"file":"scripts/build.sh","line":2,"severity":"warning","reviewer":"Test Coverage","message":"m"},
@@ -427,12 +489,36 @@ run_prev4
 assert_exit 0
 assert_jq '.previous_blocking[1] | .other_files_changed == true and (has("other_files") | not)
   and .related_diff == "(same as the finding at scripts/build.sh:2 above, with its other_files)"'
-assert_jq '.previous_blocking[2].related_diff | startswith("diff --git a/added.md b/added.md")'
+# The other order lists the same files, already shown in full: it refers to them (#3866).
+assert_jq '.previous_blocking[2].related_diff == "(diff of added.md shown with the finding at scripts/build.sh:2 above)\n(diff of tests/test-build.sh shown with the finding at scripts/build.sh:2 above)"'
+assert_jq '.previous_blocking | all(.evidence_complete == true)'
+
+case_begin "unchanged cited files sharing evidence carry its flags"
+run_prev4 PREV_ROUND_MAX_RELATED_DIFF_CHARS=150
+assert_exit 0
+assert_jq '.previous_blocking as $b | $b[0].evidence_complete == false and any($b[0].files_not_shown[]; . == "added.md")
+  and $b[1].evidence_complete == false and $b[1].related_diff_truncated == $b[0].related_diff_truncated
+  and $b[1].files_not_shown == $b[0].files_not_shown'
 
 case_begin "no evidence budget left: the flag and the check stay, without evidence"
 run_prev4 PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS=0
 assert_exit 0
 assert_jq '.previous_needs_check == "true"'
 assert_jq '.previous_blocking | length == 3 and all(.other_files_changed == true and (has("other_files") | not) and (has("related_diff") | not))'
+assert_jq '.previous_blocking | all(.evidence_complete == false and (.files_not_shown | sort) == ["added.md", "tests/test-build.sh"])'
+
+case_begin "files_not_shown is capped at 20 names and a count"
+R5=$(scratch_repo)
+commit_file "$R5" src/a.rs "fn a() {}" "A"
+A5_SHA=$(git -C "$R5" rev-parse HEAD)
+for i in $(seq -w 1 25); do printf 'fn f%s() {}\n' "$i" > "$R5/src/f$i.rs"; done
+git -C "$R5" add -A && git -C "$R5" commit -q -m "B: 25 files"
+new_case "$(REVIEW_COMMIT="$A5_SHA" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload '[{"file":"src/a.rs","line":1,"severity":"warning","reviewer":"Architecture","message":"m"}]')")")"
+pushd "$R5" >/dev/null || die "cd failed"
+run_script fetch-previous-round.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" PR_NUMBER=7 TRUSTED_REVIEW_BOTS="$BOT" PREV_ROUND_MAX_RELATED_DIFF_CHARS=0
+popd >/dev/null || die "cd failed"
+assert_exit 0
+assert_jq '.previous_blocking[0] | .evidence_complete == false and (.files_not_shown | length) == 21
+  and .files_not_shown[0] == "src/f01.rs" and .files_not_shown[20] == "+5 more"'
 
 finish
