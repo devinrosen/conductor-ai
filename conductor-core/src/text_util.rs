@@ -19,10 +19,10 @@ pub(crate) fn slugify(s: &str) -> String {
 
 /// Derive a worktree name from a ticket's source_id and title.
 /// Format: `feat-{source_id}-{slug}`, capped at 60 chars on a char boundary,
-/// trailing hyphens stripped. A `/` in the source_id becomes `-`, because a worktree name
-/// can't contain one.
+/// trailing hyphens stripped. The source_id goes through
+/// [`source_id_for_worktree_name`](crate::worktree::source_id_for_worktree_name).
 pub fn worktree_name_for_ticket(source_id: &str, title: &str) -> String {
-    let source_id = source_id.replace('/', "-");
+    let source_id = crate::worktree::source_id_for_worktree_name(source_id);
     let title_slug = slugify(title);
     let raw = format!("feat-{source_id}-{title_slug}");
     let end = raw.char_indices().nth(60).map_or(raw.len(), |(i, _)| i);
