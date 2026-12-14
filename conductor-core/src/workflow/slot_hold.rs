@@ -31,17 +31,13 @@ use rusqlite::Connection;
 use super::persistence_sqlite::SqliteWorkflowPersistence;
 use super::WorkflowRunStatus;
 use crate::config::Config;
+use crate::queue::runner::SILENT_RUNNER_GRACE;
 use crate::queue::slots::{gate_hold, GateHold};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
 /// How often a held run looks whether it has its slot.
 const HOLD_POLL: Duration = Duration::from_secs(1);
-
-/// How long, in time the machine is awake, the runner's heartbeat must stay old before a held
-/// run stops waiting for it. One old heartbeat proves nothing: every heartbeat is old right
-/// after the machine wakes from sleep (see #3504 and #3551 for the same trap with leases).
-const SILENT_RUNNER_GRACE: Duration = Duration::from_secs(60);
 
 /// [`SqliteWorkflowPersistence`] whose `get_gate_approval` waits for a queue slot. One per run.
 pub(crate) struct SlotHoldPersistence {

@@ -32,7 +32,7 @@ impl ReconcileReport {
 
 /// An item that needs a person: parked by its run or the merge lane (a sign-off park too), or
 /// a `failed` row from before failures parked.
-fn is_root(item: &QueueItem) -> bool {
+pub(super) fn is_root(item: &QueueItem) -> bool {
     match item.state {
         QueueState::Failed => true,
         QueueState::Parked => item.parked_from != Some(ParkedFrom::Dependency),

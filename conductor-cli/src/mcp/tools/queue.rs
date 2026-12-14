@@ -4,7 +4,7 @@ use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::mcp::helpers::{get_arg, get_bool_arg, get_list_arg, tool_err, tool_ok};
+use crate::mcp::helpers::{get_arg, get_arg_usize, get_bool_arg, get_list_arg, tool_err, tool_ok};
 
 pub(super) fn tool_queue_status(conductor: &Conductor) -> CallToolResult {
     queue_status(conductor, &GhMergeLookup::new())
@@ -22,6 +22,44 @@ fn queue_status(conductor: &Conductor, lookup: &dyn MergeLookup) -> CallToolResu
         Err(e) => return tool_err(e),
     };
     match serde_json::to_string_pretty(&queue::status_json(&entries, &runner)) {
+        Ok(json) => tool_ok(json),
+        Err(e) => tool_err(e),
+    }
+}
+
+/// Block until the queue needs a person, has nothing left to run or lost its runner, or
+/// `timeout_secs` passes. Returns the JSON `conductor queue wait --json` prints, plus a `note`
+/// when the timeout was capped.
+pub(super) fn tool_queue_wait(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+    progress: Option<&dyn Fn(String)>,
+) -> CallToolResult {
+    use super::runs::{capped_note, effective_timeout, WAIT_DEFAULT_TIMEOUT_SECS};
+
+    let repos = list_arg!(args, "repo");
+    let requested = get_arg_usize(args, "timeout_secs").unwrap_or(WAIT_DEFAULT_TIMEOUT_SECS);
+    let (timeout_secs, capped) = effective_timeout(requested, progress.is_some());
+    let opts = queue::QueueWaitOptions {
+        repos,
+        timeout: Some(std::time::Duration::from_secs(timeout_secs as u64)),
+        ..Default::default()
+    };
+    let mut on_progress = |p: &queue::QueueWaitProgress| {
+        if let Some(send) = progress {
+            send(queue::format_queue_wait_progress(p));
+        }
+    };
+    let summary =
+        match queue::wait_for_queue(&conductor.conn, &conductor.config, &opts, &mut on_progress) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        };
+    let mut json = queue::wait_json(&summary);
+    if let Some(cap) = capped {
+        json["note"] = capped_note(cap, progress.is_some(), "conductor_queue_wait").into();
+    }
+    match serde_json::to_string_pretty(&json) {
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
     }
@@ -402,5 +440,37 @@ mod tests {
             "{}",
             err_text(&refused)
         );
+    }
+
+    #[test]
+    fn wait_returns_the_parked_item_and_notes_a_capped_timeout() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let result = tool_queue_wait(&c, &args(json!({"repo": ["alpha"]})), None);
+        let json: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(json["outcome"], "parked");
+        assert_eq!(json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(json["items"][0]["ticket"], "1");
+        assert_eq!(json["items"][0]["parked_reason"], "failed at verify");
+        assert_eq!(json["items"][0]["parked_from"], "run");
+        assert!(json.get("note").is_none());
+
+        let result = tool_queue_wait(&c, &args(json!({"timeout_secs": 999_999})), None);
+        let json: Value = serde_json::from_str(&text(&result)).unwrap();
+        let note = json["note"].as_str().unwrap();
+        assert!(note.contains("call conductor_queue_wait again"), "{note}");
+    }
+
+    #[test]
+    fn wait_refuses_an_unknown_repo() {
+        let (_f, c) = seeded();
+        let result = tool_queue_wait(&c, &args(json!({"repo": "alpha,nope"})), None);
+        assert!(err_text(&result).contains("nope"), "{}", err_text(&result));
     }
 }
