@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # lib-findings.sh — jq helpers shared by the scripts that match a review's blocking findings
 # against triage-reviews entries: review-stop.sh (#3721) and triage-coverage.sh (#3737), or
-# against the findings a person accepted: check-pr-ready.sh (#3853).
+# against the findings a person accepted: check-pr-ready.sh (#3853). submit-review.sh takes
+# from it which answered findings still block.
 #
 # FINDINGS_JQ_DEFS is a jq prelude: prepend it to a jq program, as in
 #   jq -c "${FINDINGS_JQ_DEFS}"' ...program... '
@@ -18,6 +19,10 @@
 #   where       "`file:line`" (or "`file`" when .line is 0) for a markdown list
 #   finding_key a finding as {reviewer, file, line, severity, message}, normalized: what the
 #               review stop records as shown, and what check-pr-ready.sh compares (#3853)
+#   reblocks    an answered finding that still blocks: a Security finding no person answered
+#               (#3624)
+#   posted_blocking  each blocking finding of an aggregate as the posted review carries it: its
+#               blocking_findings plus the answered ones that reblock
 # Bash 3.2 compatible.
 
 # shellcheck disable=SC2034  # used by the scripts that source this file
@@ -38,4 +43,8 @@ FINDINGS_JQ_DEFS='
   def finding_key: {reviewer: ((.reviewer // "") | trim), file: ((.file // "") | trim),
                     line: (lineno | floor), severity: ((.severity // "warning") | trim),
                     message: ((.message // .title // "") | trim)};
+  def reblocks: .reviewer == "Security" and (.answered_by_person != true);
+  def posted_blocking:
+    ((.blocking_findings // [])[]?),
+    ((.answered_findings // [])[]? | objects | select(reblocks) | del(.answered_by, .reply, .answered_by_person));
 '

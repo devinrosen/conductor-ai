@@ -27,6 +27,9 @@
 #   - the same file (compared exactly after trimming whitespace);
 #   - a near line: within 10 lines, or either line is 0 or missing. A finding with
 #     carried_from matches whatever its line: the aggregator already decided it is the same.
+# A blocking finding here and below is one the posted review carries (posted_blocking,
+# lib-findings.sh): the aggregator's, plus Security findings that only a bot answered.
+#
 # Cap: the number of rounds is at least MAX_REVIEW_ROUNDS and the latest review still has
 # blocking findings.
 #
@@ -106,7 +109,7 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
     ($aggs | length) as $cur
     | ($aggs | last) as $latest
     | def round_of($i): [ $aggs[] | select(.idx < $i) ] | length;
-      def blocking_of($a): [ ($a.o.blocking_findings // [])[]? | objects
+      def blocking_of($a): [ $a.o | posted_blocking | objects
                              | . + {file: ((.file // "") | trim), line: lineno, names: names} ];
     [ range(0; $cur - 1) as $k | blocking_of($aggs[$k])[] | . + {round: ($k + 1)} ] as $earlier_findings
     | [ $entries[] | select(.step == "triage-reviews" and .idx < $latest.idx)

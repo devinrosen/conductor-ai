@@ -295,6 +295,21 @@ for pr in "" '{{pr_number}}'; do
   assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("PR number is not known")'
 done
 
+case_begin "a Security finding only a bot answered is shown and recorded, as the review posts it"
+ANSWERED=$(agg_entry "[$(bf Performance src/a.rs 1 'a')]" | jq -c '
+  def sec($line; $person): {reviewer: "Security", file: "src/b.rs", line: $line, severity: "warning",
+    message: "by \(if $person then "a person" else "a bot" end)", answered_by: "x", reply: "r", answered_by_person: $person};
+  .structured_output |= (fromjson + {answered_findings: [sec(3; false), sec(40; true),
+    {reviewer: "Architecture", file: "src/c.rs", line: 1, severity: "warning", message: "m"}]} | tojson)')
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { printf '%s\n' "$ANSWERED"; submitted "$HEAD_SHA" false; } | arr)" \
+  PR_NUMBER=7 MAX_REVIEW_ROUNDS=1
+assert_marker stop_for_review
+assert_counts 2 0 1
+assert_jq '.review_stop_findings == [
+  {reviewer: "Performance", file: "src/a.rs", line: 1, severity: "warning", message: "a"},
+  {reviewer: "Security", file: "src/b.rs", line: 3, severity: "warning", message: "by a bot"}]'
+assert_jq '.review_stop_prompt | contains("by a bot") and (contains("by a person") | not)'
+
 case_begin "no stop: the acceptance fields are empty"
 run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry "[$(bf Security src/a.rs 1 'a')]"; submitted "$HEAD_SHA" false; } | arr)" PR_NUMBER=7
 assert_no_markers

@@ -65,6 +65,8 @@ source "$(lib_path lib-trusted-review.sh)"
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-review-sections.sh
 source "$(lib_path lib-review-sections.sh)"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -119,14 +121,14 @@ FILE_OFF_DIFF_ENABLED="true"
 # The aggregator may set aside findings that a PR reply already answered
 # (answered_findings). A bot's reply never clears a Security finding; only a person's
 # does (the aggregator sets answered_by_person after checking the reply's author), so
-# move any other answered Security finding back into blocking_findings.
+# move any other answered Security finding back into blocking_findings. review-stop.sh shows
+# the same set at the gate (posted_blocking, lib-findings.sh).
 # ---------------------------------------------------------------------------
-PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq '
-  ((.answered_findings // []) | map(select(.reviewer == "Security" and (.answered_by_person != true)))) as $sec
-  | if ($sec | length) > 0 then
-      .blocking_findings = ((.blocking_findings // []) + ($sec | map(del(.answered_by, .reply, .answered_by_person))))
-      | .answered_findings = ((.answered_findings // []) | map(select(.reviewer != "Security" or (.answered_by_person == true))))
-    else . end
+PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'
+  if any((.answered_findings // [])[]; reblocks) then
+    .blocking_findings = [ posted_blocking ]
+    | .answered_findings = ((.answered_findings // []) | map(select(reblocks | not)))
+  else . end
 ')
 
 # ---------------------------------------------------------------------------
