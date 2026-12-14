@@ -14,9 +14,9 @@ use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
     create_test_conn, insert_test_acceptance_record, insert_test_approval_gate,
-    insert_test_pushback_gate, insert_test_pushback_record, insert_test_pushback_stop, insert_test_repo,
-    insert_test_review_stop, insert_test_worktree, make_ticket, seed_workflow_run_on_worktree,
-    test_review_stop_output,
+    insert_test_pushback_gate, insert_test_pushback_record, insert_test_pushback_stop,
+    insert_test_repo, insert_test_review_stop, insert_test_worktree, make_ticket,
+    seed_workflow_run_on_worktree, test_review_stop_output,
 };
 use crate::usage::admission::{
     AdmissionDecision, AdmissionReason, RunSize, RunSizeSource, WindowCheck,
