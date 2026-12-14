@@ -398,7 +398,10 @@ mod tests {
     /// uses its own ID, because all tests share one log directory.
     async fn state_with_run(id: &str) -> (AppState, NamedTempFile) {
         let (state, tmp) = seeded_state();
-        insert_test_agent_run(&state.db.lock().await, id, "w1");
+        {
+            let db = state.db.lock().await;
+            insert_test_agent_run(&db, id, "w1");
+        }
         (state, tmp)
     }
 
