@@ -10,6 +10,7 @@ use super::runner::{
     LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MAX_START_FAILURES,
     MERGE_WORKFLOW,
 };
+use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
     create_test_conn, insert_test_repo, insert_test_worktree, make_ticket,
@@ -41,6 +42,9 @@ type ParkedCall = (String, String, bool, Option<i64>);
 
 /// What a `notify_parked` call said besides [`ParkedCall`]: run, failed step, dependents.
 type ParkDetail = (Option<String>, Option<String>, Vec<String>);
+
+/// Makes the queue runner count as gone.
+type StopRunner = fn(&Fixture);
 
 struct FakeHost {
     now: Cell<DateTime<Utc>>,
@@ -76,6 +80,8 @@ struct FakeHost {
     worktree_secs: Cell<i64>,
     /// Another runner takes the claim during the first `create_worktree`.
     steal_claim: Cell<bool>,
+    /// A person approves this run's gate during the next `create_worktree`.
+    answer_during_worktree: RefCell<Option<String>>,
     lookup: NoLookup,
 }
 
@@ -101,6 +107,7 @@ impl FakeHost {
             heartbeats_seen: RefCell::default(),
             worktree_secs: Cell::new(0),
             steal_claim: Cell::new(false),
+            answer_during_worktree: RefCell::default(),
             lookup: NoLookup,
         }
     }
@@ -208,6 +215,10 @@ impl QueueHost for FakeHost {
         if self.steal_claim.replace(false) {
             conn.execute("UPDATE queue_runner SET pid = 2000 WHERE id = 1", [])
                 .unwrap();
+        }
+        if let Some(run_id) = self.answer_during_worktree.take() {
+            let after = answer(conn, config, self, &run_id, true);
+            assert_eq!(after, AfterAnswer::Continues);
         }
         let id = format!("w-{}", item.ticket_source_id);
         let manager = WorktreeManager::new(conn, config);
@@ -500,7 +511,8 @@ fn a_run_at_a_plan_gate_frees_the_slot() {
     assert_eq!(report.started, vec![f.item(2).id]);
     assert_eq!(f.item(2).state, QueueState::Running);
 
-    // Once the gate is approved the item runs again, over the cap for now: nothing starts.
+    // This run went on without waiting for a slot (its engine doesn't hold it), so the runner
+    // only records that it is live again. Nothing more starts.
     f.gate(&run, false);
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Running);
@@ -925,6 +937,324 @@ fn claim_taken_mid_tick_stops_further_starts() {
     assert_eq!(report.started, vec![f.item(1).id]);
     assert_eq!(f.launches(), 1);
     assert_eq!(f.item(2).state, QueueState::Ready);
+}
+
+// ---------------------------------------------------------------------------------------
+// Answered gates and slots (#3801)
+// ---------------------------------------------------------------------------------------
+
+/// Answer the [`Fixture::gate`] of `run_id` as a person would, with a note.
+fn answer(
+    conn: &Connection,
+    config: &Config,
+    host: &FakeHost,
+    run_id: &str,
+    approve: bool,
+) -> AfterAnswer {
+    let feedback = Some("the note");
+    let answer = if approve {
+        GateAnswer::Approve {
+            feedback,
+            selections: None,
+            context_out: None,
+        }
+    } else {
+        GateAnswer::Reject { feedback }
+    };
+    answer_gate_with(
+        conn,
+        config,
+        &format!("{run_id}-gate"),
+        "alice",
+        answer,
+        host.now(),
+        &|p| host.pid_alive(p),
+    )
+    .unwrap()
+}
+
+impl Fixture {
+    fn run_of(&self, n: usize) -> String {
+        self.item(n).workflow_run_id.unwrap()
+    }
+
+    /// `run_id` stops at a human gate, as the engine records it.
+    fn open_gate(&self, run_id: &str) {
+        self.gate(run_id, true);
+        self.set_run_status(run_id, "waiting");
+    }
+
+    fn approve(&self, run_id: &str) -> AfterAnswer {
+        answer(&self.conn, &self.config, &self.host, run_id, true)
+    }
+
+    /// Start items `1..=n` in turn, each stopping at a gate, and leave item `n + 1` running.
+    fn gate_items(&self, n: usize) {
+        self.tick();
+        for i in 1..=n {
+            self.open_gate(&self.run_of(i));
+            self.tick();
+            assert_eq!(self.item(i).state, QueueState::Gated);
+            assert_eq!(self.item(i + 1).state, QueueState::Running);
+        }
+    }
+
+    fn waiting_for_slot(&self, n: usize) -> Option<WaitingForSlot> {
+        let id = self.item(n).id;
+        refresh(&self.conn, &self.config, &NoLookup)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.item.id == id)
+            .unwrap()
+            .waiting_for_slot
+    }
+}
+
+#[test]
+fn an_answered_run_waits_for_a_slot_and_goes_before_ready_items() {
+    // How the running item frees its slot.
+    for (approve, end) in [
+        (true, "cancelled"),
+        (false, "cancelled"),
+        (true, "gate"),
+        (false, "gate"),
+        (true, "completed"),
+    ] {
+        let case = format!("approve {approve}, the other run ends with {end}");
+        let f = Fixture::new(3);
+        f.gate_items(1);
+        let (run1, run2) = (f.run_of(1), f.run_of(2));
+        assert_eq!(f.waiting_for_slot(1), None, "{case}");
+
+        let after = answer(&f.conn, &f.config, &f.host, &run1, approve);
+        assert_eq!(after, AfterAnswer::WaitsForSlot, "{case}");
+        assert!(after.message().unwrap().contains("free queue slot"));
+        let (feedback, by): (String, String) = f
+            .conn
+            .query_row(
+                "SELECT gate_feedback, gate_approved_by FROM workflow_run_steps WHERE id = ?1",
+                [format!("{run1}-gate")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((feedback.as_str(), by.as_str()), ("the note", "alice"));
+
+        for _ in 0..2 {
+            let report = f.tick();
+            assert!(report.started.is_empty(), "{case}");
+            assert_eq!(f.item(1).state, QueueState::Gated, "{case}");
+            assert_eq!(f.item(2).state, QueueState::Running, "{case}");
+        }
+        let held = f.waiting_for_slot(1).unwrap();
+        assert_eq!(held.run_id, run1, "{case}");
+        assert_eq!(held.step_name, "plan-approval", "{case}");
+
+        match end {
+            "gate" => f.open_gate(&run2),
+            "completed" => {
+                f.set_run_status(&run2, "completed");
+                f.review(&run2, true);
+            }
+            status => f.set_run_status(&run2, status),
+        }
+        let report = f.tick();
+        assert_eq!(f.item(1).state, QueueState::Running, "{case}");
+        assert!(report.started.is_empty(), "{case}");
+        assert_eq!(f.item(3).state, QueueState::Ready, "{case}");
+        assert_eq!(f.waiting_for_slot(1), None, "{case}");
+
+        // Granted, but the engine hasn't picked the answer up yet: it keeps the slot.
+        assert!(f.tick().started.is_empty(), "{case}");
+        assert_eq!(f.item(1).state, QueueState::Running, "{case}");
+        assert_eq!(f.launches(), 2, "{case}");
+    }
+}
+
+#[test]
+fn of_two_answered_runs_the_one_answered_first_goes_first() {
+    let f = Fixture::new(4);
+    f.gate_items(2);
+    let (run1, run2, run3) = (f.run_of(1), f.run_of(2), f.run_of(3));
+    // The later one in the queue is answered first.
+    assert_eq!(f.approve(&run2), AfterAnswer::WaitsForSlot);
+    assert_eq!(f.approve(&run1), AfterAnswer::WaitsForSlot);
+
+    f.set_run_status(&run3, "cancelled");
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Running);
+    assert_eq!(f.item(1).state, QueueState::Gated);
+
+    f.set_run_status(&run2, "cancelled");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(4).state, QueueState::Ready);
+    assert_eq!(f.launches(), 3);
+}
+
+#[test]
+fn an_answer_does_not_overtake_a_run_answered_earlier() {
+    let f = Fixture::new(3);
+    f.gate_items(2);
+    let (run1, run2, run3) = (f.run_of(1), f.run_of(2), f.run_of(3));
+    assert_eq!(f.approve(&run2), AfterAnswer::WaitsForSlot);
+    // The slot is free, but the runner hasn't given it to the run that waits for it yet.
+    f.set_run_status(&run3, "cancelled");
+    set_state(&f.conn, &f.item(3).id, QueueState::Parked, Some("x")).unwrap();
+    assert_eq!(f.approve(&run1), AfterAnswer::WaitsForSlot);
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Running);
+    assert_eq!(f.item(1).state, QueueState::Gated);
+}
+
+#[test]
+fn an_answered_run_continues_at_once_with_a_free_slot() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.run_of(1);
+    f.open_gate(&run);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    assert_eq!(f.approve(&run), AfterAnswer::Continues);
+    assert_eq!(AfterAnswer::Continues.message(), None);
+    assert_eq!(f.item(1).state, QueueState::Running);
+}
+
+#[test]
+fn an_answer_the_runner_has_not_seen_the_gate_of_keeps_the_slot() {
+    let f = Fixture::new(2);
+    f.tick();
+    let run = f.run_of(1);
+    f.open_gate(&run);
+    assert_eq!(f.approve(&run), AfterAnswer::Continues);
+    // Nor does a watch pass that saw the gate just before the answer park it behind itself.
+    assert!(!mark_gated(&f.conn, &f.item(1).id, &run).unwrap());
+    assert!(f.tick().started.is_empty());
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+}
+
+#[test]
+fn an_answered_run_continues_at_once_without_a_runner() {
+    let gone: [(&str, StopRunner); 3] = [
+        ("released", |f| release(&f.conn, RUNNER).unwrap()),
+        ("dead", |f| f.host.alive.borrow_mut().clear()),
+        ("stopping", |f| {
+            f.conn
+                .execute("UPDATE queue_runner SET stop_requested_at = 'now'", [])
+                .unwrap();
+        }),
+    ];
+    for (case, go) in gone {
+        let f = Fixture::new(2);
+        f.gate_items(1);
+        go(&f);
+        assert_eq!(f.approve(&f.run_of(1)), AfterAnswer::Continues, "{case}");
+        assert_eq!(f.item(1).state, QueueState::Running, "{case}");
+        assert_eq!(f.item(2).state, QueueState::Running, "{case}");
+    }
+}
+
+#[test]
+fn an_old_heartbeat_alone_does_not_mean_the_runner_is_gone() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    f.host.advance(3600);
+    assert_eq!(f.approve(&f.run_of(1)), AfterAnswer::WaitsForSlot);
+    assert_eq!(f.item(1).state, QueueState::Gated);
+}
+
+#[test]
+fn an_answer_during_a_worktree_setup_takes_the_slot() {
+    let f = Fixture::new(2);
+    f.tick();
+    let run = f.run_of(1);
+    f.open_gate(&run);
+    f.host.answer_during_worktree.replace(Some(run));
+
+    let report = f.tick();
+    assert!(report.started.is_empty());
+    assert_eq!(report.error, None);
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+    assert_eq!(f.launches(), 1);
+    assert!(f.state.borrow().start_failures_is_empty());
+}
+
+#[test]
+fn an_admission_hold_does_not_stop_an_answered_run() {
+    let f = Fixture::new(3);
+    f.gate_items(1);
+    assert_eq!(f.approve(&f.run_of(1)), AfterAnswer::WaitsForSlot);
+    f.conn
+        .execute(
+            "UPDATE queue_runner SET admission_hold_until = '2099-01-01T00:00:00Z'",
+            [],
+        )
+        .unwrap();
+    f.set_run_status(&f.run_of(2), "cancelled");
+    assert!(f.tick().started.is_empty());
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.item(3).state, QueueState::Ready);
+}
+
+#[test]
+fn a_gate_in_a_child_run_is_held_like_the_items_own() {
+    let f = Fixture::new(2);
+    f.tick();
+    let child = seed_workflow_run_on_worktree(
+        &f.conn,
+        "w-1",
+        "iterate-pr",
+        WorkflowRunStatus::Running,
+        Some(&f.run_of(1)),
+        None,
+    );
+    f.open_gate(&child);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    assert_eq!(f.approve(&child), AfterAnswer::WaitsForSlot);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    assert_eq!(f.waiting_for_slot(1).unwrap().run_id, child);
+
+    f.set_run_status(&f.run_of(2), "cancelled");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+}
+
+#[test]
+fn gates_of_merges_and_of_runs_outside_the_queue_are_not_held() {
+    let f = Fixture::new(1);
+    let merge_run = f.to_merging(1);
+    f.open_gate(&merge_run);
+    assert_eq!(f.approve(&merge_run), AfterAnswer::Continues);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let other = seed_workflow_run_on_worktree(
+        &f.conn,
+        "w-1",
+        "iterate-pr",
+        WorkflowRunStatus::Running,
+        None,
+        None,
+    );
+    f.open_gate(&other);
+    assert_eq!(f.approve(&other), AfterAnswer::Continues);
+    assert_eq!(f.item(1).state, QueueState::Gated);
+}
+
+#[test]
+fn a_gate_conductor_decided_itself_is_not_held() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let step = format!("{}-gate", f.run_of(1));
+    crate::workflow::approve_gate(&f.conn, &step, "gate_resolver:pr_checks", None, None, None)
+        .unwrap();
+    assert_eq!(f.waiting_for_slot(1), None);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
 }
 
 // ---------------------------------------------------------------------------------------

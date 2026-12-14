@@ -247,7 +247,7 @@ pub struct WaitProgress {
 }
 
 /// Recursive CTE yielding `tree(id)` for `:root` and all its descendant runs.
-const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
+pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
            SELECT :root
            UNION ALL
            SELECT r.id FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id

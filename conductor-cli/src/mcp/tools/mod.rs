@@ -544,7 +544,10 @@ fn all_tools() -> Vec<Tool> {
              When the gate has multi-select options, pass the chosen values as `selections`. \
              An empty selections array means 'approve with nothing selected' (skip). \
              The run continues on its own once the gate is approved; don't call \
-             conductor_resume_run unless the run's process has died.",
+             conductor_resume_run unless the run's process has died. When the run belongs to a \
+             queue item and no `[queue] max_concurrent` slot is free, the reply says it is \
+             waiting for one: the answer is recorded, and the run continues before any other \
+             ready item starts.",
             Arc::new({
                 let mut m = serde_json::Map::new();
                 m.insert("type".into(), json!("object"));
@@ -563,7 +566,9 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_reject_gate",
-            "Reject a waiting gate in a workflow run.",
+            "Reject a waiting gate in a workflow run. Like an approval, the answer is recorded \
+             straight away, and the reply says so when a queue item's run has to wait for a free \
+             slot before it acts on it.",
             schema(&[
                 ("run_id", "Workflow run ID", true),
                 ("feedback", "Optional feedback or rejection reason", false),
@@ -661,7 +666,9 @@ fn all_tools() -> Vec<Tool> {
              (any repo). `waiting_gate` is set while a `gated` or `merging` item's run waits \
              for a person at a gate: the `run_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
-             null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
+             null otherwise. `waiting_for_slot` is set while a `gated` item's gate is answered \
+             and its run waits for a free `max_concurrent` slot (`run_id`, `step_name`, \
+             `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
              one waits for, because both have the same repo and base (`repo`, `ticket`, \
              `base_branch`, `state`, `pr_number`); null otherwise. A parked item has \
              `parked_reason` and `parked_from` (`run`, `merge` \

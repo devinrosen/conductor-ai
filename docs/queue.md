@@ -19,7 +19,10 @@ parking and retry (#3497) for what fails.
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
   `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is the run
-  to answer, a child run's when the gate is in one. For a `ready` item held by a merge into its
+  to answer, a child run's when the gate is in one. For a `gated` item whose answered run waits
+  for a slot (see [Gates and slots](#gates-and-slots)), WAITS ON says
+  `answered at gate <step>; waiting for a free slot`, and the JSON has a `waiting_for_slot`
+  object (`run_id`, `step_name`, `answered_at`; `null` otherwise). For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise).
@@ -34,7 +37,8 @@ parking and retry (#3497) for what fails.
 
 ```toml
 [queue]
-max_concurrent = 1   # items running at once; a run waiting at a human gate doesn't count
+max_concurrent = 1   # items running at once; a run waiting at a human gate doesn't count,
+                     # and waits for a free slot once the gate is answered
 poll_secs = 10       # seconds between polls
 ```
 
@@ -47,6 +51,7 @@ poll_secs = 10       # seconds between polls
    | The run | The item becomes |
    |---|---|
    | live, a human gate waiting | `gated` (frees its slot) |
+   | live, the gate answered, no slot yet | stays `gated` until step 4 gives it a slot |
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
    | completed without an approved review | `parked`, with the reason, with a notification |
@@ -59,9 +64,11 @@ poll_secs = 10       # seconds between polls
 3. Re-derives which queued items depend on a parked one and parks them too (see
    [Parking and retry](#parking-and-retry)). It reads only the database, so it also covers a
    retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
-4. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
+4. Gives free slots to the answered runs that wait for one, first answered first (see
+   [Gates and slots](#gates-and-slots)).
+5. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
    unblocks its dependents.
-5. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
+6. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
    usage admission check (#3491), a worktree from the item's base branch, then the item's
    workflow through `workflow launch-detached`. An item is skipped while another one with the
    same repo and base is `approved` or `merging` (see [Merging](#merging)). A refusal leaves the item `ready` and holds
@@ -73,11 +80,41 @@ poll_secs = 10       # seconds between polls
    launch error) leaves it `ready` and parks it after 5 consecutive failures. Either way the
    runner moves on to the next ready item. The count is kept in memory and restarts with the
    runner.
-6. When the queue goes from something to run to nothing, fires `queue.empty`.
+7. When the queue goes from something to run to nothing, fires `queue.empty`.
 
 The item is marked `running` with its worktree before the run is launched. After a crash the
 new runner matches an item that has no recorded run to the run started in its worktree, so
 nothing starts twice. An item with neither a run nor a recent start goes back to `ready`.
+
+## Gates and slots
+
+An unanswered gate doesn't block the queue: the item is `gated`, and its slot goes to the next
+ready item. Once a person approves or rejects the gate the run needs a slot again (#3801):
+
+- **The answer and its note are recorded straight away.** If a slot is free, the run continues
+  at once. If not, it waits, and the reply to the answer (CLI, MCP, API and TUI) says so. It
+  continues when another item finishes, parks or reaches a gate, before any other ready item
+  starts. If several answered runs wait, the one answered first goes first.
+- **Waiting for a slot is free of side effects.** The run's engine holds it: the gate's timeout
+  isn't checked any more, and the lease keeps being renewed, so `workflow wait` doesn't report
+  a stall and nothing reaps the run. Cancelling the run works as usual.
+- **Without a runner the run continues straight away,** also when the runner is stopping or dies
+  during the wait, because nothing else would give it a slot. If the runner's process is alive
+  but its heartbeat is old, the run waits another minute of awake time first: every heartbeat
+  looks old right after the machine wakes from sleep. Runs that went on this way can leave more
+  than `max_concurrent` items running when a runner starts again.
+- **A usage admission hold doesn't apply:** the run was admitted when it started.
+- **It covers the item's own run and its child runs.** A gate in a run started outside the queue,
+  or in an item's merge, continues as soon as it is answered. So does a gate conductor decides
+  itself, such as `pr_checks`.
+
+A start takes its slot only once its worktree exists. If an answered run took the slot during
+the setup, the item goes back to waiting as `ready` (its worktree is reused), and that doesn't
+count as a failed start.
+
+Nothing stores the wait: the item stays `gated`, and `queue status` derives it from the run. A run
+whose engine dies during the wait (a reboot, say) resumes like any other run that died at a
+gate: an approved gate is skipped, and a rejected one is asked again.
 
 ## Merging
 

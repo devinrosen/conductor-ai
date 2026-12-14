@@ -611,3 +611,117 @@ fn test_engine_approved_gate_with_on_reject_continue_skips_the_rejected_branch()
         "approval must not enter the rejected branch"
     );
 }
+
+/// Run `def` to its first gate as the run of a queue item, with no slot free (#3801). Returns
+/// the gate and the queue item's id.
+fn gate_of_a_queued_run(
+    conn: &rusqlite::Connection,
+    db_path: &std::path::Path,
+    run_id: &str,
+) -> (WorkflowRunStep, String) {
+    let gate = wait_for_gate(db_path, run_id);
+    let (item_id, _) = crate::test_helpers::seed_full_queue(conn, "r1", run_id);
+    (gate, item_id)
+}
+
+/// An answered gate held for a slot outlives the gate's timeout, and the note reaches the run
+/// when it continues: the second gate's prompt renders it.
+fn held_past_the_gate_timeout(answer: crate::queue::GateAnswer<'_>, answered_status: &str) {
+    let (_tmp, db_path) = make_standalone_db();
+    let ws = tempfile::tempdir().unwrap();
+    let def = runkon_flow::dsl::parse_workflow_str(
+        r#"workflow held-gate {
+            meta { trigger = "manual" targets = ["worktree"] }
+            gate human_approval { prompt = "Go?" timeout = "6s" on_timeout = fail on_reject = continue }
+            gate human_review { prompt = "Note: {{gate_feedback}}" timeout = "1h" }
+        }"#,
+        "<test>",
+    )
+    .expect("gate workflow should parse");
+    let (handle, run_id) = spawn_standalone(def, ws.path(), &db_path);
+    let conn = crate::db::open_database(&db_path).unwrap();
+    let (gate, item_id) = gate_of_a_queued_run(&conn, &db_path, &run_id);
+
+    let after =
+        crate::queue::answer_gate(&conn, &Config::default(), &gate.id, "alice", answer).unwrap();
+    assert_eq!(after, crate::queue::AfterAnswer::WaitsForSlot);
+    std::thread::sleep(std::time::Duration::from_secs(7));
+    assert!(!handle.is_finished(), "the gate must not time out");
+    let run = crate::workflow::get_workflow_run(&conn, &run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Waiting);
+    let held = crate::workflow::get_step_by_id(&conn, &gate.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.status.to_string(), answered_status);
+
+    crate::queue::set_state(&conn, &item_id, crate::queue::QueueState::Running, None).unwrap();
+    let next = wait_for_gate(&db_path, &run_id);
+    assert_ne!(next.id, gate.id);
+    assert_eq!(next.gate_prompt.as_deref(), Some("Note: my note"));
+    crate::workflow::approve_gate(&conn, &next.id, "alice", None, None, None).unwrap();
+    let result = handle
+        .join()
+        .expect("workflow thread panicked")
+        .expect("workflow should complete");
+    assert!(result.all_succeeded);
+}
+
+#[test]
+fn test_engine_holds_an_approved_gate_past_its_timeout() {
+    held_past_the_gate_timeout(
+        crate::queue::GateAnswer::Approve {
+            feedback: Some("my note"),
+            selections: None,
+            context_out: None,
+        },
+        "completed",
+    );
+}
+
+#[test]
+fn test_engine_holds_a_rejected_gate_past_its_timeout() {
+    held_past_the_gate_timeout(
+        crate::queue::GateAnswer::Reject {
+            feedback: Some("my note"),
+        },
+        "failed",
+    );
+}
+
+/// Cancelling a held run ends it, and the gate keeps the person's answer.
+#[test]
+fn test_engine_cancelled_while_held_keeps_the_answer() {
+    let (_tmp, db_path) = make_standalone_db();
+    let ws = tempfile::tempdir().unwrap();
+    let def = runkon_flow::dsl::parse_workflow_str(
+        r#"workflow held-cancel {
+            meta { trigger = "manual" targets = ["worktree"] }
+            gate human_approval { prompt = "Go?" timeout = "1h" }
+            gate human_review { prompt = "Never reached" timeout = "1h" }
+        }"#,
+        "<test>",
+    )
+    .expect("gate workflow should parse");
+    let (handle, run_id) = spawn_standalone(def, ws.path(), &db_path);
+    let conn = crate::db::open_database(&db_path).unwrap();
+    let (gate, _) = gate_of_a_queued_run(&conn, &db_path, &run_id);
+    let answer = crate::queue::GateAnswer::Approve {
+        feedback: Some("go"),
+        selections: None,
+        context_out: None,
+    };
+    crate::queue::answer_gate(&conn, &Config::default(), &gate.id, "alice", answer).unwrap();
+
+    crate::workflow::cancel_run(&conn, &run_id, "changed my mind").unwrap();
+    let _ = handle.join().expect("workflow thread panicked");
+    let run = crate::workflow::get_workflow_run(&conn, &run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Cancelled);
+    let steps = crate::workflow::get_workflow_steps(&conn, &run_id).unwrap();
+    assert_eq!(steps.len(), 1, "no later step may start: {steps:?}");
+    assert_eq!(steps[0].gate_approved_by.as_deref(), Some("alice"));
+    assert_eq!(steps[0].gate_feedback.as_deref(), Some("go"));
+}

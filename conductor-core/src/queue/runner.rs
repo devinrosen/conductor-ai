@@ -18,6 +18,12 @@
 //! [`MAX_START_FAILURES`] consecutive transient failures otherwise. Either way the runner
 //! moves on to the next ready item (#3533). A merge that can't start parks by the same rule.
 //!
+//! A run whose gate a person answered needs a slot again ([`super::slots`], #3801). The answer
+//! itself takes a free one; otherwise the item stays `gated`, the engine holds the run, and
+//! each tick gives free slots to the held items, first answered first, before it starts
+//! anything. A start claims its slot only after the worktree exists, so an answer that came
+//! meanwhile wins and the item stays `ready`.
+//!
 //! A `ready` item is not started while another item with the same repo and base branch is
 //! `approved` or `merging` ([`readiness::merge_ahead`], #3806): its worktree would be cut from
 //! a base that lacks that PR. Items for another repo or base still start, and a merge that
@@ -50,6 +56,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::parking::reconcile_parked;
+use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
     set_resume_from_step, set_run, set_state, set_worktree, MergeLookup, ParkedFrom, QueueItem,
@@ -247,7 +254,7 @@ pub struct RunnerStatus {
     pub last_error: Option<String>,
 }
 
-fn read_row(conn: &Connection) -> Result<RunnerStatus> {
+pub(super) fn read_row(conn: &Connection) -> Result<RunnerStatus> {
     let row = conn
         .query_row(
             "SELECT pid, started_at, heartbeat_at, build, stop_requested_at, \
@@ -512,10 +519,11 @@ pub struct TickReport {
     pub error: Option<String>,
 }
 
-/// One pass: heartbeat, watch the running, gated and merging items, start the next merge,
-/// then start ready items while fewer than `[queue] max_concurrent` are running. Merges go
-/// first because a merged item unblocks its dependents, and an approved or merging one holds
-/// the ready items for the same repo and base. `pid` is this runner's claimed PID.
+/// One pass: heartbeat, watch the running, gated and merging items, give free slots to the
+/// answered runs that wait for one, start the next merge, then start ready items while fewer
+/// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
+/// its dependents, and an approved or merging one holds the ready items for the same repo and
+/// base. `pid` is this runner's claimed PID.
 pub fn tick(
     conn: &Connection,
     config: &Config,
@@ -567,6 +575,12 @@ pub fn tick(
     if stop {
         report.stop = true;
         return Ok(report);
+    }
+
+    // Before any start. An admission hold doesn't apply: the run was admitted when it started.
+    match grant_slots(conn, config) {
+        Ok(granted) => report.moved.extend(granted),
+        Err(e) => note_error(&mut report, format!("giving answered runs a slot: {e}")),
     }
 
     start_merge(conn, config, host, pid, state, &mut report)?;
@@ -688,15 +702,24 @@ fn watch_item(
     }
     match class {
         RunClass::Live { gated } => {
-            let want = if gated {
-                QueueState::Gated
-            } else {
-                QueueState::Running
-            };
-            if item.state == want {
+            // Read after `classify_run`: an answer that landed in between shows up here, so it
+            // isn't taken for a run that already continued. `gated` waits for a slot, which
+            // `grant_slots` gives; `running` has it, and the engine is about to continue.
+            if held_answer(conn, run_id)?.is_some() {
                 return Ok(false);
             }
-            set_state(conn, &item.id, want, None)?;
+            if gated {
+                return if item.state == QueueState::Gated {
+                    Ok(false)
+                } else {
+                    mark_gated(conn, &item.id, run_id)
+                };
+            }
+            if item.state == QueueState::Running {
+                return Ok(false);
+            }
+            // A gate conductor decided itself, or an answer with no runner to wait for.
+            set_state(conn, &item.id, QueueState::Running, None)?;
             Ok(true)
         }
         RunClass::Completed => {
@@ -1112,7 +1135,8 @@ fn start_merge(
             state.start_failures.remove(&item.id);
             report.moved.push(item.id.clone());
         }
-        Err(StartError::Held) => {}
+        // A merge takes no slot, so `NoSlot` doesn't happen here.
+        Err(StartError::Held | StartError::NoSlot) => {}
         Err(StartError::Failed { message, transient }) => state.park_failed_start(
             report,
             item,
@@ -1258,7 +1282,8 @@ fn start_ready(
                 state.start_failures.remove(&item.id);
                 report.moved.push(item.id.clone());
             }
-            Err(StartError::Held) => break,
+            // `NoSlot`: an answered run took the slot, or waits for the next one.
+            Err(StartError::Held | StartError::NoSlot) => break,
             // A failure that can't be fixed by waiting, or one that keeps happening, parks the
             // item so the ones behind it still start.
             Err(StartError::Failed { message, transient }) => state.park_failed_start(
@@ -1284,6 +1309,9 @@ fn start_ready(
 enum StartError {
     /// Admission refused: starts are held, the item stays `ready` (`approved`).
     Held,
+    /// An answered run took the last slot, or waits for one, since the start began (#3801).
+    /// The item stays `ready`, and this isn't a failure.
+    NoSlot,
     /// The start failed before a run existed. `transient` failures are retried a bounded
     /// number of times; the others park the item at once.
     Failed { message: String, transient: bool },
@@ -1399,7 +1427,10 @@ fn start_item(
     // A retry starts over: the old run must not be re-watched if the runner dies before the
     // new one is recorded.
     clear_run(conn, &item.id)?;
-    set_state(conn, &item.id, QueueState::Running, None)?;
+    // The worktree setup can take minutes, and an answered gate may have taken the slot.
+    if !claim_slot(conn, config, &item.id)? {
+        return Err(StartError::NoSlot);
+    }
 
     let request = LaunchRequest {
         item,
@@ -1449,7 +1480,9 @@ fn resume_item(
     if super::item_worktree(conn, config, item)?.is_none() {
         return park_run("no worktree recorded for the item; resume its run by hand");
     }
-    set_state(conn, &item.id, QueueState::Running, None)?;
+    if !claim_slot(conn, config, &item.id)? {
+        return Err(StartError::NoSlot);
+    }
     match host.resume(conn, config, run_id, step, admitted.as_ref()) {
         Ok(()) => Ok(true),
         Err(e) => park_run(&format!("resuming from step {step} failed: {e}")),

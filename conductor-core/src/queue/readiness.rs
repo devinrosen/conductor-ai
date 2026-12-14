@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use rusqlite::{named_params, Connection};
 
+use super::slots::{held_answer, WaitingForSlot};
 use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState};
 use crate::config::Config;
 use crate::db::query_collect;
@@ -200,6 +201,9 @@ pub struct StatusEntry {
     /// The merge a `ready` item is held by, if any (#3806). Derived from the items' states
     /// each time, never stored: the item's state stays `ready`.
     pub waiting_for_merge: Option<WaitingForMerge>,
+    /// The answered gate of a `gated` item whose run waits for a free slot, if any (#3801).
+    /// Read from the run each time, never stored: the item's state stays `gated`.
+    pub waiting_for_slot: Option<WaitingForSlot>,
 }
 
 struct Blocker {
@@ -322,10 +326,24 @@ fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> 
         })
 }
 
+/// The answered gate of a `gated` item whose run waits for a free slot. A failed lookup is
+/// logged and gives `None`, like [`waiting_gate`].
+fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
+    if item.state != QueueState::Gated {
+        return None;
+    }
+    let run_id = item.workflow_run_id.as_deref()?;
+    held_answer(conn, run_id).unwrap_or_else(|e| {
+        tracing::warn!(run_id, "answered gate lookup failed: {e}");
+        None
+    })
+}
+
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
 /// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
-/// `merging` item also gets the gate its run waits at, and a `ready` one the merge that holds
+/// `merging` item also gets the gate its run waits at (a `gated` one, instead, the answered
+/// gate whose run waits for a slot), and a `ready` one the merge that holds
 /// it ([`merge_ahead`]).
 pub fn refresh(
     conn: &Connection,
@@ -366,6 +384,7 @@ pub fn refresh(
         .zip(merges)
         .map(|((item, waiting_on), waiting_for_merge)| StatusEntry {
             waiting_gate: waiting_gate(conn, &item),
+            waiting_for_slot: waiting_for_slot(conn, &item),
             item,
             waiting_on,
             waiting_for_merge,

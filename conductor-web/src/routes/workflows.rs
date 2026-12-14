@@ -7,6 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
+use conductor_core::queue::{answer_gate, AfterAnswer, GateAnswer};
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{
     estimation, validate_resume_preconditions, ConductorWorkflowRun, WorkflowDef, WorkflowHistory,
@@ -797,6 +798,20 @@ fn find_waiting_gate_or_err(
     })
 }
 
+/// The response to a recorded gate answer. `message` is there only while the run waits for a
+/// queue slot (#3801).
+fn gate_answer_body(status: &str, step_id: &str, after: AfterAnswer) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "status": status,
+        "step_id": step_id,
+        "waiting_for_slot": after == AfterAnswer::WaitsForSlot,
+    });
+    if let Some(message) = after.message() {
+        body["message"] = message.into();
+    }
+    body
+}
+
 #[utoipa::path(
     post,
     path = "/api/workflows/runs/{id}/gate/approve",
@@ -805,7 +820,7 @@ fn find_waiting_gate_or_err(
     ),
     request_body(content = GateActionRequest, description = "Gate approval details"),
     responses(
-        (status = 200, description = "Gate approved"),
+        (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues"),
         (status = 404, description = "Workflow run or waiting gate not found"),
     ),
     tag = "workflows",
@@ -818,6 +833,7 @@ pub async fn approve_gate(
     Json(req): Json<GateActionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     super::ensure_loopback(peer, "gate approval")?;
+    let config = state.config.read().await.clone();
     let db = state.db.lock().await;
 
     let step = find_waiting_gate_or_err(&db, &id)?;
@@ -828,14 +844,12 @@ pub async fn approve_gate(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(conductor_core::workflow::helpers::format_gate_selection_context);
-    conductor_core::workflow::approve_gate(
-        &db,
-        &step.id,
-        &approved_by,
-        req.feedback.as_deref(),
-        req.selections.as_deref(),
+    let answer = GateAnswer::Approve {
+        feedback: req.feedback.as_deref(),
+        selections: req.selections.as_deref(),
         context_out,
-    )?;
+    };
+    let after = answer_gate(&db, &config, &step.id, &approved_by, answer)?;
 
     state
         .events
@@ -845,10 +859,7 @@ pub async fn approve_gate(
             status: "completed".to_string(),
         });
 
-    Ok(Json(serde_json::json!({
-        "status": "approved",
-        "step_id": step.id,
-    })))
+    Ok(Json(gate_answer_body("approved", &step.id, after)))
 }
 
 #[utoipa::path(
@@ -863,7 +874,7 @@ pub async fn approve_gate(
         description = "Optional rejection feedback; the body may be left out",
     ),
     responses(
-        (status = 200, description = "Gate rejected"),
+        (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection"),
         (status = 404, description = "Workflow run or waiting gate not found"),
         (status = 422, description = "Malformed request body; the gate is still waiting"),
     ),
@@ -886,12 +897,16 @@ pub async fn reject_gate(
             .map_err(|e| ApiError::UnprocessableEntity(format!("invalid request body: {e}")))?
             .unwrap_or_default()
     };
+    let config = state.config.read().await.clone();
     let db = state.db.lock().await;
 
     let step = find_waiting_gate_or_err(&db, &id)?;
 
     let rejected_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    conductor_core::workflow::reject_gate(&db, &step.id, &rejected_by, req.feedback.as_deref())?;
+    let answer = GateAnswer::Reject {
+        feedback: req.feedback.as_deref(),
+    };
+    let after = answer_gate(&db, &config, &step.id, &rejected_by, answer)?;
 
     state
         .events
@@ -901,10 +916,7 @@ pub async fn reject_gate(
             status: "failed".to_string(),
         });
 
-    Ok(Json(serde_json::json!({
-        "status": "rejected",
-        "step_id": step.id,
-    })))
+    Ok(Json(gate_answer_body("rejected", &step.id, after)))
 }
 
 #[cfg(test)]
