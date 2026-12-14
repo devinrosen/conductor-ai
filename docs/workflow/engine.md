@@ -366,9 +366,10 @@ conductor workflow gate-reject   <run-id> [--feedback "<text>"]
 conductor workflow gate-feedback <run-id> "<text>"
 ```
 
-When the run belongs to a queue item and no `[queue] max_concurrent` slot is free, the answer
-is recorded at once and the run continues when it gets a slot; that wait doesn't count towards
-`timeout` ([Gates and slots](../queue.md#gates-and-slots)).
+A person's answer to a gate in a queue item's own run, or a child of it (not its merge run), is
+recorded at once. If no `[queue] max_concurrent` slot is free and a queue runner is there to grant
+one, the run continues when it gets a slot, and that wait doesn't count towards `timeout`. Without
+a runner it continues straight away ([Gates and slots](../queue.md#gates-and-slots)).
 
 ### `always`
 
