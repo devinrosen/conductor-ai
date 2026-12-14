@@ -2737,7 +2737,8 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
     // A retry of the root would be refused too, so the dependent is told to approve it.
     let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default).unwrap_err();
     assert!(
-        err.to_string().contains("`conductor queue approve alpha#1`"),
+        err.to_string()
+            .contains("`conductor queue approve alpha#1`"),
         "{err}"
     );
     set_sign_off(&f.conn, &root.id, None).unwrap();
