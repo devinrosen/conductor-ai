@@ -4352,6 +4352,79 @@ fn workflow_gate_commands_say_when_the_run_waits_for_a_queue_slot() {
     }
 }
 
+/// `queue status` hides finished items and stays plain in a pipe; `--all`, `--color always` and
+/// `--json` behave as documented (#3838).
+#[test]
+fn queue_status_color_and_finished_items() {
+    use conductor_core::test_helpers as th;
+    const HIDDEN: &str = "1 finished item hidden (use --all to show it)";
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-status-alpha");
+    th::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "failed", None);
+    let (parked, merged) = th::seed_full_queue(&conn, "r1", "run1");
+    for (id, assignments) in [
+        (
+            &parked,
+            "state = 'parked', parked_reason = 'failed at verify: boom', parked_from = 'run'",
+        ),
+        (&merged, "state = 'merged'"),
+    ] {
+        conn.execute(
+            &format!("UPDATE queue_items SET {assignments} WHERE id = ?1"),
+            [id],
+        )
+        .unwrap();
+    }
+    let status = |args: &[&str], envs: &[(&str, &str)]| -> String {
+        let out = conductor_cmd(home.path())
+            .args(["queue", "status"])
+            .args(args)
+            .envs(envs.iter().copied())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    // The runner's heartbeat age above the table changes between calls.
+    let table = |text: &str| text[text.find("POS ").unwrap()..].to_string();
+
+    let plain = status(&[], &[]);
+    assert!(!plain.contains('\x1b'), "{plain:?}");
+    assert!(
+        plain.contains("alpha#901") && !plain.contains("alpha#902"),
+        "{plain}"
+    );
+    assert!(plain.trim_end().ends_with(HIDDEN), "{plain}");
+    for text in [
+        status(&["--color", "never"], &[]),
+        status(&[], &[("NO_COLOR", "1")]),
+        status(&[], &[("CLICOLOR_FORCE", "1")]),
+    ] {
+        assert_eq!(table(&text), table(&plain));
+    }
+
+    for colored in [
+        status(&["--color", "always"], &[]),
+        status(&["--color", "always"], &[("NO_COLOR", "1")]),
+    ] {
+        assert!(colored.contains("\x1b[31mparked   \x1b[0m"), "{colored:?}");
+    }
+
+    let all = status(&["--all"], &[]);
+    assert!(all.contains("alpha#902"), "{all}");
+    assert!(!all.contains("hidden"), "{all}");
+
+    let json = status(&["--json", "--color", "always"], &[]);
+    assert!(!json.contains('\x1b'), "{json:?}");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let items = json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|i| i["state"] == "merged"));
+}
+
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
 /// behind it (#3794).
 #[test]

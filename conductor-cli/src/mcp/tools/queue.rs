@@ -6,14 +6,18 @@ use serde_json::Value;
 
 use crate::mcp::helpers::{get_arg, get_arg_usize, get_bool_arg, get_list_arg, tool_err, tool_ok};
 
-pub(super) fn tool_queue_status(conductor: &Conductor) -> CallToolResult {
-    queue_status(conductor, &GhMergeLookup::new())
+pub(super) fn tool_queue_status(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    queue_status(conductor, get_bool_arg(args, "all"), &GhMergeLookup::new())
 }
 
 /// Refresh readiness through `lookup` and return the status JSON `conductor queue status
-/// --json` prints.
-fn queue_status(conductor: &Conductor, lookup: &dyn MergeLookup) -> CallToolResult {
-    let entries = match queue::refresh(&conductor.conn, &conductor.config, lookup) {
+/// --json` prints, without the finished items unless `all`, plus `finished_hidden`, how many
+/// were left out.
+fn queue_status(conductor: &Conductor, all: bool, lookup: &dyn MergeLookup) -> CallToolResult {
+    let mut entries = match queue::refresh(&conductor.conn, &conductor.config, lookup) {
         Ok(entries) => entries,
         Err(e) => return tool_err(e),
     };
@@ -21,7 +25,11 @@ fn queue_status(conductor: &Conductor, lookup: &dyn MergeLookup) -> CallToolResu
         Ok(r) => r,
         Err(e) => return tool_err(e),
     };
-    match serde_json::to_string_pretty(&queue::status_json(&entries, &runner)) {
+    let total = entries.len();
+    entries.retain(|e| all || !e.item.state.is_finished());
+    let mut json = queue::status_json(&entries, &runner);
+    json["finished_hidden"] = (total - entries.len()).into();
+    match serde_json::to_string_pretty(&json) {
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
     }
@@ -213,6 +221,10 @@ mod tests {
         r.content[0].as_text().unwrap().text.clone()
     }
 
+    fn status_json(c: &Conductor, all: bool) -> Value {
+        serde_json::from_str(&text(&queue_status(c, all, &NothingMerged))).unwrap()
+    }
+
     fn seeded() -> (tempfile::NamedTempFile, Conductor) {
         let (file, c) = make_test_conductor();
         insert_test_repo(&c.conn, "r1", "alpha", "/tmp/mcp-queue-alpha");
@@ -285,7 +297,7 @@ mod tests {
         let report: Value = serde_json::from_str(&text(&again)).unwrap();
         assert_eq!(report["skipped"][0]["reason"], "already queued");
 
-        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status = status_json(&c, false);
         assert_eq!(status["items"].as_array().unwrap().len(), 2);
         assert_eq!(status["items"][0]["state"], "ready");
 
@@ -293,9 +305,40 @@ mod tests {
         assert_eq!(bad.is_error, Some(true));
         let removed = tool_queue_remove(&c, &args(json!({"tickets": ["alpha#1"]})));
         assert!(text(&removed).contains("alpha#1"));
-        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status = status_json(&c, false);
         assert_eq!(status["items"].as_array().unwrap().len(), 1);
         assert!(tool_queue_remove(&c, &args(json!({}))).is_error == Some(true));
+    }
+
+    #[test]
+    fn status_leaves_out_and_counts_finished_items_unless_all() {
+        let (_f, c) = seeded();
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets("r1", &[make_ticket("3", "three")])
+            .unwrap();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2,3"})),
+            &NothingMerged,
+        );
+        for (label, state) in [("alpha#1", "merged"), ("alpha#2", "cancelled")] {
+            let item = queue::resolve_item(&c.conn, label).unwrap();
+            c.conn
+                .execute(
+                    "UPDATE queue_items SET state = ?2 WHERE id = ?1",
+                    [item.id.as_str(), state],
+                )
+                .unwrap();
+        }
+
+        let status = status_json(&c, false);
+        assert_eq!(status["items"].as_array().unwrap().len(), 1);
+        assert_eq!(status["items"][0]["ticket"], "3");
+        assert_eq!(status["finished_hidden"], 2);
+
+        let status = status_json(&c, true);
+        assert_eq!(status["items"].as_array().unwrap().len(), 3);
+        assert_eq!(status["finished_hidden"], 0);
     }
 
     #[test]
@@ -321,8 +364,9 @@ mod tests {
     #[test]
     fn status_of_an_empty_queue_is_an_empty_list() {
         let (_f, c) = make_test_conductor();
-        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status = status_json(&c, false);
         assert_eq!(status["items"].as_array().unwrap().len(), 0);
+        assert_eq!(status["finished_hidden"], 0);
         assert_eq!(status["runner"]["running"], false);
     }
 
@@ -342,7 +386,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status = status_json(&c, false);
         assert_eq!(status["runner"]["running"], true);
         assert_eq!(status["runner"]["pid"], std::process::id());
 
@@ -351,7 +395,7 @@ mod tests {
             stopped.contains(&std::process::id().to_string()),
             "{stopped}"
         );
-        let status: Value = serde_json::from_str(&text(&queue_status(&c, &NothingMerged))).unwrap();
+        let status = status_json(&c, false);
         assert!(status["runner"]["stop_requested_at"].is_string());
     }
 

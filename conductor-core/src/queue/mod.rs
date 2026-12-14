@@ -122,6 +122,12 @@ impl QueueState {
     pub fn is_left_to_run(self) -> bool {
         self.is_active() || matches!(self, QueueState::Pending | QueueState::Ready)
     }
+
+    /// Done with, and nobody has to act: `queue status` and `conductor_queue_status` hide these
+    /// items by default. A parked or failed item isn't finished, because it needs a person.
+    pub fn is_finished(self) -> bool {
+        matches!(self, QueueState::Merged | QueueState::Cancelled)
+    }
 }
 
 impl fmt::Display for QueueState {
@@ -1114,7 +1120,8 @@ fn waiting_gate_json(g: &WaitGateSummary) -> Value {
     })
 }
 
-/// The JSON shared by `conductor queue status --json` and `conductor_queue_status`.
+/// The JSON shared by `conductor queue status --json` and `conductor_queue_status`. It has every
+/// entry given: the MCP tool leaves the finished ones out before calling this.
 pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Value {
     let items: Vec<Value> = entries
         .iter()

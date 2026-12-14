@@ -493,6 +493,16 @@ fn queue_state_round_trips_through_strings() {
 }
 
 #[test]
+fn only_merged_and_cancelled_items_are_finished() {
+    let finished: Vec<_> = QueueState::ALL
+        .into_iter()
+        .filter(|s| s.is_finished())
+        .collect();
+    assert_eq!(finished, [QueueState::Merged, QueueState::Cancelled]);
+    assert!(finished.iter().all(|s| !s.is_left_to_run()));
+}
+
+#[test]
 fn add_resolved_reports_a_failed_merged_pr_lookup_and_still_queues() {
     let f = Fixture::new();
     let a = f.ticket("alpha", "1");
