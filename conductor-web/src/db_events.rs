@@ -494,8 +494,10 @@ mod tests {
         assert!(changed(), "an item's state");
         assert!(!changed());
 
-        run("INSERT OR REPLACE INTO queue_runner (id, admission_hold_until, admission_message) \
-             VALUES (1, '2026-12-13T12:00:00Z', 'the window is full')");
+        run(
+            "INSERT OR REPLACE INTO queue_runner (id, admission_hold_until, admission_message) \
+             VALUES (1, '2026-12-13T12:00:00Z', 'the window is full')",
+        );
         assert!(changed(), "a hold set");
         run("UPDATE queue_runner SET admission_hold_until = NULL, admission_message = NULL");
         assert!(changed(), "a hold cleared");
