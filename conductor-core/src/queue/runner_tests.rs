@@ -324,7 +324,7 @@ struct Fixture {
     conn: Connection,
     config: Config,
     /// Holds alpha's checkout, with a `verify-and-merge` that has the `sign_off` input.
-    _alpha_dir: tempfile::TempDir,
+    alpha_dir: tempfile::TempDir,
     host: FakeHost,
     state: RefCell<RunnerState>,
 }
@@ -355,7 +355,7 @@ impl Fixture {
         let f = Fixture {
             conn,
             config,
-            _alpha_dir: alpha_dir,
+            alpha_dir,
             host: FakeHost::new(),
             state: RefCell::default(),
         };
@@ -1711,11 +1711,94 @@ fn a_comment_review_parks_for_sign_off_and_approve_merges_it() {
         launches[1].1.get("sign_off").map(String::as_str),
         Some("true")
     );
+    assert_eq!(launches[1].1.get("ask_sign_off"), None);
 
     let run = item.merge_run_id.unwrap();
     f.set_run_status(&run, "completed");
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Merged);
+}
+
+/// The value an input had in the `n`th merge launch (from 0).
+fn merge_input(f: &Fixture, n: usize, name: &str) -> Option<String> {
+    f.host.merge_launches.borrow()[n].1.get(name).cloned()
+}
+
+#[test]
+fn a_merge_asks_for_the_sign_off_at_its_gate_when_the_workflow_can() {
+    let f = Fixture::new(1);
+    crate::test_helpers::write_merge_def_that_asks(f.alpha_dir.path());
+    let run = f.to_merging(1);
+    assert_eq!(merge_input(&f, 0, "ask_sign_off").as_deref(), Some("true"));
+    assert_eq!(merge_input(&f, 0, "sign_off"), None);
+
+    // The gate doesn't park it, and an approval needs no further step.
+    f.gate(&run, true);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert!(f.host.parked.borrow().is_empty());
+    f.gate(&run, false);
+    f.set_run_status(&run, "completed");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+}
+
+#[test]
+fn a_rejected_sign_off_fails_the_item_and_a_retry_asks_again() {
+    let f = Fixture::new(1);
+    crate::test_helpers::write_merge_def_that_asks(f.alpha_dir.path());
+    let run = f.to_merging(1);
+    f.stop_run(
+        &run,
+        "record-rejection",
+        "not merged: rejected at human_review: drop the new reviewer",
+    );
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert_eq!(item.sign_off, None);
+    assert!(item
+        .parked_reason
+        .unwrap()
+        .contains("rejected at human_review: drop the new reviewer"));
+
+    retry_item(&f.conn, "alpha#1", None).unwrap();
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(merge_input(&f, 1, "ask_sign_off").as_deref(), Some("true"));
+}
+
+#[test]
+fn a_merge_never_passes_ask_sign_off_to_a_workflow_without_it() {
+    let f = Fixture::new(1);
+    f.to_merging(1);
+    assert_eq!(merge_input(&f, 0, "ask_sign_off"), None);
+
+    // Nor when the definition can't be read: the merge is still launched.
+    let f = Fixture::new(1);
+    std::fs::remove_dir_all(f.alpha_dir.path().join(".conductor")).unwrap();
+    f.to_merging(1);
+    assert_eq!(merge_input(&f, 0, "ask_sign_off"), None);
+}
+
+/// Scripts older than the workflow still refuse: `queue approve` then works as before, and its
+/// merge may ask too, for what the sign-off doesn't cover.
+#[test]
+fn approving_an_item_whose_workflow_asks_passes_both_inputs() {
+    let f = Fixture::new(1);
+    crate::test_helpers::write_merge_def_that_asks(f.alpha_dir.path());
+    let run = f.to_merging(1);
+    f.stop_run(
+        &run,
+        "check-pr-ready",
+        "not merged: review pipeline changed; a person must approve, or re-run with confirm=true",
+    );
+    f.tick();
+    assert_eq!(f.item(1).sign_off, Some(SignOff::Needed));
+    approve_item(&f.conn, &f.config, "alpha#1").unwrap();
+    f.tick();
+    assert_eq!(merge_input(&f, 1, "sign_off").as_deref(), Some("true"));
+    assert_eq!(merge_input(&f, 1, "ask_sign_off").as_deref(), Some("true"));
 }
 
 #[test]

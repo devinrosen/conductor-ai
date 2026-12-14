@@ -20,9 +20,16 @@
 #   Does the merge commit hold exactly what git makes of its two parents? False when someone
 #   resolved a conflict or edited a file in it, and also when git can't tell (before 2.38, or
 #   more than two parents): then it counts as edited, which is the careful answer.
+#
+# hand_changed_files COMMIT
+#   Sets HAND_CHANGED_FILES to the files a merge commit holds someone's own changes to, one per
+#   line: every file git couldn't merge by itself, also when one side was taken whole, and every
+#   file that differs from git's own merge. Empty for a clean merge. Returns 1 when git can't
+#   tell (before 2.38, or not two parents); BASE_MERGE_ERROR says why.
 
 BASE_MERGES=""
 BASE_MERGE_ERROR=""
+HAND_CHANGED_FILES=""
 
 is_ancestor() {
   local out rc=0
@@ -66,4 +73,37 @@ is_clean_base_merge() {
   # Exits 1 on a conflict and 129 when git doesn't know --write-tree.
   tree=$(git merge-tree --write-tree "${parents[1]}" "${parents[2]}" 2>/dev/null) || return 1
   [ "${tree}" = "$(git rev-parse "$1^{tree}")" ]
+}
+
+# File names are read NUL-terminated, so git doesn't quote unusual ones; a newline in a name
+# becomes "?".
+hand_changed_files() {
+  local parents out tree conflicted changed rc=0
+  HAND_CHANGED_FILES=""
+  BASE_MERGE_ERROR=""
+  parents=$(git rev-list --parents -n 1 "$1" 2>&1) || { BASE_MERGE_ERROR="${parents}"; return 1; }
+  read -r -a parents <<<"${parents}"
+  if [ "${#parents[@]}" -ne 3 ]; then
+    BASE_MERGE_ERROR="${1:0:7} is not a merge of two commits"
+    return 1
+  fi
+  # Prints the tree, then the conflicted files. Exits 1 on a conflict and higher on an error.
+  out=$(set -o pipefail
+    git merge-tree --write-tree -z --name-only --no-messages "${parents[1]}" "${parents[2]}" 2>/dev/null \
+      | tr '\n\0' '?\n') || rc=$?
+  tree="${out%%$'\n'*}"
+  if [ "${rc}" -gt 1 ] || ! [[ "${tree}" =~ ^[0-9a-f]{40,64}$ ]]; then
+    BASE_MERGE_ERROR="git merge-tree exited ${rc} (this needs git 2.38 or later)"
+    return 1
+  fi
+  conflicted=""
+  [ "${out}" = "${tree}" ] || conflicted="${out#*$'\n'}"
+  rc=0
+  changed=$(set -o pipefail
+    git diff-tree -r -z --no-renames --name-only "${tree}" "$1^{tree}" 2>/dev/null | tr '\n\0' '?\n') || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    BASE_MERGE_ERROR="git diff-tree exited ${rc}"
+    return 1
+  fi
+  HAND_CHANGED_FILES=$(printf '%s\n%s\n' "${conflicted}" "${changed}" | awk 'NF' | sort -u)
 }

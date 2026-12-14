@@ -698,11 +698,29 @@ pub fn item_pr_url(conn: &Connection, config: &Config, item: &QueueItem) -> Resu
         .map(|(owner, name)| format!("https://github.com/{owner}/{name}/pull/{n}")))
 }
 
+/// The `verify-and-merge` definition the queue runs for `item`: its worktree's, or the main
+/// checkout's when the item has no worktree.
+fn merge_def(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+) -> Result<runkon_flow::dsl::WorkflowDef> {
+    let repo = find_repo(conn, config, &item.repo_slug)?;
+    let worktree_path = match item_worktree(conn, config, item)? {
+        Some(wt) => wt.path,
+        None => repo.local_path.clone(),
+    };
+    crate::workflow::load_def_by_name(&worktree_path, &repo.local_path, runner::MERGE_WORKFLOW)
+}
+
 /// Record a person's sign-off on a parked item: the item goes back to `approved`, and the
 /// runner reruns `verify-and-merge` with the sign-off. Refused unless the item is parked
 /// waiting for sign-off, and when the item's `verify-and-merge` has no `sign_off` input (a
 /// copy older than template 1.5.0): the rerun would fail on the unknown input. The one path
 /// `queue approve` and `conductor_queue_approve` share.
+///
+/// Only for a `verify-and-merge` older than the `ask_sign_off` input (#3846); a newer one asks at
+/// its own gate. `docs/queue.md` says when this can be removed.
 pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
     let item = resolve_item(conn, spec)?;
     if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
@@ -717,22 +735,13 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
             item.label()
         )));
     }
-    let repo = find_repo(conn, config, &item.repo_slug)?;
-    let worktree_path = match item_worktree(conn, config, &item)? {
-        Some(wt) => wt.path,
-        None => repo.local_path.clone(),
-    };
-    let def = crate::workflow::load_def_by_name(
-        &worktree_path,
-        &repo.local_path,
-        runner::MERGE_WORKFLOW,
-    )?;
+    let def = merge_def(conn, config, &item)?;
     if !def.inputs.iter().any(|i| i.name == "sign_off") {
         return Err(ConductorError::InvalidInput(format!(
             "{}'s {} workflow has no `sign_off` input, so the queue can't pass the sign-off to \
              it: update it from the template (v1.5.0 or later), or approve the PR on GitHub and \
              run it by hand with confirm=true",
-            repo.slug,
+            item.repo_slug,
             runner::MERGE_WORKFLOW
         )));
     }

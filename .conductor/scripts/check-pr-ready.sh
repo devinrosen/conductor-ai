@@ -4,7 +4,11 @@
 # and merged. The reason becomes the step error.
 # Env vars: CONFIRM (the workflow's confirm input; must be true or false), SIGNED_OFF (the
 # sign_off input, "true" when the milestone queue reruns the merge after `queue approve`,
-# #3496; must be true or false), WORKFLOW_RUN_ID (this run, whose repo is searched for an
+# #3496; must be true or false), ASK_SIGN_OFF (the ask_sign_off input, "true" when the milestone
+# queue runs the merge: a withheld review passes here and is asked about at the human_review
+# gate, #3846), AFTER_GATE ("true" only on recheck-after-conflicts: no gate follows any more),
+# SIGNED_OFF_SHA (record-gate-answer's signed_off_sha: the head a person signed off at that gate,
+# empty when they weren't asked), WORKFLOW_RUN_ID (this run, whose repo is searched for an
 # acceptance, below; without it there is none), DRY_RUN, TICKET_SOURCE_ID (fallback
 # for the linked issue), RECIPE_PATH (default .conductor/verify-recipe.md),
 # AUTO_REREVIEW (must be true or false; "true" turns on the base-merge and new-commit paths below),
@@ -30,7 +34,7 @@
 # in which case the base merge below brings it in (a dry run refuses, #3780); the local
 # HEAD is the PR head; the latest trusted,
 # non-dismissed conductor review is on the head and All Clear (a withheld approval
-# needs a person's APPROVE, confirm, or sign_off); required checks pass; no conflicts; the
+# needs a person's APPROVE, confirm, sign_off, or ask_sign_off); required checks pass; no conflicts; the
 # branch contains its base (otherwise the base is merged in and pushed; the new head is
 # unreviewed, so with AUTO_REREVIEW=true it emits base_merged and the workflow re-reviews
 # and waits for CI, and otherwise the run stops).
@@ -52,6 +56,19 @@
 # re-review, with the "a person must approve" wording, unless confirm=true or a person
 # approved on GitHub. A base merge (step 7) takes priority over needs_rereview.
 #
+# A withheld review in a queued merge (#3846): with ASK_SIGN_OFF=true it doesn't refuse, and
+# neither do new commits that touch review-pipeline files, because merge-gate.sh asks a person
+# about all of them before the merge. Without a GitHub approval or a sign_off, this script's own
+# diff decides that too: a PR that changes review-pipeline files is review_withheld even when its
+# review has no notice, since the changed pipeline wrote that review. A sign_off from
+# `queue approve` given before such commits still refuses; the next run asks at the gate. After the gate (AFTER_GATE=true) the answer
+# covers SIGNED_OFF_SHA and merges of the base on top of it, unless a review-pipeline file was
+# changed by hand in one of them. These refusals must not contain "a person must approve": the
+# queue reads that as a request for `queue approve`.
+# ASK_SIGN_OFF and AFTER_GATE count as false when unset: a base merge can bring in this script
+# while the run still has an older workflow definition. Set to anything but true or false, they
+# fail the run.
+#
 # Accepted findings (#3853): a review that isn't All Clear passes when a person approved
 # iterate-pr's review stop for that review's commit. The proof is the gate's row in conductor's
 # database, read by `conductor pipeline review-acceptance`; text in a review, a comment or an
@@ -71,7 +88,11 @@
 # pending then refuses. A base merge takes priority over checks_pending: it replaces the head.
 #
 # On success emits pr_ready (or base_merged, needs_rereview or checks_pending) plus pr_number,
-# pr_title, base_branch, head_sha, base_deferred ("true" or "false"), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
+# pr_title, pr_url, base_branch, head_sha, base_deferred ("true" or "false"), review_withheld
+# ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
+# ask_sign_off, a PR that changes review-pipeline files), withheld_files
+# (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
+# check for them), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves) and required_checks (comma-separated names seen before a merge).
 set -euo pipefail
 
@@ -208,11 +229,40 @@ find_acceptance() {
 # checks_pending result (see the header).
 emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
-    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
-    {markers: [$marker], context: $ctx,
+    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
+    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
+    {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
      pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
+
+# sign_off_covers_head: after the gate, does the answer given for SIGNED_OFF_SHA cover PR_HEAD?
+# Returns only when it does.
+sign_off_covers_head() {
+  local rc=0 c files again="run verify-and-merge again to be asked"
+  [ -n "${SIGNED_OFF_SHA}" ] \
+    || refuse "head ${PR_HEAD:0:7} needs a sign-off for the review pipeline, and nobody was asked to sign that off before the merge; ${again}"
+  [ "${SIGNED_OFF_SHA}" != "${PR_HEAD}" ] || return 0
+  files=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
+    || fail "could not fetch origin/${BASE_BRANCH} to check the head against the sign-off: ${files}"
+  base_merges_since "${SIGNED_OFF_SHA}" "${PR_HEAD}" "${BASE_BRANCH}" || rc=$?
+  case "${rc}" in
+    0) ;;
+    1 | 2) refuse "the sign-off was given for ${SIGNED_OFF_SHA:0:7}, and head ${PR_HEAD:0:7} has more than merges of ${BASE_BRANCH} since then; ${again}" ;;
+    *) fail "could not list commits ${SIGNED_OFF_SHA:0:7}..${PR_HEAD:0:7}: ${BASE_MERGE_ERROR}" ;;
+  esac
+  for c in ${BASE_MERGES}; do
+    hand_changed_files "${c}" \
+      || refuse "could not tell which files were changed by hand in the merge ${c:0:7} (${BASE_MERGE_ERROR}), so the sign-off for ${SIGNED_OFF_SHA:0:7} may not cover it; ${again}"
+    files=$(printf '%s\n' "${HAND_CHANGED_FILES}" | review_pipeline_files | awk 'NR <= 5' | paste -sd, - | sed 's/,/, /g')
+    [ -z "${files}" ] \
+      || refuse "the merge of ${BASE_BRANCH} (${c:0:7}) changed review-pipeline files by hand (${files}), which the sign-off for ${SIGNED_OFF_SHA:0:7} doesn't cover; ${again}"
+  done
+}
+PR_URL=""
+REVIEW_WITHHELD=false
+WITHHELD_FILES="[]"
+PIPELINE_UNCHECKED=""
 BASE_DEFERRED=false
 STALE_BASE_MERGE=""
 STALE_REREVIEW=""
@@ -230,6 +280,15 @@ case "${CONFIRM}" in true | false) ;; *) fail "CONFIRM must be true or false, go
 case "${AUTO_REREVIEW}" in true | false) ;; *) fail "AUTO_REREVIEW must be true or false, got '${AUTO_REREVIEW}' (the workflow's auto_rereview input has no value)" ;; esac
 case "${WAIT_FOR_CHECKS}" in true | false) ;; *) fail "WAIT_FOR_CHECKS must be true or false, got '${WAIT_FOR_CHECKS}' (the workflow's wait_for_checks input has no value)" ;; esac
 case "${SIGNED_OFF}" in true | false) ;; *) fail "SIGNED_OFF must be true or false, got '${SIGNED_OFF}' (the workflow's sign_off input has no value)" ;; esac
+# Only unset counts as false, for a run whose workflow definition is older than these (header).
+ASK_SIGN_OFF="${ASK_SIGN_OFF-false}"
+AFTER_GATE="${AFTER_GATE-false}"
+case "${ASK_SIGN_OFF}" in true | false) ;; *) fail "ASK_SIGN_OFF must be true or false, got '${ASK_SIGN_OFF}' (the workflow's ask_sign_off input has no value)" ;; esac
+case "${AFTER_GATE}" in true | false) ;; *) fail "AFTER_GATE must be true or false, got '${AFTER_GATE}'" ;; esac
+# Empty or an unresolved placeholder when no gate ran.
+SIGNED_OFF_SHA="${SIGNED_OFF_SHA:-}"
+[[ "${SIGNED_OFF_SHA}" == *"{{"* ]] && SIGNED_OFF_SHA=""
+[[ "${SIGNED_OFF_SHA}" =~ ^([0-9a-f]{40})?$ ]] || fail "SIGNED_OFF_SHA is not a commit: '${SIGNED_OFF_SHA}'"
 DEFER_BASE="${DEFER_BASE:-false}"
 case "${DEFER_BASE}" in true | false) ;; *) fail "DEFER_BASE must be true or false, got '${DEFER_BASE}'" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
@@ -257,7 +316,7 @@ LIST=$(gh_retry gh pr list --head "${BRANCH}" --state open --json number -q '.[0
 PR_NUMBER="${LIST}"
 
 PR=$(gh_retry gh pr view "${PR_NUMBER}" \
-  --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,mergeable,reviewDecision) \
+  --json number,title,body,isDraft,state,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,url) \
   || fail "could not read PR #${PR_NUMBER}"
 pr() { printf '%s' "${PR}" | jq -r "$1"; }
 
@@ -267,6 +326,7 @@ BASE_BRANCH=$(pr '.baseRefName')
 HEAD_BRANCH=$(pr '.headRefName')
 PR_HEAD=$(pr '.headRefOid')
 PR_TITLE=$(pr '.title')
+PR_URL=$(pr '.url // ""')
 
 # 2. release/* -> default branch is a manual rebase-merge.
 DEFAULT_BRANCH=$(gh_retry gh repo view --json defaultBranchRef -q .defaultBranchRef.name) \
@@ -381,16 +441,26 @@ fi
 # submit-review posts an All Clear as a COMMENT, not an APPROVE, when the PR changes
 # the review pipeline: a person must approve it. sign_off (the queue's `queue approve`,
 # #3496) is that person's say-so without the pre-merge gate confirm opens. The queue runner
-# parks an item on this refusal's "a person must approve" wording.
+# parks an item on this refusal's "a person must approve" wording. With ask_sign_off the
+# question is asked at the human_review gate instead (#3846).
 if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review pipeline") or contains("Couldn'"'"'t check whether this PR changes the review pipeline")' >/dev/null; then
-  if [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}" && ! is_true "${SIGNED_OFF}"; then
-    refuse "review pipeline changed; a person must approve, or re-run with confirm=true"
+  if [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${SIGNED_OFF}"; then
+    if ! is_true "${CONFIRM}" && ! is_true "${ASK_SIGN_OFF}"; then
+      refuse "review pipeline changed; a person must approve, or re-run with confirm=true"
+    fi
+    REVIEW_WITHHELD=true
+    # Without the notice that names the changed files (lib-review-notice.sh), the review
+    # couldn't check for them.
+    if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review pipeline that reviewed it") | not' >/dev/null; then
+      PIPELINE_UNCHECKED=1
+    fi
   fi
 fi
 
 # New commits after the review: a sign_off was given for the PR as reviewed, so it
 # doesn't cover new commits that change the review pipeline (#3610). Refuse before
-# spending a re-review the recheck would refuse anyway.
+# spending a re-review the recheck would refuse anyway. With ask_sign_off the gate asks about
+# them, but not when a sign_off came along: the recheck would take it for the new commits too.
 if [ -n "${STALE_REREVIEW}" ]; then
   # Only the PR's own commits: a two-dot diff would also list files a merge of the base
   # brought in, which submit-review's three-dot diff leaves out.
@@ -399,7 +469,11 @@ if [ -n "${STALE_REREVIEW}" ]; then
     || fail "could not list the files changed since the last review (${REVIEW_COMMIT:0:7}..${PR_HEAD:0:7}): $(printf '%s' "${RANGE_FILES}" | tr '\n' ' ' | head -c 300)"
   PIPELINE_CHANGED=$(printf '%s\n' "${RANGE_FILES}" | review_pipeline_files | head -5 | paste -sd, - | sed 's/,/, /g')
   if [ -n "${PIPELINE_CHANGED}" ] && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${CONFIRM}"; then
-    refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
+    if ! is_true "${ASK_SIGN_OFF}"; then
+      refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}); a person must approve, or re-run with confirm=true"
+    elif is_true "${SIGNED_OFF}"; then
+      refuse "review pipeline changed in commits after the last review (${PIPELINE_CHANGED}), which the sign-off doesn't cover; run verify-and-merge again to be asked"
+    fi
   fi
 fi
 
@@ -457,6 +531,22 @@ fi
 
 # 7. The branch must contain its base.
 git fetch --quiet origin "${BASE_BRANCH}" || fail "could not fetch origin/${BASE_BRANCH}"
+# What the gate shows for a withheld review: the whole PR's review-pipeline files, as
+# lib-review-notice.sh lists them. NUL-terminated, so git doesn't quote unusual names.
+# With ask_sign_off the files also decide: a re-review written by the changed pipeline may carry
+# no notice, and that must not skip the question.
+if { is_true "${REVIEW_WITHHELD}" || is_true "${ASK_SIGN_OFF}"; } \
+  && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${SIGNED_OFF}"; then
+  PR_FILES=$(git diff -z --no-renames --name-only "origin/${BASE_BRANCH}...HEAD" | tr '\n\0' '?\n') \
+    || fail "could not list the files PR #${PR_NUMBER} changes"
+  PR_PIPELINE_FILES=$(printf '%s\n' "${PR_FILES}" | review_pipeline_files | jq -Rnc '[inputs | select(. != "")]') \
+    || fail "could not list the review-pipeline files PR #${PR_NUMBER} changes"
+  [ "${PR_PIPELINE_FILES}" = "[]" ] || REVIEW_WITHHELD=true
+  [ -n "${PIPELINE_UNCHECKED}" ] || WITHHELD_FILES="${PR_PIPELINE_FILES}"
+fi
+if is_true "${REVIEW_WITHHELD}" && is_true "${AFTER_GATE}"; then
+  sign_off_covers_head
+fi
 if git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
   BASE_DEFERRED=false # gh's mergeable can lag behind a push
 elif is_true "${DEFER_BASE}"; then
@@ -516,8 +606,9 @@ fi
 
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" \
-  --arg deferred "${BASE_DEFERRED}" '
+  --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
   {markers: ["pr_ready"], rereview_since: "", base_deferred: $deferred,
+   pr_url: $url, review_withheld: $withheld, withheld_files: $files,
    context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

@@ -36,9 +36,14 @@
 //! outside `max_concurrent`. A merge that waits for a person at a gate lets others pass, and
 //! continues after the answer when no other one runs ([`super::lane`], #3855). A completed merge run makes the item `merged`, which the same
 //! tick's readiness pass turns into `ready` dependents. A failed run parks the item with
-//! the run's one-line refusal and a `queue.item_parked` notification; a refusal that says a
-//! person must approve (the review was posted as a COMMENT) parks it for sign-off, which
-//! [`super::approve_item`] records and the next merge launch passes on as `sign_off=true`.
+//! the run's one-line refusal and a `queue.item_parked` notification.
+//!
+//! A PR that changes the review pipeline has its review posted as a COMMENT, and a person must
+//! sign it off. `verify-and-merge` asks that at its own gate when the runner passes
+//! `ask_sign_off=true`, which it does when the workflow declares the input (#3846). An older
+//! `verify-and-merge` refuses instead, saying a person must approve: that parks the item for
+//! sign-off, which [`super::approve_item`] records and the next merge launch passes on as
+//! `sign_off=true`.
 //!
 //! The runner's identity is the single `queue_runner` row: its PID and heartbeat (one runner
 //! at a time, [`claim`]), a stop request (`conductor queue stop`), the admission hold that a
@@ -104,8 +109,12 @@ pub const MERGE_WORKFLOW: &str = "verify-and-merge";
 /// The phrase `check-pr-ready.sh` puts in its refusal of a COMMENT review ("review pipeline
 /// changed; a person must approve ..."). A merge run that fails with it parks the item for
 /// sign-off instead of as a plain refusal; `test-verify-and-merge.sh` asserts the script
-/// still says it.
+/// still says it. The queue only meets it in a repo whose `verify-and-merge`, or its scripts,
+/// are too old for the `ask_sign_off` input (a pipeline base before 0.31.0).
 pub const SIGN_OFF_REFUSAL: &str = "a person must approve";
+/// The input that makes `verify-and-merge` ask for the sign-off at its gate (#3846). An unknown
+/// input fails a launch, so it is passed only to a definition that declares it.
+pub(super) const ASK_SIGN_OFF_INPUT: &str = "ask_sign_off";
 
 /// How `verify-and-merge`'s refusal starts when a person rejected its gate
 /// (`record-gate-answer.sh`, #3778). The person's note follows, and may contain
@@ -1408,6 +1417,18 @@ fn merge_item(
     let mut inputs = HashMap::new();
     if item.sign_off == Some(SignOff::Given) {
         inputs.insert("sign_off".to_string(), "true".to_string());
+    }
+    match super::merge_def(conn, config, item) {
+        Ok(def) if def.inputs.iter().any(|i| i.name == ASK_SIGN_OFF_INPUT) => {
+            inputs.insert(ASK_SIGN_OFF_INPUT.to_string(), "true".to_string());
+        }
+        Ok(_) => {}
+        // The launch reports a definition it can't load. Without the input, a withheld review is
+        // only refused as before.
+        Err(e) => tracing::warn!(
+            "{label}: couldn't load {MERGE_WORKFLOW} to see whether it has the \
+             {ASK_SIGN_OFF_INPUT} input: {e}"
+        ),
     }
     let request = LaunchRequest {
         item,

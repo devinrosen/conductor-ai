@@ -6,6 +6,8 @@
 #   DECISION             approved or rejected
 #   NOTE                 the gate's feedback ({{human_review.feedback}}); empty without one
 #   PR_NUMBER, HEAD_SHA  from check-pr-ready
+#   ASKED_SIGN_OFF       merge-gate's asked_sign_off: "true" when the gate asked about a withheld
+#                        review (#3846). Unset (an older workflow definition) is false
 #   WORKFLOW_RUN_ID      names the run in the comment's hidden marker
 #   TRUSTED_REVIEW_BOTS  bot logins whose earlier comment counts as already posted
 #   DRY_RUN              "true" prints the comment instead of posting it
@@ -13,6 +15,9 @@
 # approved: the comment must be posted before the merge, so a failed post fails the run, and a
 # resume tries again. rejected: the run always ends as a refusal whose reason is the note (the
 # milestone queue parks the item with it), so a failed post is only a warning on stderr.
+# An approval emits signed_off_sha: HEAD_SHA when the gate asked about a withheld review, and
+# empty otherwise, since a person who only checked a criterion didn't sign off the pipeline change.
+# check-pr-ready.sh and squash-merge.sh need it to let such a PR through.
 # A resume re-runs an unfinished step, so the comment carries a marker with the run, the
 # decision and the note's checksum, and a trusted comment with the same marker isn't repeated.
 set -euo pipefail
@@ -37,6 +42,14 @@ case "${DECISION}" in
   *) fail "DECISION must be approved or rejected, got \"${DECISION}\"; nothing was merged" ;;
 esac
 
+# A rejection doesn't depend on it, and must end as a refusal with the note.
+ASKED_SIGN_OFF="${ASKED_SIGN_OFF-false}"
+case "${ASKED_SIGN_OFF}" in
+  true|false) ;;
+  *) [ "${DECISION}" = "rejected" ] \
+       || fail "ASKED_SIGN_OFF must be true or false, got \"${ASKED_SIGN_OFF}\"; nothing was merged" ;;
+esac
+
 NOTE="${NOTE:-}"
 # The engine leaves the placeholder literal when the gate never ran.
 [ "${NOTE}" = '{{human_review.feedback}}' ] && NOTE=""
@@ -55,12 +68,14 @@ post_answer() {
   [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] || { POST_ERROR="no valid workflow run ID"; return 1; }
 
   marker="<!-- conductor-gate-answer run=${WORKFLOW_RUN_ID} decision=${DECISION} note=$(printf '%s' "${NOTE}" | cksum | cut -d' ' -f1) -->"
-  jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" '
+  jq -nr --arg marker "${marker}" --arg decision "${DECISION}" --arg sha "${HEAD_SHA}" --arg note "${NOTE}" \
+    --arg asked "${ASKED_SIGN_OFF}" '
     $marker,
     "## verify-and-merge — \(if $decision == "approved" then "Approved" else "Rejected" end) at the gate",
     "",
     (if $decision == "approved"
-     then "A person approved the merge of `\($sha[0:7])`."
+     then "A person approved the merge of `\($sha[0:7])`"
+       + (if $asked == "true" then ", including its changes to the review pipeline." else "." end)
      else "A person rejected the merge of `\($sha[0:7])`. The PR stays open." end),
     "",
     (if $note == "" then "No note was given."
@@ -102,7 +117,13 @@ if [ "${DECISION}" = "rejected" ]; then
     $note | gsub("\\s+"; " ") | gsub("^ | $"; "") | if length > 1000 then .[0:1000] + "…" else . end')"
 fi
 
+SIGNED_OFF_SHA=""
+if [ "${ASKED_SIGN_OFF}" = "true" ]; then
+  [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA to record the sign-off for; nothing was merged"
+  SIGNED_OFF_SHA="${HEAD_SHA}"
+fi
+
 post_answer || fail "${POST_ERROR}; nothing was merged, resume the run to try again"
 
-jq -n --arg n "${PR_NUMBER}" '{markers: ["answer_recorded"], context: "A person approved the merge; the answer is recorded on PR #\($n)."}' \
+jq -n --arg n "${PR_NUMBER}" --arg signed "${SIGNED_OFF_SHA}" '{markers: ["answer_recorded"], signed_off_sha: $signed, context: "A person approved the merge; the answer is recorded on PR #\($n)."}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

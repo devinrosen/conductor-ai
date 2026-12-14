@@ -960,13 +960,27 @@ mod template_tests {
 /// Write a minimal `verify-and-merge` definition under `dir`, with or without the `sign_off`
 /// input (templates older than 1.5.0 lack it), so queue tests can load it.
 pub fn write_merge_def(dir: &std::path::Path, with_sign_off: bool) {
+    write_merge_def_with_inputs(
+        dir,
+        if with_sign_off {
+            "sign_off default = \"false\""
+        } else {
+            "confirm boolean"
+        },
+    );
+}
+
+/// [`write_merge_def`] with both `sign_off` and `ask_sign_off`, as templates since 1.9.0 have.
+pub fn write_merge_def_that_asks(dir: &std::path::Path) {
+    write_merge_def_with_inputs(
+        dir,
+        "sign_off default = \"false\"\n    ask_sign_off default = \"false\"",
+    );
+}
+
+fn write_merge_def_with_inputs(dir: &std::path::Path, input: &str) {
     let wf_dir = dir.join(".conductor").join("workflows");
     std::fs::create_dir_all(&wf_dir).unwrap();
-    let input = if with_sign_off {
-        "sign_off default = \"false\""
-    } else {
-        "confirm boolean"
-    };
     std::fs::write(
         wf_dir.join("verify-and-merge.wf"),
         format!(
