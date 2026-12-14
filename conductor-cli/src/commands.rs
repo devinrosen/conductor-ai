@@ -247,10 +247,10 @@ pub enum QueueCommands {
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
         color: ColorWhen,
     },
-    /// Block until a queue item needs a person (a gate or a parked item), nothing is left to
-    /// run, the runner is gone, or the wait times out. Reads only the database
+    /// Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left
+    /// to run, the runner is gone, or the wait times out. Reads only the database
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  4  an item's run or merge waits at a gate for a person\n  5  an item is parked (items parked only because they depend on it don't count)\n  6  items are left to run, but the queue runner is not running\n\nA gate goes before a parked item when there are both; the output lists them all. An item left parked makes the next wait return at once: retry, approve or remove it first. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n\nA gate goes before a failed item when there are both; the output lists them all. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -280,20 +280,21 @@ pub enum QueueCommands {
         #[arg(long)]
         after: Option<String>,
     },
-    /// Sign off on an item parked because its PR's review was posted as a COMMENT: the queue
-    /// runner then reruns verify-and-merge with the sign-off and merges the PR
+    /// Sign off on an item whose PR's review was posted as a COMMENT (`queue status` shows it as
+    /// `sign-off`): the queue runner then reruns verify-and-merge with the sign-off and merges the PR
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
     },
-    /// Re-queue a parked item: a parked ticket run starts a new run, or with --from-step
-    /// resumes the parked run from that step; an item parked by verify-and-merge runs it
-    /// again. The items parked behind it return to pending and become ready once it merges
+    /// Retry a failed item: a failed ticket run starts over with a new run, or with --from-step
+    /// resumes from that step; an item that failed in verify-and-merge runs it again. The items
+    /// waiting behind it return to pending and become ready once it merges. `queue status` shows
+    /// the recommended command for each failed item
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
-        /// Resume the parked run from this step instead of starting a new run (not for an
-        /// item parked by verify-and-merge)
+        /// Resume the failed run from this step instead of starting a new run (not for an
+        /// item that failed in verify-and-merge)
         #[arg(long, value_name = "STEP")]
         from_step: Option<String>,
     },
@@ -1429,6 +1430,40 @@ pub enum PipelineCommands {
         /// The rendered `## Smokes` section to put in `--replace-in`'s body
         #[arg(long, value_name = "FILE", requires = "replace_in")]
         section_file: Option<std::path::PathBuf>,
+    },
+    /// Say whether a person accepted a review's blocking findings at iterate-pr's review stop
+    /// (#3853), as one line of JSON.
+    ///
+    /// The answer comes from the gate's own row in conductor's database, never from a review, a
+    /// comment or an agent's output. `--gate-run` reads the newest review stop of one iterate-pr
+    /// run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the
+    /// newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh.
+    /// The rules are conductor-core's `workflow::review_acceptance`. Opens the database
+    /// read-only and never migrates it.
+    ///
+    /// Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also
+    /// `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`,
+    /// `accepted_at`, `note`, `findings` and `recorded` (posted on the PR).
+    ///
+    /// Exit status: 0 for either answer, 1 on an error.
+    ReviewAcceptance {
+        /// The iterate-pr run whose review stop to read
+        #[arg(
+            long,
+            value_name = "RUN_ID",
+            required_unless_present = "for_run",
+            conflicts_with = "for_run"
+        )]
+        gate_run: Option<String>,
+        /// The run that asks; its repo is searched for the review stop
+        #[arg(long, value_name = "RUN_ID", requires = "pr", requires = "head")]
+        for_run: Option<String>,
+        /// The PR number
+        #[arg(long, value_name = "N", requires = "for_run")]
+        pr: Option<u64>,
+        /// The reviewed commit, the full SHA
+        #[arg(long, value_name = "SHA", requires = "for_run")]
+        head: Option<String>,
     },
 }
 

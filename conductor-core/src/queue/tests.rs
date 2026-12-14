@@ -850,7 +850,10 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     let err = approve_item(&f.conn, &f.config, "alpha#1")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("is pending, not parked for sign-off"), "{err}");
+    assert!(
+        err.contains("is pending, not waiting for a sign-off"),
+        "{err}"
+    );
 
     // Parked for another reason: refused, with the reason.
     set_state(
@@ -863,7 +866,10 @@ fn approve_item_resumes_only_an_item_parked_for_sign_off() {
     let err = approve_item(&f.conn, &f.config, "alpha#1")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("not for sign-off (checks failing)"), "{err}");
+    assert!(
+        err.contains("it failed for another reason (checks failing)"),
+        "{err}"
+    );
 
     // Parked for sign-off, but the repo's verify-and-merge predates the input: refused, and
     // the item stays parked.
@@ -1340,6 +1346,7 @@ fn status_json_has_exactly_these_keys() {
             "pr_number",
             "repo",
             "resume_from_step",
+            "retry",
             "sign_off",
             "state",
             "ticket",
@@ -1363,6 +1370,7 @@ fn status_json_has_exactly_these_keys() {
         "parked_reason",
         "pr_number",
         "resume_from_step",
+        "retry",
         "sign_off",
         "waiting_for_merge",
         "waiting_for_slot",

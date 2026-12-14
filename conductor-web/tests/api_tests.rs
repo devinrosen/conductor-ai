@@ -1162,6 +1162,314 @@ async fn contract_queue_lists_unfinished_items() {
     assert_eq!(body, queue::status_json(&entries, &runner));
 }
 
+/// Ticket 1 failed at step `check` of its run, with ticket 2 waiting behind it; returns the IDs
+/// of both items.
+fn seed_failed_item(conn: &Connection) -> (String, String) {
+    let run_id = seed_check_run(conn, "failed");
+    seed_check_step(conn, &run_id, "failed");
+    let ids = queue_tickets(conn, &["1", "2"]);
+    let ticket_id = |item: &str| queue::get_item(conn, item).unwrap().ticket_id;
+    conductor_core::test_helpers::insert_blocks_edge(
+        conn,
+        &ticket_id(&ids[0]),
+        &ticket_id(&ids[1]),
+    );
+    conn.execute(
+        "UPDATE queue_items SET state = 'parked', parked_reason = 'failed at check: boom', \
+         parked_from = 'run', workflow_run_id = ?1, worktree_id = 'w1' WHERE id = ?2",
+        [&run_id, &ids[0]],
+    )
+    .unwrap();
+    queue::parking::reconcile_parked(conn).unwrap();
+    (ids[0].clone(), ids[1].clone())
+}
+
+/// Move the item of [`seed_failed_item`] to the merge lane.
+fn fail_in_the_merge(conn: &Connection, item_id: &str) {
+    conn.execute(
+        "UPDATE queue_items SET parked_from = 'merge' WHERE id = ?1",
+        [item_id],
+    )
+    .unwrap();
+}
+
+/// What a retry changes in a row, without the IDs and times that differ between databases.
+fn retried_row(conn: &Connection, item_id: &str) -> Value {
+    let item = queue::get_item(conn, item_id).unwrap();
+    json!([
+        item.state,
+        item.workflow_run_id.is_some(),
+        item.worktree_id,
+        item.merge_run_id,
+        item.resume_from_step,
+        item.parked_reason,
+        item.parked_from,
+        item.parked_on,
+        item.sign_off,
+    ])
+}
+
+/// The whole row, to prove that a refusal changed nothing.
+fn whole_row(conn: &Connection, item_id: &str) -> String {
+    format!("{:?}", queue::get_item(conn, item_id).unwrap())
+}
+
+/// POST `body` as it is to the retry route of `item_id`.
+async fn post_retry(base: &str, item_id: &str, body: &str) -> (u16, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/api/queue/{item_id}/retry"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap();
+    (resp.status().as_u16(), resp.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn contract_queue_says_what_a_retry_can_do() {
+    let server = TestServer::spawn(|conn| {
+        seed_failed_item(conn);
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let (failed, waiting) = (&body["items"][0], &body["items"][1]);
+    assert_eq!(failed["state"], "parked", "the stored value stays");
+    assert_eq!(
+        failed["retry"]["options"],
+        json!([
+            {
+                "action": "resume",
+                "from_step": "check",
+                "description": "Resumes the run from step check. Earlier finished steps are kept.",
+            },
+            {
+                "action": "start_over",
+                "from_step": null,
+                "description": "Starts the ticket over with a new run in the same worktree.",
+            },
+        ])
+    );
+    assert_eq!(waiting["parked_from"], "dependency");
+    assert_eq!(waiting["parked_reason"], "waiting on test-repo#1");
+    assert!(waiting["retry"].is_null());
+}
+
+/// Each request leaves the same row as `conductor queue retry` (`queue::retry_item`) does.
+#[tokio::test]
+async fn contract_queue_retry_does_what_the_cli_does() {
+    // (the item failed in the merge, body, the CLI's --from-step, action, from_step)
+    let cases = [
+        (false, "", None, "start_over", Value::Null),
+        (false, "{}", None, "start_over", Value::Null),
+        (false, "null", None, "start_over", Value::Null),
+        (
+            false,
+            r#"{"action":"start_over"}"#,
+            None,
+            "start_over",
+            Value::Null,
+        ),
+        (
+            false,
+            r#"{"action":"resume","from_step":"check"}"#,
+            Some("check"),
+            "resume",
+            json!("check"),
+        ),
+        (
+            false,
+            r#"{"action":"resume"}"#,
+            Some("check"),
+            "resume",
+            json!("check"),
+        ),
+        (
+            false,
+            r#"{"from_step":"check"}"#,
+            Some("check"),
+            "resume",
+            json!("check"),
+        ),
+        (true, "", None, "merge_again", Value::Null),
+        (
+            true,
+            r#"{"action":"merge_again"}"#,
+            None,
+            "merge_again",
+            Value::Null,
+        ),
+    ];
+    for (in_merge, body, cli_step, action, from_step) in cases {
+        let case = format!("merge: {in_merge}, body: {body:?}");
+        let seed = |conn: &Connection| {
+            let (item, _) = seed_failed_item(conn);
+            if in_merge {
+                fail_in_the_merge(conn, &item);
+            }
+        };
+        let server = TestServer::spawn(seed).await;
+        let conn = server.conn();
+        let items = queue::list_items(&conn).unwrap();
+        let (status, reply) = post_retry(&server.base, &items[0].id, body).await;
+        assert_eq!(status, 200, "{case}: {reply}");
+        assert_keys(
+            &reply,
+            &[&[
+                "status",
+                "item_id",
+                "action",
+                "from_step",
+                "unparked",
+                "runner_running",
+                "message",
+            ]],
+        );
+        assert_eq!(reply["status"], "retrying", "{case}");
+        assert_eq!(reply["item_id"], items[0].id.as_str(), "{case}");
+        assert_eq!(reply["action"], action, "{case}");
+        assert_eq!(reply["from_step"], from_step, "{case}");
+        assert_eq!(reply["unparked"], json!(["test-repo#2"]), "{case}");
+        assert_eq!(reply["runner_running"], false, "{case}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(
+            message.contains("test-repo#1") && message.contains("isn't running"),
+            "{case}: {message}"
+        );
+
+        let twin = TestServer::spawn(seed).await.conn();
+        let twin_items = queue::list_items(&twin).unwrap();
+        queue::retry_item(&twin, "test-repo#1", cli_step).unwrap();
+        for (ours, theirs) in items.iter().zip(&twin_items) {
+            assert_eq!(
+                retried_row(&conn, &ours.id),
+                retried_row(&twin, &theirs.id),
+                "{case}: {}",
+                ours.label()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn contract_two_queue_retries_at_once_take_effect_once() {
+    let server = TestServer::spawn(|conn| {
+        seed_failed_item(conn);
+    })
+    .await;
+    let id = queue::list_items(&server.conn()).unwrap()[0].id.clone();
+    let (a, b) = tokio::join!(
+        post_retry(&server.base, &id, ""),
+        post_retry(&server.base, &id, "")
+    );
+    let (done, refused) = if a.0 == 200 { (a, b) } else { (b, a) };
+    assert_eq!(done.0, 200, "{}", done.1);
+    assert_eq!(refused.0, 409, "{}", refused.1);
+    let code = refused.1["code"].as_str().unwrap();
+    assert!(
+        ["queue_item_changed", "queue_item_not_failed"].contains(&code),
+        "{code}"
+    );
+    let item = queue::get_item(&server.conn(), &id).unwrap();
+    assert_eq!(item.state, QueueState::Pending);
+}
+
+#[tokio::test]
+async fn contract_refused_queue_retry_has_a_code_and_changes_nothing() {
+    let server = TestServer::spawn(|conn| {
+        seed_failed_item(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let items = queue::list_items(&conn).unwrap();
+    let (failed, waiting) = (items[0].id.as_str(), items[1].id.as_str());
+
+    let refused = async |id: &str, body: &str, status: u16, code: Option<&str>| {
+        let before = whole_row(&conn, id);
+        let (got, reply) = post_retry(&server.base, id, body).await;
+        assert_eq!(got, status, "{body}: {reply}");
+        assert_eq!(reply["code"].as_str(), code, "{body}: {reply}");
+        assert!(reply["error"].is_string(), "{reply}");
+        assert_eq!(whole_row(&conn, id), before, "{body}");
+        reply["error"].as_str().unwrap().to_string()
+    };
+
+    let message = refused(waiting, "", 409, Some("queue_item_waiting")).await;
+    assert!(message.contains("test-repo#1"), "{message}");
+    for body in [
+        r#"{"action":"merge_again"}"#,
+        r#"{"action":"resume","from_step":"nope"}"#,
+    ] {
+        refused(failed, body, 409, Some("queue_retry_unavailable")).await;
+    }
+    for body in [
+        "{",
+        r#"{"fromstep":"check"}"#,
+        r#"{"action":"again"}"#,
+        r#"{"from_step":""}"#,
+        r#"{"action":"start_over","from_step":"check"}"#,
+    ] {
+        refused(failed, body, 422, None).await;
+    }
+
+    conn.execute(
+        "UPDATE queue_items SET sign_off = 'needed' WHERE id = ?1",
+        [failed],
+    )
+    .unwrap();
+    refused(failed, "", 409, Some("queue_item_needs_sign_off")).await;
+    conn.execute("UPDATE queue_items SET sign_off = NULL", [])
+        .unwrap();
+
+    for state in QueueState::ALL {
+        if matches!(state, QueueState::Parked | QueueState::Failed) {
+            continue;
+        }
+        queue::set_state(&conn, failed, state, None).unwrap();
+        refused(failed, "", 409, Some("queue_item_not_failed")).await;
+    }
+
+    // The ID must be the item's own: a ticket number could be another repo's.
+    for id in ["nope", "1"] {
+        let (status, reply) = post_retry(&server.base, id, "").await;
+        assert_eq!(status, 404, "{reply}");
+        assert_eq!(reply["code"], "queue_item_not_found");
+    }
+}
+
+/// Like a gate answer, a retry from another machine is refused with a 400.
+#[tokio::test]
+async fn contract_queue_retry_from_another_machine_changes_nothing() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let (item, _) = seed_failed_item(&conn);
+    let before = whole_row(&conn, &item);
+    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
+    let app = app_router().with_state(state);
+    for path in [
+        format!("/api/queue/{item}/retry"),
+        "/api/workflows/runs/nope/gate/reject".to_string(),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(&path)
+            .body(Body::empty())
+            .unwrap();
+        let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(other_machine));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+    }
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    assert_eq!(whole_row(&conn, &item), before);
+}
+
 // ── The route list ───────────────────────────────────────────────────
 
 /// Every route the server documents: what the iPhone app needs, and `/health`.
@@ -1174,6 +1482,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/repos/{id}/sessions"),
     ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
+    ("post", "/api/queue/{item_id}/retry"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
     ("get", "/api/workflows/runs/{id}/steps"),
@@ -1326,6 +1635,7 @@ async fn documented_errors_match_the_server() {
     const RESUME: &str = "/api/workflows/runs/{id}/resume";
     const APPROVE: &str = "/api/workflows/runs/{id}/gate/approve";
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
+    const RETRY: &str = "/api/queue/{item_id}/retry";
     const ANSWER: &str = r#"{"response":"x"}"#;
 
     // (documented path, query, IDs in the path's order, status, content type)
@@ -1373,6 +1683,8 @@ async fn documented_errors_match_the_server() {
         (APPROVE, &[run], TEXT, "{}", 415, TEXT),
         (REJECT, &[run], JSON, "", 500, JSON),
         (REJECT, &[run], JSON, "{", 422, JSON),
+        (RETRY, &["nope"], JSON, "", 404, JSON),
+        (RETRY, &["nope"], JSON, "{", 422, JSON),
     ];
 
     /// `path` with its parameters replaced by `ids`, in order.
@@ -1419,7 +1731,12 @@ async fn documented_errors_match_the_server() {
         );
         if content_type == JSON {
             let body: Value = resp.json().await.unwrap();
-            assert_keys(&body, &[&["error"]]);
+            // Only a refused queue retry has a code.
+            if path == RETRY && status != 422 {
+                assert_keys(&body, &[&["error", "code"]]);
+            } else {
+                assert_keys(&body, &[&["error"]]);
+            }
             assert!(body["error"].is_string(), "{case}: {body}");
         }
     }

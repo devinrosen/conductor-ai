@@ -10,7 +10,8 @@
 # shape aggregate-reviews.sh emits, so `if review-aggregator.has_blocking_findings`
 # and triage-reviews work unchanged. Re-checks everything review-scope checked: not
 # dismissed, trusted author (OWNER/MEMBER/COLLABORATOR or a listed bot), commit_id == HEAD, payload readable. Any failure exits
-# non-zero; it never invents findings.
+# non-zero; it never invents findings. Also emits the review's review_id, reviewed_sha and
+# incomplete, as submit-review.sh does for a new review, for review-stop.sh (#3853).
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -45,7 +46,7 @@ HEAD_SHA=$(git rev-parse HEAD)
 PAYLOAD=$(echo "${REVIEW}" | jq -c "$(review_payload_jq)" 2>/dev/null || true)
 [ -n "${PAYLOAD}" ] || fail "review ${REVIEW_ID} has no readable review data"
 
-echo "${PAYLOAD}" | jq -c --arg id "${REVIEW_ID}" --arg sha "${HEAD_SHA:0:8}" '
+echo "${PAYLOAD}" | jq -c --arg id "${REVIEW_ID}" --arg sha "${HEAD_SHA:0:8}" --arg head "${HEAD_SHA}" '
   (.blocking_findings) as $blocking
   | (($blocking | length) == 0 and .overall_approved) as $approved
   | {
@@ -62,5 +63,8 @@ echo "${PAYLOAD}" | jq -c --arg id "${REVIEW_ID}" --arg sha "${HEAD_SHA:0:8}" '
       nonblocking_warnings: (.nonblocking_warnings // []),
       unverified_findings: (.unverified_findings // []),
       overall_approved: $approved,
+      review_id: ($id | tonumber),
+      reviewed_sha: $head,
+      incomplete: (.incomplete == true),
       summary: (.summary // "")
     }' | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

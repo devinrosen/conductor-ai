@@ -194,6 +194,7 @@ fn admission_api_error(e: ConductorError) -> ApiError {
         ConductorError::UsageAdmissionRefused(d) => ApiError::Conflict(Box::new(ErrorResponse {
             error: d.message.clone(),
             admission: Some(*d),
+            code: None,
         })),
         e => ApiError::Core(e),
     }

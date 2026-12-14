@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use rusqlite::{named_params, Connection};
 
 use super::lane::{Lane, Lanes};
+use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
 use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState};
 use crate::config::Config;
@@ -233,6 +234,8 @@ pub struct StatusEntry {
     /// The answered gate of a `gated` item whose run waits for a free slot, if any (#3801).
     /// Read from the run each time, never stored: the item's state stays `gated`.
     pub waiting_for_slot: Option<WaitingForSlot>,
+    /// What a retry can do, for an item that failed (#3848). Worked out each time, never stored.
+    pub retry: Option<RetryPlan>,
 }
 
 struct Blocker {
@@ -443,7 +446,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
 }
 
 /// Join `items`, whose states are settled, with their `blockers` (one list per item) and the
-/// gate, merge or slot each waits for.
+/// gate, merge or slot each waits for, or what a retry of a failed one can do.
 fn status_entries(
     conn: &Connection,
     items: Vec<QueueItem>,
@@ -473,6 +476,7 @@ fn status_entries(
         .map(|((item, waiting_on), waiting_for_merge)| StatusEntry {
             waiting_gate: waiting_gate(conn, &item),
             waiting_for_slot: waiting_for_slot(conn, &item),
+            retry: retry_plan_or_none(conn, &item),
             item,
             waiting_on,
             waiting_for_merge,

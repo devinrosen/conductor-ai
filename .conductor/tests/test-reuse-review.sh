@@ -76,6 +76,15 @@ run_reuse TRUSTED_REVIEW_BOTS="$BOT"
 assert_exit 0
 assert_marker approved
 
+case_begin "reuse-review: emits the review's ID, commit and whether it was incomplete (#3853)"
+assert_jq ".review_id == 55 and .reviewed_sha == \"$head\" and .incomplete == false"
+REVIEW_PAYLOAD_JSON=$(jq -nc '{v: 1, overall_approved: false, incomplete: true, blocking_findings: [], summary: "s"}')
+new_case "$BOT" Bot NONE
+REVIEW_PAYLOAD_JSON=""
+run_reuse TRUSTED_REVIEW_BOTS="$BOT"
+assert_exit 0
+assert_jq '.incomplete == true'
+
 case_begin "reuse-review: a list with spaces and other bots still matches"
 new_case "$BOT" Bot NONE
 run_reuse TRUSTED_REVIEW_BOTS="other[bot],  ${BOT} "

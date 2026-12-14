@@ -65,6 +65,8 @@ source "$(lib_path lib-trusted-review.sh)"
 source "$(lib_path lib-review-delivery.sh)"
 # shellcheck source=lib-review-sections.sh
 source "$(lib_path lib-review-sections.sh)"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
 
 # ---------------------------------------------------------------------------
 # 1. Resolve PR_NUMBER (fall back to gh pr view if not injected)
@@ -119,14 +121,14 @@ FILE_OFF_DIFF_ENABLED="true"
 # The aggregator may set aside findings that a PR reply already answered
 # (answered_findings). A bot's reply never clears a Security finding; only a person's
 # does (the aggregator sets answered_by_person after checking the reply's author), so
-# move any other answered Security finding back into blocking_findings.
+# move any other answered Security finding back into blocking_findings. review-stop.sh shows
+# the same set at the gate (posted_blocking, lib-findings.sh).
 # ---------------------------------------------------------------------------
-PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq '
-  ((.answered_findings // []) | map(select(.reviewer == "Security" and (.answered_by_person != true)))) as $sec
-  | if ($sec | length) > 0 then
-      .blocking_findings = ((.blocking_findings // []) + ($sec | map(del(.answered_by, .reply, .answered_by_person))))
-      | .answered_findings = ((.answered_findings // []) | map(select(.reviewer != "Security" or (.answered_by_person == true))))
-    else . end
+PRIOR_OUTPUT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'
+  if any((.answered_findings // [])[]; reblocks) then
+    .blocking_findings = [ posted_blocking ]
+    | .answered_findings = ((.answered_findings // []) | map(select(reblocks | not)))
+  else . end
 ')
 
 # ---------------------------------------------------------------------------
@@ -973,6 +975,8 @@ fi
 # conductor_get_review MCP tool read it from this step's output. Best-effort:
 # the review is already posted, so a failed lookup leaves the URL null, says so
 # in the FLOW_OUTPUT context (stderr isn't kept, #3310) and never fails the step.
+# reviewed_sha and incomplete go with it: review-stop.sh records them with what its gate
+# shows, so that approving the gate accepts this review's findings at this commit (#3853).
 # ---------------------------------------------------------------------------
 REVIEW_ID=""
 REVIEW_URL=""
@@ -1025,12 +1029,15 @@ fi
 if FLOW_JSON=$(jq -nc \
   --arg id "${REVIEW_ID}" --arg url "${REVIEW_URL}" --arg event "${EVENT}" \
   --arg pr "${PR_NUMBER}" --arg note "${LOOKUP_NOTE}" --argjson approved "${OVERALL_APPROVED}" \
-  --arg incomplete "${INCOMPLETE_NOTE_CTX}" '
+  --arg incomplete "${INCOMPLETE_NOTE_CTX}" --argjson is_incomplete "${REVIEW_INCOMPLETE}" \
+  --arg sha "${REVIEWED_SHA}" '
   {markers: [],
    context: ("Submitted \($event) review for PR #\($pr)" + (if $url != "" then ": \($url)" else $note end) + $incomplete),
    review_id: (if $id == "" then null else ($id | tonumber? // null) end),
    review_url: (if $url == "" then null else $url end),
    event: $event,
+   reviewed_sha: $sha,
+   incomplete: $is_incomplete,
    overall_approved: $approved}' 2>/dev/null); then
   echo "<<<FLOW_OUTPUT>>>"
   echo "${FLOW_JSON}"
