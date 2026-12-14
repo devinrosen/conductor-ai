@@ -518,16 +518,7 @@ fn insert_test_gate(
     note: Option<&str>,
 ) {
     insert_test_wf_step(
-        conn,
-        id,
-        run_id,
-        gate,
-        "gate",
-        status,
-        position,
-        started,
-        None,
-        None,
+        conn, id, run_id, gate, "gate", status, position, started, None, None,
     );
     conn.execute(
         "UPDATE workflow_run_steps SET gate_type = ?5, gate_approved_by = ?2, \
