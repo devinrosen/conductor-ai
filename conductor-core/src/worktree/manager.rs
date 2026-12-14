@@ -39,6 +39,12 @@ pub fn label_to_branch_prefix(labels: &[&str]) -> &'static str {
     "feat"
 }
 
+/// Turn a ticket's source_id into the form used inside a worktree name. A `/` becomes `-`,
+/// because a worktree name can't contain one (see [`ensure_safe_worktree_name`]).
+pub fn source_id_for_worktree_name(source_id: &str) -> String {
+    source_id.replace('/', "-")
+}
+
 /// Refuse a new worktree name with a character outside letters, digits and `- _ . + @`, or one
 /// that is only `.` or `..`. The name becomes a directory and a branch, which reach tmux and
 /// shells (#3773). A `/` is refused because a worktree is one folder: `x/../../../y` would land
