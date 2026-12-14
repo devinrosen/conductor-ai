@@ -13,8 +13,8 @@
 #                   not_verifiable, which a repo's older brief still writes and which can't say
 #                   whether a person could have checked it.
 #   crit_label      that status as the report shows it
-#   crit_key        a criterion's text as two reports are compared: case, spacing, Markdown
-#                   emphasis and a final full stop ignored
+#   crit_key        a criterion's text as two reports are compared: ASCII case, spacing,
+#                   backticks, asterisks and trailing full stops ignored, underscores kept
 #   crit_line($max) a value on one line: whitespace runs collapsed, cut to $max characters,
 #                   HTML comments defused
 # Bash 3.2 compatible.
