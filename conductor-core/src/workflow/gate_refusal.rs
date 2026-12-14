@@ -141,7 +141,7 @@ pub(crate) struct AnswerTarget {
     is_gate: bool,
     is_open: bool,
     status: String,
-    answered_by: Option<String>,
+    pub answered_by: Option<String>,
     approved_at: Option<String>,
     ended_at: Option<String>,
 }

@@ -339,13 +339,19 @@ pub fn list_items(conn: &Connection) -> Result<Vec<QueueItem>> {
 
 /// One queue item by its id.
 pub fn get_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
-    conn.query_row(
-        &format!("{ITEM_SELECT} WHERE q.id = :id"),
-        named_params! { ":id": item_id },
-        row_to_item,
-    )
-    .optional()?
-    .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {item_id} not found")))
+    find_item(conn, item_id)?
+        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {item_id} not found")))
+}
+
+/// [`get_item`], with `None` for an unknown id.
+fn find_item(conn: &Connection, item_id: &str) -> Result<Option<QueueItem>> {
+    Ok(conn
+        .query_row(
+            &format!("{ITEM_SELECT} WHERE q.id = :id"),
+            named_params! { ":id": item_id },
+            row_to_item,
+        )
+        .optional()?)
 }
 
 /// A ticket that `add_items` did not queue, and why.

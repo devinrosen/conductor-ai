@@ -291,17 +291,6 @@ fn merge_is_blocked(conn: &Connection, item_id: &str, no_runner: bool) -> Result
     Ok(lanes.is_held(item_id) && lanes.blocker(item_id).is_some())
 }
 
-/// The gate step's run and who answered it.
-fn gate_row(conn: &Connection, step_id: &str) -> Result<Option<(String, Option<String>)>> {
-    Ok(conn
-        .query_row(
-            "SELECT workflow_run_id, gate_approved_by FROM workflow_run_steps WHERE id = :id",
-            named_params! { ":id": step_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
-}
-
 /// Whether the engine may act on an answered gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateHold {
@@ -319,10 +308,11 @@ pub(crate) enum GateHold {
 /// its run belongs to a `gated` item, with a runner there to grant a slot, or to a `merging`
 /// item whose turn it isn't.
 pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Result<GateHold> {
-    let Some((run_id, answered_by)) = gate_row(conn, step_id)? else {
+    let Some(target) = answer_target(conn, step_id)? else {
         return Ok(GateHold::Free);
     };
-    if !answered_by_person(answered_by.as_deref()) {
+    let run_id = target.run_id;
+    if !answered_by_person(target.answered_by.as_deref()) {
         return Ok(GateHold::Free);
     }
     let Some(needs) = needs_of_run(conn, &run_id)? else {
