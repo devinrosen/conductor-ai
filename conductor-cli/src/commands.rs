@@ -247,10 +247,10 @@ pub enum QueueCommands {
         #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
         color: ColorWhen,
     },
-    /// Block until a queue item needs a person (a gate or a parked item), nothing is left to
-    /// run, the runner is gone, or the wait times out. Reads only the database
+    /// Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left
+    /// to run, the runner is gone, or the wait times out. Reads only the database
     #[command(
-        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  4  an item's run or merge waits at a gate for a person\n  5  an item is parked (items parked only because they depend on it don't count)\n  6  items are left to run, but the queue runner is not running\n\nA gate goes before a parked item when there are both; the output lists them all. An item left parked makes the next wait return at once: retry, approve or remove it first. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  4  an item's run or merge waits at a gate for a person\n  5  an item failed or needs a sign-off (items that only wait behind it don't count)\n  6  items are left to run, but the queue runner is not running\n\nA gate goes before a failed item when there are both; the output lists them all. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
     )]
     Wait {
         /// Count only this repo's items (repeat for more repos) [default: every repo]
@@ -280,20 +280,21 @@ pub enum QueueCommands {
         #[arg(long)]
         after: Option<String>,
     },
-    /// Sign off on an item parked because its PR's review was posted as a COMMENT: the queue
-    /// runner then reruns verify-and-merge with the sign-off and merges the PR
+    /// Sign off on an item whose PR's review was posted as a COMMENT (`queue status` shows it as
+    /// `sign-off`): the queue runner then reruns verify-and-merge with the sign-off and merges the PR
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
     },
-    /// Re-queue a parked item: a parked ticket run starts a new run, or with --from-step
-    /// resumes the parked run from that step; an item parked by verify-and-merge runs it
-    /// again. The items parked behind it return to pending and become ready once it merges
+    /// Retry a failed item: a failed ticket run starts over with a new run, or with --from-step
+    /// resumes from that step; an item that failed in verify-and-merge runs it again. The items
+    /// waiting behind it return to pending and become ready once it merges. `queue status` shows
+    /// the recommended command for each failed item
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
-        /// Resume the parked run from this step instead of starting a new run (not for an
-        /// item parked by verify-and-merge)
+        /// Resume the failed run from this step instead of starting a new run (not for an
+        /// item that failed in verify-and-merge)
         #[arg(long, value_name = "STEP")]
         from_step: Option<String>,
     },

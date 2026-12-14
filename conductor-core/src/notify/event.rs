@@ -232,6 +232,9 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             parked: 1,
             cancelled: 0,
             parked_tickets: &["test-repo#42".to_string()],
+            failed: &["test-repo#42".to_string()],
+            needs_sign_off: &[],
+            waiting: &[],
         }),
         other => {
             return Err(ConductorError::InvalidInput(format!(

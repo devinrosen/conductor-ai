@@ -14,6 +14,7 @@ The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.jso
 | GET | `/api/agent/runs/{id}/feedback` | List the questions an agent run has asked, with their answers. | reads | anyone who can reach the server |
 | GET | `/api/events` | Stream live events, as server-sent events. | reads | anyone who can reach the server |
 | GET | `/api/queue` | Show the milestone queue: the runner's state and the unfinished items. | reads | anyone who can reach the server |
+| POST | `/api/queue/{item_id}/retry` | Retry a failed item of the milestone queue. | **changes** | **localhost only** |
 | GET | `/api/repos` | List the registered repos. | reads | anyone who can reach the server |
 | POST | `/api/repos/{id}/sessions` | Open, resume or find the Claude session of a repo's main checkout or one of its worktrees. | **changes** | **localhost only** |
 | GET | `/api/repos/{id}/worktrees` | List a repo's worktrees, without the merged and abandoned ones unless asked for. | reads | anyone who can reach the server |

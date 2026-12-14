@@ -54,7 +54,7 @@ The agent tries to verify a criterion first. A status the scripts don't know cou
 **The gate.** When a criterion needs a person, with `confirm=true`, or both, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt lists each `needs_person` criterion with what to check, so it can be answered from a phone. With neither, the run merges without a gate.
 
 - **Approve** (`conductor workflow gate-approve <run_id>`, or `gate-feedback` to add a note): the run squash-merges.
-- **Reject** (`conductor workflow gate-reject <run_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item is parked with that reason.
+- **Reject** (`conductor workflow gate-reject <run_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item fails with that reason.
 
 Either answer is posted on the PR with its note. An approval that can't be posted fails the run before the merge, and a resume tries again. A rejection that can't be posted only warns, and still stops the run.
 
@@ -86,7 +86,7 @@ Each refusal is one line, which becomes the step error:
 - the local branch is not the PR head
 - no conductor review by a trusted author (OWNER, MEMBER, COLLABORATOR, or a bot login listed in `TRUSTED_REVIEW_BOTS`, which conductor-ai sets to `conductor-ai-reviewer[bot]`; not dismissed; the rule lives in `lib-trusted-review.sh`), or the latest one predates the head commit (with `auto_rereview=false`, or when it is not an ancestor of the head: a rebased or force-pushed branch; a review whose findings a person accepted follows the next item instead), or it is not All Clear and a person didn't accept its findings (see [Accepted findings](#accepted-findings)); the refusal says why no acceptance counts. The verdict comes from the review's data payload, or from the first line of the body when the review has none (#3835)
 - the review's findings were accepted, and the head has changes since then that are not a plain merge of the base: run `iterate-pr`
-- the review was posted as a comment because the PR changes the review pipeline, and nobody approved it (approve the PR, run with `confirm=true`, or with `sign_off=true`). The refusal reads `review pipeline changed; a person must approve, or re-run with confirm=true`; the queue runner parks an item for sign-off on the phrase `a person must approve`, and `test-verify-and-merge.sh` fails if the script stops saying it
+- the review was posted as a comment because the PR changes the review pipeline, and nobody approved it (approve the PR, run with `confirm=true`, or with `sign_off=true`). The refusal reads `review pipeline changed; a person must approve, or re-run with confirm=true`; the queue runner holds an item for a sign-off on the phrase `a person must approve`, and `test-verify-and-merge.sh` fails if the script stops saying it
 - a required check failing, or still running with `wait_for_checks=false` (or at a recheck)
 - at `squash-merge`, a required check on the head failing (`required check failing on <sha>: <names>`) or still running (`required checks not green on <sha>: <names>; resume after CI passes`): checks that registered after `check-pr-ready` read them. Resume the run once CI passes
 - merge conflicts
