@@ -83,7 +83,7 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_remove",
     // Writes the sign-off; reads the repo's verify-and-merge definition from disk.
     "conductor_queue_approve",
-    // Writes the retry; a --from-step retry reads the parked run's steps.
+    // Writes the retry; a --from-step retry reads the failed run's steps.
     "conductor_queue_retry",
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
@@ -690,10 +690,14 @@ fn all_tools() -> Vec<Tool> {
              and its run waits for a free `max_concurrent` slot (`run_id`, `step_name`, \
              `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
              one waits for, because both have the same repo and base (`repo`, `ticket`, \
-             `base_branch`, `state`, `pr_number`); null otherwise. A parked item has \
-             `parked_reason` and `parked_from` (`run`, `merge` \
-             or `dependency`); a `dependency` park names the parked item it waits on in \
-             `parked_on`. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
+             `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers three \
+             things, with the reason in `parked_reason`. The item failed (`parked_from` `run` or \
+             `merge`): call it failed, and `retry.options` lists what conductor_queue_retry can \
+             do, the recommended one first, each with `action` (`merge_again`, `resume` or \
+             `start_over`), `from_step` to pass on and `description`. It needs a sign-off \
+             (`sign_off` `needed`). Or it only waits on another item (`parked_from` \
+             `dependency`), named in `parked_on`. `retry` is null for any item that didn't \
+             fail. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \
              every item and no `finished_hidden`.",
             schema_typed(&[(
@@ -707,15 +711,16 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_wait",
             "Block until the milestone queue needs a person or has nothing left to run. Reads \
              only the database. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
-             waits at a gate for a person), parked (an item is parked, other than behind a parked \
-             item it depends on), nothing_to_run, runner_gone (items are left but no runner is \
+             waits at a gate for a person), parked (an item failed or needs a sign-off; one that \
+             only waits on another doesn't count), nothing_to_run, runner_gone (items are left but no runner is \
              running: conductor_queue_run) or timeout (call again). `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
-             `run_id` (the run to look at or answer) and `waiting_gate`. For a gate call \
+             `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
+             a failed item can do, the recommended option first). For a gate call \
              conductor_approve_gate or conductor_reject_gate with `waiting_gate`'s `run_id` and \
-             `step_id`; for a parked item \
+             `step_id`; for a failed item \
              conductor_queue_retry, or conductor_queue_approve when `sign_off` is `needed`. An \
-             item left parked makes the next wait return at once. Pass `repo` to count only those \
+             item left failed or unsigned makes the next wait return at once. Pass `repo` to count only those \
              repos' items. Prefer this over polling conductor_queue_status. Same JSON as \
              `conductor queue wait --json`.",
             schema_typed(&[
@@ -796,7 +801,7 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_queue_approve",
-            "Sign off on a queue item parked because its PR's review was posted as a COMMENT \
+            "Sign off on a queue item whose PR's review was posted as a COMMENT \
              (state `parked`, `sign_off` `needed` in `conductor_queue_status`): the item goes \
              back to `approved`, and the queue runner reruns verify-and-merge on its PR with \
              the sign-off and squash-merges it. Refused for any other item, and when the \
@@ -811,14 +816,15 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_queue_retry",
-            "Re-queue a parked queue item (`conductor_queue_status` shows `parked_from`). A \
-             parked ticket run (`run`) starts a new run once its blockers are done, or with \
-             `from_step` resumes the parked run from that step through the runner's usage \
-             check and concurrency cap; an item parked by verify-and-merge (`merge`) runs it \
-             again (`from_step` doesn't apply). The items parked behind it (`dependency`) \
-             return to pending and become ready once it merges. Refused for a `dependency` \
-             park (retry the item it waits on), for an item waiting for a sign-off \
-             (`conductor_queue_approve`) and for one that isn't parked. Same as `conductor \
+            "Retry a failed queue item (state `parked` in `conductor_queue_status`, whose `retry` \
+             says what a retry can do and which `from_step` to use). A failed ticket run \
+             (`parked_from` `run`) starts over with a new run once its blockers are done, or with \
+             `from_step` resumes from that step through the runner's usage check and concurrency \
+             cap; an item that failed in verify-and-merge (`merge`) runs it again (`from_step` \
+             doesn't apply). The items waiting behind it (`dependency`) return to pending and \
+             become ready once it merges. Refused for an item that only waits on another (retry \
+             that one), for an item waiting for a sign-off (`conductor_queue_approve`) and for \
+             one that didn't fail. Same as `conductor \
              queue retry`.",
             schema_typed(&[
                 (
@@ -830,7 +836,7 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "from_step",
                     "string",
-                    "Resume the parked run from this step instead of starting a new run",
+                    "Resume the failed run from this step instead of starting a new run",
                     false,
                 ),
             ]),
@@ -842,14 +848,14 @@ fn all_tools() -> Vec<Tool> {
              watches their runs and moves each item along: running, gated while a human gate \
              waits (which frees the slot), approved when the run completes with an approved \
              review. A run that fails (or is cancelled, or ends without an approved review) \
-             parks its item with the failing step and error and a `queue.item_parked` \
-             notification, and parks every item that depends on it (waiting on parked \
-             <repo>#<n>) while independent items keep starting; `conductor_queue_retry` \
+             marks its item failed (state `parked`) with the failing step and error and sends a \
+             `queue.item_parked` notification; every item that depends on it waits on it \
+             (`waiting on <repo>#<n>`) while independent items keep starting; `conductor_queue_retry` \
              re-queues it. A usage-limit failure is not a failure: the item keeps running \
              and resumes after the reset. An approved item is merged next, one at a time, by \
-             verify-and-merge (merging, then merged; parked with the reason and a \
-             notification when it refuses or the review was a COMMENT, which \
-             `conductor_queue_approve` resumes). `queue.empty` fires when nothing is left to \
+             verify-and-merge (merging, then merged; failed with the reason and a \
+             notification when it refuses; waiting for a sign-off, with a notification, when \
+             the review was a COMMENT, which `conductor_queue_approve` resumes). `queue.empty` fires when nothing is left to \
              run. A usage-admission refusal holds starts \
              until the window resets. If a runner is already running, reports it and cancels \
              its pending stop. See the runner's state in `conductor_queue_status`.",

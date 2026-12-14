@@ -46,7 +46,7 @@ When a filter is applied, the response has an `X-Conductor-Filters` header that 
 
 ### The milestone queue
 
-`GET /api/queue` returns the [milestone queue](../queue.md): `runner` and `items`, with the fields of `conductor queue status --json`. It is read-only and takes no parameters. An empty queue and a stopped runner are normal answers (200).
+`GET /api/queue` returns the [milestone queue](../queue.md): `runner` and `items`, with the fields of `conductor queue status --json`. It changes nothing and takes no parameters. An empty queue and a stopped runner are normal answers (200).
 
 It differs from `conductor queue status --json` in three ways:
 
@@ -55,6 +55,40 @@ It differs from `conductor queue status --json` in three ways:
 - **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute, but not while its slots are full or an admission hold is on. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
 
 When an item or the runner's state changes, `/api/events` sends `queue_changed` within a few seconds. It has no details (`{"event":"queue_changed","data":{}}`): fetch `/api/queue` again. The runner's heartbeat alone doesn't send it. Events aren't replayed, so also fetch after connecting and after a `lagged` event.
+
+An item with the state `parked` failed, needs a sign-off (`sign_off` is `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people in those words.
+
+#### Retrying a failed item
+
+Each failed item has a `retry` object whose `options` say what a retry can do, the recommended one first. `description` is the sentence to show before a person presses Retry:
+
+```json
+{"options": [
+  {"action": "resume", "from_step": "verify", "description": "Resumes the run from step verify. Earlier finished steps are kept."},
+  {"action": "start_over", "from_step": null, "description": "Starts the ticket over with a new run in the same worktree."}
+]}
+```
+
+`POST /api/queue/{item_id}/retry` retries the item. Like a gate answer, it is accepted only from localhost (400 otherwise). Send the `action` and `from_step` of the option the person confirmed:
+
+```json
+{"action": "resume", "from_step": "verify"}
+```
+
+- **No body, or `{}`,** does what `conductor queue retry <ticket>` does: it runs the merge checks again for an item that failed in the merge, and starts any other ticket over.
+- **`resume` without `from_step`** takes the recommended step, and `from_step` alone means `resume`. An unknown field, or a `from_step` with another action, is a 422.
+- **The answer** has `status` (`retrying`), `item_id`, `action`, `from_step`, `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person. The route only records the retry. With no queue runner nothing starts until `conductor queue run` on the Mac, and `message` says so.
+
+A refused retry changes nothing. `error` is the sentence to show, and `code` says why:
+
+| Status | `code` | Why |
+|---|---|---|
+| 404 | `queue_item_not_found` | no queue item has this ID |
+| 409 | `queue_item_not_failed` | the item is in another state, for example because it was already retried |
+| 409 | `queue_item_waiting` | it waits behind another item, which `error` names |
+| 409 | `queue_item_needs_sign_off` | it needs `conductor queue approve` |
+| 409 | `queue_retry_unavailable` | the action or step doesn't apply, or the run can't be resumed |
+| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again |
 
 ## Upgrading to 0.30.0
 

@@ -2,9 +2,9 @@
 //!
 //! One loop ([`wait_for_queue`]) backs both `conductor queue wait` and the
 //! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
-//! this order: a gate waits for a person, an item is parked, nothing is left to run, the runner
-//! is gone. A gate goes before a park because a live run, and the gate's own timeout, wait on
-//! it.
+//! this order: a gate waits for a person, an item failed or needs a sign-off (outcome and cause
+//! `parked`), nothing is left to run, the runner is gone. A gate goes before a park because a
+//! live run, and the gate's own timeout, wait on it.
 //!
 //! The loop only reads the database. It never calls [`refresh`](super::refresh), which asks
 //! `gh` and writes item states.
@@ -20,12 +20,12 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::parking::is_root;
+use super::parking::{is_root, park_kind, ParkKind};
 use super::readiness::try_waiting_gate;
+use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusGate, RunnerStatus,
-    SignOff,
 };
 use crate::config::Config;
 use crate::error::Result;
@@ -39,7 +39,7 @@ pub enum QueueWaitOutcome {
     Timeout,
     /// The run or merge of an item waits at a gate for a person.
     GateWaiting,
-    /// An item is parked, and not only because an item it depends on is.
+    /// An item failed or needs a sign-off. One that only waits behind another doesn't count.
     Parked,
     /// Items are left to run, but no runner is running.
     RunnerGone,
@@ -113,6 +113,8 @@ pub struct QueueWaitItem {
     pub cause: QueueWaitCause,
     /// The open gate, for [`QueueWaitCause::Gate`].
     pub waiting_gate: Option<WaitGateSummary>,
+    /// What a retry can do, for an item that failed.
+    pub retry: Option<RetryPlan>,
 }
 
 impl QueueWaitItem {
@@ -142,7 +144,7 @@ pub struct QueueWaitSummary {
     /// How many items are left to run in those repos.
     pub remaining: usize,
     pub runner: RunnerStatus,
-    /// The items behind the outcome, in queue order: every gated and parked one, or the
+    /// The items behind the outcome, in queue order: every gated, failed and sign-off one, or the
     /// stranded ones when the runner is gone. With nothing left to run, the items parked
     /// behind another repo's item. Empty after a timeout.
     pub items: Vec<QueueWaitItem>,
@@ -193,10 +195,12 @@ fn evaluate(
             QueueWaitCause::Gate | QueueWaitCause::Parked => &mut need_person,
             QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
         };
+        let retry = retry_plan_or_none(conn, &item);
         list.push(QueueWaitItem {
             item,
             cause,
             waiting_gate,
+            retry,
         });
     }
 
@@ -351,6 +355,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "workflow_run_id": i.workflow_run_id,
                 "merge_run_id": i.merge_run_id,
                 "waiting_gate": w.waiting_gate.as_ref().map(QueueStatusGate::from),
+                "retry": w.retry,
             })
         })
         .collect();
@@ -409,14 +414,21 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 out.push_str(&format!("left to run: {label} ({})\n", w.item.state));
             }
             (QueueWaitCause::Parked | QueueWaitCause::Gate, _) => {
-                let verb = if w.item.sign_off == Some(SignOff::Needed) {
-                    "approve"
-                } else {
-                    "retry"
+                if park_kind(&w.item) == Some(ParkKind::SignOff) {
+                    out.push_str(&format!(
+                        "sign-off: {label}: {reason}\n{run}  next: conductor queue approve {label}\n"
+                    ));
+                    continue;
+                }
+                out.push_str(&format!("failed: {label}: {reason}\n{run}"));
+                if let Some(option) = w.retry.as_ref().and_then(RetryPlan::recommended) {
+                    out.push_str(&format!("  retry: {}\n", option.description));
+                }
+                let command = match &w.retry {
+                    Some(plan) => plan.command(&label),
+                    None => format!("conductor queue retry {label}"),
                 };
-                out.push_str(&format!(
-                    "parked: {label}: {reason}\n{run}  next: conductor queue {verb} {label}\n"
-                ));
+                out.push_str(&format!("  next: {command}\n"));
             }
         }
     }
@@ -431,7 +443,8 @@ mod tests {
     use super::*;
     use crate::error::ConductorError;
     use crate::queue::{
-        add_items, park_item, resolve_item, set_merge_run, set_run, set_state, DEFAULT_WORKFLOW,
+        add_items, park_item, resolve_item, set_merge_run, set_run, set_state, SignOff,
+        DEFAULT_WORKFLOW,
     };
     use crate::test_helpers::{
         create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
@@ -832,8 +845,21 @@ mod tests {
 
         let text = format_queue_wait(&s);
         assert!(text.starts_with("outcome: parked\n"), "{text}");
+        assert!(text.contains("sign-off: alpha#1: the reason\n"), "{text}");
         assert!(text.contains("conductor queue approve alpha#1"), "{text}");
+        assert!(text.contains("failed: alpha#2: the reason\n"), "{text}");
+        assert!(
+            text.contains("  retry: Starts the ticket over with a new run.\n"),
+            "{text}"
+        );
         assert!(text.contains("conductor queue retry alpha#2"), "{text}");
+        assert!(!text.contains("parked:"), "{text}");
+        assert!(item["retry"].is_null(), "a sign-off isn't retried");
+        assert_eq!(json["items"][1]["state"], "parked");
+        assert_eq!(
+            json["items"][1]["retry"]["options"][0]["action"],
+            "start_over"
+        );
     }
 
     #[test]

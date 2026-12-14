@@ -326,7 +326,7 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
     TICKET_URL,
     f("pr_number", "The PR's number; empty when not known"),
     f("pr_url", "The PR's URL; empty when not known"),
-    f("reason", "Why the item was parked, one line"),
+    f("reason", "Why the item failed or needs a sign-off, one line"),
     f(
         "sign_off_needed",
         "`true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false`",
@@ -342,18 +342,21 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
     f("failed_step", "The step the run failed at; empty when not known"),
     f(
         "dependents",
-        "Comma-separated `<repo>#<n>` of the items parked with it because they depend on it; empty when none",
+        "Comma-separated `<repo>#<n>` of the items that now wait on it because they depend on it; empty when none",
     ),
     TIMESTAMP,
 ];
 
 const QUEUE_EMPTY_FIELDS: &[EventField] = &[
     f("merged", "How many items merged"),
-    f("parked", "How many items are parked"),
+    f(
+        "parked",
+        "How many items failed, need a sign-off or wait on one that does",
+    ),
     f("cancelled", "How many items were cancelled"),
     f(
         "parked_tickets",
-        "Comma-separated `<repo>#<n>` of the parked items; empty when none",
+        "Comma-separated `<repo>#<n>` of the items `parked` counts; empty when none",
     ),
     TIMESTAMP,
 ];
@@ -475,13 +478,13 @@ pub const EVENTS: &[EventSpec] = &[
     },
     EventSpec {
         name: QUEUE_ITEM_PARKED,
-        description: "The milestone queue parked an item for a person: its ticket run failed, its review was a COMMENT, or `verify-and-merge` refused to merge its PR",
+        description: "A milestone queue item failed or needs a sign-off: its ticket run failed, `verify-and-merge` refused to merge its PR, or its review was a COMMENT",
         is_workflow: false,
         fields: QUEUE_ITEM_PARKED_FIELDS,
     },
     EventSpec {
         name: QUEUE_EMPTY,
-        description: "The milestone queue has nothing left to run: every item merged, parked or cancelled",
+        description: "The milestone queue has nothing left to run: every item merged, failed, waits for a sign-off or on another item, or was cancelled",
         is_workflow: false,
         fields: QUEUE_EMPTY_FIELDS,
     },

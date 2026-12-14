@@ -9,8 +9,11 @@
 //! sign-off ([`approve_item`]) resumes an item parked on a COMMENT review.
 //!
 //! A failure parks the item instead of ending it (#3497): [`parking`] parks every queued item
-//! downstream of a parked one, and [`retry_item`] re-queues a parked item (resuming its run
+//! downstream of a parked one, and [`retry`] re-queues a parked item (resuming its run
 //! from a step, or starting over) and lets the dependents go back to `pending`.
+//!
+//! `parked` is the stored state and the JSON value. People read "failed", "sign-off" or
+//! "waiting" instead ([`parking::park_kind`], #3848).
 //!
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
 //! waits at a gate gives its slot up, and once a person answers it waits for a free one.
@@ -39,6 +42,7 @@ use crate::workflow::WaitGateSummary;
 
 pub mod parking;
 pub mod readiness;
+pub mod retry;
 pub mod runner;
 pub mod slots;
 pub mod wait;
@@ -48,9 +52,14 @@ mod runner_tests;
 #[cfg(test)]
 mod tests;
 
+pub use parking::{park_kind, ParkKind};
 pub use readiness::{
     evaluate, merge_ahead, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
+};
+pub use retry::{
+    retry_item, retry_item_by_id, retry_plan, RetryAction, RetryOption, RetryOutcome, RetryPlan,
+    RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use runner::RunnerStatus;
 pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};
@@ -269,6 +278,14 @@ impl QueueItem {
     /// `<repo-slug>#<source-id>`, the form `resolve_item` accepts.
     pub fn label(&self) -> String {
         format!("{}#{}", self.repo_slug, self.ticket_source_id)
+    }
+
+    /// The state in the word people read: `parked` shows as `failed`, `sign-off` or `waiting`.
+    pub fn shown_state(&self) -> &'static str {
+        match park_kind(self) {
+            Some(kind) => kind.as_str(),
+            None => self.state.as_str(),
+        }
     }
 }
 
@@ -681,11 +698,11 @@ pub fn item_pr_url(conn: &Connection, config: &Config, item: &QueueItem) -> Resu
 pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
     let item = resolve_item(conn, spec)?;
     if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
-        let why = match (&item.state, &item.parked_reason) {
-            (QueueState::Parked, Some(reason)) => {
-                format!("it is parked, but not for sign-off ({reason})")
-            }
-            (state, _) => format!("it is {state}, not parked for sign-off"),
+        let reason = item.parked_reason.as_deref().unwrap_or("no reason given");
+        let why = match park_kind(&item) {
+            Some(ParkKind::Failed) => format!("it failed for another reason ({reason})"),
+            Some(ParkKind::Waiting) => format!("it is held back by another item ({reason})"),
+            _ => format!("it is {}, not waiting for a sign-off", item.state),
         };
         return Err(ConductorError::InvalidInput(format!(
             "{} can't be approved: {why}",
@@ -728,138 +745,6 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
     // Its dependents were parked behind the sign-off; they wait on the merge now.
     parking::reconcile_parked(conn)?;
     get_item(conn, &item.id)
-}
-
-/// What [`retry_item`] did.
-#[derive(Debug, Clone)]
-pub struct RetryOutcome {
-    /// The item after the retry.
-    pub item: QueueItem,
-    /// The labels of the dependents parked behind it that go back to `pending`.
-    pub unparked: Vec<String>,
-    /// The step the item's run resumes from, when the retry resumes it.
-    pub resume_from_step: Option<String>,
-}
-
-/// Re-queue a parked item (`conductor queue retry`; the one path the CLI and MCP share).
-///
-/// - A `run` park (or a legacy `failed` item) starts a fresh run (`pending`; readiness makes it
-///   `ready`), or with `from_step` resumes the parked run from that step (`ready`, the runner
-///   does the resume through its admission check and cap).
-/// - A `merge` park reruns `verify-and-merge` (`approved`). `from_step` doesn't apply to it.
-/// - A `dependency` park is refused (retry the item it waits on), and so is a park waiting for
-///   a sign-off (`queue approve`).
-///
-/// The item's dependents parked behind it go back to `pending` and become `ready` once it
-/// merges.
-pub fn retry_item(conn: &Connection, spec: &str, from_step: Option<&str>) -> Result<RetryOutcome> {
-    let item = resolve_item(conn, spec)?;
-    let label = item.label();
-    if !matches!(item.state, QueueState::Parked | QueueState::Failed) {
-        return Err(ConductorError::InvalidInput(format!(
-            "{label} is {}, not parked; only a parked item can be retried",
-            item.state
-        )));
-    }
-    let lane = item.parked_from.unwrap_or(ParkedFrom::Run);
-    if lane == ParkedFrom::Dependency {
-        let root = item
-            .parked_on
-            .as_deref()
-            .and_then(|id| get_item(conn, id).ok())
-            .map(|r| r.label());
-        return Err(ConductorError::InvalidInput(match root {
-            Some(root) => format!("{label} waits on parked {root}; retry that instead"),
-            None => {
-                format!("{label} waits on a parked item; it is released at the runner's next poll")
-            }
-        }));
-    }
-    if item.sign_off == Some(SignOff::Needed) {
-        return Err(ConductorError::InvalidInput(format!(
-            "{label} is waiting for a sign-off; run `conductor queue approve {label}`"
-        )));
-    }
-    if lane == ParkedFrom::Merge && from_step.is_some() {
-        return Err(ConductorError::InvalidInput(format!(
-            "{label} was parked by verify-and-merge, which reruns from the start; \
-             --from-step applies only to a parked ticket run"
-        )));
-    }
-    let unparked: Vec<String> = query_collect(
-        conn,
-        &format!("{ITEM_SELECT} WHERE q.parked_on = :id AND q.state = 'parked'"),
-        named_params! { ":id": item.id },
-        row_to_item,
-    )?
-    .iter()
-    .map(QueueItem::label)
-    .collect();
-
-    // Every UPDATE rechecks the state, so a runner moving the item meanwhile wins.
-    let guard = "AND state IN ('parked', 'failed')";
-    let now = Utc::now().to_rfc3339();
-    let n = match (lane, from_step) {
-        (ParkedFrom::Merge, _) => conn.execute(
-            &format!(
-                "UPDATE queue_items SET state = 'approved', {CLEAR_PARK_SQL}, merge_run_id = NULL, \
-                 updated_at = :now WHERE id = :id {guard}"
-            ),
-            named_params! { ":now": now, ":id": item.id },
-        )?,
-        (_, None) => conn.execute(
-            &format!(
-                "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, workflow_run_id = NULL, \
-                 resume_from_step = NULL, updated_at = :now WHERE id = :id {guard}"
-            ),
-            named_params! { ":now": now, ":id": item.id },
-        )?,
-        (_, Some(step)) => {
-            check_resumable(conn, &item, step)?;
-            conn.execute(
-                &format!(
-                    "UPDATE queue_items SET state = 'ready', {CLEAR_PARK_SQL}, resume_from_step = :step, \
-                     updated_at = :now WHERE id = :id {guard}"
-                ),
-                named_params! { ":step": step, ":now": now, ":id": item.id },
-            )?
-        }
-    };
-    if n == 0 {
-        return Err(ConductorError::InvalidInput(format!(
-            "{label} changed while it was being retried; check `conductor queue status`"
-        )));
-    }
-    parking::reconcile_parked(conn)?;
-    Ok(RetryOutcome {
-        item: get_item(conn, &item.id)?,
-        unparked,
-        resume_from_step: from_step.map(str::to_string),
-    })
-}
-
-/// A `--from-step` retry resumes the item's recorded run: it must exist, be resumable and
-/// have a step with that name, or the runner would only park the item again.
-fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()> {
-    let label = item.label();
-    let run_id = item.workflow_run_id.as_deref().ok_or_else(|| {
-        ConductorError::InvalidInput(format!(
-            "{label} has no run to resume; retry it without --from-step to start a new run"
-        ))
-    })?;
-    let run = crate::workflow::get_workflow_run(conn, run_id)?.ok_or_else(|| {
-        ConductorError::InvalidInput(format!(
-            "{label}'s run {run_id} no longer exists; retry it without --from-step"
-        ))
-    })?;
-    crate::workflow::validate_resume_preconditions(&run.status, false, Some(step))?;
-    let steps = crate::workflow::get_workflow_steps(conn, run_id)?;
-    if !steps.iter().any(|s| s.step_name == step) {
-        return Err(ConductorError::InvalidInput(format!(
-            "step '{step}' not found in {label}'s run {run_id}"
-        )));
-    }
-    Ok(())
 }
 
 /// Record the PR number of an item whose run opened one.
@@ -1134,6 +1019,9 @@ pub struct QueueStatusItem {
     pub ticket_id: String,
     pub title: String,
     pub url: String,
+    /// `parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is
+    /// `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as
+    /// failed, sign-off or waiting.
     pub state: QueueState,
     pub base_branch: String,
     pub workflow: String,
@@ -1151,6 +1039,9 @@ pub struct QueueStatusItem {
     pub resume_from_step: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// What a retry of a failed item can do, the recommended option first. `null` when there is
+    /// nothing to retry.
+    pub retry: Option<RetryPlan>,
     /// The blockers that keep a `pending` item from starting.
     pub waiting_on: Vec<QueueStatusBlocker>,
     /// The gate where the item's run waits for a person.
@@ -1234,6 +1125,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_gate,
             waiting_for_merge,
             waiting_for_slot,
+            retry,
         } = e;
         let QueueItem {
             id,
@@ -1281,6 +1173,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             resume_from_step,
             created_at,
             updated_at,
+            retry: retry.clone(),
             waiting_on: waiting_on.iter().map(QueueStatusBlocker::from).collect(),
             waiting_gate: waiting_gate.as_ref().map(QueueStatusGate::from),
             waiting_for_merge: waiting_for_merge.as_ref().map(QueueStatusMerge::from),

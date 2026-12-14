@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, ParkedFrom, Placement, QueueState, RunnerStatus,
-    SignOff, StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, ParkKind, Placement, QueueState, RunnerStatus,
+    StatusEntry,
 };
 
 use crate::color::{self, Painter};
@@ -209,27 +209,21 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     lines.join("\n")
 }
 
-/// The STATE column: the state, the sign-off a parked item needs from `queue approve`, and
-/// `waiting` for an item parked only because an item it depends on is. The style goes with it.
+/// The STATE column: the state, or for a stored `parked` what it means: `failed`, `sign-off`
+/// (`queue approve` gives it) or `waiting` behind an item it depends on. The style goes with it.
 fn state_label(e: &StatusEntry) -> (&'static str, Style) {
-    let state = e.item.state;
-    match state {
-        QueueState::Parked => match (e.item.sign_off, e.item.parked_from) {
-            (Some(SignOff::Needed), _) => ("sign-off", color::ATTENTION),
-            (_, Some(ParkedFrom::Dependency)) => ("waiting", color::MUTED),
-            _ => (state.as_str(), color::ATTENTION),
+    let style = match e.item.state {
+        QueueState::Parked | QueueState::Failed => match queue::park_kind(&e.item) {
+            Some(ParkKind::Waiting) => color::MUTED,
+            _ => color::ATTENTION,
         },
-        QueueState::Failed => (state.as_str(), color::ATTENTION),
-        QueueState::Gated => (state.as_str(), color::WAITING_FOR_PERSON),
-        QueueState::Merging if e.waiting_gate.is_some() => {
-            (state.as_str(), color::WAITING_FOR_PERSON)
-        }
-        QueueState::Merging | QueueState::Running => (state.as_str(), color::ACTIVE),
-        QueueState::Approved | QueueState::Ready => (state.as_str(), color::DEFAULT),
-        QueueState::Pending | QueueState::Merged | QueueState::Cancelled => {
-            (state.as_str(), color::MUTED)
-        }
-    }
+        QueueState::Gated => color::WAITING_FOR_PERSON,
+        QueueState::Merging if e.waiting_gate.is_some() => color::WAITING_FOR_PERSON,
+        QueueState::Merging | QueueState::Running => color::ACTIVE,
+        QueueState::Approved | QueueState::Ready => color::DEFAULT,
+        QueueState::Pending | QueueState::Merged | QueueState::Cancelled => color::MUTED,
+    };
+    (e.item.shown_state(), style)
 }
 
 /// The line that says how many finished items the table leaves out.
@@ -293,7 +287,13 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
                 i.parked_reason.as_deref(),
                 i.resume_from_step.as_deref(),
             ) {
-                (QueueState::Parked | QueueState::Failed, Some(r), _) => r.to_string(),
+                (QueueState::Parked | QueueState::Failed, reason, _) => {
+                    let reason = reason.unwrap_or("no reason given");
+                    match &e.retry {
+                        Some(plan) => format!("{reason}; retry: {}", plan.command(&i.label())),
+                        None => reason.to_string(),
+                    }
+                }
                 // A retry with --from-step: the runner resumes the run when it has a slot.
                 (QueueState::Ready | QueueState::Running, _, Some(step)) => {
                     format!("resume from step {step}")
@@ -347,7 +347,10 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::queue::{QueueItem, WaitingForMerge, WaitingForSlot};
+    use conductor_core::queue::{
+        ParkedFrom, QueueItem, RetryAction, RetryOption, RetryPlan, SignOff, WaitingForMerge,
+        WaitingForSlot,
+    };
     use conductor_core::workflow::WaitGateSummary;
 
     #[test]
@@ -407,6 +410,7 @@ mod tests {
             waiting_gate: None,
             waiting_for_merge: None,
             waiting_for_slot: None,
+            retry: None,
         }
     }
 
@@ -446,7 +450,7 @@ mod tests {
         const CYAN: &str = "\x1b[36m";
         const DIM: &str = "\x1b[2m";
         let cases = [
-            (entry(QueueState::Parked, None), RED, "parked   "),
+            (entry(QueueState::Parked, None), RED, "failed   "),
             (
                 entry(QueueState::Parked, Some(SignOff::Needed)),
                 RED,
@@ -565,16 +569,52 @@ mod tests {
         assert!(parked.contains("TICKETRU"), "{parked}");
 
         let plain = plain_text(&[entry(QueueState::Parked, None)]);
-        assert!(plain.contains("parked"), "{plain}");
+        assert!(
+            plain.contains("failed") && !plain.contains("parked"),
+            "{plain}"
+        );
+    }
+
+    /// People read "failed" with the reason and the command; the JSON state stays `parked`.
+    #[test]
+    fn status_text_shows_a_failed_item_with_its_retry_command() {
+        let mut failed = entry(QueueState::Parked, None);
+        failed.item.parked_reason = Some("failed at verify: boom".into());
+        failed.retry = Some(RetryPlan {
+            options: vec![
+                RetryOption {
+                    action: RetryAction::Resume,
+                    from_step: Some("verify".into()),
+                    description: "Resumes".into(),
+                },
+                RetryOption {
+                    action: RetryAction::StartOver,
+                    from_step: None,
+                    description: "Starts over".into(),
+                },
+            ],
+        });
+        let text = plain_text(std::slice::from_ref(&failed));
+        assert!(
+            text.ends_with(
+                "failed at verify: boom; retry: conductor queue retry alpha#7 --from-step verify"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("parked"), "{text}");
+
+        let json = conductor_core::queue::status_json(&[failed], &RunnerStatus::default());
+        assert_eq!(json["items"][0]["state"], "parked");
+        assert_eq!(json["items"][0]["retry"]["options"][0]["action"], "resume");
     }
 
     #[test]
     fn status_text_shows_dependency_parks_and_pending_resumes() {
         let mut waiting = parked_behind_another();
-        waiting.item.parked_reason = Some("waiting on parked alpha#3".into());
+        waiting.item.parked_reason = Some("waiting on alpha#3".into());
         let text = plain_text(&[waiting]);
         assert!(
-            text.contains("waiting ") && text.contains("waiting on parked alpha#3"),
+            text.contains("waiting ") && text.ends_with("waiting on alpha#3"),
             "{text}"
         );
 

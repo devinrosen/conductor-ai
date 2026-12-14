@@ -139,6 +139,10 @@ pub enum ConductorError {
     #[error("{}", .0.message)]
     UsageAdmissionRefused(Box<crate::usage::admission::AdmissionDecision>),
 
+    /// A queue item can't be retried, or not in the way asked (#3848). Nothing was changed.
+    #[error("{}", .0.message)]
+    QueueRetryRefused(Box<crate::queue::RetryRefusal>),
+
     #[error("notification error: {0}")]
     Notification(String),
 }
@@ -183,6 +187,7 @@ impl ConductorError {
             Self::TicketNotFound { .. } => 25,
             Self::TicketAlreadyLinked => 26,
             Self::InvalidInput(_) => 27,
+            Self::QueueRetryRefused(_) => 28,
             Self::Git(_) => 30,
             Self::GhCli(_) => 31,
             Self::TicketSync(_) => 32,
@@ -230,6 +235,10 @@ mod tests {
             ConductorError::TicketNotFound { id: "t".into() },
             ConductorError::TicketAlreadyLinked,
             ConductorError::InvalidInput("bad".into()),
+            ConductorError::QueueRetryRefused(Box::new(crate::queue::RetryRefusal {
+                reason: crate::queue::RetryRefusalReason::NotFailed,
+                message: "refused".into(),
+            })),
             ConductorError::Git(SubprocessFailure::from_message("git", "err".into())),
             ConductorError::GhCli(SubprocessFailure::from_message("gh", "err".into())),
             ConductorError::TicketSync("sync".into()),

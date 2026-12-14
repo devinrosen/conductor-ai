@@ -540,7 +540,7 @@ A worktree's folder and branch were removed (delete, cleanup, ticket sync or pur
 
 #### `queue.item_parked`
 
-The milestone queue parked an item for a person: its ticket run failed, its review was a COMMENT, or `verify-and-merge` refused to merge its PR.
+A milestone queue item failed or needs a sign-off: its ticket run failed, `verify-and-merge` refused to merge its PR, or its review was a COMMENT.
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -549,33 +549,33 @@ The milestone queue parked an item for a person: its ticket run failed, its revi
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
 | `RUNKON_NOTIFY_FIELD_PR_NUMBER` | yes | The PR's number; empty when not known |
 | `RUNKON_NOTIFY_FIELD_PR_URL` | yes | The PR's URL; empty when not known |
-| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the item was parked, one line |
+| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the item failed or needs a sign-off, one line |
 | `RUNKON_NOTIFY_FIELD_SIGN_OFF_NEEDED` | yes | `true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false` |
 | `RUNKON_NOTIFY_FIELD_MERGE_RUN_ID` | yes | The `verify-and-merge` run that refused; empty when none ran |
 | `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The run that failed (the ticket run or `verify-and-merge`); empty when none |
 | `RUNKON_NOTIFY_FIELD_FAILED_STEP` | yes | The step the run failed at; empty when not known |
-| `RUNKON_NOTIFY_FIELD_DEPENDENTS` | yes | Comma-separated `<repo>#<n>` of the items parked with it because they depend on it; empty when none |
+| `RUNKON_NOTIFY_FIELD_DEPENDENTS` | yes | Comma-separated `<repo>#<n>` of the items that now wait on it because they depend on it; empty when none |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
 #### `queue.empty`
 
-The milestone queue has nothing left to run: every item merged, parked or cancelled.
+The milestone queue has nothing left to run: every item merged, failed, waits for a sign-off or on another item, or was cancelled.
 
 | Variable | Always set | Description |
 |---|---|---|
 | `RUNKON_NOTIFY_FIELD_MERGED` | yes | How many items merged |
-| `RUNKON_NOTIFY_FIELD_PARKED` | yes | How many items are parked |
+| `RUNKON_NOTIFY_FIELD_PARKED` | yes | How many items failed, need a sign-off or wait on one that does |
 | `RUNKON_NOTIFY_FIELD_CANCELLED` | yes | How many items were cancelled |
-| `RUNKON_NOTIFY_FIELD_PARKED_TICKETS` | yes | Comma-separated `<repo>#<n>` of the parked items; empty when none |
+| `RUNKON_NOTIFY_FIELD_PARKED_TICKETS` | yes | Comma-separated `<repo>#<n>` of the items `parked` counts; empty when none |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
 <!-- END GENERATED: notify-events -->
 
 ### Queue events
 
-`queue.item_parked` fires from the queue runner (`conductor queue run`) when it parks an item: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), or it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). The items parked because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the park time, so a restarted runner doesn't announce a park twice.
+`queue.item_parked` fires from the queue runner (`conductor queue run`) when an item fails or needs a sign-off: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), or it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). The items that wait on it because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the time it stopped, so a restarted runner doesn't announce it twice. The title and body say "failed"; the event keeps its name, because hooks filter on it.
 
-`queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, parked or cancelled), with the counts and the parked tickets. A runner started on an idle queue says nothing. See [queue.md](queue.md).
+`queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, failed, waiting or cancelled). The body counts the failed items, the sign-offs and the items waiting on another apart; `parked` and `parked_tickets` hold them together. A runner started on an idle queue says nothing. See [queue.md](queue.md).
 
 ### Worktree events
 

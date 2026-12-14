@@ -480,7 +480,7 @@
             ]
           },
           "code": {
-            "description": "Why a gate answer was refused: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. Only on a refused gate answer.",
+            "description": "Why a gate answer or a queue retry was refused. Only on those refusals. A gate answer:\n`gate_step_id_required`, `gate_already_answered` or `gate_not_waiting`. A queue retry:\n`queue_item_not_found`, `queue_item_not_failed`, `queue_item_waiting`,\n`queue_item_needs_sign_off`, `queue_retry_unavailable` or `queue_item_changed`.",
             "type": [
               "string",
               "null"
@@ -885,6 +885,77 @@
         ],
         "type": "string"
       },
+      "QueueRetryRequest": {
+        "additionalProperties": false,
+        "description": "What a retry should do. Send an option of the item's `retry` in `/api/queue`.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RetryAction",
+                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over."
+              }
+            ]
+          },
+          "from_step": {
+            "description": "The step to resume the run from, only with the action `resume` (or alone, which means\n`resume`). Without it, `resume` takes the recommended step.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "QueueRetryResponse": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RetryAction",
+            "description": "What the retry does."
+          },
+          "from_step": {
+            "description": "The step the run resumes from; `null` unless `action` is `resume`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "message": {
+            "description": "What happens now, in words for a person.",
+            "type": "string"
+          },
+          "runner_running": {
+            "description": "Whether the queue runner is running. Without it the retry is recorded, but nothing starts.",
+            "type": "boolean"
+          },
+          "status": {
+            "description": "Always `retrying`.",
+            "type": "string"
+          },
+          "unparked": {
+            "description": "`<repo>#<n>` of the items that waited behind this one and go back to pending.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "status",
+          "item_id",
+          "action",
+          "unparked",
+          "runner_running",
+          "message"
+        ],
+        "type": "object"
+      },
       "QueueState": {
         "description": "Where a queue item is in its life. `pending` and `ready` are decided by [`readiness`];\nthe rest belong to the runner.",
         "enum": [
@@ -1062,6 +1133,17 @@
               "null"
             ]
           },
+          "retry": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RetryPlan",
+                "description": "What a retry of a failed item can do, the recommended option first. `null` when there is\nnothing to retry."
+              }
+            ]
+          },
           "sign_off": {
             "oneOf": [
               {
@@ -1073,7 +1155,8 @@
             ]
           },
           "state": {
-            "$ref": "#/components/schemas/QueueState"
+            "$ref": "#/components/schemas/QueueState",
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as\nfailed, sign-off or waiting."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -1300,6 +1383,55 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RetryAction": {
+        "description": "What a retry does with a failed item.",
+        "enum": [
+          "merge_again",
+          "resume",
+          "start_over"
+        ],
+        "type": "string"
+      },
+      "RetryOption": {
+        "description": "One thing a retry of an item can do.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RetryAction"
+          },
+          "description": {
+            "description": "What it does, in a sentence for a person.",
+            "type": "string"
+          },
+          "from_step": {
+            "description": "The step `resume` resumes the run from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "description"
+        ],
+        "type": "object"
+      },
+      "RetryPlan": {
+        "description": "What a retry of a failed item can do.",
+        "properties": {
+          "options": {
+            "description": "The recommended one first. Never empty.",
+            "items": {
+              "$ref": "#/components/schemas/RetryOption"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "options"
+        ],
         "type": "object"
       },
       "RunActionResponse": {
@@ -2401,6 +2533,107 @@
         "tags": [
           "queue"
         ]
+      }
+    },
+    "/api/queue/{item_id}/retry": {
+      "post": {
+        "description": "Only requests from localhost are accepted. `retry` of the item in `/api/queue` lists what a\nretry can do. The request starts no run itself: the queue runner does.",
+        "operationId": "retry_queue_item",
+        "parameters": [
+          {
+            "description": "Queue item ID (`id` in `/api/queue`)",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/QueueRetryRequest"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "What the retry should do; the body may be left out"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueRetryResponse"
+                }
+              }
+            },
+            "description": "The retry is recorded, and the queue runner picks it up. `message` says what happens, also when no runner is running"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No queue item has this ID (`code` is `queue_item_not_found`)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (the action or step doesn't apply, or the run can't be resumed) or `queue_item_changed` (it changed during the retry: fetch the queue again)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Malformed request body, an unknown field, or a `from_step` that doesn't fit the action; nothing changed"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Retry a failed item of the milestone queue.",
+        "tags": [
+          "queue"
+        ],
+        "x-localhost-only": true
       }
     },
     "/api/repos": {

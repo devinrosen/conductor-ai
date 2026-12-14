@@ -55,7 +55,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::parking::reconcile_parked;
+use super::parking::{park_kind, reconcile_parked, ParkKind};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
@@ -130,6 +130,12 @@ pub struct QueueEmptySummary {
     pub cancelled: usize,
     /// `<repo>#<n>` of the parked items.
     pub parked_tickets: Vec<String>,
+    /// The parked items again, by what they mean to a person: the ones that failed, ...
+    pub failed: Vec<String>,
+    /// ... the ones that need a sign-off, ...
+    pub needs_sign_off: Vec<String>,
+    /// ... and the ones that wait behind another.
+    pub waiting: Vec<String>,
     /// Identifies this emptying (the newest item change), so two runners or a restart
     /// mid-tick announce it once.
     pub dedup_key: String,
@@ -498,7 +504,10 @@ impl RunnerState {
                 self.start_failures.remove(&item.id);
                 report.moved.push(item.id.clone());
             }
-            Err(e) => note_error(report, format!("parking {} ({reason}): {e}", item.label())),
+            Err(e) => note_error(
+                report,
+                format!("recording that {} failed ({reason}): {e}", item.label()),
+            ),
         }
     }
 
@@ -575,7 +584,10 @@ pub fn tick(
             report.moved.extend(r.parked.into_iter().map(|(id, _)| id));
             report.moved.extend(r.unparked);
         }
-        Err(e) => note_error(&mut report, format!("parking dependents: {e}")),
+        Err(e) => note_error(
+            &mut report,
+            format!("updating the items that wait behind another: {e}"),
+        ),
     }
 
     if stop {
@@ -641,6 +653,13 @@ fn check_queue_empty(
         .iter()
         .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
         .collect();
+    let of_kind = |kind: ParkKind| -> Vec<String> {
+        parked
+            .iter()
+            .filter(|i| park_kind(i) == Some(kind))
+            .map(|i| i.label())
+            .collect()
+    };
     let newest = items
         .iter()
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
@@ -650,6 +669,9 @@ fn check_queue_empty(
         parked: parked.len(),
         cancelled: count(QueueState::Cancelled),
         parked_tickets: parked.iter().map(|i| i.label()).collect(),
+        failed: of_kind(ParkKind::Failed),
+        needs_sign_off: of_kind(ParkKind::SignOff),
+        waiting: of_kind(ParkKind::Waiting),
         dedup_key: format!("{}:{}", newest.id, newest.updated_at),
     };
     host.notify_queue_empty(conn, config, &summary);
