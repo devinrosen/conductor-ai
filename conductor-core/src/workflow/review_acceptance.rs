@@ -276,7 +276,9 @@ fn judge(conn: &Connection, gate: &GateRow) -> Result<AcceptanceLookup> {
         }));
     };
     if gate.status != "completed" {
-        return Ok(AcceptanceLookup::void("the approved review stop was superseded"));
+        return Ok(AcceptanceLookup::void(
+            "the approved review stop was superseded",
+        ));
     }
     let person = gate
         .approved_by
@@ -383,7 +385,9 @@ fn reviewed_after(conn: &Connection, root_run_id: &str, since: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{insert_test_repo, insert_test_wf_run, insert_test_wf_step, setup_db};
+    use crate::test_helpers::{
+        insert_test_repo, insert_test_wf_run, insert_test_wf_step, setup_db,
+    };
     use rusqlite::params;
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

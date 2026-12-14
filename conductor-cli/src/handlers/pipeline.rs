@@ -624,7 +624,9 @@ fn find_acceptance(
     let Some(repo_id) = run.repo_id.as_deref() else {
         return Ok(not_accepted("the run that asks has no registered repo"));
     };
-    Ok(review_acceptance::acceptance_for_pr(conn, repo_id, pr, head)?)
+    Ok(review_acceptance::acceptance_for_pr(
+        conn, repo_id, pr, head,
+    )?)
 }
 
 /// One line of JSON: `accepted`, `reason` and, for an acceptance, its fields.
