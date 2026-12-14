@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "REST API server for Conductor"
+default-run = "conductor-web"
 
 [[bin]]
 name = "conductor-web"
 path = "src/main.rs"
+
+[[bin]]
+name = "gen-api-docs"
+path = "src/bin/gen_api_docs.rs"
 
 [dependencies]
 conductor-core = { path = "../conductor-core", features = ["openapi"] }

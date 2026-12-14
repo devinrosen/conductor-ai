@@ -1,13 +1,34 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use conductor_core::error::ConductorError;
+use conductor_core::usage::admission::AdmissionDecision;
+use serde::Serialize;
+
+/// The JSON body of every error a handler answers.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ErrorResponse {
+    /// What went wrong, in words for a person.
+    pub error: String,
+    /// The usage check that refused the run. Only on the 409 of a refused resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<AdmissionDecision>,
+}
+
+impl ErrorResponse {
+    fn new(error: String) -> Self {
+        Self {
+            error,
+            admission: None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum ApiError {
     Core(ConductorError),
     Internal(String),
-    /// A structured 409 Conflict response with a typed JSON body (a usage admission refusal).
-    Conflict(serde_json::Value),
+    /// A 409 Conflict with its whole body (a usage admission refusal).
+    Conflict(Box<ErrorResponse>),
     /// 404 Not Found for cases not covered by ConductorError variants.
     NotFound(String),
     /// 422 Unprocessable Entity (malformed or incomplete request body).
@@ -57,8 +78,7 @@ impl IntoResponse for ApiError {
                 (status, msg)
             }
         };
-        let body = serde_json::json!({ "error": message });
-        (status, axum::Json(body)).into_response()
+        (status, axum::Json(ErrorResponse::new(message))).into_response()
     }
 }
 
@@ -88,6 +108,51 @@ impl From<tokio::task::JoinError> for ApiError {
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+    use serde_json::{json, Value};
+
+    async fn body_json(err: ApiError) -> (StatusCode, Value) {
+        let response = err.into_response();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn plain_error_body_has_only_the_message() {
+        let (status, body) = body_json(ApiError::NotFound("no such thing".into())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, json!({"error": "no such thing"}));
+    }
+
+    #[tokio::test]
+    async fn admission_refusal_body_has_the_decision() {
+        let admission = json!({
+            "admitted": false,
+            "forced": false,
+            "reason": "five_hour_over",
+            "workflow": "wf",
+            "repo_id": null,
+            "size": {"cost_usd": 2.5, "duration_secs": 60, "samples": 3, "source": "repo"},
+            "five_hour": null,
+            "seven_day": null,
+            "checked_at": "2026-01-01T00:00:00Z",
+            "probed": false,
+            "probe_error": null,
+            "message": "over the limit",
+        });
+        let (status, body) = body_json(ApiError::Conflict(Box::new(ErrorResponse {
+            error: "over the limit".into(),
+            admission: Some(serde_json::from_value(admission.clone()).unwrap()),
+        })))
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"error": "over the limit", "admission": admission})
+        );
+    }
 
     #[test]
     fn internal_variant_maps_to_500() {

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use conductor_core::agent::{AgentManager, AgentRun, AgentRunStatus, FeedbackRequest};
 use conductor_core::error::ConductorError;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
 use crate::state::AppState;
 
@@ -13,16 +13,21 @@ use crate::state::AppState;
 
 #[derive(serde::Deserialize, utoipa::IntoParams)]
 pub struct ListAllAgentRunsQuery {
+    /// Only runs with this status: `running`, `waiting_for_feedback`, `idle`, `completed`,
+    /// `failed` or `cancelled`. Left out or empty, runs with any status are returned.
     pub status: Option<String>,
 }
 
-/// List all agent runs globally, with optional `?status=` filter.
+/// List the newest agent runs of all repos, up to 500.
 #[utoipa::path(
     get,
     path = "/api/agent/runs",
     params(ListAllAgentRunsQuery),
     responses(
         (status = 200, description = "List of all agent runs", body = Vec<AgentRun>),
+        (status = 400, description = "Unknown status (JSON), or malformed query string (plain text)",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "agents",
 )]
@@ -46,7 +51,7 @@ pub async fn list_all_agent_runs(
     Ok(Json(runs))
 }
 
-/// Get a single agent run by its ID (globally scoped, no worktree required).
+/// Get one agent run.
 #[utoipa::path(
     get,
     path = "/api/agent/runs/{id}",
@@ -55,7 +60,8 @@ pub async fn list_all_agent_runs(
     ),
     responses(
         (status = 200, description = "Agent run", body = AgentRun),
-        (status = 404, description = "Agent run not found"),
+        (status = 400, description = "Agent run not found: this route answers 400, not 404", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "agents",
 )]
@@ -75,7 +81,9 @@ pub async fn get_agent_run_by_id(
 
 // ── Feedback (human-in-the-loop) ──────────────────────────────────────
 
-/// List all feedback requests for a given agent run ID (globally scoped).
+/// List the questions an agent run has asked, with their answers.
+///
+/// An unknown run ID gives an empty list.
 #[utoipa::path(
     get,
     path = "/api/agent/runs/{id}/feedback",
@@ -84,6 +92,7 @@ pub async fn get_agent_run_by_id(
     ),
     responses(
         (status = 200, description = "List of feedback requests for the run", body = Vec<FeedbackRequest>),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "agents",
 )]
@@ -102,7 +111,7 @@ pub struct SubmitFeedbackBody {
     pub response: String,
 }
 
-/// Submit a response to a pending feedback request (resumes the agent).
+/// Answer an agent's pending question, which resumes the agent.
 #[utoipa::path(
     post,
     path = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
@@ -113,7 +122,12 @@ pub struct SubmitFeedbackBody {
     request_body(content = SubmitFeedbackBody, description = "Feedback response"),
     responses(
         (status = 200, description = "Updated feedback request", body = FeedbackRequest),
-        (status = 404, description = "Feedback request not found"),
+        (status = 400, description = "The feedback request belongs to another worktree (JSON), or the body is not valid JSON (plain text)",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "Feedback request not found", body = ErrorResponse),
+        (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
+        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
+        (status = 500, description = "The feedback request is no longer pending, or an internal error", body = ErrorResponse),
     ),
     tag = "agents",
 )]

@@ -5,7 +5,7 @@ use axum::Json;
 use conductor_core::error::Result as CoreResult;
 use conductor_core::queue::{self, runner, QueueStatus};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorResponse};
 use crate::state::AppState;
 
 #[utoipa::path(
@@ -13,10 +13,11 @@ use crate::state::AppState;
     path = "/api/queue",
     responses(
         (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
 )]
-/// GET /api/queue
+/// Show the milestone queue: the runner's state and the unfinished items.
 ///
 /// The fields of `conductor queue status --json`, read from the database alone: a request never
 /// asks GitHub and changes nothing. So `waiting_on[].reason` is always `not_merged`, and readiness

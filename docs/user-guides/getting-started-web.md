@@ -21,30 +21,12 @@ The server starts at **http://localhost:3000**. Check it with `curl http://local
 
 ## Routes
 
-The server has only the routes for the iPhone app, plus `/health` and the API reference:
+The server has only the routes for the iPhone app, plus `/health` and the API reference. Two files in git describe them, both generated from the code:
 
-| Method | Path |
-|---|---|
-| GET | `/api/events` (live events, as server-sent events) |
-| GET | `/api/repos` |
-| GET | `/api/repos/{id}/worktrees` |
-| GET | `/api/worktrees/{id}` |
-| POST | `/api/repos/{id}/sessions` (same machine only) |
-| GET | `/api/sessions/{handle}` (same machine only) |
-| GET | `/api/queue` |
-| GET | `/api/workflows/runs` |
-| GET | `/api/workflows/runs/{id}` |
-| GET | `/api/workflows/runs/{id}/steps` |
-| GET | `/api/workflows/runs/{id}/steps/{step_name}/log` |
-| POST | `/api/workflows/runs/{id}/cancel` |
-| POST | `/api/workflows/runs/{id}/resume` |
-| GET | `/api/workflows/runs/{id}/gate/plan` |
-| POST | `/api/workflows/runs/{id}/gate/approve` |
-| POST | `/api/workflows/runs/{id}/gate/reject` |
-| GET | `/api/agent/runs` |
-| GET | `/api/agent/runs/{id}` |
-| GET | `/api/agent/runs/{id}/feedback` |
-| POST | `/api/worktrees/{id}/agent/feedback/{feedback_id}/respond` |
+- [Route table](../api/routes.md): each route on one line, with what it does, whether it changes something, and whether it accepts only requests from localhost.
+- [OpenAPI document](../api/openapi.json): parameters, bodies, responses and errors. A running server has the same document at `/api/openapi.json`, with conductor's version.
+
+The API has no login: anyone who can reach the port can call it.
 
 For anything else, such as registering repos, creating worktrees, syncing tickets or starting runs, use the CLI, the TUI or the MCP server.
 

@@ -12,7 +12,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.conductor/cargo-target}"
 
 echo "==> Installing conductor-web from $REPO_ROOT..."
 cd "$REPO_ROOT"
-cargo install --path conductor-web --locked --force
+cargo install --path conductor-web --bin conductor-web --locked --force
 
 # conductor-web has no --version flag: running it starts the server.
 echo "==> Installed: ${CARGO_HOME:-$HOME/.cargo}/bin/conductor-web"

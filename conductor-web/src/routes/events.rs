@@ -8,11 +8,19 @@ use tokio_stream::StreamExt;
 
 use crate::state::AppState;
 
+/// Stream live events, as server-sent events.
+///
+/// Each message has an event name and a JSON `data` line, `{"event": <name>, "data": {…}}`. The
+/// names are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,
+/// `workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step` and `queue_changed`.
+///
+/// A client that falls too far behind loses events and gets a `lagged` event with the data
+/// `{"missed":true}`: fetch everything again. Events aren't replayed after a reconnect either.
 #[utoipa::path(
     get,
     path = "/api/events",
     responses(
-        (status = 200, description = "SSE event stream", body = String, content_type = "text/event-stream"),
+        (status = 200, description = "The event stream, which stays open", body = String, content_type = "text/event-stream"),
     ),
     tag = "events",
 )]

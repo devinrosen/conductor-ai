@@ -34,6 +34,7 @@ pub struct AdmissionRequest<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionReason {
     /// The projection is within the thresholds.
@@ -51,6 +52,7 @@ pub enum AdmissionReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunSizeSource {
     /// Median of the workflow's runs in this repo.
@@ -62,6 +64,7 @@ pub enum RunSizeSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RunSize {
     pub cost_usd: f64,
     pub duration_secs: i64,
@@ -70,6 +73,7 @@ pub struct RunSize {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct WindowCheck {
     pub estimated_pct: f64,
     /// Points per dollar.
@@ -84,6 +88,7 @@ pub struct WindowCheck {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AdmissionDecision {
     pub admitted: bool,
     /// Admitted only because of `force`: the check would have refused.

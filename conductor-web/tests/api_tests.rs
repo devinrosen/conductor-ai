@@ -8,8 +8,11 @@ use conductor_core::queue::{self, QueueState};
 use conductor_core::tickets::TicketSyncer;
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use utoipa::OpenApi;
 
+use conductor_web::api_docs::LOCALHOST_ONLY;
 use conductor_web::fallback::app_router;
+use conductor_web::openapi::ApiDoc;
 use conductor_web::state::AppState;
 
 /// Spawn a test server on a random port and return the base URL.
@@ -1159,6 +1162,11 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The OpenAPI document, as JSON.
+fn api_document() -> Value {
+    serde_json::to_value(ApiDoc::openapi()).unwrap()
+}
+
 #[tokio::test]
 async fn openapi_document_lists_exactly_the_kept_routes() {
     let server = TestServer::spawn(|_| {}).await;
@@ -1199,6 +1207,190 @@ async fn kept_routes_are_served() {
         if status == 404 {
             let body = resp.text().await.unwrap();
             assert!(!body.contains("no such API route"), "{method} {path}");
+        }
+    }
+}
+
+/// The document's `x-localhost-only` marks are on exactly the routes that refuse a request from
+/// another machine.
+#[tokio::test]
+async fn localhost_only_marks_match_the_server() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let conn = conductor_core::db::open_database(tmp.path()).unwrap();
+    let state = AppState::new(conn, Config::default(), tmp.path().to_path_buf(), 64);
+    let app = app_router().with_state(state);
+    let other_machine: SocketAddr = "192.168.1.100:0".parse().unwrap();
+    let doc = api_document();
+
+    for (method, path) in KEPT_ROUTES {
+        // A valid body, so that the request gets as far as the localhost check.
+        let body = if path.ends_with("/respond") {
+            json!({"response": "x"})
+        } else {
+            json!({})
+        };
+        let mut request = Request::builder()
+            .method(method.to_uppercase().as_str())
+            .uri(path.replace(['{', '}'], ""))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(other_machine));
+        let response = app.clone().oneshot(request).await.unwrap();
+
+        let status = response.status().as_u16();
+        assert!(
+            status != 415 && status != 422,
+            "{method} {path} answered {status} before any localhost check: send it a valid body"
+        );
+        // The event stream never ends, so only an error's body is read.
+        let refused = status >= 400 && {
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8_lossy(&bytes).contains("is only permitted from localhost")
+        };
+        let marked = doc["paths"][path][method][LOCALHOST_ONLY] == true;
+        assert_eq!(
+            refused, marked,
+            "{method} {path}: left: refused, right: marked {LOCALHOST_ONLY}"
+        );
+        if refused {
+            assert_eq!(status, 400, "{method} {path}");
+        }
+    }
+}
+
+/// Real failing requests answer with a status, content type and body that the document has.
+#[tokio::test]
+async fn documented_errors_match_the_server() {
+    type Ids<'a> = &'a [&'a str];
+    const JSON: &str = "application/json";
+    const TEXT: &str = "text/plain";
+
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "completed");
+        conductor_core::test_helpers::insert_test_agent_run(conn, "ar1", "w1");
+        let mgr = AgentManager::new(conn);
+        mgr.request_feedback("ar1", "Why?", None).unwrap();
+        let asked = mgr.list_feedback_for_run("ar1").unwrap();
+        mgr.submit_feedback(&asked[0].id, "Because").unwrap();
+    })
+    .await;
+    let base = &server.base;
+    let (_, runs) = get_json(format!("{base}/api/workflows/runs?status=completed")).await;
+    let run = runs[0]["id"].as_str().unwrap();
+    let (_, asked) = get_json(format!("{base}/api/agent/runs/ar1/feedback")).await;
+    let answered = asked[0]["id"].as_str().unwrap();
+
+    const WORKTREES: &str = "/api/repos/{id}/worktrees";
+    const SESSIONS: &str = "/api/repos/{id}/sessions";
+    const RESPOND: &str = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond";
+    const RUNS: &str = "/api/workflows/runs";
+    const LOG: &str = "/api/workflows/runs/{id}/steps/{step_name}/log";
+    const CANCEL: &str = "/api/workflows/runs/{id}/cancel";
+    const RESUME: &str = "/api/workflows/runs/{id}/resume";
+    const APPROVE: &str = "/api/workflows/runs/{id}/gate/approve";
+    const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
+    const ANSWER: &str = r#"{"response":"x"}"#;
+
+    // (documented path, query, IDs in the path's order, status, content type)
+    let gets: &[(&str, &str, Ids, u16, &str)] = &[
+        (WORKTREES, "", &["nope"], 404, JSON),
+        (WORKTREES, "?show_completed=maybe", &["r1"], 400, TEXT),
+        ("/api/worktrees/{id}", "", &["nope"], 404, JSON),
+        ("/api/agent/runs", "?status=bogus", &[], 400, JSON),
+        ("/api/agent/runs", "?status=a&status=b", &[], 400, TEXT),
+        ("/api/agent/runs/{id}", "", &["nope"], 400, JSON),
+        ("/api/sessions/{handle}", "", &["nope"], 400, JSON),
+        (RUNS, "?status=bogus", &[], 400, JSON),
+        (RUNS, "?limit=many", &[], 400, TEXT),
+        (RUNS, "?repo=nope", &[], 404, JSON),
+        ("/api/workflows/runs/{id}", "", &["nope"], 404, JSON),
+        (LOG, "?lines=many", &[run, "check"], 400, TEXT),
+        (LOG, "", &["nope", "check"], 404, JSON),
+        (LOG, "", &[run, "nope"], 500, JSON),
+        (LOG, "?mode=bogus", &[run, "check"], 500, JSON),
+        ("/api/workflows/runs/{id}/gate/plan", "", &[run], 404, JSON),
+    ];
+    // (documented path, IDs, request content type, body, status, content type)
+    let posts: &[(&str, Ids, &str, &str, u16, &str)] = &[
+        (RESPOND, &["w1", "nope"], JSON, ANSWER, 404, JSON),
+        (RESPOND, &["w2", answered], JSON, ANSWER, 400, JSON),
+        (RESPOND, &["w1", answered], JSON, ANSWER, 500, JSON),
+        (RESPOND, &["w1", answered], JSON, "{", 400, TEXT),
+        (RESPOND, &["w1", answered], JSON, "{}", 422, TEXT),
+        (RESPOND, &["w1", answered], TEXT, "{}", 415, TEXT),
+        (SESSIONS, &["nope"], JSON, "{}", 404, JSON),
+        (SESSIONS, &["nope"], JSON, "{", 400, TEXT),
+        (SESSIONS, &["nope"], JSON, r#"{"typo":1}"#, 422, TEXT),
+        (SESSIONS, &["nope"], TEXT, "{}", 415, TEXT),
+        (CANCEL, &["nope"], JSON, "", 404, JSON),
+        (CANCEL, &[run], JSON, "", 500, JSON),
+        (RESUME, &["nope"], JSON, "{}", 404, JSON),
+        (RESUME, &[run], JSON, "{}", 500, JSON),
+        (RESUME, &[run], JSON, "{", 400, TEXT),
+        (RESUME, &[run], JSON, r#"{"restart":"yes"}"#, 422, TEXT),
+        (RESUME, &[run], TEXT, "{}", 415, TEXT),
+        (APPROVE, &[run], JSON, "{}", 500, JSON),
+        (APPROVE, &["nope"], JSON, "{}", 500, JSON),
+        (APPROVE, &[run], JSON, "{", 400, TEXT),
+        (APPROVE, &[run], JSON, r#"{"selections":1}"#, 422, TEXT),
+        (APPROVE, &[run], TEXT, "{}", 415, TEXT),
+        (REJECT, &[run], JSON, "", 500, JSON),
+        (REJECT, &[run], JSON, "{", 422, JSON),
+    ];
+
+    /// `path` with its parameters replaced by `ids`, in order.
+    fn fill(path: &str, ids: &[&str]) -> String {
+        let mut ids = ids.iter();
+        path.split('/')
+            .map(|part| match part.starts_with('{') {
+                true => *ids.next().expect("an ID for each path parameter"),
+                false => part,
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    let client = reqwest::Client::new();
+    let mut cases = Vec::new();
+    for (path, query, ids, status, content_type) in gets {
+        let request = client.get(format!("{base}{}{query}", fill(path, ids)));
+        cases.push(("get", *path, request, *status, *content_type));
+    }
+    for (path, ids, sent_type, body, status, content_type) in posts {
+        let request = client
+            .post(format!("{base}{}", fill(path, ids)))
+            .header("content-type", *sent_type)
+            .body(body.to_string());
+        cases.push(("post", *path, request, *status, *content_type));
+    }
+
+    let doc = api_document();
+    for (method, path, request, status, content_type) in cases {
+        let case = format!("{method} {path}: {request:?}");
+        let resp = request.send().await.unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{case}");
+        let sent_type = resp.headers()["content-type"].to_str().unwrap().to_string();
+        assert_eq!(
+            sent_type.split(';').next(),
+            Some(content_type),
+            "{status} of {case}"
+        );
+        let documented = &doc["paths"][path][method]["responses"][status.to_string()];
+        assert!(
+            documented["content"][content_type].is_object(),
+            "{status} {content_type} isn't documented for {case}"
+        );
+        if content_type == JSON {
+            let body: Value = resp.json().await.unwrap();
+            assert_keys(&body, &[&["error"]]);
+            assert!(body["error"].is_string(), "{case}: {body}");
         }
     }
 }
