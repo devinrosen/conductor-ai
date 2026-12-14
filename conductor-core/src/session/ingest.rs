@@ -29,10 +29,10 @@ use serde_json::{json, Map, Value};
 use super::hook::{close_prompt_span, dismiss_pending};
 use super::transcript::{self, DenialKind, Parsed, Tokens};
 use crate::agent::status::{AgentRunStatus, FeedbackStatus};
-use crate::db::immediate;
 use crate::agent::types::{
     EVENT_KIND_PROMPT, EVENT_KIND_RESULT, EVENT_KIND_SYSTEM, INTERACTIVE_RUNTIME, META_KEY_USAGE,
 };
+use crate::db::immediate;
 use crate::error::Result;
 use crate::new_id;
 

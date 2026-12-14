@@ -362,9 +362,9 @@ mod tests {
         get_run_status, just_woke, long_awake, set_lease, SLEPT_LEASE,
     };
     use super::*;
-    use crate::test_helpers::{create_test_conn, insert_test_repo, insert_test_worktree};
     #[cfg(target_os = "macos")]
     use crate::test_helpers::insert_test_agent_run;
+    use crate::test_helpers::{create_test_conn, insert_test_repo, insert_test_worktree};
     use crate::test_helpers::{open_test_db_file, seed_workflow_run_on_worktree};
     use crate::workflow::{classify_run, RunClass, WorkflowRunStatus, WorkflowStepStatus};
 

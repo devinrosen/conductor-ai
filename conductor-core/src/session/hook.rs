@@ -21,11 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent::status::{AgentRunStatus, FeedbackStatus};
-use crate::db::immediate;
 use crate::agent::types::{
     EVENT_KIND_PROMPT, EVENT_KIND_RESULT, EVENT_KIND_SYSTEM, EVENT_KIND_TOOL,
     EVENT_KIND_TOOL_ERROR, META_KEY_ERROR_TEXT,
 };
+use crate::db::immediate;
 use crate::error::Result;
 use crate::new_id;
 
