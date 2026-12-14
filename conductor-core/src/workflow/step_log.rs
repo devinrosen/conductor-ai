@@ -1,14 +1,19 @@
 //! Reading a workflow step's agent log: resolve which log belongs to a step, then
-//! render it as the final result, a bounded tail, or the full file.
+//! render it as the final result, a bounded tail, the full file, or a timeline.
 
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use super::output_excerpt::{flow_output_excerpt, step_has_output_error};
 use super::placeholder_scan::PROMPT_WARNING_PREFIX;
-use super::WorkflowRunStep;
-use crate::agent::{final_result_text, AgentManager};
+use super::{is_workflow_call_step, WorkflowRunStep, WorkflowStepStatus};
+use crate::agent::timeline::{load_timeline_at, parse_time};
+use crate::agent::{
+    final_result_text, load_timeline, AgentManager, CommandState, ProgressCount, StepTimeline,
+    TimelineCommand, TimelineRunFacts,
+};
 use crate::error::{ConductorError, Result};
 
 const DEFAULT_TAIL_LINES: usize = 20;
@@ -17,6 +22,8 @@ const MAX_TAIL_LINES: usize = 200;
 const MAX_LINE_BYTES: usize = 4 * 1024;
 /// Cap on the whole tail output; older lines are dropped first.
 const MAX_TAIL_BYTES: usize = 100 * 1024;
+/// Commands shorter than this are counted, not listed, in the timeline.
+const MIN_LISTED_COMMAND_MS: i64 = 1000;
 
 /// How much of a step's log to return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +36,9 @@ pub enum StepLogMode {
     Full,
     /// The prompt the agent was given, as stored on its run, with its length.
     Prompt,
+    /// Where the step's time went: the agent's text updates with the commands between
+    /// them and their durations.
+    Timeline,
 }
 
 impl StepLogMode {
@@ -41,8 +51,9 @@ impl StepLogMode {
             "tail" => Ok(Self::Tail { lines }),
             "full" => Ok(Self::Full),
             "prompt" => Ok(Self::Prompt),
+            "timeline" => Ok(Self::Timeline),
             other => Err(ConductorError::Workflow(format!(
-                "Invalid mode '{other}': expected one of 'result', 'tail', 'full', 'prompt'"
+                "Invalid mode '{other}': expected one of 'result', 'tail', 'full', 'prompt', 'timeline'"
             ))),
         }
     }
@@ -62,6 +73,8 @@ pub enum StepLogSource {
         prompt: Option<String>,
         /// Run-time warnings about the prompt (`Prompt warning: …` system events).
         prompt_warnings: Vec<String>,
+        /// What the timeline needs from the agent run's row.
+        run_facts: TimelineRunFacts,
     },
     /// A script step: the capped stderr log runkon wrote for the attempt, recorded in
     /// the step row's `output_file`. `None` when the attempt left no log.
@@ -163,6 +176,7 @@ pub fn resolve_step_log_target(
         source: StepLogSource::Agent {
             child_run_id,
             log_path,
+            run_facts: TimelineRunFacts::from(&run),
             agent_result_text: run.result_text,
             prompt,
             prompt_warnings,
@@ -179,6 +193,14 @@ pub fn render_step_log(target: &StepLogTarget, mode: StepLogMode) -> Result<Stri
     match mode {
         StepLogMode::Full => read_log(target),
         StepLogMode::Prompt => Ok(render_prompt(target)),
+        StepLogMode::Timeline => {
+            let timeline = read_timeline(target, Utc::now())?;
+            Ok(format!(
+                "{}{}",
+                header(target, None),
+                render_timeline(&timeline)
+            ))
+        }
         StepLogMode::Tail { lines } => {
             let excerpt = output_excerpt(target, || final_text(target));
             Ok(format!(
@@ -262,20 +284,283 @@ fn read_log(target: &StepLogTarget) -> Result<String> {
         ..
     } = &target.source
     else {
-        return Err(ConductorError::Workflow(format!(
-            "Step '{}' is not an agent step",
-            target.step.step_name
-        )));
+        return Err(not_an_agent_step(target));
     };
-    std::fs::read_to_string(log_path).map_err(|e| {
-        ConductorError::Workflow(format!(
-            "Log file not found for step '{}' of run {} (agent run {}) at '{}': {e}",
-            target.step.step_name,
-            target.run_id,
+    std::fs::read_to_string(log_path)
+        .map_err(|e| log_not_found(target, child_run_id, log_path, &e.to_string()))
+}
+
+fn read_timeline(target: &StepLogTarget, now: DateTime<Utc>) -> Result<StepTimeline> {
+    let StepLogSource::Agent {
+        child_run_id,
+        log_path,
+        run_facts,
+        ..
+    } = &target.source
+    else {
+        return Err(not_an_agent_step(target));
+    };
+    let timeline = load_timeline_at(log_path, run_facts, now).map_err(|e| {
+        log_error(
+            "Failed to read log",
+            target,
             child_run_id,
-            log_path.display()
-        ))
-    })
+            log_path,
+            &e.to_string(),
+        )
+    })?;
+    if !timeline.log_found {
+        return Err(log_not_found(
+            target,
+            child_run_id,
+            log_path,
+            "no such file",
+        ));
+    }
+    Ok(timeline)
+}
+
+fn not_an_agent_step(target: &StepLogTarget) -> ConductorError {
+    ConductorError::Workflow(format!(
+        "Step '{}' is not an agent step",
+        target.step.step_name
+    ))
+}
+
+fn log_not_found(
+    target: &StepLogTarget,
+    child_run_id: &str,
+    log_path: &std::path::Path,
+    reason: &str,
+) -> ConductorError {
+    log_error("Log file not found", target, child_run_id, log_path, reason)
+}
+
+/// An error about an agent step's log, naming the step, run, agent run and path.
+fn log_error(
+    problem: &str,
+    target: &StepLogTarget,
+    child_run_id: &str,
+    log_path: &std::path::Path,
+    reason: &str,
+) -> ConductorError {
+    ConductorError::Workflow(format!(
+        "{problem} for step '{}' of run {} (agent run {}) at '{}': {reason}",
+        target.step.step_name,
+        target.run_id,
+        child_run_id,
+        log_path.display()
+    ))
+}
+
+/// Render the totals, the progress count and each section with its commands.
+fn render_timeline(timeline: &StepTimeline) -> String {
+    let mut totals = vec![format!("total {}", fmt_ms(timeline.total_ms))];
+    let share = timeline
+        .commands_pct
+        .map(|pct| format!(" ({pct}%)"))
+        .unwrap_or_default();
+    totals.push(format!("commands {}{share}", fmt_ms(timeline.commands_ms)));
+    totals.push(format!("model {}", fmt_ms(timeline.model_ms)));
+    if timeline.idle_ms > 0 {
+        totals.push(format!("idle {}", fmt_ms(timeline.idle_ms)));
+    }
+    if let Some(turns) = timeline.turns {
+        totals.push(format!("{turns} turns"));
+    }
+    if let Some(cost) = timeline.cost_usd {
+        totals.push(format!("${cost:.2}"));
+    }
+    let mut out = format!("{}\n", totals.join(" · "));
+    if timeline.started_at.is_none() {
+        out.push_str("The log has no timestamps, so times are unknown.\n");
+    }
+    if let Some(progress) = &timeline.progress {
+        out.push_str(&format!("{}\n", progress_line(progress)));
+        for item in &progress.items {
+            out.push_str(&format!("  {}. {}: {}\n", item.n, item.label, item.status));
+        }
+    }
+    out.push_str("--- timeline ---\n");
+    if timeline.sections.is_empty() {
+        out.push_str("No text updates or commands yet.\n");
+    }
+    for section in &timeline.sections {
+        out.push_str(&format!(
+            "{} ({}) {}\n",
+            section.offset_ms.map_or_else(|| "?".into(), fmt_offset),
+            section.duration_ms.map_or_else(|| "?".into(), fmt_ms),
+            section
+                .heading
+                .as_deref()
+                .unwrap_or("(before the first update)")
+        ));
+        let (listed, short): (Vec<_>, Vec<_>) = section.commands.iter().partition(|c| is_listed(c));
+        for command in listed {
+            out.push_str(&format!("    {}\n", render_command(command)));
+        }
+        if !short.is_empty() {
+            out.push_str(&format!("    + {} more under 1s\n", short.len()));
+        }
+    }
+    out
+}
+
+/// Short finished commands are folded; anything unusual is always listed.
+fn is_listed(command: &TimelineCommand) -> bool {
+    command.state != CommandState::Done
+        || command
+            .duration_ms
+            .is_none_or(|ms| ms >= MIN_LISTED_COMMAND_MS)
+}
+
+fn render_command(command: &TimelineCommand) -> String {
+    let duration = command
+        .duration_ms
+        .map_or_else(|| "time unknown".into(), fmt_ms);
+    let state = match command.state {
+        CommandState::Done => "",
+        CommandState::Running => " (running)",
+        CommandState::Failed => " (failed)",
+        CommandState::NoResult => " (no result)",
+    };
+    let parallel = if command.overlaps {
+        " (in parallel)"
+    } else {
+        ""
+    };
+    format!("{duration}  {}{state}{parallel}", command.label)
+}
+
+fn progress_line(progress: &ProgressCount) -> String {
+    format!(
+        "progress: {}/{} (provisional; the verdict is the step's output)",
+        progress.done, progress.total
+    )
+}
+
+/// What a running agent step is doing as of `now`, one fact per line, each line starting
+/// with `indent`. `None` for any other step, and when the log has nothing to show or
+/// can't be read: this only decorates a run's detail, so it never fails.
+pub fn running_step_progress(
+    conn: &Connection,
+    step: &WorkflowRunStep,
+    now: DateTime<Utc>,
+    indent: &str,
+) -> Option<String> {
+    if step.status != WorkflowStepStatus::Running
+        || step.role == runkon_flow::constants::STEP_ROLE_SCRIPT
+        || is_workflow_call_step(step)
+    {
+        return None;
+    }
+    let child_run_id = step.child_run_id.as_deref()?;
+    let (facts, timeline) = match load_agent_timeline(conn, child_run_id, now) {
+        Ok(loaded) => loaded?,
+        Err(e) => {
+            tracing::warn!(
+                step = %step.step_name,
+                agent_run = child_run_id,
+                error = %e,
+                "could not read the progress of a running step"
+            );
+            return None;
+        }
+    };
+    if timeline.started_at.is_none() && timeline.sections.is_empty() {
+        return None;
+    }
+    let lines = progress_lines(&timeline, facts.waiting, now);
+    Some(lines.iter().map(|l| format!("{indent}{l}\n")).collect())
+}
+
+/// The run's facts and timeline for [`running_step_progress`]. `None` when there is no
+/// such agent run.
+///
+/// Each poll of a running step re-reads the whole log. This is deliberate, with no cache:
+/// see [`load_timeline`].
+fn load_agent_timeline(
+    conn: &Connection,
+    agent_run_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<(TimelineRunFacts, StepTimeline)>> {
+    let Some(run) = AgentManager::new(conn).get_run(agent_run_id)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        TimelineRunFacts::from(&run),
+        load_timeline(&run, now)?,
+    )))
+}
+
+fn progress_lines(timeline: &StepTimeline, waiting: bool, now: DateTime<Utc>) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(match &timeline.current {
+        _ if waiting => "now: waiting for feedback".to_string(),
+        Some(current) => {
+            let running = current
+                .running_ms
+                .map(|ms| format!(" (running for {})", fmt_ms(ms)))
+                .unwrap_or_default();
+            let others = match current.others {
+                0 => String::new(),
+                n => format!(" + {n} more in parallel"),
+            };
+            format!("now: {}{running}{others}", current.label)
+        }
+        None => "now: model is working".to_string(),
+    });
+    if let Some(update) = &timeline.latest_update {
+        let age = timeline
+            .latest_update_at
+            .as_deref()
+            .and_then(parse_time)
+            .map(|at| {
+                let ms = (now - at).num_milliseconds().max(0);
+                format!(" ({} ago)", fmt_ms(ms))
+            })
+            .unwrap_or_default();
+        lines.push(format!("latest update{age}: {update}"));
+    }
+    if timeline.started_at.is_some() {
+        let share = timeline
+            .commands_pct
+            .map(|pct| format!(" · {pct}% in commands"))
+            .unwrap_or_default();
+        lines.push(format!("elapsed: {}{share}", fmt_ms(timeline.total_ms)));
+    }
+    if let Some(progress) = &timeline.progress {
+        lines.push(progress_line(progress));
+    }
+    lines.push("timeline: conductor_get_step_log mode=timeline".to_string());
+    lines
+}
+
+/// `1h02m05s`, `17m45s`, `42s`, or `0.4s` below one second.
+fn fmt_ms(ms: i64) -> String {
+    if ms > 0 && ms < 1000 {
+        return format!("{:.1}s", ms as f64 / 1000.0);
+    }
+    let secs = ms / 1000;
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    if h > 0 {
+        format!("{h}h{m:02}m{s:02}s")
+    } else if m > 0 {
+        format!("{m}m{s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+/// Elapsed time as a clock: `2:45`, `1:02:05`.
+fn fmt_offset(ms: i64) -> String {
+    let secs = ms / 1000;
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
 /// Render a script step's log. `log_path` is the step row's `output_file`.
@@ -288,6 +573,12 @@ fn render_script_log(
     if matches!(mode, StepLogMode::Prompt) {
         return Err(ConductorError::Workflow(format!(
             "Step '{}' is a script step and has no prompt",
+            step.step_name
+        )));
+    }
+    if matches!(mode, StepLogMode::Timeline) {
+        return Err(ConductorError::Workflow(format!(
+            "Step '{}' is a script step and has no timeline",
             step.step_name
         )));
     }
@@ -328,7 +619,7 @@ fn render_script_log(
             "{head}{}{tail_section}",
             render_tail_of(&contents, lines, "lines")
         )),
-        StepLogMode::Prompt => unreachable!("rejected above"),
+        StepLogMode::Prompt | StepLogMode::Timeline => unreachable!("rejected above"),
         // runkon caps the log at about 64 KiB, so the whole of it is the result.
         StepLogMode::Result => Ok(format!("{head}--- log ---\n{contents}{tail_section}")),
     }
@@ -446,6 +737,7 @@ mod tests {
                 agent_result_text: db_result.map(String::from),
                 prompt: None,
                 prompt_warnings: Vec::new(),
+                run_facts: TimelineRunFacts::default(),
             },
             output_error: false,
         };
@@ -490,6 +782,129 @@ mod tests {
             StepLogMode::parse(Some("prompt"), None).unwrap(),
             StepLogMode::Prompt
         );
+        assert!(err.contains("timeline"));
+        assert_eq!(
+            StepLogMode::parse(Some("timeline"), None).unwrap(),
+            StepLogMode::Timeline
+        );
+    }
+
+    /// Ten seconds of model time, then a 301 s and a 0.5 s command started together, a
+    /// failed one, and the output.
+    const TIMELINE_LOG: &str = concat!(
+        r#"{"type":"system","subtype":"init","uuid":"1","written_at":"2026-01-01T00:00:00Z"}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"2","timestamp":"2026-01-01T00:00:05Z","message":{"content":[{"type":"text","text":"Running the UI tests"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"3","timestamp":"2026-01-01T00:00:10Z","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"description":"run tests"}}]}}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"4","timestamp":"2026-01-01T00:00:10Z","message":{"content":[{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"/x.png"}}]}}"#,
+        "\n",
+        r#"{"type":"user","uuid":"5","timestamp":"2026-01-01T00:00:10.500Z","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"ok"}]}}"#,
+        "\n",
+        r#"{"type":"user","uuid":"6","timestamp":"2026-01-01T00:05:11Z","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"ok"}]}}"#,
+        "\n",
+        r#"{"type":"assistant","uuid":"7","timestamp":"2026-01-01T00:05:12Z","message":{"content":[{"type":"tool_use","id":"c","name":"Bash","input":{"description":"lint"}}]}}"#,
+        "\n",
+    );
+    const PROGRESS_LOG_LINE: &str = concat!(
+        r#"{"type":"assistant","uuid":"8","timestamp":"2026-01-01T00:05:12Z","message":{"content":[{"type":"text","text":"[PROGRESS] 1/2 Tests run: pass"}]}}"#,
+        "\n",
+    );
+    const TIMELINE_END: &str = concat!(
+        r#"{"type":"user","uuid":"9","timestamp":"2026-01-01T00:05:12.200Z","message":{"content":[{"type":"tool_result","tool_use_id":"c","is_error":true,"content":"no"}]}}"#,
+        "\n",
+        r#"{"type":"result","uuid":"10","written_at":"2026-01-01T00:05:20Z","result":"ok","num_turns":4,"total_cost_usd":3.281}"#,
+        "\n",
+    );
+
+    #[test]
+    fn timeline_mode_lists_sections_and_shares() {
+        let (t, path) = target(
+            &format!("{TIMELINE_LOG}{PROGRESS_LOG_LINE}{TIMELINE_END}"),
+            None,
+        );
+        let out = render_step_log(&t, StepLogMode::Timeline).unwrap();
+        assert!(out.contains("step: plan"), "{out}");
+        assert!(
+            out.contains("total 5m20s · commands 5m01s (94%) · model 18s · 4 turns · $3.28\n"),
+            "{out}"
+        );
+        assert!(out.contains("progress: 1/2 (provisional"), "{out}");
+        assert!(out.contains("  1. Tests run: pass\n"), "{out}");
+        assert!(out.contains("0:05 (5m15s) Running the UI tests\n"), "{out}");
+        assert!(
+            out.contains("    5m01s  [Bash] run tests (in parallel)\n"),
+            "{out}"
+        );
+        assert!(out.contains("    0.2s  [Bash] lint (failed)\n"), "{out}");
+        assert!(out.contains("    + 1 more under 1s\n"), "{out}");
+        assert!(!out.contains("x.png"), "{out}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn timeline_mode_without_progress_lines_shows_no_count() {
+        let (t, path) = target(&format!("{TIMELINE_LOG}{TIMELINE_END}"), None);
+        let out = render_step_log(&t, StepLogMode::Timeline).unwrap();
+        assert!(!out.contains("progress"), "{out}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn timeline_mode_reports_an_empty_and_a_missing_log() {
+        let (t, path) = target("", None);
+        let out = render_step_log(&t, StepLogMode::Timeline).unwrap();
+        assert!(out.contains("No text updates or commands yet"), "{out}");
+        std::fs::remove_file(path).ok();
+        let err = render_step_log(&t, StepLogMode::Timeline)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Log file not found"), "{err}");
+    }
+
+    #[test]
+    fn timeline_mode_read_error_names_the_step_run_and_path() {
+        let (mut t, path) = target("", None);
+        std::fs::remove_file(&path).ok();
+        // A directory opens but can't be read.
+        let dir = tempfile::tempdir().unwrap();
+        if let StepLogSource::Agent { log_path, .. } = &mut t.source {
+            *log_path = dir.path().to_path_buf();
+        }
+        let err = render_step_log(&t, StepLogMode::Timeline)
+            .unwrap_err()
+            .to_string();
+        let expected = format!(
+            "Failed to read log for step 'plan' of run {} (agent run c1) at '{}': ",
+            t.run_id,
+            dir.path().display()
+        );
+        assert!(err.contains(&expected), "{err}");
+    }
+
+    #[test]
+    fn timeline_mode_on_script_step_errors() {
+        let t = StepLogTarget {
+            run_id: "r1".into(),
+            step: sample_step(),
+            source: StepLogSource::Script { log_path: None },
+            output_error: false,
+        };
+        let err = render_step_log(&t, StepLogMode::Timeline)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no timeline"), "{err}");
+    }
+
+    #[test]
+    fn durations_are_short() {
+        assert_eq!(fmt_ms(0), "0s");
+        assert_eq!(fmt_ms(400), "0.4s");
+        assert_eq!(fmt_ms(1_065_000), "17m45s");
+        assert_eq!(fmt_ms(3_725_000), "1h02m05s");
+        assert_eq!(fmt_offset(165_000), "2:45");
+        assert_eq!(fmt_offset(3_725_000), "1:02:05");
     }
 
     #[test]
@@ -600,6 +1015,7 @@ mod tests {
             agent_result_text: None,
             prompt: None,
             prompt_warnings: Vec::new(),
+            run_facts: TimelineRunFacts::default(),
         };
         let err = render_step_log(&t, StepLogMode::Full)
             .unwrap_err()
@@ -701,6 +1117,89 @@ mod tests {
         };
         assert!(prompt.is_none() && prompt_warnings.is_empty());
         std::fs::remove_file(seeded.log_path).ok();
+    }
+
+    fn progress_of(log: &str, status: WorkflowStepStatus) -> Option<String> {
+        progress_after(log, status, |_, _| {})
+    }
+
+    /// [`progress_of`] with a change to the seeded agent run before the progress is read.
+    fn progress_after(
+        log: &str,
+        status: WorkflowStepStatus,
+        change: impl FnOnce(&Connection, &str),
+    ) -> Option<String> {
+        let (conn, run_id) = db_with_run();
+        let seeded = seed_step_with_agent_run(&conn, &run_id, "plan", 0, status, None, None, log);
+        change(&conn, &seeded.child_run_id);
+        let step = crate::workflow::get_workflow_steps(&conn, &run_id)
+            .unwrap()
+            .remove(0);
+        let now = parse_time("2026-01-01T00:06:12Z").unwrap();
+        let out = running_step_progress(&conn, &step, now, "    ");
+        std::fs::remove_file(seeded.log_path).ok();
+        out
+    }
+
+    #[test]
+    fn running_step_shows_command_update_and_count() {
+        let log = format!("{TIMELINE_LOG}{PROGRESS_LOG_LINE}");
+        let out = progress_of(&log, WorkflowStepStatus::Running).unwrap();
+        assert_eq!(
+            out,
+            "    now: [Bash] lint (running for 1m00s)\n\
+             \x20   latest update (6m07s ago): Running the UI tests\n\
+             \x20   elapsed: 6m12s · 97% in commands\n\
+             \x20   progress: 1/2 (provisional; the verdict is the step's output)\n\
+             \x20   timeline: conductor_get_step_log mode=timeline\n"
+        );
+    }
+
+    #[test]
+    fn running_step_waiting_for_a_person_hides_the_open_command() {
+        let log = format!("{TIMELINE_LOG}{PROGRESS_LOG_LINE}");
+        let asked = progress_after(&log, WorkflowStepStatus::Running, |conn, id| {
+            AgentManager::new(conn)
+                .request_feedback(id, "Proceed?", None)
+                .unwrap();
+        });
+        let idle = progress_after(&log, WorkflowStepStatus::Running, |conn, id| {
+            conn.execute(
+                "UPDATE agent_runs SET status = ?1 WHERE id = ?2",
+                rusqlite::params![crate::agent::AgentRunStatus::Idle, id],
+            )
+            .unwrap();
+        });
+        for out in [asked, idle] {
+            let out = out.unwrap();
+            assert!(out.contains("now: waiting for feedback\n"), "{out}");
+            assert!(!out.contains("[Bash] lint"), "{out}");
+        }
+    }
+
+    #[test]
+    fn running_step_without_progress_lines_shows_no_count() {
+        let out = progress_of(TIMELINE_LOG, WorkflowStepStatus::Running).unwrap();
+        assert!(!out.contains("progress"), "{out}");
+    }
+
+    #[test]
+    fn only_running_steps_with_a_readable_log_show_progress() {
+        assert_eq!(
+            progress_of(TIMELINE_LOG, WorkflowStepStatus::Completed),
+            None
+        );
+        assert_eq!(progress_of("", WorkflowStepStatus::Running), None);
+        assert_eq!(progress_of("not json\n", WorkflowStepStatus::Running), None);
+
+        let (conn, _) = db_with_run();
+        let mut step = sample_step();
+        step.status = WorkflowStepStatus::Running;
+        let now = parse_time("2026-01-01T00:00:00Z").unwrap();
+        // The agent run doesn't exist, then the step is a script.
+        assert_eq!(running_step_progress(&conn, &step, now, ""), None);
+        step.role = "script".into();
+        assert_eq!(running_step_progress(&conn, &step, now, ""), None);
     }
 
     #[test]

@@ -559,6 +559,12 @@ fn format_run_detail(
         if let (true, Some(child)) = (is_call, step.child_run_id.as_deref()) {
             out.push_str(&format!("    child_run_id: {child}\n"));
         }
+        // Reads the step's log, so only for running agent steps.
+        if let Some(progress) =
+            conductor_core::workflow::running_step_progress(conn, step, chrono::Utc::now(), "    ")
+        {
+            out.push_str(&progress);
+        }
         if let Some(err) = step.step_error.as_deref() {
             if !err.is_empty() && step.result_text.as_deref() != Some(err) {
                 out.push_str(&format!("    step_error: {err}\n"));

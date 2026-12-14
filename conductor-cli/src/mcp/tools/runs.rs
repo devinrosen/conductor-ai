@@ -2136,6 +2136,101 @@ mod tests {
         );
     }
 
+    /// An agent log: a text update, `extra` lines, and a command called at `called_at`.
+    fn timeline_log(called_at: chrono::DateTime<chrono::Utc>, extra: &[&str]) -> String {
+        let at = called_at.to_rfc3339();
+        let text = |t: &str| {
+            serde_json::json!({"type": "assistant", "uuid": t, "timestamp": at,
+                "message": {"content": [{"type": "text", "text": t}]}})
+        };
+        let mut lines = vec![text("Running the UI tests")];
+        lines.extend(extra.iter().map(|t| text(t)));
+        lines.push(
+            serde_json::json!({"type": "assistant", "uuid": "call", "timestamp": at,
+            "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash",
+                "input": {"description": "run UI tests"}}]}}),
+        );
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    /// `conductor_get_run` output for a run whose step `s` is running with `log`.
+    fn running_step_detail(log: &str) -> String {
+        let (_f, conductor) = make_test_conductor();
+        let run_id = make_step_with_log(_f.path(), "s", log, None);
+        conductor
+            .conn
+            .execute(
+                "UPDATE workflow_run_steps SET status = 'running' WHERE workflow_run_id = ?1",
+                [&run_id],
+            )
+            .expect("set step running");
+        let result = tool_get_run(&conductor, &args_with("run_id", &run_id));
+        assert_ne!(result.is_error, Some(true));
+        result.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn test_get_run_shows_progress_of_running_step() {
+        let called_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let log = timeline_log(called_at, &["[PROGRESS] 7/12 Retry works: pass"]);
+        let text = running_step_detail(&log);
+        assert!(
+            text.contains("now: [Bash] run UI tests (running for 5m"),
+            "got: {text}"
+        );
+        assert!(text.contains("latest update (5m"), "got: {text}");
+        assert!(text.contains("ago): Running the UI tests"), "got: {text}");
+        assert!(text.contains("progress: 7/12 (provisional"), "got: {text}");
+    }
+
+    #[test]
+    fn test_get_run_without_progress_lines_shows_no_count() {
+        let text = running_step_detail(&timeline_log(chrono::Utc::now(), &[]));
+        assert!(text.contains("now: [Bash] run UI tests"), "got: {text}");
+        assert!(!text.contains("progress:"), "got: {text}");
+    }
+
+    #[test]
+    fn test_get_step_log_timeline_of_finished_step() {
+        let (_f, conductor) = make_test_conductor();
+        let called_at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let log = format!(
+            "{}{}\n",
+            timeline_log(called_at, &[]),
+            serde_json::json!({"type": "user", "uuid": "done",
+                "timestamp": (called_at + chrono::Duration::seconds(301)).to_rfc3339(),
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}})
+        );
+        let run_id = make_step_with_log(_f.path(), "s", &log, None);
+        let child = conductor_core::workflow::get_workflow_steps(&conductor.conn, &run_id)
+            .expect("steps")
+            .remove(0)
+            .child_run_id
+            .expect("child run");
+        conductor_core::agent::AgentManager::new(&conductor.conn)
+            .update_run_completed(&child, None, None, None, None, None, None, None, None, None)
+            .expect("complete agent run");
+        let mode = [("mode", Value::String("timeline".into()))];
+        let text = step_log_text(&conductor, &run_id, &mode);
+        assert!(
+            text.contains("total 5m01s · commands 5m01s (100%)"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("0:00 (5m01s) Running the UI tests"),
+            "got: {text}"
+        );
+        assert!(text.contains("5m01s  [Bash] run UI tests"), "got: {text}");
+
+        // A finished step's log is not read for the run detail.
+        let result = tool_get_run(&conductor, &args_with("run_id", &run_id));
+        let detail = &result.content[0].as_text().expect("text").text;
+        assert!(!detail.contains("mode=timeline"), "got: {detail}");
+    }
+
     #[test]
     fn test_dispatch_get_step_log_invalid_mode_errors() {
         let (_f, conductor) = make_test_conductor();
