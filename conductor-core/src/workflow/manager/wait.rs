@@ -549,6 +549,15 @@ pub fn open_gates(conn: &Connection, run_id: &str) -> Result<Vec<OpenGate>> {
         .collect())
 }
 
+/// The gates to report for `run`: its [`open_gates`], and none once the run has ended. An ended
+/// run waits for nobody, although its last gate can still take an answer.
+pub fn gates_to_report(conn: &Connection, run: &ConductorWorkflowRun) -> Result<Vec<OpenGate>> {
+    if run.status.is_terminal() {
+        return Ok(Vec::new());
+    }
+    open_gates(conn, &run.id)
+}
+
 /// Classify one snapshot. `Some` if the run is finished, stalled or waiting at a gate, `None` to keep polling.
 ///
 /// A future progress signal for engines that are alive but stuck (#2837) can extend

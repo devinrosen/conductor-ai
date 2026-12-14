@@ -446,10 +446,7 @@ fn push_waiting_gates(
     conn: &rusqlite::Connection,
     run: &conductor_core::workflow::ConductorWorkflowRun,
 ) {
-    if run.status.is_terminal() {
-        return;
-    }
-    let gates = conductor_core::workflow::open_gates(conn, &run.id).unwrap_or_else(|e| {
+    let gates = conductor_core::workflow::gates_to_report(conn, run).unwrap_or_else(|e| {
         tracing::warn!("run {}: waiting gate lookup failed: {e}", run.id);
         Vec::new()
     });

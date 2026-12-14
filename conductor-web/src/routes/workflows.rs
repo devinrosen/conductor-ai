@@ -597,12 +597,7 @@ pub async fn get_workflow_run(
     let db = state.db.lock().await;
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
-    // An ended run waits for nobody, although its last gate can still take an answer.
-    let waiting_gates = if run.status.is_terminal() {
-        Vec::new()
-    } else {
-        conductor_core::workflow::open_gates(&db, &run.id)?
-    };
+    let waiting_gates = conductor_core::workflow::gates_to_report(&db, &run)?;
     Ok(Json(WorkflowRunDetail { run, waiting_gates }))
 }
 

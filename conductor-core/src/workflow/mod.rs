@@ -141,9 +141,9 @@ pub use manager::steps::{
     update_step_child_run_id, update_step_status, update_step_status_full,
 };
 pub use manager::wait::{
-    classify_run, format_wait_progress, format_wait_summary, open_gates, wait_for_workflow_run,
-    wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
-    WaitProgress, WaitStepSummary, WaitSummary,
+    classify_run, format_wait_progress, format_wait_summary, gates_to_report, open_gates,
+    wait_for_workflow_run, wait_for_workflow_run_with_progress, RunClass, WaitGateSummary,
+    WaitOptions, WaitOutcome, WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
     waiting_gates_in_tree, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
