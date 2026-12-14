@@ -36,6 +36,9 @@ parking and retry (#3497) for what fails.
     for it now (`pending`, `waiting`, `merged`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
+- `GET /api/queue` in `conductor-web` returns the same fields for the iPhone app, without the
+  finished items and from the database alone, so `waiting_on` and readiness can lag behind GitHub
+  ([differences](user-guides/getting-started-web.md#the-milestone-queue)).
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
   [Waiting for the queue](#waiting-for-the-queue)).
 - `conductor queue approve <ticket>` signs off on an item parked because its PR's review was

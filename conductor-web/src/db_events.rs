@@ -1,4 +1,4 @@
-//! Database-driven detection of feedback requests and waiting gates.
+//! Database-driven detection of feedback requests, waiting gates and queue changes.
 //!
 //! Feedback requests and gate steps are written to SQLite by other processes (headless agents,
 //! MCP tools, the workflow engine, the session hook) and never reach the in-process
@@ -9,17 +9,22 @@
 //! Dedup is two-layered: an in-memory set avoids a DB write per pending item per tick, and
 //! `notification_log` (under `web_event.*` keys) makes it survive restarts. Hooks claim
 //! their own keys, shared with the TUI, so neither delivery suppresses the other.
+//!
+//! The milestone queue is changed by its runner, the CLI and the MCP server. [`QueueWatcher`]
+//! compares it with the previous tick, in memory only: a client that connects fetches the queue
+//! anyway.
 
 use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
 use conductor_core::agent::{AgentManager, FeedbackRequest};
-use conductor_core::config::NotificationConfig;
+use conductor_core::config::{Config, NotificationConfig};
 use conductor_core::error::Result;
 use conductor_core::notify::{
     is_recent, try_claim_notification, NotifyHooks, PendingNotifier, WaitingGate,
     NOTIFY_MAX_AGE_SECS,
 };
+use conductor_core::queue::{self, runner, QueueStatus};
 use rusqlite::Connection;
 
 use crate::events::ConductorEvent;
@@ -166,6 +171,29 @@ impl DbEventDetector {
         );
 
         events
+    }
+}
+
+/// Notices when what `GET /api/queue` returns has changed since the last poll.
+#[derive(Default)]
+pub struct QueueWatcher {
+    last: Option<QueueStatus>,
+}
+
+impl QueueWatcher {
+    /// The event to emit when the queue changed, whatever changed and however often. The first
+    /// poll only records the queue, and a failed one keeps the last record. Reads the database
+    /// only.
+    pub fn poll(&mut self, conn: &Connection, config: &Config) -> Result<Option<ConductorEvent>> {
+        let mut status = QueueStatus::new(
+            &queue::snapshot(conn, config)?,
+            &runner::runner_status(conn, config)?,
+        );
+        // It moves on every poll of a live runner; `running` says when it gets too old.
+        status.runner.heartbeat_at = None;
+        let changed = self.last.as_ref().is_some_and(|last| *last != status);
+        self.last = Some(status);
+        Ok(changed.then_some(ConductorEvent::QueueChanged {}))
     }
 }
 
@@ -435,5 +463,67 @@ mod tests {
         expected.sort();
         let cfg = conductor_core::config::Config::default();
         assert_eq!(event_ids(&tick(&conn, &cfg)), expected);
+    }
+
+    fn queue_ticket(conn: &Connection) -> String {
+        let repo = queue::find_repo(conn, &Config::default(), "test-repo").unwrap();
+        let syncer = conductor_core::tickets::TicketSyncer::new(conn);
+        let input = conductor_core::test_helpers::make_ticket("41", "queued");
+        syncer.upsert_tickets(&repo.id, &[input]).unwrap();
+        let ticket = syncer.get_by_source_id(&repo.id, "41").unwrap();
+        let report = queue::add_items(conn, &repo, &[ticket], "main", "ticket-to-pr").unwrap();
+        report.added[0].id.clone()
+    }
+
+    #[test]
+    fn queue_watcher_reports_each_change_once() {
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        let cfg = Config::default();
+        let mut watcher = QueueWatcher::default();
+        let mut changed = || match watcher.poll(&conn, &cfg).unwrap() {
+            Some(ConductorEvent::QueueChanged {}) => true,
+            None => false,
+            Some(other) => panic!("unexpected event {other:?}"),
+        };
+        assert!(!changed(), "the first poll is the baseline");
+        assert!(!changed(), "nothing changed");
+
+        let run = |sql: &str| conn.execute(sql, []).unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Parked, Some("why")).unwrap();
+        assert!(changed(), "an item's state");
+        assert!(!changed());
+
+        run(
+            "INSERT OR REPLACE INTO queue_runner (id, admission_hold_until, admission_message) \
+             VALUES (1, '2026-12-13T12:00:00Z', 'the window is full')",
+        );
+        assert!(changed(), "a hold set");
+        run("UPDATE queue_runner SET admission_hold_until = NULL, admission_message = NULL");
+        assert!(changed(), "a hold cleared");
+
+        run("UPDATE queue_runner SET heartbeat_at = '2026-01-01T00:00:00Z'");
+        assert!(!changed(), "a heartbeat alone");
+
+        queue::remove_item(&conn, &item).unwrap();
+        assert!(changed(), "an item removed");
+        assert!(!changed());
+    }
+
+    #[test]
+    fn a_failed_queue_poll_keeps_the_baseline() {
+        let (_tmp, conn) = open();
+        let item = queue_ticket(&conn);
+        let cfg = Config::default();
+        let mut watcher = QueueWatcher::default();
+        assert!(watcher.poll(&conn, &cfg).unwrap().is_none());
+
+        conn.execute_batch("ALTER TABLE queue_runner RENAME TO hidden")
+            .unwrap();
+        queue::set_state(&conn, &item, queue::QueueState::Parked, None).unwrap();
+        assert!(watcher.poll(&conn, &cfg).is_err());
+        conn.execute_batch("ALTER TABLE hidden RENAME TO queue_runner")
+            .unwrap();
+        assert!(watcher.poll(&conn, &cfg).unwrap().is_some());
     }
 }

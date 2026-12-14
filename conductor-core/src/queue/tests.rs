@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use rusqlite::Connection;
+use serde_json::json;
 
 use super::*;
 use crate::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
@@ -1181,4 +1182,206 @@ fn a_ready_item_shows_the_merge_into_its_base_that_holds_it() {
     set("alpha#1", QueueState::Parked);
     set("alpha#2", QueueState::Merged);
     assert_eq!(held_by("alpha#3"), None);
+}
+
+/// Every stored column of the queue, to prove that a read changed nothing.
+fn stored_items(f: &Fixture) -> Vec<String> {
+    list_items(&f.conn)
+        .unwrap()
+        .iter()
+        .map(|i| format!("{i:?}"))
+        .collect()
+}
+
+fn set_to(f: &Fixture, spec: &str, state: QueueState) {
+    let item = resolve_item(&f.conn, spec).unwrap();
+    set_state(&f.conn, &item.id, state, None).unwrap();
+}
+
+#[test]
+fn snapshot_lists_a_pending_items_blocker_and_writes_nothing() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "release/1.0");
+    // Closed in our table, which doesn't say whether it was completed: still a blocker.
+    f.conn
+        .execute("UPDATE tickets SET state = 'closed' WHERE id = ?1", [&a.id])
+        .unwrap();
+    let before = stored_items(&f);
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].item.state, QueueState::Pending);
+    assert_eq!(entries[0].waiting_on.len(), 1);
+    assert_eq!(entries[0].waiting_on[0].source_id, "1");
+    assert_eq!(entries[0].waiting_on[0].base_branch, "release/1.0");
+    assert_eq!(entries[0].waiting_on[0].reason, "not_merged");
+    assert_eq!(stored_items(&f), before);
+}
+
+#[test]
+fn snapshot_trusts_a_stored_ready() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "main");
+    // GitHub said the blocker merged; only the resulting state is stored.
+    f.refresh(&FakeLookup::default().merged("alpha", "1", "main"));
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries[0].item.state, QueueState::Ready);
+    assert!(entries[0].waiting_on.is_empty());
+}
+
+#[test]
+fn snapshot_shows_a_pending_item_ready_once_its_blockers_item_merged() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&a, &b], "main");
+    set_to(&f, "alpha#1", QueueState::Merged);
+    let before = stored_items(&f);
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries.len(), 1, "the merged item is left out");
+    assert_eq!(entries[0].item.label(), "alpha#2");
+    assert_eq!(entries[0].item.state, QueueState::Ready);
+    assert!(entries[0].waiting_on.is_empty());
+    assert_eq!(stored_items(&f), before);
+    assert_eq!(f.state_of("alpha#2"), QueueState::Pending);
+}
+
+#[test]
+fn snapshot_leaves_out_only_finished_items() {
+    let f = Fixture::new();
+    let tickets: Vec<Ticket> = (1..=QueueState::ALL.len())
+        .map(|n| f.ticket("alpha", &n.to_string()))
+        .collect();
+    f.queue("alpha", &tickets.iter().collect::<Vec<_>>(), "main");
+    for (item, state) in list_items(&f.conn).unwrap().iter().zip(QueueState::ALL) {
+        set_state(&f.conn, &item.id, state, None).unwrap();
+    }
+    let shown: Vec<String> = snapshot(&f.conn, &f.config)
+        .unwrap()
+        .iter()
+        .map(|e| e.item.ticket_source_id.clone())
+        .collect();
+    let expected: Vec<String> = tickets
+        .iter()
+        .zip(QueueState::ALL)
+        .filter(|(_, s)| !s.is_finished())
+        .map(|(t, _)| t.source_id.clone())
+        .collect();
+    assert_eq!(shown, expected);
+}
+
+#[test]
+fn snapshot_fills_in_the_gate_and_the_merge_an_item_waits_for() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.queue("alpha", &[&a, &b], "main");
+    crate::test_helpers::insert_test_wf_run(&f.conn, "mrun", "verify-and-merge", "running", None);
+    insert_waiting_gate(&f.conn, "mrun", "human_review");
+    let merging = resolve_item(&f.conn, "alpha#1").unwrap();
+    set_merge_run(&f.conn, &merging.id, Some("mrun")).unwrap();
+    set_to(&f, "alpha#1", QueueState::Merging);
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries[0].waiting_gate.as_ref().unwrap().run_id, "mrun");
+    let merge = entries[1].waiting_for_merge.as_ref().unwrap();
+    assert_eq!(merge.item_id, merging.id);
+}
+
+/// The scripts, the MCP tool and the iPhone app read these names, and an absent value is `null`.
+#[test]
+fn status_json_has_exactly_these_keys() {
+    fn keys(v: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        keys
+    }
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&b], "main");
+    let json = status_json(
+        &snapshot(&f.conn, &f.config).unwrap(),
+        &RunnerStatus::default(),
+    );
+
+    assert_eq!(keys(&json), ["items", "runner"]);
+    assert_eq!(
+        json["runner"],
+        json!({
+            "running": false,
+            "pid": null,
+            "started_at": null,
+            "heartbeat_at": null,
+            "build": null,
+            "stop_requested_at": null,
+            "admission_hold_until": null,
+            "admission_message": null,
+            "last_error": null,
+        })
+    );
+    let item = &json["items"][0];
+    assert_eq!(
+        keys(item),
+        [
+            "base_branch",
+            "created_at",
+            "id",
+            "merge_run_id",
+            "parked_from",
+            "parked_on",
+            "parked_reason",
+            "position",
+            "pr_number",
+            "repo",
+            "resume_from_step",
+            "sign_off",
+            "state",
+            "ticket",
+            "ticket_id",
+            "title",
+            "updated_at",
+            "url",
+            "waiting_for_merge",
+            "waiting_for_slot",
+            "waiting_gate",
+            "waiting_on",
+            "workflow",
+            "workflow_run_id",
+            "worktree_id",
+        ]
+    );
+    for absent in [
+        "merge_run_id",
+        "parked_from",
+        "parked_on",
+        "parked_reason",
+        "pr_number",
+        "resume_from_step",
+        "sign_off",
+        "waiting_for_merge",
+        "waiting_for_slot",
+        "waiting_gate",
+        "workflow_run_id",
+        "worktree_id",
+    ] {
+        assert!(item[absent].is_null(), "{absent}");
+    }
+    assert_eq!(
+        item["waiting_on"],
+        json!([{
+            "repo": "alpha",
+            "ticket": "1",
+            "ticket_id": a.id,
+            "title": "ticket 1",
+            "base_branch": "main",
+            "reason": "not_merged",
+            "origin": "declared",
+        }])
+    );
 }

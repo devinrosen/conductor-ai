@@ -34,6 +34,8 @@ use conductor_core::worktree::{Worktree, WorktreeStatus};
         crate::routes::agents::get_agent_run_by_id,
         crate::routes::agents::get_agent_run_feedback_by_run_id,
         crate::routes::agents::submit_feedback,
+        // Milestone queue
+        crate::routes::queue::get_queue,
         // Workflows
         crate::routes::workflows::list_all_workflow_runs_handler,
         crate::routes::workflows::get_workflow_run,
@@ -106,6 +108,39 @@ mod tests {
         }
         let header = &get["responses"]["200"]["headers"]["X-Conductor-Filters"];
         assert!(header["description"].is_string(), "{get}");
+    }
+
+    #[test]
+    fn queue_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let body = &doc["paths"]["/api/queue"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
+        let schemas = &doc["components"]["schemas"];
+        let expected: [(&str, &[&str]); 4] = [
+            ("QueueStatus", &["runner", "items"]),
+            (
+                "RunnerStatus",
+                &["running", "admission_hold_until", "admission_message"],
+            ),
+            (
+                "QueueStatusItem",
+                &[
+                    "state",
+                    "position",
+                    "parked_reason",
+                    "workflow_run_id",
+                    "waiting_on",
+                ],
+            ),
+            ("QueueStatusBlocker", &["repo", "ticket", "reason"]),
+        ];
+        for (schema, fields) in expected {
+            let properties = &schemas[schema]["properties"];
+            for field in fields {
+                assert!(properties.get(field).is_some(), "{schema}.{field}");
+            }
+        }
     }
 
     #[test]
