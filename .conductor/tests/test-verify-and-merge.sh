@@ -2075,6 +2075,37 @@ assert_stderr_contains "status fail"
 assert_no_stop_marker
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
+# The second check, after a conflicting base merge, knows what the person was shown (#3855).
+case_begin "post-verification: after a base merge, criteria the person was shown don't refuse"
+new_case
+run_post "$(report "$(criterion needs_person "Open it on a \`phone\`.")" "$(criterion pass)")" SHOWN_CRITERIA='["open it on a  phone"]'
+assert_exit 0
+assert_marker verified
+
+case_begin "post-verification: after a base merge, a criterion that was not shown posts, then refuses"
+new_case
+run_post "$(report "$(criterion needs_person "first")" "$(criterion needs_person "second")")" SHOWN_CRITERIA='["first"]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "1 of the criteria that need a person"
+assert_comment_has '| second | needs a person |'
+
+case_begin "post-verification: after a base merge with nobody asked, any needs_person criterion refuses"
+new_case
+run_post "$(report "$(criterion needs_person "first")")" SHOWN_CRITERIA='[]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "had not been shown at human_review"
+
+case_begin "post-verification: shown criteria that can't be read are an error, without a post"
+for shown in '' '{{shown_criteria}}' '"first"'; do
+  new_case
+  run_post "$OK_REPORT" SHOWN_CRITERIA="$shown"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+done
+
 # --- merge-gate.sh (#3778) ---
 
 # contexts REPORT... — prior_contexts with a verify-acceptance entry per report, then the
@@ -2100,7 +2131,7 @@ for st in pass deferred after_merge " After_Merge "; do
   run_gate "$(contexts "$(report "$(criterion "$st")")")"
   assert_exit 0
   assert_no_markers
-  assert_jq '.merge_gate_prompt == "" and .asked_person == "false"'
+  assert_jq '.merge_gate_prompt == "" and .asked_person == "false" and .shown_criteria == "[]"'
 done
 run_gate "$(contexts "$(report "$(criterion pass)" "$(criterion deferred)" "$(criterion after_merge)")")"
 assert_no_markers
@@ -2131,6 +2162,7 @@ assert_prompt_has "**Check:** sign in"
 assert_prompt_has "**Approve** to squash-merge. **Reject** to leave the PR open"
 for st in pass after_merge deferred; do assert_prompt_lacks "criterion $st"; done
 assert_eq 2 "$(gate_prompt | grep -c '\*\*Criterion:\*\*')" "criteria in the prompt"
+assert_jq '.shown_criteria | fromjson == ["first", "second"]'
 
 case_begin "merge-gate: confirm alone asks with the plain prompt"
 run_gate "$(contexts "$OK_REPORT")" CONFIRM=true

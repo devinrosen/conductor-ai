@@ -13,6 +13,8 @@
 #                   not_verifiable, which a repo's older brief still writes and which can't say
 #                   whether a person could have checked it.
 #   crit_label      that status as the report shows it
+#   crit_key        a criterion's text as two reports are compared: case, spacing, Markdown
+#                   emphasis and a final full stop ignored
 #   crit_line($max) a value on one line: whitespace runs collapsed, cut to $max characters,
 #                   HTML comments defused
 # Bash 3.2 compatible.
@@ -27,6 +29,9 @@ CRITERIA_JQ_DEFS='
     | if . == "needs_person" then "needs a person"
       elif . == "after_merge" then "after the merge"
       else . end;
+  def crit_key:
+    (. // "") | tostring | ascii_downcase | gsub("[`*]"; "") | gsub("\\s+"; " ")
+    | gsub("^ +|[ .]+$"; "");
   def crit_line($max):
     (. // "") | tostring | gsub("\\s+"; " ") | gsub("^ | $"; "")
     | (if length > $max then .[0:$max] + "…" else . end)
