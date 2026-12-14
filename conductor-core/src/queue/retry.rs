@@ -109,20 +109,41 @@ impl RetryRequest {
     }
 }
 
-/// Why a retry was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetryRefusalReason {
+/// Declares [`RetryRefusalReason`] with each reason's code, so that
+/// [`RetryRefusalReason::ALL`] can't miss one.
+macro_rules! refusal_reasons {
+    ($($(#[$doc:meta])* $reason:ident => $code:literal,)+) => {
+        /// Why a retry was refused.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum RetryRefusalReason {
+            $($(#[$doc])* $reason,)+
+        }
+
+        impl RetryRefusalReason {
+            pub const ALL: &'static [Self] = &[$(Self::$reason),+];
+
+            /// Stable code for API clients.
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(Self::$reason => $code,)+
+                }
+            }
+        }
+    };
+}
+
+refusal_reasons! {
     /// No queue item has the ID.
-    NotFound,
+    NotFound => "queue_item_not_found",
     /// The item is in another state than failed.
-    NotFailed,
+    NotFailed => "queue_item_not_failed",
     /// The item waits behind another one.
-    Waiting,
-    NeedsSignOff,
+    Waiting => "queue_item_waiting",
+    NeedsSignOff => "queue_item_needs_sign_off",
     /// The action or step doesn't apply to the item, or its run can't be resumed.
-    Unavailable,
+    Unavailable => "queue_retry_unavailable",
     /// Someone else moved the item between the read and the write.
-    Changed,
+    Changed => "queue_item_changed",
 }
 
 /// A refused retry. Nothing was changed.
@@ -131,20 +152,6 @@ pub struct RetryRefusal {
     pub reason: RetryRefusalReason,
     /// The sentence to show a person.
     pub message: String,
-}
-
-impl RetryRefusal {
-    /// Stable code for API clients.
-    pub fn code(&self) -> &'static str {
-        match self.reason {
-            RetryRefusalReason::NotFound => "queue_item_not_found",
-            RetryRefusalReason::NotFailed => "queue_item_not_failed",
-            RetryRefusalReason::Waiting => "queue_item_waiting",
-            RetryRefusalReason::NeedsSignOff => "queue_item_needs_sign_off",
-            RetryRefusalReason::Unavailable => "queue_retry_unavailable",
-            RetryRefusalReason::Changed => "queue_item_changed",
-        }
-    }
 }
 
 fn refusal(reason: RetryRefusalReason, message: String) -> ConductorError {

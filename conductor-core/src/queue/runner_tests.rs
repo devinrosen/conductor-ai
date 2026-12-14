@@ -2528,7 +2528,7 @@ fn refusal_code(err: ConductorError) -> &'static str {
     match err {
         ConductorError::QueueRetryRefused(r) => {
             assert!(!r.message.is_empty());
-            r.code()
+            r.reason.code()
         }
         other => panic!("not a retry refusal: {other:?}"),
     }
@@ -2732,7 +2732,14 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
     assert_eq!(retry_plan(&f.conn, &f.item(1)).unwrap(), None);
     for request in &all {
         assert_refused(&f, &root.id, request, "queue_item_needs_sign_off");
+        assert_refused(&f, &dependent.id, request, "queue_item_waiting");
     }
+    // A retry of the root would be refused too, so the dependent is told to approve it.
+    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default).unwrap_err();
+    assert!(
+        err.to_string().contains("`conductor queue approve alpha#1`"),
+        "{err}"
+    );
     set_sign_off(&f.conn, &root.id, None).unwrap();
 
     for state in QueueState::ALL {

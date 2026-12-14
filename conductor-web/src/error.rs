@@ -42,7 +42,7 @@ fn retry_refusal_response(refusal: RetryRefusal) -> Response {
         | RetryRefusalReason::Changed => StatusCode::CONFLICT,
     };
     let body = ErrorResponse {
-        code: Some(refusal.code()),
+        code: Some(refusal.reason.code()),
         ..ErrorResponse::new(refusal.message)
     };
     (status, axum::Json(body)).into_response()
@@ -137,6 +137,7 @@ mod tests {
     use super::*;
     use axum::response::IntoResponse;
     use serde_json::{json, Value};
+    use utoipa::OpenApi;
 
     async fn body_json(err: ApiError) -> (StatusCode, Value) {
         let response = err.into_response();
@@ -183,28 +184,39 @@ mod tests {
         );
     }
 
+    /// The status each reason answers with is the one that the OpenAPI document and the web
+    /// guide list its code under.
     #[tokio::test]
-    async fn retry_refusal_body_has_the_code() {
-        for (reason, expected, code) in [
-            (
-                RetryRefusalReason::NotFound,
-                StatusCode::NOT_FOUND,
-                "queue_item_not_found",
-            ),
-            (
-                RetryRefusalReason::Changed,
-                StatusCode::CONFLICT,
-                "queue_item_changed",
-            ),
-        ] {
+    async fn every_retry_refusal_answers_as_documented() {
+        let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        let guide = include_str!("../../docs/user-guides/getting-started-web.md");
+        let responses = &doc["paths"]["/api/queue/{item_id}/retry"]["post"]["responses"];
+        let field = &doc["components"]["schemas"]["ErrorResponse"]["properties"]["code"];
+
+        for &reason in RetryRefusalReason::ALL {
             let refusal = RetryRefusal {
                 reason,
                 message: "why".into(),
             };
             let err = ConductorError::QueueRetryRefused(Box::new(refusal));
             let (status, body) = body_json(ApiError::Core(err)).await;
-            assert_eq!(status, expected);
+            let code = reason.code();
             assert_eq!(body, json!({"error": "why", "code": code}));
+
+            let expected = match reason {
+                RetryRefusalReason::NotFound => StatusCode::NOT_FOUND,
+                _ => StatusCode::CONFLICT,
+            };
+            assert_eq!(status, expected, "{code}");
+
+            let quoted = format!("`{code}`");
+            let status = status.as_str();
+            for description in [&responses[status]["description"], &field["description"]] {
+                let description = description.as_str().unwrap();
+                assert!(description.contains(&quoted), "{code}: {description}");
+            }
+            let row = format!("| {status} | {quoted} |");
+            assert!(guide.contains(&row), "the web guide lacks {row}");
         }
     }
 
