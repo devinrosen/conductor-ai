@@ -3560,6 +3560,44 @@ fn pipeline_review_acceptance_reads_the_gate_from_the_database() {
 }
 
 #[test]
+fn pipeline_review_acceptance_reads_the_pushback_gate() {
+    use conductor_core::test_helpers::{
+        insert_test_acceptance_record, insert_test_pushback_gate, insert_test_pushback_stop,
+        insert_test_repo, insert_test_wf_run, open_test_db_file, test_review_stop_output,
+    };
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+    insert_test_wf_run(&conn, "i1", "iterate-pr", "completed", None);
+    insert_test_wf_run(&conn, "vm", "verify-and-merge", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let shown = test_review_stop_output(7, HEAD, "false");
+    insert_test_pushback_stop(&conn, "s1", "i1", 1, "2026-01-01T00:01:00Z", &shown);
+    insert_test_pushback_gate(
+        &conn,
+        "s2",
+        "i1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "completed",
+        Some("devin"),
+        Some("2026-01-01T00:02:30Z"),
+        None,
+    );
+    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
+
+    let by_run = review_acceptance(home.path(), &["--gate-run", "i1"]);
+    assert_eq!(by_run["accepted"], true);
+    assert_eq!(by_run["gate_step_id"], "s2");
+    assert_eq!(by_run["findings"][0]["message"], "allocates");
+    assert_eq!(by_run["recorded"], true);
+    let for_run = ["--for-run", "vm", "--pr", "7", "--head", HEAD];
+    assert_eq!(review_acceptance(home.path(), &for_run), by_run);
+}
+
+#[test]
 fn pipeline_review_acceptance_never_creates_or_migrates_the_database() {
     let home = tempfile::tempdir().unwrap();
     let none = review_acceptance(home.path(), &["--gate-run", "i1"]);

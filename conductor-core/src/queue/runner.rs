@@ -5,7 +5,8 @@
 //! waits (which frees the slot) -> `approved` when the run completes with an approved
 //! review, or `parked` with a reason when the run failed, was cancelled or never got an
 //! approved review (#3497). A person's approval at `iterate-pr`'s review stop counts as an
-//! approved review for the findings it showed (#3853, [`crate::workflow::review_acceptance`]);
+//! approved review for the findings it showed, and so does one at its pushback gate (#3853,
+//! #3865, [`crate::workflow::review_acceptance`]);
 //! `verify-and-merge` checks it again against the PR. A park is announced (`queue.item_parked`, which names the failing
 //! step and the dependents parked with it), and every tick re-derives which queued items
 //! depend on a parked one ([`super::parking::reconcile_parked`]) so they wait too while
@@ -931,7 +932,8 @@ fn resume_progress(
 enum ReviewVerdict {
     /// The newest review approved it.
     Approved,
-    /// A person accepted the newest review's findings at the review stop (#3853).
+    /// A person accepted the newest review's findings at the review stop (#3853) or the pushback
+    /// gate (#3865), which the reasons below also call a review stop.
     Accepted,
     /// Neither. The cause is set when a review stop was approved but can't count.
     NotApproved(Option<String>),

@@ -95,7 +95,7 @@ workflow iterate-pr {
     // authoritative guidance; cancelling the run stops it. Never name this step review-*: aggregate-reviews.sh
     // counts every review-* step as a reviewer. The gate is human_approval (the same resolver
     // as human_review) so its name, and its {{human_approval.feedback}}, never collide with
-    // the pushback gate's human_review below.
+    // the pushback gate's human_review below, which accepts findings the same way (#3865).
     script review-stop {
       run = ".conductor/scripts/review-stop.sh"
       env = {
@@ -261,17 +261,33 @@ workflow iterate-pr {
           }
 
           if review-aggregator.has_blocking_findings {
+            // Records the PR, the reviewed commit and the open blocking findings, and builds
+            // the gate's prompt from them. Approving accepts those findings at that commit,
+            // as at the review stop above (#3865). Rejecting stops the run: no on_reject.
             script pushback-disputed {
               run = ".conductor/scripts/pushback-disputed.sh"
               env = {
-                PR_NUMBER = "{{pr_number}}"
+                PR_NUMBER      = "{{pr_number}}"
+                PRIOR_CONTEXTS = "{{prior_contexts}}"
               }
             }
 
             gate human_review {
-              prompt     = "The re-review after triage pushback still requests changes. Read the latest conductor review and the [Pushback on ...] comments on the PR, then dismiss the review or address the findings."
+              prompt     = "{{pushback_gate_prompt}}"
               timeout    = "72h"
               on_timeout = fail
+            }
+
+            // Reached only after an approval. Deliberately the same name as the step after the
+            // review stop: conductor finds it by name after the gate it belongs to.
+            script record-review-acceptance {
+              run = ".conductor/scripts/record-review-acceptance.sh"
+              as  = "reviewer"
+              env = {
+                WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
+                DRY_RUN             = "{{dry_run}}"
+                TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
+              }
             }
           }
         }

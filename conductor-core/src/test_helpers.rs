@@ -427,6 +427,29 @@ pub fn insert_test_review_stop(
     );
 }
 
+/// The `pushback-disputed` script step before `iterate-pr`'s pushback gate, with `output`
+/// (it records the same fields as `review-stop`, [`test_review_stop_output`]).
+pub fn insert_test_pushback_stop(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    output: &str,
+) {
+    insert_test_step_output(
+        conn,
+        id,
+        run_id,
+        "pushback-disputed",
+        "script",
+        position,
+        started,
+        r#"["needs_human"]"#,
+        output,
+    );
+}
+
 /// A `human_approval` gate row. `approved_at` is set only by an approval.
 #[allow(clippy::too_many_arguments)]
 pub fn insert_test_approval_gate(
@@ -440,11 +463,65 @@ pub fn insert_test_approval_gate(
     approved_at: Option<&str>,
     note: Option<&str>,
 ) {
+    insert_test_gate(
+        conn,
+        "human_approval",
+        id,
+        run_id,
+        position,
+        started,
+        status,
+        approved_by,
+        approved_at,
+        note,
+    );
+}
+
+/// A `human_review` gate row, as [`insert_test_approval_gate`].
+#[allow(clippy::too_many_arguments)]
+pub fn insert_test_pushback_gate(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    status: &str,
+    approved_by: Option<&str>,
+    approved_at: Option<&str>,
+    note: Option<&str>,
+) {
+    insert_test_gate(
+        conn,
+        "human_review",
+        id,
+        run_id,
+        position,
+        started,
+        status,
+        approved_by,
+        approved_at,
+        note,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_test_gate(
+    conn: &Connection,
+    gate: &str,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    status: &str,
+    approved_by: Option<&str>,
+    approved_at: Option<&str>,
+    note: Option<&str>,
+) {
     insert_test_wf_step(
         conn,
         id,
         run_id,
-        "human_approval",
+        gate,
         "gate",
         status,
         position,
@@ -453,9 +530,9 @@ pub fn insert_test_approval_gate(
         None,
     );
     conn.execute(
-        "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = ?2, \
+        "UPDATE workflow_run_steps SET gate_type = ?5, gate_approved_by = ?2, \
          gate_approved_at = ?3, gate_feedback = ?4 WHERE id = ?1",
-        rusqlite::params![id, approved_by, approved_at, note],
+        rusqlite::params![id, approved_by, approved_at, note, gate],
     )
     .unwrap();
 }

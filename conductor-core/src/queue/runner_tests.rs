@@ -13,7 +13,8 @@ use super::runner::{
 use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
-    create_test_conn, insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+    create_test_conn, insert_test_acceptance_record, insert_test_approval_gate,
+    insert_test_pushback_gate, insert_test_pushback_stop, insert_test_repo,
     insert_test_review_stop, insert_test_worktree, make_ticket, seed_workflow_run_on_worktree,
     test_review_stop_output,
 };
@@ -705,6 +706,15 @@ impl Fixture {
     /// blocking review, then an `iterate-pr` child with the stop, the gate and the step that
     /// posts the acceptance. Returns the ticket run.
     fn finish_at_review_stop(&self) -> String {
+        self.finish_at_gate(false)
+    }
+
+    /// The same at the pushback gate (#3865).
+    fn finish_at_pushback_gate(&self) -> String {
+        self.finish_at_gate(true)
+    }
+
+    fn finish_at_gate(&self, pushback: bool) -> String {
         self.tick();
         let item = self.item(1);
         let run = item.workflow_run_id.unwrap();
@@ -721,18 +731,33 @@ impl Fixture {
         // After the review: it started just now.
         let at = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
         let id = |step: &str| format!("{iterate}-{step}");
-        insert_test_review_stop(&self.conn, &id("stop"), &iterate, 1, &at, &output);
-        insert_test_approval_gate(
-            &self.conn,
-            &id("gate"),
-            &iterate,
-            2,
-            &at,
-            "completed",
-            Some("devin"),
-            Some(&at),
-            None,
-        );
+        if pushback {
+            insert_test_pushback_stop(&self.conn, &id("stop"), &iterate, 1, &at, &output);
+            insert_test_pushback_gate(
+                &self.conn,
+                &id("gate"),
+                &iterate,
+                2,
+                &at,
+                "completed",
+                Some("devin"),
+                Some(&at),
+                None,
+            );
+        } else {
+            insert_test_review_stop(&self.conn, &id("stop"), &iterate, 1, &at, &output);
+            insert_test_approval_gate(
+                &self.conn,
+                &id("gate"),
+                &iterate,
+                2,
+                &at,
+                "completed",
+                Some("devin"),
+                Some(&at),
+                None,
+            );
+        }
         insert_test_acceptance_record(&self.conn, &id("record"), &iterate, 3, &at);
         self.set_run_status(&run, "completed");
         run
@@ -827,6 +852,48 @@ fn a_newer_review_after_an_approved_review_stop_decides() {
         } else {
             assert!(f.parked_without_a_merge().contains("a newer review"));
         }
+    }
+}
+
+#[test]
+fn an_approved_pushback_gate_goes_on_to_the_merge() {
+    let f = Fixture::new(1);
+    f.finish_at_pushback_gate();
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Merging, "{item:?}");
+    assert_eq!(item.pr_number, Some(42));
+    let launches = f.host.merge_launches.borrow().clone();
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].1.is_empty(), "it is not a sign-off");
+}
+
+#[test]
+fn a_pushback_gate_that_is_no_acceptance_parks_the_item() {
+    for (sql, cause) in [
+        (
+            "UPDATE workflow_run_steps SET structured_output = \
+             json_set(structured_output, '$.review_stop_incomplete', 'true') \
+             WHERE step_name = 'pushback-disputed'",
+            "incomplete review",
+        ),
+        (
+            "UPDATE workflow_run_steps SET status = 'failed' \
+             WHERE step_name = 'record-review-acceptance'",
+            "not posted on the PR",
+        ),
+        (
+            "UPDATE workflow_runs SET started_at = '2100-01-01T00:00:00Z' \
+             WHERE workflow_name = 'review-pr'",
+            "a newer review",
+        ),
+    ] {
+        let f = Fixture::new(1);
+        f.finish_at_pushback_gate();
+        f.conn.execute(sql, []).unwrap();
+        f.tick();
+        let reason = f.parked_without_a_merge();
+        assert!(reason.contains(cause), "{reason}");
     }
 }
 
