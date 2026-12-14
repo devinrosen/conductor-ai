@@ -627,6 +627,7 @@ fn gate_text_pr_approval_with_target_label() {
 
 fn gate_event_with_prompt(gate_prompt: Option<&str>) -> runkon_notify::Event {
     super::gates::gate_event(&super::gates::GateNotificationParams {
+        workflow_run_id: "r",
         step_id: "s",
         step_name: "human_review",
         workflow_name: "wf",
@@ -1237,6 +1238,7 @@ fn every_produced_event_matches_registry() {
     for gate_prompt in [None, Some("Approve?")] {
         check(
             gates::gate_event(&gates::GateNotificationParams {
+                workflow_run_id: "r",
                 step_id: "s",
                 step_name: "gate",
                 workflow_name: "wf",
@@ -1256,6 +1258,7 @@ fn every_produced_event_matches_registry() {
             workflow_name: "wf",
             target_label: None,
             gate_types: vec![],
+            step_ids: vec!["s1", "s2", "s3"],
             count: 3,
         }),
         "grouped_gate_event",

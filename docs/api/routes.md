@@ -20,7 +20,7 @@ The routes of `conductor-web`. Parameters, bodies and errors are in [openapi.jso
 | GET | `/api/repos/{id}/worktrees` | List a repo's worktrees, without the merged and abandoned ones unless asked for. | reads | anyone who can reach the server |
 | GET | `/api/sessions/{handle}` | Get a session's Remote Control link, and whether the session is still running. | reads | **localhost only** |
 | GET | `/api/workflows/runs` | List workflow runs, newest first, with their active steps and time estimates. | reads | anyone who can reach the server |
-| GET | `/api/workflows/runs/{id}` | Get one workflow run. | reads | anyone who can reach the server |
+| GET | `/api/workflows/runs/{id}` | Get one workflow run, with the gates waiting in it. | reads | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/cancel` | Cancel a workflow run. | **changes** | anyone who can reach the server |
 | POST | `/api/workflows/runs/{id}/gate/approve` | Approve the gate a workflow run is waiting at. | **changes** | **localhost only** |
 | GET | `/api/workflows/runs/{id}/gate/plan` | Read the plan that a run's waiting gate asks to review. | reads | anyone who can reach the server |

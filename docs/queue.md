@@ -23,8 +23,9 @@ notification is `queue.item_parked` (#3848).
   hold, the last error) above the items. `--json` and `conductor_queue_status` carry the same in
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
-  `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is the run
-  to answer, a child run's when the gate is in one. For a `gated` item whose answered run waits
+  `step_id`, `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is
+  the run to answer, a child run's when the gate is in one, and `step_id` the gate an answer has
+  to name. For a `gated` item whose answered run waits
   for a slot (see [Gates and slots](#gates-and-slots)), WAITS ON says
   `answered at gate <step>; waiting for a free slot`, and the JSON has a `waiting_for_slot`
   object (`run_id`, `step_name`, `answered_at`; `null` otherwise). For a `ready` item held by a merge into its
@@ -79,8 +80,9 @@ such as an unknown repo.
 - **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
   run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
   `parked`, `dependency` or `left_to_run`), `state`, `parked_reason`, `parked_from`, `sign_off`,
-  `waiting_gate`, `retry` (see [Failures and retry](#failures-and-retry)) and `run_id`, the run
-  to look at or answer. The cause `parked` covers a failure and a sign-off.
+  `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
+  [Failures and retry](#failures-and-retry)) and `run_id`, the run to look at or answer. The
+  cause `parked` covers a failure and a sign-off.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and

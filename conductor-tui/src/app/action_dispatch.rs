@@ -1292,6 +1292,8 @@ impl App {
                     self.state.modal = Modal::Error {
                         message: format!("Gate approval failed: {e}"),
                     };
+                    // The gate may have been answered elsewhere meanwhile.
+                    self.reload_workflow_steps();
                 }
             },
             Action::GateRejectComplete { result } => match result {
@@ -1304,6 +1306,8 @@ impl App {
                     self.state.modal = Modal::Error {
                         message: format!("Gate rejection failed: {e}"),
                     };
+                    // The gate may have been answered elsewhere meanwhile.
+                    self.reload_workflow_steps();
                 }
             },
             Action::RepoUnregisterComplete { repo_slug, result } => {

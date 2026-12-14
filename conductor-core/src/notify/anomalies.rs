@@ -337,6 +337,7 @@ pub(crate) fn gate_pending_too_long_event(
         severity: Severity::Warning,
         fields: [
             ("run_id".into(), params.workflow_run_id.into()),
+            ("step_id".into(), params.step_id.into()),
             ("step_name".into(), params.step_name.into()),
             ("repo_slug".into(), params.repo_slug.into()),
             ("branch".into(), params.branch.into()),

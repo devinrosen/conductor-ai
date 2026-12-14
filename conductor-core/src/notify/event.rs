@@ -140,6 +140,7 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             })
         }
         catalog::GATE_WAITING => gates::gate_event(&gates::GateNotificationParams {
+            workflow_run_id: "01TESTWORKFLOWRUN000000000",
             step_id: &run_id,
             step_name: "test-gate",
             workflow_name: "Test Run",

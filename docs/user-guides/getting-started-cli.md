@@ -194,19 +194,21 @@ It starts the run as `--background` does (its own detached process, the same usa
 
 ## Gates
 
-When a workflow reaches a `gate human_approval` or `gate human_review` step, it pauses and waits. Use these commands to unblock it:
+When a workflow reaches a `gate human_approval` or `gate human_review` step, it pauses and waits. Use these commands to unblock it. Each one names the gate by its step ID, which `conductor workflow wait` and `conductor workflow run-show <run-id>` print:
 
 ```bash
 # Approve (continue):
-conductor workflow gate-approve <run-id>
+conductor workflow gate-approve <run-id> --step-id <step-id>
 
 # Reject (fails the workflow, unless the gate has on_reject = continue: then the run
 # goes on with the feedback, as iterate-pr's review stop does for another round):
-conductor workflow gate-reject <run-id> --feedback "Fix the DRY finding first"
+conductor workflow gate-reject <run-id> --step-id <step-id> --feedback "Fix the DRY finding first"
 
 # Approve with feedback (injected into next agent as {{gate_feedback}}):
-conductor workflow gate-feedback <run-id> "Focus on the auth module, skip UI changes"
+conductor workflow gate-feedback <run-id> --step-id <step-id> "Focus on the auth module, skip UI changes"
 ```
+
+If someone answered that gate before you, the command fails, says who and when, and changes nothing, even when a later gate is waiting.
 
 The run continues on its own. If it belongs to a queue item and no queue slot is free, the command says that it waits for one; the answer is already recorded.
 
