@@ -167,7 +167,8 @@ pub use step_attempts::{
     step_attempts_or_empty, AttemptKind, RetryAttempt, StepAttempt,
 };
 pub use step_log::{
-    render_step_log, resolve_step_log_target, StepLogMode, StepLogSource, StepLogTarget,
+    render_step_log, resolve_step_log_target, running_step_progress, StepLogMode, StepLogSource,
+    StepLogTarget,
 };
 pub use types::FailedOrStopped;
 pub use types::SpawnHeartbeatResumeParams;
