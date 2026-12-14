@@ -387,8 +387,8 @@ mod tests {
     use super::*;
     use crate::test_helpers::{
         insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
-        insert_test_review_stop, insert_test_step_output, insert_test_wf_run,
-        insert_test_worktree, setup_db, test_review_stop_output,
+        insert_test_review_stop, insert_test_step_output, insert_test_wf_run, insert_test_worktree,
+        setup_db, test_review_stop_output,
     };
 
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -723,15 +723,7 @@ mod tests {
         for (name, position) in [("triage-reviews", 6), ("record-review-acceptance", 7)] {
             let (id, started) = at("i1", position);
             insert_test_step_output(
-                &conn,
-                &id,
-                "i1",
-                name,
-                "actor",
-                position,
-                &started,
-                marker,
-                &claim,
+                &conn, &id, "i1", name, "actor", position, &started, marker, &claim,
             );
         }
         is_refused(for_pr(&conn), false);
