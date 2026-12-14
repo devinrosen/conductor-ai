@@ -336,7 +336,10 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
 
 const QUEUE_EMPTY_FIELDS: &[EventField] = &[
     f("merged", "How many items merged"),
-    f("parked", "How many items failed, need a sign-off or wait on one that does"),
+    f(
+        "parked",
+        "How many items failed, need a sign-off or wait on one that does",
+    ),
     f("cancelled", "How many items were cancelled"),
     f(
         "parked_tickets",

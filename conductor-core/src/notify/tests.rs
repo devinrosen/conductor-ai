@@ -2006,10 +2006,7 @@ fn queue_empty_event_counts_the_outcome() {
     assert_eq!(ev.fields["merged"], "5");
     assert_eq!(ev.fields["parked"], "4");
     assert_eq!(ev.fields["cancelled"], "2");
-    assert_eq!(
-        ev.fields["parked_tickets"],
-        "alpha#7,alpha#8,beta#1,beta#2"
-    );
+    assert_eq!(ev.fields["parked_tickets"], "alpha#7,alpha#8,beta#1,beta#2");
 
     let clean = crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
         merged: 3,
