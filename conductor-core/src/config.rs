@@ -464,8 +464,8 @@ pub struct RepoUserSettings {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
-    /// Most queue items running at once. A run waiting at a human gate doesn't count. `0`
-    /// is treated as `1`.
+    /// Most queue items running at once. A run waiting at a human gate doesn't count, and
+    /// waits for a free slot once the gate is answered. `0` is treated as `1`.
     #[serde(default = "default_queue_max_concurrent")]
     pub max_concurrent: u32,
     /// Seconds between the runner's polls.

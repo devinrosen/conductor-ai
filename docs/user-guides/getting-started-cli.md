@@ -208,6 +208,8 @@ conductor workflow gate-reject <run-id> --feedback "Fix the DRY finding first"
 conductor workflow gate-feedback <run-id> "Focus on the auth module, skip UI changes"
 ```
 
+The run continues on its own. If it belongs to a queue item and no queue slot is free, the command says that it waits for one; the answer is already recorded.
+
 ## Resuming failed runs
 
 ```bash
@@ -398,7 +400,7 @@ conductor queue stop                                                    # stop s
 
 An item is `ready` when every ticket that blocks it (a `blocks` dependency, in any repo) is done: its own queue item is `merged`, a PR that closes it merged into its base (its own queue item's base, else the dependent's base in the same repo, else the blocker repo's default branch), or it is closed as completed. Otherwise the item stays `pending`, and `status` names the blockers. A GitHub lookup that fails keeps the item waiting. GitHub ticket sync records no dependency edges, so a GitHub-only milestone shows every item ready until edges exist (Jira and Vantage sync, or `conductor_upsert_ticket`, create them).
 
-The runner starts `ready` items while fewer than `[queue] max_concurrent` (default 1) are running, each after the usage admission check, in a worktree from the item's base branch. An item waits while another one with the same repo and base is approved or merging (`status` shows `waiting for #<n> to merge`). A run waiting at a human gate frees its slot (the item is `gated`); a run that completes with an approved review makes the item `approved`; any other ending makes it `failed` with a reason. `queue status` shows the runner's PID, heartbeat and any admission hold.
+The runner starts `ready` items while fewer than `[queue] max_concurrent` (default 1) are running, each after the usage admission check, in a worktree from the item's base branch. An item waits while another one with the same repo and base is approved or merging (`status` shows `waiting for #<n> to merge`). A run waiting at a human gate frees its slot (the item is `gated`); once the gate is answered it waits for a free slot and goes before any other ready item (`status` shows `answered at gate <step>; waiting for a free slot`); a run that completes with an approved review makes the item `approved`; any other ending makes it `failed` with a reason. `queue status` shows the runner's PID, heartbeat and any admission hold.
 
 ## Tips
 

@@ -2,6 +2,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use conductor_core::queue::{answer_gate, GateAnswer};
 use conductor_core::worktree::WorktreeManager;
 
 /// (target_label, ticket_id) resolved from a worktree.
@@ -1619,19 +1620,18 @@ impl App {
             // The thread opens its own connection on the caller's database, never the real home's.
             let db_path = conductor_core::db::connection_db_path(&self.conn)
                 .unwrap_or_else(conductor_core::config::db_path);
+            let config = self.config.clone();
 
             std::thread::spawn(move || {
                 let result = (|| {
                     let conn = open_bg_db(&db_path)?;
-                    conductor_core::workflow::approve_gate(
-                        &conn,
-                        &step_id,
-                        "tui-user",
-                        fb.as_deref(),
-                        selections.as_deref(),
+                    let answer = GateAnswer::Approve {
+                        feedback: fb.as_deref(),
+                        selections: selections.as_deref(),
                         context_out,
-                    )
-                    .map_err(|e| e.to_string())
+                    };
+                    answer_gate(&conn, &config, &step_id, "tui-user", answer)
+                        .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateApproveComplete { result });
             });
@@ -1709,17 +1709,16 @@ impl App {
             // The thread opens its own connection on the caller's database, never the real home's.
             let db_path = conductor_core::db::connection_db_path(&self.conn)
                 .unwrap_or_else(conductor_core::config::db_path);
+            let config = self.config.clone();
 
             std::thread::spawn(move || {
                 let result = (|| {
                     let conn = open_bg_db(&db_path)?;
-                    conductor_core::workflow::reject_gate(
-                        &conn,
-                        &step_id,
-                        "tui-user",
-                        fb.as_deref(),
-                    )
-                    .map_err(|e| e.to_string())
+                    let answer = GateAnswer::Reject {
+                        feedback: fb.as_deref(),
+                    };
+                    answer_gate(&conn, &config, &step_id, "tui-user", answer)
+                        .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateRejectComplete { result });
             });
@@ -2181,6 +2180,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::theme::Theme;
+    use conductor_core::queue::AfterAnswer;
     use conductor_core::{config::Config, repo::Repo, worktree::Worktree};
 
     fn make_app() -> App {
@@ -2592,6 +2592,15 @@ mod tests {
         note: &str,
         submit: crossterm::event::KeyEvent,
     ) -> (Action, String, Option<String>) {
+        submit_gate_after(note, submit, |_| {})
+    }
+
+    /// [`submit_gate`], with `seed` run on the database first.
+    fn submit_gate_after(
+        note: &str,
+        submit: crossterm::event::KeyEvent,
+        seed: impl FnOnce(&rusqlite::Connection),
+    ) -> (Action, String, Option<String>) {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         crate::test_support::isolate_conductor_home();
@@ -2616,6 +2625,7 @@ mod tests {
             None,
             None,
         );
+        seed(&conn);
         let mut app = App::new(
             conn,
             Config::default(),
@@ -2674,7 +2684,12 @@ mod tests {
         let note = "No, try Your own naming";
         let (result, status, feedback) = submit_gate(note, ctrl_r());
         assert!(
-            matches!(result, Action::GateRejectComplete { result: Ok(()) }),
+            matches!(
+                result,
+                Action::GateRejectComplete {
+                    result: Ok(AfterAnswer::Continues)
+                }
+            ),
             "got {result:?}"
         );
         assert_eq!(status, "failed");
@@ -2685,11 +2700,40 @@ mod tests {
     fn reject_gate_without_feedback_stores_none() {
         let (result, status, feedback) = submit_gate("", ctrl_r());
         assert!(
-            matches!(result, Action::GateRejectComplete { result: Ok(()) }),
+            matches!(
+                result,
+                Action::GateRejectComplete {
+                    result: Ok(AfterAnswer::Continues)
+                }
+            ),
             "got {result:?}"
         );
         assert_eq!(status, "failed");
         assert_eq!(feedback, None);
+    }
+
+    #[test]
+    fn a_gate_answer_says_when_the_run_waits_for_a_queue_slot() {
+        let (result, status, _) = submit_gate_after("", ctrl_r(), |conn| {
+            conductor_core::test_helpers::insert_test_repo(conn, "r1", "alpha", "/tmp/alpha");
+            conductor_core::test_helpers::seed_full_queue(conn, "r1", "run1");
+        });
+        assert!(
+            matches!(
+                result,
+                Action::GateRejectComplete {
+                    result: Ok(AfterAnswer::WaitsForSlot)
+                }
+            ),
+            "got {result:?}"
+        );
+        assert_eq!(status, "failed");
+
+        let mut app = make_app();
+        app.update(result);
+        let message = app.state.status_message.clone().unwrap();
+        assert!(message.starts_with("Gate rejected. "), "{message}");
+        assert!(message.contains("free queue slot"), "{message}");
     }
 
     #[test]
@@ -2700,7 +2744,12 @@ mod tests {
         );
         let (result, status, feedback) = submit_gate("Nice, ship it", enter);
         assert!(
-            matches!(result, Action::GateApproveComplete { result: Ok(()) }),
+            matches!(
+                result,
+                Action::GateApproveComplete {
+                    result: Ok(AfterAnswer::Continues)
+                }
+            ),
             "got {result:?}"
         );
         assert_eq!(status, "completed");

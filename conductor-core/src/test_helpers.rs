@@ -355,6 +355,46 @@ pub fn insert_test_wf_step(
     .unwrap();
 }
 
+/// Queue two new tickets of `repo_id` as a live runner (this process) leaves them when no slot
+/// is free: the first item `gated` with `run_id` as its run, the second `running`. Returns
+/// both item ids.
+pub fn seed_full_queue(conn: &Connection, repo_id: &str, run_id: &str) -> (String, String) {
+    let config = crate::config::Config::default();
+    let repo = crate::repo::RepoManager::new(conn, &config)
+        .get_by_id(repo_id)
+        .unwrap();
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    let tickets: Vec<_> = ["901", "902"]
+        .iter()
+        .map(|n| {
+            syncer
+                .upsert_tickets(repo_id, &[make_ticket(n, "queued")])
+                .unwrap();
+            syncer.get_by_source_id(repo_id, n).unwrap()
+        })
+        .collect();
+    let items = crate::queue::add_items(conn, &repo, &tickets, "main", "ticket-to-pr")
+        .unwrap()
+        .added;
+    let (held, busy) = (items[0].id.clone(), items[1].id.clone());
+    conn.execute(
+        "UPDATE queue_items SET state = 'gated', workflow_run_id = ?1 WHERE id = ?2",
+        [run_id, held.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE queue_items SET state = 'running' WHERE id = ?1",
+        [&busy],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) VALUES (1, ?1, ?2)",
+        rusqlite::params![std::process::id(), chrono::Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+    (held, busy)
+}
+
 pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {
     TicketInput {
         source_type: "github".to_string(),

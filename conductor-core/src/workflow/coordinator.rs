@@ -1021,9 +1021,7 @@ fn build_rk_engine_components(
     follower: Arc<crate::pipeline::PinFollower>,
 ) -> RkEngineComponents {
     let persistence: Arc<dyn runkon_flow::traits::persistence::WorkflowPersistence> = Arc::new(
-        super::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(Arc::clone(
-            shared_conn,
-        )),
+        super::slot_hold::SlotHoldPersistence::new(Arc::clone(shared_conn), config.clone()),
     );
     let action_registry = Arc::new(match smoke {
         Some(s) => super::runkon_bridge::build_rk_smoke_action_registry(s.clone()),
