@@ -300,7 +300,14 @@ fn read_timeline(target: &StepLogTarget, now: DateTime<Utc>) -> Result<StepTimel
     else {
         return Err(not_an_agent_step(target));
     };
-    let timeline = load_timeline_at(log_path, run_facts, now)?;
+    let timeline = load_timeline_at(log_path, run_facts, now).map_err(|e| {
+        ConductorError::Workflow(format!(
+            "Failed to read log for step '{}' of run {} (agent run {child_run_id}) at '{}': {e}",
+            target.step.step_name,
+            target.run_id,
+            log_path.display()
+        ))
+    })?;
     if !timeline.log_found {
         return Err(log_not_found(
             target,
@@ -840,6 +847,26 @@ mod tests {
     }
 
     #[test]
+    fn timeline_mode_read_error_names_the_step_run_and_path() {
+        let (mut t, path) = target("", None);
+        std::fs::remove_file(&path).ok();
+        // A directory opens but can't be read.
+        let dir = tempfile::tempdir().unwrap();
+        if let StepLogSource::Agent { log_path, .. } = &mut t.source {
+            *log_path = dir.path().to_path_buf();
+        }
+        let err = render_step_log(&t, StepLogMode::Timeline)
+            .unwrap_err()
+            .to_string();
+        let expected = format!(
+            "Failed to read log for step 'plan' of run {} (agent run c1) at '{}': ",
+            t.run_id,
+            dir.path().display()
+        );
+        assert!(err.contains(&expected), "{err}");
+    }
+
+    #[test]
     fn timeline_mode_on_script_step_errors() {
         let t = StepLogTarget {
             run_id: "r1".into(),
@@ -1076,8 +1103,18 @@ mod tests {
     }
 
     fn progress_of(log: &str, status: WorkflowStepStatus) -> Option<String> {
+        progress_after(log, status, |_, _| {})
+    }
+
+    /// [`progress_of`] with a change to the seeded agent run before the progress is read.
+    fn progress_after(
+        log: &str,
+        status: WorkflowStepStatus,
+        change: impl FnOnce(&Connection, &str),
+    ) -> Option<String> {
         let (conn, run_id) = db_with_run();
         let seeded = seed_step_with_agent_run(&conn, &run_id, "plan", 0, status, None, None, log);
+        change(&conn, &seeded.child_run_id);
         let step = crate::workflow::get_workflow_steps(&conn, &run_id)
             .unwrap()
             .remove(0);
@@ -1099,6 +1136,28 @@ mod tests {
              \x20   progress: 1/2 (provisional; the verdict is the step's output)\n\
              \x20   timeline: conductor_get_step_log mode=timeline\n"
         );
+    }
+
+    #[test]
+    fn running_step_waiting_for_a_person_hides_the_open_command() {
+        let log = format!("{TIMELINE_LOG}{PROGRESS_LOG_LINE}");
+        let asked = progress_after(&log, WorkflowStepStatus::Running, |conn, id| {
+            AgentManager::new(conn)
+                .request_feedback(id, "Proceed?", None)
+                .unwrap();
+        });
+        let idle = progress_after(&log, WorkflowStepStatus::Running, |conn, id| {
+            conn.execute(
+                "UPDATE agent_runs SET status = ?1 WHERE id = ?2",
+                rusqlite::params![crate::agent::AgentRunStatus::Idle, id],
+            )
+            .unwrap();
+        });
+        for out in [asked, idle] {
+            let out = out.unwrap();
+            assert!(out.contains("now: waiting for feedback\n"), "{out}");
+            assert!(!out.contains("[Bash] lint"), "{out}");
+        }
     }
 
     #[test]
