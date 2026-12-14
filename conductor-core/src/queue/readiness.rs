@@ -304,26 +304,40 @@ fn github_done(lookup: &dyn MergeLookup, repo: &Repo, source_id: &str, base: &st
 }
 
 /// The oldest gate in the run of a `gated` or `merging` item that waits for a person. Gates
-/// conductor decides itself (`pr_checks`, `quality_gate`) don't count. A failed lookup is
-/// logged and gives `None`: it must not fail `queue status`.
-pub(super) fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> {
+/// conductor decides itself (`pr_checks`, `quality_gate`) don't count.
+pub(super) fn try_waiting_gate(
+    conn: &Connection,
+    item: &QueueItem,
+) -> Result<Option<WaitGateSummary>> {
     let run_id = match item.state {
         QueueState::Merging => item.merge_run_id.as_deref(),
         QueueState::Gated => item.workflow_run_id.as_deref(),
         _ => None,
-    }?;
-    waiting_gates_in_tree(conn, run_id)
-        .unwrap_or_else(|e| {
-            tracing::warn!(run_id, "waiting gate lookup failed: {e}");
-            Vec::new()
-        })
-        .into_iter()
-        .find(|g| {
-            !matches!(
-                GateType::from(g.gate_type.as_str()),
-                GateType::PrChecks | GateType::QualityGate
-            )
-        })
+    };
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    let gates = waiting_gates_in_tree(conn, run_id).map_err(|e| {
+        ConductorError::Workflow(format!(
+            "waiting gate lookup failed for queue item {} (run {run_id}): {e}",
+            item.label()
+        ))
+    })?;
+    Ok(gates.into_iter().find(|g| {
+        !matches!(
+            GateType::from(g.gate_type.as_str()),
+            GateType::PrChecks | GateType::QualityGate
+        )
+    }))
+}
+
+/// [`try_waiting_gate`] for `queue status`, which a failed lookup must not fail: it is logged
+/// and gives `None`.
+fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> {
+    try_waiting_gate(conn, item).unwrap_or_else(|e| {
+        tracing::warn!("{e}");
+        None
+    })
 }
 
 /// The answered gate of a `gated` item whose run waits for a free slot. A failed lookup is

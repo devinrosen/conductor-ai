@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::parking::is_root;
-use super::readiness::waiting_gate;
+use super::readiness::try_waiting_gate;
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, list_items, waiting_gate_json, ParkedFrom, QueueItem, QueueState, RunnerStatus,
@@ -177,7 +177,7 @@ fn evaluate(
     let mut need_person = Vec::new();
     let mut others = Vec::new();
     for item in items {
-        let waiting_gate = waiting_gate(conn, &item);
+        let waiting_gate = try_waiting_gate(conn, &item)?;
         let cause = if waiting_gate.is_some() {
             QueueWaitCause::Gate
         } else if is_root(&item) {
@@ -228,7 +228,8 @@ fn evaluate(
 /// is gone while some are, or `opts.timeout` passes. Calls `on_progress` every
 /// `opts.progress_interval`.
 ///
-/// Returns `RepoNotFound` for an unknown slug.
+/// Returns `RepoNotFound` for an unknown slug, and an error when an item's gate can't be read:
+/// the wait must not pass over a gate that may need a person.
 pub fn wait_for_queue(
     conn: &Connection,
     config: &Config,
@@ -682,6 +683,39 @@ mod tests {
         // Over the whole queue the root is the one that needs a person.
         let s = f.wait(&[]);
         assert_eq!(causes(&s), [("beta#9".to_string(), QueueWaitCause::Parked)]);
+    }
+
+    #[test]
+    fn a_failed_gate_lookup_fails_the_wait() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        f.conn
+            .execute_batch("ALTER TABLE workflow_run_steps RENAME TO steps_gone")
+            .unwrap();
+
+        let err = f.try_wait(&options(&[]), &mut |_| {}).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("alpha#1"), "{message}");
+        assert!(message.contains("run1"), "{message}");
+
+        // A repo without the item doesn't look its gate up.
+        assert_eq!(f.wait(&["beta"]).outcome, QueueWaitOutcome::Timeout);
+    }
+
+    #[test]
+    fn a_gone_runner_lists_only_the_stranded_items() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2"]);
+        f.park("alpha#3", ParkedFrom::Dependency, None);
+        f.park("beta#9", ParkedFrom::Run, None);
+        f.no_runner();
+
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::LeftToRun)]
+        );
     }
 
     #[test]
