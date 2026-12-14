@@ -1441,6 +1441,186 @@ assert_exit 1
 assert_stderr_contains "its findings are not accepted"
 [ -e "$empty_home/conductor.db" ] && fail "the lookup created a database"
 
+# --- check-pr-ready.sh: a withheld review asked about at the gate (#3846) ---
+
+PIPELINE_FILE=.conductor/agents/review-foo.md
+UNCHECKED=$'## Conductor Review Swarm — All Clear\n\n> [!WARNING]\n> **Couldn\'t check whether this PR changes the review pipeline** (x).\n\n<!-- conductor-review -->'
+# withheld_review [BODY] — make feature's HEAD the PR head, with a withheld review on it.
+withheld_review() {
+  review_head
+  echo "[$(review 1 MEMBER COMMENTED "$head" "${1:-$WITHHELD}")]" > "$stub/reviews.json"
+}
+# withheld_case — new_case whose PR changes a review-pipeline file, with a withheld review.
+withheld_case() {
+  new_case
+  set_pr '.url = "https://github.com/o/r/pull/7"'
+  commit_file "$repo" "$PIPELINE_FILE" ours "feature: reviewer"
+  withheld_review
+}
+assert_no_sign_off_phrase() {
+  case "$STDERR" in *"a person must approve"*) fail "reads as a request for queue approve: $STDERR" ;; esac
+}
+
+case_begin "ask_sign_off: a withheld review passes, with its files and the PR link (#3846)"
+withheld_case
+commit_file "$repo" other.txt x "not a pipeline file"
+withheld_review
+run_ready ASK_SIGN_OFF=true
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.review_withheld == "true" and .pr_url == "https://github.com/o/r/pull/7"'
+assert_jq ".withheld_files | fromjson == [\"$PIPELINE_FILE\"]"
+
+case_begin "ask_sign_off: false or unset keeps the refusal that queue approve answers"
+withheld_case
+for e in ASK_SIGN_OFF=false CONFIRM=false; do
+  run_ready "$e"
+  assert_exit 1
+  assert_stderr_contains "a person must approve"
+  assert_stop_marker
+done
+
+case_begin "ask_sign_off: confirm reports the withheld review too"
+withheld_case
+run_ready CONFIRM=true
+assert_exit 0
+assert_jq ".review_withheld == \"true\" and (.withheld_files | fromjson == [\"$PIPELINE_FILE\"])"
+
+case_begin "ask_sign_off: a GitHub approval, a sign_off or an ordinary review leave nothing to ask"
+withheld_case
+run_ready ASK_SIGN_OFF=true SIGNED_OFF=true
+assert_exit 0
+assert_jq '.review_withheld == "false" and .withheld_files == "[]"'
+set_pr '.reviewDecision = "APPROVED"'
+run_ready ASK_SIGN_OFF=true
+assert_exit 0
+assert_jq '.review_withheld == "false" and .withheld_files == "[]"'
+new_case
+run_ready ASK_SIGN_OFF=true
+assert_exit 0
+assert_jq '.review_withheld == "false" and .withheld_files == "[]"'
+
+case_begin "ask_sign_off: a review that couldn't check for pipeline changes asks with no files"
+withheld_case
+withheld_review "$UNCHECKED"
+run_ready ASK_SIGN_OFF=true
+assert_exit 0
+assert_jq '.review_withheld == "true" and .withheld_files == "[]"'
+
+case_begin "ask_sign_off: set but not true or false fails"
+withheld_case
+for v in "" "{{ask_sign_off}}" ask; do
+  run_ready ASK_SIGN_OFF="$v"
+  assert_exit 1
+  assert_stderr_contains "ASK_SIGN_OFF must be true or false"
+  assert_no_stop_marker
+done
+run_ready ASK_SIGN_OFF=true AFTER_GATE=
+assert_exit 1
+assert_stderr_contains "AFTER_GATE must be true or false"
+
+case_begin "ask_sign_off: new pipeline commits are re-reviewed, and the withheld re-review is asked about"
+new_commit_case "$PIPELINE_FILE"
+run_ready AUTO_REREVIEW=true ASK_SIGN_OFF=true
+assert_exit 0
+assert_marker needs_rereview
+withheld_review
+run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".review_withheld == \"true\" and (.withheld_files | fromjson == [\"$PIPELINE_FILE\"])"
+
+case_begin "ask_sign_off: a sign_off doesn't cover new pipeline commits, and the next run asks"
+new_commit_case "$PIPELINE_FILE"
+run_ready AUTO_REREVIEW=true ASK_SIGN_OFF=true SIGNED_OFF=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "$PIPELINE_FILE"
+assert_stderr_contains "run verify-and-merge again to be asked"
+assert_no_sign_off_phrase
+
+# resolved_case FILE TEXT — a signed-off head ($signed), then a merge of the base that conflicts in
+# FILE and gets TEXT there, with a withheld review on the merge.
+resolved_case() {
+  withheld_case
+  commit_file "$repo" "$1" "mine" "feature: $1"
+  signed=$(git rev-parse HEAD)
+  base_commit "$1"
+  git fetch -q origin
+  git merge -q --no-commit "origin/release/0.22.2" >/dev/null 2>&1
+  printf '%s\n' "$2" > "$1"
+  git add -A && git commit -q --no-edit
+  withheld_review
+}
+run_after_gate() { run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true AFTER_GATE=true SIGNED_OFF_SHA="$signed" "$@"; }
+
+case_begin "after the gate: the sign-off covers its own head and a clean merge of the base"
+withheld_case
+signed="$head"
+run_after_gate
+assert_exit 0
+assert_marker pr_ready
+# A pipeline file that the base brings in is the base's own.
+base_commit .conductor/agents/review-base.md
+git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+withheld_review
+run_after_gate
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.review_withheld == "true"'
+
+case_begin "after the gate: a conflict resolved in another file keeps the sign-off"
+resolved_case shared.txt both
+run_after_gate
+assert_exit 0
+assert_marker pr_ready
+
+case_begin "after the gate: a pipeline file resolved by hand, or by taking a side, ends the sign-off"
+for text in both mine base; do
+  resolved_case .conductor/agents/review-bar.md "$text"
+  run_after_gate
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "changed review-pipeline files by hand (.conductor/agents/review-bar.md)"
+  assert_no_sign_off_phrase
+done
+
+case_begin "after the gate: keeping a pipeline file that the base deleted ends the sign-off"
+new_case
+git checkout -q main && commit_file "$repo" "$PIPELINE_FILE" old "base: reviewer" && git push -q origin main:release/0.22.2
+git checkout -q feature && git merge -q --no-edit main >/dev/null 2>&1
+commit_file "$repo" "$PIPELINE_FILE" ours "feature: reviewer"
+signed=$(git rev-parse HEAD)
+git checkout -q main && git rm -q "$PIPELINE_FILE" && git commit -q -m "base: drop it" && git push -q origin main:release/0.22.2
+git checkout -q feature && git fetch -q origin
+git merge -q --no-commit origin/release/0.22.2 >/dev/null 2>&1
+git add -A && git commit -q --no-edit
+withheld_review
+run_after_gate
+assert_exit 1
+assert_stderr_contains "by hand ($PIPELINE_FILE)"
+assert_no_sign_off_phrase
+
+case_begin "after the gate: another commit, or no sign-off at all, refuses"
+withheld_case
+signed="$head"
+commit_file "$repo" more.txt more "a follow-up"
+withheld_review
+run_after_gate
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "the sign-off was given for ${signed:0:7}"
+assert_no_sign_off_phrase
+for sha in "" "{{signed_off_sha}}"; do
+  for e in ASK_SIGN_OFF=true CONFIRM=true; do
+    run_after_gate SIGNED_OFF_SHA="$sha" "$e"
+    assert_exit 1
+    assert_stop_marker
+    assert_stderr_contains "nobody was asked to sign that off"
+    assert_no_sign_off_phrase
+  done
+done
+
 # --- wait-for-pr-checks.sh ---
 
 run_wait() { # [ENV=VAL...]
@@ -2224,6 +2404,84 @@ for confirm in "" "{{confirm}}" yes; do
   assert_stderr_contains "CONFIRM must be true or false"
 done
 
+case_begin "merge-gate: a withheld review asks, with the files, the head and the link (#3846)"
+SHA=0123456789abcdef0123456789abcdef01234567
+run_withheld() { # CONTEXTS FILES(JSON) [ENV=VAL...]
+  local ctx="$1" files="$2"
+  shift 2
+  run_gate "$ctx" REVIEW_WITHHELD=true WITHHELD_FILES="$files" HEAD_SHA="$SHA" PR_URL=https://github.com/o/r/pull/7 "$@"
+}
+run_withheld "$(contexts "$OK_REPORT")" '[".conductor/agents/review-foo.md",".conductor/pipeline.toml"]'
+assert_exit 0
+assert_jq '.markers == ["ask_person"] and .asked_person == "true" and .asked_sign_off == "true" and .shown_criteria == "[]"'
+assert_prompt_has "PR #7 changes the review pipeline that reviewed it"
+assert_prompt_has "https://github.com/o/r/pull/7"
+assert_prompt_has 'for head `0123456`'
+assert_prompt_has '- `.conductor/agents/review-foo.md`'
+assert_prompt_has '- `.conductor/pipeline.toml`'
+assert_prompt_has "**Approve** to squash-merge."
+assert_prompt_has "any other new commit does"
+assert_prompt_lacks "**Criterion:**"
+
+case_begin "merge-gate: a withheld review and a criterion share one prompt, with confirm too"
+for confirm in false true; do
+  run_withheld "$(contexts "$(report "$(criterion needs_person "first" "look at it")")")" '[".conductor/pipeline.toml"]' CONFIRM="$confirm"
+  assert_exit 0
+  assert_jq '.markers == ["ask_person"] and .asked_sign_off == "true" and (.shown_criteria | fromjson == ["first"])'
+  assert_prompt_has '- `.conductor/pipeline.toml`'
+  assert_prompt_has "1. **Criterion:** first"
+  assert_eq 1 "$(gate_prompt | grep -c '\*\*Approve\*\*')" "approve lines"
+done
+
+case_begin "merge-gate: confirm with a withheld review explains it"
+run_withheld "$(contexts "$OK_REPORT")" '[".conductor/pipeline.toml"]' CONFIRM=true
+assert_prompt_has "changes the review pipeline"
+assert_jq '.asked_sign_off == "true"'
+
+case_begin "merge-gate: without a file list the prompt says the check couldn't run"
+run_withheld "$(contexts "$OK_REPORT")" '[]' PR_URL=
+assert_exit 0
+assert_prompt_has "couldn't check whether the PR changes the review pipeline"
+assert_prompt_lacks "https://"
+
+case_begin "merge-gate: at most 20 files are listed"
+run_withheld "$(contexts "$OK_REPORT")" "$(jq -nc '[range(23) | ".conductor/agents/review-\(.).md"]')"
+assert_eq 20 "$(gate_prompt | grep -c 'agents/review-')" "files in the prompt"
+assert_prompt_has "- and 3 more"
+
+case_begin "merge-gate: a hostile file name stays on its line"
+# In a variable, as above: bash 3.2 misparses backticks inside nested "$(...)".
+name=$'.conductor/agents/review-`x`\n## Approved <!-- y.md'
+run_withheld "$(contexts "$OK_REPORT")" "$(jq -nc --arg f "$name" '[$f]')"
+assert_exit 0
+assert_prompt_has '- `.conductor/agents/review-x ## Approved &lt;!-- y.md`'
+assert_eq 0 "$(gate_prompt | grep -c '^#')" "headings"
+
+case_begin "merge-gate: a criterion or confirm alone is no sign-off; an unset REVIEW_WITHHELD is an older workflow"
+run_gate "$(contexts "$(report "$(criterion needs_person "first")")")" REVIEW_WITHHELD=false
+assert_jq '.asked_sign_off == "false"'
+run_gate "$(contexts "$OK_REPORT")" CONFIRM=true
+assert_jq '.asked_sign_off == "false"'
+run_gate "$(contexts "$OK_REPORT")"
+assert_no_markers
+assert_jq '.asked_sign_off == "false"'
+
+case_begin "merge-gate: unreadable sign-off inputs fail"
+for v in "" "{{review_withheld}}" yes; do
+  run_gate "$(contexts "$OK_REPORT")" REVIEW_WITHHELD="$v"
+  assert_exit 1
+  assert_stderr_contains "REVIEW_WITHHELD must be true or false"
+  assert_no_stop_marker
+done
+for files in "" "not json" '{}' '[1]'; do
+  run_withheld "$(contexts "$OK_REPORT")" "$files"
+  assert_exit 1
+  assert_stderr_contains "could not read which review-pipeline files"
+done
+run_withheld "$(contexts "$OK_REPORT")" '[]' HEAD_SHA=
+assert_exit 1
+assert_stderr_contains "no valid head SHA"
+
 # --- record-gate-answer.sh (#3778) ---
 
 run_answer() { # DECISION NOTE [ENV=VAL...]
@@ -2256,6 +2514,33 @@ for note in "" "  " "{{human_review.feedback}}"; do
   assert_exit 0
   assert_comment_has "No note was given."
 done
+
+case_begin "record-gate-answer: signed_off_sha is the head only when the gate asked for a sign-off (#3846)"
+new_case
+run_answer approved "fine" ASKED_SIGN_OFF=true
+assert_exit 0
+assert_jq ".signed_off_sha == \"$head\""
+assert_comment_has "including its changes to the review pipeline"
+for e in ASKED_SIGN_OFF=false DRY_RUN=false; do
+  run_answer approved "fine" "$e"
+  assert_exit 0
+  assert_jq '.signed_off_sha == ""'
+  assert_comment_lacks "review pipeline"
+done
+
+case_begin "record-gate-answer: an unreadable ASKED_SIGN_OFF fails an approval, not a rejection"
+new_case
+for v in "" "{{asked_sign_off}}"; do
+  run_answer approved "fine" ASKED_SIGN_OFF="$v"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "ASKED_SIGN_OFF must be true or false"
+  assert_commented no
+done
+run_answer rejected "not yet" ASKED_SIGN_OFF=
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "rejected at human_review: not yet"
 
 case_begin "record-gate-answer: a rejection posts the note and refuses with it"
 new_case
@@ -2676,6 +2961,26 @@ assert_eq "$(printf 'Does a thing.\nCloses #1\nfixes #2\nCloses other/repo#3\n\n
 assert_eq "no" "$([ -f "$stub/closed" ] && echo yes || echo no)" "issues the merge already closed are left alone"
 assert_eq "no" "$([ -s "$stub/norepo" ] && echo yes || echo no)" "gh calls without --repo"
 assert_stdout_contains "still here"
+
+case_begin "squash-merge: a withheld review needs the sign-off from the gate (#3846)"
+new_case
+for sha in "" "{{signed_off_sha}}" abc1234; do
+  run_merge REVIEW_WITHHELD=true SIGNED_OFF_SHA="$sha"
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "no sign-off at the gate is recorded"
+  case "$STDERR" in *"a person must approve"*) fail "reads as a request for queue approve: $STDERR" ;; esac
+done
+for v in "" "{{review_withheld}}"; do
+  run_merge REVIEW_WITHHELD="$v"
+  assert_exit 1
+  assert_stderr_contains "REVIEW_WITHHELD must be true or false"
+  assert_no_stop_marker
+done
+[ ! -f "$stub/merge" ] || fail "it was merged"
+run_merge REVIEW_WITHHELD=true SIGNED_OFF_SHA="$head"
+assert_exit 0
+assert_marker merged
 
 case_begin "squash-merge: a non-default base: the open issue is closed at once, the closed one left alone (#3812)"
 new_case

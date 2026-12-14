@@ -808,7 +808,10 @@ fn all_tools() -> Vec<Tool> {
             "Sign off on a queue item whose PR's review was posted as a COMMENT \
              (state `parked`, `sign_off` `needed` in `conductor_queue_status`): the item goes \
              back to `approved`, and the queue runner reruns verify-and-merge on its PR with \
-             the sign-off and squash-merges it. Refused for any other item, and when the \
+             the sign-off and squash-merges it. Only for a repo whose verify-and-merge is older \
+             than pipeline base 0.31.0: a newer one asks for the sign-off at its `human_review` \
+             gate, shown in `waiting_gate`, and conductor_approve_gate answers it. Refused for \
+             any other item, and when the \
              repo's verify-and-merge workflow has no `sign_off` input (update it from the \
              template). Same as `conductor queue approve`.",
             schema_typed(&[(
@@ -858,8 +861,10 @@ fn all_tools() -> Vec<Tool> {
              re-queues it. A usage-limit failure is not a failure: the item keeps running \
              and resumes after the reset. An approved item is merged next, one at a time, by \
              verify-and-merge (merging, then merged; failed with the reason and a \
-             notification when it refuses; waiting for a sign-off, with a notification, when \
-             the review was a COMMENT, which `conductor_queue_approve` resumes). `queue.empty` fires when nothing is left to \
+             notification when it refuses). When the review was a COMMENT because the PR changes \
+             the review pipeline, the merge asks a person at its `human_review` gate; in a repo \
+             with a pipeline base before 0.31.0 the item waits for a sign-off instead, with a \
+             notification, and `conductor_queue_approve` resumes it. `queue.empty` fires when nothing is left to \
              run. A usage-admission refusal holds starts \
              until the window resets. If a runner is already running, reports it and cancels \
              its pending stop. See the runner's state in `conductor_queue_status`.",

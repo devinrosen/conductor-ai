@@ -6,7 +6,8 @@ runner (#3495) that works through it, the merge lane (#3496) that merges what it
 the retry (#3497) of what fails.
 
 **Words and stored values.** An item that stopped is shown as *failed* (something broke or didn't
-pass: retry it), *sign-off* (its PR needs a person's approval) or *waiting* (it only waits behind
+pass: retry it), *sign-off* (its PR needs a person's approval, in a repo whose `verify-and-merge`
+can't ask at its gate: see [Sign-off](#sign-off)) or *waiting* (it only waits behind
 another item). The database and the JSON store all three as the state `parked`, and the
 notification is `queue.item_parked` (#3848).
 
@@ -50,8 +51,9 @@ notification is `queue.item_parked` (#3848).
   [Failures and retry](#failures-and-retry)).
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
   [Waiting for the queue](#waiting-for-the-queue)).
-- `conductor queue approve <ticket>` signs off on an item whose PR's review was posted as a
-  COMMENT (see [Merging](#merging)). `queue status` shows such an item as `sign-off`.
+- `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
+  Only a repo on a pipeline base before 0.31.0 needs it; otherwise the merge asks at its gate, and
+  the answer to that gate is the sign-off (see [Sign-off](#sign-off)).
 - `conductor queue retry <ticket> [--from-step <step>]` re-queues a failed item (see
   [Failures and retry](#failures-and-retry)). For a failed item, WAITS ON in `queue status` shows
   the reason and the recommended retry command.
@@ -68,8 +70,8 @@ and no changes to the items.
 |---|---|---|
 | 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person |
 | 2 | `timeout` | `--timeout` seconds passed |
-| 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count |
-| 5 | `parked` | an item failed or needs a sign-off. One that only waits behind it doesn't count |
+| 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count. A sign-off asked at the merge's gate returns this too, not `parked` (#3846) |
+| 5 | `parked` | an item failed or shows as `sign-off`. One that only waits behind it doesn't count |
 | 6 | `runner_gone` | items are left to run, but no runner is running |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Any other code is an error,
@@ -238,10 +240,10 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
 
 | The `verify-and-merge` run | The item becomes |
 |---|---|
-| live (gated or not) | stays `merging` |
+| live (gated or not, also when it asks for a sign-off at its gate) | stays `merging` |
 | completed (the PR is squash-merged) | `merged`; the same poll re-runs readiness, so its dependents become `ready` and start |
 | failed on a usage limit with a resume pending | stays `merging` |
-| failed with `a person must approve` in its refusal (the review was a COMMENT) | waiting for a sign-off, with a notification |
+| failed with `a person must approve` in its refusal (the review was a COMMENT, and `verify-and-merge` can't ask at its gate) | waiting for a sign-off, with a notification |
 | stopped because a person rejected its gate | failed with the note in the reason, with a notification. `queue retry` runs `verify-and-merge` again |
 | failed otherwise (stale review, failing check, acceptance not met, ...) | failed with v&m's one-line refusal, with a notification |
 | cancelled or deleted | failed with the reason, with a notification |
@@ -252,7 +254,8 @@ fails too.
 
 ### A merge that waits at a gate
 
-A merge run stops at a gate when a criterion needs a person, or when `iterate-pr` stops at a
+A merge run stops at a gate when a criterion needs a person, when the PR changes the review pipeline
+(see [Sign-off](#sign-off)), or when `iterate-pr` stops at a
 pushback or its review limit after a base merge. That can take days, so the other work goes on
 (#3855):
 
@@ -278,16 +281,37 @@ so a dependent that starts after a merge starts from a base that contains it.
 
 **Criteria that need a person.** When `verify-acceptance` finds a criterion only a person can
 check before the merge, the run asks at its `human_review` gate, with what to check in the
-prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778). The
+prompt ([docs](workflow/verify-and-merge.md#criteria-that-need-a-person), #3778). A sign-off is
+asked in the same gate. The
 `gate.waiting` notification is sent by the TUI and `conductor-web`, not by the queue runner, so
 one of them must be running for it to arrive.
 
 ### Sign-off
 
-`verify-and-merge` refuses a COMMENT review (the pipeline's self-review when a PR changes the
-review pipeline, #3297) unless a person approved the PR or passed `confirm=true`. The queue
-doesn't pre-check this: it always runs v&m, so a PR a person approved on GitHub meanwhile
-merges without further ado. When v&m does refuse for that reason the item shows as
+A PR that changes the review pipeline gets its review as a COMMENT, not an approval (#3297), so a
+person has to sign it off before it merges. The queue doesn't pre-check this: it always runs v&m,
+so a PR a person approved on GitHub meanwhile merges without further ado.
+
+**At the gate (#3846).** The queue passes `ask_sign_off=true` to a `verify-and-merge` that declares
+that input (template 1.9.0, pipeline base 0.31.0). The run then verifies the PR and asks at its
+`human_review` gate, together with any criterion that needs a person. The prompt links the PR and
+names its head and the changed pipeline files. Answer it like any gate: in the iPhone app, the TUI,
+with `conductor workflow gate-approve` or `conductor_approve_gate`.
+
+- **Approve** and the PR merges, with no further step. The item stays `merging` meanwhile, and other
+  work passes it ([A merge that waits at a gate](#a-merge-that-waits-at-a-gate)).
+- **Reject** and the PR stays open; the item fails with your note as the reason.
+- **No answer in 72 hours** fails the item, and `queue retry` asks again.
+- **What the answer covers:** the head in the prompt, and merges of the base on top of it. Any other
+  commit stops the merge, and so does a base conflict whose resolution changed a review-pipeline
+  file. The item fails, and `queue retry` asks again
+  ([details](workflow/verify-and-merge.md#sign-off)).
+- **The notification is `gate.waiting`,** not `queue.item_parked`. The TUI and `conductor-web` send
+  it, so one of them must be running; `queue status` and `queue wait` show the gate either way.
+- Approving at `iterate-pr`'s review stop accepts findings. It isn't this sign-off.
+
+**With an older `verify-and-merge`** (no `ask_sign_off` input, or scripts older than the workflow),
+v&m refuses and the item shows as
 `sign-off` (stored as `parked` with `sign_off` = `needed`), the notification says so, and its
 reason names the command:
 
@@ -301,6 +325,17 @@ runner reruns v&m with `sign_off=true`: `check-pr-ready` accepts the COMMENT rev
 opens the gate. Every other check still applies. `approve`
 refuses an item that isn't waiting for a sign-off, and a repo whose `verify-and-merge` has no
 `sign_off` input (a copy older than template 1.5.0): update it from the template.
+
+**When the old way can go.** `queue approve`, `conductor_queue_approve`, the `sign_off` input and the
+runner's check for `a person must approve` can be removed together, in the first minor release after
+both of these are true:
+
+- every repo that uses the queue pins pipeline base 0.31.0 or later, or has template 1.9.0 or later
+  with the scripts of that version
+- no queue item shows as `sign-off`
+
+Removing them breaks a command, an MCP tool and a workflow input, so it needs its own issue. The
+`queue_items.sign_off` column stays even then.
 
 ## Failures and retry
 
@@ -325,8 +360,9 @@ approved or removed: its dependents go back to `pending`. Independent items keep
 hooks](notification-hooks.md)) with the repo, ticket, PR number and URL, the reason, the
 failing `run_id` and `failed_step`, `sign_off_needed`, and the `dependents` that now wait on it.
 Dependents get none of their own, so one failure doesn't page five times. It is deduped on the
-item, the run and the time it stopped, so a restarted runner doesn't announce it twice. A COMMENT
-review that needs a sign-off fires the same event with `sign_off_needed` true.
+item, the run and the time it stopped, so a restarted runner doesn't announce it twice. An item that
+shows as `sign-off` fires the same event with `sign_off_needed` true; a sign-off asked at the merge's
+gate fires `gate.waiting` instead (see [Sign-off](#sign-off)).
 `queue.empty` fires once when no item is left to run (every item merged, failed, waiting or
 cancelled). Its text counts the failed, sign-off and waiting items apart; the fields `parked` and
 `parked_tickets` hold them together.
