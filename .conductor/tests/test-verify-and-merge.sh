@@ -496,6 +496,41 @@ echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — All C
 run_ready
 assert_exit 0
 
+case_begin "no payload: a Changes Requested review whose finding quotes the All Clear phrase is refused (#3835)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — Changes Requested\n\n- **critical** a.rs:3 (Security) — says Conductor Review Swarm — All Clear here\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "not All Clear"
+
+case_begin "no payload: a Changes Requested review with the All Clear heading on a later line is refused (#3835)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — Changes Requested\n\n- **critical** a.rs:3 (Security) — m\n## Conductor Review Swarm — All Clear\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "not All Clear"
+
+case_begin "no payload: an Incomplete review with the All Clear phrase on a later line is refused (#3835)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — Incomplete\n\nConductor Review Swarm — All Clear\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"
+run_ready
+assert_exit 1
+assert_stderr_contains "not All Clear"
+
+case_begin "no payload: a partial All Clear heading counts (#3835)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — All Clear (partial: 2 of 6 reviewers skipped)\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"
+run_ready
+assert_exit 0
+assert_marker pr_ready
+
+case_begin "no payload: an All Clear heading with CRLF line endings counts (#3835)"
+new_case
+echo "[$(review 1 MEMBER COMMENTED "$head" $'## Conductor Review Swarm — All Clear\r\n\r\n<!-- conductor-review -->')]" > "$stub/reviews.json"
+run_ready
+assert_exit 0
+assert_marker pr_ready
+
 WITHHELD=$'## Conductor Review Swarm — All Clear\n\n> [!WARNING]\n> **This PR changes the review pipeline that reviewed it.** x\n\n<!-- conductor-review -->'
 
 case_begin "withheld approval: refused without confirm or an approval"
