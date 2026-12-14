@@ -26,7 +26,7 @@ pub use status::{
 
 pub use timeline::{
     load_timeline, CommandState, CurrentCommand, ProgressCount, ProgressItem, StepTimeline,
-    TimelineCommand, TimelineRunFacts, TimelineScanner, TimelineSection,
+    TimelineCache, TimelineCommand, TimelineRunFacts, TimelineScanner, TimelineSection,
 };
 
 pub use types::{

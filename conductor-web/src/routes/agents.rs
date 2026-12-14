@@ -1,9 +1,13 @@
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use serde::Deserialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
-use conductor_core::agent::{AgentManager, AgentRun, AgentRunStatus, FeedbackRequest};
-use conductor_core::error::ConductorError;
+use conductor_core::agent::{
+    AgentManager, AgentRun, AgentRunStatus, CurrentCommand, FeedbackRequest, StepTimeline,
+    TimelineSection,
+};
+use conductor_core::error::{ConductorError, Result as CoreResult};
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
@@ -77,6 +81,210 @@ pub async fn get_agent_run_by_id(
         )))
     })?;
     Ok(Json(run))
+}
+
+// ── Timeline ──────────────────────────────────────────────────────────
+
+/// How long after its start a running run may lack a log file. The run is recorded just
+/// before its agent starts, and the agent's start creates the file.
+const LOG_START_SECS: i64 = 60;
+
+/// Whether the agent run has a log to make a timeline from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineLogState {
+    /// The log exists. The agent may not have written anything to it yet.
+    Found,
+    /// The run started less than a minute ago and has no log yet: ask again.
+    Starting,
+    /// The log doesn't exist, so there is no timeline. Asking again won't help.
+    Missing,
+}
+
+/// Where an agent run's time goes. "Command" means any tool call. `total_ms` is the sum of
+/// `commands_ms`, `model_ms` and `idle_ms`. While the run is active, times go up to the moment
+/// of the answer.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AgentRunTimeline {
+    pub run_id: String,
+    pub status: AgentRunStatus,
+    /// Read this first: unless it is `found`, the times are 0 and the rest is empty.
+    pub log: TimelineLogState,
+    /// First time in the log. `null` when the agent hasn't written anything yet, or when the
+    /// log has no times.
+    pub started_at: Option<String>,
+    pub total_ms: i64,
+    /// Time during which at least one command ran. Commands can overlap, and overlapping time
+    /// counts once, so this is not the sum of their durations.
+    pub commands_ms: i64,
+    /// Time the model worked: the total without commands and idle time.
+    pub model_ms: i64,
+    /// Time between two sessions of the run, or spent waiting for a person.
+    pub idle_ms: i64,
+    /// Share of the working time (total without idle time) spent in commands, 0 to 100. `null`
+    /// when there is no working time.
+    pub commands_pct: Option<i64>,
+    /// The parts of the timeline in order, one for each text update of the agent.
+    pub sections: Vec<AgentRunTimelineSection>,
+    /// The agent's latest text update: its first line, redacted and cut like a section's
+    /// `heading`.
+    pub latest_update: Option<String>,
+    pub latest_update_at: Option<String>,
+    /// The command running now. `null` while no command runs, and after the run has ended.
+    pub current: Option<AgentRunCurrentCommand>,
+}
+
+/// One text update of the agent and the work that followed it.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AgentRunTimelineSection {
+    /// First line of the text, with secrets redacted and cut to 160 characters. `null` for work
+    /// done before the agent's first text.
+    pub heading: Option<String>,
+    /// `null` when the log has no time for it, as for `offset_ms` and `duration_ms`.
+    pub started_at: Option<String>,
+    /// Time from the start of the timeline to the start of this section.
+    pub offset_ms: Option<i64>,
+    /// Time until the next section, or until the end of the timeline.
+    pub duration_ms: Option<i64>,
+    /// Time during which at least one of the section's commands ran. A command can run on into
+    /// the next section, so this can be more than `duration_ms`.
+    pub commands_ms: i64,
+}
+
+/// The running command that started first.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AgentRunCurrentCommand {
+    /// The tool and a short description of the call, with secrets redacted and cut to 160
+    /// characters. Never the command's output.
+    pub label: String,
+    /// `null` when the log has no time for it, as for `running_ms`.
+    pub started_at: Option<String>,
+    pub running_ms: Option<i64>,
+    /// How many other commands are running at the same time.
+    pub others: usize,
+}
+
+/// The API's view of `timeline`: its numbers as they are, without the list of commands.
+///
+/// Core's structs are destructured without `..`, so a field added to core doesn't compile
+/// until it is either passed on or left out by name here.
+fn run_timeline(run: &AgentRun, timeline: StepTimeline, now: DateTime<Utc>) -> AgentRunTimeline {
+    let StepTimeline {
+        log_found,
+        started_at,
+        total_ms,
+        commands_ms,
+        model_ms,
+        idle_ms,
+        commands_pct,
+        turns: _,
+        cost_usd: _,
+        sections,
+        current,
+        latest_update,
+        latest_update_at,
+        progress: _,
+    } = timeline;
+    let just_started = || {
+        run.status == AgentRunStatus::Running
+            && DateTime::parse_from_rfc3339(&run.started_at)
+                .is_ok_and(|started| (now - started.to_utc()).num_seconds() < LOG_START_SECS)
+    };
+    let log = if log_found {
+        TimelineLogState::Found
+    } else if just_started() {
+        TimelineLogState::Starting
+    } else {
+        TimelineLogState::Missing
+    };
+    AgentRunTimeline {
+        run_id: run.id.clone(),
+        status: run.status,
+        log,
+        started_at,
+        total_ms,
+        commands_ms,
+        model_ms,
+        idle_ms,
+        commands_pct,
+        sections: sections.into_iter().map(run_timeline_section).collect(),
+        latest_update,
+        latest_update_at,
+        current: current.map(run_current_command),
+    }
+}
+
+fn run_timeline_section(section: TimelineSection) -> AgentRunTimelineSection {
+    let TimelineSection {
+        heading,
+        started_at,
+        offset_ms,
+        duration_ms,
+        commands_ms,
+        commands: _,
+    } = section;
+    AgentRunTimelineSection {
+        heading,
+        started_at,
+        offset_ms,
+        duration_ms,
+        commands_ms,
+    }
+}
+
+fn run_current_command(current: CurrentCommand) -> AgentRunCurrentCommand {
+    let CurrentCommand {
+        label,
+        started_at,
+        running_ms,
+        others,
+    } = current;
+    AgentRunCurrentCommand {
+        label,
+        started_at,
+        running_ms,
+        others,
+    }
+}
+
+/// Show where an agent run's time goes.
+///
+/// Gives the time spent in commands and in the model, the agent's text updates and, for a
+/// running run, the command running now. The numbers are those of the MCP server. No command
+/// output is sent. The ID is the `child_run_id` of an agent step. A client can ask every few
+/// seconds while the run is active: a repeated request reads only the end of the log.
+#[utoipa::path(
+    get,
+    path = "/api/agent/runs/{id}/timeline",
+    params(
+        ("id" = String, Path, description = "Agent run ID"),
+    ),
+    responses(
+        (status = 200, description = "The run's timeline. `log` tells a run whose log is missing from one that has just started", body = AgentRunTimeline),
+        (status = 400, description = "The run's log file is outside conductor's log directory", body = ErrorResponse),
+        (status = 404, description = "Agent run not found", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
+    ),
+    tag = "agents",
+)]
+pub async fn get_agent_run_timeline(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Result<Json<AgentRunTimeline>, ApiError> {
+    // Its own connection: the shared one can be locked by a background job that runs git or gh.
+    let db_path = state.db_path.clone();
+    let timelines = state.timelines.clone();
+    let timeline = tokio::task::spawn_blocking(move || -> CoreResult<AgentRunTimeline> {
+        let run = {
+            let conn = conductor_core::db::open_database(&db_path)?;
+            AgentManager::new(&conn).get_run(&run_id)?
+        }
+        .ok_or(ConductorError::AgentRunNotFound { id: run_id })?;
+        let now = Utc::now();
+        Ok(run_timeline(&run, timelines.load(&run, now)?, now))
+    })
+    .await??;
+    Ok(Json(timeline))
 }
 
 // ── Feedback (human-in-the-loop) ──────────────────────────────────────
@@ -181,13 +389,17 @@ fn verify_feedback_ownership(
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use conductor_core::agent::StepStatus;
-    use conductor_core::test_helpers::insert_test_plan_step;
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use conductor_core::agent::{load_timeline, AgentManager, StepStatus};
+    use conductor_core::config::{agent_log_dir, agent_log_path};
+    use conductor_core::test_helpers::{insert_test_agent_run, insert_test_plan_step};
+    use serde_json::{json, Value};
+    use tempfile::NamedTempFile;
     use tower::ServiceExt;
 
     use crate::routes::api_router;
     use crate::state::AppState;
-    use crate::test_helpers::seeded_state_with_agent_run;
+    use crate::test_helpers::{seeded_state, seeded_state_with_agent_run};
 
     async fn get_json(uri: &str, state: AppState) -> serde_json::Value {
         let response = api_router()
@@ -218,5 +430,219 @@ mod tests {
             assert_eq!(run["id"], "ar1");
             assert!(run.get("plan").is_none(), "{run}");
         }
+    }
+
+    /// State with the run `id` (a ULID, as a log path needs), running since 2024. Each test
+    /// uses its own ID, because all tests share one log directory.
+    async fn state_with_run(id: &str) -> (AppState, NamedTempFile) {
+        let (state, tmp) = seeded_state();
+        {
+            let db = state.db.lock().await;
+            insert_test_agent_run(&db, id, "w1");
+        }
+        (state, tmp)
+    }
+
+    async fn set_run(state: &AppState, id: &str, status: &str, started: &str, ended: Option<&str>) {
+        let db = state.db.lock().await;
+        let changed = db
+            .execute(
+                "UPDATE agent_runs SET status = ?2, started_at = ?3, ended_at = ?4 WHERE id = ?1",
+                rusqlite::params![id, status, started, ended],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    fn write_log(id: &str, log: &str) {
+        std::fs::create_dir_all(agent_log_dir()).unwrap();
+        std::fs::write(agent_log_path(id).unwrap(), log).unwrap();
+    }
+
+    fn stamp(at: DateTime<Utc>) -> String {
+        at.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+
+    fn line(at: DateTime<Utc>, kind: &str, block: Value) -> String {
+        let event = json!({"type": kind, "timestamp": stamp(at), "message": {"content": [block]}});
+        format!("{event}\n")
+    }
+
+    fn text(at: DateTime<Utc>, text: &str) -> String {
+        line(at, "assistant", json!({"type": "text", "text": text}))
+    }
+
+    fn call(at: DateTime<Utc>, id: &str) -> String {
+        let input = json!({"command": "x", "description": format!("run {id}")});
+        let block = json!({"type": "tool_use", "id": id, "name": "Bash", "input": input});
+        line(at, "assistant", block)
+    }
+
+    fn done(at: DateTime<Utc>, id: &str) -> String {
+        let block = json!({"type": "tool_result", "tool_use_id": id, "content": "secret output"});
+        line(at, "user", block)
+    }
+
+    async fn get_timeline(id: &str, state: &AppState) -> Value {
+        get_json(&format!("/api/agent/runs/{id}/timeline"), state.clone()).await
+    }
+
+    #[tokio::test]
+    async fn timeline_of_a_running_run_counts_overlapping_calls_once() {
+        let id = "01K0000000000000000000TMA1";
+        let (state, _tmp) = state_with_run(id).await;
+        let start = Utc::now() - Duration::seconds(100);
+        let at = |secs| start + Duration::seconds(secs);
+        write_log(
+            id,
+            &[
+                text(at(0), "Running the tests"),
+                call(at(10), "a"),
+                call(at(11), "b"),
+                call(at(12), "c"),
+                done(at(40), "a"),
+                done(at(60), "c"),
+            ]
+            .concat(),
+        );
+
+        let body = get_timeline(id, &state).await;
+        assert_eq!(body["run_id"], id);
+        assert_eq!(body["status"], "running");
+        assert_eq!(body["log"], "found");
+        assert_eq!(body["started_at"], stamp(at(0)));
+        let ms = |key: &str| body[key].as_i64().unwrap();
+        assert!(ms("total_ms") >= 100_000, "{body}");
+        // From the first call until now. The calls add up to 30 + 48 + 89 s or more.
+        assert_eq!(ms("commands_ms"), ms("total_ms") - 10_000, "{body}");
+        assert_eq!((ms("model_ms"), ms("idle_ms")), (10_000, 0));
+        assert_eq!(body["latest_update"], "Running the tests");
+        assert_eq!(body["latest_update_at"], stamp(at(0)));
+        assert_eq!(body["current"]["label"], "[Bash] run b");
+        assert_eq!(body["current"]["started_at"], stamp(at(11)));
+        assert_eq!(body["current"]["others"], 0);
+        assert_eq!(body["sections"].as_array().unwrap().len(), 1);
+        assert_eq!(body["sections"][0]["duration_ms"], body["total_ms"]);
+    }
+
+    #[tokio::test]
+    async fn timeline_of_a_finished_run_has_the_numbers_of_the_core_timeline() {
+        let id = "01K0000000000000000000TMA2";
+        let (state, _tmp) = state_with_run(id).await;
+        let start = Utc::now() - Duration::seconds(1000);
+        let at = |secs| start + Duration::seconds(secs);
+        write_log(
+            id,
+            &[
+                text(at(0), "Looking around"),
+                call(at(5), "a"),
+                call(at(6), "b"),
+                done(at(20), "b"),
+                done(at(25), "a"),
+                text(at(30), "Done"),
+            ]
+            .concat(),
+        );
+        set_run(&state, id, "completed", &stamp(at(0)), Some(&stamp(at(31)))).await;
+
+        let body = get_timeline(id, &state).await;
+        let core = {
+            let db = state.db.lock().await;
+            let run = AgentManager::new(&db).get_run(id).unwrap().unwrap();
+            serde_json::to_value(load_timeline(&run, Utc::now()).unwrap()).unwrap()
+        };
+        assert_eq!(body["status"], "completed");
+        assert_eq!(body["commands_ms"], 20_000);
+        for key in [
+            "started_at",
+            "total_ms",
+            "commands_ms",
+            "model_ms",
+            "idle_ms",
+            "commands_pct",
+            "latest_update",
+            "latest_update_at",
+        ] {
+            assert!(!body[key].is_null(), "{key}");
+            assert_eq!(body[key], core[key], "{key}");
+        }
+        assert!(body["current"].is_null());
+
+        let sections = body["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 2);
+        for (section, core) in sections.iter().zip(core["sections"].as_array().unwrap()) {
+            assert!(section.get("commands").is_none(), "{section}");
+            for (key, value) in section.as_object().unwrap() {
+                assert_eq!(value, &core[key], "{key}");
+            }
+        }
+        assert!(!body.to_string().contains("secret"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn timeline_tells_a_missing_log_from_a_run_that_just_started() {
+        let id = "01K0000000000000000000TMA3";
+        let (state, _tmp) = state_with_run(id).await;
+        let now = stamp(Utc::now());
+        let long_ago = "2024-01-01T00:00:00Z";
+        for (status, started, ended, log) in [
+            ("running", now.as_str(), None, "starting"),
+            ("running", long_ago, None, "missing"),
+            ("running", "not a time", None, "missing"),
+            ("failed", now.as_str(), Some(now.as_str()), "missing"),
+        ] {
+            set_run(&state, id, status, started, ended).await;
+            let body = get_timeline(id, &state).await;
+            assert_eq!(body["log"], log, "{status} since {started}");
+            assert_eq!(body["total_ms"], 0);
+        }
+
+        write_log(id, "");
+        set_run(&state, id, "running", long_ago, None).await;
+        let body = get_timeline(id, &state).await;
+        assert_eq!(body["log"], "found");
+        assert!(body["started_at"].is_null());
+        assert_eq!(body["sections"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn repeated_timeline_request_does_not_read_the_start_of_the_log() {
+        let id = "01K0000000000000000000TMA4";
+        let (state, _tmp) = state_with_run(id).await;
+        let start = Utc::now() - Duration::seconds(100);
+        let old = text(start, "Old");
+        let middle = text(start + Duration::seconds(1), "Middle");
+        write_log(id, &format!("{old}{middle}"));
+        get_timeline(id, &state).await;
+
+        // Whoever reads the first line again no longer finds its section.
+        let junk = "x".repeat(old.len() - 1);
+        let new = text(start + Duration::seconds(2), "New");
+        write_log(id, &format!("{junk}\n{middle}{new}"));
+
+        let body = get_timeline(id, &state).await;
+        let headings: Vec<&str> = body["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["heading"].as_str().unwrap())
+            .collect();
+        assert_eq!(headings, ["Old", "Middle", "New"]);
+    }
+
+    #[tokio::test]
+    async fn timeline_of_an_unknown_run_is_404() {
+        let (state, _tmp) = seeded_state();
+        let response = api_router()
+            .with_state(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/runs/01K0000000000000000000TMA5/timeline")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

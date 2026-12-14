@@ -47,6 +47,10 @@ pub fn api_router() -> Router<AppState> {
         // Agent runs
         .route("/api/agent/runs", get(agents::list_all_agent_runs))
         .route("/api/agent/runs/{id}", get(agents::get_agent_run_by_id))
+        .route(
+            "/api/agent/runs/{id}/timeline",
+            get(agents::get_agent_run_timeline),
+        )
         // Agent feedback (human-in-the-loop)
         .route(
             "/api/agent/runs/{id}/feedback",

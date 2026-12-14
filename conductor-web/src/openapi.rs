@@ -48,6 +48,7 @@ with an empty body.";
         // Agents
         crate::routes::agents::list_all_agent_runs,
         crate::routes::agents::get_agent_run_by_id,
+        crate::routes::agents::get_agent_run_timeline,
         crate::routes::agents::get_agent_run_feedback_by_run_id,
         crate::routes::agents::submit_feedback,
         // Milestone queue
