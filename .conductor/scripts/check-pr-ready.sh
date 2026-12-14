@@ -58,8 +58,10 @@
 #
 # A withheld review in a queued merge (#3846): with ASK_SIGN_OFF=true it doesn't refuse, and
 # neither do new commits that touch review-pipeline files, because merge-gate.sh asks a person
-# about all of them before the merge. A sign_off from `queue approve` given before such commits
-# still refuses; the next run asks at the gate. After the gate (AFTER_GATE=true) the answer
+# about all of them before the merge. Without a GitHub approval or a sign_off, this script's own
+# diff decides that too: a PR that changes review-pipeline files is review_withheld even when its
+# review has no notice, since the changed pipeline wrote that review. A sign_off from
+# `queue approve` given before such commits still refuses; the next run asks at the gate. After the gate (AFTER_GATE=true) the answer
 # covers SIGNED_OFF_SHA and merges of the base on top of it, unless a review-pipeline file was
 # changed by hand in one of them. These refusals must not contain "a person must approve": the
 # queue reads that as a request for `queue approve`.
@@ -87,7 +89,8 @@
 #
 # On success emits pr_ready (or base_merged, needs_rereview or checks_pending) plus pr_number,
 # pr_title, pr_url, base_branch, head_sha, base_deferred ("true" or "false"), review_withheld
-# ("true" when the review is withheld and neither GitHub nor sign_off approves it), withheld_files
+# ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
+# ask_sign_off, a PR that changes review-pipeline files), withheld_files
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
 # check for them), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves) and required_checks (comma-separated names seen before a merge).
@@ -238,7 +241,7 @@ emit() {
 sign_off_covers_head() {
   local rc=0 c files again="run verify-and-merge again to be asked"
   [ -n "${SIGNED_OFF_SHA}" ] \
-    || refuse "the review of ${PR_HEAD:0:7} was posted as a comment, and nobody was asked to sign that off before the merge; ${again}"
+    || refuse "head ${PR_HEAD:0:7} needs a sign-off for the review pipeline, and nobody was asked to sign that off before the merge; ${again}"
   [ "${SIGNED_OFF_SHA}" != "${PR_HEAD}" ] || return 0
   files=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
     || fail "could not fetch origin/${BASE_BRANCH} to check the head against the sign-off: ${files}"
@@ -451,7 +454,6 @@ if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review
     if printf '%s' "${REVIEW}" | jq -e '(.body // "") | contains("changes the review pipeline that reviewed it") | not' >/dev/null; then
       PIPELINE_UNCHECKED=1
     fi
-    ! is_true "${AFTER_GATE}" || sign_off_covers_head
   fi
 fi
 
@@ -531,11 +533,19 @@ fi
 git fetch --quiet origin "${BASE_BRANCH}" || fail "could not fetch origin/${BASE_BRANCH}"
 # What the gate shows for a withheld review: the whole PR's review-pipeline files, as
 # lib-review-notice.sh lists them. NUL-terminated, so git doesn't quote unusual names.
-if is_true "${REVIEW_WITHHELD}" && [ -z "${PIPELINE_UNCHECKED}" ]; then
+# With ask_sign_off the files also decide: a re-review written by the changed pipeline may carry
+# no notice, and that must not skip the question.
+if { is_true "${REVIEW_WITHHELD}" || is_true "${ASK_SIGN_OFF}"; } \
+  && [ "$(pr '.reviewDecision // ""')" != "APPROVED" ] && ! is_true "${SIGNED_OFF}"; then
   PR_FILES=$(git diff -z --no-renames --name-only "origin/${BASE_BRANCH}...HEAD" | tr '\n\0' '?\n') \
     || fail "could not list the files PR #${PR_NUMBER} changes"
-  WITHHELD_FILES=$(printf '%s\n' "${PR_FILES}" | review_pipeline_files | jq -Rnc '[inputs | select(. != "")]') \
+  PR_PIPELINE_FILES=$(printf '%s\n' "${PR_FILES}" | review_pipeline_files | jq -Rnc '[inputs | select(. != "")]') \
     || fail "could not list the review-pipeline files PR #${PR_NUMBER} changes"
+  [ "${PR_PIPELINE_FILES}" = "[]" ] || REVIEW_WITHHELD=true
+  [ -n "${PIPELINE_UNCHECKED}" ] || WITHHELD_FILES="${PR_PIPELINE_FILES}"
+fi
+if is_true "${REVIEW_WITHHELD}" && is_true "${AFTER_GATE}"; then
+  sign_off_covers_head
 fi
 if git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
   BASE_DEFERRED=false # gh's mergeable can lag behind a push

@@ -153,6 +153,7 @@ A PR that changes the review pipeline was reviewed by its own changes, so its re
 
 **At the gate: `ask_sign_off`** (default `"false"`, template 1.9.0, #3846). The milestone queue passes `true` to every merge when the workflow declares the input. `check-pr-ready` then lets the withheld review through and emits `review_withheld`, and `merge-gate` asks about it at `human_review`, after `verify-acceptance`, in one prompt with any criterion that needs a person. The prompt links the PR and names the head the answer is for and the changed review-pipeline files (at most 20). When the review couldn't check for pipeline changes, it says that instead.
 
+- **The PR's diff decides too.** Without a GitHub approval or a `sign_off`, a PR that changes review-pipeline files is asked about even when its review has no notice: the changed pipeline wrote that review, a re-review included.
 - **The answer covers** that head and later merges of the base. Any other new commit stops the run at `sync-base`. After a base merge with conflicts or hand edits, `recheck-after-conflicts` accepts the sign-off only when no review-pipeline file was changed by hand, also not by taking one side of a conflict. It needs git 2.38 or later to tell, and refuses otherwise. Each time, running verify-and-merge again asks again.
 - **New pipeline commits after the last review** don't refuse: they are re-reviewed, and the gate asks about the whole PR.
 - **With `confirm=true`** the gate explains a withheld review the same way, and the same rules hold for the answer.

@@ -1530,6 +1530,31 @@ assert_exit 0
 assert_marker pr_ready
 assert_jq ".review_withheld == \"true\" and (.withheld_files | fromjson == [\"$PIPELINE_FILE\"])"
 
+case_begin "ask_sign_off: new pipeline commits are asked about even when the re-review has no notice"
+new_commit_case .conductor/scripts/submit-review.sh
+set_pr '.url = "https://github.com/o/r/pull/7"'
+run_ready AUTO_REREVIEW=true ASK_SIGN_OFF=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq '.review_withheld == "true"'
+review_head
+run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true
+assert_exit 0
+assert_marker pr_ready
+assert_jq '.review_withheld == "true" and (.withheld_files | fromjson == [".conductor/scripts/submit-review.sh"])'
+run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true AFTER_GATE=true SIGNED_OFF_SHA=
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "nobody was asked to sign that off"
+assert_no_sign_off_phrase
+run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true AFTER_GATE=true SIGNED_OFF_SHA="$head"
+assert_exit 0
+assert_marker pr_ready
+set_pr '.reviewDecision = "APPROVED"'
+run_ready WAIT_FOR_CHECKS=false ASK_SIGN_OFF=true
+assert_exit 0
+assert_jq '.review_withheld == "false" and .withheld_files == "[]"'
+
 case_begin "ask_sign_off: a sign_off doesn't cover new pipeline commits, and the next run asks"
 new_commit_case "$PIPELINE_FILE"
 run_ready AUTO_REREVIEW=true ASK_SIGN_OFF=true SIGNED_OFF=true
