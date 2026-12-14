@@ -1583,6 +1583,7 @@ impl App {
     pub(super) fn handle_approve_gate(&mut self) {
         // If we're in GateAction modal, use its data
         if let Modal::GateAction {
+            ref run_id,
             ref step_id,
             ref feedback,
             ref options,
@@ -1590,7 +1591,7 @@ impl App {
             ..
         } = self.state.modal
         {
-            let step_id = step_id.clone();
+            let (run_id, step_id) = (run_id.clone(), step_id.clone());
             let fb = gate_feedback(feedback);
             // Collect checked selections (only when options are present).
             let selections: Option<Vec<String>> = if options.is_empty() {
@@ -1630,7 +1631,8 @@ impl App {
                         selections: selections.as_deref(),
                         context_out,
                     };
-                    answer_gate(&conn, &config, &step_id, "tui-user", answer)
+                    answer_gate(&conn, &config, &run_id, Some(&step_id), "tui-user", answer)
+                        .map(|gate| gate.after)
                         .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateApproveComplete { result });
@@ -1692,12 +1694,13 @@ impl App {
 
     pub(super) fn handle_reject_gate(&mut self) {
         if let Modal::GateAction {
+            ref run_id,
             ref step_id,
             ref feedback,
             ..
         } = self.state.modal
         {
-            let step_id = step_id.clone();
+            let (run_id, step_id) = (run_id.clone(), step_id.clone());
             let fb = gate_feedback(feedback);
 
             self.state.modal = Modal::Progress {
@@ -1717,7 +1720,8 @@ impl App {
                     let answer = GateAnswer::Reject {
                         feedback: fb.as_deref(),
                     };
-                    answer_gate(&conn, &config, &step_id, "tui-user", answer)
+                    answer_gate(&conn, &config, &run_id, Some(&step_id), "tui-user", answer)
+                        .map(|gate| gate.after)
                         .map_err(|e| e.to_string())
                 })();
                 let _ = tx.send(Action::GateRejectComplete { result });
@@ -2734,6 +2738,70 @@ mod tests {
         let message = app.state.status_message.clone().unwrap();
         assert!(message.starts_with("Gate rejected. "), "{message}");
         assert!(message.contains("free queue slot"), "{message}");
+    }
+
+    /// The gate in the modal is answered elsewhere and the next one opens before the submit.
+    #[test]
+    fn an_answer_goes_to_the_gate_the_modal_shows() {
+        use conductor_core::test_helpers::{insert_test_wf_run, insert_test_wf_step};
+        use conductor_core::workflow::{approve_gate, get_workflow_steps, is_waiting_gate};
+
+        crate::test_support::isolate_conductor_home();
+        let dir = tempfile::tempdir().unwrap();
+        let conn = conductor_core::test_helpers::open_test_db_file(&dir.path().join("test.db"));
+        insert_test_wf_run(&conn, "run1", "iterate-pr", "waiting", None);
+        let add_gate = |conn: &rusqlite::Connection, id: &str, position: i64| {
+            insert_test_wf_step(
+                conn,
+                id,
+                "run1",
+                "review-gate",
+                "gate",
+                "waiting",
+                position,
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            );
+        };
+        add_gate(&conn, "step1", 0);
+        let mut app = App::new(
+            conn,
+            Config::default(),
+            crate::config::TuiConfig::default(),
+            Theme::default(),
+        );
+        let (bg_tx, bg_rx) = crate::event::BackgroundSender::channel_for_test();
+        app.bg_tx = Some(bg_tx);
+        app.state.selected_workflow_run_id = Some("run1".into());
+        app.update(Action::ApproveGate);
+        assert!(
+            matches!(&app.state.modal, Modal::GateAction { step_id, .. } if step_id == "step1"),
+            "got {:?}",
+            app.state.modal
+        );
+
+        approve_gate(&app.conn, "step1", "alice", Some("first"), None, None).unwrap();
+        add_gate(&app.conn, "step2", 1);
+        app.update(Action::ApproveGate);
+        let result = bg_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("expected a gate result from the background thread within 5s");
+        app.update(result);
+
+        match &app.state.modal {
+            Modal::Error { message } => {
+                assert!(message.contains("already approved by alice"), "{message}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        let steps = get_workflow_steps(&app.conn, "run1").unwrap();
+        assert_eq!(steps[0].gate_approved_by.as_deref(), Some("alice"));
+        assert_eq!(steps[0].gate_feedback.as_deref(), Some("first"));
+        assert!(is_waiting_gate(&steps[1]), "the next gate still waits");
+        // The screen behind the error shows the new state.
+        let shown = &app.state.data.workflow_steps;
+        assert!(shown.iter().any(|s| s.id == "step2"), "{shown:?}");
     }
 
     #[test]

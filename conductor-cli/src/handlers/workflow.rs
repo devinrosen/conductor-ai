@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 use conductor_core::config::Config;
-use conductor_core::queue::{answer_gate, AfterAnswer, GateAnswer};
+use conductor_core::queue::{answer_gate, GateAnswer};
 use conductor_core::repo::RepoManager;
 use conductor_core::tickets::TicketSyncer;
 use conductor_core::workflow::{is_workflow_call_step, WorkflowExecConfig};
@@ -1342,12 +1342,8 @@ pub fn handle_workflow(
                                 }
                                 println!();
                             }
-                            if let Some(ref gate_type) = step.gate_type {
-                                print!("        gate: {gate_type}");
-                                if let Some(ref approved_at) = step.gate_approved_at {
-                                    print!(" (approved {approved_at})");
-                                }
-                                println!();
+                            if let Some(line) = step_gate_line(step) {
+                                println!("{line}");
                             }
                             if step.retry_count > 0 {
                                 println!("        retries: {}", step.retry_count);
@@ -1511,48 +1507,42 @@ pub fn handle_workflow(
                 }
             }
         }
-        WorkflowCommands::GateApprove { run_id } => {
-            with_waiting_gate(conn, &run_id, |step, user| {
-                let answer = GateAnswer::Approve {
-                    feedback: None,
-                    selections: None,
-                    context_out: None,
-                };
-                let after = answer_gate(conn, config, &step.id, user, answer)?;
-                println!("Gate '{}' approved by {user}.", step.step_name);
-                print_slot_wait(after);
-                Ok(())
-            })?;
+        WorkflowCommands::GateApprove { run_id, step_id } => {
+            let answer = GateAnswer::Approve {
+                feedback: None,
+                selections: None,
+                context_out: None,
+            };
+            let step_id = step_id.as_deref();
+            answer_named_gate(conn, config, &run_id, step_id, answer, "approved")?;
         }
-        WorkflowCommands::GateReject { run_id, feedback } => {
-            with_waiting_gate(conn, &run_id, |step, user| {
-                // The engine decides what the rejection does: it fails the run, or with
-                // `on_reject = continue` goes on (#3724). Failing the run here as well would
-                // break a gate that continues.
-                let answer = GateAnswer::Reject {
-                    feedback: feedback.as_deref(),
-                };
-                let after = answer_gate(conn, config, &step.id, user, answer)?;
-                println!("Gate '{}' rejected by {user}.", step.step_name);
-                print_slot_wait(after);
-                Ok(())
-            })?;
+        WorkflowCommands::GateReject {
+            run_id,
+            step_id,
+            feedback,
+        } => {
+            // The engine decides what the rejection does: it fails the run, or with
+            // `on_reject = continue` goes on (#3724). Failing the run here as well would
+            // break a gate that continues.
+            let answer = GateAnswer::Reject {
+                feedback: feedback.as_deref(),
+            };
+            let step_id = step_id.as_deref();
+            answer_named_gate(conn, config, &run_id, step_id, answer, "rejected")?;
         }
-        WorkflowCommands::GateFeedback { run_id, feedback } => {
-            with_waiting_gate(conn, &run_id, |step, user| {
-                let answer = GateAnswer::Approve {
-                    feedback: Some(&feedback),
-                    selections: None,
-                    context_out: None,
-                };
-                let after = answer_gate(conn, config, &step.id, user, answer)?;
-                println!(
-                    "Gate '{}' approved with feedback by {user}.",
-                    step.step_name
-                );
-                print_slot_wait(after);
-                Ok(())
-            })?;
+        WorkflowCommands::GateFeedback {
+            run_id,
+            step_id,
+            feedback,
+        } => {
+            let answer = GateAnswer::Approve {
+                feedback: Some(&feedback),
+                selections: None,
+                context_out: None,
+            };
+            let step_id = step_id.as_deref();
+            let done = "approved with feedback";
+            answer_named_gate(conn, config, &run_id, step_id, answer, done)?;
         }
         WorkflowCommands::Purge {
             repo,
@@ -1904,30 +1894,38 @@ fn run_and_report(input: conductor_core::workflow::WorkflowExecStandalone) -> Re
     Ok(())
 }
 
-/// Say so when the answered run waits for a free queue slot (#3801).
-fn print_slot_wait(after: AfterAnswer) {
-    if let Some(message) = after.message() {
+/// Record the current user's answer to the gate `step_id` and print what happened. A refused
+/// answer (no step ID, or not a waiting gate any more) is the error, and changes nothing.
+fn answer_named_gate(
+    conn: &Connection,
+    config: &Config,
+    run_id: &str,
+    step_id: Option<&str>,
+    answer: GateAnswer<'_>,
+    done: &str,
+) -> Result<()> {
+    let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
+    let gate = answer_gate(conn, config, run_id, step_id, &user, answer)?;
+    println!("Gate '{}' {done} by {user}.", gate.step_name);
+    // The answered run may wait for a free queue slot (#3801).
+    if let Some(message) = gate.after.message() {
         println!("{message}");
     }
+    Ok(())
 }
 
-/// Shared gate operation: find the waiting gate, resolve the current user,
-/// then call the provided action closure.
-fn with_waiting_gate(
-    conn: &Connection,
-    run_id: &str,
-    action: impl FnOnce(&conductor_core::workflow::WorkflowRunStep, &str) -> Result<()>,
-) -> Result<()> {
-    match conductor_core::workflow::find_waiting_gate(conn, run_id)? {
-        Some(step) => {
-            let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
-            action(&step, &user)
-        }
-        None => {
-            println!("No waiting gate found for workflow run: {run_id}");
-            Ok(())
-        }
+/// `gate: <type>` detail line for a gate step, with the step ID an answer needs while it waits.
+fn step_gate_line(step: &conductor_core::workflow::WorkflowRunStep) -> Option<String> {
+    use conductor_core::workflow::{gate_type_or_name, is_gate_step, is_waiting_gate};
+    if !is_gate_step(step) {
+        return None;
     }
+    let state = match &step.gate_approved_at {
+        Some(at) => format!(" (approved {at})"),
+        None if is_waiting_gate(step) => format!(" (waiting, step ID {})", step.id),
+        None => String::new(),
+    };
+    Some(format!("        gate: {}{state}", gate_type_or_name(step)))
 }
 
 /// `[marker] name (role[ [commit]][, child <id>]) iter=N` header for a step in run-show.
@@ -2002,6 +2000,22 @@ mod render_tests {
             step_child_run_line(&s).as_deref(),
             Some("        child run: A1")
         );
+    }
+
+    #[test]
+    fn gate_line_has_the_step_id_only_while_the_gate_waits() {
+        let mut s = step("gate", None);
+        s.gate_type = Some("human_review".into());
+        assert_eq!(
+            step_gate_line(&s).as_deref(),
+            Some("        gate: human_review")
+        );
+        s.status = WorkflowStepStatus::Waiting;
+        assert_eq!(
+            step_gate_line(&s).as_deref(),
+            Some("        gate: human_review (waiting, step ID s)")
+        );
+        assert_eq!(step_gate_line(&step("actor", None)), None);
     }
 
     #[test]

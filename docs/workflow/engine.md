@@ -361,10 +361,18 @@ gate pr_approval {
 
 **Gate CLI commands:**
 ```
-conductor workflow gate-approve  <run-id>
-conductor workflow gate-reject   <run-id> [--feedback "<text>"]
-conductor workflow gate-feedback <run-id> "<text>"
+conductor workflow gate-approve  <run-id> --step-id <step-id>
+conductor workflow gate-reject   <run-id> --step-id <step-id> [--feedback "<text>"]
+conductor workflow gate-feedback <run-id> --step-id <step-id> "<text>"
 ```
+
+An answer names its gate by step ID (`step_id` in `conductor_approve_gate`, `conductor_reject_gate`
+and the API's approve and reject routes), so it can't land on a later gate of the same run (#3822).
+`workflow wait`, `run-show`, `queue status`, `conductor_get_run` and the `gate.waiting`
+notification show the ID. The first answer wins. An answer without a step ID, for a gate that was
+already answered, or for a step that isn't a waiting gate of that run changes nothing: the error
+says why (`already approved by devin at 14:32`) and names the gate waiting now. A decision the
+engine records itself, such as `pr_checks`, doesn't replace a person's answer either.
 
 A person's answer to a gate in a queue item's own run, or a child of it (not its merge run), is
 recorded at once. If no `[queue] max_concurrent` slot is free and a queue runner is there to grant
@@ -1470,9 +1478,9 @@ conductor workflow runs <repo> [worktree]            # run history
 conductor workflow run-show <run-id>                 # per-step detail (alias: show)
 conductor workflow resume <run-id> [--from-step <step>] [--restart]
 conductor workflow purge [--repo <repo>] [--status <status>] [--dry-run]
-conductor workflow gate-approve  <run-id>
-conductor workflow gate-reject   <run-id> [--feedback "<text>"]
-conductor workflow gate-feedback <run-id> "<text>"
+conductor workflow gate-approve  <run-id> --step-id <step-id>
+conductor workflow gate-reject   <run-id> --step-id <step-id> [--feedback "<text>"]
+conductor workflow gate-feedback <run-id> --step-id <step-id> "<text>"
 ```
 
 ### TUI

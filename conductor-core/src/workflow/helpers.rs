@@ -31,6 +31,15 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
     )
 }
 
+/// SQL predicate matching the gates that can still be answered, for a `workflow_run_steps`
+/// table aliased as `alias`.
+pub(crate) fn open_gate_sql(alias: &str) -> String {
+    format!(
+        "({gate} AND {alias}.gate_approved_at IS NULL AND {alias}.status IN ('running', 'waiting'))",
+        gate = gate_step_sql(alias),
+    )
+}
+
 /// Fill a missing `gate_type` from the step name (the DSL guarantees they match).
 pub(crate) fn backfill_gate_type(mut step: super::WorkflowRunStep) -> super::WorkflowRunStep {
     if step.gate_type.is_none() && is_gate_step(&step) {

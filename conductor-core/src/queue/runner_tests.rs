@@ -964,13 +964,15 @@ fn answer(
     answer_gate_with(
         conn,
         config,
-        &format!("{run_id}-gate"),
+        run_id,
+        Some(&format!("{run_id}-gate")),
         "alice",
         answer,
         host.now(),
         &|p| host.pid_alive(p),
     )
     .unwrap()
+    .after
 }
 
 impl Fixture {

@@ -479,9 +479,26 @@
               }
             ]
           },
+          "code": {
+            "description": "Why a gate answer was refused: `gate_step_id_required`, `gate_already_answered` or\n`gate_not_waiting`. Only on a refused gate answer.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error": {
             "description": "What went wrong, in words for a person.",
             "type": "string"
+          },
+          "waiting_gates": {
+            "description": "The gates waiting now in the run and its child runs, maybe none. Only on a refused gate\nanswer.",
+            "items": {
+              "$ref": "#/components/schemas/OpenGate"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -637,8 +654,15 @@
               "array",
               "null"
             ]
+          },
+          "step_id": {
+            "description": "The gate to answer, by its step ID. Required: without it the answer is refused with the\n422 that names the waiting gate.",
+            "type": "string"
           }
         },
+        "required": [
+          "step_id"
+        ],
         "type": "object"
       },
       "GateAnswerResponse": {
@@ -718,8 +742,15 @@
               "string",
               "null"
             ]
+          },
+          "step_id": {
+            "description": "The gate to answer, by its step ID. Required: without it the answer is refused with the\n422 that names the waiting gate.",
+            "type": "string"
           }
         },
+        "required": [
+          "step_id"
+        ],
         "type": "object"
       },
       "HealthResponse": {
@@ -738,6 +769,32 @@
           "status",
           "version",
           "built_at"
+        ],
+        "type": "object"
+      },
+      "OpenGate": {
+        "description": "A gate that can be answered now.",
+        "properties": {
+          "gate_type": {
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that owns the gate (a child's, maybe): the one to answer.",
+            "type": "string"
+          },
+          "step_id": {
+            "description": "The gate's step, which an answer has to name.",
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "step_id",
+          "step_name",
+          "gate_type"
         ],
         "type": "object"
       },
@@ -919,6 +976,10 @@
             "description": "The run that owns the gate (a child's, maybe): the one to answer.",
             "type": "string"
           },
+          "step_id": {
+            "description": "The gate's step, which an answer has to name.",
+            "type": "string"
+          },
           "step_name": {
             "type": "string"
           },
@@ -931,6 +992,7 @@
         },
         "required": [
           "run_id",
+          "step_id",
           "step_name",
           "gate_type"
         ],
@@ -2869,7 +2931,7 @@
     },
     "/api/workflows/runs/{id}/gate/approve": {
       "post": {
-        "description": "Only requests from localhost are accepted.",
+        "description": "The body names the gate by its step ID, so an answer can't land on a later gate, and the\nfirst answer to a gate is kept.\n\nOnly requests from localhost are accepted.",
         "operationId": "approve_gate",
         "parameters": [
           {
@@ -2919,6 +2981,26 @@
             },
             "description": "Not called from localhost (JSON), or the body is not valid JSON (plain text)"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The run does not exist"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now"
+          },
           "415": {
             "content": {
               "text/plain": {
@@ -2931,13 +3013,18 @@
           },
           "422": {
             "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
               "text/plain": {
                 "schema": {
                   "type": "string"
                 }
               }
             },
-            "description": "The JSON body lacks a field, or has one of the wrong type"
+            "description": "The body has no `step_id` (JSON, `code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now), or a field of the wrong type (plain text)"
           },
           "500": {
             "content": {
@@ -2947,7 +3034,7 @@
                 }
               }
             },
-            "description": "No gate is waiting in this run, the run does not exist, or an internal error"
+            "description": "An internal error"
           }
         },
         "summary": "Approve the gate a workflow run is waiting at.",
@@ -3022,7 +3109,7 @@
     },
     "/api/workflows/runs/{id}/gate/reject": {
       "post": {
-        "description": "Only requests from localhost are accepted.",
+        "description": "The body names the gate by its step ID, so an answer can't land on a later gate, and the\nfirst answer to a gate is kept.\n\nOnly requests from localhost are accepted.",
         "operationId": "reject_gate",
         "parameters": [
           {
@@ -3039,18 +3126,12 @@
           "content": {
             "application/json": {
               "schema": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/GateRejectRequest"
-                  }
-                ]
+                "$ref": "#/components/schemas/GateRejectRequest"
               }
             }
           },
-          "description": "Optional rejection feedback; the body may be left out"
+          "description": "The gate to reject, and optional feedback",
+          "required": true
         },
         "responses": {
           "200": {
@@ -3073,6 +3154,26 @@
             },
             "description": "Not called from localhost"
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The run does not exist"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3081,7 +3182,7 @@
                 }
               }
             },
-            "description": "Malformed request body; the gate is still waiting"
+            "description": "Malformed request body, or one without a `step_id` (`code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now); the gate is still waiting"
           },
           "500": {
             "content": {
@@ -3091,7 +3192,7 @@
                 }
               }
             },
-            "description": "No gate is waiting in this run, the run does not exist, or an internal error"
+            "description": "An internal error"
           }
         },
         "summary": "Reject the gate a workflow run is waiting at.",

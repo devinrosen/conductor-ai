@@ -990,7 +990,7 @@ async fn contract_gate_approve_and_reject() {
         let run_id = list[0]["id"].as_str().unwrap();
 
         let url = format!("{runs}/{run_id}/gate/{action}");
-        let (status, body) = post_json(url, json!({"feedback": "a note"})).await;
+        let (status, body) = post_json(url, json!({"step_id": "g1", "feedback": "a note"})).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             body,
@@ -1022,12 +1022,86 @@ async fn contract_gate_answer_says_when_the_run_waits_for_a_queue_slot() {
         let run_id = list[0]["id"].as_str().unwrap();
 
         let url = format!("{runs}/{run_id}/gate/{action}");
-        let (status, body) = post_json(url, json!({"feedback": "a note"})).await;
+        let (status, body) = post_json(url, json!({"step_id": "g1", "feedback": "a note"})).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["status"], answer);
         assert_eq!(body["waiting_for_slot"], true);
         let message = body["message"].as_str().unwrap();
         assert!(message.contains("free queue slot"), "{message}");
+    }
+}
+
+/// A late answer gets the 409 the iPhone app is built against, and the next gate keeps waiting
+/// (#3822).
+#[tokio::test]
+async fn contract_gate_answer_is_refused_when_it_is_late_or_names_no_gate() {
+    for action in ["approve", "reject"] {
+        let server = TestServer::spawn(|conn| {
+            let run_id = seed_waiting_gate(conn);
+            // Answered on another day, so the time has a date.
+            conn.execute(
+                "UPDATE workflow_run_steps SET status = 'completed', gate_approved_by = 'devin', \
+                 gate_approved_at = '2026-01-02T12:00:00+00:00' WHERE id = 'g1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workflow_run_steps \
+                 (id, workflow_run_id, step_name, role, position, status, started_at, gate_type) \
+                 VALUES ('g2', ?1, 'merge', 'gate', 2, 'waiting', '2026-01-03T00:00:00Z', \
+                 'human_approval')",
+                [&run_id],
+            )
+            .unwrap();
+        })
+        .await;
+        let runs = format!("{}/api/workflows/runs", server.base);
+        let (_, list) = get_json(format!("{runs}?status=waiting")).await;
+        let run_id = list[0]["id"].as_str().unwrap();
+        let url = format!("{runs}/{run_id}/gate/{action}");
+        let waiting = json!([{
+            "run_id": run_id,
+            "step_id": "g2",
+            "step_name": "merge",
+            "gate_type": "human_approval",
+        }]);
+
+        let (status, body) = post_json(url.clone(), json!({"step_id": "g1"})).await;
+        assert_eq!(status, 409, "{body}");
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-02T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M");
+        assert_eq!(
+            body,
+            json!({
+                "error": format!("already approved by devin at {at}"),
+                "code": "gate_already_answered",
+                "waiting_gates": waiting,
+            })
+        );
+
+        for (sent, expected, code) in [
+            (json!({}), 422, "gate_step_id_required"),
+            (json!({"step_id": "nope"}), 409, "gate_not_waiting"),
+        ] {
+            let (status, body) = post_json(url.clone(), sent).await;
+            assert_eq!(status, expected, "{body}");
+            assert_eq!(body["code"], code);
+            assert_eq!(body["waiting_gates"], waiting);
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains("step ID g2"), "{error}");
+        }
+
+        let g2: (String, Option<String>) = server
+            .conn()
+            .query_row(
+                "SELECT status, gate_approved_by FROM workflow_run_steps WHERE id = 'g2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(g2, ("waiting".to_string(), None));
     }
 }
 
@@ -1297,6 +1371,7 @@ async fn documented_errors_match_the_server() {
     const APPROVE: &str = "/api/workflows/runs/{id}/gate/approve";
     const REJECT: &str = "/api/workflows/runs/{id}/gate/reject";
     const ANSWER: &str = r#"{"response":"x"}"#;
+    const STEP: &str = r#"{"step_id":"nope"}"#;
 
     // (documented path, query, IDs in the path's order, status, content type)
     let gets: &[(&str, &str, Ids, u16, &str)] = &[
@@ -1336,12 +1411,15 @@ async fn documented_errors_match_the_server() {
         (RESUME, &[run], JSON, "{", 400, TEXT),
         (RESUME, &[run], JSON, r#"{"restart":"yes"}"#, 422, TEXT),
         (RESUME, &[run], TEXT, "{}", 415, TEXT),
-        (APPROVE, &[run], JSON, "{}", 500, JSON),
-        (APPROVE, &["nope"], JSON, "{}", 500, JSON),
+        (APPROVE, &[run], JSON, "{}", 422, JSON),
+        (APPROVE, &[run], JSON, STEP, 409, JSON),
+        (APPROVE, &["nope"], JSON, STEP, 404, JSON),
         (APPROVE, &[run], JSON, "{", 400, TEXT),
         (APPROVE, &[run], JSON, r#"{"selections":1}"#, 422, TEXT),
         (APPROVE, &[run], TEXT, "{}", 415, TEXT),
-        (REJECT, &[run], JSON, "", 500, JSON),
+        (REJECT, &[run], JSON, "", 422, JSON),
+        (REJECT, &[run], JSON, STEP, 409, JSON),
+        (REJECT, &["nope"], JSON, STEP, 404, JSON),
         (REJECT, &[run], JSON, "{", 422, JSON),
     ];
 
@@ -1389,7 +1467,12 @@ async fn documented_errors_match_the_server() {
         );
         if content_type == JSON {
             let body: Value = resp.json().await.unwrap();
-            assert_keys(&body, &[&["error"]]);
+            let refused_answer = path == APPROVE || path == REJECT;
+            if refused_answer && body.get("code").is_some() {
+                assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
+            } else {
+                assert_keys(&body, &[&["error"]]);
+            }
             assert!(body["error"].is_string(), "{case}: {body}");
         }
     }

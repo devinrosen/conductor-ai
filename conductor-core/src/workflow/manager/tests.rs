@@ -3210,6 +3210,7 @@ fn get_gate_approval_state_returns_approved_after_approval() {
     let run = create_worktree_run(&conn, "w1");
     let step_id =
         crate::workflow::insert_step(&conn, &run.id, "approval-gate", "gate", false, 0, 0).unwrap();
+    set_step_status(&conn, &step_id, WorkflowStepStatus::Waiting);
     crate::workflow::approve_gate(&conn, &step_id, "alice", Some("looks good"), None, None)
         .unwrap();
     let state = crate::workflow::get_gate_approval_state(&conn, &step_id).unwrap();
@@ -3228,6 +3229,7 @@ fn get_gate_approval_state_returns_rejected_after_rejection() {
     let run = create_worktree_run(&conn, "w1");
     let step_id =
         crate::workflow::insert_step(&conn, &run.id, "review-gate", "gate", false, 0, 0).unwrap();
+    set_step_status(&conn, &step_id, WorkflowStepStatus::Waiting);
     crate::workflow::reject_gate(&conn, &step_id, "bob", Some("needs rework")).unwrap();
     let state = crate::workflow::get_gate_approval_state(&conn, &step_id).unwrap();
     assert!(

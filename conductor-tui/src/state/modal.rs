@@ -91,7 +91,6 @@ pub enum Modal {
     },
     /// Gate action modal for approving/rejecting a workflow gate step.
     GateAction {
-        #[allow(dead_code)]
         run_id: String,
         step_id: String,
         gate_prompt: String,

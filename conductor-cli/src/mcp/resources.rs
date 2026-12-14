@@ -440,6 +440,31 @@ pub(crate) fn format_run_extra_lines(
     out
 }
 
+/// The gates waiting in the run or a child run, with the run and step ID an answer needs.
+fn push_waiting_gates(
+    out: &mut String,
+    conn: &rusqlite::Connection,
+    run: &conductor_core::workflow::ConductorWorkflowRun,
+) {
+    if run.status.is_terminal() {
+        return;
+    }
+    let gates = conductor_core::workflow::open_gates(conn, &run.id).unwrap_or_else(|e| {
+        tracing::warn!("run {}: waiting gate lookup failed: {e}", run.id);
+        Vec::new()
+    });
+    if gates.is_empty() {
+        return;
+    }
+    out.push_str("waiting_gates:\n");
+    for g in gates {
+        out.push_str(&format!(
+            "  - {} [{}] run_id: {} step_id: {}\n",
+            g.step_name, g.gate_type, g.run_id, g.step_id
+        ));
+    }
+}
+
 fn format_run_detail(
     conn: &rusqlite::Connection,
     run: &conductor_core::workflow::ConductorWorkflowRun,
@@ -470,6 +495,7 @@ fn format_run_detail(
             }
         }
     }
+    push_waiting_gates(&mut out, conn, run);
     let run_chain = conductor_core::workflow::run_chain_if_failed(conn, run);
     if let Some(cause) = conductor_core::workflow::format_failure_cause(&run_chain) {
         out.push_str(&format!("cause: {cause}\n"));
@@ -881,6 +907,37 @@ workflow wf {
         );
         assert!(out.contains("blocked_prompt: Review the plan\n"), "{out}");
         assert!(!out.contains("second line"), "{out}");
+    }
+
+    #[test]
+    fn test_format_run_detail_lists_waiting_gates_of_the_run_tree() {
+        let (_f, conductor) = make_test_conductor();
+        let conn = &conductor.conn;
+        insert_test_wf_run(conn, "r1", "wf", "running", None);
+        insert_test_wf_run(conn, "kid", "child", "waiting", None);
+        conn.execute(
+            "UPDATE workflow_runs SET parent_workflow_run_id = 'r1' WHERE id = 'kid'",
+            [],
+        )
+        .unwrap();
+        assert!(!run_detail(conn, "r1").contains("waiting_gates"));
+        conductor_core::test_helpers::insert_test_wf_step(
+            conn,
+            "g1",
+            "kid",
+            "human_review",
+            "gate",
+            "waiting",
+            0,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+        let gates = "waiting_gates:\n  - human_review [human_review] run_id: kid step_id: g1\n";
+        for run in ["r1", "kid"] {
+            let out = run_detail(conn, run);
+            assert!(out.contains(gates), "{out}");
+        }
     }
 
     #[test]

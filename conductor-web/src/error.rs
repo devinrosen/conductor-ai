@@ -2,6 +2,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use conductor_core::error::ConductorError;
 use conductor_core::usage::admission::AdmissionDecision;
+use conductor_core::workflow::{GateRefusal, GateRefusalReason, OpenGate};
 use serde::Serialize;
 
 /// The JSON body of every error a handler answers.
@@ -12,15 +13,44 @@ pub struct ErrorResponse {
     /// The usage check that refused the run. Only on the 409 of a refused resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionDecision>,
+    /// Why a gate answer was refused: `gate_step_id_required`, `gate_already_answered` or
+    /// `gate_not_waiting`. Only on a refused gate answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    /// The gates waiting now in the run and its child runs, maybe none. Only on a refused gate
+    /// answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_gates: Option<Vec<OpenGate>>,
 }
 
 impl ErrorResponse {
-    fn new(error: String) -> Self {
+    pub(crate) fn new(error: String) -> Self {
         Self {
             error,
             admission: None,
+            code: None,
+            waiting_gates: None,
         }
     }
+}
+
+/// A refused gate answer (#3822). For a gate that was already answered, `error` is only who
+/// answered and when, which the iPhone app shows as it is; the waiting gates are beside it.
+fn gate_refusal_response(refusal: GateRefusal) -> Response {
+    tracing::warn!("gate answer refused: {refusal}");
+    let (status, error) = match refusal.reason {
+        GateRefusalReason::StepIdMissing => {
+            (StatusCode::UNPROCESSABLE_ENTITY, refusal.to_string())
+        }
+        GateRefusalReason::AlreadyAnswered { .. } => (StatusCode::CONFLICT, refusal.message()),
+        GateRefusalReason::NotWaiting { .. } => (StatusCode::CONFLICT, refusal.to_string()),
+    };
+    let body = ErrorResponse {
+        code: Some(refusal.code()),
+        waiting_gates: Some(refusal.waiting_gates),
+        ..ErrorResponse::new(error)
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 #[derive(Debug)]
@@ -46,6 +76,9 @@ impl IntoResponse for ApiError {
             ApiError::Internal(msg) => {
                 tracing::error!(error = %msg, "internal request error");
                 (StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+            ApiError::Core(ConductorError::GateAnswerRefused(refusal)) => {
+                return gate_refusal_response(*refusal);
             }
             ApiError::Core(ref err) => {
                 let status = match err {
@@ -143,8 +176,8 @@ mod tests {
             "message": "over the limit",
         });
         let (status, body) = body_json(ApiError::Conflict(Box::new(ErrorResponse {
-            error: "over the limit".into(),
             admission: Some(serde_json::from_value(admission.clone()).unwrap()),
+            ..ErrorResponse::new("over the limit".into())
         })))
         .await;
         assert_eq!(status, StatusCode::CONFLICT);

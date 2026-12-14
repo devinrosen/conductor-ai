@@ -223,6 +223,18 @@ const GATE_WAITING_FIELDS: &[EventField] = &[
         "Workflow step ID for a single gate, workflow run ID for a grouped notification",
     ),
     f(
+        "workflow_run_id",
+        "The run that owns the gate, to answer it with `step_id`",
+    ),
+    maybe(
+        "step_id",
+        "The gate's step ID, which an answer has to name; single-gate notifications only",
+    ),
+    maybe(
+        "step_ids",
+        "The step IDs of the gates, comma-separated; grouped notifications only",
+    ),
+    f(
         "step_name",
         "Gate step name, or `<n> gates pending` for a grouped notification (`<n>` is `count`)",
     ),
@@ -248,6 +260,7 @@ const GATE_WAITING_FIELDS: &[EventField] = &[
 
 const GATE_PENDING_FIELDS: &[EventField] = &[
     RUN_ID_WORKFLOW,
+    f("step_id", "The gate's step ID, which an answer has to name"),
     STEP_NAME_GATE,
     REPO_SLUG,
     BRANCH,

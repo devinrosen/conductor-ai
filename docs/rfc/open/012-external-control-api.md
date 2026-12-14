@@ -33,7 +33,7 @@ The originally-proposed REST endpoints all have MCP equivalents today:
 |---|---|
 | `GET /api/ext/runs` | `conductor_list_runs`, `conductor_list_agent_runs` |
 | `GET /api/ext/runs/{id}` | `conductor_get_run` |
-| `POST /api/ext/runs/{id}/approve` | `conductor_approve_gate` |
+| `POST /api/ext/runs/{id}/approve` | `conductor_approve_gate` (needs the gate's `step_id`) |
 | `POST /api/ext/runs/{id}/cancel` | `conductor_cancel_run` |
 | `POST /api/ext/workflows/trigger` | `conductor_run_workflow` |
 | `GET /api/ext/status` | `conductor_list_repos` + `conductor_list_runs` composition |

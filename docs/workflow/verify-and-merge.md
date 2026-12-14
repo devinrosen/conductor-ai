@@ -53,8 +53,8 @@ The agent tries to verify a criterion first. A status the scripts don't know cou
 
 **The gate.** When a criterion needs a person, with `confirm=true`, or both, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt lists each `needs_person` criterion with what to check, so it can be answered from a phone. With neither, the run merges without a gate.
 
-- **Approve** (`conductor workflow gate-approve <run_id>`, or `gate-feedback` to add a note): the run squash-merges.
-- **Reject** (`conductor workflow gate-reject <run_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item is parked with that reason.
+- **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges.
+- **Reject** (`conductor workflow gate-reject <run_id> --step-id <step_id> --feedback "<note>"`): the PR stays open and the run ends stopped with `not merged: rejected at human_review: <note>`. In the queue, the item is parked with that reason.
 
 Either answer is posted on the PR with its note. An approval that can't be posted fails the run before the merge, and a resume tries again. A rejection that can't be posted only warns, and still stops the run.
 

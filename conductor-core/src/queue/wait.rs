@@ -397,8 +397,9 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                     }
                 }
                 out.push_str(&format!(
-                    "  next: conductor workflow gate-approve {}\n",
-                    g.run_id
+                    "  step ID: {}\n  next: {}\n",
+                    g.step_id,
+                    g.approve_command()
                 ));
             }
             (QueueWaitCause::Dependency, _) => {
@@ -639,7 +640,12 @@ mod tests {
         assert_eq!(json["items"][0]["state"], "merging");
         assert_eq!(json["items"][0]["run_id"], "merge2");
         assert_eq!(json["items"][0]["waiting_gate"]["step_name"], "the-gate");
-        assert!(format_queue_wait(&s).contains("conductor workflow gate-approve merge2"));
+        assert_eq!(json["items"][0]["waiting_gate"]["step_id"], "merge2-gate");
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains("conductor workflow gate-approve merge2 --step-id merge2-gate"),
+            "{text}"
+        );
     }
 
     #[test]
