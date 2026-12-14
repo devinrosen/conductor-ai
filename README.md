@@ -55,7 +55,7 @@ After running `./build.sh`, install the binaries to `~/.cargo/bin`:
 ```bash
 cargo install --path conductor-cli
 cargo install --path conductor-tui
-cargo install --path conductor-web
+cargo install --path conductor-web --bin conductor-web
 ```
 
 The installed `conductor` binary is also the conductor MCP server (`conductor mcp serve`), so after pulling, reinstall it and reconnect the MCP server (`/mcp` in Claude Code). `./install-cli.sh` does the install, reusing `./build.sh`'s target dir. It works even when the installed binary is too old to have `conductor dev reinstall`. `./restart.sh` (pull, build, launch the TUI) doesn't install anything, but it warns when the installed CLI wasn't built from `HEAD`.

@@ -355,4 +355,15 @@ assert_stdout_contains "would report: restart conductor-web pid $WEB_PID (tmux p
 if [ -e "$CALLS" ]; then fail "dry run ran something: $(cat "$CALLS")"; fi
 end_web_fixture
 
+case_begin "install-web.sh installs only the server binary, not gen-api-docs"
+cat > "$STUB/cargo" <<'STUBEOF'
+#!/bin/sh
+echo "cargo $*"
+STUBEOF
+chmod +x "$STUB/cargo"
+STDOUT=$(PATH="$STUB:$PATH" bash "$REPO_ROOT/install-web.sh" 2>&1)
+EXIT=$?
+assert_exit 0
+assert_stdout_contains "cargo install --path conductor-web --bin conductor-web --locked --force"
+
 finish
