@@ -486,7 +486,7 @@ fn run_with_ticket(conn: &rusqlite::Connection, source_id: &str, title: &str) ->
     let ticket = add_ticket(conn, "r1", source_id, title);
     let run = create_repo_run(conn, "r1");
     set_run_ticket(conn, &run.id, &ticket);
-    run.id
+    run.id.clone()
 }
 
 // Sorted IDs of the active runs a ticket search finds.
@@ -498,7 +498,7 @@ fn search_ticket(conn: &rusqlite::Connection, text: &str) -> Vec<String> {
     let mut ids: Vec<String> = crate::workflow::list_workflow_runs_page(conn, &f)
         .unwrap()
         .into_iter()
-        .map(|r| r.id)
+        .map(|r| r.id.clone())
         .collect();
     ids.sort();
     ids
@@ -557,7 +557,7 @@ fn test_list_workflow_runs_page_ticket_wildcards_are_literal() {
 fn test_list_workflow_runs_page_blank_ticket_does_not_filter() {
     let conn = setup_db();
     let linked = run_with_ticket(&conn, "41", "Add a thing");
-    let unlinked = create_worktree_run(&conn, "w1").id;
+    let unlinked = create_worktree_run(&conn, "w1").id.clone();
     for text in ["", "  "] {
         assert_eq!(search_ticket(&conn, text), sorted(&[&linked, &unlinked]));
     }
@@ -567,10 +567,10 @@ fn test_list_workflow_runs_page_blank_ticket_does_not_filter() {
 fn test_list_workflow_runs_page_ticket_via_worktree() {
     let conn = setup_db();
     set_worktree_ticket(&conn, "w1", &add_ticket(&conn, "r1", "41", "Add a thing"));
-    let via_worktree = create_worktree_run(&conn, "w1").id;
+    let via_worktree = create_worktree_run(&conn, "w1").id.clone();
     create_worktree_run(&conn, "w2");
     // Its own ticket and its worktree's ticket both match: still one row.
-    let both = create_worktree_run(&conn, "w1").id;
+    let both = create_worktree_run(&conn, "w1").id.clone();
     set_run_ticket(
         &conn,
         &both,
@@ -587,7 +587,7 @@ fn test_list_workflow_runs_page_ticket_on_inactive_worktrees() {
     let mut want = Vec::new();
     for (wt, status) in [("w1", "merged"), ("w2", "abandoned")] {
         set_worktree_ticket(&conn, wt, &ticket);
-        want.push(create_worktree_run(&conn, wt).id);
+        want.push(create_worktree_run(&conn, wt).id.clone());
         conn.execute(
             "UPDATE worktrees SET status = ?1 WHERE id = ?2",
             [status, wt],
@@ -609,20 +609,20 @@ fn test_list_workflow_runs_page_ticket_combines_with_other_filters() {
     let conn = setup_db();
     set_worktree_ticket(&conn, "w1", &add_ticket(&conn, "r1", "41", "Add a thing"));
     set_worktree_ticket(&conn, "w3", &add_ticket(&conn, "r2", "41", "Other repo"));
-    let parent = create_worktree_run(&conn, "w1").id;
-    let child = create_worktree_run(&conn, "w1").id;
+    let parent = create_worktree_run(&conn, "w1").id.clone();
+    let child = create_worktree_run(&conn, "w1").id.clone();
     conn.execute(
         "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
         [&parent, &child],
     )
     .unwrap();
-    let done = create_worktree_run(&conn, "w1").id;
+    let done = create_worktree_run(&conn, "w1").id.clone();
     conn.execute(
         "UPDATE workflow_runs SET status = 'completed' WHERE id = ?1",
         [&done],
     )
     .unwrap();
-    let other_repo = create_worktree_run(&conn, "w3").id;
+    let other_repo = create_worktree_run(&conn, "w3").id.clone();
 
     let completed = [WorkflowRunStatus::Completed];
     let base = || crate::workflow::WorkflowRunListFilter {
@@ -669,7 +669,7 @@ fn test_list_workflow_runs_page_ticket_combines_with_other_filters() {
         let mut got: Vec<String> = crate::workflow::list_workflow_runs_page(&conn, &f)
             .unwrap()
             .into_iter()
-            .map(|r| r.id)
+            .map(|r| r.id.clone())
             .collect();
         got.sort();
         assert_eq!(got, sorted(&want), "{name}");
