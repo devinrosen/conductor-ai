@@ -257,10 +257,7 @@ impl TimelineCache {
     }
 
     fn with_scanners<T>(&self, f: impl FnOnce(&mut CachedScanners) -> T) -> T {
-        f(&mut self
-            .scanners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner))
+        f(&mut self.scanners.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -1292,7 +1289,13 @@ mod tests {
     #[test]
     fn cached_timeline_equals_an_uncached_one() {
         let cache = TimelineCache::default();
-        let first = [init(Some(0)), text(1, "Working"), call(2, "a"), call(3, "b")].concat();
+        let first = [
+            init(Some(0)),
+            text(1, "Working"),
+            call(2, "a"),
+            call(3, "b"),
+        ]
+        .concat();
         let mut run = logged_run("running", &first);
         let load = |run: &AgentRun, now: i64| {
             let cached = cache.load(run, t(now)).unwrap();
@@ -1301,7 +1304,10 @@ mod tests {
         };
         assert_eq!(load(&run, 5).commands_ms, 3_000);
 
-        append(&run, &[done(8, "a"), done(9, "b"), text(10, "Next")].concat());
+        append(
+            &run,
+            &[done(8, "a"), done(9, "b"), text(10, "Next")].concat(),
+        );
         let tl = load(&run, 20);
         assert_eq!((tl.sections.len(), tl.commands_ms), (2, 7_000));
 
