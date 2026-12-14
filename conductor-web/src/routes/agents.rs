@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use conductor_core::agent::{
-    AgentManager, AgentRun, AgentRunStatus, FeedbackRequest, StepTimeline,
+    AgentManager, AgentRun, AgentRunStatus, CurrentCommand, FeedbackRequest, StepTimeline,
+    TimelineSection,
 };
 use conductor_core::error::{ConductorError, Result as CoreResult};
 
@@ -164,13 +165,32 @@ pub struct AgentRunCurrentCommand {
 }
 
 /// The API's view of `timeline`: its numbers as they are, without the list of commands.
+///
+/// Core's structs are destructured without `..`, so a field added to core doesn't compile
+/// until it is either passed on or left out by name here.
 fn run_timeline(run: &AgentRun, timeline: StepTimeline, now: DateTime<Utc>) -> AgentRunTimeline {
+    let StepTimeline {
+        log_found,
+        started_at,
+        total_ms,
+        commands_ms,
+        model_ms,
+        idle_ms,
+        commands_pct,
+        turns: _,
+        cost_usd: _,
+        sections,
+        current,
+        latest_update,
+        latest_update_at,
+        progress: _,
+    } = timeline;
     let just_started = || {
         run.status == AgentRunStatus::Running
             && DateTime::parse_from_rfc3339(&run.started_at)
                 .is_ok_and(|started| (now - started.to_utc()).num_seconds() < LOG_START_SECS)
     };
-    let log = if timeline.log_found {
+    let log = if log_found {
         TimelineLogState::Found
     } else if just_started() {
         TimelineLogState::Starting
@@ -181,31 +201,49 @@ fn run_timeline(run: &AgentRun, timeline: StepTimeline, now: DateTime<Utc>) -> A
         run_id: run.id.clone(),
         status: run.status,
         log,
-        started_at: timeline.started_at,
-        total_ms: timeline.total_ms,
-        commands_ms: timeline.commands_ms,
-        model_ms: timeline.model_ms,
-        idle_ms: timeline.idle_ms,
-        commands_pct: timeline.commands_pct,
-        sections: timeline
-            .sections
-            .into_iter()
-            .map(|section| AgentRunTimelineSection {
-                heading: section.heading,
-                started_at: section.started_at,
-                offset_ms: section.offset_ms,
-                duration_ms: section.duration_ms,
-                commands_ms: section.commands_ms,
-            })
-            .collect(),
-        latest_update: timeline.latest_update,
-        latest_update_at: timeline.latest_update_at,
-        current: timeline.current.map(|current| AgentRunCurrentCommand {
-            label: current.label,
-            started_at: current.started_at,
-            running_ms: current.running_ms,
-            others: current.others,
-        }),
+        started_at,
+        total_ms,
+        commands_ms,
+        model_ms,
+        idle_ms,
+        commands_pct,
+        sections: sections.into_iter().map(run_timeline_section).collect(),
+        latest_update,
+        latest_update_at,
+        current: current.map(run_current_command),
+    }
+}
+
+fn run_timeline_section(section: TimelineSection) -> AgentRunTimelineSection {
+    let TimelineSection {
+        heading,
+        started_at,
+        offset_ms,
+        duration_ms,
+        commands_ms,
+        commands: _,
+    } = section;
+    AgentRunTimelineSection {
+        heading,
+        started_at,
+        offset_ms,
+        duration_ms,
+        commands_ms,
+    }
+}
+
+fn run_current_command(current: CurrentCommand) -> AgentRunCurrentCommand {
+    let CurrentCommand {
+        label,
+        started_at,
+        running_ms,
+        others,
+    } = current;
+    AgentRunCurrentCommand {
+        label,
+        started_at,
+        running_ms,
+        others,
     }
 }
 
