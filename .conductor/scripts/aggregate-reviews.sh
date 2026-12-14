@@ -67,6 +67,15 @@
 #   a Security nor a critical finding. It is output in fixed_elsewhere_findings (absent when
 #   empty). `unverified` counts under the same conditions, with in_other_file on its entry.
 #   Otherwise the finding is carried as blocking, "not confirmed fixed".
+# - review-reply-check sometimes says `open` only because its evidence left out the fix (#3866).
+#   fetch-previous-round marks each finding's evidence (evidence_complete, false when a diff was
+#   cut off or a changed file's diff wasn't shown), and reply-check quotes the line that shows an
+#   open problem (quote, with quote_file when it is in another file). The command looks for the
+#   quote in those files at git HEAD in the current directory, the worktree. An `open` finding
+#   with evidence_complete == false and no quote found at HEAD counts as `unverified` under the
+#   conditions above, its reason prefixed "Reply check said open, but its evidence was cut off
+#   and it quoted no line found at HEAD". A quote found at HEAD, or a file git can't read, keeps
+#   it blocking; a missing evidence_complete counts as complete.
 # - A finding a reviewer tagged with `decision: N` only disputes decision N the user made at
 #   the plan gate (#3484). When N is within 1..decision_count of the last fetch-plan-decisions
 #   entry, it moves to decided_findings and doesn't block, except Security findings and

@@ -56,7 +56,8 @@ pub use resolve::{
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
 };
 pub use review_state::{
-    aggregate_text, review_state_json, Aggregate, AggregateError, ReviewStateFailure,
+    aggregate_text, review_state_json, Aggregate, AggregateError, GitHead, HeadFiles,
+    ReviewStateFailure,
 };
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{

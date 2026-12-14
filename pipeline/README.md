@@ -620,12 +620,23 @@ coverage          = true   # the **Scope:** line
   here. Otherwise the finding keeps blocking. When git can't compare the cited file
   (`file_changed: null`), neither ever counts.
 
+  Reply-check can also say `open` when the fix is merely outside the evidence it got (#3866).
+  So when it says `open` because it sees the problem, it copies the line that shows it into
+  `quote` (and the file into `quote_file` when it isn't the cited one), and the aggregator
+  looks for that line in the file at HEAD. An `open` finding whose evidence was incomplete
+  (`evidence_complete: false`) and that has no quote found at HEAD is treated as `unverified`,
+  under the conditions above, and listed here with a reason that says so. A quote found at HEAD
+  keeps it blocking, as do complete evidence and a file git can't read.
+
   To give reply-check the evidence, `fetch-previous-round.sh` sends each changed
   finding's file diff (up to 16 KB), `diff_truncated`, the last commit that touched the file, a
   `git diff --stat` of the PR's other changed files and their diffs (test files first for a Test
   Coverage finding, added files first otherwise), all within a 60 KB total budget. A finding
-  whose cited file didn't change gets the last two when other files changed. Reply-check runs
-  when there are replies or any file changed since a previous finding was raised.
+  whose cited file didn't change gets the last two when other files changed. Each related file's
+  diff is shown once per base commit: a later finding refers to the finding that showed it. Each
+  finding also says what was left out: `related_diff_truncated`, `files_not_shown` (capped at 20
+  names) and `evidence_complete`. Reply-check runs when there are replies or any file changed
+  since a previous finding was raised.
 - **Notes on code this PR added.** This one is always on. An incremental round sees only the
   new commits, so a reviewer can report code that an earlier commit of the same PR added as
   off-diff. Such a finding is listed as a note instead of being filed as an issue. One on the

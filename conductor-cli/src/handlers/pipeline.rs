@@ -821,7 +821,8 @@ fn read_prior_contexts(input: Option<&Path>) -> Result<String> {
 }
 
 /// Print the review aggregate (#3707). Exit 0, or 1 with the fail-closed aggregate and the
-/// reason on stderr. Needs no database and no config.
+/// reason on stderr. Needs no database and no config; reads files at git HEAD in the current
+/// directory for the quote check (#3866).
 pub fn handle_review_state(
     input: Option<&Path>,
     warnings_block: bool,
@@ -829,7 +830,7 @@ pub fn handle_review_state(
 ) -> Result<i32> {
     let ReviewStateFormat::Json = format;
     let prior = read_prior_contexts(input)?;
-    match pipeline::review_state_json(&prior, warnings_block) {
+    match pipeline::review_state_json(&prior, warnings_block, &pipeline::GitHead::new()) {
         Ok(out) => {
             println!("{out}");
             Ok(0)

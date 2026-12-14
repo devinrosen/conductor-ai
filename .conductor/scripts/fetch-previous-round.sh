@@ -35,6 +35,17 @@
 # base commit and file share one copy: a repeat's diff points at the first. Each cap can be
 # overridden with a PREV_ROUND_<NAME> env var (for the fixture tests).
 #
+# Each finding with that evidence also says what was left out (#3866): `related_diff_truncated`
+# (its related_diff was cut), `files_not_shown` (the other changed files whose diff is cut off
+# or left out, at most MAX_NOT_SHOWN names and a "+N more" entry; absent when none) and
+# `evidence_complete` (false when the cited diff, the related diff or any file was cut off or
+# left out, when the finding is past MAX_FINDINGS or there is no scratch dir; present whenever
+# the cited or another file changed). review-pr's aggregator treats reply-check's `open` as
+# `unverified` when the evidence was incomplete and no quoted line is found at HEAD. A related
+# file's diff is shown once per base commit: a later finding with the same base gets the line
+# "(diff of <path> shown with the finding at <file:line> above)" instead, so one round's test
+# files fit under the caps. A "(same as …)" reference carries the earlier finding's flags.
+#
 # When the cited file didn't change, the fix may still be in another file, such as a new test
 # file (#3783). `other_files_changed` then says whether git shows any other change since
 # `since_commit` (false when it can't tell; the field is absent when `file_changed` isn't false).
@@ -63,6 +74,7 @@ MAX_OTHER_FILES_CHARS="${PREV_ROUND_MAX_OTHER_FILES_CHARS:-3000}"
 MAX_RELATED_DIFF_CHARS="${PREV_ROUND_MAX_RELATED_DIFF_CHARS:-6000}"
 MAX_TOTAL_EVIDENCE_CHARS="${PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS:-60000}"
 MAX_EXCERPT_CHARS=3000
+MAX_NOT_SHOWN=20
 EXCERPT_RADIUS=30
 for v in MAX_DIFF_CHARS MAX_OTHER_FILES_CHARS MAX_RELATED_DIFF_CHARS MAX_TOTAL_EVIDENCE_CHARS; do
   [[ "${!v}" =~ ^[0-9]+$ ]] || { echo "WARN: ${v} is not a number; using 0" >&2; printf -v "${v}" '%s' 0; }
@@ -201,35 +213,70 @@ related_files() {
   printf '%s%s' "${first}" "${rest}"
 }
 
-# collect_other_files BASE FILE TESTS_FIRST — set other_files (a stat of the other files changed
-# since BASE) and related_diff (their diffs, in related_files order), each up to its cap or what
-# is left of BUDGET, which it reduces.
+# collect_other_files BASE FILE TESTS_FIRST WHERE — set other_files (a stat of the other files
+# changed since BASE) and related_diff (their diffs, in related_files order), each up to its cap
+# or what is left of BUDGET, which it reduces. A file whose diff an earlier finding with the same
+# base showed in full gets a one-line reference to it instead (SHOWN_FILES); the files this one
+# shows in full are added there under WHERE (its file:line). Also sets related_truncated and
+# not_shown (the files whose diff is cut off or left out, one per line) (#3866).
 collect_other_files() {
-  local rcap rel
+  local rcap rel prior size full=false shown_here=""
   git diff --stat=200,180 "$1" "${CUR_HEAD}" -- . ":(exclude,literal)$2" > "${EVID_DIR}/stat" 2>/dev/null || : > "${EVID_DIR}/stat"
   cap_file "${EVID_DIR}/stat" "$(min "${MAX_OTHER_FILES_CHARS}" "${BUDGET}")"
   other_files="${CAP_TEXT}"
   BUDGET=$((BUDGET - CAP_BYTES))
   rcap=$(min "${MAX_RELATED_DIFF_CHARS}" "${BUDGET}")
   : > "${EVID_DIR}/related"
-  if [ "${rcap}" -gt 0 ]; then
-    while IFS= read -r rel; do
-      [ -z "${rel}" ] && continue
+  not_shown=""
+  while IFS= read -r rel; do
+    [ -z "${rel}" ] && continue
+    if [ "${full}" = true ] || [ "${rcap}" -le 0 ]; then
+      not_shown="${not_shown}${rel}"$'\n'
+      continue
+    fi
+    prior=$(awk -F '\t' -v b="$1" -v p="${rel}" '$1 == b && $2 == p { print $3; exit }' <<< "${SHOWN_FILES}")
+    if [ -n "${prior}" ]; then
+      printf '(diff of %s shown with the finding at %s above)\n' "${rel}" "${prior}" >> "${EVID_DIR}/related"
+    else
       git diff "$1" "${CUR_HEAD}" -- ":(literal)${rel}" >> "${EVID_DIR}/related" 2>/dev/null || true
-      if [ "$(wc -c < "${EVID_DIR}/related" | tr -d ' ')" -gt "${rcap}" ]; then break; fi
-    done < <(related_files "$1" "$2" "$3")
-  fi
+    fi
+    size=$(wc -c < "${EVID_DIR}/related" | tr -d ' ')
+    if [ "${size}" -gt "${rcap}" ]; then
+      # Cut off here: this file and the rest aren't shown in full.
+      full=true
+      not_shown="${not_shown}${rel}"$'\n'
+    elif [ -z "${prior}" ]; then
+      shown_here="${shown_here}$1"$'\t'"${rel}"$'\t'"$4"$'\n'
+    fi
+  done < <(related_files "$1" "$2" "$3")
   cap_file "${EVID_DIR}/related" "${rcap}"
   related_diff="${CAP_TEXT}"
+  related_truncated="${CAP_CUT}"
   BUDGET=$((BUDGET - CAP_BYTES))
+  SHOWN_FILES="${SHOWN_FILES}${shown_here}"
+}
+
+# not_shown_json — the not_shown list as a JSON array, capped at MAX_NOT_SHOWN names and a
+# "+N more" entry.
+not_shown_json() {
+  printf '%s' "${not_shown}" | jq -Rsc --argjson max "${MAX_NOT_SHOWN}" '
+    split("\n") | map(select(. != ""))
+    | if length > $max then .[:$max] + ["+\(length - $max) more"] else . end' 2>/dev/null || echo '[]'
 }
 
 OUT="[]"
 NEEDS=false
 N=0
 BUDGET="${MAX_TOTAL_EVIDENCE_CHARS}"
-SEEN=""  # lines of base<TAB>file<TAB>line<TAB>diff_truncated, for findings that share evidence
-SEEN_OTHER=""  # lines of base<TAB>tests_first<TAB>file:line, for unchanged cited files
+# Lines of base<TAB>file<TAB>line<TAB>diff_truncated<TAB>related_truncated<TAB>complete<TAB>
+# files_not_shown JSON, for findings that share evidence.
+SEEN=""
+# Lines of base<TAB>tests_first<TAB>file:line<TAB>related_truncated<TAB>complete<TAB>
+# files_not_shown JSON, for unchanged cited files.
+SEEN_OTHER=""
+# Lines of base<TAB>path<TAB>file:line: a related file whose diff the finding at file:line
+# showed in full, so later findings with the same base refer to it instead (#3866).
+SHOWN_FILES=""
 while IFS= read -r item; do
   [ -z "${item}" ] && continue
   file=$(echo "${item}" | jq -r '.file')
@@ -242,6 +289,11 @@ while IFS= read -r item; do
   last_change=""
   other_files=""
   related_diff=""
+  related_truncated=""
+  not_shown=""
+  # Whether the evidence shows everything that changed (#3866); empty when there is none.
+  complete=""
+  not_shown_list="[]"
   # Test files come first in related_diff for a Test Coverage finding, added files otherwise.
   tests_first=false
   case "$(echo "${item}" | jq -r '.reviewer')" in "Test Coverage" | review-test-coverage) tests_first=true ;; esac
@@ -274,12 +326,21 @@ while IFS= read -r item; do
         prior=$(awk -F '\t' -v b="${base}" -v t="${tests_first}" '$1 == b && $2 == t { print; exit }' <<< "${SEEN_OTHER}")
         if [ -n "${prior}" ]; then
           related_diff="(same as the finding at $(cut -f3 <<< "${prior}") above, with its other_files)"
+          related_truncated=$(cut -f4 <<< "${prior}")
+          complete=$(cut -f5 <<< "${prior}")
+          not_shown_list=$(cut -f6 <<< "${prior}")
         else
-          collect_other_files "${base}" "${file}" "${tests_first}"
+          collect_other_files "${base}" "${file}" "${tests_first}" "${file}:${line}"
+          not_shown_list=$(not_shown_json)
+          complete=true
+          if [ "${related_truncated}" = true ] || [ -n "${not_shown}" ]; then complete=false; fi
           if [ -n "${related_diff}" ]; then
-            SEEN_OTHER="${SEEN_OTHER}${base}"$'\t'"${tests_first}"$'\t'"${file}:${line}"$'\n'
+            SEEN_OTHER="${SEEN_OTHER}${base}"$'\t'"${tests_first}"$'\t'"${file}:${line}"$'\t'"${related_truncated}"$'\t'"${complete}"$'\t'"${not_shown_list}"$'\n'
           fi
         fi
+      elif [ "${other_changed}" = true ]; then
+        # Past MAX_FINDINGS, or no scratch dir: no evidence of the other files.
+        complete=false
       fi
     elif [ "$?" -eq 1 ]; then
       changed=true
@@ -292,6 +353,9 @@ while IFS= read -r item; do
           # Same base and file as an earlier finding: point at its evidence, outside the budget.
           diff="(same as the finding at ${file}:$(cut -f3 <<< "${prior}") above, with its other_files and related_diff)"
           truncated=$(cut -f4 <<< "${prior}")
+          related_truncated=$(cut -f5 <<< "${prior}")
+          complete=$(cut -f6 <<< "${prior}")
+          not_shown_list=$(cut -f7 <<< "${prior}")
         else
           # The cited file's own diff first, up to its cap or what is left of the budget.
           git diff "${base}" "${CUR_HEAD}" -- ":(literal)${file}" > "${EVID_DIR}/diff" 2>/dev/null || : > "${EVID_DIR}/diff"
@@ -300,9 +364,15 @@ while IFS= read -r item; do
           truncated="${CAP_CUT}"
           BUDGET=$((BUDGET - CAP_BYTES))
           # The PR's other changed files, so a fix that moved code elsewhere is visible.
-          collect_other_files "${base}" "${file}" "${tests_first}"
-          SEEN="${SEEN}${key}${line}"$'\t'"${truncated}"$'\n'
+          collect_other_files "${base}" "${file}" "${tests_first}" "${file}:${line}"
+          not_shown_list=$(not_shown_json)
+          complete=true
+          if [ "${truncated}" = true ] || [ "${related_truncated}" = true ] || [ -n "${not_shown}" ]; then complete=false; fi
+          SEEN="${SEEN}${key}${line}"$'\t'"${truncated}"$'\t'"${related_truncated}"$'\t'"${complete}"$'\t'"${not_shown_list}"$'\n'
         fi
+      else
+        # Past MAX_FINDINGS, or no scratch dir: other files' changes aren't shown.
+        complete=false
       fi
       if [ "${N}" -lt "${MAX_FINDINGS}" ] && [ -z "${EVID_DIR}" ]; then
         # No scratch dir: keep the cited file's diff, capped without a temp file.
@@ -326,9 +396,11 @@ while IFS= read -r item; do
     fi
   fi
   if [ "${changed}" != false ] || [ "${other_changed}" = true ]; then NEEDS=true; fi
+  [[ "${not_shown_list}" == "["* ]] || not_shown_list="[]"
   OUT=$(jq -cn --argjson out "${OUT}" --argjson item "${item}" --argjson changed "${changed}" --arg diff "${diff}" \
     --arg since "${base}" --arg excerpt "${excerpt}" --arg trunc "${truncated}" --arg last "${last_change}" \
     --arg others "${other_files}" --arg related "${related_diff}" --arg otherchanged "${other_changed}" \
+    --arg reltrunc "${related_truncated}" --arg complete "${complete}" --argjson notshown "${not_shown_list}" \
     '$out + [$item + {file_changed: $changed}
              + (if $otherchanged != "" then {other_files_changed: ($otherchanged == "true")} else {} end)
              + (if $since != "" then {since_commit: $since} else {} end)
@@ -337,6 +409,9 @@ while IFS= read -r item; do
              + (if $last != "" then {last_change: $last} else {} end)
              + (if $others != "" then {other_files: $others} else {} end)
              + (if $related != "" then {related_diff: $related} else {} end)
+             + (if $reltrunc != "" then {related_diff_truncated: ($reltrunc == "true")} else {} end)
+             + (if ($notshown | length) > 0 then {files_not_shown: $notshown} else {} end)
+             + (if $complete != "" then {evidence_complete: ($complete == "true")} else {} end)
              + (if $excerpt != "" then {head_excerpt: $excerpt} else {} end)]')
   N=$((N + 1))
 done < <(echo "${ITEMS}" | jq -c '.[]')
