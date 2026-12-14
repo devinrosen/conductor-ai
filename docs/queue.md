@@ -31,7 +31,8 @@ notification is `queue.item_parked` (#3848).
   object (`run_id`, `step_name`, `answered_at`; `null` otherwise). For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
-  otherwise).
+  otherwise). A `merging` item whose gate was answered while another PR merges has the same
+  object, and WAITS ON says `answered at gate <step>; waiting for #298 to merge`.
   - **Finished items** (`merged` and `cancelled`) are hidden, and the last line counts them, for
     example `24 finished items hidden (use --all to show them)`. `--all` shows them.
     `conductor_queue_status` leaves them out too and returns their count in `finished_hidden`;
@@ -130,12 +131,13 @@ poll_secs = 10       # seconds between polls
    retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
 4. Gives free slots to the answered runs that wait for one, first answered first (see
    [Gates and slots](#gates-and-slots)).
-5. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
+5. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
+6. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
    unblocks its dependents.
-6. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
+7. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
    usage admission check (#3491), a worktree from the item's base branch, then the item's
    workflow through `workflow launch-detached`. An item is skipped while another one with the
-   same repo and base is `approved` or `merging` (see [Merging](#merging)). A refusal leaves the item `ready` and holds
+   same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A refusal leaves the item `ready` and holds
    starts until the window resets (15 minutes when the refusal names no reset time); the hold
    shows in `queue status`. An item readied by `queue retry --from-step` resumes its run
    instead (see below), through the same checks. A start that fails before its run exists
@@ -144,7 +146,7 @@ poll_secs = 10       # seconds between polls
    launch error) leaves it `ready` and fails it after 5 consecutive failures. Either way the
    runner moves on to the next ready item. The count is kept in memory and restarts with the
    runner.
-7. When the queue goes from something to run to nothing, fires `queue.empty`.
+8. When the queue goes from something to run to nothing, fires `queue.empty`.
 
 The item is marked `running` with its worktree before the run is launched. After a crash the
 new runner matches an item that has no recorded run to the run started in its worktree, so
@@ -168,17 +170,41 @@ ready item. Once a person approves or rejects the gate the run needs a slot agai
   looks old right after the machine wakes from sleep. Runs that went on this way can leave more
   than `max_concurrent` items running when a runner starts again.
 - **A usage admission hold doesn't apply:** the run was admitted when it started.
-- **It covers the item's own run and its child runs.** A gate in a run started outside the queue,
-  or in an item's merge, continues as soon as it is answered. So does a gate conductor decides
-  itself, such as `pr_checks`.
+- **It covers the item's own run and its child runs.** A gate in a run started outside the queue
+  continues as soon as it is answered. So does a gate conductor decides itself, such as
+  `pr_checks`. A merge run needs no slot, but waits for other merges (see
+  [A merge that waits at a gate](#a-merge-that-waits-at-a-gate)).
 
 A start takes its slot only once its worktree exists. If an answered run took the slot during
 the setup, the item goes back to waiting as `ready` (its worktree is reused), and that doesn't
 count as a failed start.
 
-Nothing stores the wait: the item stays `gated`, and `queue status` derives it from the run. A run
-whose engine dies during the wait (a reboot, say) resumes like any other run that died at a
-gate: an approved gate is skipped, and a rejected one is asked again.
+Nothing stores the wait: the item stays `gated`, and `queue status` derives it from the run.
+
+## After a restart
+
+A run whose engine died, in a reboot or a crash, is resumed by the queue runner when it belongs to
+an item (#3855). Start the runner again after a reboot (`conductor queue run`): nothing else
+resumes a run that died at a gate. The runner takes a run over when no engine holds its lease or a
+child run's. Right after the machine wakes from sleep it waits a little, because every lease looks
+old then.
+
+- **A run that waited at a gate asks again,** at a new gate with its whole timeout (72 hours for
+  `verify-and-merge`). The old gate is closed: it isn't listed any more, and an answer to it is
+  refused. The item stays `gated` (or `merging`) and takes no slot meanwhile.
+- **A gate whose time ran out while no engine was running isn't asked again.** The run is cancelled
+  and the item parked.
+- **An answer given while the engine was dead counts.** After an approval the resumed run skips the
+  gate. It first waits for a free slot, or for a merge for its turn, like any answered run. A
+  rejection is asked again, for a merge too.
+- **A run that died at a step** continues there, at most `[general] auto_resume_limit` times. After
+  that its item is parked. Restarts while a run waits for a person don't count.
+- **A resume that doesn't start** is tried again after a minute, and parks the item after 5 tries.
+- **Not taken over:** a run that failed, stopped or was cancelled, one that waits for a usage-limit
+  reset (its waiter resumes it), one that `queue retry --from-step` is resuming, and any run that
+  isn't a queue item's.
+
+There is no new admission check: the run was admitted when it started.
 
 ## Merging
 
@@ -186,18 +212,18 @@ An `approved` item is merged by `verify-and-merge` ([docs](workflow/verify-and-m
 nobody merges PRs by hand and the dependents that waited on the merge get going.
 
 - **One at a time.** The runner starts the first `approved` item in queue order only when no
-  item is `merging`, so each merge sees the base the previous one left. The lane is outside
-  `max_concurrent`: a merge neither counts toward it nor waits for a free slot. A merge run
-  waiting at a gate (a criterion that needs a person, or an `iterate-pr` pushback or review stop
-  after a base merge) keeps the lane, so later merges wait for the answer. The item stays
-  `merging`, and `queue status` shows that it waits for a person.
+  other merge is running, so each merge sees the base the previous one left. The lane is outside
+  `max_concurrent`: a merge neither counts toward it nor waits for a free slot. A merge that
+  waits for a person lets others pass: see
+  [A merge that waits at a gate](#a-merge-that-waits-at-a-gate).
 - **Ready items for the same base wait.** A `ready` item doesn't start while another item with
   the same repo and base is `approved` or `merging`, wherever the two are in the queue: its
   worktree would be cut from a base that lacks that PR (#3806). It stays `ready`, and
   `queue status` names the merge it waits for. Items for another repo or base still start. The
   hold ends when the merge finishes or fails (or needs a sign-off), and returns when a retry or
-  `queue approve` makes the item `approved` again. A merge run waiting at a gate, or for
-  a usage-limit resume, is still `merging` and keeps holding. A `queue retry --from-step` resume
+  `queue approve` makes the item `approved` again. It also ends while the merge waits for a
+  person at a gate, and returns with the answer. A merge waiting for a usage-limit resume keeps
+  holding. A `queue retry --from-step` resume
   waits like any start. Items already running are left alone.
 - **Admission.** The merge launch goes through the same usage admission check as a start (the
   workflow runs agents). A refusal holds launches until the window resets, and the item stays
@@ -223,6 +249,25 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
 The refusal is the failed step's `result_text` (the `Script ... exited with code N` line
 dropped), not the run's generic "Step failed" error. An approved item with no worktree
 fails too.
+
+### A merge that waits at a gate
+
+A merge run stops at a gate when a criterion needs a person, or when `iterate-pr` stops at a
+pushback or its review limit after a base merge. That can take days, so the other work goes on
+(#3855):
+
+- **Other approved items merge, and `ready` items for the same base start.** The waiting item stays
+  `merging`, and `queue status` shows its gate.
+- **The answer is recorded at once, and the merge waits for its turn.** If another merge is
+  running, the reply to the answer says so (`waiting_for_merge` in the API), and the run continues
+  when that merge ends. The merge answered first goes first, and answered merges go before new
+  ones. This doesn't need a live runner.
+- **Then it brings in the moved base** and merges:
+  [When the base moved while the gate waited](workflow/verify-and-merge.md#when-the-base-moved-while-the-gate-waited).
+
+A merge keeps the lane at its gate, as before, when its `verify-and-merge` has no `sync-base` step
+(template older than 1.9.0, also a run that started before the upgrade): it would merge on a base it
+never saw. So does one at a gate that conductor decides itself, such as `pr_approval`.
 
 **Dependents start from the updated base.** `merged` is what the readiness rule waits for, and
 a worktree is created by fetching `origin` and fast-forwarding the base branch before it is cut,

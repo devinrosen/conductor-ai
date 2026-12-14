@@ -669,7 +669,7 @@
         "description": "A recorded gate answer.",
         "properties": {
           "message": {
-            "description": "Says that the run waits. Only there when `waiting_for_slot` is true.",
+            "description": "Says that the run waits. Only there when `waiting_for_slot` or `waiting_for_merge` is\ntrue.",
             "type": [
               "string",
               "null"
@@ -683,6 +683,10 @@
             "description": "The gate's step.",
             "type": "string"
           },
+          "waiting_for_merge": {
+            "description": "True when the run merges a queue item's PR and lets another merge finish before it goes\non.",
+            "type": "boolean"
+          },
           "waiting_for_slot": {
             "description": "True when the run belongs to a queue item and waits for a free slot before it goes on.",
             "type": "boolean"
@@ -691,7 +695,8 @@
         "required": [
           "status",
           "step_id",
-          "waiting_for_slot"
+          "waiting_for_slot",
+          "waiting_for_merge"
         ],
         "type": "object"
       },
@@ -1181,7 +1186,7 @@
               },
               {
                 "$ref": "#/components/schemas/QueueStatusMerge",
-                "description": "The merge a `ready` item is held by."
+                "description": "The merge a `ready` item is held by, or the one that a `merging` item whose gate was\nanswered lets go first."
               }
             ]
           },
@@ -1248,7 +1253,7 @@
         "type": "object"
       },
       "QueueStatusMerge": {
-        "description": "The merge a `ready` item is held by.",
+        "description": "The merge an item waits for.",
         "properties": {
           "base_branch": {
             "type": "string"
@@ -3217,7 +3222,7 @@
                 }
               }
             },
-            "description": "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues"
+            "description": "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first"
           },
           "400": {
             "content": {
@@ -3395,7 +3400,7 @@
                 }
               }
             },
-            "description": "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection"
+            "description": "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first"
           },
           "400": {
             "content": {

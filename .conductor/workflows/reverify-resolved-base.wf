@@ -1,0 +1,29 @@
+workflow reverify-resolved-base {
+  meta {
+    description = "verify-and-merge: verify the acceptance criteria again after a base merge with hand-made changes"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // merge-gate.sh's: the criteria a person was shown. Another one that needs a person refuses.
+    shown_criteria required
+    pr_number     required
+    head_sha      required
+    base_branch   required
+    linked_issues default = ""
+  }
+
+  call verify-acceptance {
+    output  = "verify-acceptance"
+    as      = "developer"
+    retries = 1
+  }
+
+  script post-resolved-verification {
+    run = ".conductor/scripts/post-verification.sh"
+    as  = "reviewer"
+    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" SHOWN_CRITERIA = "{{shown_criteria}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+  }
+}

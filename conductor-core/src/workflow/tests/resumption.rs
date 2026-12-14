@@ -1795,6 +1795,31 @@ mod stale_rows {
             .count()
     }
 
+    /// The gate a dead engine waited at must not be shown or answered once the run resumed
+    /// (#3855).
+    #[test]
+    fn a_resume_closes_the_gate_the_dead_engine_waited_at() {
+        let f = fixture();
+        let (conn, run_id) = run_first(&f);
+        conn.execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+             position, started_at, iteration, gate_type) \
+             VALUES ('old-gate', ?1, 'ask', 'gate', 'waiting', 9, '2026-01-01T00:00:00Z', 0, \
+             'human_review')",
+            [&run_id],
+        )
+        .unwrap();
+        resume(&f, &run_id, None, false);
+
+        assert!(crate::workflow::find_waiting_gate(&conn, &run_id)
+            .unwrap()
+            .is_none());
+        let rows = rows(&conn, &run_id);
+        let gate = rows.iter().find(|s| s.id == "old-gate").unwrap();
+        assert_eq!(gate.status, WorkflowStepStatus::Skipped);
+        assert!(gate.step_error.as_deref().unwrap().contains("superseded"));
+    }
+
     #[test]
     fn start_path_fills_a_defaulted_input_and_stores_it() {
         let f = fixture();

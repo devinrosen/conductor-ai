@@ -16,7 +16,8 @@
 //! "waiting" instead ([`parking::park_kind`], #3848).
 //!
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
-//! waits at a gate gives its slot up, and once a person answers it waits for a free one.
+//! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
+//! does the same with the merge lane ([`lane`], #3855).
 //!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
@@ -40,6 +41,7 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::workflow::WaitGateSummary;
 
+pub(crate) mod lane;
 pub mod parking;
 pub mod readiness;
 pub mod retry;
@@ -54,7 +56,7 @@ mod tests;
 
 pub use parking::{park_kind, ParkKind};
 pub use readiness::{
-    evaluate, merge_ahead, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
+    evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
 };
 pub use retry::{
@@ -337,13 +339,19 @@ pub fn list_items(conn: &Connection) -> Result<Vec<QueueItem>> {
 
 /// One queue item by its id.
 pub fn get_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
-    conn.query_row(
-        &format!("{ITEM_SELECT} WHERE q.id = :id"),
-        named_params! { ":id": item_id },
-        row_to_item,
-    )
-    .optional()?
-    .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {item_id} not found")))
+    find_item(conn, item_id)?
+        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {item_id} not found")))
+}
+
+/// [`get_item`], with `None` for an unknown id.
+fn find_item(conn: &Connection, item_id: &str) -> Result<Option<QueueItem>> {
+    Ok(conn
+        .query_row(
+            &format!("{ITEM_SELECT} WHERE q.id = :id"),
+            named_params! { ":id": item_id },
+            row_to_item,
+        )
+        .optional()?)
 }
 
 /// A ticket that `add_items` did not queue, and why.
@@ -1046,7 +1054,8 @@ pub struct QueueStatusItem {
     pub waiting_on: Vec<QueueStatusBlocker>,
     /// The gate where the item's run waits for a person.
     pub waiting_gate: Option<QueueStatusGate>,
-    /// The merge a `ready` item is held by.
+    /// The merge a `ready` item is held by, or the one that a `merging` item whose gate was
+    /// answered lets go first.
     pub waiting_for_merge: Option<QueueStatusMerge>,
     /// The answered gate of a `gated` item whose run waits for a free slot.
     pub waiting_for_slot: Option<QueueStatusSlot>,
@@ -1082,7 +1091,7 @@ pub struct QueueStatusGate {
     pub waiting_since: Option<String>,
 }
 
-/// The merge a `ready` item is held by.
+/// The merge an item waits for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusMerge {
@@ -1240,6 +1249,7 @@ impl From<&WaitingForMerge> for QueueStatusMerge {
             base_branch,
             state,
             pr_number,
+            answered_step: _,
         } = m.clone();
         QueueStatusMerge {
             repo: repo_slug,

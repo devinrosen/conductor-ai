@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::parking::{self, park_kind, ParkKind};
 use super::{
-    get_item, resolve_item, row_to_item, ParkedFrom, QueueItem, QueueState, CLEAR_PARK_SQL,
-    ITEM_SELECT,
+    find_item, get_item, resolve_item, row_to_item, ParkedFrom, QueueItem, QueueState,
+    CLEAR_PARK_SQL, ITEM_SELECT,
 };
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -369,19 +369,12 @@ pub fn retry_item_by_id(
     item_id: &str,
     request: &RetryRequest,
 ) -> Result<RetryOutcome> {
-    let item = conn
-        .query_row(
-            &format!("{ITEM_SELECT} WHERE q.id = :id"),
-            named_params! { ":id": item_id },
-            row_to_item,
+    let item = find_item(conn, item_id)?.ok_or_else(|| {
+        refusal(
+            RetryRefusalReason::NotFound,
+            format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
-        .optional()?
-        .ok_or_else(|| {
-            refusal(
-                RetryRefusalReason::NotFound,
-                format!("queue item {item_id} not found; it may have been removed from the queue"),
-            )
-        })?;
+    })?;
     retry_loaded(conn, &item, request)
 }
 

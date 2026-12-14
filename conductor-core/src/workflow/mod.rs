@@ -139,7 +139,7 @@ pub use manager::steps::{
     insert_step, insert_step_running, mark_step_pending, mark_step_running, mark_step_terminal,
     predecessor_completed, reject_gate, set_step_gate_info, set_step_gate_options,
     set_step_output_file, set_step_parallel_group, set_step_subprocess_pid,
-    update_step_child_run_id, update_step_status, update_step_status_full,
+    supersede_waiting_gates, update_step_child_run_id, update_step_status, update_step_status_full,
 };
 pub use manager::wait::{
     classify_run, format_wait_progress, format_wait_summary, gates_to_report, open_gates,

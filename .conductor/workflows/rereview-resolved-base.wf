@@ -1,0 +1,15 @@
+workflow rereview-resolved-base {
+  meta {
+    description = "verify-and-merge: review the whole PR again after a base merge with hand-made changes"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  // "full": the commits since the last review include everything the base brought in.
+  call workflow review-pr {
+    inputs {
+      scope = "full"
+    }
+  }
+}

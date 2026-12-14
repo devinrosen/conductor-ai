@@ -6,6 +6,9 @@
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
 # changed exits 1 without posting, so nothing the agent altered can be merged.
+# SHOWN_CRITERIA: set only for the second check, after a conflicting base merge: merge-gate.sh's
+# shown_criteria. A criterion that needs a person and isn't in it (every one, when nobody was
+# asked) stops the run after the report is posted, so it is never merged unasked (#3855).
 # TRUSTED_REVIEW_BOTS: bot logins whose earlier report counts as already posted.
 #
 # Verdicts: pass (verified), fail, and incomplete (#3659): not verified, no criterion `fail`,
@@ -15,7 +18,7 @@
 #
 # A criterion's status is read through lib-criteria.sh. The report marks the criteria that need
 # a person before the merge and those that can only be checked after it (#3778); neither stops
-# the run here. merge-gate.sh opens the gate for the first kind.
+# the first check. merge-gate.sh opens the gate for the first kind.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -41,6 +44,11 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 # dry_run is an engine built-in, always set.
 DRY_RUN="${DRY_RUN:-}"
+# Fails closed: a merge-gate.sh that doesn't emit it leaves the placeholder here.
+if [ -n "${SHOWN_CRITERIA+set}" ]; then
+  echo "${SHOWN_CRITERIA}" | jq -e 'type == "array"' >/dev/null 2>&1 \
+    || fail "could not read the criteria shown at human_review; nothing was merged"
+fi
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object")' >/dev/null 2>&1 \
   || fail "verification report unreadable (verify-acceptance gave no verified/criteria)"
@@ -124,6 +132,17 @@ if [ "${VERDICT}" = "incomplete" ]; then
 fi
 if [ "${VERIFIED}" != "true" ]; then
   refuse "verification failed: $(echo "${PRIOR_OUTPUT}" | jq -r '.summary // "see the report"'); PR #${PR_NUMBER} left open"
+fi
+
+if [ -n "${SHOWN_CRITERIA+set}" ]; then
+  UNASKED=$(echo "${PRIOR_OUTPUT}" | jq -r --argjson shown "${SHOWN_CRITERIA}" "${CRITERIA_JQ_DEFS}"'
+    ($shown | map(crit_key)) as $seen
+    | [ .criteria[] | select(crit_status == "needs_person")
+        | (.criterion | crit_key) as $k | select(any($seen[]; . == $k) | not) ]
+    | length') || fail "could not compare the criteria with those shown at human_review"
+  # The report on the PR names them. A new run verifies the merged head and asks.
+  [ "${UNASKED}" = "0" ] \
+    || refuse "${UNASKED} of the criteria that need a person after the base merge had not been shown at human_review; run verify-and-merge again to be asked; PR #${PR_NUMBER} left open"
 fi
 
 jq -n --arg n "${PR_NUMBER}" '{markers: ["verified"], context: "Verification report posted on PR #\($n)."}' \

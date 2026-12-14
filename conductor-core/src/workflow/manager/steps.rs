@@ -384,6 +384,26 @@ pub fn reject_gate(
     Ok(())
 }
 
+/// `step_error` on a gate row that a resume or a takeover replaced.
+pub const SUPERSEDED_GATE_MSG: &str = "superseded: the run resumed and asks again";
+
+/// Mark the gates `workflow_run_id` still waits at as `skipped`. The engine that waited is gone
+/// and a resumed one opens its own gate row, so an answer to the old one would be lost (#3855).
+pub fn supersede_waiting_gates(conn: &Connection, workflow_run_id: &str) -> Result<usize> {
+    Ok(conn.execute(
+        &format!(
+            "UPDATE workflow_run_steps SET status = 'skipped', step_error = :msg, ended_at = :now \
+             WHERE workflow_run_id = :run AND status = 'waiting' AND {}",
+            crate::workflow::helpers::gate_step_sql("workflow_run_steps")
+        ),
+        named_params![
+            ":msg": SUPERSEDED_GATE_MSG,
+            ":now": Utc::now().to_rfc3339(),
+            ":run": workflow_run_id,
+        ],
+    )?)
+}
+
 pub fn predecessor_completed(
     conn: &Connection,
     workflow_run_id: &str,

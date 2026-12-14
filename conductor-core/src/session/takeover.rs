@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::hook::{PLACEHOLDER_PROMPT, RUNTIME_INTERACTIVE};
@@ -24,6 +24,7 @@ use crate::agent::status::AgentRunStatus;
 use crate::agent::types::EVENT_KIND_SYSTEM;
 use crate::agent::{AgentManager, AgentRun};
 use crate::config::Config;
+use crate::db::immediate;
 use crate::error::{ConductorError, Result};
 use crate::new_id;
 use crate::repo::RepoManager;
@@ -361,7 +362,7 @@ fn record_takeover(
     pane_id: &str,
     pid: Option<u32>,
 ) -> Result<String> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
     let now = chrono::Utc::now().to_rfc3339();
 
     let existing: Option<String> = interactive_runs_for_session(&tx, session_id)?

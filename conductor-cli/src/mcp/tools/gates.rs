@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use crate::mcp::helpers::{get_arg, tool_err, tool_ok};
 
-/// The reply to a recorded answer, saying so when the run waits for a queue slot (#3801).
+/// The reply to a recorded answer, saying so when the run waits for a queue slot (#3801) or
+/// another merge (#3855).
 fn answered(verb: &str, run_id: &str, after: AfterAnswer) -> CallToolResult {
     let reply = format!("Gate {verb} for run {run_id}.");
     tool_ok(match after.message() {

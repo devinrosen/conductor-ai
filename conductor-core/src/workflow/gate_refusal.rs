@@ -141,7 +141,7 @@ pub(crate) struct AnswerTarget {
     is_gate: bool,
     is_open: bool,
     status: String,
-    answered_by: Option<String>,
+    pub answered_by: Option<String>,
     approved_at: Option<String>,
     ended_at: Option<String>,
 }
@@ -193,6 +193,11 @@ impl AnswerTarget {
             "it is not a gate".to_string()
         } else if self.status == "timed_out" {
             "it timed out".to_string()
+        } else if self.status == "skipped" {
+            // The gate's engine is gone, so nobody would read the answer (#3855).
+            "the run was resumed after its engine died, so this gate is closed; it asks again at \
+             a new gate, and that one takes the answer"
+                .to_string()
         } else {
             format!("its status is {}", self.status)
         };

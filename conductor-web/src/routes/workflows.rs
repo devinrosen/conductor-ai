@@ -162,7 +162,11 @@ pub struct GateAnswerResponse {
     step_id: String,
     /// True when the run belongs to a queue item and waits for a free slot before it goes on.
     waiting_for_slot: bool,
-    /// Says that the run waits. Only there when `waiting_for_slot` is true.
+    /// True when the run merges a queue item's PR and lets another merge finish before it goes
+    /// on.
+    waiting_for_merge: bool,
+    /// Says that the run waits. Only there when `waiting_for_slot` or `waiting_for_merge` is
+    /// true.
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'static str>,
 }
@@ -173,6 +177,7 @@ impl GateAnswerResponse {
             status,
             step_id: gate.step_id,
             waiting_for_slot: gate.after == AfterAnswer::WaitsForSlot,
+            waiting_for_merge: gate.after == AfterAnswer::WaitsForMerge,
             message: gate.after.message(),
         }
     }
@@ -916,7 +921,7 @@ pub async fn resume_workflow_endpoint(
     ),
     request_body(content = GateActionRequest, description = "Gate approval details"),
     responses(
-        (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues", body = GateAnswerResponse),
+        (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
         (status = 400, description = "Not called from localhost (JSON), or the body is not valid JSON (plain text)",
             content((ErrorResponse = "application/json"), (String = "text/plain"))),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
@@ -982,7 +987,7 @@ pub async fn approve_gate(
         description = "The gate to reject, and optional feedback",
     ),
     responses(
-        (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection", body = GateAnswerResponse),
+        (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection. `waiting_for_merge` is true instead when it merges the item's PR and another merge finishes first", body = GateAnswerResponse),
         (status = 400, description = "Not called from localhost", body = ErrorResponse),
         (status = 404, description = "The run does not exist", body = ErrorResponse),
         (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
