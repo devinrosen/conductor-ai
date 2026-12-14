@@ -286,7 +286,7 @@ case_begin "an incomplete review, an unknown commit or an unknown PR: approving 
 run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" true)" PR_NUMBER=7
 assert_marker stop_for_review
 assert_jq '.review_stop_incomplete == "true"'
-assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("the review is incomplete")'
+assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("the review is incomplete") and contains("In the queue the item then fails.")'
 run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "" false)" PR_NUMBER=7
 assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("reviewed commit is not known")'
 for pr in "" '{{pr_number}}'; do

@@ -192,7 +192,7 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
                + "New commits need a review as usual, and a change to the review pipeline still needs its sign-off."
              else
                "**Approve** only stops iterating: the PR will not merge on it, because \($why_not). "
-               + "In the queue the item is then parked."
+               + "In the queue the item then fails."
              end),
             "",
             "**Reject** to run another round: feedback, if you give it, goes to the developer as guidance.",
