@@ -53,7 +53,7 @@
 # PR, the commit or a complete review is missing, approving can't accept anything, and the
 # prompt says so.
 # The matching helpers (trim, near, names, ...) live in lib-findings.sh, shared with
-# triage-coverage.sh (#3737).
+# triage-coverage.sh (#3737), and so does the record, shared with pushback-disputed.sh (#3865).
 set -uo pipefail
 
 # shellcheck source=lib-path.sh
@@ -64,11 +64,9 @@ source "$(lib_path lib-findings.sh)"
 
 DEFAULT_MAX_REVIEW_ROUNDS=3
 
-NO_STOP='{"review_stop_pr": "", "review_stop_head": "", "review_stop_review_id": "", "review_stop_incomplete": "", "review_stop_findings": []}'
-
 emit() { # MARKER_JSON CONTEXT REASON ROUNDS PROMPT [BLOCKING REPEATED MAX_ROUNDS SHOWN_JSON]
   local shown="${9:-}"
-  [ -n "${shown}" ] || shown="${NO_STOP}"
+  [ -n "${shown}" ] || shown="${NO_REVIEW_RECORD}"
   jq -cn --argjson markers "$1" --arg context "$2" --arg reason "$3" --arg rounds "$4" --arg prompt "$5" \
     --arg blocking "${6:-}" --arg repeated "${7:-}" --arg max_rounds "${8:-}" --argjson shown "${shown}" \
     '{markers: $markers, context: $context, review_stop_reason: $reason, review_rounds: $rounds,
@@ -102,15 +100,13 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
   def join_rounds: map(tostring) | join(", ");
   def did: . as $o | {pushback: "pushed back on", clarify: "asked to clarify", address: "addressed"} | .[$o | tostring] // $o;
 
-  [ to_entries[] | .value as $v | select($v | type == "object") | {idx: .key, step: ($v.step // ""), o: ($v | parsed)} ]
-  as $entries
+  run_entries as $entries
   | [ $entries[] | select(.step == "review-aggregator") ] as $aggs
   | if ($aggs | length) == 0 then {rounds: 0, blocking: [], repeats: [], review: {}} else
     ($aggs | length) as $cur
     | ($aggs | last) as $latest
     | def round_of($i): [ $aggs[] | select(.idx < $i) ] | length;
-      def blocking_of($a): [ $a.o | posted_blocking | objects
-                             | . + {file: ((.file // "") | trim), line: lineno, names: names} ];
+      def blocking_of($a): [ $a.o | open_blocking[] | . + {names: names} ];
     [ range(0; $cur - 1) as $k | blocking_of($aggs[$k])[] | . + {round: ($k + 1)} ] as $earlier_findings
     | [ $entries[] | select(.step == "triage-reviews" and .idx < $latest.idx)
         | round_of(.idx) as $r | select($r >= 1)
@@ -124,9 +120,7 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
            | map(.names[]) ) as $also
         | . + {names: ((([ (.reviewer // empty) | strings | trim ]) + $also) | unique)} ] as $triaged
     | (blocking_of($latest) | to_entries | map(.value + {nth: .key})) as $blocking
-    # The review behind the latest aggregator: itself when reused, else the one submitted after it.
-    | (if ($latest.o | has("review_id")) then $latest.o
-       else ([ $entries[] | select(.step == "submit-review" and .idx > $latest.idx) ] | last // {} | .o // {}) end) as $review
+    | ($entries | latest_review) as $review
     | [ $blocking[] | . as $f
         | (((.carried_from // "") | tostring) != "") as $carried
         | def matches($e): ($e.file == $f.file)
@@ -139,26 +133,17 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
     | {rounds: $cur, blocking: $blocking, repeats: $repeats, review: $review}
     end
   | . as $r
-  | (($r.review.reviewed_sha // "") | tostring | ascii_downcase
-     | if test("^[0-9a-f]{40}$") then . else "" end) as $head
-  | (if ($r.review.incomplete | type) == "boolean" then ($r.review.incomplete | tostring) else "" end) as $incomplete
+  | review_record($pr; $r.review; $r.blocking) as $shown
   | [ $r.repeats[].nth ] as $repeated_nths
   | [ $r.blocking[] | select(.nth as $n | $repeated_nths | index($n) == null) ] as $others
   # Why an approval cannot accept the findings; "" when it can.
-  | (if $incomplete == "true" then "the review is incomplete (a reviewer that should have run did not)"
-     elif $incomplete == "" then "the run does not say whether the review was complete"
-     elif $head == "" then "the reviewed commit is not known"
-     elif $pr == "" then "the PR number is not known"
-     else "" end) as $why_not
+  | ($shown | why_not_accepted) as $why_not
   | ($r.repeats | length > 0) as $repeat
   | ($r.rounds >= $max and ($r.blocking | length) > 0) as $cap
   | (if $repeat and $cap then "repeat+cap" elif $repeat then "repeat" elif $cap then "cap" else "" end) as $reason
   | {rounds: $r.rounds, reason: $reason,
      repeated: ($r.repeats | length), blocking: ($r.blocking | length),
-     shown: {review_stop_pr: $pr, review_stop_head: $head,
-             review_stop_review_id: (($r.review.review_id // "") | tostring),
-             review_stop_incomplete: $incomplete,
-             review_stop_findings: [ $r.blocking[] | finding_key ]},
+     shown: $shown,
      prompt: (if $reason == "" then "" else
        ([ "### Review stopped at round \($r.rounds): "
           + ([ (if $repeat then "a blocking finding came back after triage" else empty end),
@@ -176,20 +161,14 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
            else [] end)
         + (if $cap then
              [ "**Open blocking findings** (round \($r.rounds) of \($max)):", "" ]
-             + [ $r.blocking[]
-                 | "- **\(.reviewer // "?")** \(where) (\(.severity // "warning")): \(.message // .title // "" | short)" ]
+             + [ $r.blocking[] | finding_bullet ]
              + [ "" ]
            elif ($others | length) > 0 then
              [ "**Other open blocking findings:**", "" ]
-             + [ $others[]
-                 | "- **\(.reviewer // "?")** \(where) (\(.severity // "warning")): \(.message // .title // "" | short)" ]
+             + [ $others[] | finding_bullet ]
              + [ "" ]
            else [] end)
-        + [ (if $why_not == "" then
-               "**Approve** to accept these findings at commit `\($head[0:7])` and stop iterating. Your answer and note are "
-               + "posted on the PR, not sent to the developer. In the queue the PR then goes on to `verify-and-merge`, which "
-               + "still checks CI and the acceptance criteria; outside the queue, run `verify-and-merge` yourself. "
-               + "New commits need a review as usual, and a change to the review pipeline still needs its sign-off."
+        + [ (if $why_not == "" then ($shown | approve_accepts)
              else
                "**Approve** only stops iterating: the PR will not merge on it, because \($why_not). "
                + "In the queue the item then fails."
