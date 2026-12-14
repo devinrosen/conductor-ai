@@ -2,7 +2,8 @@
 # needs-triage.sh — decide whether iterate-pr runs triage this cycle (#3308).
 #
 # The workflow DSL has no `or`, so this combines the two triggers: the latest
-# review-aggregator has blocking findings, or the latest fetch-change-requests
+# review-aggregator has blocking findings (the has_blocking_findings marker, or any in
+# posted_blocking, lib-findings.sh: what the review stop shows), or the latest fetch-change-requests
 # found change request candidates. Emits the needs_triage marker when either holds.
 #
 # Review stop (#3721, #3724): when this cycle's review-stop step stopped at the human_approval
@@ -23,6 +24,12 @@
 #                   placeholder the engine left literal counts as empty.
 set -uo pipefail
 
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
+
 PRIOR_CONTEXTS="${PRIOR_CONTEXTS:-}"
 if ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "${PRIOR_CONTEXTS}"; then
   PRIOR_CONTEXTS="[]"
@@ -33,8 +40,7 @@ case "${GATE_FEEDBACK}" in
   '{{'*'}}') GATE_FEEDBACK="" ;;
 esac
 
-jq -c --arg feedback "${GATE_FEEDBACK}" '
-  def json_obj: strings | try fromjson catch empty | objects;
+jq -c --arg feedback "${GATE_FEEDBACK}" "${FINDINGS_JQ_DEFS}"'
   def has_marker($m): ((.markers // []) | index($m) != null);
   ([ .[] | select(.step == "review-aggregator") ] | last // {}) as $agg
   | ([ .[] | select(.step == "fetch-change-requests") ] | last // {}) as $fcr
@@ -44,7 +50,8 @@ jq -c --arg feedback "${GATE_FEEDBACK}" '
   | ([ to_entries[] | select(.value.step == "stop-gate-rejected") | .key ] | last // -1) as $rejected_at
   | ($stopped and $rejected_at > $stop_at) as $rejected
   | ($feedback | gsub("^\\s+|\\s+$"; "")) as $fb
-  | ($agg | has_marker("has_blocking_findings")) as $blocking
+  | (($agg | has_marker("has_blocking_findings"))
+     or ([ $agg | parsed | posted_blocking ] | length) > 0) as $blocking
   | ([ ($fcr.structured_output // empty) | json_obj | (.change_requests // [])[] ] | length) as $crs
   | if $stopped and ($rejected | not) then
       {markers: [], review_gate_feedback: "",

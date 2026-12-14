@@ -3478,6 +3478,126 @@ fn pipeline_pr_body_replaces_the_smokes_section_of_a_body() {
         .stderr(predicate::str::contains("--section smokes"));
 }
 
+/// The JSON `pipeline review-acceptance` prints with `args`.
+fn review_acceptance(home: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let out = conductor_cmd(home)
+        .args(["pipeline", "review-acceptance"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    serde_json::from_str(&stdout).unwrap()
+}
+
+#[test]
+fn pipeline_review_acceptance_reads_the_gate_from_the_database() {
+    use conductor_core::test_helpers::{
+        insert_test_acceptance_record, insert_test_approval_gate, insert_test_repo,
+        insert_test_review_stop, insert_test_wf_run, open_test_db_file, test_review_stop_output,
+    };
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let home = tempfile::tempdir().unwrap();
+    let conn = open_test_db_file(&home.path().join("conductor.db"));
+    insert_test_repo(&conn, "r1", "alpha", "/tmp/alpha");
+    insert_test_wf_run(&conn, "i1", "iterate-pr", "completed", None);
+    insert_test_wf_run(&conn, "vm", "verify-and-merge", "running", None);
+    conn.execute("UPDATE workflow_runs SET repo_id = 'r1'", [])
+        .unwrap();
+    let shown = test_review_stop_output(7, HEAD, "false");
+    insert_test_review_stop(&conn, "s1", "i1", 1, "2026-01-01T00:01:00Z", &shown);
+    insert_test_approval_gate(
+        &conn,
+        "s2",
+        "i1",
+        2,
+        "2026-01-01T00:02:00Z",
+        "completed",
+        Some("devin"),
+        Some("2026-01-01T00:02:30Z"),
+        Some("fine"),
+    );
+    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
+
+    let for_pr = |pr: &str, head: &str| {
+        review_acceptance(
+            home.path(),
+            &["--for-run", "vm", "--pr", pr, "--head", head],
+        )
+    };
+    let by_run = review_acceptance(home.path(), &["--gate-run", "i1"]);
+    assert_eq!(by_run["accepted"], true);
+    assert_eq!(by_run["reason"], "");
+    assert_eq!(by_run["run_id"], "i1");
+    assert_eq!(by_run["gate_step_id"], "s2");
+    assert_eq!(by_run["pr_number"], 7);
+    assert_eq!(by_run["head_sha"], HEAD);
+    assert_eq!(by_run["review_id"], "55");
+    assert_eq!(by_run["accepted_by"], "devin");
+    assert_eq!(by_run["accepted_at"], "2026-01-01T00:02:30Z");
+    assert_eq!(by_run["note"], "fine");
+    assert_eq!(by_run["findings"][0]["message"], "allocates");
+    assert_eq!(by_run["recorded"], true);
+    assert_eq!(for_pr("7", HEAD), by_run);
+
+    let other = for_pr("8", HEAD);
+    assert_eq!(other["accepted"], false);
+    assert!(other["reason"].as_str().unwrap().contains("PR #8"));
+    let unknown = review_acceptance(
+        home.path(),
+        &["--for-run", "nope", "--pr", "7", "--head", HEAD],
+    );
+    assert_eq!(unknown["accepted"], false);
+
+    // A rejection keeps its answer but has no approval time.
+    conn.execute(
+        "UPDATE workflow_run_steps SET gate_approved_at = NULL WHERE id = 's2'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(for_pr("7", HEAD)["accepted"], false);
+}
+
+#[test]
+fn pipeline_review_acceptance_never_creates_or_migrates_the_database() {
+    let home = tempfile::tempdir().unwrap();
+    let none = review_acceptance(home.path(), &["--gate-run", "i1"]);
+    assert_eq!(none["accepted"], false);
+    assert_eq!(none["reason"], "there is no conductor database");
+    assert!(!home.path().join("conductor.db").exists());
+
+    // A database newer than this binary is an error, not an answer.
+    let db = home.path().join("conductor.db");
+    let conn = conductor_core::test_helpers::open_test_db_file(&db);
+    conn.execute(
+        "UPDATE _conductor_meta SET value = '99999' WHERE key = 'schema_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    conductor_cmd(home.path())
+        .args(["pipeline", "review-acceptance", "--gate-run", "i1"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::is_empty());
+
+    // One form or the other.
+    let bad: [&[&str]; 4] = [
+        &[],
+        &["--for-run", "vm"],
+        &["--for-run", "vm", "--pr", "7"],
+        &["--gate-run", "i1", "--for-run", "vm"],
+    ];
+    for args in bad {
+        conductor_cmd(home.path())
+            .args(["pipeline", "review-acceptance"])
+            .args(args)
+            .assert()
+            .code(2);
+    }
+}
+
 /// Install a fixture pipeline base into the cache of `home`, laid out as `pipeline fetch`
 /// leaves it (the manifest and the checksum marker), so no test needs the network.
 fn install_pipeline_base_fixture(home: &std::path::Path, version: &str, files: &[(&str, &str)]) {

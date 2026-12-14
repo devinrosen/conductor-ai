@@ -86,8 +86,11 @@ workflow iterate-pr {
     // clarified or addressed: same reviewer, same file, a near line or carried_from), or
     // when this is review round max_review_rounds and blocking findings remain. The prompt
     // lists the repeated findings, or the open ones at the cap. The gate has three answers
-    // (#3724): approving, with or without a note, accepts the PR as it stands, so triage is
-    // skipped (needs-triage), nothing is pushed and the loop ends; rejecting continues
+    // (#3724): approving, with or without a note, accepts the findings the gate showed at the
+    // reviewed commit (#3853): record-review-acceptance posts that on the PR, triage is
+    // skipped (needs-triage), nothing is pushed and the loop ends, and the queue and
+    // verify-and-merge take the gate's own row in conductor's database for the missing All
+    // Clear (conductor-core's workflow::review_acceptance); rejecting continues
     // (on_reject = continue) with another round, its feedback, if any, going to triage as
     // authoritative guidance; cancelling the run stops it. Never name this step review-*: aggregate-reviews.sh
     // counts every review-* step as a reviewer. The gate is human_approval (the same resolver
@@ -98,6 +101,7 @@ workflow iterate-pr {
       env = {
         PRIOR_CONTEXTS    = "{{prior_contexts}}"
         MAX_REVIEW_ROUNDS = "{{max_review_rounds}}"
+        PR_NUMBER         = "{{pr_number}}"
       }
     }
 
@@ -114,6 +118,20 @@ workflow iterate-pr {
       if human_approval.rejected {
         script stop-gate-rejected {
           run = ".conductor/scripts/stop-gate-rejected.sh"
+        }
+      }
+
+      // Post who accepted which findings, with the note. The acceptance counts only once this
+      // step has completed, so a failed post fails the run, and a resume tries again (#3853).
+      unless human_approval.rejected {
+        script record-review-acceptance {
+          run = ".conductor/scripts/record-review-acceptance.sh"
+          as  = "reviewer"
+          env = {
+            WORKFLOW_RUN_ID     = "{{workflow_run_id}}"
+            DRY_RUN             = "{{dry_run}}"
+            TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]"
+          }
         }
       }
     }

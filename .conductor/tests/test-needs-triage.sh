@@ -83,6 +83,23 @@ run_needs "$( { fcr_entry 0; agg_entry true; stop_entry true; rejected_entry; } 
 assert_marker needs_triage
 assert_jq '.review_gate_feedback == ""'
 
+# A bot's reply can't answer a Security finding, so the review stop shows it (#3853).
+answered_entry() { # ANSWERED_BY_PERSON(true|false)
+  jq -cn --argjson p "$1" '{step: "review-aggregator", iteration: 0, context: "", markers: [],
+    structured_output: ({blocking_findings: [], answered_findings: [
+      {reviewer: "Security", file: "a", line: 1, answered_by_person: $p}]} | tojson)}'
+}
+
+case_begin "a rejected stop whose only finding is a bot-answered Security one triages"
+run_needs "$( { fcr_entry 0; answered_entry false; stop_entry true; rejected_entry; } | arr)" ""
+assert_marker needs_triage
+
+case_begin "a bot-answered Security finding alone triages; a person's answer doesn't"
+run_needs "$( { fcr_entry 0; answered_entry false; stop_entry false; } | arr)"
+assert_marker needs_triage
+run_needs "$( { fcr_entry 0; answered_entry true; stop_entry false; } | arr)"
+assert_no_markers
+
 case_begin "invalid prior contexts: no triage, exit 0"
 run_needs "not json"
 assert_exit 0

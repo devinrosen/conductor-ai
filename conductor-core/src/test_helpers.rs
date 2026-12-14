@@ -355,6 +355,132 @@ pub fn insert_test_wf_step(
     .unwrap();
 }
 
+/// [`insert_test_wf_step`] for a completed step with `markers_out` and `structured_output`.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_test_step_output(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    name: &str,
+    role: &str,
+    position: i64,
+    started: &str,
+    markers: &str,
+    output: &str,
+) {
+    insert_test_wf_step(
+        conn,
+        id,
+        run_id,
+        name,
+        role,
+        "completed",
+        position,
+        started,
+        None,
+        None,
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET markers_out = ?2, structured_output = ?3 WHERE id = ?1",
+        rusqlite::params![id, markers, output],
+    )
+    .unwrap();
+}
+
+/// The output of a `review-stop` that stopped on PR `pr` at `head`, showing one finding of
+/// review 55.
+pub fn test_review_stop_output(pr: u64, head: &str, incomplete: &str) -> String {
+    serde_json::json!({
+        "markers": ["stop_for_review"],
+        "context": "c",
+        "review_stop_pr": pr.to_string(),
+        "review_stop_head": head,
+        "review_stop_review_id": "55",
+        "review_stop_incomplete": incomplete,
+        "review_stop_findings": [{
+            "reviewer": "Performance", "file": "src/a.rs", "line": 10,
+            "severity": "warning", "message": "allocates"
+        }],
+    })
+    .to_string()
+}
+
+/// The `review-stop` script step that stopped `run_id`, with `output`.
+pub fn insert_test_review_stop(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    output: &str,
+) {
+    insert_test_step_output(
+        conn,
+        id,
+        run_id,
+        "review-stop",
+        "script",
+        position,
+        started,
+        r#"["stop_for_review"]"#,
+        output,
+    );
+}
+
+/// A `human_approval` gate row. `approved_at` is set only by an approval.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_test_approval_gate(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+    status: &str,
+    approved_by: Option<&str>,
+    approved_at: Option<&str>,
+    note: Option<&str>,
+) {
+    insert_test_wf_step(
+        conn,
+        id,
+        run_id,
+        "human_approval",
+        "gate",
+        status,
+        position,
+        started,
+        None,
+        None,
+    );
+    conn.execute(
+        "UPDATE workflow_run_steps SET gate_type = 'human_approval', gate_approved_by = ?2, \
+         gate_approved_at = ?3, gate_feedback = ?4 WHERE id = ?1",
+        rusqlite::params![id, approved_by, approved_at, note],
+    )
+    .unwrap();
+}
+
+/// The `record-review-acceptance` script step that posted the acceptance.
+pub fn insert_test_acceptance_record(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+) {
+    insert_test_step_output(
+        conn,
+        id,
+        run_id,
+        "record-review-acceptance",
+        "script",
+        position,
+        started,
+        r#"["acceptance_recorded"]"#,
+        "{}",
+    );
+}
+
 /// Queue two new tickets of `repo_id` as a live runner (this process) leaves them when no slot
 /// is free: the first item `gated` with `run_id` as its run, the second `running`. Returns
 /// both item ids.

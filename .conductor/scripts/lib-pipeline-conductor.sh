@@ -2,7 +2,8 @@
 # lib-pipeline-conductor.sh — run a `conductor pipeline …` subcommand from a pipeline script:
 # verify-config and verify-plan (lib-verify-config.sh, #3705, #3706), review-state
 # (aggregate-reviews.sh) and hook-context (hook-context.sh, #3707), commit-message
-# (squash-merge.sh) and pr-body (pr-body.sh, update-pr-smokes.sh, #3708).
+# (squash-merge.sh), pr-body (pr-body.sh, update-pr-smokes.sh, #3708) and review-acceptance
+# (check-pr-ready.sh, record-review-acceptance.sh, #3853).
 # Source it; it defines functions and runs nothing.
 #
 # pipeline_conductor ARGS...
