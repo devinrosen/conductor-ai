@@ -90,6 +90,25 @@ mod tests {
     }
 
     #[test]
+    fn run_list_documents_its_filters_and_header() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let get = &doc["paths"]["/api/workflows/runs"]["get"];
+        for name in ["top_level_only", "ticket"] {
+            let param = get["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not documented"));
+            assert_eq!(param["in"], "query", "{name}");
+            assert_ne!(param["required"], true, "{name} must be optional");
+            assert!(param["description"].is_string(), "{name}");
+        }
+        let header = &get["responses"]["200"]["headers"]["X-Conductor-Filters"];
+        assert!(header["description"].is_string(), "{get}");
+    }
+
+    #[test]
     fn agent_run_schema_has_no_plan() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let schemas = &doc["components"]["schemas"];
