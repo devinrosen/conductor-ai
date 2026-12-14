@@ -1619,6 +1619,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("post", "/api/workflows/runs/{id}/gate/reject"),
     ("get", "/api/agent/runs"),
     ("get", "/api/agent/runs/{id}"),
+    ("get", "/api/agent/runs/{id}/timeline"),
     ("get", "/api/agent/runs/{id}/feedback"),
     (
         "post",
@@ -1754,6 +1755,7 @@ async fn documented_errors_match_the_server() {
     const WORKTREES: &str = "/api/repos/{id}/worktrees";
     const SESSIONS: &str = "/api/repos/{id}/sessions";
     const RESPOND: &str = "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond";
+    const TIMELINE: &str = "/api/agent/runs/{id}/timeline";
     const RUNS: &str = "/api/workflows/runs";
     const LOG: &str = "/api/workflows/runs/{id}/steps/{step_name}/log";
     const CANCEL: &str = "/api/workflows/runs/{id}/cancel";
@@ -1772,6 +1774,9 @@ async fn documented_errors_match_the_server() {
         ("/api/agent/runs", "?status=bogus", &[], 400, JSON),
         ("/api/agent/runs", "?status=a&status=b", &[], 400, TEXT),
         ("/api/agent/runs/{id}", "", &["nope"], 400, JSON),
+        (TIMELINE, "", &["nope"], 404, JSON),
+        // Not a ULID, so it has no valid log path.
+        (TIMELINE, "", &["ar1"], 400, JSON),
         ("/api/sessions/{handle}", "", &["nope"], 400, JSON),
         (RUNS, "?status=bogus", &[], 400, JSON),
         (RUNS, "?limit=many", &[], 400, TEXT),

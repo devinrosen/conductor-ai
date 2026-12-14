@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use conductor_core::agent::TimelineCache;
 use conductor_core::config::Config;
 use rusqlite::Connection;
 use tokio::sync::{Mutex, RwLock};
@@ -19,6 +20,8 @@ pub struct AppState {
     /// Sessions `POST /api/repos/{id}/sessions` launched. A POST holds the lock for its whole
     /// open, so two can't race to launch; no other route takes it.
     pub opened_sessions: Arc<Mutex<OpenedSessions>>,
+    /// Lets a repeated `GET /api/agent/runs/{id}/timeline` read only the end of the log.
+    pub timelines: Arc<TimelineCache>,
 }
 
 impl AppState {
@@ -30,6 +33,7 @@ impl AppState {
             events: EventBus::new(event_capacity),
             db_path,
             opened_sessions: Default::default(),
+            timelines: Default::default(),
         }
     }
 }
