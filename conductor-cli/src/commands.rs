@@ -1430,6 +1430,40 @@ pub enum PipelineCommands {
         #[arg(long, value_name = "FILE", requires = "replace_in")]
         section_file: Option<std::path::PathBuf>,
     },
+    /// Say whether a person accepted a review's blocking findings at iterate-pr's review stop
+    /// (#3853), as one line of JSON.
+    ///
+    /// The answer comes from the gate's own row in conductor's database, never from a review, a
+    /// comment or an agent's output. `--gate-run` reads the newest review stop of one iterate-pr
+    /// run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the
+    /// newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh.
+    /// The rules are conductor-core's `workflow::review_acceptance`. Opens the database
+    /// read-only and never migrates it.
+    ///
+    /// Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also
+    /// `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`,
+    /// `accepted_at`, `note`, `findings` and `recorded` (posted on the PR).
+    ///
+    /// Exit status: 0 for either answer, 1 on an error.
+    ReviewAcceptance {
+        /// The iterate-pr run whose review stop to read
+        #[arg(
+            long,
+            value_name = "RUN_ID",
+            required_unless_present = "for_run",
+            conflicts_with = "for_run"
+        )]
+        gate_run: Option<String>,
+        /// The run that asks; its repo is searched for the review stop
+        #[arg(long, value_name = "RUN_ID", requires = "pr", requires = "head")]
+        for_run: Option<String>,
+        /// The PR number
+        #[arg(long, value_name = "N", requires = "for_run")]
+        pr: Option<u64>,
+        /// The reviewed commit, the full SHA
+        #[arg(long, value_name = "SHA", requires = "for_run")]
+        head: Option<String>,
+    },
 }
 
 /// The output of `pipeline commit-message`.

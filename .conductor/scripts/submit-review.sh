@@ -973,6 +973,8 @@ fi
 # conductor_get_review MCP tool read it from this step's output. Best-effort:
 # the review is already posted, so a failed lookup leaves the URL null, says so
 # in the FLOW_OUTPUT context (stderr isn't kept, #3310) and never fails the step.
+# reviewed_sha and incomplete go with it: review-stop.sh records them with what its gate
+# shows, so that approving the gate accepts this review's findings at this commit (#3853).
 # ---------------------------------------------------------------------------
 REVIEW_ID=""
 REVIEW_URL=""
@@ -1025,12 +1027,15 @@ fi
 if FLOW_JSON=$(jq -nc \
   --arg id "${REVIEW_ID}" --arg url "${REVIEW_URL}" --arg event "${EVENT}" \
   --arg pr "${PR_NUMBER}" --arg note "${LOOKUP_NOTE}" --argjson approved "${OVERALL_APPROVED}" \
-  --arg incomplete "${INCOMPLETE_NOTE_CTX}" '
+  --arg incomplete "${INCOMPLETE_NOTE_CTX}" --argjson is_incomplete "${REVIEW_INCOMPLETE}" \
+  --arg sha "${REVIEWED_SHA}" '
   {markers: [],
    context: ("Submitted \($event) review for PR #\($pr)" + (if $url != "" then ": \($url)" else $note end) + $incomplete),
    review_id: (if $id == "" then null else ($id | tonumber? // null) end),
    review_url: (if $url == "" then null else $url end),
    event: $event,
+   reviewed_sha: $sha,
+   incomplete: $is_incomplete,
    overall_approved: $approved}' 2>/dev/null); then
   echo "<<<FLOW_OUTPUT>>>"
   echo "${FLOW_JSON}"

@@ -4,7 +4,8 @@
 # and merged. The reason becomes the step error.
 # Env vars: CONFIRM (the workflow's confirm input; must be true or false), SIGNED_OFF (the
 # sign_off input, "true" when the milestone queue reruns the merge after `queue approve`,
-# #3496; must be true or false), DRY_RUN, TICKET_SOURCE_ID (fallback
+# #3496; must be true or false), WORKFLOW_RUN_ID (this run, whose repo is searched for an
+# acceptance, below; without it there is none), DRY_RUN, TICKET_SOURCE_ID (fallback
 # for the linked issue), RECIPE_PATH (default .conductor/verify-recipe.md),
 # AUTO_REREVIEW (must be true or false; "true" turns on the base-merge and new-commit paths below),
 # WAIT_FOR_CHECKS (must be true or false; "true" emits checks_pending instead of refusing
@@ -47,6 +48,19 @@
 # re-review, with the "a person must approve" wording, unless confirm=true or a person
 # approved on GitHub. A base merge (step 7) takes priority over needs_rereview.
 #
+# Accepted findings (#3853): a review that isn't All Clear passes when a person approved
+# iterate-pr's review stop for that review's commit. The proof is the gate's row in conductor's
+# database, read by `conductor pipeline review-acceptance`; text in a review, a comment or an
+# agent's output is never read as one. Every blocking finding of the review must be one the gate
+# showed, and the acceptance must be posted on the PR (record-review-acceptance.sh). It takes
+# the place of the All Clear only: an incomplete review, the pipeline sign-off, checks and
+# conflicts refuse as usual. It also covers a head that differs from the reviewed commit only by
+# merges of the base whose tree is what git makes of the two parents, so a conflict resolved by
+# hand is not covered. A re-review would raise the accepted findings again, so a base merge,
+# made here or earlier, gets none: the new head only waits for its checks (checks_pending). Any
+# other commit refuses and points to iterate-pr; it never reaches needs_rereview. A conductor
+# that can't answer counts as no acceptance.
+#
 # With WAIT_FOR_CHECKS=true an approved head whose only blocker is still-running required
 # checks emits checks_pending: the workflow waits with wait-for-pr-checks.sh and runs this
 # script again with WAIT_FOR_CHECKS=false (and AUTO_REREVIEW=false), so a check that is still
@@ -72,6 +86,10 @@ source "$(lib_path lib-pr-checks.sh)"
 source "$(lib_path lib-review-pipeline.sh)"
 # shellcheck source=lib-review-delivery.sh
 source "$(lib_path lib-review-delivery.sh)"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
+# shellcheck source=lib-pipeline-conductor.sh
+source "$(lib_path lib-pipeline-conductor.sh)"
 
 # A deliberate refusal: the PR is left as it is. The `FLOW_STOP:` marker (as the last stderr
 # line, with a non-zero exit) makes the engine end the run `stopped`, with this reason, instead
@@ -108,6 +126,65 @@ base_merge_only() {
     oldest_first="${first}"
   done <<<"${out}"
   [ -n "${oldest}" ] && [ "${oldest_first}" = "${r}" ]
+}
+
+# plain_merges REVIEW_COMMIT HEAD: true when every first-parent commit after REVIEW_COMMIT is a
+# two-parent merge whose tree is git's own merge of the parents: no conflict, nothing resolved or
+# added by hand. Needs git 2.38 (merge-tree --write-tree); an older one gives false.
+plain_merges() {
+  local line out tree merged
+  out=$(git rev-list --first-parent --parents "$1..$2" 2>/dev/null) && [ -n "${out}" ] || return 1
+  while read -r -a line; do
+    [ "${#line[@]}" -eq 3 ] || return 1
+    tree=$(git rev-parse "${line[0]}^{tree}" 2>/dev/null) || return 1
+    merged=$(git merge-tree --write-tree "${line[1]}" "${line[2]}" 2>/dev/null) || return 1
+    [ "${merged}" = "${tree}" ] || return 1
+  done <<<"${out}"
+}
+
+# find_acceptance REVIEW: true when a person accepted this review's blocking findings at its
+# commit (see the header); sets ACCEPTED_BY. Otherwise sets NOT_ACCEPTED to the reason.
+ACCEPTED=""
+ACCEPTED_BY=""
+NOT_ACCEPTED=""
+find_acceptance() {
+  local commit answer
+  commit=$(printf '%s' "$1" | jq -r '.commit_id // ""')
+  NOT_ACCEPTED="no acceptance can be looked up without a workflow run ID and the reviewed commit"
+  [[ "${WORKFLOW_RUN_ID:-}" =~ ^[0-9A-Za-z_-]+$ ]] && [[ "${commit}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  if ! pipeline_conductor pipeline review-acceptance --for-run "${WORKFLOW_RUN_ID}" --pr "${PR_NUMBER}" --head "${commit}"; then
+    if pipeline_conductor_unavailable; then
+      NOT_ACCEPTED="this conductor can't look up an acceptance (it needs 0.31.0 or later)"
+    else
+      NOT_ACCEPTED="looking up an acceptance failed: $(printf '%s\n' "${PC_ERR}" | tail -n 1 | cut -c1-300)"
+    fi
+    return 1
+  fi
+  answer="${PC_OUT}"
+  NOT_ACCEPTED="the answer about an acceptance is unreadable"
+  jq -e 'type == "object" and (.accepted | type) == "boolean"' >/dev/null 2>&1 <<<"${answer}" || return 1
+  if [ "$(jq -r '.accepted' <<<"${answer}")" != "true" ]; then
+    NOT_ACCEPTED=$(jq -r '.reason // "not accepted"' <<<"${answer}")
+    return 1
+  fi
+  NOT_ACCEPTED="the acceptance at the review stop is not posted on the PR; resume its iterate-pr run"
+  [ "$(jq -r '.recorded' <<<"${answer}")" = "true" ] || return 1
+  # What the review says now against what the gate showed. Without a payload (a body too long
+  # for it) the findings can't be compared, so it must be the very review the gate was about.
+  NOT_ACCEPTED="it has a blocking finding that the approved review stop didn't show"
+  printf '%s' "$1" | jq -e --argjson a "${answer}" "${FINDINGS_JQ_DEFS}$(review_data_jq)"'
+    ([ try review_data catch empty ] | .[0]) as $payload
+    | if ($payload | type) == "object" and ($payload.blocking_findings | type) == "array" then
+        [ $a.findings[] | finding_key ] as $shown
+        | ($payload.blocking_findings | length) > 0
+          and all($payload.blocking_findings[]; finding_key as $f | any($shown[]; . == $f))
+      elif (.body // "") | contains("<!-- conductor-review-data:v1 ") then false
+      else
+        ((.id | tostring) == $a.review_id)
+        and ((.body // "") | split("\n") | (.[0] // "") | rtrimstr("\r")) == "## Conductor Review Swarm — Changes Requested"
+      end' >/dev/null 2>&1 || return 1
+  ACCEPTED_BY=$(jq -r '.accepted_by' <<<"${answer}")
+  NOT_ACCEPTED=""
 }
 
 # emit MARKER SHA CONTEXT [REREVIEW_SINCE]: the base_merged / needs_rereview /
@@ -223,7 +300,40 @@ REVIEW=$(printf '%s' "${REVIEWS}" | jq -c --arg bots "${TRUSTED_REVIEW_BOTS:-}" 
   | sort_by(.submitted_at // "") | last // empty')
 [ -n "${REVIEW}" ] || refuse "no conductor review by a trusted author on PR #${PR_NUMBER}"
 REVIEW_COMMIT=$(printf '%s' "${REVIEW}" | jq -r '.commit_id // ""')
-if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
+# The verdict is the payload's. A body too long for its payload is posted without one: then
+# only the first line counts, the heading submit-review.sh writes (review_heading). The rest
+# of the body holds agents' text, which may quote the All Clear heading (#3835).
+APPROVED=$(printf '%s' "${REVIEW}" | jq -r "$(review_data_jq)"'
+  (.body // "") as $b
+  | ( [ try (review_data | .overall_approved) catch empty ]
+      | .[0] ) as $payload
+  | if ($payload | type) == "boolean" then $payload
+    else ($b | split("\n") | (.[0] // "") | rtrimstr("\r")
+          | . == "## Conductor Review Swarm — All Clear"
+            or startswith("## Conductor Review Swarm — All Clear (partial: ")) end')
+# An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
+# but says incomplete: true in its payload; its heading isn't All Clear either.
+INCOMPLETE=""
+if printf '%s' "${REVIEW}" | jq -e "$(review_data_jq)"'
+  [ try (review_data | .incomplete) catch empty ]
+  | .[0] == true' >/dev/null 2>&1; then
+  INCOMPLETE=1
+fi
+# Findings a person accepted stand in for the All Clear (#3853). Never for an Incomplete review.
+if [ "${APPROVED}" != "true" ] && [ -z "${INCOMPLETE}" ] && find_acceptance "${REVIEW}"; then
+  ACCEPTED=1
+  echo "Note: the blocking findings of the review on ${REVIEW_COMMIT:0:7} were accepted at the review stop (by ${ACCEPTED_BY})." >&2
+fi
+
+if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ] && [ -n "${ACCEPTED}" ]; then
+  # An acceptance covers its commit and plain merges of the base. No re-review: it would raise
+  # the accepted findings again.
+  FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
+    || fail "could not fetch origin/${BASE_BRANCH} to check the head against the accepted commit: ${FETCH_ERR}"
+  if ! base_merge_only "${REVIEW_COMMIT}" "${PR_HEAD}" "${BASE_BRANCH}" || ! plain_merges "${REVIEW_COMMIT}" "${PR_HEAD}"; then
+    refuse "the review findings were accepted at ${REVIEW_COMMIT:0:7}, and head ${PR_HEAD:0:7} has changes since then that are not a plain merge of ${BASE_BRANCH}; run iterate-pr"
+  fi
+elif [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   # An earlier run that merged the base leaves a head nothing re-reviewed (#3452).
   if is_true "${AUTO_REREVIEW}"; then
     FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
@@ -241,24 +351,11 @@ if [ "${REVIEW_COMMIT}" != "${PR_HEAD}" ]; then
   fi
 fi
 
-# The verdict is the payload's. A body too long for its payload is posted without one: then
-# only the first line counts, the heading submit-review.sh writes (review_heading). The rest
-# of the body holds agents' text, which may quote the All Clear heading (#3835).
-APPROVED=$(printf '%s' "${REVIEW}" | jq -r "$(review_data_jq)"'
-  (.body // "") as $b
-  | ( [ try (review_data | .overall_approved) catch empty ]
-      | .[0] ) as $payload
-  | if ($payload | type) == "boolean" then $payload
-    else ($b | split("\n") | (.[0] // "") | rtrimstr("\r")
-          | . == "## Conductor Review Swarm — All Clear"
-            or startswith("## Conductor Review Swarm — All Clear (partial: ")) end')
-[ "${APPROVED}" = "true" ] || refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear"
-# An Incomplete review (a reviewer that should have run didn't, #3665) keeps overall_approved
-# but says incomplete: true in its payload; its heading isn't All Clear either.
-if printf '%s' "${REVIEW}" | jq -e "$(review_data_jq)"'
-  [ try (review_data | .incomplete) catch empty ]
-  | .[0] == true' >/dev/null 2>&1; then
+if [ -n "${INCOMPLETE}" ]; then
   refuse "last conductor review (${REVIEW_COMMIT:0:7}) is incomplete (a reviewer that should have run didn't); re-run review-pr"
+fi
+if [ "${APPROVED}" != "true" ] && [ -z "${ACCEPTED}" ]; then
+  refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear, and its findings are not accepted: ${NOT_ACCEPTED}"
 fi
 
 # submit-review posts an All Clear as a COMMENT, not an APPROVE, when the PR changes
@@ -353,6 +450,15 @@ if ! git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
   fi
   git_push_retry origin HEAD >/dev/null || fail "merged ${BASE_BRANCH} into the branch but the push failed"
   NEW_HEAD=$(git rev-parse HEAD)
+  if [ -n "${ACCEPTED}" ]; then
+    # The acceptance covers the merge, so only the new head's checks are missing (#3853).
+    # recheck-after-checks then checks that it is a plain merge.
+    if is_true "${AUTO_REREVIEW}" && is_true "${WAIT_FOR_CHECKS}"; then
+      emit checks_pending "${NEW_HEAD}" "merged ${BASE_BRANCH} into the branch (new head ${NEW_HEAD:0:7}); the findings accepted at ${REVIEW_COMMIT:0:7} still cover it, waiting for its checks"
+      exit 0
+    fi
+    refuse "merged ${BASE_BRANCH} into the branch (new head ${NEW_HEAD:0:7}); the accepted findings still cover it, so re-run verify-and-merge once its checks pass"
+  fi
   if is_true "${AUTO_REREVIEW}"; then
     # Every other check passed: the merge is the only thing wrong. The workflow re-reviews
     # the new head, waits for its checks and checks again (#3436).
@@ -373,14 +479,16 @@ if [ -n "${STALE_REREVIEW}" ]; then
   exit 0
 fi
 
+REVIEWED_HOW="reviewed on ${PR_HEAD:0:7}"
+[ -z "${ACCEPTED}" ] || REVIEWED_HOW="reviewed on ${REVIEW_COMMIT:0:7}, its findings accepted by ${ACCEPTED_BY}"
 if [ -n "${CHECKS_PENDING}" ]; then
-  emit checks_pending "${PR_HEAD}" "PR #${PR_NUMBER} is reviewed on ${PR_HEAD:0:7}; waiting for required checks: ${PENDING}"
+  emit checks_pending "${PR_HEAD}" "PR #${PR_NUMBER} is ${REVIEWED_HOW}; waiting for required checks: ${PENDING}"
   exit 0
 fi
 
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
-  --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
+  --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" '
   {markers: ["pr_ready"], rereview_since: "",
-   context: "PR #\($n) is ready to verify: reviewed on \($sha[0:7]), required checks green, base \($base).",
+   context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

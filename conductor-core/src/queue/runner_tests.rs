@@ -695,6 +695,166 @@ fn a_run_that_ends_without_approval_parks_the_item_with_a_reason() {
     assert_eq!(f.item(4).state, QueueState::Running);
 }
 
+impl Fixture {
+    /// End item 1's run as `iterate-pr` does after a person answered its review stop: a
+    /// blocking review, then an `iterate-pr` child with the stop, the gate and the step that
+    /// posts the acceptance. Returns the ticket run.
+    fn finish_at_review_stop(&self) -> String {
+        self.tick();
+        let item = self.item(1);
+        let run = item.workflow_run_id.unwrap();
+        self.review(&run, false);
+        let iterate = seed_workflow_run_on_worktree(
+            &self.conn,
+            &item.worktree_id.unwrap(),
+            "iterate-pr",
+            WorkflowRunStatus::Completed,
+            Some(&run),
+            None,
+        );
+        let output = serde_json::json!({
+            "review_stop_pr": "42", "review_stop_head": "a".repeat(40),
+            "review_stop_review_id": "55", "review_stop_incomplete": "false",
+            "review_stop_findings": [{"reviewer": "Performance", "file": "src/a.rs", "line": 1,
+                                      "severity": "warning", "message": "allocates"}],
+        })
+        .to_string();
+        // After the review: it started just now.
+        let at = (Utc::now() + chrono::Duration::seconds(5)).to_rfc3339();
+        for (step, role, position, markers) in [
+            ("review-stop", "script", 1, r#"["stop_for_review"]"#),
+            ("human_approval", "gate", 2, "[]"),
+            (
+                "record-review-acceptance",
+                "script",
+                3,
+                r#"["acceptance_recorded"]"#,
+            ),
+        ] {
+            let id = format!("{iterate}-{step}");
+            crate::test_helpers::insert_test_wf_step(
+                &self.conn,
+                &id,
+                &iterate,
+                step,
+                role,
+                "completed",
+                position,
+                &at,
+                None,
+                None,
+            );
+            self.conn
+                .execute(
+                    "UPDATE workflow_run_steps SET markers_out = ?2, structured_output = ?3 \
+                     WHERE id = ?1",
+                    rusqlite::params![id, markers, output],
+                )
+                .unwrap();
+        }
+        self.conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_type = 'human_approval', \
+                 gate_approved_by = 'devin', gate_approved_at = ?2 WHERE id = ?1",
+                [format!("{iterate}-human_approval"), at],
+            )
+            .unwrap();
+        self.set_run_status(&run, "completed");
+        run
+    }
+
+    /// Item 1 was parked by its run, with no merge started. Returns the reason.
+    fn parked_without_a_merge(&self) -> String {
+        let item = self.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{item:?}");
+        assert_eq!(item.parked_from, Some(ParkedFrom::Run));
+        assert!(self.host.merge_launches.borrow().is_empty());
+        let reason = item.parked_reason.unwrap();
+        assert!(
+            reason.starts_with("the run completed without an approved review"),
+            "{reason}"
+        );
+        reason
+    }
+}
+
+#[test]
+fn an_approved_review_stop_goes_on_to_the_merge() {
+    let f = Fixture::new(1);
+    f.finish_at_review_stop();
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Merging, "{item:?}");
+    assert_eq!(item.pr_number, Some(42));
+    let launches = f.host.merge_launches.borrow().clone();
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].1.is_empty(), "it is not a sign-off");
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_review_stop_that_is_no_acceptance_parks_the_item() {
+    // (change to the gate or the steps around it, what the reason names)
+    for (sql, cause) in [
+        // Rejected (on_reject = continue completes the row).
+        (
+            "UPDATE workflow_run_steps SET gate_approved_at = NULL \
+             WHERE step_name = 'human_approval'",
+            None,
+        ),
+        (
+            "UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:human_approval' \
+             WHERE step_name = 'human_approval'",
+            Some("not approved by a person"),
+        ),
+        (
+            "UPDATE workflow_run_steps SET structured_output = \
+             json_set(structured_output, '$.review_stop_incomplete', 'true') \
+             WHERE step_name = 'review-stop'",
+            Some("incomplete review"),
+        ),
+        (
+            "UPDATE workflow_run_steps SET status = 'failed' \
+             WHERE step_name = 'record-review-acceptance'",
+            Some("not posted on the PR"),
+        ),
+    ] {
+        let f = Fixture::new(1);
+        f.finish_at_review_stop();
+        f.conn.execute(sql, []).unwrap();
+        f.tick();
+        let reason = f.parked_without_a_merge();
+        match cause {
+            Some(cause) => assert!(reason.contains(cause), "{reason}"),
+            None => assert_eq!(reason, "the run completed without an approved review"),
+        }
+    }
+}
+
+#[test]
+fn a_newer_review_after_an_approved_review_stop_decides() {
+    for approved in [false, true] {
+        let f = Fixture::new(1);
+        let run = f.finish_at_review_stop();
+        f.review(&run, approved);
+        let later = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET started_at = ?1 WHERE id = \
+                 (SELECT id FROM workflow_runs WHERE workflow_name = 'review-pr' \
+                  ORDER BY rowid DESC LIMIT 1)",
+                [later],
+            )
+            .unwrap();
+        f.tick();
+        if approved {
+            assert_eq!(f.item(1).state, QueueState::Merging);
+        } else {
+            assert!(f.parked_without_a_merge().contains("a newer review"));
+        }
+    }
+}
+
 #[test]
 fn a_cancelled_run_parks_the_item() {
     let f = Fixture::new(1);
