@@ -29,7 +29,7 @@ Steps:
 
    `[PROGRESS] <settled so far>/<total> <criterion, shortened>: <status>`
 
-   for example `[PROGRESS] 7/12 Retry resumes the failed step: pass`, with one of the statuses above. Put the line in the same message as your next command: a message without a tool call ends your turn. When several settle together, write one line for each. Don't save the lines for the end; conductor shows the count while you work. They are provisional: the output below decides, and may differ when later evidence changes a status.
+   for example `[PROGRESS] 7/12 Retry resumes the failed step: pass`, with one of the statuses above. Put the line in the same message as your next command: a message without a tool call ends your turn. Write no other text in that message: lines mixed with prose can be logged as thinking, and then the count doesn't show. When several settle together, write one line for each. Don't save the lines for the end; conductor shows the count while you work. They are provisional: the output below decides, and may differ when later evidence changes a status.
 6. Set `verified` to true only when no criterion is `fail` (`deferred`, `after_merge` and `needs_person` do not make it false) and every check the recipe requires for this diff passed. When you cannot run a required check, or a required check is `incomplete`, `verified` is false. When an `incomplete` check is the only reason (no criterion `fail`, no check `fail`), start `summary` with `verification incomplete: <check> <why>`, for example `verification incomplete: .conductor/tests/run.sh timed out`.
 
 Rules:
