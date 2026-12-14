@@ -19,4 +19,10 @@ fields:
       answered_by?: string
       reply?: string
       reason: string
+      quote?:
+        type: string
+        desc: "For open: one line of the code at HEAD that shows the problem is still there, copied exactly, without the excerpt's line number or a diff +/- marker. Omit when no line shows it, such as a missing test"
+      quote_file?:
+        type: string
+        desc: "The file the quote is from, when it isn't the finding's cited file"
   summary: string

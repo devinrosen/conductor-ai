@@ -2,6 +2,8 @@
 //! case of `.conductor/tests/test-aggregate-reviews.sh` as of #3706, with the exact output the
 //! jq version printed: each must come out byte for byte the same.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use super::*;
@@ -23,7 +25,7 @@ fn every_recorded_jq_output_is_reproduced_byte_for_byte() {
         let wb = case["warnings_block"].as_bool().expect("warnings_block");
         let want = case["output"].as_str().expect("output");
         let want_exit = case["exit"].as_i64().expect("exit") as i32;
-        let (got, exit) = match review_state_json(prior, wb) {
+        let (got, exit) = match review_state_json(prior, wb, &HeadMap::default()) {
             Ok(json) => (json, 0),
             Err(failure) => (failure.json, 1),
         };
@@ -69,8 +71,34 @@ fn entry(step: &str, output: Value) -> Value {
            "structured_output": output.to_string()})
 }
 
+/// Files at HEAD from a map: a missing path isn't in HEAD.
+#[derive(Default)]
+struct HeadMap {
+    files: BTreeMap<String, Result<Option<String>, String>>,
+}
+
+impl HeadMap {
+    fn with(mut self, path: &str, content: &str) -> Self {
+        self.files
+            .insert(path.to_string(), Ok(Some(content.to_string())));
+        self
+    }
+
+    fn failing(mut self, path: &str) -> Self {
+        self.files
+            .insert(path.to_string(), Err("git failed".to_string()));
+        self
+    }
+}
+
+impl HeadFiles for HeadMap {
+    fn read(&self, path: &str) -> Result<Option<String>, String> {
+        self.files.get(path).cloned().unwrap_or(Ok(None))
+    }
+}
+
 fn agg(entries: Vec<Value>) -> Aggregate {
-    aggregate(&entries, true).expect("aggregates")
+    aggregate(&entries, true, &HeadMap::default()).expect("aggregates")
 }
 
 fn reply(author: &str, assoc: &str, kind: &str, path: &str, body: &str) -> Value {
@@ -255,22 +283,29 @@ fn severity_ranks_and_person_rule() {
 
 #[test]
 fn no_reviewer_is_an_error() {
-    let e = aggregate(&[entry("detect-file-types", json!({}))], true).unwrap_err();
+    let e = aggregate(&[entry("detect-file-types", json!({}))], true, &HeadMap::default()).unwrap_err();
     assert_eq!(e, NO_REVIEWER);
-    let failure = review_state_json("[]", true).unwrap_err();
+    let failure = review_state_json("[]", true, &HeadMap::default()).unwrap_err();
     assert!(failure.json.contains("\"overall_approved\":false"));
-    let failure = review_state_json("not json", true).unwrap_err();
+    let failure = review_state_json("not json", true, &HeadMap::default()).unwrap_err();
     assert_eq!(failure.message, NOT_AN_ARRAY);
-    assert!(review_state_json("", true).is_err());
+    assert!(review_state_json("", true, &HeadMap::default()).is_err());
 }
 
 #[test]
 fn a_non_object_entry_is_an_error() {
-    assert!(aggregate(&[json!(1), rev("review-security", true, json!([]))], true).is_err());
+    let head = HeadMap::default();
+    assert!(aggregate(
+        &[json!(1), rev("review-security", true, json!([]))],
+        true,
+        &head
+    )
+    .is_err());
     // null entries are skipped.
     assert!(aggregate(
         &[json!(null), rev("review-security", true, json!([]))],
-        true
+        true,
+        &head
     )
     .is_ok());
 }
@@ -520,7 +555,7 @@ fn warnings_block_false_lists_warnings_apart_and_approves() {
         ),
         rev("review-error-handling", false, json!([])),
     ];
-    let a = aggregate(&entries, false).unwrap();
+    let a = aggregate(&entries, false, &HeadMap::default()).unwrap();
     assert!(!a.overall_approved);
     let blocking: Vec<&str> = a
         .blocking_findings
@@ -533,7 +568,7 @@ fn warnings_block_false_lists_warnings_apart_and_approves() {
         a.nonblocking_warnings[0].labels,
         Some(vec!["refactor".to_string()])
     );
-    let a = aggregate(&entries[..1], false).unwrap();
+    let a = aggregate(&entries[..1], false, &HeadMap::default()).unwrap();
     assert!(a.overall_approved);
     assert!(a
         .summary
@@ -867,6 +902,269 @@ fn a_trusted_reply_still_answers_a_rejected_fix_in_another_file() {
     ]);
     assert!(a.overall_approved);
     assert_eq!(a.answered_findings.len(), 1);
+}
+
+// --- open with incomplete evidence (#3866) -------------------------------------------------
+
+const A_RS: &str = "fn a() {\n    let x = old_call(1);\n}\n";
+
+/// review-reply-check says open, with optional `quote` and `quote_file`.
+fn open_check(quote: Option<&str>, quote_file: Option<&str>) -> Value {
+    let mut p = json!({"reviewer": "review-architecture", "file": "src/a.rs", "line": 5,
+                       "status": "open", "reason": "no test shown"});
+    if let Some(q) = quote {
+        p["quote"] = json!(q);
+    }
+    if let Some(qf) = quote_file {
+        p["quote_file"] = json!(qf);
+    }
+    entry("review-reply-check", json!({"previous": [p]}))
+}
+
+/// The cited file changed, and its evidence was cut (plus `extra` fields).
+fn cut(extra: Value) -> Value {
+    let mut fields = json!({"evidence_complete": false, "related_diff_truncated": true});
+    if let (Some(fields), Some(extra)) = (fields.as_object_mut(), extra.as_object()) {
+        fields.extend(extra.clone());
+    }
+    prev_round(json!(true), fields)
+}
+
+fn agg_head(entries: Vec<Value>, head: &HeadMap) -> Aggregate {
+    aggregate(&entries, true, head).expect("aggregates")
+}
+
+fn head_a() -> HeadMap {
+    HeadMap::default().with("src/a.rs", A_RS)
+}
+
+#[test]
+fn an_unquoted_open_finding_with_cut_evidence_is_unverified() {
+    let a = agg_head(
+        vec![
+            rev("review-architecture", true, json!([])),
+            cut(json!({"last_change": "1234567"})),
+            open_check(None, None),
+        ],
+        &head_a(),
+    );
+    assert!(a.overall_approved, "{:?}", a.blocking_findings);
+    assert!(a.blocking_findings.is_empty());
+    let u = &a.unverified_findings[0];
+    assert_eq!(
+        u.reason,
+        "Reply check said open, but its evidence was cut off and it quoted no line found at HEAD: no test shown"
+    );
+    assert_eq!(
+        u.message,
+        "May be fixed in 1234567; not re-raised by Architecture. old"
+    );
+    assert!(a.summary.contains(
+        "1 finding(s) from the previous review may be fixed (not re-raised, not confirmed)."
+    ));
+
+    // Fixed in another file: the same, listed as in another file.
+    let a = agg_head(
+        vec![
+            rev("review-architecture", true, json!([])),
+            elsewhere(json!({"evidence_complete": false})),
+            open_check(Some("   "), None),
+        ],
+        &head_a(),
+    );
+    assert!(a.overall_approved);
+    assert_eq!(a.unverified_findings[0].in_other_file, Some(true));
+}
+
+#[test]
+fn a_quote_found_at_head_keeps_an_open_finding_blocking() {
+    for (quote, quote_file, head) in [
+        // In the cited file.
+        ("let x = old_call(1);", None, head_a()),
+        // Whitespace differs.
+        ("let  x =\told_call(1);", None, head_a()),
+        // With the excerpt's line-number prefix left in.
+        ("2:     let x = old_call(1);", None, head_a()),
+        // With a diff marker left in.
+        ("+    let x = old_call(1);", None, head_a()),
+        // Several lines, each part of a line of the file.
+        ("fn a() {\n    let x = old_call(1);", None, head_a()),
+        // Only in the file the agent names.
+        (
+            "assert!(missing);",
+            Some("tests/a.rs"),
+            head_a().with("tests/a.rs", "#[test]\nfn t() { assert!(missing); }\n"),
+        ),
+    ] {
+        let a = agg_head(
+            vec![
+                rev("review-architecture", true, json!([])),
+                cut(json!({})),
+                open_check(Some(quote), quote_file),
+            ],
+            &head,
+        );
+        assert!(!a.overall_approved, "{quote:?}");
+        assert!(a.unverified_findings.is_empty(), "{quote:?}");
+        assert_eq!(
+            a.blocking_findings[0].message,
+            "Still open from the previous review (abcdef01): neither fixed nor answered. old"
+        );
+    }
+}
+
+#[test]
+fn a_quote_missing_at_head_counts_as_no_quote() {
+    for (quote, quote_file, head) in [
+        // Not in the file.
+        ("let x = new_call(1);", None, head_a()),
+        // Only one of its lines is in the file.
+        ("let x = old_call(1);\nlet y = gone();", None, head_a()),
+        // The cited file isn't in HEAD.
+        ("let x = old_call(1);", None, HeadMap::default()),
+        // Neither is the named file.
+        ("let x = old_call(2);", Some("tests/gone.rs"), head_a()),
+        // A path the check won't read.
+        ("let x = old_call(2);", Some("../etc/passwd"), head_a()),
+    ] {
+        let a = agg_head(
+            vec![
+                rev("review-architecture", true, json!([])),
+                cut(json!({})),
+                open_check(Some(quote), quote_file),
+            ],
+            &head,
+        );
+        assert!(a.overall_approved, "{quote:?}: {:?}", a.blocking_findings);
+        assert_eq!(a.unverified_findings.len(), 1, "{quote:?}");
+    }
+}
+
+#[test]
+fn a_read_error_keeps_an_open_finding_blocking() {
+    for head in [
+        HeadMap::default().failing("src/a.rs"),
+        head_a().failing("tests/a.rs"),
+    ] {
+        let a = agg_head(
+            vec![
+                rev("review-architecture", true, json!([])),
+                cut(json!({})),
+                open_check(Some("let x = new_call(1);"), Some("tests/a.rs")),
+            ],
+            &head,
+        );
+        assert!(!a.overall_approved);
+        assert!(a.unverified_findings.is_empty());
+    }
+}
+
+#[test]
+fn an_unquoted_open_finding_still_blocks_unless_every_condition_holds() {
+    let approved = || rev("review-architecture", true, json!([]));
+    let security = || rev("review-security", true, json!([]));
+    let carried = entry(
+        "select-reviewers",
+        json!({"carried_reviewers": ["Architecture"], "carried_head": "abcdef0123456",
+               "carried_review_id": "1"}),
+    );
+    let unreadable = json!({"step": "review-architecture", "iteration": 0, "context": "not json",
+                            "markers": [], "structured_output": null});
+    let off_diff = rev_off(
+        "review-architecture",
+        true,
+        json!([]),
+        json!([{"file": "src/a.rs", "line": 12, "severity": "warning", "title": "t", "body": "b"}]),
+    );
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "evidence complete",
+            vec![
+                approved(),
+                prev_round(json!(true), json!({"evidence_complete": true})),
+            ],
+        ),
+        ("evidence absent", vec![approved(), prev_round(json!(true), json!({}))]),
+        (
+            "evidence_complete not a boolean",
+            vec![
+                approved(),
+                prev_round(json!(true), json!({"evidence_complete": "false"})),
+            ],
+        ),
+        (
+            "raised again",
+            vec![
+                rev(
+                    "review-architecture",
+                    false,
+                    json!([finding("src/a.rs", 7, "warning")]),
+                ),
+                cut(json!({})),
+            ],
+        ),
+        ("didn't run", vec![security(), cut(json!({}))]),
+        ("carried", vec![security(), carried, cut(json!({}))]),
+        ("unreadable", vec![unreadable, cut(json!({}))]),
+        (
+            "critical",
+            vec![approved(), cut(json!({"severity": "critical"}))],
+        ),
+        (
+            "file_changed null",
+            vec![
+                approved(),
+                prev_round(json!(null), json!({"evidence_complete": false})),
+            ],
+        ),
+        (
+            "unchanged file, no other change",
+            vec![
+                approved(),
+                prev_round(
+                    json!(false),
+                    json!({"evidence_complete": false, "other_files_changed": false}),
+                ),
+            ],
+        ),
+        (
+            "raised off-diff",
+            vec![off_diff, elsewhere(json!({"evidence_complete": false}))],
+        ),
+    ];
+    for (name, mut entries) in cases {
+        entries.push(open_check(None, None));
+        let a = agg_head(entries, &head_a());
+        assert!(!a.overall_approved, "{name}");
+        assert!(a.unverified_findings.is_empty(), "{name}");
+    }
+
+    // A Security finding.
+    let a = agg_head(
+        vec![
+            security(),
+            cut(json!({"reviewer": "Security"})),
+            entry(
+                "review-reply-check",
+                json!({"previous": [{"reviewer": "review-security", "file": "src/a.rs",
+                                     "line": 5, "status": "open", "reason": ""}]}),
+            ),
+        ],
+        &head_a(),
+    );
+    assert!(!a.overall_approved);
+    assert!(a.unverified_findings.is_empty());
+}
+
+#[test]
+fn quote_variants_strip_a_prefix_or_a_marker() {
+    assert_eq!(quote_variants("12: let x"), vec!["12: let x", "let x"]);
+    assert_eq!(quote_variants("- let x"), vec!["- let x", "let x"]);
+    assert_eq!(quote_variants("let x"), vec!["let x"]);
+    assert!(readable_path("src/a.rs"));
+    for bad in ["", "/etc/passwd", "../x", "a/../../x", "-p", "a\0b"] {
+        assert!(!readable_path(bad), "{bad:?}");
+    }
 }
 
 #[test]

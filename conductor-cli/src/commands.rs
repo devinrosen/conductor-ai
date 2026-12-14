@@ -1342,7 +1342,9 @@ pub enum PipelineCommands {
     ///
     /// Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the
     /// PRIOR_CONTEXTS environment variable. The rules are conductor-core's
-    /// `pipeline::review_state`. Reads no database and no conductor config.
+    /// `pipeline::review_state`. Reads no database and no conductor config. Reads files at git
+    /// HEAD in the current directory, to check the line review-reply-check quotes for a finding
+    /// it says is still open (#3866).
     ///
     /// Exit status: 0, or 1 with the fail-closed aggregate (never an approval) when the prior
     /// contexts aren't a JSON array or hold no reviewer output; the reason goes to stderr.

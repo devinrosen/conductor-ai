@@ -189,9 +189,10 @@ commit_file "$repo3" src/u.rs "$(printf 'fn parse() {\n  Ok(())\n}\n%s' "$big")"
 b3=$(git -C "$repo3" rev-parse HEAD)
 cd "$repo3" || die "cd failed"
 
-# uv_round REVIEWER SEVERITY STATUS — the review at A blocked on one finding by REVIEWER; run
-# fetch-previous-round at B, then aggregate with reply-check saying STATUS (none: no entry) and
-# every reviewer, the raising one included, running this round and approving.
+# uv_round REVIEWER SEVERITY STATUS [QUOTE] — the review at A blocked on one finding by REVIEWER;
+# run fetch-previous-round at B, then aggregate with reply-check saying STATUS (none: no entry),
+# with QUOTE as its quote when given, and every reviewer, the raising one included, running this
+# round and approving.
 uv_round() {
   local pl bd check entries
   pl=$(jq -nc --arg r "$1" --arg sv "$2" '{v: 1, overall_approved: false, summary: "1", scope: "full", since: "",
@@ -204,12 +205,13 @@ uv_round() {
   run_script fetch-previous-round.sh "${ENVV[@]}"
   assert_exit 0
   assert_jq '.previous_blocking[0] | .file_changed == true and .diff_truncated == true and (.diff | endswith("[truncated]")) and .last_change == "'"${b3:0:7}"'"'
+  assert_jq '.previous_blocking[0].evidence_complete == false'
   local prev3
   prev3=$(flow_output | jq -c .)
   entries=("$(ctx fetch-previous-round "${prev3}")" "$(ctx fetch-pr-replies "${none_replies}")")
   if [ "$3" != none ]; then
-    check=$(jq -cn --arg st "$3" --arg r "$1" '{answered: [], previous: [{reviewer: $r, file: "src/u.rs", line: 2, status: $st,
-      reason: "the diff is truncated before the change that matters"}], summary: "s"}')
+    check=$(jq -cn --arg st "$3" --arg r "$1" --arg q "${4:-}" '{answered: [], previous: [{reviewer: $r, file: "src/u.rs", line: 2, status: $st,
+      reason: "the diff is truncated before the change that matters"} + (if $q != "" then {quote: $q} else {} end)], summary: "s"}')
     entries+=("$(ctx review-reply-check "${check}")")
   fi
   entries+=("$(ctx review-architecture "${approve}")" "$(ctx review-security "${approve}")" "$(ctx review-test-coverage "${approve}")")
@@ -239,10 +241,26 @@ assert_no_marker approved
 assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings | length) == 1'
 assert_jq '.blocking_findings[0].message | startswith("Still open from the previous review") and (contains("neither fixed nor answered") | not)'
 
-case_begin "an open finding on the same change still blocks, neither fixed nor answered"
-uv_round "Test Coverage" warning open
+case_begin "an open finding quoting a line at HEAD on the same change still blocks, neither fixed nor answered"
+uv_round "Test Coverage" warning open "fn parse() {"
 assert_no_marker approved
 assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings[0].message | contains("neither fixed nor answered"))'
+
+case_begin "an open finding without a quote on the same change: possibly fixed, not blocking (#3866)"
+uv_round "Test Coverage" warning open
+assert_marker approved
+assert_jq '(.blocking_findings | length) == 0 and (.unverified_findings | length) == 1'
+assert_jq '.unverified_findings[0].reason | startswith("Reply check said open, but its evidence was cut off and it quoted no line found at HEAD: ")'
+
+case_begin "an open finding quoting a line that isn't at HEAD: treated as no quote (#3866)"
+uv_round "Test Coverage" warning open "  todo!()"
+assert_marker approved
+assert_jq '(.unverified_findings | length) == 1'
+
+case_begin "an open Security finding without a quote still blocks (#3866)"
+uv_round "Security" warning open
+assert_no_marker approved
+assert_jq '(.unverified_findings | length) == 0 and (.blocking_findings | length) == 1'
 
 case_begin "no reply-check entry on the same change still blocks, neither fixed nor answered"
 uv_round "Test Coverage" warning none
@@ -348,5 +366,140 @@ assert_still_blocks
 case_begin "the reviewed commit isn't available (file_changed null): fixed is not accepted"
 ef_round "Test Coverage" warning fixed "${approve}" ffffffffffffffffffffffffffffffffffffffff
 assert_still_blocks
+
+# --- a large round whose evidence left out the fix (#3866) ---
+# PR #3862's second round: 19 findings from seven reviewers, and the new tests are each larger
+# than the 6,000-byte related-diff cap, so reply-check saw none of them in full. It answered
+# `open` for three Test Coverage findings although the tests exist at HEAD. A: the code the
+# first round reviewed. B: a small change to every source file, plus the three test files.
+repo5=$(scratch_repo)
+src_file() { # NAME VERSION — 70 lines; VERSION is on lines 10, 40, 60 and 70
+  awk -v n="$1" -v v="$2" 'BEGIN { for (i = 1; i <= 70; i++)
+    printf "fn %s_%02d() { %s(%d); }\n", n, i, ((i % 30 == 10 || i == 60) ? v : "a"), i }'
+}
+mkdir -p "$repo5/src" "$repo5/scripts" "$repo5/tests"
+for f in runner api queue model web db auth; do src_file "$f" a > "$repo5/src/$f.rs"; done
+src_file verify a > "$repo5/scripts/verify.sh"
+git -C "$repo5" add -A && git -C "$repo5" commit -q -m "A"
+a5=$(git -C "$repo5" rev-parse HEAD)
+for f in runner api queue model web db auth; do src_file "$f" b > "$repo5/src/$f.rs"; done
+src_file verify b > "$repo5/scripts/verify.sh"
+# The queue's Test Coverage finding is still visible at HEAD: this line stays.
+printf 'fn queue_retry() { unchecked_retry(); }\n' >> "$repo5/src/queue.rs"
+big_test() { # NAME — about 7,500 bytes
+  awk -v n="$1" 'BEGIN { for (i = 0; i < 150; i++) printf "#[test] fn %s_%03d() { assert!(check(%d)); }\n", n, i, i }'
+}
+big_test runner_retries_after_limit > "$repo5/tests/runner_tests.rs"
+big_test api_rejects_a_bad_gate > "$repo5/tests/api_tests.rs"
+big_test verify_merge_fails_closed > "$repo5/tests/test-verify-and-merge.sh"
+git -C "$repo5" add -A && git -C "$repo5" commit -q -m "B: fixes and the tests"
+for t in runner_tests.rs api_tests.rs test-verify-and-merge.sh; do
+  [ "$(wc -c < "$repo5/tests/$t" | tr -d ' ')" -gt 6000 ] || die "tests/$t is not larger than the cap"
+done
+cd "$repo5" || die "cd failed"
+
+# step|file|line for each first-round finding.
+R3862='review-test-coverage|src/runner.rs|10
+review-test-coverage|src/api.rs|10
+review-test-coverage|scripts/verify.sh|10
+review-test-coverage|src/queue.rs|10
+review-architecture|src/model.rs|10
+review-architecture|src/web.rs|10
+review-architecture|src/db.rs|10
+review-error-handling|src/runner.rs|40
+review-error-handling|src/api.rs|40
+review-error-handling|src/queue.rs|40
+review-error-handling|src/web.rs|40
+review-dry-abstraction|src/model.rs|40
+review-dry-abstraction|src/db.rs|40
+review-dry-abstraction|src/auth.rs|40
+review-performance|src/db.rs|60
+review-performance|src/web.rs|60
+review-security|src/auth.rs|10
+review-security|src/api.rs|60
+review-doc-accuracy|src/model.rs|60'
+# Each with its display name, as submit-review records it.
+steps5=$(printf '%s\n' "$R3862" | jq -Rsc '
+  {"review-test-coverage": "Test Coverage", "review-architecture": "Architecture",
+   "review-error-handling": "Error Handling", "review-dry-abstraction": "DRY Abstraction",
+   "review-performance": "Performance", "review-security": "Security", "review-doc-accuracy": "Doc Accuracy"} as $names
+  | split("\n") | map(select(. != "") | split("|")
+    | {step: .[0], reviewer: $names[.[0]], file: .[1], line: (.[2] | tonumber)})')
+[ "$(jq length <<< "${steps5}")" -eq 19 ] || die "expected 19 findings"
+payload5=$(jq -nc --argjson s "${steps5}" '{v: 1, overall_approved: false, summary: "19", scope: "full", since: "",
+  reviewed_by: "all", answered_findings: [],
+  blocking_findings: [$s[] | {reviewer, file, line, severity: "warning", message: "\(.reviewer) finding at \(.file):\(.line)"}]}')
+body5=$(printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$payload5")")
+jq -nc --arg c "$a5" --arg b "$body5" --arg bot "$BOT" \
+  '[{id: 55, user: {login: $bot, type: "Bot"}, author_association: "NONE", state: "CHANGES_REQUESTED",
+     commit_id: $c, body: $b, submitted_at: "2026-01-02T00:00:00Z", html_url: "https://example/r/55"}]' > "$stub/reviews.json"
+
+# Reply-check: three Test Coverage findings open with no quote or one that isn't at HEAD, the
+# queue's open with a line that is at HEAD, the Security one open, the rest fixed or unverified.
+check5=$(jq -c '{answered: [], summary: "s", previous: map(
+  {reviewer: .step, file, line, reason: "r"} + (
+    if .step == "review-test-coverage" and .file == "src/runner.rs" then
+      {status: "open", reason: "the runner_tests.rs content that could hold one is not shown"}
+    elif .step == "review-test-coverage" and .file == "src/api.rs" then
+      {status: "open", quote: "fn api_has_no_test() {}"}
+    elif .step == "review-test-coverage" and .file == "scripts/verify.sh" then
+      {status: "open", quote: "verify_merge_fails_open", quote_file: "tests/test-verify-and-merge.sh"}
+    elif .step == "review-test-coverage" and .file == "src/queue.rs" then
+      {status: "open", quote: "fn queue_retry() { unchecked_retry(); }"}
+    elif .step == "review-security" and .file == "src/auth.rs" then {status: "open"}
+    elif .step == "review-doc-accuracy" then {status: "unverified"}
+    else {status: "fixed"} end))}' <<< "${steps5}")
+ALL5="review-test-coverage review-architecture review-error-handling review-dry-abstraction review-performance review-security review-doc-accuracy"
+
+# round5 REVIEWERS [ENV=VAL...] — fetch-previous-round at B, then the aggregate with check5 and
+# each of REVIEWERS (space-separated steps) running this round and approving.
+round5() {
+  local revs="$1" r entries prev5
+  shift
+  run_script fetch-previous-round.sh "${ENVV[@]}" "$@"
+  assert_exit 0
+  prev5=$(flow_output | jq -c .)
+  PREV5="${prev5}"
+  entries=("$(ctx fetch-previous-round "${prev5}")" "$(ctx fetch-pr-replies "${none_replies}")" "$(ctx review-reply-check "${check5}")")
+  for r in ${revs}; do entries+=("$(ctx "$r" "${approve}")"); done
+  PC=$(printf '%s\n' "${entries[@]}" | jq -cs '.')
+  run_script aggregate-reviews.sh PRIOR_CONTEXTS="${PC}"
+  assert_exit 0
+}
+is_blocking() { # FILE LINE
+  jq -e --arg f "$1" --argjson l "$2" 'any(.blocking_findings[]; .file == $f and .line == $l)' <<< "$(flow_output)" >/dev/null
+}
+
+case_begin "the #3862 round: unquoted Test Coverage opens with cut evidence are possibly fixed, not blocking"
+round5 "${ALL5}"
+jq -e '.previous_blocking | length == 19 and ([.[] | select(.reviewer == "Test Coverage")] | all(.evidence_complete == false))' \
+  <<< "${PREV5}" >/dev/null || fail "the Test Coverage findings' evidence should be incomplete"
+assert_no_marker approved
+assert_jq '(.blocking_findings | length) == 2'
+is_blocking src/queue.rs 10 || fail "the open finding quoted at HEAD should block"
+is_blocking src/auth.rs 10 || fail "the open Security finding should block"
+for f in src/runner.rs src/api.rs scripts/verify.sh; do
+  jq -e --arg f "$f" 'any(.unverified_findings[]; .file == $f and .line == 10 and .reviewer == "Test Coverage"
+    and (.reason | startswith("Reply check said open, but its evidence was cut off")))' <<< "$(flow_output)" >/dev/null \
+    || fail "$f:10 should be listed as possibly fixed"
+  ! is_blocking "$f" 10 || fail "$f:10 should not block"
+done
+assert_jq '[.unverified_findings[] | select(.reviewer == "Test Coverage")] | length == 3'
+assert_jq 'any(.unverified_findings[]; .reviewer == "Doc Accuracy")'
+
+case_begin "the #3862 round with every evidence item complete: the unquoted open blocks"
+round5 "${ALL5}" PREV_ROUND_MAX_RELATED_DIFF_CHARS=1000000 PREV_ROUND_MAX_TOTAL_EVIDENCE_CHARS=10000000 PREV_ROUND_MAX_OTHER_FILES_CHARS=100000
+jq -e '.previous_blocking | all(.evidence_complete == true)' <<< "${PREV5}" >/dev/null \
+  || fail "the evidence should be complete with raised caps"
+assert_no_marker approved
+is_blocking src/runner.rs 10 || fail "an unquoted open with complete evidence should block"
+assert_jq '[.unverified_findings[] | select(.reviewer == "Test Coverage")] | length == 0'
+
+case_begin "the #3862 round when Test Coverage didn't run: its open findings block"
+round5 "${ALL5/review-test-coverage /}"
+assert_no_marker approved
+for f in src/runner.rs src/api.rs scripts/verify.sh; do
+  is_blocking "$f" 10 || fail "$f:10 should block when Test Coverage didn't run"
+done
 
 finish

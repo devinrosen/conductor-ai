@@ -26,6 +26,11 @@
 //!   other files changed, the reviewer that raised the finding ran again with readable output
 //!   and didn't raise it again (not even off-diff), and it is neither Security nor critical.
 //!   When git can't tell whether the file changed, neither counts.
+//! - An `open` previous-round finding counts as unverified (#3866) when fetch-previous-round
+//!   says its evidence was incomplete (`evidence_complete: false`), review-reply-check quoted no
+//!   line that is in the file at git HEAD ([`HeadFiles`]: its `quote`, looked for in
+//!   `quote_file` and the cited file), and the unverified conditions above hold. A quote found
+//!   at HEAD, or a file git couldn't read, keeps it blocking.
 //! - A finding tagged `decision: N` within 1..decision_count of fetch-plan-decisions only
 //!   disputes a plan decision (#3484) and moves to `decided_findings`, unless it is Security
 //!   or critical.
@@ -37,7 +42,9 @@
 pub mod model;
 pub mod reviewers;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use regex_lite::Regex;
@@ -64,6 +71,70 @@ pub const NO_REVIEWER: &str = "no reviewer output was found in prior_contexts";
 /// Two findings this many lines apart or fewer can be one problem.
 const MERGE_WINDOW: f64 = 10.0;
 
+/// Files as they are at git HEAD, for the quote check of an `open` previous-round finding
+/// (#3866). `Ok(None)` when the path isn't in HEAD; `Err` when git couldn't read it, which
+/// counts as a found quote (the finding keeps blocking).
+pub trait HeadFiles {
+    fn read(&self, path: &str) -> Result<Option<String>, String>;
+}
+
+/// [`HeadFiles`] from `git show HEAD:<path>` in the current directory, cached per path.
+#[derive(Debug, Default)]
+pub struct GitHead {
+    cache: RefCell<BTreeMap<String, Result<Option<String>, String>>>,
+}
+
+impl GitHead {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// A path the quote check may read: relative, inside the repo, and not an option.
+fn readable_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.starts_with('-')
+        && !path.contains('\0')
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+impl HeadFiles for GitHead {
+    fn read(&self, path: &str) -> Result<Option<String>, String> {
+        if !readable_path(path) {
+            return Ok(None);
+        }
+        if let Some(hit) = self.cache.borrow().get(path) {
+            return hit.clone();
+        }
+        let got = git_show_head(path);
+        self.cache
+            .borrow_mut()
+            .insert(path.to_string(), got.clone());
+        got
+    }
+}
+
+fn git_show_head(path: &str) -> Result<Option<String>, String> {
+    let out = Command::new("git")
+        .arg("show")
+        .arg(format!("HEAD:{path}"))
+        .output()
+        .map_err(|e| format!("git show could not run: {e}"))?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    // A path that isn't in HEAD (deleted, never committed, or only on disk).
+    if err.contains("does not exist in")
+        || err.contains("exists on disk, but not in")
+        || (err.contains("path '") && err.contains("does not exist"))
+    {
+        return Ok(None);
+    }
+    Err(format!("git show HEAD:{path} failed: {}", err.trim()))
+}
+
 /// The aggregate when it could not be computed: the fail-closed error aggregate as one line
 /// of JSON, and the reason (for stderr). The caller decides the exit status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,8 +149,9 @@ pub struct ReviewStateFailure {
 pub fn review_state_json(
     prior_contexts: &str,
     warnings_block: bool,
+    head: &dyn HeadFiles,
 ) -> Result<String, ReviewStateFailure> {
-    match aggregate_text(prior_contexts, warnings_block) {
+    match aggregate_text(prior_contexts, warnings_block, head) {
         Ok(agg) => Ok(to_jq_json(&agg)),
         Err(message) => Err(ReviewStateFailure {
             json: to_jq_json(&AggregateError::new(&message)),
@@ -89,12 +161,16 @@ pub fn review_state_json(
 }
 
 /// [`aggregate`] over the raw `PRIOR_CONTEXTS` text.
-pub fn aggregate_text(prior_contexts: &str, warnings_block: bool) -> Result<Aggregate, String> {
+pub fn aggregate_text(
+    prior_contexts: &str,
+    warnings_block: bool,
+    head: &dyn HeadFiles,
+) -> Result<Aggregate, String> {
     if prior_contexts.trim().is_empty() {
         return Err(NOT_AN_ARRAY.to_string());
     }
     let entries = parse_prior_contexts(prior_contexts).ok_or_else(|| NOT_AN_ARRAY.to_string())?;
-    aggregate(&entries, warnings_block)
+    aggregate(&entries, warnings_block, head)
 }
 
 /// One reviewer of this round: fresh (ran) or carried from the disputed review.
@@ -128,6 +204,8 @@ struct Prev {
     last_change: String,
     /// The cited file didn't change, but git shows that other files did.
     elsewhere: bool,
+    /// review-reply-check said open, but the evidence was cut and no quote was found (#3866).
+    downgraded_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +231,12 @@ struct TrustedReply {
 
 /// The aggregate of the reviewers' outputs in `entries` (the parsed `prior_contexts` array).
 /// An entry that is neither an object nor null is an error, as is a round with no reviewer.
-pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, String> {
+/// `head` reads files at git HEAD for the quote check of an `open` previous-round finding.
+pub fn aggregate(
+    entries: &[Value],
+    warnings_block: bool,
+    head: &dyn HeadFiles,
+) -> Result<Aggregate, String> {
     let mut all = Vec::with_capacity(entries.len());
     for v in entries {
         match v {
@@ -331,6 +414,16 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
         let settled_elsewhere =
             elsewhere && looked_again.is_some_and(|out| !raised_off_diff(out, &f));
         let says_answered = status_is("answered") || ans.is_some();
+        // fetch-previous-round cut or left out some of the evidence (#3866); absent means
+        // complete, as from an older base.
+        let evidence_cut = p.get("evidence_complete") == Some(&Value::Bool(false));
+        let could_be_unverified = (file_changed && looked_again.is_some()) || settled_elsewhere;
+        // Read files only when the answer can change the outcome.
+        let downgraded_open = status_is("open")
+            && evidence_cut
+            && could_be_unverified
+            && !says_answered
+            && s.is_some_and(|s| quote_check(head, s, &f.file) == QuoteCheck::NotFound);
         let state = if reviewer_findings
             .iter()
             .any(|w| w.f.reviewer == f.reviewer && same_place(&w.f.file, &w.f.line, &f))
@@ -350,6 +443,8 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             }
         } else if status_is("fixed") && elsewhere {
             PrevState::Unconfirmed
+        } else if downgraded_open {
+            PrevState::Unverified
         } else {
             PrevState::Open
         };
@@ -372,6 +467,7 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
             reason: s.map(|s| text(s, "reason")).unwrap_or_default(),
             last_change: text(p, "last_change"),
             elsewhere,
+            downgraded_open,
         });
     }
 
@@ -425,7 +521,11 @@ pub fn aggregate(entries: &[Value], warnings_block: bool) -> Result<Aggregate, S
                     line: c.f.line.clone(),
                     severity: c.f.severity,
                     carried_from: c.carried_from.clone(),
-                    reason: one_line_reason(&c.reason),
+                    reason: if c.downgraded_open {
+                        one_line_reason(&format!("{DOWNGRADED_OPEN}{}", c.reason))
+                    } else {
+                        one_line_reason(&c.reason)
+                    },
                     last_change: (!c.last_change.is_empty()).then(|| c.last_change.clone()),
                     in_other_file: c.elsewhere.then_some(true),
                     message: format!(
@@ -947,6 +1047,92 @@ fn raised_off_diff(out: &ReviewerOutput, f: &Finding) -> bool {
         .into_iter()
         .filter_map(Value::as_object)
         .any(|o| same_place(&text(o, "file"), &number(o, "line"), f))
+}
+
+/// The start of a downgraded `open` finding's unverified reason (#3866).
+const DOWNGRADED_OPEN: &str =
+    "Reply check said open, but its evidence was cut off and it quoted no line found at HEAD: ";
+
+/// Whether review-reply-check's quote of an `open` finding is in the code at HEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteCheck {
+    Found,
+    /// No quote, or a quote that is in neither file at HEAD.
+    NotFound,
+    /// Git couldn't read a file; counts as found, so the finding keeps blocking.
+    Unknown,
+}
+
+/// Look for a reply-check entry's `quote` in its `quote_file` and in the cited file at HEAD.
+/// Lenient on purpose: whitespace is collapsed, each quote line only has to be part of some
+/// line of the file, and a `N: ` excerpt prefix or a `+`/`-` diff marker may be left in. A
+/// lenient match only keeps a finding blocking.
+fn quote_check(head: &dyn HeadFiles, entry: &Object, cited_file: &str) -> QuoteCheck {
+    let quote = match entry.get("quote") {
+        Some(Value::String(q)) => q.clone(),
+        _ => return QuoteCheck::NotFound,
+    };
+    let lines: Vec<String> = quote
+        .lines()
+        .map(collapse_space)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return QuoteCheck::NotFound;
+    }
+    let mut files: Vec<String> = Vec::new();
+    if let Some(Value::String(qf)) = entry.get("quote_file") {
+        let qf = qf.trim();
+        if !qf.is_empty() {
+            files.push(qf.to_string());
+        }
+    }
+    if !files.iter().any(|f| f == cited_file) {
+        files.push(cited_file.to_string());
+    }
+    let mut unknown = false;
+    for path in &files {
+        match head.read(path) {
+            Ok(Some(content)) => {
+                let file_lines: Vec<String> = content.lines().map(collapse_space).collect();
+                let has = |q: &str| !q.is_empty() && file_lines.iter().any(|l| l.contains(q));
+                if lines
+                    .iter()
+                    .all(|q| quote_variants(q).iter().any(|v| has(v)))
+                {
+                    return QuoteCheck::Found;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => unknown = true,
+        }
+    }
+    if unknown {
+        QuoteCheck::Unknown
+    } else {
+        QuoteCheck::NotFound
+    }
+}
+
+/// A quote line as given, without a leading `N: ` excerpt prefix, and without a leading
+/// `+`/`-` diff marker.
+fn quote_variants(line: &str) -> Vec<String> {
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| Regex::new(r"^[0-9]+: ?").expect("valid regex"));
+    let mut out = vec![line.to_string()];
+    let unnumbered = prefix.replace(line, "").into_owned();
+    if unnumbered != line {
+        out.push(unnumbered.trim().to_string());
+    }
+    if let Some(rest) = line.strip_prefix(['+', '-']) {
+        out.push(rest.trim().to_string());
+    }
+    out
+}
+
+/// Trimmed, with each run of whitespace as one space.
+fn collapse_space(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A review-reply-check entry about a previous-round finding: same reviewer, file and line.
