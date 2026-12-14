@@ -1,0 +1,3526 @@
+{
+  "components": {
+    "schemas": {
+      "AdmissionDecision": {
+        "properties": {
+          "admitted": {
+            "type": "boolean"
+          },
+          "checked_at": {
+            "type": "string"
+          },
+          "five_hour": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WindowCheck"
+              }
+            ]
+          },
+          "forced": {
+            "description": "Admitted only because of `force`: the check would have refused.",
+            "type": "boolean"
+          },
+          "message": {
+            "description": "The human sentence; the text of the refusal error.",
+            "type": "string"
+          },
+          "probe_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probed": {
+            "type": "boolean"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AdmissionReason"
+          },
+          "repo_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seven_day": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WindowCheck"
+              }
+            ]
+          },
+          "size": {
+            "$ref": "#/components/schemas/RunSize"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "admitted",
+          "forced",
+          "reason",
+          "workflow",
+          "size",
+          "checked_at",
+          "probed",
+          "message"
+        ],
+        "type": "object"
+      },
+      "AdmissionReason": {
+        "enum": [
+          "fits",
+          "resets_before_end",
+          "disabled",
+          "no_agent_steps",
+          "unknown_usage",
+          "five_hour_over",
+          "seven_day_over"
+        ],
+        "type": "string"
+      },
+      "AgentRun": {
+        "description": "A single agent run as conductor persists it.\n\nDefined natively here (not re-exported from runkon-runtimes) so that\nconductor-domain fields (`worktree_id`, `repo_id`,\n`parent_run_id`, `bot_name`, `plan`) and the conductor-only\n`WaitingForFeedback` status stay out of the portable crate. The runtime\nlayer sees a [`runkon_runtimes::RunHandle`] subset; conversion happens at\nthe boundary in [`SqliteHostAdapter`](crate::runtime::adapter::SqliteHostAdapter).",
+        "properties": {
+          "bot_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cache_creation_input_tokens": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cache_read_input_tokens": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cost_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "duration_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "idle_since": {
+            "description": "When an interactive session (RFC 021) entered `idle`; `None` otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_tokens": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "log_file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "num_turns": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "output_tokens": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parent_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "prompt": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "runtime": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentRunStatus"
+          },
+          "subprocess_pid": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subprocess_started_at": {
+            "description": "Start time of the process in `subprocess_pid`, used by the reaper's PID-reuse guard.\n`None` for rows written before migration 087 / before this was recorded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "usage_estimated": {
+            "description": "True when the token columns are per-message sums from a transcript rather than the\nsession's `cost-state` totals (RFC 021 §9): approximate, and `cost_usd` may be stale.",
+            "type": "boolean"
+          },
+          "worktree_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "prompt",
+          "status",
+          "started_at"
+        ],
+        "type": "object"
+      },
+      "AgentRunStatus": {
+        "description": "Lifecycle status of a conductor agent run.\n\nDefined natively in conductor-core (not re-exported from runkon-runtimes)\nso that workflow-engine states like `WaitingForFeedback` — which no\nruntime in `runkon-runtimes` ever emits — stay out of the portable crate.\nConvert to the runtime-layer [`runkon_runtimes::RunStatus`] at the\nboundary; `WaitingForFeedback` and `Idle` collapse to `RunStatus::Running` since\nthe runtime sees a paused-for-feedback run as \"logically still active,\nnot yet terminal\".",
+        "enum": [
+          "running",
+          "waiting_for_feedback",
+          "idle",
+          "completed",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "BlockedOn": {
+        "description": "Describes what a workflow run is currently blocked on when in `Waiting` status.\n\n`gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus\n`step_name` with status `waiting`.",
+        "oneOf": [
+          {
+            "properties": {
+              "gate_name": {
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "human_approval"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "gate_name",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "gate_name": {
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "human_review"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "gate_name",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "approvals_needed": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "gate_name": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "pr_approval"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "gate_name",
+              "approvals_needed",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "gate_name": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "pr_checks"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "gate_name",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A gate whose type has no dedicated variant (for example a custom resolver type).",
+            "properties": {
+              "gate_name": {
+                "type": "string"
+              },
+              "gate_type": {
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "prompt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "gate"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "gate_name",
+              "gate_type",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ConductorWorkflowRun": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WorkflowRun"
+          },
+          {
+            "properties": {
+              "default_bot_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "repo_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stop_reason": {
+                "description": "Set on a run that ended on purpose, so every surface can show it as stopped: a\n`stopped` run (#3747, a `FLOW_STOP:` script or a `stop` statement; the reason comes\nfrom the run's `error`), or a `failed` run whose deepest failed step is a legacy\n`conductor-stop:` line or a person's gate rejection (#3611; its status stays `failed`).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "target_label": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ticket_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "usage_limit": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/UsageLimitState",
+                    "description": "Set on a run that failed on a Claude usage limit and can resume later (#3492)."
+                  }
+                ]
+              },
+              "worktree_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "Conductor-specific metadata alongside a harness-neutral WorkflowRun.\n\n`#[serde(flatten)]` preserves the JSON wire shape — all fields appear at the\ntop level of the serialised object, identical to the old `WorkflowRun` layout.\n`Deref` lets call sites read harness-neutral fields (`run.id`, `run.status`, …)\nwithout changing anything."
+      },
+      "Confidence": {
+        "description": "Confidence level for a time estimate, derived from sample size and variance.",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "type": "string"
+      },
+      "ErrorResponse": {
+        "description": "The JSON body of every error a handler answers.",
+        "properties": {
+          "admission": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AdmissionDecision",
+                "description": "The usage check that refused the run. Only on the 409 of a refused resume."
+              }
+            ]
+          },
+          "error": {
+            "description": "What went wrong, in words for a person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Estimate": {
+        "description": "A time estimate with confidence bounds.",
+        "properties": {
+          "confidence": {
+            "$ref": "#/components/schemas/Confidence",
+            "description": "Confidence level based on sample size and variance."
+          },
+          "high_ms": {
+            "description": "Upper bound (p75) in milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "low_ms": {
+            "description": "Lower bound (p25) in milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "point_ms": {
+            "description": "Best-guess duration in milliseconds.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "point_ms",
+          "low_ms",
+          "high_ms",
+          "confidence"
+        ],
+        "type": "object"
+      },
+      "FeedbackOption": {
+        "description": "A selectable option for `SingleSelect` / `MultiSelect` feedback types.",
+        "properties": {
+          "label": {
+            "description": "Human-readable label shown to the user.",
+            "type": "string"
+          },
+          "value": {
+            "description": "Machine-readable value sent back as the response.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "label"
+        ],
+        "type": "object"
+      },
+      "FeedbackRequest": {
+        "description": "A human-in-the-loop feedback request created by an agent run.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "feedback_type": {
+            "$ref": "#/components/schemas/FeedbackType",
+            "description": "The kind of input requested (text, confirm, single_select, multi_select)."
+          },
+          "id": {
+            "type": "string"
+          },
+          "options": {
+            "description": "Selectable options for `SingleSelect` / `MultiSelect` types.",
+            "items": {
+              "$ref": "#/components/schemas/FeedbackOption"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "prompt": {
+            "description": "The question or context the agent is asking about.",
+            "type": "string"
+          },
+          "responded_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response": {
+            "description": "The user's response (populated when status changes to `FeedbackStatus::Responded`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FeedbackStatus"
+          },
+          "timeout_secs": {
+            "description": "Per-request timeout in seconds. `None` means wait indefinitely.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "prompt",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "FeedbackStatus": {
+        "description": "Status of a human-in-the-loop feedback request.",
+        "enum": [
+          "pending",
+          "responded",
+          "dismissed"
+        ],
+        "type": "string"
+      },
+      "FeedbackType": {
+        "description": "Type of feedback being requested from the user.",
+        "enum": [
+          "text",
+          "confirm",
+          "single_select",
+          "multi_select"
+        ],
+        "type": "string"
+      },
+      "GateActionRequest": {
+        "properties": {
+          "feedback": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "selections": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "GateAnswerResponse": {
+        "description": "A recorded gate answer.",
+        "properties": {
+          "message": {
+            "description": "Says that the run waits. Only there when `waiting_for_slot` is true.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`approved` or `rejected`.",
+            "type": "string"
+          },
+          "step_id": {
+            "description": "The gate's step.",
+            "type": "string"
+          },
+          "waiting_for_slot": {
+            "description": "True when the run belongs to a queue item and waits for a free slot before it goes on.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "status",
+          "step_id",
+          "waiting_for_slot"
+        ],
+        "type": "object"
+      },
+      "GatePlan": {
+        "description": "A waiting gate's plan file.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "plan_path": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "Size of the file on disk.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "`content` holds only the first `GATE_PLAN_MAX_BYTES` of the file.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "run_id",
+          "step_id",
+          "step_name",
+          "plan_path",
+          "content",
+          "size_bytes",
+          "truncated"
+        ],
+        "type": "object"
+      },
+      "GateRejectRequest": {
+        "properties": {
+          "feedback": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "HealthResponse": {
+        "properties": {
+          "built_at": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version",
+          "built_at"
+        ],
+        "type": "object"
+      },
+      "OpenRepoSessionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "new_session": {
+            "description": "Start fresh instead of resuming the newest past session. A live session is still returned.",
+            "type": "boolean"
+          },
+          "prompt": {
+            "description": "Start prompt. Ignored when a session is already live.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "window": {
+            "description": "tmux window name, for when the default one is taken. Only ASCII letters, digits, `_`\nand `-`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "description": "Worktree to open the session in; leave out for the repo's main checkout.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OpenRepoSessionResponse": {
+        "properties": {
+          "attach_command": {
+            "description": "Command that attaches to the session's tmux window. Null for a session outside tmux.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "handle": {
+            "description": "Identifies the session in `GET /api/sessions/{handle}`. Null when its process is unknown.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_control_url": {
+            "description": "Opens the session in the Claude app. Null until Remote Control connects.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The session's agent run. Null until the session hook has recorded it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/OpenedSessionState"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "OpenedSessionState": {
+        "enum": [
+          "started",
+          "resumed",
+          "live"
+        ],
+        "type": "string"
+      },
+      "ParkedFrom": {
+        "description": "Which lane parked an item.",
+        "enum": [
+          "run",
+          "merge",
+          "dependency"
+        ],
+        "type": "string"
+      },
+      "QueueState": {
+        "description": "Where a queue item is in its life. `pending` and `ready` are decided by [`readiness`];\nthe rest belong to the runner.",
+        "enum": [
+          "pending",
+          "ready",
+          "running",
+          "gated",
+          "approved",
+          "merging",
+          "merged",
+          "parked",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "QueueStatus": {
+        "description": "The runner and the items, as `conductor queue status --json`, `conductor_queue_status` and\n`GET /api/queue` return them. An absent value is `null`, never a missing key.",
+        "properties": {
+          "items": {
+            "description": "In queue order.",
+            "items": {
+              "$ref": "#/components/schemas/QueueStatusItem"
+            },
+            "type": "array"
+          },
+          "runner": {
+            "$ref": "#/components/schemas/RunnerStatus"
+          }
+        },
+        "required": [
+          "runner",
+          "items"
+        ],
+        "type": "object"
+      },
+      "QueueStatusBlocker": {
+        "description": "A ticket an item waits on.",
+        "properties": {
+          "base_branch": {
+            "description": "The branch a PR for the blocker has to merge into.",
+            "type": "string"
+          },
+          "origin": {
+            "description": "Where the dependency came from: `declared`, `github_relation` or `github_body`.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked.",
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "ticket_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "ticket",
+          "ticket_id",
+          "title",
+          "base_branch",
+          "reason",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "QueueStatusGate": {
+        "description": "A gate that waits for a person, also in `queue wait`.",
+        "properties": {
+          "gate_type": {
+            "type": "string"
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run that owns the gate (a child's, maybe): the one to answer.",
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "waiting_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "run_id",
+          "step_name",
+          "gate_type"
+        ],
+        "type": "object"
+      },
+      "QueueStatusItem": {
+        "description": "One item of [`QueueStatus`].",
+        "properties": {
+          "base_branch": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "merge_run_id": {
+            "description": "The `verify-and-merge` run for the item's PR.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parked_from": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ParkedFrom"
+              }
+            ]
+          },
+          "parked_on": {
+            "description": "The parked item a `dependency` park waits on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "pr_number": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "The repo's slug.",
+            "type": "string"
+          },
+          "resume_from_step": {
+            "description": "The step the runner resumes the item's run from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sign_off": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SignOff"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueueState"
+          },
+          "ticket": {
+            "description": "The ticket's number or key in its tracker.",
+            "type": "string"
+          },
+          "ticket_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "waiting_for_merge": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusMerge",
+                "description": "The merge a `ready` item is held by."
+              }
+            ]
+          },
+          "waiting_for_slot": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusSlot",
+                "description": "The answered gate of a `gated` item whose run waits for a free slot."
+              }
+            ]
+          },
+          "waiting_gate": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusGate",
+                "description": "The gate where the item's run waits for a person."
+              }
+            ]
+          },
+          "waiting_on": {
+            "description": "The blockers that keep a `pending` item from starting.",
+            "items": {
+              "$ref": "#/components/schemas/QueueStatusBlocker"
+            },
+            "type": "array"
+          },
+          "workflow": {
+            "type": "string"
+          },
+          "workflow_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "position",
+          "repo",
+          "ticket",
+          "ticket_id",
+          "title",
+          "url",
+          "state",
+          "base_branch",
+          "workflow",
+          "created_at",
+          "updated_at",
+          "waiting_on"
+        ],
+        "type": "object"
+      },
+      "QueueStatusMerge": {
+        "description": "The merge a `ready` item is held by.",
+        "properties": {
+          "base_branch": {
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/QueueState",
+            "description": "`approved` or `merging`."
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "ticket",
+          "base_branch",
+          "state"
+        ],
+        "type": "object"
+      },
+      "QueueStatusSlot": {
+        "description": "An answered gate whose run waits for a free slot.",
+        "properties": {
+          "answered_at": {
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that owns the gate (a child's, maybe).",
+            "type": "string"
+          },
+          "step_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "step_name",
+          "answered_at"
+        ],
+        "type": "object"
+      },
+      "Repo": {
+        "properties": {
+          "allow_agent_issue_creation": {
+            "description": "Whether agents are allowed to create issues in the issue tracker for this repo.",
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "default_branch": {
+            "description": "Effective default branch, resolved from per-repo `.conductor/config.toml`\nthen global config. Not stored in DB — computed on load.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "local_path": {
+            "type": "string"
+          },
+          "model": {
+            "description": "Per-repo model from `.conductor/config.toml`. Not stored in DB — computed on load.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remote_url": {
+            "type": "string"
+          },
+          "runtime_overrides": {
+            "description": "JSON-serialized per-repo runtime overrides (RFC 007). None means use global config.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slug": {
+            "type": "string"
+          },
+          "workspace_dir": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "local_path",
+          "remote_url",
+          "default_branch",
+          "workspace_dir",
+          "created_at",
+          "allow_agent_issue_creation"
+        ],
+        "type": "object"
+      },
+      "ResumeWorkflowRequest": {
+        "properties": {
+          "force": {
+            "description": "Resume even if the usage admission check refuses; recorded on the run.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "from_step": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restart": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RunActionResponse": {
+        "description": "A run that was cancelled, or that is being resumed.",
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "status": {
+            "description": "`cancelled` or `resuming`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "RunSize": {
+        "properties": {
+          "cost_usd": {
+            "format": "double",
+            "type": "number"
+          },
+          "duration_secs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "samples": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RunSizeSource"
+          }
+        },
+        "required": [
+          "cost_usd",
+          "duration_secs",
+          "samples",
+          "source"
+        ],
+        "type": "object"
+      },
+      "RunSizeSource": {
+        "enum": [
+          "repo",
+          "all_repos",
+          "default"
+        ],
+        "type": "string"
+      },
+      "RunnerStatus": {
+        "description": "The `queue_runner` row and whether its process is live, as `queue status` shows it.",
+        "properties": {
+          "admission_hold_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "admission_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "build": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heartbeat_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running": {
+            "description": "A process holds the claim, is alive and has heartbeated recently.",
+            "type": "boolean"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stop_requested_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "running"
+        ],
+        "type": "object"
+      },
+      "SessionLinkResponse": {
+        "properties": {
+          "handle": {
+            "type": "string"
+          },
+          "live": {
+            "description": "False once the session has ended; stop polling then.",
+            "type": "boolean"
+          },
+          "remote_control_url": {
+            "description": "Opens the session in the Claude app. Null until Remote Control connects.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "handle",
+          "live"
+        ],
+        "type": "object"
+      },
+      "SignOff": {
+        "description": "Whether a parked item waits for a person's sign-off on a review that was posted as a\nCOMMENT (`needed`), or already has it (`given`, set by `queue approve`).",
+        "enum": [
+          "needed",
+          "given"
+        ],
+        "type": "string"
+      },
+      "StepLogResponse": {
+        "description": "A step's log, as text.",
+        "properties": {
+          "log": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "log"
+        ],
+        "type": "object"
+      },
+      "SubmitFeedbackBody": {
+        "properties": {
+          "response": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "response"
+        ],
+        "type": "object"
+      },
+      "UsageLimitState": {
+        "description": "A usage-limit failure waiting for its window to reset.",
+        "properties": {
+          "auto_resumes": {
+            "description": "Automatic resumes so far.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "resume_after": {
+            "description": "RFC 3339 time the rejected window resets.",
+            "type": "string"
+          },
+          "waiter_pid": {
+            "description": "PID of the detached waiter, while one is waiting.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "resume_after",
+          "auto_resumes"
+        ],
+        "type": "object"
+      },
+      "WindowCheck": {
+        "properties": {
+          "estimated_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "k": {
+            "description": "Points per dollar.",
+            "format": "double",
+            "type": "number"
+          },
+          "projected_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "projected_points": {
+            "format": "double",
+            "type": "number"
+          },
+          "resets_at": {
+            "description": "RFC 3339.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resets_at_local": {
+            "description": "`resets_at` in local time, as shown to the user.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threshold_pct": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "estimated_pct",
+          "k",
+          "projected_points",
+          "projected_pct",
+          "threshold_pct"
+        ],
+        "type": "object"
+      },
+      "WorkflowRun": {
+        "description": "A workflow run record from the database.",
+        "properties": {
+          "blocked_on": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BlockedOn"
+              }
+            ]
+          },
+          "definition_snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dismissed": {
+            "type": "boolean"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it\nstopped.\n\n[`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "iteration": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "parent_run_id": {
+            "type": "string"
+          },
+          "parent_workflow_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkflowRunStatus"
+          },
+          "total_duration_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "workflow_name": {
+            "type": "string"
+          },
+          "workflow_title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "workflow_name",
+          "parent_run_id",
+          "status",
+          "dry_run",
+          "trigger",
+          "started_at",
+          "inputs",
+          "iteration",
+          "dismissed"
+        ],
+        "type": "object"
+      },
+      "WorkflowRunResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ConductorWorkflowRun"
+          },
+          {
+            "properties": {
+              "active_steps": {
+                "items": {
+                  "$ref": "#/components/schemas/WorkflowRunStep"
+                },
+                "type": "array"
+              },
+              "current_iteration": {
+                "description": "Current iteration for do-while loops (0 = first pass).",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "current_step": {
+                "description": "Position of the current (or last completed/failed) step (1-indexed).",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "current_step_name": {
+                "description": "Name of the current active step (for display).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "estimate_confidence": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Confidence",
+                    "description": "Confidence level for the remaining-time estimate."
+                  }
+                ]
+              },
+              "estimated_duration_ms": {
+                "description": "Estimated total workflow duration in milliseconds (hybrid: LLM + historical).",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "estimated_remaining_high_ms": {
+                "description": "Upper bound (p75) of `estimated_remaining_ms`, covering the same steps.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "estimated_remaining_low_ms": {
+                "description": "Lower bound (p25) of `estimated_remaining_ms`, covering the same steps.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "estimated_remaining_ms": {
+                "description": "Estimated milliseconds left in the whole run, for in-progress runs. Includes the steps\nthat haven't started. For the time left in the current step, use `step_estimates` and\nthe active step's `started_at`.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_iterations": {
+                "description": "Max iterations configured for the active do-while loop, if any.",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "repo_slug": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "step_estimates": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/Estimate"
+                },
+                "description": "Per-step time estimates for active runs (step_name → estimate), set whenever the\nworkflow has step history. A step's estimate less the time since its `started_at` is\nthe time left in that step.",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "total_steps": {
+                "description": "Total number of steps in the workflow definition (from definition_snapshot).",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "worktree_slug": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.\nPreserves the exact JSON shape clients expect (active_steps is omitted when empty)."
+      },
+      "WorkflowRunStatus": {
+        "description": "Status of a workflow run.",
+        "enum": [
+          "pending",
+          "running",
+          "completed",
+          "failed",
+          "cancelled",
+          "waiting",
+          "stopped",
+          "needs_resume",
+          "cancelling"
+        ],
+        "type": "string"
+      },
+      "WorkflowRunStep": {
+        "description": "A workflow step execution record from the database.",
+        "properties": {
+          "can_commit": {
+            "type": "boolean"
+          },
+          "child_run_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "condition_expr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "condition_met": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "context_out": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fan_out_completed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fan_out_failed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fan_out_skipped": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "fan_out_total": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gate_approved_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_approved_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_feedback": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_options": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_selections": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_timeout": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "gate_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "iteration": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "markers_out": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output_file": {
+            "description": "Meaning depends on `role`: for agent rows it is the prior-output file\n(feeds `{{prior_output_file}}`); for `STEP_ROLE_SCRIPT` rows it is the\nhost-owned capped stderr log (#183), which must not be restored as a\nprior output. Check `role` before treating this as a prior-output path.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parallel_group_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "result_text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retry_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "role": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorkflowStepStatus"
+          },
+          "step_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "structured_output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow_run_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "workflow_run_id",
+          "step_name",
+          "role",
+          "can_commit",
+          "status",
+          "position",
+          "iteration",
+          "retry_count",
+          "fan_out_completed",
+          "fan_out_failed",
+          "fan_out_skipped"
+        ],
+        "type": "object"
+      },
+      "WorkflowRunStepView": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WorkflowRunStep"
+          },
+          {
+            "properties": {
+              "attempt": {
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_attempts": {
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "max_retry_attempts": {
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "retry_attempt": {
+                "description": "Set when the step is a retry of a repeat or loop attempt.",
+                "format": "int32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "A run step plus its \"attempt x of up to y\" label, for the steps endpoint. Flattened,\nso the JSON is the plain step with the attempt fields added only for a step that can\nrun more than once (a written-out repeat, a loop iteration or a retry)."
+      },
+      "WorkflowStepStatus": {
+        "description": "Status of a single workflow step execution.",
+        "enum": [
+          "pending",
+          "running",
+          "completed",
+          "failed",
+          "skipped",
+          "waiting",
+          "timed_out",
+          "stopped"
+        ],
+        "type": "string"
+      },
+      "Worktree": {
+        "properties": {
+          "base_branch": {
+            "description": "The branch this worktree was created from. NULL means the repo's default branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "branch": {
+            "type": "string"
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "description": "Per-worktree default model override. Overrides global config; overridden by per-run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "repo_id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/WorktreeStatus"
+          },
+          "ticket_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "repo_id",
+          "slug",
+          "branch",
+          "path",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "WorktreeStatus": {
+        "description": "Typed representation of the three worktree lifecycle states stored in the DB.",
+        "enum": [
+          "active",
+          "merged",
+          "abandoned"
+        ],
+        "type": "string"
+      },
+      "WorktreeWithStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Worktree"
+          },
+          {
+            "properties": {
+              "agent_status": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/AgentRunStatus"
+                  }
+                ]
+              },
+              "ticket_number": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ticket_title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ticket_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "A `Worktree` augmented with the status of its latest agent run and linked ticket info.\nReturned by `WorktreeManager::get_by_id_enriched` and `list_by_repo_id_enriched`."
+      }
+    }
+  },
+  "info": {
+    "description": "REST API for the Conductor multi-repo orchestration tool.\n\n**Access.** The API has no login: anyone who can reach the server's port can call it. By default the server listens on 127.0.0.1 only.\n\n**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes from another machine. A proxy on this machine, such as `tailscale serve`, connects from localhost, so the requests it forwards are accepted.\n\n**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) with an empty body.",
+    "license": {
+      "identifier": "MIT",
+      "name": "MIT"
+    },
+    "title": "Conductor API",
+    "version": "unversioned"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/agent/runs": {
+      "get": {
+        "operationId": "list_all_agent_runs",
+        "parameters": [
+          {
+            "description": "Only runs with this status: `running`, `waiting_for_feedback`, `idle`, `completed`,\n`failed` or `cancelled`. Left out or empty, runs with any status are returned.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AgentRun"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of all agent runs"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unknown status (JSON), or malformed query string (plain text)"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List the newest agent runs of all repos, up to 500.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agent/runs/{id}": {
+      "get": {
+        "operationId": "get_agent_run_by_id",
+        "parameters": [
+          {
+            "description": "Agent run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentRun"
+                }
+              }
+            },
+            "description": "Agent run"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent run not found: this route answers 400, not 404"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Get one agent run.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agent/runs/{id}/feedback": {
+      "get": {
+        "description": "An unknown run ID gives an empty list.",
+        "operationId": "get_agent_run_feedback_by_run_id",
+        "parameters": [
+          {
+            "description": "Agent run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FeedbackRequest"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of feedback requests for the run"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List the questions an agent run has asked, with their answers.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/events": {
+      "get": {
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step` and `queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "operationId": "event_stream",
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The event stream, which stays open"
+          }
+        },
+        "summary": "Stream live events, as server-sent events.",
+        "tags": [
+          "events"
+        ]
+      }
+    },
+    "/api/queue": {
+      "get": {
+        "description": "The fields of `conductor queue status --json`, read from the database alone: a request never\nasks GitHub and changes nothing. So `waiting_on[].reason` is always `not_merged`, and readiness\nis what the queue runner or `conductor queue status` last stored.",
+        "operationId": "get_queue",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            },
+            "description": "The queue runner's state and the unfinished items in queue order. Merged and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show the milestone queue: the runner's state and the unfinished items.",
+        "tags": [
+          "queue"
+        ]
+      }
+    },
+    "/api/repos": {
+      "get": {
+        "operationId": "list_repos",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Repo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of registered repos"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List the registered repos.",
+        "tags": [
+          "repos"
+        ]
+      }
+    },
+    "/api/repos/{id}/sessions": {
+      "post": {
+        "description": "It doesn't switch tmux focus. Only requests from localhost are accepted.",
+        "operationId": "open_repo_session",
+        "parameters": [
+          {
+            "description": "Repo ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenRepoSessionRequest"
+              }
+            }
+          },
+          "description": "Where and how to open the session",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenRepoSessionResponse"
+                }
+              }
+            },
+            "description": "Session started, resumed or already live"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Not called from localhost, missing checkout, inactive worktree or tmux failure (JSON), or the body is not valid JSON (plain text)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repo not found, or worktree not found in it"
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request has no JSON `Content-Type`"
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The JSON body has an unknown field, or one of the wrong type"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Open, resume or find the Claude session of a repo's main checkout or one of its worktrees.",
+        "tags": [
+          "sessions"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/repos/{id}/worktrees": {
+      "get": {
+        "operationId": "list_worktrees",
+        "parameters": [
+          {
+            "description": "Repo ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When true, include merged/abandoned worktrees. Defaults to false (completed worktrees hidden).",
+            "in": "query",
+            "name": "show_completed",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorktreeWithStatus"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of worktrees for repo"
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Malformed query string, answered as plain text"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repo not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List a repo's worktrees, without the merged and abandoned ones unless asked for.",
+        "tags": [
+          "worktrees"
+        ]
+      }
+    },
+    "/api/sessions/{handle}": {
+      "get": {
+        "description": "Poll it after opening a session with `POST /api/repos/{id}/sessions`. Only requests from\nlocalhost are accepted.",
+        "operationId": "get_session_link",
+        "parameters": [
+          {
+            "description": "Handle returned by POST /api/repos/{id}/sessions",
+            "in": "path",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLinkResponse"
+                }
+              }
+            },
+            "description": "Whether the session is running, and its link when known"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost, or malformed handle"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Get a session's Remote Control link, and whether the session is still running.",
+        "tags": [
+          "sessions"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/workflows/runs": {
+      "get": {
+        "description": "Without a `status`, only runs that are running, waiting or pending are listed.",
+        "operationId": "list_all_workflow_runs_handler",
+        "parameters": [
+          {
+            "description": "Comma-separated list of statuses. Defaults to running, waiting, pending (owned by the manager layer).",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter by repo id or slug. When provided, only runs associated with this repo are returned.",
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Filter by worktree id. When provided, only that worktree's runs are returned.",
+            "in": "query",
+            "name": "worktree",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Maximum number of runs to return, newest first. Defaults to 50; values above 500 are clamped to 500.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Number of runs to skip (for paging). Defaults to 0.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Include runs on merged or abandoned worktrees. Defaults to true when `worktree` is given\nor every requested status is terminal (completed, failed, cancelled), otherwise false.",
+            "in": "query",
+            "name": "include_inactive",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Include dry-run runs (`conductor workflow validate --dry-run` smokes and runs started with\ndry run) and their child runs. Defaults to false.",
+            "in": "query",
+            "name": "include_dry_run",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Leave out child runs (those with a parent run). `limit` and `offset` then count only\ntop-level runs. Defaults to false.",
+            "in": "query",
+            "name": "top_level_only",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Find runs by ticket, linked to the run directly or through its worktree. Digits, with an\noptional leading `#`, match a whole number in the ticket's number, key or title, so `41`\ndoesn't find 410. Other text matches any part of the key or title, ignoring case. Blank\ntext doesn't filter.",
+            "in": "query",
+            "name": "ticket",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkflowRunResponse"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of workflow runs",
+            "headers": {
+              "X-Conductor-Filters": {
+                "description": "The filters applied to this response, out of `top_level_only` and `ticket`, in that order and separated by a comma and a space. Absent when neither is applied, and from older servers, which ignore both parameters.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unknown or empty status (JSON), or malformed query string (plain text)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Repo not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List workflow runs, newest first, with their active steps and time estimates.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/workflows/runs/{id}": {
+      "get": {
+        "operationId": "get_workflow_run",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConductorWorkflowRun"
+                }
+              }
+            },
+            "description": "Workflow run"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Workflow run not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Get one workflow run.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/workflows/runs/{id}/cancel": {
+      "post": {
+        "operationId": "cancel_workflow",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunActionResponse"
+                }
+              }
+            },
+            "description": "Workflow cancelled"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Workflow run not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The run has already ended, or an internal error"
+          }
+        },
+        "summary": "Cancel a workflow run.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/workflows/runs/{id}/gate/approve": {
+      "post": {
+        "description": "Only requests from localhost are accepted.",
+        "operationId": "approve_gate",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GateActionRequest"
+              }
+            }
+          },
+          "description": "Gate approval details",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateAnswerResponse"
+                }
+              }
+            },
+            "description": "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Not called from localhost (JSON), or the body is not valid JSON (plain text)"
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request has no JSON `Content-Type`"
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The JSON body lacks a field, or has one of the wrong type"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No gate is waiting in this run, the run does not exist, or an internal error"
+          }
+        },
+        "summary": "Approve the gate a workflow run is waiting at.",
+        "tags": [
+          "workflows"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/workflows/runs/{id}/gate/plan": {
+      "get": {
+        "description": "The contents of the waiting gate's `plan_path` (from the preceding step's structured\noutput), capped at 256 KiB. Only files inside the run's worktree or its git dir.",
+        "operationId": "get_gate_plan",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GatePlan"
+                }
+              }
+            },
+            "description": "The plan the waiting gate asks to review"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "plan_path is outside the run's worktree and git dir"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No waiting gate, no plan_path, or the file is missing"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Read the plan that a run's waiting gate asks to review.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/workflows/runs/{id}/gate/reject": {
+      "post": {
+        "description": "Only requests from localhost are accepted.",
+        "operationId": "reject_gate",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/GateRejectRequest"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Optional rejection feedback; the body may be left out"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateAnswerResponse"
+                }
+              }
+            },
+            "description": "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not called from localhost"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Malformed request body; the gate is still waiting"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "No gate is waiting in this run, the run does not exist, or an internal error"
+          }
+        },
+        "summary": "Reject the gate a workflow run is waiting at.",
+        "tags": [
+          "workflows"
+        ],
+        "x-localhost-only": true
+      }
+    },
+    "/api/workflows/runs/{id}/resume": {
+      "post": {
+        "description": "It answers as soon as the run is accepted; the run then continues in the background.",
+        "operationId": "resume_workflow_endpoint",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumeWorkflowRequest"
+              }
+            }
+          },
+          "description": "Resume parameters",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunActionResponse"
+                }
+              }
+            },
+            "description": "Workflow resume started"
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The body is not valid JSON"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Workflow run not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The usage check refused the run; `admission` has the details"
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request has no JSON `Content-Type`"
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The JSON body lacks a field, or has one of the wrong type"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The run can't be resumed in its current status or with these options, or an internal error"
+          }
+        },
+        "summary": "Resume a failed or stopped workflow run, or restart it.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/workflows/runs/{id}/steps": {
+      "get": {
+        "description": "An unknown run ID gives an empty list.",
+        "operationId": "get_workflow_steps",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WorkflowRunStepView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "List of workflow run steps"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List a workflow run's steps, with their attempt numbers.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/workflows/runs/{id}/steps/{step_name}/log": {
+      "get": {
+        "description": "Unlike the MCP tool and CLI, this defaults to `mode=full` so existing API callers\nkeep receiving the whole log.",
+        "operationId": "get_workflow_step_log",
+        "parameters": [
+          {
+            "description": "Workflow run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Workflow step name",
+            "in": "path",
+            "name": "step_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`full` (default), `result`, `tail`, or `prompt` for the prompt the step's agent was started with",
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Messages for mode=tail (default 20, max 200)",
+            "in": "query",
+            "name": "lines",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StepLogResponse"
+                }
+              }
+            },
+            "description": "The step's log"
+          },
+          "400": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Malformed query string, answered as plain text"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Workflow run not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The run has no such step, the step has no log, the `mode` is unknown, or an internal error"
+          }
+        },
+        "summary": "Read the log of a workflow run's step.",
+        "tags": [
+          "workflows"
+        ]
+      }
+    },
+    "/api/worktrees/{id}": {
+      "get": {
+        "operationId": "get_worktree",
+        "parameters": [
+          {
+            "description": "Worktree ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorktreeWithStatus"
+                }
+              }
+            },
+            "description": "Worktree detail"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worktree not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Get one worktree.",
+        "tags": [
+          "worktrees"
+        ]
+      }
+    },
+    "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond": {
+      "post": {
+        "operationId": "submit_feedback",
+        "parameters": [
+          {
+            "description": "Worktree ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Feedback request ID",
+            "in": "path",
+            "name": "feedback_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitFeedbackBody"
+              }
+            }
+          },
+          "description": "Feedback response",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedbackRequest"
+                }
+              }
+            },
+            "description": "Updated feedback request"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The feedback request belongs to another worktree (JSON), or the body is not valid JSON (plain text)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Feedback request not found"
+          },
+          "415": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The request has no JSON `Content-Type`"
+          },
+          "422": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The JSON body lacks a field, or has one of the wrong type"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The feedback request is no longer pending, or an internal error"
+          }
+        },
+        "summary": "Answer an agent's pending question, which resumes the agent.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Service is healthy"
+          }
+        },
+        "summary": "Check that the server is up, and which build it is.",
+        "tags": [
+          "health"
+        ]
+      }
+    }
+  }
+}

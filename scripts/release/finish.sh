@@ -359,7 +359,7 @@ else
   ./install-cli.sh
   if [[ ! -x ./install-web.sh ]]; then
     echo "warning: no ./install-web.sh in this checkout; conductor-web not installed"
-    leftover "install conductor-web: cargo install --path conductor-web --locked --force"
+    leftover "install conductor-web: cargo install --path conductor-web --bin conductor-web --locked --force"
   elif ./install-web.sh; then
     report_stale_web
   else

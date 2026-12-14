@@ -15,7 +15,7 @@ use conductor_core::workflow::{
 };
 use conductor_core::worktree::WorktreeManager;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorResponse};
 use crate::events::ConductorEvent;
 use crate::notify::{fire_workflow_notification, NotificationCtx, WorkflowNotificationArgs};
 use crate::state::AppState;
@@ -132,6 +132,45 @@ pub struct WorkflowRunResponse {
     step_estimates: Option<HashMap<String, conductor_core::workflow::Estimate>>,
 }
 
+/// A run that was cancelled, or that is being resumed.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RunActionResponse {
+    /// `cancelled` or `resuming`.
+    status: &'static str,
+    run_id: String,
+}
+
+/// A recorded gate answer.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct GateAnswerResponse {
+    /// `approved` or `rejected`.
+    status: &'static str,
+    /// The gate's step.
+    step_id: String,
+    /// True when the run belongs to a queue item and waits for a free slot before it goes on.
+    waiting_for_slot: bool,
+    /// Says that the run waits. Only there when `waiting_for_slot` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'static str>,
+}
+
+impl GateAnswerResponse {
+    fn new(status: &'static str, step_id: String, after: AfterAnswer) -> Self {
+        Self {
+            status,
+            step_id,
+            waiting_for_slot: after == AfterAnswer::WaitsForSlot,
+            message: after.message(),
+        }
+    }
+}
+
+/// A step's log, as text.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct StepLogResponse {
+    log: String,
+}
+
 // ── Request types ─────────────────────────────────────────────────────
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -147,9 +186,9 @@ pub struct ResumeWorkflowRequest {
 /// pass through.
 fn admission_api_error(e: ConductorError) -> ApiError {
     match e {
-        ConductorError::UsageAdmissionRefused(d) => ApiError::Conflict(serde_json::json!({
-            "error": d.message,
-            "admission": *d,
+        ConductorError::UsageAdmissionRefused(d) => ApiError::Conflict(Box::new(ErrorResponse {
+            error: d.message.clone(),
+            admission: Some(*d),
         })),
         e => ApiError::Core(e),
     }
@@ -272,10 +311,16 @@ fn default_include_inactive(
                     servers, which ignore both parameters.")
             )
         ),
+        (status = 400, description = "Unknown or empty status (JSON), or malformed query string (plain text)",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "Repo not found", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// GET /api/workflows/runs?status=<csv>&repo=<id|slug>&worktree=<id>&limit=<n>&offset=<n>&include_inactive=<bool>&include_dry_run=<bool>&top_level_only=<bool>&ticket=<text>
+/// List workflow runs, newest first, with their active steps and time estimates.
+///
+/// Without a `status`, only runs that are running, waiting or pending are listed.
 pub async fn list_all_workflow_runs_handler(
     State(state): State<AppState>,
     Query(params): Query<ListAllRunsQuery>,
@@ -518,11 +563,12 @@ pub async fn list_all_workflow_runs_handler(
     ),
     responses(
         (status = 200, description = "Workflow run", body = ConductorWorkflowRun),
-        (status = 404, description = "Workflow run not found"),
+        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// GET /api/workflows/runs/{id}
+/// Get one workflow run.
 pub async fn get_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -541,11 +587,13 @@ pub async fn get_workflow_run(
     ),
     responses(
         (status = 200, description = "List of workflow run steps", body = Vec<WorkflowRunStepView>),
-        (status = 404, description = "Workflow run not found"),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// GET /api/workflows/runs/{id}/steps
+/// List a workflow run's steps, with their attempt numbers.
+///
+/// An unknown run ID gives an empty list.
 pub async fn get_workflow_steps(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -588,16 +636,18 @@ pub struct StepLogQuery {
     params(
         ("id" = String, Path, description = "Workflow run ID"),
         ("step_name" = String, Path, description = "Workflow step name"),
-        ("mode" = Option<String>, Query, description = "full (default), result or tail"),
+        ("mode" = Option<String>, Query, description = "`full` (default), `result`, `tail`, or `prompt` for the prompt the step's agent was started with"),
         ("lines" = Option<usize>, Query, description = "Messages for mode=tail (default 20, max 200)"),
     ),
     responses(
-        (status = 200, description = "Step log content"),
-        (status = 404, description = "Run or step not found"),
+        (status = 200, description = "The step's log", body = StepLogResponse),
+        (status = 400, description = "Malformed query string, answered as plain text", body = String, content_type = "text/plain"),
+        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 500, description = "The run has no such step, the step has no log, the `mode` is unknown, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// GET /api/workflows/runs/{id}/steps/{step_name}/log
+/// Read the log of a workflow run's step.
 ///
 /// Unlike the MCP tool and CLI, this defaults to `mode=full` so existing API callers
 /// keep receiving the whole log.
@@ -605,7 +655,7 @@ pub async fn get_workflow_step_log(
     State(state): State<AppState>,
     Path((run_id, step_name)): Path<(String, String)>,
     Query(query): Query<StepLogQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<StepLogResponse>, ApiError> {
     use conductor_core::workflow::{render_step_log, resolve_step_log_target, StepLogMode};
 
     let mode = StepLogMode::parse(Some(query.mode.as_deref().unwrap_or("full")), query.lines)?;
@@ -625,7 +675,7 @@ pub async fn get_workflow_step_log(
             )))
         })??;
 
-    Ok(Json(serde_json::json!({ "log": log })))
+    Ok(Json(StepLogResponse { log }))
 }
 
 #[utoipa::path(
@@ -636,12 +686,13 @@ pub async fn get_workflow_step_log(
     ),
     responses(
         (status = 200, description = "The plan the waiting gate asks to review", body = conductor_core::workflow::GatePlan),
-        (status = 403, description = "plan_path is outside the run's worktree and git dir"),
-        (status = 404, description = "No waiting gate, no plan_path, or the file is missing"),
+        (status = 403, description = "plan_path is outside the run's worktree and git dir", body = ErrorResponse),
+        (status = 404, description = "No waiting gate, no plan_path, or the file is missing", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// GET /api/workflows/runs/{id}/gate/plan
+/// Read the plan that a run's waiting gate asks to review.
 ///
 /// The contents of the waiting gate's `plan_path` (from the preceding step's structured
 /// output), capped at 256 KiB. Only files inside the run's worktree or its git dir.
@@ -673,16 +724,17 @@ pub async fn get_gate_plan(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
     responses(
-        (status = 200, description = "Workflow cancelled"),
-        (status = 404, description = "Workflow run not found"),
+        (status = 200, description = "Workflow cancelled", body = RunActionResponse),
+        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 500, description = "The run has already ended, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// POST /api/workflows/runs/{id}/cancel
+/// Cancel a workflow run.
 pub async fn cancel_workflow(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<RunActionResponse>, ApiError> {
     let db = state.db.lock().await;
 
     // Verify run exists
@@ -697,9 +749,10 @@ pub async fn cancel_workflow(
         status: "cancelled".to_string(),
     });
 
-    Ok(Json(
-        serde_json::json!({ "status": "cancelled", "run_id": id }),
-    ))
+    Ok(Json(RunActionResponse {
+        status: "cancelled",
+        run_id: id,
+    }))
 }
 
 #[utoipa::path(
@@ -710,17 +763,24 @@ pub async fn cancel_workflow(
     ),
     request_body(content = ResumeWorkflowRequest, description = "Resume parameters"),
     responses(
-        (status = 202, description = "Workflow resume started"),
-        (status = 404, description = "Workflow run not found"),
+        (status = 202, description = "Workflow resume started", body = RunActionResponse),
+        (status = 400, description = "The body is not valid JSON", body = String, content_type = "text/plain"),
+        (status = 404, description = "Workflow run not found", body = ErrorResponse),
+        (status = 409, description = "The usage check refused the run; `admission` has the details", body = ErrorResponse),
+        (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
+        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
+        (status = 500, description = "The run can't be resumed in its current status or with these options, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// POST /api/workflows/runs/{id}/resume
+/// Resume a failed or stopped workflow run, or restart it.
+///
+/// It answers as soon as the run is accepted; the run then continues in the background.
 pub async fn resume_workflow_endpoint(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<ResumeWorkflowRequest>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+) -> Result<(StatusCode, Json<RunActionResponse>), ApiError> {
     let config = state.config.read().await.clone();
     let model = req.model.clone();
     let from_step = req.from_step.clone();
@@ -819,10 +879,10 @@ pub async fn resume_workflow_endpoint(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "status": "resuming",
-            "run_id": id,
-        })),
+        Json(RunActionResponse {
+            status: "resuming",
+            run_id: id,
+        }),
     ))
 }
 
@@ -837,20 +897,6 @@ fn find_waiting_gate_or_err(
     })
 }
 
-/// The response to a recorded gate answer. `message` is there only while the run waits for a
-/// queue slot (#3801).
-fn gate_answer_body(status: &str, step_id: &str, after: AfterAnswer) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "status": status,
-        "step_id": step_id,
-        "waiting_for_slot": after == AfterAnswer::WaitsForSlot,
-    });
-    if let Some(message) = after.message() {
-        body["message"] = message.into();
-    }
-    body
-}
-
 #[utoipa::path(
     post,
     path = "/api/workflows/runs/{id}/gate/approve",
@@ -859,18 +905,25 @@ fn gate_answer_body(status: &str, step_id: &str, after: AfterAnswer) -> serde_js
     ),
     request_body(content = GateActionRequest, description = "Gate approval details"),
     responses(
-        (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues"),
-        (status = 404, description = "Workflow run or waiting gate not found"),
+        (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues", body = GateAnswerResponse),
+        (status = 400, description = "Not called from localhost (JSON), or the body is not valid JSON (plain text)",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
+        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
+        (status = 500, description = "No gate is waiting in this run, the run does not exist, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
+    extensions(("x-localhost-only" = json!(true))),
 )]
-/// POST /api/workflows/runs/{id}/gate/approve
+/// Approve the gate a workflow run is waiting at.
+///
+/// Only requests from localhost are accepted.
 pub async fn approve_gate(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<GateActionRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<GateAnswerResponse>, ApiError> {
     super::ensure_loopback(peer, "gate approval")?;
     let config = state.config.read().await.clone();
     let db = state.db.lock().await;
@@ -898,7 +951,7 @@ pub async fn approve_gate(
             status: "completed".to_string(),
         });
 
-    Ok(Json(gate_answer_body("approved", &step.id, after)))
+    Ok(Json(GateAnswerResponse::new("approved", step.id, after)))
 }
 
 #[utoipa::path(
@@ -913,19 +966,23 @@ pub async fn approve_gate(
         description = "Optional rejection feedback; the body may be left out",
     ),
     responses(
-        (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection"),
-        (status = 404, description = "Workflow run or waiting gate not found"),
-        (status = 422, description = "Malformed request body; the gate is still waiting"),
+        (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection", body = GateAnswerResponse),
+        (status = 400, description = "Not called from localhost", body = ErrorResponse),
+        (status = 422, description = "Malformed request body; the gate is still waiting", body = ErrorResponse),
+        (status = 500, description = "No gate is waiting in this run, the run does not exist, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
+    extensions(("x-localhost-only" = json!(true))),
 )]
-/// POST /api/workflows/runs/{id}/gate/reject
+/// Reject the gate a workflow run is waiting at.
+///
+/// Only requests from localhost are accepted.
 pub async fn reject_gate(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Bytes,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<GateAnswerResponse>, ApiError> {
     super::ensure_loopback(peer, "gate rejection")?;
     // Not `Option<Json<_>>`: that is `None` only without a Content-Type header, and
     // clients send an empty body with `Content-Type: application/json`.
@@ -955,7 +1012,7 @@ pub async fn reject_gate(
             status: "failed".to_string(),
         });
 
-    Ok(Json(gate_answer_body("rejected", &step.id, after)))
+    Ok(Json(GateAnswerResponse::new("rejected", step.id, after)))
 }
 
 #[cfg(test)]

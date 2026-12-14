@@ -6,15 +6,31 @@ use conductor_core::workflow::{
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
+/// The introduction of the document: who may call the API, and what errors look like.
+const DESCRIPTION: &str = "\
+REST API for the Conductor multi-repo orchestration tool.
+
+**Access.** The API has no login: anyone who can reach the server's port can call it. By default \
+the server listens on 127.0.0.1 only.
+
+**Localhost only.** Operations marked `x-localhost-only` refuse a request whose connection comes \
+from another machine. A proxy on this machine, such as `tailscale serve`, connects from \
+localhost, so the requests it forwards are accepted.
+
+**Errors.** Errors have an `ErrorResponse` as their JSON body. The exceptions come from the web \
+framework, before a route's own code runs: a malformed path, query string or JSON body (400, 415 \
+or 422) and a body that is too large (413) are answered in plain text, and a wrong method (405) \
+with an empty body.";
+
 /// OpenAPI documentation for the Conductor REST API. Most schemas come from the paths' request
 /// and response bodies; `components` lists the types that are flattened into those, and the
 /// types they refer to.
 #[derive(OpenApi)]
+// No `version`: utoipa then uses this crate's, which is conductor's.
 #[openapi(
     info(
         title = "Conductor API",
-        description = "REST API for the Conductor multi-repo orchestration tool",
-        version = "1.0.0"
+        description = DESCRIPTION
     ),
     paths(
         // Health
@@ -63,8 +79,195 @@ pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
-    use serde_json::Value;
+    use crate::api_docs::operations;
+    use serde_json::{json, Value};
+
+    /// What the document leaves out about its operations, one line per problem.
+    fn problems(doc: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        for op in operations(doc) {
+            let name = format!("{} {}", op.method, op.path);
+            let mut problem = |text: String| out.push(format!("{name}: {text}"));
+
+            let summary = op.value["summary"].as_str().unwrap_or_default().trim();
+            if summary.is_empty() {
+                problem("no summary: start the handler's doc comment with one".into());
+            } else if summary.contains('\n') {
+                problem("the summary (the doc comment's first paragraph) isn't one line".into());
+            } else if summary.contains(op.path) {
+                problem("the summary repeats the path: say what the route does".into());
+            }
+
+            let empty = serde_json::Map::new();
+            let responses = op.value["responses"].as_object().unwrap_or(&empty);
+            if !responses.keys().any(|status| status.starts_with('2')) {
+                problem("no 2xx response".into());
+            }
+            for (status, response) in responses {
+                // 204 and 304 never have a body.
+                if status == "204" || status == "304" {
+                    continue;
+                }
+                let content = response["content"].as_object().unwrap_or(&empty);
+                if content.is_empty() {
+                    problem(format!("{status} has no body described"));
+                }
+                for (content_type, media) in content {
+                    let schema = &media["schema"];
+                    if schema.as_object().is_none_or(|s| s.is_empty()) {
+                        problem(format!("{status} {content_type} has no schema"));
+                    }
+                    let is_error = status.starts_with('4') || status.starts_with('5');
+                    if is_error
+                        && content_type == "application/json"
+                        && schema["$ref"] != "#/components/schemas/ErrorResponse"
+                    {
+                        problem(format!("{status} isn't an ErrorResponse"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_operation_is_fully_described() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert!(operations(&doc).count() > 0);
+        let problems = problems(&doc);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn incomplete_operations_are_reported() {
+        let text = json!({"schema": {"type": "string"}});
+        let doc = json!({"paths": {
+            "/bare": {"get": {"responses": {}}},
+            "/echo": {"get": {
+                "summary": "GET /echo",
+                "responses": {"200": {"description": "ok"}, "204": {"description": "ok"}},
+            }},
+            "/long": {"post": {
+                "summary": "Two\nlines",
+                "responses": {
+                    "200": {"content": {"application/json": {}}},
+                    "400": {"content": {"text/plain": text}},
+                    "404": {"content": {"application/json": text}},
+                },
+            }},
+        }});
+        let expected = [
+            "get /bare: no summary",
+            "get /bare: no 2xx response",
+            "get /echo: the summary repeats the path",
+            "get /echo: 200 has no body described",
+            "post /long: the summary (the doc comment's first paragraph) isn't one line",
+            "post /long: 200 application/json has no schema",
+            "post /long: 404 isn't an ErrorResponse",
+        ];
+        let problems = problems(&doc);
+        assert_eq!(problems.len(), expected.len(), "{problems:#?}");
+        for (problem, start) in problems.iter().zip(expected) {
+            assert!(problem.starts_with(start), "{problem:?} isn't {start:?}");
+        }
+    }
+
+    #[test]
+    fn served_version_is_conductors() {
+        assert_eq!(ApiDoc::openapi().info.version, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// The `(method, path)` pairs that the router in `source` serves. axum can't list them, so
+    /// this reads the code, and fails on anything but plain `.route("<path>", get(handler))`
+    /// calls: a route added in another way must not go unnoticed.
+    fn routes_in(source: &str) -> Result<BTreeSet<(String, String)>, String> {
+        let code: String = source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
+            .collect();
+        let unexpected = |rest: &str| {
+            let start: String = rest.chars().take(60).collect();
+            format!("can't read the router at `{start}`: teach this test about it")
+        };
+        let (_, mut rest) = code
+            .split_once("Router::new()")
+            .ok_or_else(|| unexpected(&code))?;
+        let mut routes = BTreeSet::new();
+        while !rest.starts_with('}') {
+            let (path, mut methods) = rest
+                .strip_prefix(".route(\"")
+                .and_then(|r| r.split_once("\","))
+                .ok_or_else(|| unexpected(rest))?;
+            loop {
+                let (method, after) = methods
+                    .split_once('(')
+                    .filter(|(m, _)| ["get", "post", "put", "patch", "delete"].contains(m))
+                    .ok_or_else(|| unexpected(methods))?;
+                let (_, after) = after
+                    .split_once(')')
+                    .filter(|(handler, _)| !handler.contains('('))
+                    .ok_or_else(|| unexpected(methods))?;
+                routes.insert((method.to_string(), path.to_string()));
+                match after.strip_prefix('.') {
+                    Some(next) => methods = next,
+                    None => {
+                        rest = after
+                            .strip_prefix(',')
+                            .unwrap_or(after)
+                            .strip_prefix(')')
+                            .ok_or_else(|| unexpected(after))?;
+                        break;
+                    }
+                }
+            }
+        }
+        if rest.contains("Router::new()") {
+            return Err(unexpected(rest));
+        }
+        Ok(routes)
+    }
+
+    #[test]
+    fn every_route_is_documented() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let documented: BTreeSet<(String, String)> = operations(&doc)
+            .map(|op| (op.method.to_string(), op.path.to_string()))
+            .collect();
+        let served = routes_in(include_str!("routes/mod.rs")).unwrap();
+        assert_eq!(
+            served, documented,
+            "left: the router in routes/mod.rs, right: the paths in openapi.rs"
+        );
+    }
+
+    #[test]
+    fn route_scan_reads_chained_methods_and_refuses_the_rest() {
+        let router = |calls: &str| format!("fn r() -> Router {{\n    Router::new(){calls}\n}}\n");
+        let routes = routes_in(&router(
+            "\n        // a comment\n        .route(\"/a\", get(x::a).post(x::b))\
+             \n        .route(\n            \"/b/{id}\",\n            put(x::c),\n        )",
+        ))
+        .unwrap();
+        let expected = [("get", "/a"), ("post", "/a"), ("put", "/b/{id}")]
+            .map(|(method, path)| (method.to_string(), path.to_string()));
+        assert_eq!(routes, BTreeSet::from(expected));
+        for calls in [
+            ".nest(\"/x\", other())",
+            ".merge(other())",
+            ".route(\"/a\", any(x::a))",
+            ".route(\"/a\", get(x::a).layer(y))",
+            ".route(PATH, get(x::a))",
+        ] {
+            assert!(routes_in(&router(calls)).is_err(), "{calls}");
+        }
+    }
 
     fn collect_refs(value: &Value, out: &mut Vec<String>) {
         match value {

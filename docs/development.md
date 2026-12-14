@@ -85,6 +85,22 @@ Rulesets:
 - **`release/**`:** `Format`, `Clippy`, `Test` and `Validate Workflows` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
 - **Tags:** `v*` tags can't be deleted or overwritten.
 
+## Generated API reference
+
+`docs/api/openapi.json` (the web API's OpenAPI document) and `docs/api/routes.md` (a one-page route table) are generated from the route code in `conductor-web`. Never edit them by hand.
+
+Regenerate and commit them after changing a route, its parameters, bodies or responses, or the doc comment of a handler or of a type in the API. Some of those types are in `conductor-core`.
+
+```bash
+cargo run --bin gen-api-docs
+```
+
+- **When they are out of date,** a `conductor-web` test fails and names the command.
+- **On a merge conflict** in these files, resolve the code first, then regenerate them instead of merging by hand.
+- **A release doesn't change them:** the committed document has a placeholder version. The one a server returns has conductor's version.
+
+Other tests fail when a route in the router isn't documented, or lacks a summary or a described response.
+
 ## Test isolation
 
 Tests never touch the real conductor home (`~/.conductor`).

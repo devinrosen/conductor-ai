@@ -1,3 +1,4 @@
+pub mod api_docs;
 pub mod db_events;
 pub mod error;
 pub mod events;

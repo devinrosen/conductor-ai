@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::ensure_loopback;
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorResponse};
 use crate::state::AppState;
 
 /// Where a session runs: a repo ID, plus a worktree ID unless it is the main checkout.
@@ -94,16 +94,19 @@ pub struct SessionLinkResponse {
     request_body(content = OpenRepoSessionRequest, description = "Where and how to open the session"),
     responses(
         (status = 200, description = "Session started, resumed or already live", body = OpenRepoSessionResponse),
-        (status = 400, description = "Not called from localhost, missing checkout, inactive worktree, or tmux failure"),
-        (status = 404, description = "Repo not found, or worktree not found in it"),
-        (status = 422, description = "Malformed request body"),
+        (status = 400, description = "Not called from localhost, missing checkout, inactive worktree or tmux failure (JSON), or the body is not valid JSON (plain text)",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "Repo not found, or worktree not found in it", body = ErrorResponse),
+        (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
+        (status = 422, description = "The JSON body has an unknown field, or one of the wrong type", body = String, content_type = "text/plain"),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "sessions",
+    extensions(("x-localhost-only" = json!(true))),
 )]
-/// POST /api/repos/{id}/sessions
+/// Open, resume or find the Claude session of a repo's main checkout or one of its worktrees.
 ///
-/// Opens, resumes or finds the Claude session of a repo's main checkout or a worktree, without
-/// switching tmux focus.
+/// It doesn't switch tmux focus. Only requests from localhost are accepted.
 pub async fn open_repo_session(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
@@ -132,13 +135,16 @@ pub async fn open_repo_session(
     ),
     responses(
         (status = 200, description = "Whether the session is running, and its link when known", body = SessionLinkResponse),
-        (status = 400, description = "Not called from localhost, or malformed handle"),
+        (status = 400, description = "Not called from localhost, or malformed handle", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "sessions",
+    extensions(("x-localhost-only" = json!(true))),
 )]
-/// GET /api/sessions/{handle}
+/// Get a session's Remote Control link, and whether the session is still running.
 ///
-/// Poll for the Remote Control link of a session opened with `POST /api/repos/{id}/sessions`.
+/// Poll it after opening a session with `POST /api/repos/{id}/sessions`. Only requests from
+/// localhost are accepted.
 pub async fn get_session_link(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
