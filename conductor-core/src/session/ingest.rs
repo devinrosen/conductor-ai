@@ -23,12 +23,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{named_params, params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 use super::hook::{close_prompt_span, dismiss_pending};
 use super::transcript::{self, DenialKind, Parsed, Tokens};
 use crate::agent::status::{AgentRunStatus, FeedbackStatus};
+use crate::db::immediate;
 use crate::agent::types::{
     EVENT_KIND_PROMPT, EVENT_KIND_RESULT, EVENT_KIND_SYSTEM, INTERACTIVE_RUNTIME, META_KEY_USAGE,
 };
@@ -164,7 +165,7 @@ impl TranscriptIngester {
             DenialKind::Rejected => SUMMARY_PERMISSION_DENIED,
             DenialKind::Interrupted => SUMMARY_INTERRUPTED,
         };
-        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let tx = immediate(conn)?;
         // The hook (or another poller) may have moved the run on already.
         let moved = tx.execute(
             "UPDATE agent_runs SET status = ?2, idle_since = ?3 WHERE id = ?1 AND status = ?4",
@@ -354,7 +355,7 @@ fn apply_metrics(
     new_offset: u64,
     parsed: &Parsed,
 ) -> Result<bool> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
 
     // Claim first: the loser of a race writes nothing.
     let claimed = tx.execute(

@@ -22,7 +22,7 @@ use crate::workflow::constants::{
 use crate::workflow::persistence_sqlite::SqliteWorkflowPersistence;
 use crate::workflow::types::StepKey;
 use crate::workflow::WorkflowRun;
-use crate::workflow::{WorkflowRunStatus, WorkflowStepStatus};
+use crate::workflow::{WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus};
 
 /// `result_summary` of a run cancelled because its engine died at a gate.
 pub(super) const ORPHANED_AT_GATE_MSG: &str =
@@ -359,32 +359,40 @@ pub(crate) fn reap_orphaned_workflow_runs_gated(
             continue;
         }
 
-        // Mark the active gate step as timed_out.
-        if let Some(step) = gate_step {
-            super::steps::update_step_status(
-                conn,
-                &step.id,
-                WorkflowStepStatus::TimedOut,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-        }
-
-        super::lifecycle::update_workflow_status(
-            conn,
-            &run_id,
-            WorkflowRunStatus::Cancelled,
-            Some(ORPHANED_AT_GATE_MSG),
-            None,
-        )?;
+        time_out_and_cancel(conn, &run_id, gate_step)?;
         tracing::info!(run_id = %run_id, "Reaped orphaned workflow run");
         reaped += 1;
     }
 
     Ok(reaped)
+}
+
+/// End a run orphaned at a gate: its waiting `gate` step, if it has one, timed out, and the run
+/// is cancelled.
+pub(super) fn time_out_and_cancel(
+    conn: &Connection,
+    run_id: &str,
+    gate: Option<&WorkflowRunStep>,
+) -> Result<()> {
+    if let Some(step) = gate {
+        super::steps::update_step_status(
+            conn,
+            &step.id,
+            WorkflowStepStatus::TimedOut,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+    }
+    super::lifecycle::update_workflow_status(
+        conn,
+        run_id,
+        WorkflowRunStatus::Cancelled,
+        Some(ORPHANED_AT_GATE_MSG),
+        None,
+    )
 }
 
 /// SQL condition: the run is a root `running` run with no active step (it
@@ -2338,5 +2346,27 @@ mod tests {
             status, "failed",
             "step must be marked failed after terminate_subprocesses"
         );
+    }
+
+    /// A queue item's merge run waits for the queue runner, which knows whether another merge
+    /// runs (#3855).
+    #[test]
+    fn classify_resumable_workflows_leaves_a_merging_items_run_to_the_queue() {
+        let (conn, parent) = setup();
+        for id in ["merge", "other"] {
+            insert_run(&conn, id, &parent, "failed", Some(ORPHAN_ERROR), 0);
+        }
+        crate::test_helpers::seed_busy_merge_lane(&conn, "r1", "merge");
+        assert_eq!(super::classify_resumable_workflows(&conn, 3).unwrap(), 1);
+        let status = |id: &str| -> String {
+            conn.query_row(
+                "SELECT status FROM workflow_runs WHERE id = :id",
+                named_params![":id": id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status("merge"), "failed");
+        assert_eq!(status("other"), "needs_resume");
     }
 }

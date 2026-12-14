@@ -4,8 +4,8 @@
 # the pushed head.
 #
 # Accepts exactly one new commit: a merge of origin/BASE_BRANCH into HEAD_SHA, with no conflict
-# markers in the files it resolved and a clean worktree. Anything else refuses, and nothing is
-# pushed. Safe to run twice: the second push has nothing to do.
+# markers in the files it resolved and a clean worktree, while the PR's head is still HEAD_SHA
+# (or already the merge). Anything else refuses, and nothing is pushed. Safe to run twice: the second push has nothing to do.
 #
 # Env vars: HEAD_SHA (the head before the merge, from sync-base), PR_NUMBER, BASE_BRANCH, DRY_RUN.
 # Emits head_sha, the new head.
@@ -51,16 +51,25 @@ fi
   || refuse "the merge of ${BASE_BRANCH} left uncommitted changes; ${BY_HAND}"
 
 # --cc lists the files that differ from both parents: those the merge resolved.
+RESOLVED=$(mktemp "${TMPDIR:-/tmp}/base_merge.XXXXXX")
+trap 'rm -f "${RESOLVED}"' EXIT
+git diff-tree --no-commit-id --cc --name-only -r -z HEAD > "${RESOLVED}" \
+  || fail "could not list the files the merge of ${BASE_BRANCH} resolved"
 MARKED=""
 while IFS= read -r -d '' file; do
   if git show "HEAD:${file}" 2>/dev/null | grep -aE '^(<{7}|>{7})( |$)' >/dev/null; then
     MARKED="${MARKED}${MARKED:+, }${file}"
   fi
-done < <(git diff-tree --no-commit-id --cc --name-only -r -z HEAD)
+done < "${RESOLVED}"
 [ -z "${MARKED}" ] || refuse "conflict markers are left in ${MARKED}; ${BY_HAND}"
 
-HEAD_BRANCH=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefName | jq -er '.headRefName') \
+PR=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefName,headRefOid) \
   || fail "could not read PR #${PR_NUMBER}"
+HEAD_BRANCH=$(printf '%s' "${PR}" | jq -er '.headRefName') || fail "could not read PR #${PR_NUMBER}"
+PR_HEAD=$(printf '%s' "${PR}" | jq -er '.headRefOid') || fail "could not read PR #${PR_NUMBER}"
+# A push would restore commits that were force-pushed away while the agent worked.
+[ "${PR_HEAD}" = "${HEAD_SHA}" ] || [ "${PR_HEAD}" = "${HEAD}" ] \
+  || refuse "PR #${PR_NUMBER} changed while the merge of ${BASE_BRANCH} was resolved; run verify-and-merge again"
 PUSH_OUT=$(git_push_retry origin "HEAD:refs/heads/${HEAD_BRANCH}") \
   || fail "resolved the merge of ${BASE_BRANCH} but the push failed: ${PUSH_OUT}"
 emit "${HEAD}" "Pushed the merge of ${BASE_BRANCH} with its conflicts resolved (new head ${HEAD:0:7})."

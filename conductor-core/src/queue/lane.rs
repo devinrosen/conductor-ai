@@ -14,8 +14,9 @@
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::runner::UNRECORDED_RUN_GRACE_SECS;
-use super::slots::{held_answer, immediate, WaitingForSlot};
+use super::slots::{held_answer, WaitingForSlot};
 use super::{list_items, set_merge_run, set_state, QueueItem, QueueState};
+use crate::db::immediate;
 use crate::error::Result;
 use crate::usage::parse_time;
 use crate::workflow::helpers::HUMAN_GATE_TYPES_SQL;

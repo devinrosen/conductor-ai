@@ -11,17 +11,16 @@
 //! run isn't over.
 
 use chrono::Utc;
-use rusqlite::{named_params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::lease::ExpiredLeases;
 use super::queries::find_waiting_gates_for_runs;
 use super::recovery::{gate_time_is_up, ORPHANED_AT_GATE_MSG};
 use super::wait::RUN_TREE_CTE;
-use crate::db::query_collect;
+use crate::db::{immediate, query_collect};
 use crate::error::Result;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 use crate::workflow::helpers::HUMAN_GATE_TYPES_SQL;
-use crate::workflow::WorkflowStepStatus;
 
 /// `error` of a run that the dead-parent reaper failed: its driver is gone, the run itself
 /// didn't fail.
@@ -189,7 +188,7 @@ pub(crate) fn claim_dead_run(
     leases: ExpiredLeases,
     may_claim: &dyn Fn(&Connection) -> Result<bool>,
 ) -> Result<Takeover> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
     let Some(root) = root_row(&tx, run_id)?.filter(RunRow::is_resumable) else {
         return Ok(Takeover::NotResumable);
     };
@@ -285,28 +284,10 @@ fn cancel_if_gate_time_is_up(conn: &Connection, unfinished: &[String]) -> Result
     {
         return Ok(false);
     }
-    for gate in gates.values() {
-        super::steps::update_step_status(
-            conn,
-            &gate.id,
-            WorkflowStepStatus::TimedOut,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
-    }
     for id in unfinished {
+        super::recovery::time_out_and_cancel(conn, id, gates.get(id))?;
         clear_recycled_pids(conn, id)?;
         super::recovery::mark_interrupted_steps_failed(conn, id)?;
-        super::lifecycle::update_workflow_status(
-            conn,
-            id,
-            crate::workflow::WorkflowRunStatus::Cancelled,
-            Some(ORPHANED_AT_GATE_MSG),
-            None,
-        )?;
     }
     Ok(true)
 }
@@ -336,35 +317,31 @@ fn clear_recycled_pids(conn: &Connection, run_id: &str) -> Result<()> {
             started.is_some_and(|at| crate::process_utils::pid_was_recycled(pid, at))
         })
     };
-    let scripts: Vec<(String, i64, Option<String>)> = query_collect(
+    // The PIDs a script step records itself, and those of the agent runs of the other steps.
+    let candidates: Vec<(bool, String, i64, Option<String>)> = query_collect(
         conn,
-        "SELECT id, subprocess_pid, started_at FROM workflow_run_steps \
-         WHERE workflow_run_id = :id AND status = 'running' AND subprocess_pid IS NOT NULL",
-        named_params! { ":id": run_id },
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    for (step_id, pid, started) in scripts {
-        if recycled(pid, started.as_deref()) {
-            tracing::info!(run_id, pid, "PID recycled; not signalling it");
-            super::steps::set_step_subprocess_pid(conn, &step_id, None)?;
-        }
-    }
-    let agents: Vec<(String, i64, Option<String>)> = query_collect(
-        conn,
-        "SELECT a.id, a.subprocess_pid, COALESCE(a.subprocess_started_at, a.started_at) \
+        "SELECT 0, id, subprocess_pid, started_at FROM workflow_run_steps \
+         WHERE workflow_run_id = :id AND status = 'running' AND subprocess_pid IS NOT NULL \
+         UNION ALL \
+         SELECT 1, a.id, a.subprocess_pid, COALESCE(a.subprocess_started_at, a.started_at) \
          FROM workflow_run_steps s JOIN agent_runs a ON a.id = s.child_run_id \
          WHERE s.workflow_run_id = :id AND s.status = 'running' \
            AND a.subprocess_pid IS NOT NULL",
         named_params! { ":id": run_id },
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    for (agent_id, pid, started) in agents {
-        if recycled(pid, started.as_deref()) {
-            tracing::info!(run_id, pid, "agent PID recycled; not signalling it");
+    for (is_agent, row_id, pid, started) in candidates {
+        if !recycled(pid, started.as_deref()) {
+            continue;
+        }
+        tracing::info!(run_id, pid, is_agent, "PID recycled; not signalling it");
+        if is_agent {
             conn.execute(
                 "UPDATE agent_runs SET subprocess_pid = NULL WHERE id = :id",
-                named_params! { ":id": agent_id },
+                named_params! { ":id": row_id },
             )?;
+        } else {
+            super::steps::set_step_subprocess_pid(conn, &row_id, None)?;
         }
     }
     Ok(())
@@ -386,8 +363,10 @@ mod tests {
     };
     use super::*;
     use crate::test_helpers::{create_test_conn, insert_test_repo, insert_test_worktree};
+    #[cfg(target_os = "macos")]
+    use crate::test_helpers::insert_test_agent_run;
     use crate::test_helpers::{open_test_db_file, seed_workflow_run_on_worktree};
-    use crate::workflow::{classify_run, RunClass, WorkflowRunStatus};
+    use crate::workflow::{classify_run, RunClass, WorkflowRunStatus, WorkflowStepStatus};
 
     const LIMIT: u32 = 3;
 
@@ -615,6 +594,34 @@ mod tests {
             .query_row(
                 "SELECT subprocess_pid FROM workflow_run_steps WHERE id = ?1",
                 [&script],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pid, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_recycled_agent_pid_is_forgotten() {
+        let (conn, run) = setup();
+        let actor = step(&conn, &run, None, "running");
+        insert_test_agent_run(&conn, "agent", "w1");
+        conn.execute(
+            "UPDATE agent_runs SET subprocess_pid = ?1, subprocess_started_at = NULL, \
+             started_at = '2020-01-01T00:00:00Z' WHERE id = 'agent'",
+            [std::process::id()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE workflow_run_steps SET child_run_id = 'agent' WHERE id = ?1",
+            [&actor],
+        )
+        .unwrap();
+        assert_eq!(claim(&conn, &run), Takeover::Claimed);
+        let pid: Option<i64> = conn
+            .query_row(
+                "SELECT subprocess_pid FROM agent_runs WHERE id = 'agent'",
+                [],
                 |r| r.get(0),
             )
             .unwrap();

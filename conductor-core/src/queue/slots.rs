@@ -15,12 +15,13 @@
 
 use chrono::{DateTime, Utc};
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
-use rusqlite::{named_params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::lane::Lanes;
 use super::runner::{read_row, stale_after_secs};
 use super::{list_items, set_state, QueueItem, QueueState};
 use crate::config::Config;
+use crate::db::immediate;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
@@ -110,13 +111,6 @@ fn runner_presence(
     } else {
         RunnerPresence::Silent
     })
-}
-
-pub(super) fn immediate(conn: &Connection) -> Result<Transaction<'_>> {
-    Ok(Transaction::new_unchecked(
-        conn,
-        TransactionBehavior::Immediate,
-    )?)
 }
 
 fn answered_by_person(answered_by: Option<&str>) -> bool {

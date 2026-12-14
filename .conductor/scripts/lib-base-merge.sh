@@ -9,8 +9,12 @@
 #   line. Returns
 #     0  yes, and there is at least one
 #     1  no: FROM is an ancestor of HEAD, but there is another commit, or none at all
-#     2  FROM is not an ancestor of HEAD (the branch was rebased or force-pushed), or unknown
-#     3  git failed; BASE_MERGE_ERROR says how
+#     2  FROM is not an ancestor of HEAD (the branch was rebased or force-pushed)
+#     3  git failed, for example on an unknown commit; BASE_MERGE_ERROR says how
+#
+# is_ancestor A B
+#   Is commit A an ancestor of B (or B itself)? Returns 0 yes, 1 no, and 3 when git can't tell,
+#   with BASE_MERGE_ERROR saying why.
 #
 # is_clean_base_merge COMMIT
 #   Does the merge commit hold exactly what git makes of its two parents? False when someone
@@ -20,11 +24,21 @@
 BASE_MERGES=""
 BASE_MERGE_ERROR=""
 
+is_ancestor() {
+  local out rc=0
+  out=$(git merge-base --is-ancestor "$1" "$2" 2>&1) || rc=$?
+  case "${rc}" in
+    0 | 1) return "${rc}" ;;
+  esac
+  BASE_MERGE_ERROR="${out:-git merge-base exited ${rc}}"
+  return 3
+}
+
 base_merges_since() {
   local from="$1" head="$2" base="$3" line c first p oldest_first="" out rc=0
   BASE_MERGES=""
   BASE_MERGE_ERROR=""
-  git merge-base --is-ancestor "${from}" "${head}" 2>/dev/null || return 2
+  is_ancestor "${from}" "${head}" || { rc=$?; [ "${rc}" -eq 1 ] && return 2; return 3; }
   out=$(git rev-list --first-parent --parents "${from}..${head}" 2>&1) || rc=$?
   if [ "${rc}" -ne 0 ]; then
     BASE_MERGE_ERROR="${out}"
@@ -35,7 +49,7 @@ base_merges_since() {
     c="${line[0]}"
     first="${line[1]}"
     for p in "${line[@]:2}"; do
-      git merge-base --is-ancestor "${p}" "origin/${base}" || return 1
+      is_ancestor "${p}" "origin/${base}" || return $?
     done
     BASE_MERGES="${BASE_MERGES}${BASE_MERGES:+$'\n'}${c}"
     oldest_first="${first}"

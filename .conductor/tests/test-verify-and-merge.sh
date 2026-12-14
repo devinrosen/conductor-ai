@@ -2133,6 +2133,68 @@ set_pr '.state = "MERGED"'
 run_sync
 assert_exit 0
 assert_no_markers
+assert_jq ".head_sha == \"$head\""
+
+case_begin "sync-base: a merged PR passes on its head only when clean base merges are all it added"
+sync_case
+base_commit base.txt
+merge_base
+push_head
+set_pr '.state = "MERGED"'
+merged=$(git rev-parse HEAD)
+git reset -q --hard "$head"
+run_sync
+assert_exit 0
+assert_jq ".head_sha == \"$merged\""
+for f in shared.txt more.txt; do
+  sync_case
+  if [ "$f" = shared.txt ]; then
+    base_commit "$f"
+    merge_base "by hand"
+  else
+    commit_file "$repo" "$f" more "a follow-up"
+  fi
+  push_head
+  set_pr '.state = "MERGED"'
+  run_sync
+  assert_exit 0
+  assert_no_markers
+  assert_jq ".head_sha == \"$head\""
+done
+
+case_begin "sync-base: commits force-pushed away are refused, not pushed back"
+for moved in "" base.txt; do
+  sync_case
+  [ -z "$moved" ] || base_commit "$moved"
+  git reset -q --hard HEAD~1
+  push_head
+  rewound=$(git rev-parse HEAD)
+  git reset -q --hard "$head"
+  run_sync
+  assert_refused
+  assert_stderr_contains "rebased or force-pushed"
+  assert_eq "$rewound" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+done
+
+case_begin "sync-base and push-base-merge: a dry run merges and pushes nothing"
+sync_case
+base_commit base.txt
+run_sync DRY_RUN=true
+assert_exit 0
+assert_no_markers
+assert_eq "$head" "$(git rev-parse HEAD)" "local head"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+merge_base
+run_push_merge DRY_RUN=true
+assert_exit 0
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "sync-base: a git failure is an error, not a force-push"
+sync_case
+set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_sync HEAD_SHA=abcdefabcdefabcdefabcdefabcdefabcdefabcd
+assert_exit 1
+assert_no_stop_marker
 
 case_begin "sync-base: a missing input is an error"
 sync_case
@@ -2206,6 +2268,30 @@ run_push_merge
 assert_refused
 assert_stderr_contains "uncommitted changes"
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a PR head that changed while the conflicts were resolved is refused"
+conflict_case
+git reset -q --hard HEAD~1
+push_head
+rewound=$(git rev-parse HEAD)
+git reset -q --hard "$head"
+merge_base "both"
+run_push_merge
+assert_refused
+assert_stderr_contains "changed while the merge"
+assert_eq "$rewound" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a failing diff-tree pushes nothing"
+conflict_case
+merge_base "both"
+real_git=$(command -v git)
+printf '#!/bin/sh\n[ "$1" != diff-tree ] || exit 128\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge
+assert_exit 1
+assert_stderr_contains "could not list the files"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+rm "$stub/bin/git"
 
 # --- squash-merge.sh ---
 

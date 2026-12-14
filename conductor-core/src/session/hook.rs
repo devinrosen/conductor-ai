@@ -16,11 +16,12 @@
 
 use std::path::Path;
 
-use rusqlite::{named_params, params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent::status::{AgentRunStatus, FeedbackStatus};
+use crate::db::immediate;
 use crate::agent::types::{
     EVENT_KIND_PROMPT, EVENT_KIND_RESULT, EVENT_KIND_SYSTEM, EVENT_KIND_TOOL,
     EVENT_KIND_TOOL_ERROR, META_KEY_ERROR_TEXT,
@@ -257,7 +258,7 @@ pub(crate) enum ApplyMode {
 /// IMMEDIATE takes the write lock up front, so a busy database fails at once
 /// with `SQLITE_BUSY` instead of midway through on a lock upgrade.
 pub fn apply_hook_event(conn: &Connection, ev: &HookEvent) -> Result<HookOutcome> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
     let outcome = apply_in_tx(&tx, ev, ApplyMode::Fresh)?;
     tx.commit()?;
     Ok(outcome)

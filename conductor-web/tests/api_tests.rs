@@ -1037,6 +1037,30 @@ async fn contract_gate_answer_says_when_the_run_waits_for_a_queue_slot() {
     }
 }
 
+/// A merge run that has to let another merge finish first says so.
+#[tokio::test]
+async fn contract_gate_answer_says_when_the_run_waits_for_a_merge() {
+    for (action, answer) in [("approve", "approved"), ("reject", "rejected")] {
+        let server = TestServer::spawn(|conn| {
+            let run_id = seed_waiting_gate(conn);
+            conductor_core::test_helpers::seed_busy_merge_lane(conn, "r1", &run_id);
+        })
+        .await;
+        let runs = format!("{}/api/workflows/runs", server.base);
+        let (_, list) = get_json(format!("{runs}?status=waiting")).await;
+        let run_id = list[0]["id"].as_str().unwrap();
+
+        let url = format!("{runs}/{run_id}/gate/{action}");
+        let (status, body) = post_json(url, json!({"feedback": "a note"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["status"], answer);
+        assert_eq!(body["waiting_for_slot"], false);
+        assert_eq!(body["waiting_for_merge"], true);
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("merge"), "{message}");
+    }
+}
+
 // ── The milestone queue ──────────────────────────────────────────────
 
 /// Queue new tickets `numbers` of `r1` against `main`, in that order; returns the item ids.

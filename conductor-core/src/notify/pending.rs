@@ -11,10 +11,11 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::Connection;
 
 use crate::agent::FeedbackRequest;
 use crate::config::NotificationConfig;
+use crate::db::immediate;
 use crate::error::Result;
 use crate::workflow::{GateType, WorkflowRunStep};
 
@@ -196,7 +197,7 @@ fn gate_type(step: &WorkflowRunStep) -> Option<GateType> {
 /// IMMEDIATE takes the write lock up front, so another poller can't claim part of the group
 /// in between. An error rolls back every claim.
 fn claim_gates<'g>(conn: &Connection, gates: &[&'g WaitingGate]) -> Result<Vec<&'g WaitingGate>> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
     let mut won = Vec::new();
     for &gate in gates {
         if try_claim_notification(&tx, &gate.0.id, GATE_WAITING_EVENT_TYPE)? {

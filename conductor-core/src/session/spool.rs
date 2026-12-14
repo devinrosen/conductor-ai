@@ -43,10 +43,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::hook::{apply_in_tx, ApplyMode, HookEvent, HookOutcome};
+use crate::db::immediate;
 use crate::error::{ConductorError, Result};
 use crate::new_id;
 
@@ -392,7 +393,7 @@ pub fn record_hook_event(conn: &Connection, dir: &Path, ev: &HookEvent) -> Resul
         .as_deref()
         .map(session_file_stem)
         .filter(|stem| has_session_files(dir, stem));
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
     let mut claimed = Claimed::default();
     let mut drained = 0;
     if let Some(stem) = stem {
@@ -435,7 +436,7 @@ pub fn drain_all(conn: &Connection, dir: &Path) -> Result<DrainStats> {
 }
 
 fn drain_session(conn: &Connection, dir: &Path, stem: &str) -> Result<usize> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = immediate(conn)?;
     let (claimed, n) = claim_and_apply(&tx, dir, stem)?;
     tx.commit()?;
     remove_claimed(&claimed);

@@ -2954,3 +2954,77 @@ fn an_answer_to_a_replaced_gate_is_refused() {
     assert!(err.contains("asks again"), "{err}");
     assert_eq!(f.gate_status(&run), "skipped");
 }
+
+#[test]
+fn an_answer_to_a_dead_run_is_still_held() {
+    for (status, error) in [
+        ("needs_resume", None),
+        (
+            "failed",
+            Some(crate::workflow::manager::takeover::DEAD_PARENT_MSG),
+        ),
+    ] {
+        let f = Fixture::new(2);
+        f.gate_items(1);
+        let run = f.run_of(1);
+        assert_eq!(f.approve(&run), AfterAnswer::WaitsForSlot);
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = ?2, error = ?3 WHERE id = ?1",
+                rusqlite::params![run, status, error],
+            )
+            .unwrap();
+        let held = slots::held_answer(&f.conn, &run).unwrap().unwrap();
+        assert_eq!(held.step_name, "plan-approval", "{status}");
+
+        // A step after the gate: the run already acted on the answer.
+        f.conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, iteration) \
+                 VALUES ('later', ?1, 'implement', 'actor', 'completed', 1, \
+                 '2026-01-01T00:10:00Z', 0)",
+                [&run],
+            )
+            .unwrap();
+        assert_eq!(slots::held_answer(&f.conn, &run).unwrap(), None, "{status}");
+    }
+}
+
+#[test]
+fn without_a_runner_a_merge_with_no_run_holds_the_lane_only_for_a_moment() {
+    for (stale, expected) in [
+        (true, AfterAnswer::Continues),
+        (false, AfterAnswer::WaitsForMerge),
+    ] {
+        let f = Fixture::new(2);
+        let (first, _) = f.passed_at_a_gate();
+        let two = f.item(2).id;
+        set_merge_run(&f.conn, &two, None).unwrap();
+        if stale {
+            f.conn
+                .execute(
+                    "UPDATE queue_items SET updated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+                    [&two],
+                )
+                .unwrap();
+        }
+        f.host.alive.borrow_mut().clear();
+        assert_eq!(f.approve(&first), expected, "stale: {stale}");
+    }
+}
+
+#[test]
+fn a_resumed_run_that_never_reopens_its_gate_is_running_again() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let run = f.run_of(1);
+    f.kill_engine(&run);
+    f.tick();
+    f.engine_is_back(&run);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    f.host.advance(121);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+}

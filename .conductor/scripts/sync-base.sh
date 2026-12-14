@@ -8,8 +8,9 @@
 # merged since check-pr-ready looked.
 #
 # The verification and the answer are for HEAD_SHA. They still cover the PR when all that was
-# added since is merges of the base. Any other commit refuses, and so does a rebased head: run
-# verify-and-merge again, which verifies the new head and asks again.
+# added since is merges of the base. Any other commit refuses, and so does a rebased head or one
+# that no longer contains HEAD_SHA (commits were force-pushed away): run verify-and-merge again,
+# which verifies the new head and asks again.
 #
 # Env vars: HEAD_SHA (the verified head, from check-pr-ready), PR_NUMBER, BASE_BRANCH,
 # ASKED (merge-gate's asked_person) and BASE_DEFERRED (check-pr-ready's base_deferred), each
@@ -66,32 +67,69 @@ PR=$(gh_retry gh pr view "${PR_NUMBER}" --json state,headRefName,headRefOid) \
   || fail "could not read PR #${PR_NUMBER}"
 PR_HEAD=$(printf '%s' "${PR}" | jq -r '.headRefOid')
 HEAD_BRANCH=$(printf '%s' "${PR}" | jq -r '.headRefName')
-case "$(printf '%s' "${PR}" | jq -r '.state')" in
-  OPEN) ;;
-  # An earlier attempt merged it, and squash-merge finishes that.
-  MERGED) emit '[]' "${PR_HEAD}" "PR #${PR_NUMBER} is already merged." ;;
+STATE=$(printf '%s' "${PR}" | jq -r '.state')
+case "${STATE}" in
+  OPEN | MERGED) ;;
   *) refuse "PR #${PR_NUMBER} is no longer open" ;;
 esac
+REDO="run verify-and-merge again to verify it and ask again"
+REWRITTEN="PR #${PR_NUMBER} was rebased or force-pushed since it was verified at ${HEAD_SHA:0:7}; ${REDO}"
+
+has_pr_head() { git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; }
+
+# Somebody merged it while the run waited. squash-merge finishes the job only for the head it
+# is given, so pass on the merged one only when the answer covers it: merges of the base that
+# git can redo by itself. Otherwise squash-merge sees another head and refuses.
+if [ "${STATE}" = "MERGED" ]; then
+  MERGED_HEAD="${HEAD_SHA}"
+  if [ "${PR_HEAD}" != "${HEAD_SHA}" ]; then
+    FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
+      || fail "could not fetch origin/${BASE_BRANCH}: ${FETCH_ERR}"
+    # GitHub may have deleted the branch by now.
+    has_pr_head || git fetch --quiet origin "${HEAD_BRANCH}" >/dev/null 2>&1 || true
+    if has_pr_head; then
+      rc=0
+      base_merges_since "${HEAD_SHA}" "${PR_HEAD}" "${BASE_BRANCH}" || rc=$?
+      [ "${rc}" -ne 3 ] || fail "could not list commits ${HEAD_SHA:0:7}..${PR_HEAD:0:7}: ${BASE_MERGE_ERROR}"
+      if [ "${rc}" -eq 0 ]; then
+        MERGED_HEAD="${PR_HEAD}"
+        for c in ${BASE_MERGES}; do
+          is_clean_base_merge "${c}" || MERGED_HEAD="${HEAD_SHA}"
+        done
+      fi
+    fi
+  fi
+  emit '[]' "${MERGED_HEAD}" "PR #${PR_NUMBER} is already merged."
+fi
 
 [ -z "$(git status --porcelain)" ] \
   || refuse "the worktree has uncommitted changes, so ${BASE_BRANCH} can't be merged into the branch"
 
 FETCH_ERR=$(git fetch --quiet origin "${BASE_BRANCH}" 2>&1) \
   || fail "could not fetch origin/${BASE_BRANCH}: ${FETCH_ERR}"
+if ! has_pr_head; then
+  FETCH_ERR=$(git fetch --quiet origin "${HEAD_BRANCH}" 2>&1) \
+    || fail "could not fetch origin/${HEAD_BRANCH}: ${FETCH_ERR}"
+fi
+# The PR has to still hold everything that was verified. Without this, commits that were
+# force-pushed away would be taken from the checkout and pushed back.
+rc=0
+is_ancestor "${HEAD_SHA}" "${PR_HEAD}" || rc=$?
+case "${rc}" in
+  0) ;;
+  1) refuse "${REWRITTEN}" ;;
+  *) fail "could not compare ${HEAD_SHA:0:7} with the PR head ${PR_HEAD:0:7}: ${BASE_MERGE_ERROR}" ;;
+esac
 
 # Bring the checkout to the PR's head. It is behind when somebody pushed to the PR, and ahead
 # when an interrupted run made the base merge but didn't push it.
 LOCAL=$(git rev-parse HEAD)
 if [ "${LOCAL}" != "${PR_HEAD}" ]; then
-  if ! git cat-file -e "${PR_HEAD}^{commit}" 2>/dev/null; then
-    FETCH_ERR=$(git fetch --quiet origin "${HEAD_BRANCH}" 2>&1) \
-      || fail "could not fetch origin/${HEAD_BRANCH}: ${FETCH_ERR}"
-  fi
   if git merge-base --is-ancestor "${LOCAL}" "${PR_HEAD}" 2>/dev/null; then
     FF_ERR=$(git merge --quiet --ff-only "${PR_HEAD}" 2>&1) \
       || fail "could not update the branch to the PR head ${PR_HEAD:0:7}: ${FF_ERR}"
   elif ! git merge-base --is-ancestor "${PR_HEAD}" "${LOCAL}" 2>/dev/null; then
-    refuse "PR #${PR_NUMBER} was rebased or force-pushed since it was verified at ${HEAD_SHA:0:7}; run verify-and-merge again to verify it and ask again"
+    refuse "${REWRITTEN}"
   fi
 fi
 HEAD=$(git rev-parse HEAD)
@@ -104,9 +142,9 @@ if [ "${HEAD}" != "${HEAD_SHA}" ]; then
     0) ;;
     1)
       # Not the base's own commits, and no more than a few: this is a one-line reason.
-      NEW=$(git rev-list "${HEAD_SHA}..${HEAD}" "^origin/${BASE_BRANCH}" | cut -c1-7 | head -5 | paste -sd, - | sed 's/,/, /g')
+      NEW=$(git rev-list --max-count=5 "${HEAD_SHA}..${HEAD}" "^origin/${BASE_BRANCH}" | cut -c1-7 | paste -sd, - | sed 's/,/, /g')
       refuse "PR #${PR_NUMBER} has new commits since the answer (${NEW}); run verify-and-merge again to verify them and ask again" ;;
-    2) refuse "PR #${PR_NUMBER} was rebased or force-pushed since it was verified at ${HEAD_SHA:0:7}; run verify-and-merge again to verify it and ask again" ;;
+    2) refuse "${REWRITTEN}" ;;
     *) fail "could not list commits ${HEAD_SHA:0:7}..${HEAD:0:7}: ${BASE_MERGE_ERROR}" ;;
   esac
   # A merge commit can hold edits that neither side has.
@@ -119,7 +157,7 @@ CONFLICT=""
 if ! git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
   if ! MERGE_OUT=$(git merge --no-edit "origin/${BASE_BRANCH}" 2>&1); then
     # Unmerged paths mean a real conflict; anything else keeps git's own message.
-    CONFLICT=$(git diff --name-only --diff-filter=U | head -20 | paste -sd, - | sed 's/,/, /g')
+    CONFLICT=$(git diff --name-only --diff-filter=U | awk 'NR <= 20' | paste -sd, - | sed 's/,/, /g')
     git merge --abort >/dev/null 2>&1 || true
     [ -n "${CONFLICT}" ] \
       || fail "merging origin/${BASE_BRANCH} failed: $(printf '%s' "${MERGE_OUT}" | tr '\n' ' ' | head -c 300)"
