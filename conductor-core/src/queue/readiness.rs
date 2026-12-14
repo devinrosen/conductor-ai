@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use rusqlite::{named_params, Connection};
 
 use super::lane::{Lane, Lanes};
+use super::parking::needs_person;
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
 use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState};
@@ -236,6 +237,27 @@ pub struct StatusEntry {
     pub waiting_for_slot: Option<WaitingForSlot>,
     /// What a retry can do, for an item that failed (#3848). Worked out each time, never stored.
     pub retry: Option<RetryPlan>,
+}
+
+impl StatusEntry {
+    /// Whether the item needs a person now: see [`needs_person`].
+    pub fn needs_person(&self) -> bool {
+        needs_person(&self.item, self.waiting_gate.as_ref())
+    }
+
+    /// The state in the word people read (#3867): a `gated` item whose gate was answered and
+    /// whose run only waits for a free slot shows as `ready`; anything else as
+    /// [`QueueItem::shown_state`]. The stored and JSON state stay `gated`.
+    pub fn shown_state(&self) -> &'static str {
+        if self.item.state == QueueState::Gated
+            && self.waiting_gate.is_none()
+            && self.waiting_for_slot.is_some()
+        {
+            QueueState::Ready.as_str()
+        } else {
+            self.item.shown_state()
+        }
+    }
 }
 
 struct Blocker {

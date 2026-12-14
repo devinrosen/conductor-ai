@@ -1261,6 +1261,10 @@
               "null"
             ]
           },
+          "needs_person": {
+            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, or it needs a sign-off. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
+            "type": "boolean"
+          },
           "parked_from": {
             "oneOf": [
               {
@@ -1329,7 +1333,7 @@
           },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as\nfailed, sign-off or waiting."
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as\nfailed, sign-off or waiting. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -1412,6 +1416,7 @@
           "title",
           "url",
           "state",
+          "needs_person",
           "base_branch",
           "workflow",
           "created_at",

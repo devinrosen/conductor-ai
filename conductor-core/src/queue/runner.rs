@@ -68,7 +68,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::lane::{claim_merge, Lane, Lanes};
-use super::parking::{park_kind, reconcile_parked, ParkKind};
+use super::parking::{needs_person, park_kind, reconcile_parked, ParkKind};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
@@ -699,10 +699,12 @@ fn check_queue_empty(
         .iter()
         .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
         .collect();
+    // A failure or a sign-off is listed because it needs a person; a dependency park only waits.
     let of_kind = |kind: ParkKind| -> Vec<String> {
         parked
             .iter()
             .filter(|i| park_kind(i) == Some(kind))
+            .filter(|i| kind == ParkKind::Waiting || needs_person(i, None))
             .map(|i| i.label())
             .collect()
     };
@@ -1059,18 +1061,22 @@ fn park(
         .map(|(id, _)| super::get_item(conn, id).map(|i| i.label()))
         .collect::<Result<_>>()?;
     let parked = super::get_item(conn, &item.id)?;
-    host.notify_parked(
-        conn,
-        config,
-        &parked,
-        &ParkNotice {
-            reason: spec.reason,
-            sign_off_needed: spec.sign_off_needed,
-            run_id: spec.run_id,
-            failed_step: spec.failed_step,
-            dependents: &dependents,
-        },
-    );
+    // A failure or sign-off park always needs a person; asking the shared rule keeps the
+    // notification in step with `queue status` and `queue wait`.
+    if needs_person(&parked, None) {
+        host.notify_parked(
+            conn,
+            config,
+            &parked,
+            &ParkNotice {
+                reason: spec.reason,
+                sign_off_needed: spec.sign_off_needed,
+                run_id: spec.run_id,
+                failed_step: spec.failed_step,
+                dependents: &dependents,
+            },
+        );
+    }
     Ok(())
 }
 

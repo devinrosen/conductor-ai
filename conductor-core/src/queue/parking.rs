@@ -14,6 +14,7 @@ use rusqlite::Connection;
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
+use crate::workflow::WaitGateSummary;
 
 /// What a [`reconcile_parked`] pass changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,9 +64,19 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
     }
 }
 
-/// An item that needs a person: it failed, or its PR needs a sign-off.
+/// A root of the dependency parks: the item failed, or its PR needs a sign-off. Whether an item
+/// needs a person, which also counts an open gate, is [`needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(park_kind(item), Some(ParkKind::Failed | ParkKind::SignOff))
+}
+
+/// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
+/// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
+/// conductor decides itself or an answered gate), it failed, or it needs a sign-off. An item that
+/// only waits (for a slot after an answer, for a merge, behind another item) doesn't. `queue
+/// status`, `queue wait` and the runner's notifications all ask this.
+pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
+    waiting_gate.is_some() || is_root(item)
 }
 
 /// The reason a dependency park shows. It names only the root, which may have failed or need a

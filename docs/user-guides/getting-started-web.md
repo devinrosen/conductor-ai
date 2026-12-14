@@ -76,6 +76,8 @@ When an item or the runner's state changes, `/api/events` sends `queue_changed` 
 
 An item with the state `parked` failed, needs a sign-off (`sign_off` is `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people in those words.
 
+To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does.
+
 #### Retrying a failed item
 
 Each failed item has a `retry` object whose `options` say what a retry can do, the recommended one first. `description` is the sentence to show before a person presses Retry:
