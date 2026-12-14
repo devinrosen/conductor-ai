@@ -8,6 +8,7 @@ pub struct HealthResponse {
     pub built_at: &'static str,
 }
 
+/// Check that the server is up, and which build it is.
 #[utoipa::path(
     get,
     path = "/health",

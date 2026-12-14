@@ -47,6 +47,7 @@ jobs:
               - 'conductor-web/**'
               - 'plugin/**'
               - '.claude-plugin/**'
+              - 'docs/api/**'
               - '.github/workflows/ci.yml'
             core:
               - 'conductor-core/**'
@@ -63,6 +64,7 @@ jobs:
               - 'Cargo.lock'
             web:
               - 'conductor-web/**'
+              - 'docs/api/**'
               - 'conductor-core/**'
               - 'Cargo.lock'
             workflows:

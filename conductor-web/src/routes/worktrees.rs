@@ -5,7 +5,7 @@ use serde::Deserialize;
 use conductor_core::repo::RepoManager;
 use conductor_core::worktree::{WorktreeManager, WorktreeWithStatus};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorResponse};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -15,6 +15,7 @@ pub struct WorktreeListQuery {
     pub show_completed: bool,
 }
 
+/// List a repo's worktrees, without the merged and abandoned ones unless asked for.
 #[utoipa::path(
     get,
     path = "/api/repos/{id}/worktrees",
@@ -24,7 +25,9 @@ pub struct WorktreeListQuery {
     ),
     responses(
         (status = 200, description = "List of worktrees for repo", body = Vec<WorktreeWithStatus>),
-        (status = 404, description = "Repo not found"),
+        (status = 400, description = "Malformed query string, answered as plain text", body = String, content_type = "text/plain"),
+        (status = 404, description = "Repo not found", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "worktrees",
 )]
@@ -43,6 +46,7 @@ pub async fn list_worktrees(
     Ok(Json(worktrees))
 }
 
+/// Get one worktree.
 #[utoipa::path(
     get,
     path = "/api/worktrees/{id}",
@@ -51,7 +55,8 @@ pub async fn list_worktrees(
     ),
     responses(
         (status = 200, description = "Worktree detail", body = WorktreeWithStatus),
-        (status = 404, description = "Worktree not found"),
+        (status = 404, description = "Worktree not found", body = ErrorResponse),
+        (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "worktrees",
 )]

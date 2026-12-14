@@ -25,7 +25,8 @@ pub(crate) fn ensure_loopback(peer: SocketAddr, action: &str) -> Result<(), ApiE
 }
 
 /// The routes for the iPhone app, plus `/health`. A new route also needs an entry in
-/// `openapi.rs` and in `KEPT_ROUTES` in `tests/api_tests.rs`.
+/// `openapi.rs` and in `KEPT_ROUTES` in `tests/api_tests.rs`. After any change to a route, its
+/// parameters or its responses, run `cargo run --bin gen-api-docs` and commit `docs/api/`.
 pub fn api_router() -> Router<AppState> {
     Router::new()
         // Health check

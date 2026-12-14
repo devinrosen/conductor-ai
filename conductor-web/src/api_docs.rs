@@ -1,0 +1,186 @@
+//! The API reference kept in git: the OpenAPI document and a one-page route table, both
+//! rendered from [`ApiDoc`] (#3851). The `gen-api-docs` binary writes them, and a test here
+//! fails when a committed copy is out of date.
+
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use utoipa::OpenApi;
+
+use crate::openapi::ApiDoc;
+
+/// The command that writes both files.
+pub const REGENERATE: &str = "cargo run --bin gen-api-docs";
+
+/// Stands in for conductor's version in the committed document, so that a release doesn't make
+/// it out of date.
+const PLACEHOLDER_VERSION: &str = "unversioned";
+
+/// The extension that marks an operation that accepts only requests from localhost.
+pub const LOCALHOST_ONLY: &str = "x-localhost-only";
+
+/// The committed files, as `(path, content)`.
+pub fn generated_files() -> [(PathBuf, String); 2] {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/api");
+    let openapi = ApiDoc::openapi();
+    [
+        (dir.join("openapi.json"), render_document(&openapi)),
+        (dir.join("routes.md"), render_routes(&openapi)),
+    ]
+}
+
+/// One operation of an OpenAPI document.
+pub(crate) struct DocumentedOperation<'a> {
+    /// In lower case, as in the document.
+    pub method: &'a str,
+    pub path: &'a str,
+    pub value: &'a Value,
+}
+
+/// The operations of `doc`, by path and then by method.
+pub(crate) fn operations(doc: &Value) -> impl Iterator<Item = DocumentedOperation<'_>> {
+    doc["paths"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(path, item)| {
+            item.as_object()
+                .into_iter()
+                .flatten()
+                .map(move |(method, value)| DocumentedOperation {
+                    method,
+                    path,
+                    value,
+                })
+        })
+}
+
+fn to_value(openapi: &utoipa::openapi::OpenApi) -> Value {
+    serde_json::to_value(openapi).expect("an OpenAPI document is valid JSON")
+}
+
+/// The document as pretty-printed JSON with sorted keys and a fixed version.
+fn render_document(openapi: &utoipa::openapi::OpenApi) -> String {
+    let mut doc = to_value(openapi);
+    doc["info"]["version"] = PLACEHOLDER_VERSION.into();
+    // `{:#}` pretty-prints. A `Value`'s keys are sorted.
+    format!("{doc:#}\n")
+}
+
+/// The route table, as markdown.
+fn render_routes(openapi: &utoipa::openapi::OpenApi) -> String {
+    let mut out = format!(
+        "# Web API routes\n\
+         \n\
+         <!-- Generated from the route code: don't edit. Run `{REGENERATE}` instead. -->\n\
+         \n\
+         The routes of `conductor-web`. Parameters, bodies and errors are in \
+         [openapi.json](openapi.json). Both files are generated with `{REGENERATE}`.\n\
+         \n\
+         - **No login:** anyone who can reach the server's port can call the API. By default the \
+         server listens on 127.0.0.1 only.\n\
+         - **Localhost only:** the route refuses a request whose connection comes from another \
+         machine. A proxy on the same machine, such as `tailscale serve`, connects from \
+         localhost, so the requests it forwards are accepted.\n\
+         \n\
+         | Method | Path | What it does | Effect | Who may call it |\n\
+         |---|---|---|---|---|\n"
+    );
+    let doc = to_value(openapi);
+    for op in operations(&doc) {
+        let summary = op.value["summary"].as_str().unwrap_or_default();
+        let effect = if op.method == "get" {
+            "reads"
+        } else {
+            "**changes**"
+        };
+        let callers = if op.value[LOCALHOST_ONLY] == true {
+            "**localhost only**"
+        } else {
+            "anyone who can reach the server"
+        };
+        writeln!(
+            out,
+            "| {} | `{}` | {} | {effect} | {callers} |",
+            op.method.to_uppercase(),
+            op.path,
+            summary.replace('|', "\\|"),
+        )
+        .expect("writing to a String");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_files_are_current() {
+        for (path, expected) in generated_files() {
+            let committed = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                committed == expected,
+                "{} is out of date. Run `{REGENERATE}` and commit the result.",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn version_is_not_in_the_files() {
+        let current = ApiDoc::openapi();
+        let mut other = ApiDoc::openapi();
+        other.info.version = "99.0.0".into();
+        assert_eq!(render_document(&current), render_document(&other));
+        assert_eq!(render_routes(&current), render_routes(&other));
+    }
+
+    /// A dependency that turns on serde_json's `preserve_order` would end the sorting.
+    #[test]
+    fn document_keys_are_sorted() {
+        // The key last seen at each indent of the object being read.
+        let mut open: Vec<(usize, String)> = Vec::new();
+        let mut compared = 0;
+        for line in render_document(&ApiDoc::openapi()).lines() {
+            let text = line.trim_start();
+            let indent = line.len() - text.len();
+            open.retain(|(i, _)| *i <= indent);
+            let Some((key, _)) = text
+                .strip_prefix('"')
+                .and_then(|rest| rest.split_once("\": "))
+            else {
+                continue;
+            };
+            if open.last().is_some_and(|(i, _)| *i == indent) {
+                let (_, previous) = open.pop().unwrap();
+                assert!(previous.as_str() < key, "{key} comes after {previous}");
+                compared += 1;
+            }
+            open.push((indent, key.to_string()));
+        }
+        assert!(compared > 0);
+    }
+
+    #[test]
+    fn table_shows_effect_and_callers() {
+        let table = render_routes(&ApiDoc::openapi());
+        let row = |start: &str| {
+            table
+                .lines()
+                .find(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("no row {start}"))
+        };
+        let read = row("| GET | `/api/repos` |");
+        assert!(
+            read.ends_with("| reads | anyone who can reach the server |"),
+            "{read}"
+        );
+        let local = row("| POST | `/api/workflows/runs/{id}/gate/approve` |");
+        assert!(
+            local.ends_with("| **changes** | **localhost only** |"),
+            "{local}"
+        );
+    }
+}
