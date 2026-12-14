@@ -81,8 +81,8 @@ GitHub Actions runs `.github/workflows/ci.yml` on PRs to `main` and `release/**`
 
 Rulesets:
 
-- **`main`:** PRs required, linear history (squash or rebase only), and `Clippy`, `Test` and `Validate Workflows` must pass.
-- **`release/**`:** `Clippy`, `Test` and `Validate Workflows` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
+- **`main`:** PRs required, linear history (squash or rebase only), and `Format`, `Clippy`, `Test` and `Validate Workflows` must pass.
+- **`release/**`:** `Format`, `Clippy`, `Test` and `Validate Workflows` must pass to merge a PR; no deletion or force push. Repo admins may bypass it, because the branch's creation and its `release:` bump commit are pushed directly.
 - **Tags:** `v*` tags can't be deleted or overwritten.
 
 ## Test isolation
