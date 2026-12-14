@@ -280,8 +280,10 @@ pub enum QueueCommands {
         #[arg(long)]
         after: Option<String>,
     },
-    /// Sign off on an item whose PR's review was posted as a COMMENT (`queue status` shows it as
-    /// `sign-off`): the queue runner then reruns verify-and-merge with the sign-off and merges the PR
+    /// Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a
+    /// COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before
+    /// 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR.
+    /// A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,

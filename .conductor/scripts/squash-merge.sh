@@ -4,6 +4,9 @@
 # DRY_RUN (print the planned commit message only), CLOSE_POLL_INTERVAL (default 15 s)
 # and CLOSE_POLL_LIMIT (default 12 polls) for the issue-closing wait; CLOSE_VIEW_FAIL_LIMIT
 # (default 3) is how many polling rounds in a row may fail to read an issue before it gives up.
+# REVIEW_WITHHELD (check-pr-ready's review_withheld) and SIGNED_OFF_SHA (record-gate-answer's
+# signed_off_sha): a PR whose review was withheld is refused unless a person signed it off at the
+# gate (#3846). An unset REVIEW_WITHHELD is false: the run's workflow definition is older than it.
 # Only a merge into the repo's default branch waits, because GitHub closes the linked issues
 # after one. For any other base nothing in GitHub will, so each issue is read once and those
 # still open are closed straight away (#3812). When the default branch can't be read, it waits.
@@ -49,6 +52,16 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
+REVIEW_WITHHELD="${REVIEW_WITHHELD-false}"
+case "${REVIEW_WITHHELD}" in
+  true|false) ;;
+  *) fail "REVIEW_WITHHELD must be true or false, got '${REVIEW_WITHHELD}'; nothing was merged" ;;
+esac
+# The refusal must not contain "a person must approve": the queue reads that as a request for
+# `queue approve`.
+if [ "${REVIEW_WITHHELD}" = "true" ] && ! [[ "${SIGNED_OFF_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  refuse "the review was withheld because the PR changes the review pipeline, and no sign-off at the gate is recorded; run verify-and-merge again to be asked"
+fi
 for v in BASE_BRANCH LINKED_ISSUES DRY_RUN; do
   case "${!v:-}" in *"{{"*) eval "${v}=''" ;; esac
 done

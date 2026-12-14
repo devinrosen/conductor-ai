@@ -212,4 +212,15 @@ mod tests {
         .unwrap();
         assert!(can_yield(&conn, &run).unwrap());
     }
+
+    /// The runner passes these inputs by name, and `ask_sign_off` only when it is declared, so a
+    /// rename in the template would quietly bring back the sign-off outside the gate.
+    #[test]
+    fn the_template_declares_the_sign_off_inputs() {
+        let template = crate::workflow_template::get_embedded_template("verify-and-merge").unwrap();
+        let def = crate::workflow::parse_workflow_str(&template.body, "<test>").unwrap();
+        for name in ["sign_off", super::super::runner::ASK_SIGN_OFF_INPUT] {
+            assert!(def.inputs.iter().any(|i| i.name == name), "{name}");
+        }
+    }
 }
