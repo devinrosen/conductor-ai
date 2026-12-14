@@ -15,6 +15,7 @@ pub mod estimation;
 pub(crate) mod executors;
 pub(crate) mod gate_refusal;
 pub mod helpers;
+pub mod review_acceptance;
 pub mod review_report;
 pub mod run_stats;
 pub use helpers::{format_blocked_on, gate_type_or_name, is_gate_step, is_waiting_gate};

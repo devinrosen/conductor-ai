@@ -134,6 +134,8 @@ assert_exit 0
 assert_jq '.review_id == 5000'
 assert_jq '.review_url | endswith("pullrequestreview-5000")'
 assert_jq '.event == "REQUEST_CHANGES"'
+# For review-stop.sh (#3853).
+assert_jq ".reviewed_sha == \"$(git rev-parse HEAD)\" and .incomplete == false"
 
 case_begin "review delivery: the body carries the reviewed commit marker (#3626)"
 posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
@@ -578,6 +580,7 @@ assert_exit 0
 assert_eq "--comment" "$(tail -1 "$stub/posted")" "an incomplete review never approves"
 assert_jq '.event == "COMMENT"'
 assert_jq '.overall_approved == true'
+assert_jq '.incomplete == true'
 assert_context_contains "incomplete"
 body=$(last_body)
 case "$body" in *"## Conductor Review Swarm — Incomplete"*) ;; *) fail "no Incomplete heading: $body" ;; esac

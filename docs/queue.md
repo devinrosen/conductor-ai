@@ -117,6 +117,7 @@ poll_secs = 10       # seconds between polls
    | live, the gate answered, no slot yet | stays `gated` until step 4 gives it a slot |
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
+   | completed, a person approved `iterate-pr`'s review stop after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853) |
    | completed without an approved review | failed, with the reason, with a notification |
    | failed | failed with `failed at <step>: <its error>`, with a notification |
    | cancelled, or deleted | failed with the reason, with a notification |
@@ -263,7 +264,7 @@ reason (`parked_reason`) and the lane that parked it (`parked_from` in `queue st
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review, or couldn't start (`couldn't start: <error>`) |
+| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
 | `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts) |
 | `dependency` | an item it waits on failed or needs a sign-off (`waiting on <repo>#<n>`) |
 

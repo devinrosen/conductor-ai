@@ -4,7 +4,9 @@
 //! through the database and moves each item along: `running` -> `gated` while a human gate
 //! waits (which frees the slot) -> `approved` when the run completes with an approved
 //! review, or `parked` with a reason when the run failed, was cancelled or never got an
-//! approved review (#3497). A park is announced (`queue.item_parked`, which names the failing
+//! approved review (#3497). A person's approval at `iterate-pr`'s review stop counts as an
+//! approved review for the findings it showed (#3853, [`crate::workflow::review_acceptance`]);
+//! `verify-and-merge` checks it again against the PR. A park is announced (`queue.item_parked`, which names the failing
 //! step and the dependents parked with it), and every tick re-derives which queued items
 //! depend on a parked one ([`super::parking::reconcile_parked`]) so they wait too while
 //! independent items keep starting. `conductor queue retry` re-queues a parked item; with
@@ -740,15 +742,20 @@ fn watch_item(
             set_state(conn, &item.id, QueueState::Running, None)?;
             Ok(true)
         }
-        RunClass::Completed => {
-            if run_approved(conn, run_id)? {
+        RunClass::Completed => match review_verdict(conn, run_id)? {
+            ReviewVerdict::Approved | ReviewVerdict::Accepted => {
                 record_pr_number(conn, config, host, item)?;
                 set_state(conn, &item.id, QueueState::Approved, None)?;
                 Ok(true)
-            } else {
-                park_run("the run completed without an approved review", None)
             }
-        }
+            ReviewVerdict::NotApproved(cause) => {
+                let reason = "the run completed without an approved review";
+                match cause {
+                    Some(cause) => park_run(&format!("{reason} ({cause})"), None),
+                    None => park_run(reason, None),
+                }
+            }
+        },
         // A usage-limit failure with a resume coming is the #3492 waiter's: the run will
         // come back, so the item keeps its slot.
         RunClass::Failed {
@@ -860,14 +867,39 @@ fn resume_progress(
     })
 }
 
-/// Did the run's newest review approve it? A run with no `review-pr` run under it didn't.
-fn run_approved(conn: &Connection, run_id: &str) -> Result<bool> {
+/// What a completed ticket run's review says about merging its PR.
+enum ReviewVerdict {
+    /// The newest review approved it.
+    Approved,
+    /// A person accepted the newest review's findings at the review stop (#3853).
+    Accepted,
+    /// Neither. The cause is set when a review stop was approved but can't count.
+    NotApproved(Option<String>),
+}
+
+/// The verdict of the run's newest review, or of a person at the review stop after it. A run
+/// with no `review-pr` run under it can still have an acceptance: its review was reused.
+fn review_verdict(conn: &Connection, run_id: &str) -> Result<ReviewVerdict> {
+    use crate::workflow::review_acceptance::{acceptance_in_tree, AcceptanceLookup};
     use crate::workflow::review_report::{load_review_report, resolve_review_run};
-    match resolve_review_run(conn, run_id) {
-        Ok(review_run) => Ok(load_review_report(conn, &review_run)?.approved == Some(true)),
-        Err(ConductorError::Workflow(_)) => Ok(false),
-        Err(e) => Err(e),
+
+    let approved = match resolve_review_run(conn, run_id) {
+        Ok(review_run) => load_review_report(conn, &review_run)?.approved == Some(true),
+        Err(ConductorError::Workflow(_)) => false,
+        Err(e) => return Err(e),
+    };
+    if approved {
+        return Ok(ReviewVerdict::Approved);
     }
+    Ok(match acceptance_in_tree(conn, run_id)? {
+        AcceptanceLookup::Accepted(a) if a.recorded => ReviewVerdict::Accepted,
+        AcceptanceLookup::Accepted(_) => ReviewVerdict::NotApproved(Some(
+            "the approved review stop was not posted on the PR".to_string(),
+        )),
+        AcceptanceLookup::NotAccepted { reason, approved } => {
+            ReviewVerdict::NotApproved(approved.then_some(reason))
+        }
+    })
 }
 
 /// Which of an item's two runs [`attach_unrecorded_run`] looks for.
