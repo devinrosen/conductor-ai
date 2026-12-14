@@ -39,6 +39,11 @@ arr() { jq -cs '.'; }
 
 assert_all_fields() {
   assert_jq 'has("markers") and has("context") and has("review_stop_reason") and has("review_rounds") and has("review_stop_prompt")'
+  assert_jq '[.review_blocking, .review_repeated, .review_max_rounds] | all(type == "string")'
+}
+# assert_counts BLOCKING REPEATED MAX_ROUNDS — the three number fields, exactly.
+assert_counts() {
+  assert_jq ".review_blocking == \"$1\" and .review_repeated == \"$2\" and .review_max_rounds == \"$3\""
 }
 
 case_begin "a finding re-raised by the same reviewer on the same file after a pushback stops at the gate"
@@ -50,6 +55,8 @@ assert_marker stop_for_review
 assert_all_fields
 assert_jq '.review_stop_reason == "repeat"'
 assert_jq '.review_rounds == "2"'
+assert_counts 1 1 3
+assert_jq '.context == "Stopping at the review gate (repeat): round 2 of 3, 1 blocking findings, 1 repeated."'
 assert_jq '.review_stop_prompt | contains("**Performance** `src/a.rs:12`")'
 assert_jq '.review_stop_prompt | contains("pushed back on in round 1: only ASCII reaches this path")'
 assert_jq '.review_stop_prompt | contains("raised in rounds 1, 2")'
@@ -102,6 +109,7 @@ assert_marker stop_for_review
 assert_all_fields
 assert_jq '.review_stop_reason == "cap"'
 assert_jq '.review_rounds == "3"'
+assert_counts 2 0 3
 assert_jq '.review_stop_prompt | contains("round 3 of 3")'
 assert_jq '.review_stop_prompt | contains("**Architecture** `src/c.rs:1`") and contains("third arch")'
 assert_jq '.review_stop_prompt | contains("**Test Coverage** `src/d.rs:3`") and contains("third tests")'
@@ -112,6 +120,7 @@ run_stop "$( { agg_entry "[$(bf Performance src/a.rs 10 'allocates')]"
   agg_entry "[$(bf Performance src/a.rs 10 'allocates')]"; } | arr)" 2
 assert_marker stop_for_review
 assert_jq '.review_stop_reason == "repeat+cap"'
+assert_counts 1 1 2
 
 case_begin "findings that change each round under the cap don't stop"
 run_stop "$( { agg_entry "[$(bf Security src/a.rs 1 'first')]"
@@ -121,6 +130,8 @@ assert_exit 0
 assert_no_markers
 assert_all_fields
 assert_jq '.review_stop_reason == "" and .review_stop_prompt == ""'
+assert_counts 1 0 3
+assert_jq '.context == "Review round 2 of 3, 1 blocking findings, none repeated; no stop."'
 
 case_begin "a run whose findings resolve doesn't stop at or past the cap"
 run_stop "$( { agg_entry "[$(bf Security src/a.rs 1 'first')]"
@@ -130,6 +141,15 @@ run_stop "$( { agg_entry "[$(bf Security src/a.rs 1 'first')]"
   agg_entry '[]'; } | arr)" 3
 assert_no_markers
 assert_jq '.review_rounds == "3" and .review_stop_reason == ""'
+assert_counts 0 0 3
+
+case_begin "a first review with no findings reports 0, not empty"
+run_stop "$(agg_entry '[]' | arr)"
+assert_exit 0
+assert_no_markers
+assert_all_fields
+assert_jq '.review_rounds == "1"'
+assert_counts 0 0 3
 
 case_begin "the same file from a different reviewer is not a repeat"
 run_stop "$( { agg_entry "[$(bf Performance src/a.rs 10 'allocates')]"
@@ -162,9 +182,11 @@ TWO="$( { agg_entry "[$(bf Security src/a.rs 1 'a')]"; agg_entry "[$(bf Performa
 for bad in "" abc 0 -1 '{{max_review_rounds}}'; do
   run_stop "$TWO" "$bad"
   assert_no_markers
+  assert_counts 1 0 3
   run_stop "$THREE" "$bad"
   assert_marker stop_for_review
   assert_jq '.review_stop_reason == "cap"'
+  assert_counts 1 0 3
 done
 run_stop "$THREE" abc
 assert_context_contains "not a positive integer"
@@ -179,6 +201,7 @@ run_stop "$(triage_entry '[]' | arr)"
 assert_exit 0
 assert_no_markers
 assert_all_fields
+assert_counts "" "" ""
 
 case_begin "missing or invalid prior contexts: exit 0, no stop"
 run_stop ""
@@ -186,9 +209,11 @@ assert_exit 0
 assert_no_markers
 assert_all_fields
 assert_jq '.review_stop_prompt == ""'
+assert_counts "" "" ""
 run_stop "not json"
 assert_exit 0
 assert_no_markers
 assert_all_fields
+assert_counts "" "" ""
 
 finish
