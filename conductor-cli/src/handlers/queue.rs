@@ -6,7 +6,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, Placement, QueueState, RunnerStatus, StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, NeedsPerson, Placement, QueueState, RunnerStatus,
+    StatusEntry,
 };
 
 use crate::color::{self, Painter};
@@ -214,11 +215,10 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     let shown = e.shown_state();
     // The color follows `needs_person` first (#3867): an open person gate is yellow, a failure
     // or a sign-off red. Anything else only waits or is in progress.
-    let style = if e.needs_person() {
-        if e.waiting_gate.is_some() {
-            color::WAITING_FOR_PERSON
-        } else {
-            color::ATTENTION
+    let style = if let Some(reason) = e.needs_person_reason() {
+        match reason {
+            NeedsPerson::Gate => color::WAITING_FOR_PERSON,
+            NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
         }
     } else if shown == QueueState::Ready.as_str() {
         // Also a `gated` item whose answered gate waits for a free slot.

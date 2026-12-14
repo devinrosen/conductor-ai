@@ -9,7 +9,7 @@
 //! The loop only reads the database. It never calls [`refresh`](super::refresh), which asks
 //! `gh` and writes item states.
 //!
-//! Which items need a person is [`needs_person`], the rule `queue status` and the runner's
+//! Which items need a person is [`super::needs_person`], the rule `queue status` and the runner's
 //! notifications use too. A gate counts while it is open, whatever the item's state says: a
 //! `merging` item can wait at one, and a `gated` item whose gate was just answered doesn't need
 //! a person any more.
@@ -22,7 +22,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::parking::{needs_person, park_kind, ParkKind};
+use super::parking::{needs_person_reason, park_kind, NeedsPerson, ParkKind};
 use super::readiness::try_waiting_gate;
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
@@ -182,11 +182,10 @@ fn evaluate(
     let mut others = Vec::new();
     for item in items {
         let waiting_gate = try_waiting_gate(conn, &item)?;
-        let cause = if needs_person(&item, waiting_gate.as_ref()) {
-            if waiting_gate.is_some() {
-                QueueWaitCause::Gate
-            } else {
-                QueueWaitCause::Parked
+        let cause = if let Some(reason) = needs_person_reason(&item, waiting_gate.as_ref()) {
+            match reason {
+                NeedsPerson::Gate => QueueWaitCause::Gate,
+                NeedsPerson::Failure | NeedsPerson::SignOff => QueueWaitCause::Parked,
             }
         } else if item.state == QueueState::Parked {
             QueueWaitCause::Dependency
@@ -709,7 +708,7 @@ mod tests {
     fn needs(f: &Fixture, spec: &str) -> bool {
         let item = resolve_item(&f.conn, spec).unwrap();
         let gate = try_waiting_gate(&f.conn, &item).unwrap();
-        needs_person(&item, gate.as_ref())
+        crate::queue::needs_person(&item, gate.as_ref())
     }
 
     #[test]
@@ -770,6 +769,7 @@ mod tests {
             .find(|e| e.item.label() == "alpha#1")
             .unwrap();
         assert!(open.needs_person());
+        assert_eq!(open.needs_person_reason(), Some(NeedsPerson::Gate));
         assert_eq!(open.shown_state(), "gated");
 
         answer(&f, "run1");
@@ -781,6 +781,7 @@ mod tests {
             .unwrap();
         assert!(held.waiting_for_slot.is_some());
         assert!(!held.needs_person());
+        assert_eq!(held.needs_person_reason(), None);
         assert_eq!(held.shown_state(), "ready");
         let json = crate::queue::status_json(&entries, &RunnerStatus::default());
         let item = &json["items"][pos];

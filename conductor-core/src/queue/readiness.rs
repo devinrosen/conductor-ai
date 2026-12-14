@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use rusqlite::{named_params, Connection};
 
 use super::lane::{Lane, Lanes};
-use super::parking::needs_person;
+use super::parking::{needs_person, needs_person_reason, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
 use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState};
@@ -243,6 +243,11 @@ impl StatusEntry {
     /// Whether the item needs a person now: see [`needs_person`].
     pub fn needs_person(&self) -> bool {
         needs_person(&self.item, self.waiting_gate.as_ref())
+    }
+
+    /// Why the item needs a person, if it does: see [`needs_person_reason`].
+    pub fn needs_person_reason(&self) -> Option<NeedsPerson> {
+        needs_person_reason(&self.item, self.waiting_gate.as_ref())
     }
 
     /// The state in the word people read (#3867): a `gated` item whose gate was answered and

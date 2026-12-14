@@ -54,7 +54,7 @@ mod runner_tests;
 #[cfg(test)]
 mod tests;
 
-pub use parking::{needs_person, park_kind, ParkKind};
+pub use parking::{needs_person, needs_person_reason, park_kind, NeedsPerson, ParkKind};
 pub use readiness::{
     evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
