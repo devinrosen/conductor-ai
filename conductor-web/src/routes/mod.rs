@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod events;
 pub mod health;
+pub mod queue;
 pub mod repos;
 pub mod sessions;
 pub mod workflows;
@@ -23,7 +24,7 @@ pub(crate) fn ensure_loopback(peer: SocketAddr, action: &str) -> Result<(), ApiE
     ))))
 }
 
-/// The routes the iPhone app calls, plus `/health`. A new route also needs an entry in
+/// The routes for the iPhone app, plus `/health`. A new route also needs an entry in
 /// `openapi.rs` and in `KEPT_ROUTES` in `tests/api_tests.rs`.
 pub fn api_router() -> Router<AppState> {
     Router::new()
@@ -54,6 +55,8 @@ pub fn api_router() -> Router<AppState> {
             "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
             post(agents::submit_feedback),
         )
+        // Milestone queue (read-only)
+        .route("/api/queue", get(queue::get_queue))
         // Workflows
         .route(
             "/api/workflows/runs",

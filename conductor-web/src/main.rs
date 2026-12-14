@@ -526,11 +526,13 @@ async fn serve() -> Result<()> {
     });
 
     // Spawn a task that detects feedback requests and waiting gates written to the database
-    // by other processes, fires their hooks and emits them on the EventBus (drives SSE).
+    // by other processes, fires their hooks and emits them on the EventBus (drives SSE). It
+    // also emits an event when the milestone queue changed.
     let db_event_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         let mut detector = conductor_web::db_events::DbEventDetector::default();
+        let mut queue_watcher = conductor_web::db_events::QueueWatcher::default();
         // Fires `feedback.requested` and `gate.waiting` through hooks; shares claims with the TUI.
         let mut pending_notifier = conductor_core::notify::PendingNotifier::new();
         // Fires `session.idle` through hooks from this 2 s loop, so the delay is precise.
@@ -569,18 +571,22 @@ async fn serve() -> Result<()> {
                     cfg.notify_hooks(),
                     now,
                 );
+                let queue_res = queue_watcher.poll(&conn, &cfg);
                 (
                     detector,
+                    queue_watcher,
                     pending_notifier,
                     idle_notifier,
                     transcript_ingester,
                     res,
+                    queue_res,
                 )
             })
             .await;
             match result {
-                Ok((d, p, n, t, res)) => {
+                Ok((d, q, p, n, t, res, queue_res)) => {
                     detector = d;
+                    queue_watcher = q;
                     pending_notifier = p;
                     idle_notifier = n;
                     transcript_ingester = t;
@@ -592,11 +598,17 @@ async fn serve() -> Result<()> {
                         }
                         Err(e) => tracing::warn!("db event detector failed: {e}"),
                     }
+                    match queue_res {
+                        Ok(Some(ev)) => events_bus.emit(ev),
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!("queue watcher failed: {e}"),
+                    }
                 }
                 Err(e) => {
                     // notification_log dedup prevents duplicates with a fresh detector.
                     tracing::warn!("db event detector panicked: {e}");
                     detector = conductor_web::db_events::DbEventDetector::default();
+                    queue_watcher = conductor_web::db_events::QueueWatcher::default();
                     pending_notifier = conductor_core::notify::PendingNotifier::new();
                     idle_notifier = conductor_core::notify::SessionIdleNotifier::new();
                     transcript_ingester =

@@ -28,7 +28,7 @@ use std::str::FromStr;
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::config::Config;
 use crate::db::query_collect;
@@ -49,7 +49,7 @@ mod runner_tests;
 mod tests;
 
 pub use readiness::{
-    evaluate, merge_ahead, refresh, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
+    evaluate, merge_ahead, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
 };
 pub use runner::RunnerStatus;
@@ -65,6 +65,7 @@ pub const DEFAULT_WORKFLOW: &str = "ticket-to-pr";
 /// Where a queue item is in its life. `pending` and `ready` are decided by [`readiness`];
 /// the rest belong to the runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum QueueState {
     Pending,
@@ -152,6 +153,7 @@ crate::impl_sql_enum!(QueueState);
 /// Whether a parked item waits for a person's sign-off on a review that was posted as a
 /// COMMENT (`needed`), or already has it (`given`, set by `queue approve`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum SignOff {
     Needed,
@@ -189,6 +191,7 @@ crate::impl_sql_enum!(SignOff);
 
 /// Which lane parked an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ParkedFrom {
     /// The ticket run failed, was cancelled, never got an approved review or couldn't start.
@@ -1108,71 +1111,200 @@ pub fn find_repo(conn: &Connection, config: &Config, slug: &str) -> Result<Repo>
     RepoManager::new(conn, config).get_by_slug(slug)
 }
 
-/// The `waiting_gate` object of `queue status` and `queue wait`. `run_id` is the run that owns
-/// the gate (a child's, maybe): the one to answer.
-fn waiting_gate_json(g: &WaitGateSummary) -> Value {
-    json!({
-        "run_id": g.run_id,
-        "step_name": g.step_name,
-        "gate_type": g.gate_type,
-        "prompt": g.prompt,
-        "waiting_since": g.waiting_since,
-    })
+/// The runner and the items, as `conductor queue status --json`, `conductor_queue_status` and
+/// `GET /api/queue` return them. An absent value is `null`, never a missing key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatus {
+    pub runner: RunnerStatus,
+    /// In queue order.
+    pub items: Vec<QueueStatusItem>,
 }
 
-/// The JSON shared by `conductor queue status --json` and `conductor_queue_status`. It has every
-/// entry given: the MCP tool leaves the finished ones out before calling this.
-pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Value {
-    let items: Vec<Value> = entries
-        .iter()
-        .map(|e| {
-            let i = &e.item;
-            json!({
-                "id": i.id,
-                "position": i.position,
-                "repo": i.repo_slug,
-                "ticket": i.ticket_source_id,
-                "ticket_id": i.ticket_id,
-                "title": i.ticket_title,
-                "url": i.ticket_url,
-                "state": i.state,
-                "base_branch": i.base_branch,
-                "workflow": i.workflow,
-                "workflow_run_id": i.workflow_run_id,
-                "worktree_id": i.worktree_id,
-                "pr_number": i.pr_number,
-                "parked_reason": i.parked_reason,
-                "merge_run_id": i.merge_run_id,
-                "sign_off": i.sign_off,
-                "parked_from": i.parked_from,
-                "parked_on": i.parked_on,
-                "resume_from_step": i.resume_from_step,
-                "created_at": i.created_at,
-                "updated_at": i.updated_at,
-                "waiting_on": e.waiting_on.iter().map(|w| json!({
-                    "repo": w.repo_slug,
-                    "ticket": w.source_id,
-                    "ticket_id": w.ticket_id,
-                    "title": w.title,
-                    "base_branch": w.base_branch,
-                    "reason": w.reason,
-                    "origin": w.origin,
-                })).collect::<Vec<_>>(),
-                "waiting_gate": e.waiting_gate.as_ref().map(waiting_gate_json),
-                "waiting_for_merge": e.waiting_for_merge.as_ref().map(|m| json!({
-                    "repo": m.repo_slug,
-                    "ticket": m.source_id,
-                    "base_branch": m.base_branch,
-                    "state": m.state,
-                    "pr_number": m.pr_number,
-                })),
-                "waiting_for_slot": e.waiting_for_slot.as_ref().map(|s| json!({
-                    "run_id": s.run_id,
-                    "step_name": s.step_name,
-                    "answered_at": s.answered_at,
-                })),
-            })
-        })
-        .collect();
-    json!({ "runner": runner, "items": items })
+/// One item of [`QueueStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusItem {
+    pub id: String,
+    pub position: i64,
+    /// The repo's slug.
+    pub repo: String,
+    /// The ticket's number or key in its tracker.
+    pub ticket: String,
+    pub ticket_id: String,
+    pub title: String,
+    pub url: String,
+    pub state: QueueState,
+    pub base_branch: String,
+    pub workflow: String,
+    pub workflow_run_id: Option<String>,
+    pub worktree_id: Option<String>,
+    pub pr_number: Option<i64>,
+    pub parked_reason: Option<String>,
+    /// The `verify-and-merge` run for the item's PR.
+    pub merge_run_id: Option<String>,
+    pub sign_off: Option<SignOff>,
+    pub parked_from: Option<ParkedFrom>,
+    /// The parked item a `dependency` park waits on.
+    pub parked_on: Option<String>,
+    /// The step the runner resumes the item's run from.
+    pub resume_from_step: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// The blockers that keep a `pending` item from starting.
+    pub waiting_on: Vec<QueueStatusBlocker>,
+    /// The gate where the item's run waits for a person.
+    pub waiting_gate: Option<QueueStatusGate>,
+    /// The merge a `ready` item is held by.
+    pub waiting_for_merge: Option<QueueStatusMerge>,
+    /// The answered gate of a `gated` item whose run waits for a free slot.
+    pub waiting_for_slot: Option<QueueStatusSlot>,
+}
+
+/// A ticket an item waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusBlocker {
+    pub repo: String,
+    pub ticket: String,
+    pub ticket_id: String,
+    pub title: String,
+    /// The branch a PR for the blocker has to merge into.
+    pub base_branch: String,
+    /// `not_merged`, or `lookup_failed: <message>` when GitHub couldn't be asked.
+    pub reason: String,
+    /// Where the dependency came from: `declared`, `github_relation` or `github_body`.
+    pub origin: String,
+}
+
+/// A gate that waits for a person, also in `queue wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusGate {
+    /// The run that owns the gate (a child's, maybe): the one to answer.
+    pub run_id: String,
+    pub step_name: String,
+    pub gate_type: String,
+    pub prompt: Option<String>,
+    pub waiting_since: Option<String>,
+}
+
+/// The merge a `ready` item is held by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusMerge {
+    pub repo: String,
+    pub ticket: String,
+    pub base_branch: String,
+    /// `approved` or `merging`.
+    pub state: QueueState,
+    pub pr_number: Option<i64>,
+}
+
+/// An answered gate whose run waits for a free slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusSlot {
+    /// The run that owns the gate (a child's, maybe).
+    pub run_id: String,
+    pub step_name: String,
+    pub answered_at: String,
+}
+
+impl QueueStatus {
+    /// Every entry given, finished or not: a caller that hides some leaves them out first.
+    pub fn new(entries: &[StatusEntry], runner: &RunnerStatus) -> Self {
+        QueueStatus {
+            runner: runner.clone(),
+            items: entries.iter().map(QueueStatusItem::from).collect(),
+        }
+    }
+}
+
+impl From<&StatusEntry> for QueueStatusItem {
+    fn from(e: &StatusEntry) -> Self {
+        let i = e.item.clone();
+        QueueStatusItem {
+            id: i.id,
+            position: i.position,
+            repo: i.repo_slug,
+            ticket: i.ticket_source_id,
+            ticket_id: i.ticket_id,
+            title: i.ticket_title,
+            url: i.ticket_url,
+            state: i.state,
+            base_branch: i.base_branch,
+            workflow: i.workflow,
+            workflow_run_id: i.workflow_run_id,
+            worktree_id: i.worktree_id,
+            pr_number: i.pr_number,
+            parked_reason: i.parked_reason,
+            merge_run_id: i.merge_run_id,
+            sign_off: i.sign_off,
+            parked_from: i.parked_from,
+            parked_on: i.parked_on,
+            resume_from_step: i.resume_from_step,
+            created_at: i.created_at,
+            updated_at: i.updated_at,
+            waiting_on: e.waiting_on.iter().map(QueueStatusBlocker::from).collect(),
+            waiting_gate: e.waiting_gate.as_ref().map(QueueStatusGate::from),
+            waiting_for_merge: e.waiting_for_merge.as_ref().map(QueueStatusMerge::from),
+            waiting_for_slot: e.waiting_for_slot.as_ref().map(QueueStatusSlot::from),
+        }
+    }
+}
+
+impl From<&WaitingOn> for QueueStatusBlocker {
+    fn from(w: &WaitingOn) -> Self {
+        QueueStatusBlocker {
+            repo: w.repo_slug.clone(),
+            ticket: w.source_id.clone(),
+            ticket_id: w.ticket_id.clone(),
+            title: w.title.clone(),
+            base_branch: w.base_branch.clone(),
+            reason: w.reason.clone(),
+            origin: w.origin.clone(),
+        }
+    }
+}
+
+impl From<&WaitGateSummary> for QueueStatusGate {
+    fn from(g: &WaitGateSummary) -> Self {
+        QueueStatusGate {
+            run_id: g.run_id.clone(),
+            step_name: g.step_name.clone(),
+            gate_type: g.gate_type.clone(),
+            prompt: g.prompt.clone(),
+            waiting_since: g.waiting_since.clone(),
+        }
+    }
+}
+
+impl From<&WaitingForMerge> for QueueStatusMerge {
+    fn from(m: &WaitingForMerge) -> Self {
+        QueueStatusMerge {
+            repo: m.repo_slug.clone(),
+            ticket: m.source_id.clone(),
+            base_branch: m.base_branch.clone(),
+            state: m.state,
+            pr_number: m.pr_number,
+        }
+    }
+}
+
+impl From<&WaitingForSlot> for QueueStatusSlot {
+    fn from(s: &WaitingForSlot) -> Self {
+        QueueStatusSlot {
+            run_id: s.run_id.clone(),
+            step_name: s.step_name.clone(),
+            answered_at: s.answered_at.clone(),
+        }
+    }
+}
+
+/// [`QueueStatus`] as JSON, for `conductor queue status --json` and `conductor_queue_status`.
+/// `GET /api/queue` serializes the same type.
+pub fn status_json(entries: &[StatusEntry], runner: &RunnerStatus) -> Value {
+    serde_json::to_value(QueueStatus::new(entries, runner))
+        .expect("QueueStatus has only string keys")
 }

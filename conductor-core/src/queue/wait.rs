@@ -24,7 +24,7 @@ use super::parking::is_root;
 use super::readiness::try_waiting_gate;
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
-    find_repo, list_items, waiting_gate_json, ParkedFrom, QueueItem, QueueState, RunnerStatus,
+    find_repo, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusGate, RunnerStatus,
     SignOff,
 };
 use crate::config::Config;
@@ -350,7 +350,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "run_id": w.run_id(),
                 "workflow_run_id": i.workflow_run_id,
                 "merge_run_id": i.merge_run_id,
-                "waiting_gate": w.waiting_gate.as_ref().map(waiting_gate_json),
+                "waiting_gate": w.waiting_gate.as_ref().map(QueueStatusGate::from),
             })
         })
         .collect();
