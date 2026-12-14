@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
@@ -212,6 +212,32 @@ pub struct ListAllRunsQuery {
     /// Include dry-run runs (`conductor workflow validate --dry-run` smokes and runs started with
     /// dry run) and their child runs. Defaults to false.
     pub include_dry_run: Option<bool>,
+    /// Leave out child runs (those with a parent run). `limit` and `offset` then count only
+    /// top-level runs. Defaults to false.
+    pub top_level_only: Option<bool>,
+    /// Find runs by ticket, linked to the run directly or through its worktree. Digits, with an
+    /// optional leading `#`, match a whole number in the ticket's number, key or title, so `41`
+    /// doesn't find 410. Other text matches any part of the key or title, ignoring case. Blank
+    /// text doesn't filter.
+    pub ticket: Option<String>,
+}
+
+/// Response header naming the filters applied to a run list, so a client can tell a filtered
+/// answer from that of an older server, which ignores the parameters and never sends it.
+const FILTERS_HEADER: &str = "x-conductor-filters";
+
+/// The [`FILTERS_HEADER`] header, or no header when neither filter is applied.
+fn applied_filters_header(top_level_only: bool, ticket: bool) -> HeaderMap {
+    let value = match (top_level_only, ticket) {
+        (true, true) => "top_level_only, ticket",
+        (true, false) => "top_level_only",
+        (false, true) => "ticket",
+        (false, false) => return HeaderMap::new(),
+    };
+    HeaderMap::from_iter([(
+        axum::http::HeaderName::from_static(FILTERS_HEADER),
+        HeaderValue::from_static(value),
+    )])
 }
 
 const DEFAULT_RUNS_LIMIT: usize = 50;
@@ -238,15 +264,22 @@ fn default_include_inactive(
     path = "/api/workflows/runs",
     params(ListAllRunsQuery),
     responses(
-        (status = 200, description = "List of workflow runs", body = Vec<WorkflowRunResponse>),
+        (status = 200, description = "List of workflow runs", body = Vec<WorkflowRunResponse>,
+            headers(
+                ("X-Conductor-Filters" = String, description = "The filters applied to this \
+                    response, out of `top_level_only` and `ticket`, in that order and separated \
+                    by a comma and a space. Absent when neither is applied, and from older \
+                    servers, which ignore both parameters.")
+            )
+        ),
     ),
     tag = "workflows",
 )]
-/// GET /api/workflows/runs?status=<csv>&repo=<id|slug>&worktree=<id>&limit=<n>&offset=<n>&include_inactive=<bool>&include_dry_run=<bool>
+/// GET /api/workflows/runs?status=<csv>&repo=<id|slug>&worktree=<id>&limit=<n>&offset=<n>&include_inactive=<bool>&include_dry_run=<bool>&top_level_only=<bool>&ticket=<text>
 pub async fn list_all_workflow_runs_handler(
     State(state): State<AppState>,
     Query(params): Query<ListAllRunsQuery>,
-) -> Result<Json<Vec<WorkflowRunResponse>>, ApiError> {
+) -> Result<(HeaderMap, Json<Vec<WorkflowRunResponse>>), ApiError> {
     use std::str::FromStr;
 
     let raw = params.status.as_deref().unwrap_or("");
@@ -292,15 +325,18 @@ pub async fn list_all_workflow_runs_handler(
         params.worktree.as_deref(),
         params.include_inactive,
     );
+    let top_level_only = params.top_level_only.unwrap_or(false);
+    let ticket = conductor_core::workflow::ticket_search_text(params.ticket.as_deref());
     let runs = conductor_core::workflow::list_workflow_runs_page(
         &db,
         &conductor_core::workflow::WorkflowRunListFilter {
             statuses: &statuses,
             repo_id: repo_id.as_deref(),
             worktree_id: params.worktree.as_deref(),
+            ticket,
             include_inactive,
             include_dry_run: params.include_dry_run.unwrap_or(false),
-            top_level_only: false,
+            top_level_only,
             limit: effective_runs_limit(params.limit),
             offset: params.offset.unwrap_or(0),
         },
@@ -468,7 +504,10 @@ pub async fn list_all_workflow_runs_handler(
         })
         .collect();
 
-    Ok(Json(responses))
+    Ok((
+        applied_filters_header(top_level_only, ticket.is_some()),
+        Json(responses),
+    ))
 }
 
 #[utoipa::path(
@@ -989,17 +1028,26 @@ mod tests {
     }
 
     async fn get_response(uri: &str, state: AppState) -> (StatusCode, serde_json::Value) {
+        let (status, _, json) = get_response_with_headers(uri, state).await;
+        (status, json)
+    }
+
+    async fn get_response_with_headers(
+        uri: &str,
+        state: AppState,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
         let app = api_router().with_state(state);
         let response = app
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        (status, json)
+        (status, headers, json)
     }
 
     fn assert_error_contains(body: &serde_json::Value, substr: &str) {
@@ -1208,6 +1256,128 @@ mod tests {
         }
         let (status, _) = rt.block_on(get_response("/api/workflows/runs?repo=nope", state));
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn runs_top_level_only_pages_are_full_and_do_not_overlap() {
+        let state = seeded_state();
+        let parents = seed_runs(&state, "w1", WorkflowRunStatus::Completed, 5, 0);
+        // Children start between and after their parents, so they'd land on every page.
+        let mut children = Vec::new();
+        for start in [0, 2, 4] {
+            children.extend(seed_runs(
+                &state,
+                "w1",
+                WorkflowRunStatus::Completed,
+                2,
+                start,
+            ));
+        }
+        {
+            let db = state.db.blocking_lock();
+            for id in &children {
+                db.execute(
+                    "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
+                    [&parents[0], id],
+                )
+                .unwrap();
+            }
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut joined = Vec::new();
+        for (offset, len) in [(0, 2), (2, 2), (4, 1), (6, 0)] {
+            let (status, body) = rt.block_on(get_response(
+                &format!(
+                    "/api/workflows/runs?status=completed&top_level_only=true&limit=2&offset={offset}"
+                ),
+                state.clone(),
+            ));
+            assert_eq!(status, StatusCode::OK);
+            let ids = ids_of(&body);
+            assert_eq!(ids.len(), len, "offset {offset}");
+            joined.extend(ids);
+        }
+        let mut want = parents.clone();
+        want.reverse();
+        assert_eq!(joined, want);
+
+        // Without the parameter, child runs are still listed.
+        let (_, body) = rt.block_on(get_response("/api/workflows/runs?status=completed", state));
+        assert_eq!(ids_of(&body).len(), parents.len() + children.len());
+    }
+
+    #[test]
+    fn runs_ticket_search() {
+        let state = seeded_state();
+        let runs = seed_runs(&state, "w1", WorkflowRunStatus::Running, 1, 0);
+        {
+            let db = state.db.blocking_lock();
+            let syncer = conductor_core::tickets::TicketSyncer::new(&db);
+            syncer
+                .upsert_tickets(
+                    "r1",
+                    &[conductor_core::test_helpers::make_ticket(
+                        "41",
+                        "Web API: filter runs",
+                    )],
+                )
+                .unwrap();
+            let ticket = syncer.get_by_source_id("r1", "41").unwrap();
+            db.execute(
+                "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'",
+                [&ticket.id],
+            )
+            .unwrap();
+            conductor_core::test_helpers::insert_test_worktree(
+                &db,
+                "w9",
+                "r1",
+                "other",
+                "/tmp/ws/other",
+            );
+        }
+        seed_runs(&state, "w9", WorkflowRunStatus::Running, 1, 1);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let search = |query: &str| {
+            let uri = format!("/api/workflows/runs?{query}");
+            let (status, body) = rt.block_on(get_response(&uri, state.clone()));
+            assert_eq!(status, StatusCode::OK, "{query}");
+            ids_of(&body)
+        };
+        for text in ["41", "%2341", "web%20api", "web+api"] {
+            assert_eq!(search(&format!("ticket={text}")), runs, "{text}");
+        }
+        assert!(search("ticket=4").is_empty());
+
+        state
+            .db
+            .blocking_lock()
+            .execute("UPDATE worktrees SET status = 'merged' WHERE id = 'w1'", [])
+            .unwrap();
+        assert!(search("ticket=41").is_empty());
+        assert_eq!(search("ticket=41&include_inactive=true"), runs);
+    }
+
+    #[tokio::test]
+    async fn runs_filters_header_names_the_applied_filters() {
+        for (query, want) in [
+            ("", None),
+            ("?top_level_only=false", None),
+            ("?ticket=", None),
+            ("?ticket=%20", None),
+            ("?top_level_only=true", Some("top_level_only")),
+            ("?ticket=41", Some("ticket")),
+            (
+                "?ticket=41&top_level_only=true",
+                Some("top_level_only, ticket"),
+            ),
+        ] {
+            let uri = format!("/api/workflows/runs{query}");
+            let (status, headers, _) = get_response_with_headers(&uri, seeded_state()).await;
+            assert_eq!(status, StatusCode::OK, "{query}");
+            let got = headers.get(FILTERS_HEADER).map(|v| v.to_str().unwrap());
+            assert_eq!(got, want, "{query}");
+        }
     }
 
     #[tokio::test]

@@ -282,6 +282,7 @@ fn page_filter<'a>(
         statuses,
         repo_id: None,
         worktree_id: None,
+        ticket: None,
         include_inactive,
         include_dry_run: false,
         top_level_only: false,
@@ -450,6 +451,229 @@ fn test_list_workflow_runs_page_empty_statuses_defaults_to_active() {
         crate::workflow::list_workflow_runs_page(&conn, &page_filter(&[], false, 50, 0)).unwrap();
     let ids: Vec<&str> = runs.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec![pending.id.as_str()]);
+}
+
+// Insert a ticket in `repo_id` and return its ID.
+fn add_ticket(conn: &rusqlite::Connection, repo_id: &str, source_id: &str, title: &str) -> String {
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    syncer
+        .upsert_tickets(
+            repo_id,
+            &[crate::test_helpers::make_ticket(source_id, title)],
+        )
+        .unwrap();
+    syncer.get_by_source_id(repo_id, source_id).unwrap().id
+}
+
+fn set_run_ticket(conn: &rusqlite::Connection, run_id: &str, ticket_id: &str) {
+    conn.execute(
+        "UPDATE workflow_runs SET ticket_id = ?1 WHERE id = ?2",
+        [ticket_id, run_id],
+    )
+    .unwrap();
+}
+
+fn set_worktree_ticket(conn: &rusqlite::Connection, wt_id: &str, ticket_id: &str) {
+    conn.execute(
+        "UPDATE worktrees SET ticket_id = ?1 WHERE id = ?2",
+        [ticket_id, wt_id],
+    )
+    .unwrap();
+}
+
+// A run with no worktree, linked directly to a new ticket. Returns the run ID.
+fn run_with_ticket(conn: &rusqlite::Connection, source_id: &str, title: &str) -> String {
+    let ticket = add_ticket(conn, "r1", source_id, title);
+    let run = create_repo_run(conn, "r1");
+    set_run_ticket(conn, &run.id, &ticket);
+    run.id
+}
+
+// Sorted IDs of the active runs a ticket search finds.
+fn search_ticket(conn: &rusqlite::Connection, text: &str) -> Vec<String> {
+    let f = crate::workflow::WorkflowRunListFilter {
+        ticket: Some(text),
+        ..page_filter(&[], false, 50, 0)
+    };
+    let mut ids: Vec<String> = crate::workflow::list_workflow_runs_page(conn, &f)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn sorted(ids: &[&String]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn test_list_workflow_runs_page_ticket_number_matches_whole_numbers() {
+    let conn = setup_db();
+    let by_number = run_with_ticket(&conn, "41", "Add a thing");
+    let in_title = run_with_ticket(&conn, "7", "Follow-up to #41: more");
+    let title_end = run_with_ticket(&conn, "8", "Revert 41");
+    let jira = run_with_ticket(&conn, "MOB-41", "Jira one");
+    run_with_ticket(&conn, "410", "Longer number");
+    run_with_ticket(&conn, "141", "Other longer number");
+    run_with_ticket(&conn, "MOB-141", "Longer Jira number");
+    run_with_ticket(&conn, "9", "Follow-up to #410 and 141");
+
+    let want = sorted(&[&by_number, &in_title, &title_end, &jira]);
+    for text in ["41", "#41", " 41 "] {
+        assert_eq!(search_ticket(&conn, text), want, "{text:?}");
+    }
+    assert!(search_ticket(&conn, "4").is_empty());
+}
+
+#[test]
+fn test_list_workflow_runs_page_ticket_text_ignores_case() {
+    let conn = setup_db();
+    let jira = run_with_ticket(&conn, "MOB-327", "Expired deselect");
+    let github = run_with_ticket(&conn, "12", "Web API: filter runs");
+    for text in ["mob-327", "MOB-32", "expired DES"] {
+        assert_eq!(search_ticket(&conn, text), vec![jira.clone()], "{text}");
+    }
+    assert_eq!(search_ticket(&conn, "web api"), vec![github]);
+    assert!(search_ticket(&conn, "no such ticket").is_empty());
+}
+
+#[test]
+fn test_list_workflow_runs_page_ticket_wildcards_are_literal() {
+    let conn = setup_db();
+    let underscore = run_with_ticket(&conn, "1", "Pass top_level on");
+    let percent = run_with_ticket(&conn, "2", "Reach 100% sooner");
+    let backslash = run_with_ticket(&conn, "3", r"Split on a\b");
+    run_with_ticket(&conn, "4", "Pass topXlevel on");
+    assert_eq!(search_ticket(&conn, "top_level"), vec![underscore]);
+    assert_eq!(search_ticket(&conn, "%"), vec![percent]);
+    assert_eq!(search_ticket(&conn, r"a\b"), vec![backslash]);
+}
+
+#[test]
+fn test_list_workflow_runs_page_blank_ticket_does_not_filter() {
+    let conn = setup_db();
+    let linked = run_with_ticket(&conn, "41", "Add a thing");
+    let unlinked = create_worktree_run(&conn, "w1").id;
+    for text in ["", "  "] {
+        assert_eq!(search_ticket(&conn, text), sorted(&[&linked, &unlinked]));
+    }
+}
+
+#[test]
+fn test_list_workflow_runs_page_ticket_via_worktree() {
+    let conn = setup_db();
+    set_worktree_ticket(&conn, "w1", &add_ticket(&conn, "r1", "41", "Add a thing"));
+    let via_worktree = create_worktree_run(&conn, "w1").id;
+    create_worktree_run(&conn, "w2");
+    // Its own ticket and its worktree's ticket both match: still one row.
+    let both = create_worktree_run(&conn, "w1").id;
+    set_run_ticket(
+        &conn,
+        &both,
+        &add_ticket(&conn, "r1", "42", "Follow-up to #41"),
+    );
+    assert_eq!(search_ticket(&conn, "41"), sorted(&[&via_worktree, &both]));
+    assert_eq!(search_ticket(&conn, "42"), vec![both]);
+}
+
+#[test]
+fn test_list_workflow_runs_page_ticket_on_inactive_worktrees() {
+    let conn = setup_db();
+    let ticket = add_ticket(&conn, "r1", "41", "Add a thing");
+    let mut want = Vec::new();
+    for (wt, status) in [("w1", "merged"), ("w2", "abandoned")] {
+        set_worktree_ticket(&conn, wt, &ticket);
+        want.push(create_worktree_run(&conn, wt).id);
+        conn.execute(
+            "UPDATE worktrees SET status = ?1 WHERE id = ?2",
+            [status, wt],
+        )
+        .unwrap();
+    }
+    assert!(search_ticket(&conn, "41").is_empty());
+    let f = crate::workflow::WorkflowRunListFilter {
+        ticket: Some("41"),
+        ..page_filter(&[], true, 50, 0)
+    };
+    let shown = crate::workflow::list_workflow_runs_page(&conn, &f).unwrap();
+    assert_eq!(shown.len(), 2);
+    assert!(want.iter().all(|id| shown.iter().any(|r| &r.id == id)));
+}
+
+#[test]
+fn test_list_workflow_runs_page_ticket_combines_with_other_filters() {
+    let conn = setup_db();
+    set_worktree_ticket(&conn, "w1", &add_ticket(&conn, "r1", "41", "Add a thing"));
+    set_worktree_ticket(&conn, "w3", &add_ticket(&conn, "r2", "41", "Other repo"));
+    let parent = create_worktree_run(&conn, "w1").id;
+    let child = create_worktree_run(&conn, "w1").id;
+    conn.execute(
+        "UPDATE workflow_runs SET parent_workflow_run_id = ?1 WHERE id = ?2",
+        [&parent, &child],
+    )
+    .unwrap();
+    let done = create_worktree_run(&conn, "w1").id;
+    conn.execute(
+        "UPDATE workflow_runs SET status = 'completed' WHERE id = ?1",
+        [&done],
+    )
+    .unwrap();
+    let other_repo = create_worktree_run(&conn, "w3").id;
+
+    let completed = [WorkflowRunStatus::Completed];
+    let base = || crate::workflow::WorkflowRunListFilter {
+        ticket: Some("41"),
+        ..page_filter(&[], false, 50, 0)
+    };
+    let cases = [
+        (
+            "repo",
+            crate::workflow::WorkflowRunListFilter {
+                repo_id: Some("r2"),
+                ..base()
+            },
+            vec![&other_repo],
+        ),
+        (
+            "worktree",
+            crate::workflow::WorkflowRunListFilter {
+                worktree_id: Some("w1"),
+                ..base()
+            },
+            vec![&parent, &child],
+        ),
+        (
+            "status",
+            crate::workflow::WorkflowRunListFilter {
+                statuses: &completed,
+                ..base()
+            },
+            vec![&done],
+        ),
+        (
+            "repo, worktree and top level",
+            crate::workflow::WorkflowRunListFilter {
+                repo_id: Some("r1"),
+                worktree_id: Some("w1"),
+                top_level_only: true,
+                ..base()
+            },
+            vec![&parent],
+        ),
+    ];
+    for (name, f, want) in cases {
+        let mut got: Vec<String> = crate::workflow::list_workflow_runs_page(&conn, &f)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        got.sort();
+        assert_eq!(got, sorted(&want), "{name}");
+    }
 }
 
 // --- list_all_waiting_gate_steps ---

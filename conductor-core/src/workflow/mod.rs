@@ -112,8 +112,8 @@ pub use manager::queries::{
     list_workflow_runs_by_repo_id_filtered, list_workflow_runs_filtered,
     list_workflow_runs_filtered_paginated, list_workflow_runs_for_repo,
     list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
-    list_workflow_runs_paginated, load_workflow_history, resolve_run_context, RunListFlags,
-    WorkflowRunListFilter,
+    list_workflow_runs_paginated, load_workflow_history, resolve_run_context, ticket_search_text,
+    RunListFlags, WorkflowRunListFilter,
 };
 pub use manager::recovery::{
     claim_and_resume_expired_leases, claim_expired_lease_runs, claim_needs_resume_runs,

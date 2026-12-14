@@ -701,6 +701,7 @@ pub fn list_active_workflow_runs(
             statuses,
             repo_id: None,
             worktree_id: None,
+            ticket: None,
             include_inactive: false,
             // This list has never hidden dry runs; a running smoke is active.
             include_dry_run: true,
@@ -738,6 +739,7 @@ pub fn list_all_workflow_runs_filtered_paginated(
             statuses,
             repo_id: None,
             worktree_id: None,
+            ticket: None,
             include_inactive: flags.include_inactive,
             include_dry_run: flags.include_dry_run,
             top_level_only: flags.top_level_only,
@@ -931,6 +933,7 @@ pub fn list_active_workflow_runs_for_repo(
             statuses,
             repo_id: Some(repo_id),
             worktree_id: None,
+            ticket: None,
             // A running smoke is genuinely active for its few seconds.
             include_inactive: false,
             include_dry_run: true,
@@ -941,6 +944,42 @@ pub fn list_active_workflow_runs_for_repo(
     )
 }
 
+/// The text a ticket search looks for: `ticket` trimmed, or `None` when it is blank and so
+/// doesn't filter.
+pub fn ticket_search_text(ticket: Option<&str>) -> Option<&str> {
+    ticket.map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// Escape `text` so a `LIKE ... ESCAPE '\'` pattern matches it literally.
+fn escape_like(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('%', r"\%")
+        .replace('_', r"\_")
+}
+
+/// The predicate on a `tickets` row `t` for a ticket search, and its parameters in order.
+/// `text` comes from [`ticket_search_text`]. The rule is on [`WorkflowRunListFilter::ticket`].
+fn ticket_match(text: &str) -> (&'static str, Vec<String>) {
+    let number = text.strip_prefix('#').unwrap_or(text);
+    if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        // Digits hold no LIKE or GLOB wildcard, so nothing needs escaping.
+        (
+            "t.source_id = ? OR t.source_id LIKE ? OR (' ' || t.title || ' ') GLOB ?",
+            vec![
+                number.to_owned(),
+                format!("%-{number}"),
+                format!("*[^0-9]{number}[^0-9]*"),
+            ],
+        )
+    } else {
+        let pattern = format!("%{}%", escape_like(text));
+        (
+            r"t.source_id LIKE ? ESCAPE '\' OR t.title LIKE ? ESCAPE '\'",
+            vec![pattern.clone(), pattern],
+        )
+    }
+}
+
 /// Filter for [`list_workflow_runs_page`].
 pub struct WorkflowRunListFilter<'a> {
     /// Statuses to include. Empty defaults to `[running, waiting, pending]`.
@@ -949,6 +988,12 @@ pub struct WorkflowRunListFilter<'a> {
     pub repo_id: Option<&'a str>,
     /// Restrict to a single worktree.
     pub worktree_id: Option<&'a str>,
+    /// Restrict to runs whose own ticket, or whose worktree's ticket, matches this text.
+    /// Digits with an optional leading `#` match a whole number: the source ID, the number
+    /// of a Jira key, or a number in the title. Other text matches any part of the source ID
+    /// or title, ignoring case for ASCII letters only. Blank text doesn't filter (see
+    /// [`ticket_search_text`]).
+    pub ticket: Option<&'a str>,
     /// Include runs on merged and abandoned worktrees.
     pub include_inactive: bool,
     /// Include dry-run runs and their child runs.
@@ -991,6 +1036,15 @@ pub fn list_workflow_runs_page(
     if let Some(wt) = f.worktree_id {
         clauses.push("workflow_runs.worktree_id = ?".to_string());
         params.push(rusqlite::types::Value::Text(wt.to_owned()));
+    }
+    if let Some(text) = ticket_search_text(f.ticket) {
+        let (matches, values) = ticket_match(text);
+        // EXISTS, not a join: a run whose own and worktree tickets both match stays one row.
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM tickets t \
+             WHERE t.id IN (workflow_runs.ticket_id, worktrees.ticket_id) AND ({matches}))"
+        ));
+        params.extend(values.into_iter().map(rusqlite::types::Value::Text));
     }
     if !f.include_inactive {
         clauses.push(format!("({ACTIVE_WORKTREE_GUARD})"));

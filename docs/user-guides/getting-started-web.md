@@ -47,6 +47,20 @@ The server has only the routes the iPhone app calls, plus `/health` and the API 
 
 For anything else, such as registering repos, creating worktrees, syncing tickets or starting runs, use the CLI, the TUI or the MCP server.
 
+### Filtering the run list
+
+`GET /api/workflows/runs` takes two optional filters. Both combine with `status`, `repo`, `worktree` and `include_inactive`, and apply before `limit` and `offset`.
+
+- **`top_level_only=true`** leaves out child runs, those with a parent run.
+- **`ticket=<text>`** finds runs by ticket, whether the ticket is linked to the run or to its worktree:
+  - Digits, with an optional `#` (`41`, or `%2341` in a URL), match a whole number: the ticket's number, the number of a Jira key, or a number in the title. `41` doesn't find 410.
+  - Other text (`MOB-327`, `web api`) matches any part of the key or title. It ignores case for the letters A to Z only.
+  - Blank text doesn't filter.
+
+By default, active runs on merged and abandoned worktrees are hidden, also from a ticket search. Add `include_inactive=true` to find them.
+
+When a filter is applied, the response has an `X-Conductor-Filters` header that names it: `top_level_only`, `ticket`, or `top_level_only, ticket`. An older server ignores both parameters and sends no header, so a client that asked for a filter and gets no header has an unfiltered list.
+
 ## Upgrading to 0.30.0
 
 - **Install iPhone app 1.1.0 or later first.** Older builds call routes that conductor 0.30.0 removed.
