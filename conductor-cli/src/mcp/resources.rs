@@ -537,12 +537,9 @@ fn format_run_detail(
             out.push_str(&format!("    child_run_id: {child}\n"));
         }
         // Reads the step's log, so only for running agent steps.
-        if let Some(progress) = conductor_core::workflow::running_step_progress(
-            conn,
-            step,
-            chrono::Utc::now(),
-            "    ",
-        ) {
+        if let Some(progress) =
+            conductor_core::workflow::running_step_progress(conn, step, chrono::Utc::now(), "    ")
+        {
             out.push_str(&progress);
         }
         if let Some(err) = step.step_error.as_deref() {

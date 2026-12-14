@@ -293,7 +293,9 @@ impl TimelineScanner {
         }
 
         // The parent's own call already covers a subagent's time.
-        let is_subagent = event.get("parent_tool_use_id").is_some_and(|v| !v.is_null());
+        let is_subagent = event
+            .get("parent_tool_use_id")
+            .is_some_and(|v| !v.is_null());
         match kind {
             "assistant" if !is_subagent => {
                 self.session_ended = None;

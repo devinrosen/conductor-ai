@@ -2206,9 +2206,7 @@ mod tests {
             .child_run_id
             .expect("child run");
         conductor_core::agent::AgentManager::new(&conductor.conn)
-            .update_run_completed(
-                &child, None, None, None, None, None, None, None, None, None,
-            )
+            .update_run_completed(&child, None, None, None, None, None, None, None, None, None)
             .expect("complete agent run");
         let mode = [("mode", Value::String("timeline".into()))];
         let text = step_log_text(&conductor, &run_id, &mode);

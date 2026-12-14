@@ -302,7 +302,12 @@ fn read_timeline(target: &StepLogTarget, now: DateTime<Utc>) -> Result<StepTimel
     };
     let timeline = load_timeline_at(log_path, run_facts, now)?;
     if !timeline.log_found {
-        return Err(log_not_found(target, child_run_id, log_path, "no such file"));
+        return Err(log_not_found(
+            target,
+            child_run_id,
+            log_path,
+            "no such file",
+        ));
     }
     Ok(timeline)
 }
@@ -371,8 +376,7 @@ fn render_timeline(timeline: &StepTimeline) -> String {
                 .as_deref()
                 .unwrap_or("(before the first update)")
         ));
-        let (listed, short): (Vec<_>, Vec<_>) =
-            section.commands.iter().partition(|c| is_listed(c));
+        let (listed, short): (Vec<_>, Vec<_>) = section.commands.iter().partition(|c| is_listed(c));
         for command in listed {
             out.push_str(&format!("    {}\n", render_command(command)));
         }
