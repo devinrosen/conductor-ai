@@ -13,7 +13,8 @@
 //! from a step, or starting over) and lets the dependents go back to `pending`.
 //!
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
-//! waits at a gate gives its slot up, and once a person answers it waits for a free one.
+//! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
+//! does the same with the merge lane ([`lane`], #3855).
 //!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
@@ -37,6 +38,7 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::workflow::WaitGateSummary;
 
+pub(crate) mod lane;
 pub mod parking;
 pub mod readiness;
 pub mod runner;
@@ -49,7 +51,7 @@ mod runner_tests;
 mod tests;
 
 pub use readiness::{
-    evaluate, merge_ahead, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
+    evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
 };
 pub use runner::RunnerStatus;
@@ -1155,7 +1157,8 @@ pub struct QueueStatusItem {
     pub waiting_on: Vec<QueueStatusBlocker>,
     /// The gate where the item's run waits for a person.
     pub waiting_gate: Option<QueueStatusGate>,
-    /// The merge a `ready` item is held by.
+    /// The merge a `ready` item is held by, or the one that a `merging` item whose gate was
+    /// answered lets go first.
     pub waiting_for_merge: Option<QueueStatusMerge>,
     /// The answered gate of a `gated` item whose run waits for a free slot.
     pub waiting_for_slot: Option<QueueStatusSlot>,
@@ -1189,7 +1192,7 @@ pub struct QueueStatusGate {
     pub waiting_since: Option<String>,
 }
 
-/// The merge a `ready` item is held by.
+/// The merge an item waits for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusMerge {
@@ -1344,6 +1347,7 @@ impl From<&WaitingForMerge> for QueueStatusMerge {
             base_branch,
             state,
             pr_number,
+            answered_step: _,
         } = m.clone();
         QueueStatusMerge {
             repo: repo_slug,

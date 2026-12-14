@@ -1,16 +1,17 @@
 ---
 name: verify-and-merge
 description: Check a conductor-reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence as a PR comment, then squash-merge it
-version: "1.8.0"
+version: "1.9.0"
 target_types:
   - worktree
 hints:
-  - "The scripts (check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, squash-merge.sh), the briefs (.conductor/agents/verify-acceptance.md, .conductor/agents/refresh-summary.md) and the output schemas (.conductor/schemas/verify-acceptance.yaml, .conductor/schemas/refresh-summary.yaml) are generic: copy them from conductor-ai as the reference implementation, together with lib-gh-retry.sh, lib-git-retry.sh, lib-pr-checks.sh, lib-review-pipeline.sh, lib-trusted-review.sh and lib-criteria.sh, which they source. The base-merge path calls the iterate-pr workflow (the iterate-pr template): without one in the repo, drop the `if check-pr-ready.base_merged` block and set the auto_rereview default to \"false\". The new-commit path calls the review-pr workflow directly (the review-pr template): without one, drop the `if check-pr-ready.needs_rereview` block too. Adapt the `as` identities to the ones the repo has (developer, reviewer, merger)"
+  - "The scripts (check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh, squash-merge.sh), the briefs (.conductor/agents/verify-acceptance.md, .conductor/agents/refresh-summary.md, .conductor/agents/resolve-base-merge.md) and the output schemas (.conductor/schemas/verify-acceptance.yaml, .conductor/schemas/refresh-summary.yaml) are generic: copy them from conductor-ai as the reference implementation, together with lib-gh-retry.sh, lib-git-retry.sh, lib-base-merge.sh, lib-pr-checks.sh, lib-review-pipeline.sh, lib-trusted-review.sh and lib-criteria.sh, which they source. The base-merge path calls the iterate-pr workflow (the iterate-pr template): without one in the repo, drop the `if check-pr-ready.base_merged` block and set the auto_rereview default to \"false\". The new-commit path calls the review-pr workflow directly (the review-pr template): without one, drop the `if check-pr-ready.needs_rereview` block and the `if sync-base.base_conflicts` block too. Adapt the `as` identities to the ones the repo has (developer, reviewer, merger)"
   - "The repo must supply .conductor/verify-recipe.md: how to build the branch, how to exercise each kind of change (CLI, API, UI), what never to touch (production data, real config homes) and which pipeline checks to run. check-pr-ready refuses without it, and the verify-acceptance brief fails clearly on its own"
   - "check-pr-ready trusts only the latest <!-- conductor-review --> review on the head commit that is not dismissed, from an OWNER, MEMBER or COLLABORATOR author or from a bot named in TRUSTED_REVIEW_BOTS (set it in the check-pr-ready env to the repo's reviewer GitHub App login, e.g. conductor-ai-reviewer[bot]: GitHub reports app reviewers as author_association NONE, so without it their reviews never count), and reads approval from the conductor-review-data:v1 payload. If the repo's submit-review differs, keep those checks. A review posted as a COMMENT because the PR changed the review pipeline (withheld approval) needs reviewDecision APPROVED, the confirm input (which also opens the pre-merge gate) or the sign_off input (set by the milestone queue after `conductor queue approve`, no gate). Pass the sign_off input as SIGNED_OFF in every check-pr-ready env; check-pr-ready refuses unless it is true or false. The queue parks an item on the refusal containing \"a person must approve\", so keep that wording"
   - "Every refusal is a one-line reason on stderr and exit 1, which becomes the step error: a release PR into the default branch, a draft, a stale or missing review, a failing required check (or a pending one with wait_for_checks=false), a conflict, a branch that does not contain its base. The base is merged in and pushed; with auto_rereview (default true) the run then calls iterate-pr on the new head, waits for the required checks with wait-for-pr-checks.sh, re-runs check-pr-ready and verifies. The same round covers a head that an earlier run or a person already moved by merging the base: when every commit since the last review is a merge of the base, a stale review or still-running required checks do not refuse; any other commit since the last review (a follow-up fix) emits needs_rereview with rereview_since: the run calls review-pr with scope incremental on just those commits, waits for the required checks with wait-for-pr-checks.sh, re-runs check-pr-ready with auto_rereview off and verifies, so a blocking re-review finding, a failing check or a rebased head (the review is no longer an ancestor) still refuses, with no triage. A sign_off does not cover new commits that touch review-pipeline files (lib-review-pipeline.sh): that refuses before the re-review with the \"a person must approve\" wording unless confirm is true or a person approved on GitHub. With auto_rereview=false it stops there so the new head gets reviewed by hand. An approved head whose only blocker is still-running required checks emits checks_pending: the run waits with wait-for-pr-checks.sh (the same script, so it is needed even without iterate-pr) and re-runs check-pr-ready with auto_rereview and wait_for_checks off before verifying; wait_for_checks=false refuses instead. When gh reports no required checks, check-pr-ready reads them again for a short window (EMPTY_CHECKS_POLLS reads, EMPTY_CHECKS_INTERVAL seconds apart, default 8 x 15 s) before continuing with a warning, because right after a push GitHub has not registered them yet; a repo whose PRs run no CI sets `[ci] pr_checks = false` in .conductor/pipeline.toml (read from the PR's base branch), and check-pr-ready and wait-for-pr-checks then do not wait for checks to appear, while reported checks still count; the three recheck steps set EMPTY_CHECKS_POLLS=0, since wait-for-pr-checks has already waited before each"
   - "Head pinning: check-pr-ready captures head_sha once, post-verification refuses if the head or working tree changed, and squash-merge passes --match-head-commit, so a push during verification is never merged unverified. Just before the merge, squash-merge reads the head's required checks again (it sources lib-pr-checks.sh and lib-gh-retry.sh) and refuses when one is failing or still running, so checks that registered late are never merged untested; an empty list merges"
   - "verify-acceptance gives a criterion it can't verify one of two statuses: after_merge (can only be true or checked once the PR is merged; reported, the run goes on) or needs_person (someone could check it before the merge, but the agent can't). merge-gate.sh opens one human_review gate before squash-merge when a criterion needs a person, when confirm is true, or both, and its prompt lists each such criterion with what to check. A status it doesn't know, including not_verifiable from a brief older than 1.8.0, counts as needs_person, so update the brief and the schema together with the workflow. record-gate-answer.sh posts the answer and note on the PR; a rejection then ends the run stopped with the note as its reason, so keep on_reject = continue on the gate"
+  - "sync-base.sh runs after the gate and before squash-merge. While the gate waits, the milestone queue merges other PRs, so the base can have moved: sync-base merges it in and pushes, and the run waits for the required checks. When that merge conflicts, or a merge of the base was edited by hand, the run resolves it (resolve-base-merge, push-base-merge.sh), reviews the whole PR again, checks readiness and verifies again, without a second gate. Any other commit pushed since the verification refuses, and so does a rebased head. The queue lets other merges pass a waiting run only when its workflow has the step named sync-base, so keep that name; it needs merge-gate.sh's asked_person, check-pr-ready.sh's base_deferred and DEFER_BASE = \"true\" on recheck-pr-ready (and only there). Clean merges are told from edited ones with git 2.38 or later; an older git treats every base merge it finds as edited"
   - "If the repo uses release branches, the recipe confirms the PR targets the open release branch, and a release to default-branch PR stays a manual rebase-merge"
   - "check-summary decides whether the head moved past the commit the PR's `## Summary` describes: push-and-pr.sh records that head as a hidden `<!-- conductor-summary-head: SHA -->` comment at the end of the body, and a PR without it falls back to commits dated after its createdAt; merge commits never count. Unchanged: no model call. Changed: refresh-summary (Sonnet) checks the Summary against the diff and update-pr-summary.sh writes the rewrite and the new marker into the PR body, failing the run if the edit fails. squash-merge builds the commit body from the PR's `## Summary` section, drops HTML comments, drops sentences naming a local path (a home directory, a .git/worktrees directory or a PLAN.md path), adds a Closes line per linked issue and carries over the commits' Co-Authored-By and Claude-Session trailers, deduplicated. Adapt it if the repo's PR bodies use another section name"
   - "squash-merge closes the linked issues that are still open: straight away when the PR's base is not the default branch (GitHub does not close them then), and after giving GitHub time to close them when it is; if issues live outside GitHub (Jira), adapt that part. It does not delete the worktree, because the run is executing in it: it prints the cleanup command, only while the worktree still exists. It resolves the repository up front and passes an explicit --repo to every gh call, because the worktree can be removed under the run once the PR merges"
@@ -41,8 +42,9 @@ workflow verify-and-merge {
   }
 
   // The base was merged in and pushed: the new head has no review and no CI yet (#3436).
-  // The re-check runs with AUTO_REREVIEW off, so a base that moves again refuses rather
-  // than starting a second round.
+  // The re-check runs with AUTO_REREVIEW off, so it doesn't start a second round. With
+  // DEFER_BASE a base that moved again is left to sync-base: other PRs can merge while one of
+  // iterate-pr's gates waits for a person (#3855).
   if check-pr-ready.base_merged {
     call workflow iterate-pr
 
@@ -54,7 +56,7 @@ workflow verify-and-merge {
 
     script recheck-pr-ready {
       run = ".conductor/scripts/check-pr-ready.sh"
-      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
     }
   }
 
@@ -162,6 +164,69 @@ workflow verify-and-merge {
         as  = "reviewer"
         env = { DECISION = "approved" NOTE = "{{human_review.feedback}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
       }
+    }
+  }
+
+  // While a person was being asked, the milestone queue may have merged other PRs, so the base
+  // can have moved (#3855). Nothing happens when nobody was asked. A base that merges without
+  // conflicts only needs its checks; any other new commit on the PR refuses.
+  script sync-base {
+    run = ".conductor/scripts/sync-base.sh"
+    as  = "developer"
+    env = { HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" ASKED = "{{asked_person}}" BASE_DEFERRED = "{{base_deferred}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  if sync-base.base_synced {
+    script wait-for-synced-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks.sh"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+  }
+
+  // The merge has changes that neither side had, so the new head is reviewed and verified again.
+  // The person's answer stands: a criterion that still needs a person doesn't ask twice.
+  if sync-base.base_conflicts {
+    if sync-base.base_unresolved {
+      call resolve-base-merge {
+        as = "developer"
+      }
+
+      script push-base-merge {
+        run = ".conductor/scripts/push-base-merge.sh"
+        as  = "developer"
+        env = { HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" }
+      }
+    }
+
+    // "full": the commits since the last review include everything the base brought in.
+    call workflow review-pr {
+      inputs {
+        scope = "full"
+      }
+    }
+
+    script wait-for-resolved-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks.sh"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-conflicts {
+      run = ".conductor/scripts/check-pr-ready.sh"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" EMPTY_CHECKS_POLLS = "0" }
+    }
+
+    call verify-acceptance {
+      output  = "verify-acceptance"
+      as      = "developer"
+      retries = 1
+    }
+
+    script post-resolved-verification {
+      run = ".conductor/scripts/post-verification.sh"
+      as  = "reviewer"
+      env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" }
     }
   }
 

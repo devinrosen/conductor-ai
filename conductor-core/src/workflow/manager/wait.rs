@@ -593,6 +593,7 @@ pub enum RunClass {
     /// is recorded; the waiter handed the run to the resume (`resume_after` is cleared but its
     /// live pid stays until the run is `running` again); and the run just failed on a usage
     /// limit and the engine hasn't recorded `resume_after` yet ([`USAGE_RECORD_SETTLE_SECS`]).
+    /// It is also true for a moment after a process claimed the run because its engine died.
     Failed {
         pending_resume: bool,
         reason: String,
@@ -614,7 +615,12 @@ pub enum RunClass {
 const USAGE_RECORD_SETTLE_SECS: i64 = 30;
 
 /// Whether a usage-limit resume is coming for the failed `run`: see [`RunClass::Failed`].
+/// A run that a process claimed after its engine died counts too, until the claim's grace lease
+/// ends (#3855).
 fn resume_pending(conn: &Connection, run: &ConductorWorkflowRun) -> Result<bool> {
+    if super::takeover::takeover_in_progress(conn, &run.id)? {
+        return Ok(true);
+    }
     let state = super::usage_resume::get_usage_resume_state(conn, &run.id)?;
     if let Some(st) = &state {
         if st.resume_after.is_some() {

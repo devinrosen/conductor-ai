@@ -1520,7 +1520,7 @@ pub fn handle_workflow(
                 };
                 let after = answer_gate(conn, config, &step.id, user, answer)?;
                 println!("Gate '{}' approved by {user}.", step.step_name);
-                print_slot_wait(after);
+                print_queue_wait(after);
                 Ok(())
             })?;
         }
@@ -1534,7 +1534,7 @@ pub fn handle_workflow(
                 };
                 let after = answer_gate(conn, config, &step.id, user, answer)?;
                 println!("Gate '{}' rejected by {user}.", step.step_name);
-                print_slot_wait(after);
+                print_queue_wait(after);
                 Ok(())
             })?;
         }
@@ -1550,7 +1550,7 @@ pub fn handle_workflow(
                     "Gate '{}' approved with feedback by {user}.",
                     step.step_name
                 );
-                print_slot_wait(after);
+                print_queue_wait(after);
                 Ok(())
             })?;
         }
@@ -1904,8 +1904,8 @@ fn run_and_report(input: conductor_core::workflow::WorkflowExecStandalone) -> Re
     Ok(())
 }
 
-/// Say so when the answered run waits for a free queue slot (#3801).
-fn print_slot_wait(after: AfterAnswer) {
+/// Say so when the answered run waits for a free queue slot (#3801) or another merge (#3855).
+fn print_queue_wait(after: AfterAnswer) {
     if let Some(message) = after.message() {
         println!("{message}");
     }

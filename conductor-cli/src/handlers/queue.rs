@@ -279,13 +279,26 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
         } else if let Some(s) = &e.waiting_for_slot {
             format!("answered at gate {}; waiting for a free slot", s.step_name)
         } else if let Some(m) = &e.waiting_for_merge {
-            // Always the item's own repo, so the number alone is clear.
+            // A ready item waits for one in its own repo, a merge for one in any repo.
+            let repo = if m.repo_slug == i.repo_slug {
+                ""
+            } else {
+                m.repo_slug.as_str()
+            };
+            let answered = m
+                .answered_step
+                .as_deref()
+                .map(|step| format!("answered at gate {step}; "))
+                .unwrap_or_default();
             let resume = i
                 .resume_from_step
                 .as_deref()
                 .map(|step| format!(", then resume from step {step}"))
                 .unwrap_or_default();
-            format!("waiting for #{} to merge{resume}", m.source_id)
+            format!(
+                "{answered}waiting for {repo}#{} to merge{resume}",
+                m.source_id
+            )
         } else if e.waiting_on.is_empty() {
             match (
                 i.state,
@@ -594,6 +607,7 @@ mod tests {
             base_branch: "main".into(),
             state: QueueState::Merging,
             pr_number: Some(12),
+            answered_step: None,
         });
         let text = plain_text(std::slice::from_ref(&held));
         assert!(text.contains("ready"), "{text}");
@@ -605,6 +619,32 @@ mod tests {
             text.ends_with("waiting for #298 to merge, then resume from step verify"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_text_names_the_merge_an_answered_one_waits_for() {
+        let mut held = entry(QueueState::Merging, None);
+        held.item.parked_reason = None;
+        let mut ahead = WaitingForMerge {
+            item_id: "j".into(),
+            repo_slug: held.item.repo_slug.clone(),
+            source_id: "298".into(),
+            base_branch: "main".into(),
+            state: QueueState::Merging,
+            pr_number: Some(12),
+            answered_step: Some("human_review".into()),
+        };
+        held.waiting_for_merge = Some(ahead.clone());
+        let text = plain_text(std::slice::from_ref(&held));
+        assert!(
+            text.ends_with("answered at gate human_review; waiting for #298 to merge"),
+            "{text}"
+        );
+
+        ahead.repo_slug = "beta".into();
+        held.waiting_for_merge = Some(ahead);
+        let text = plain_text(&[held]);
+        assert!(text.ends_with("waiting for beta#298 to merge"), "{text}");
     }
 
     #[test]

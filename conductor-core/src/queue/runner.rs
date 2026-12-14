@@ -31,7 +31,8 @@
 //!
 //! The merge lane takes an `approved` item to `merging` by launching `verify-and-merge` on
 //! its PR, one item at a time machine-wide so each merge sees the previous one's base, and
-//! outside `max_concurrent`. A completed merge run makes the item `merged`, which the same
+//! outside `max_concurrent`. A merge that waits for a person at a gate lets others pass, and
+//! continues after the answer when no other one runs ([`super::lane`], #3855). A completed merge run makes the item `merged`, which the same
 //! tick's readiness pass turns into `ready` dependents. A failed run parks the item with
 //! the run's one-line refusal and a `queue.item_parked` notification; a refusal that says a
 //! person must approve (the review was posted as a COMMENT) parks it for sign-off, which
@@ -45,6 +46,9 @@
 //! (with its worktree) *before* its run is launched, and an item with no recorded run is
 //! matched to the run started in its worktree ([`attach_unrecorded_run`]).
 //!
+//! A run whose engine died (a reboot, a crash) is claimed and resumed ([`recover_runs`],
+//! #3855), also when it died at a gate: the resumed engine asks again at a new one.
+//!
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
@@ -55,6 +59,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use super::lane::{claim_merge, Lane, Lanes};
 use super::parking::reconcile_parked;
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
@@ -67,6 +72,10 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
 use crate::usage::parse_time;
+use crate::workflow::manager::lease::ExpiredLeases;
+use crate::workflow::manager::takeover::{
+    claim_dead_run, failed_by_dead_engine, looks_dead, Takeover,
+};
 use crate::worktree::{Worktree, WorktreeCreateOptions, WorktreeManager, WorktreeStatus};
 
 /// The fewest seconds without a heartbeat after which a runner counts as dead.
@@ -83,7 +92,10 @@ pub const READINESS_EVERY: Duration = Duration::from_secs(60);
 const DEFAULT_HOLD_SECS: i64 = 15 * 60;
 /// How long an item marked `running` may have no run before the runner decides its launch
 /// never happened: the launched process reports its run only after it started.
-const UNRECORDED_RUN_GRACE_SECS: i64 = 60;
+pub(super) const UNRECORDED_RUN_GRACE_SECS: i64 = 60;
+/// How long a `gated` item whose run was resumed stays `gated` while its gate isn't open again.
+/// As `running` it would take a slot for those seconds. Longer than the claim's grace lease.
+const REOPEN_GATE_SECS: i64 = 120;
 
 /// The workflow the merge lane runs on an approved item's PR.
 pub const MERGE_WORKFLOW: &str = "verify-and-merge";
@@ -190,13 +202,14 @@ pub trait QueueHost {
         item: &QueueItem,
         run: &crate::workflow::ConductorWorkflowRun,
     ) -> Result<Option<AdmissionDecision>>;
-    /// Resume the failed run `run_id` from step `from_step` in its own process.
+    /// Resume the failed run `run_id` in its own process, from step `from_step` or, without
+    /// one, where it stopped.
     fn resume(
         &self,
         conn: &Connection,
         config: &Config,
         run_id: &str,
-        from_step: &str,
+        from_step: Option<&str>,
         admitted: Option<&AdmissionDecision>,
     ) -> Result<()>;
     /// Tell a person that `item` was parked (see [`ParkNotice`]). Best effort: a failure to
@@ -452,6 +465,10 @@ pub struct RunnerState {
     /// Consecutive transient failures to start a `ready` item's run or an `approved` item's
     /// merge, per item id, in memory (a restart resets them).
     start_failures: HashMap<String, u32>,
+    /// Claims of an item's dead run since it was last seen live, per item id.
+    recoveries: HashMap<String, u32>,
+    /// When a `gated` item's dead run was claimed, per item id ([`REOPEN_GATE_SECS`]).
+    reopening: HashMap<String, DateTime<Utc>>,
 }
 
 /// Consecutive transient start failures after which an item is parked: about 50 s at the
@@ -502,6 +519,13 @@ impl RunnerState {
         }
     }
 
+    /// Does the `gated` item `item_id` still wait for its resumed run to open its gate again?
+    fn is_reopening(&self, item_id: &str, now: DateTime<Utc>) -> bool {
+        self.reopening
+            .get(item_id)
+            .is_some_and(|since| (now - *since).num_seconds() < REOPEN_GATE_SECS)
+    }
+
     #[cfg(test)]
     pub(super) fn start_failures_is_empty(&self) -> bool {
         self.start_failures.is_empty()
@@ -526,7 +550,7 @@ pub struct TickReport {
 }
 
 /// One pass: heartbeat, watch the running, gated and merging items, give free slots to the
-/// answered runs that wait for one, start the next merge, then start ready items while fewer
+/// answered runs that wait for one, resume the runs whose engine died, start the next merge, then start ready items while fewer
 /// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
 /// its dependents, and an approved or merging one holds the ready items for the same repo and
 /// base. `pid` is this runner's claimed PID.
@@ -557,9 +581,9 @@ pub fn tick(
             return Ok(report);
         }
         let watched = if item.state == QueueState::Merging {
-            watch_merging(conn, config, host, &item)
+            watch_merging(conn, config, host, state, &item)
         } else {
-            watch_item(conn, config, host, &item)
+            watch_item(conn, config, host, state, &item)
         };
         match watched {
             Ok(true) => report.moved.push(item.id.clone()),
@@ -588,6 +612,16 @@ pub fn tick(
         Ok(granted) => report.moved.extend(granted),
         Err(e) => note_error(&mut report, format!("giving answered runs a slot: {e}")),
     }
+
+    // After the slots (an answered run needs one first), and before a merge can take the lane.
+    recover_runs(
+        conn,
+        config,
+        host,
+        state,
+        ExpiredLeases::from_system(),
+        &mut report,
+    )?;
 
     start_merge(conn, config, host, pid, state, &mut report)?;
     if report.lost {
@@ -668,6 +702,7 @@ fn watch_item(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
     item: &QueueItem,
 ) -> Result<bool> {
     use crate::workflow::{classify_run, failed_step_message, find_failed_step, RunClass};
@@ -696,6 +731,20 @@ fn watch_item(
             Resume::Started => set_resume_from_step(conn, &item.id, None)?,
         }
     }
+    if matches!(class, RunClass::Live { .. }) {
+        state.recoveries.remove(&item.id);
+    }
+    if item.state == QueueState::Gated && state.is_reopening(&item.id, host.now()) {
+        match class {
+            RunClass::Live { gated: false }
+            | RunClass::Failed {
+                pending_resume: true,
+                ..
+            } => return Ok(false),
+            _ => {}
+        }
+    }
+    state.reopening.remove(&item.id);
     match class {
         RunClass::Live { gated } => {
             // Read after `classify_run`: an answer that landed in between shows up here, so it
@@ -739,6 +788,8 @@ fn watch_item(
             set_state(conn, &item.id, QueueState::Running, None)?;
             Ok(true)
         }
+        // Its engine died: `recover_runs` brings it back, or parks it.
+        RunClass::Failed { .. } if failed_by_dead_engine(conn, run_id)? => Ok(false),
         RunClass::Failed {
             pending_resume: false,
             reason,
@@ -1016,6 +1067,7 @@ fn watch_merging(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
     item: &QueueItem,
 ) -> Result<bool> {
     use crate::workflow::{classify_run, failed_step_message, RunClass};
@@ -1025,9 +1077,12 @@ fn watch_merging(
     };
     match classify_run(conn, run_id)? {
         // A gate in a merge run (a criterion that needs a person, or an `iterate-pr`
-        // pushback, say) keeps the lane: merging the next PR would change the base under it.
-        // `queue status` shows the gate (`StatusEntry::waiting_gate`).
-        RunClass::Live { .. } => Ok(false),
+        // pushback, say) lets other merges pass ([`super::lane`]). `queue status` shows it
+        // (`StatusEntry::waiting_gate`).
+        RunClass::Live { .. } => {
+            state.recoveries.remove(&item.id);
+            Ok(false)
+        }
         RunClass::Completed => {
             set_state(conn, &item.id, QueueState::Merged, None)?;
             Ok(true)
@@ -1037,6 +1092,8 @@ fn watch_merging(
             pending_resume: true,
             ..
         } => Ok(false),
+        // Its engine died: `recover_runs` brings it back, or parks it.
+        RunClass::Failed { .. } if failed_by_dead_engine(conn, run_id)? => Ok(false),
         // A refusal stops the run (`FLOW_STOP:`, #3747); a legacy `conductor-stop:` refusal
         // or an error fails it. Both park the item, and the sign-off refusal asks for one.
         RunClass::Failed {
@@ -1096,9 +1153,119 @@ fn admission_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
         .is_some_and(|until| until > now))
 }
 
-/// Start the next merge: when no item is `merging`, the first `approved` one in queue order.
-/// One at a time, so each merge sees the previous one's base; the lane is outside
-/// `max_concurrent`. A merge that can't start parks its item like a start that can't
+/// Claim and resume the runs of this queue's items whose engine died, at a step or at a gate
+/// (#3855). Nothing else resumes a run that died at a gate.
+///
+/// A `gated` item whose gate was answered waits for its slot first, and an answered merge for
+/// its turn: the resumed run goes straight on. A run that a person asked to resume from a step
+/// is [`resume_progress`]'s. No usage admission: the run was admitted when it started.
+///
+/// A run that can't be brought back parks its item, so none waits for an engine forever.
+pub(super) fn recover_runs(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    leases: ExpiredLeases,
+    report: &mut TickReport,
+) -> Result<()> {
+    let items = list_items(conn)?;
+    let recoverable = |item: &&QueueItem| {
+        matches!(
+            item.state,
+            QueueState::Running | QueueState::Gated | QueueState::Merging
+        ) && item.resume_from_step.is_none()
+    };
+    let watched = |id: &String| items.iter().any(|i| i.id == *id && recoverable(&i));
+    state.recoveries.retain(|id, _| watched(id));
+    state.reopening.retain(|id, _| watched(id));
+    for item in items.iter().filter(recoverable) {
+        match recover_run(conn, config, host, state, leases, item) {
+            Ok(true) => report.moved.push(item.id.clone()),
+            Ok(false) => {}
+            Err(e) => note_error(report, format!("recovering {}: {e}", item.label())),
+        }
+    }
+    Ok(())
+}
+
+/// [`recover_runs`] for one item. True when the item was parked.
+fn recover_run(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    leases: ExpiredLeases,
+    item: &QueueItem,
+) -> Result<bool> {
+    let run_id = match item.state {
+        QueueState::Merging => item.merge_run_id.as_deref(),
+        _ => item.workflow_run_id.as_deref(),
+    };
+    let Some(run_id) = run_id else {
+        return Ok(false);
+    };
+    if !looks_dead(conn, run_id, leases)? {
+        return Ok(false);
+    }
+    let park = |reason: &str| -> Result<bool> {
+        if item.state == QueueState::Merging {
+            park_merge(conn, config, host, item, reason, false)?;
+        } else {
+            park_run(conn, config, host, item, Some(run_id), reason, None)?;
+        }
+        Ok(true)
+    };
+    let may_claim = |tx: &Connection| -> Result<bool> {
+        let current = super::get_item(tx, &item.id)?;
+        if current.state != item.state {
+            return Ok(false);
+        }
+        match item.state {
+            QueueState::Gated => Ok(held_answer(tx, run_id)?.is_none()),
+            QueueState::Merging => {
+                let lanes = Lanes::read(tx, &list_items(tx)?, false)?;
+                Ok(!matches!(lanes.get(&item.id), Some(Lane::Held(_)))
+                    || lanes.blocker(&item.id).is_none())
+            }
+            _ => Ok(true),
+        }
+    };
+    let limit = config.general.auto_resume_limit;
+    match claim_dead_run(conn, run_id, limit, leases, &may_claim)? {
+        Takeover::Held | Takeover::NotResumable => return Ok(false),
+        Takeover::GateTimedOut => {
+            return park(
+                "the time of the gate its run waited at ran out while no engine was running; \
+                 the run was cancelled",
+            );
+        }
+        Takeover::Exhausted => {
+            return park(&format!(
+                "the run's engine died again after {limit} automatic resumes"
+            ));
+        }
+        Takeover::Claimed => {}
+    }
+    let attempts = state.recoveries.entry(item.id.clone()).or_insert(0);
+    *attempts += 1;
+    if *attempts > MAX_START_FAILURES {
+        return park(&format!(
+            "the run's engine died, and resuming it {MAX_START_FAILURES} times didn't start it"
+        ));
+    }
+    if item.state == QueueState::Gated {
+        state.reopening.insert(item.id.clone(), host.now());
+    }
+    // A failed launch is tried again once the claim's grace lease ends.
+    host.resume(conn, config, run_id, None, None)
+        .map_err(|e| ConductorError::Workflow(format!("resuming run {run_id}: {e}")))?;
+    Ok(false)
+}
+
+/// Start the next merge: when the merge lane is free ([`super::lane`]), the first `approved`
+/// item in queue order. One at a time, so each merge sees the previous one's base; the lane is
+/// outside `max_concurrent`. A merge that can't start parks its item like a start that can't
 /// ([`RunnerState::park_reason`]); left `approved`, it would hold its base forever.
 fn start_merge(
     conn: &Connection,
@@ -1109,12 +1276,15 @@ fn start_merge(
     report: &mut TickReport,
 ) -> Result<()> {
     let items = list_items(conn)?;
-    if items.iter().any(|i| i.state == QueueState::Merging) {
-        return Ok(());
-    }
     let Some(item) = items.iter().find(|i| i.state == QueueState::Approved) else {
         return Ok(());
     };
+    if Lanes::read(conn, &items, false)?
+        .blocker(&item.id)
+        .is_some()
+    {
+        return Ok(());
+    }
     if admission_held(conn, host.now())? {
         return Ok(());
     }
@@ -1131,7 +1301,7 @@ fn start_merge(
             state.start_failures.remove(&item.id);
             report.moved.push(item.id.clone());
         }
-        // A merge takes no slot, so `NoSlot` doesn't happen here.
+        // `NoSlot`: an answered merge took the lane.
         Err(StartError::Held | StartError::NoSlot) => {}
         Err(StartError::Failed { message, transient }) => state.park_failed_start(
             report,
@@ -1177,8 +1347,10 @@ fn merge_item(
 
     let admitted = admit_or_hold(conn, config, host, item, MERGE_WORKFLOW, &repo)?;
 
-    set_merge_run(conn, &item.id, None)?;
-    set_state(conn, &item.id, QueueState::Merging, None)?;
+    // The admission check can take a while, and an answered merge may have taken the lane.
+    if !claim_merge(conn, &item.id)? {
+        return Err(StartError::NoSlot);
+    }
     let mut inputs = HashMap::new();
     if item.sign_off == Some(SignOff::Given) {
         inputs.insert("sign_off".to_string(), "true".to_string());
@@ -1256,12 +1428,13 @@ fn start_ready(
             .iter()
             .any(|i| i.id == *id && matches!(i.state, QueueState::Ready | QueueState::Approved))
     });
+    let lanes = Lanes::read(conn, &items, false)?;
     let mut running_now = running(&items);
     for item in items.iter().filter(|i| i.state == QueueState::Ready) {
         if running_now >= max {
             break;
         }
-        if readiness::merge_ahead(&items, item).is_some() {
+        if readiness::merge_ahead(&items, item, &lanes).is_some() {
             continue;
         }
         if !beat(conn, host, pid, report)? {
@@ -1305,8 +1478,9 @@ fn start_ready(
 enum StartError {
     /// Admission refused: starts are held, the item stays `ready` (`approved`).
     Held,
-    /// An answered run took the last slot, or waits for one, since the start began (#3801).
-    /// The item stays `ready`, and this isn't a failure.
+    /// An answered run took the last slot, or waits for one, since the start began (#3801); for
+    /// a merge, an answered one took the lane (#3855). The item stays `ready` (`approved`), and
+    /// this isn't a failure.
     NoSlot,
     /// The start failed before a run existed. `transient` failures are retried a bounded
     /// number of times; the others park the item at once.
@@ -1479,7 +1653,7 @@ fn resume_item(
     if !claim_slot(conn, config, &item.id)? {
         return Err(StartError::NoSlot);
     }
-    match host.resume(conn, config, run_id, step, admitted.as_ref()) {
+    match host.resume(conn, config, run_id, Some(step), admitted.as_ref()) {
         Ok(()) => Ok(true),
         Err(e) => park_run(&format!("resuming from step {step} failed: {e}")),
     }

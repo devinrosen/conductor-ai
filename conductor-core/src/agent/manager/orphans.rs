@@ -104,7 +104,7 @@ impl<'a> AgentManager<'a> {
         let sql = format!(
             "UPDATE workflow_runs \
              SET status = 'failed', ended_at = :ended_at, blocked_on = NULL, \
-                 error = 'parent agent run reached terminal state without completing the workflow' \
+                 error = :error \
              WHERE status IN ('running', 'waiting', 'pending') \
                AND parent_run_id IS NOT NULL \
                AND parent_run_id IN ( \
@@ -116,7 +116,13 @@ impl<'a> AgentManager<'a> {
         );
         let changed = self
             .conn
-            .execute(&sql, rusqlite::named_params! { ":ended_at": now })?;
+            .execute(
+                &sql,
+                rusqlite::named_params! {
+                    ":ended_at": now,
+                    ":error": crate::workflow::manager::takeover::DEAD_PARENT_MSG,
+                },
+            )?;
         if changed > 0 {
             tracing::warn!(
                 "reap_workflow_runs_with_dead_parent: failed {changed} workflow run(s) whose parent agent run is terminal"

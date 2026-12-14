@@ -10,7 +10,7 @@ use super::helpers::{collapse_loop_iterations, max_scroll, workflow_parse_warnin
 use super::App;
 
 /// The status line after a gate answer: `done`, plus a note when the run waits for a free
-/// queue slot (#3801).
+/// queue slot (#3801) or another merge (#3855).
 fn gate_answer_status(done: &str, after: AfterAnswer) -> String {
     match after.message() {
         Some(message) => format!("{done}. {message}"),

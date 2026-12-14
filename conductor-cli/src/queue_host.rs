@@ -122,12 +122,12 @@ impl QueueHost for CliQueueHost {
         conn: &Connection,
         _config: &Config,
         run_id: &str,
-        from_step: &str,
+        from_step: Option<&str>,
         admitted: Option<&AdmissionDecision>,
     ) -> CoreResult<()> {
         let spec = LaunchSpec::Resume {
             run_id: run_id.to_string(),
-            from_step: Some(from_step.to_string()),
+            from_step: from_step.map(str::to_string),
             model: None,
             db_path: conductor_core::db::connection_db_path(conn),
             usage_admission: admitted.cloned(),

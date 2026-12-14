@@ -678,7 +678,8 @@ fn all_tools() -> Vec<Tool> {
              null otherwise. `waiting_for_slot` is set while a `gated` item's gate is answered \
              and its run waits for a free `max_concurrent` slot (`run_id`, `step_name`, \
              `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
-             one waits for, because both have the same repo and base (`repo`, `ticket`, \
+             one waits for, because both have the same repo and base, or the merge that a `merging` \
+             item whose gate is answered lets go first (`repo`, `ticket`, \
              `base_branch`, `state`, `pr_number`); null otherwise. A parked item has \
              `parked_reason` and `parked_from` (`run`, `merge` \
              or `dependency`); a `dependency` park names the parked item it waits on in \

@@ -57,8 +57,8 @@ struct FakeHost {
     /// Each `notify_parked` call: label, reason, sign-off needed, PR number.
     parked: RefCell<Vec<ParkedCall>>,
     park_details: RefCell<Vec<ParkDetail>>,
-    /// Each `resume` call: run id and step.
-    resumes: RefCell<Vec<(String, String)>>,
+    /// Each `resume` call: run id and step (`None`: where the run stopped).
+    resumes: RefCell<Vec<(String, Option<String>)>>,
     /// Each `queue.empty` announcement.
     empties: RefCell<Vec<QueueEmptySummary>>,
     /// `admit_resume` refuses, naming this reset time.
@@ -288,7 +288,7 @@ impl QueueHost for FakeHost {
         _: &Connection,
         _: &Config,
         run_id: &str,
-        from_step: &str,
+        from_step: Option<&str>,
         _: Option<&AdmissionDecision>,
     ) -> Result<()> {
         if self.resume_fails.get() {
@@ -296,7 +296,7 @@ impl QueueHost for FakeHost {
         }
         self.resumes
             .borrow_mut()
-            .push((run_id.to_string(), from_step.to_string()));
+            .push((run_id.to_string(), from_step.map(str::to_string)));
         Ok(())
     }
 
@@ -1223,13 +1223,7 @@ fn a_gate_in_a_child_run_is_held_like_the_items_own() {
 }
 
 #[test]
-fn gates_of_merges_and_of_runs_outside_the_queue_are_not_held() {
-    let f = Fixture::new(1);
-    let merge_run = f.to_merging(1);
-    f.open_gate(&merge_run);
-    assert_eq!(f.approve(&merge_run), AfterAnswer::Continues);
-    assert_eq!(f.item(1).state, QueueState::Merging);
-
+fn gates_of_runs_outside_the_queue_are_not_held() {
     let f = Fixture::new(2);
     f.gate_items(1);
     let other = seed_workflow_run_on_worktree(
@@ -1380,12 +1374,18 @@ fn only_one_merge_runs_at_a_time_and_it_is_outside_max_concurrent() {
 }
 
 #[test]
-fn a_live_merge_run_at_a_gate_keeps_the_lane() {
+fn a_merge_whose_workflow_does_not_sync_the_base_keeps_the_lane_at_a_gate() {
     let f = Fixture::new(2);
-    let merge_run = f.to_merging(1);
-    f.gate(&merge_run, true);
+    let (first, _) = f.merging_and_approved();
+    f.open_gate(&first);
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.item(2).state, QueueState::Approved);
+
+    // It never gave the lane up, so its answer has nothing to wait for.
+    assert_eq!(f.approve(&first), AfterAnswer::Continues);
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Approved);
 }
 
 #[test]
@@ -1793,15 +1793,21 @@ fn a_merge_holds_only_items_with_its_repo_and_base() {
 }
 
 #[test]
-fn a_merge_waiting_at_a_gate_keeps_holding_the_next_item() {
-    let f = Fixture::new(2);
+fn a_merge_waiting_at_a_gate_lets_the_next_item_start_until_it_is_answered() {
+    let f = Fixture::new(3);
     let run = f.to_merging(1);
-    f.gate(&run, true);
-    for _ in 0..3 {
-        assert!(f.tick().started.is_empty());
-    }
+    f.syncs_base(&run);
+    assert!(f.tick().started.is_empty());
+
+    f.open_gate(&run);
+    assert_eq!(f.tick().started, vec![f.item(2).id]);
     assert_eq!(f.item(1).state, QueueState::Merging);
-    assert_eq!(f.item(2).state, QueueState::Ready);
+
+    // Answered: the merge goes on, so the next item waits for it again.
+    assert_eq!(f.approve(&run), AfterAnswer::Continues);
+    f.set_run_status(&f.run_of(2), "cancelled");
+    assert!(f.tick().started.is_empty());
+    assert_eq!(f.waiting_for_merge(3).unwrap().item_id, f.item(1).id);
 }
 
 #[test]
@@ -1823,7 +1829,7 @@ fn a_resume_from_a_step_waits_for_the_merge_too() {
 
     f.set_run_status(&merge_run, "completed");
     assert_eq!(f.tick().started, vec![two.id]);
-    assert_eq!(*f.host.resumes.borrow(), vec![(run, "verify".into())]);
+    assert_eq!(*f.host.resumes.borrow(), vec![(run, Some("verify".into()))]);
 }
 
 #[test]
@@ -2122,7 +2128,7 @@ fn retry_from_a_step_resumes_the_parked_run_and_the_dependents_follow_the_merge(
     assert_eq!(report.started, vec![one.id.clone()]);
     assert_eq!(
         *f.host.resumes.borrow(),
-        vec![(run.clone(), "verify".into())]
+        vec![(run.clone(), Some("verify".into()))]
     );
     assert_eq!(f.launches(), 1, "no new run was launched");
     let running = f.item(1);
@@ -2487,4 +2493,464 @@ fn queue_empty_fires_once_when_the_last_item_is_done() {
     f.fail_step(&run, "verify", "boom again", 0);
     f.tick();
     assert_eq!(f.host.empties.borrow().len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------
+// The merge lane at a gate (#3855)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// Give the merge run `run_id` a workflow that merges a moved base in after its gate.
+    fn syncs_base(&self, run_id: &str) {
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+                [run_id, r#"{"body":[{"Script":{"name":"sync-base"}}]}"#],
+            )
+            .unwrap();
+    }
+
+    /// alpha#1 is merging (its run's id is returned first) and alpha#2 is approved behind it.
+    fn merging_and_approved(&self) -> (String, String) {
+        self.tick();
+        // Started by hand: the merge of alpha#1 would hold it.
+        let wt = "w-2";
+        insert_test_worktree(&self.conn, wt, "r1", "feat-2", "/tmp/queue-runner-test/w-2");
+        let run = seed_workflow_run_on_worktree(
+            &self.conn,
+            wt,
+            DEFAULT_WORKFLOW,
+            WorkflowRunStatus::Completed,
+            None,
+            None,
+        );
+        self.review(&run, true);
+        let two = self.item(2).id;
+        set_worktree(&self.conn, &two, wt).unwrap();
+        set_run(&self.conn, &two, &run).unwrap();
+        let first = self.to_merging(1);
+        set_state(&self.conn, &two, QueueState::Approved, None).unwrap();
+        self.tick();
+        assert_eq!(self.item(2).state, QueueState::Approved);
+        (first, two)
+    }
+
+    /// alpha#1 merges and waits at a gate, and alpha#2 merges past it. Both merge runs.
+    fn passed_at_a_gate(&self) -> (String, String) {
+        let (first, _) = self.merging_and_approved();
+        self.syncs_base(&first);
+        self.open_gate(&first);
+        self.tick();
+        assert_eq!(self.item(2).state, QueueState::Merging);
+        let second = self.item(2).merge_run_id.unwrap();
+        self.syncs_base(&second);
+        (first, second)
+    }
+
+    fn waiting_for_merge(&self, n: usize) -> Option<WaitingForMerge> {
+        let id = self.item(n).id;
+        snapshot(&self.conn, &self.config)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.item.id == id)
+            .unwrap()
+            .waiting_for_merge
+    }
+
+    fn is_held(&self, run_id: &str) -> bool {
+        // The hold asks the operating system about the runner, not the fake host; no case here
+        // depends on the answer.
+        slots::gate_hold(&self.conn, &self.config, &format!("{run_id}-gate")).unwrap()
+            != slots::GateHold::Free
+    }
+
+    /// The engine acts on the answer.
+    fn goes_on(&self, run_id: &str) {
+        self.set_run_status(run_id, "running");
+    }
+}
+
+#[test]
+fn another_approved_item_merges_while_a_merge_waits_at_a_gate() {
+    let f = Fixture::new(2);
+    let (first, second) = f.passed_at_a_gate();
+    assert_ne!(first, second);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    f.set_run_status(&second, "completed");
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Merged);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+}
+
+#[test]
+fn a_gate_in_a_child_of_the_merge_run_releases_the_lane_too() {
+    let f = Fixture::new(2);
+    let (first, _) = f.merging_and_approved();
+    f.syncs_base(&first);
+    let child = seed_workflow_run_on_worktree(
+        &f.conn,
+        "w-1",
+        "iterate-pr",
+        WorkflowRunStatus::Running,
+        Some(&first),
+        None,
+    );
+    f.open_gate(&child);
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Merging);
+    assert_eq!(f.approve(&child), AfterAnswer::WaitsForMerge);
+    assert!(f.is_held(&child));
+}
+
+#[test]
+fn a_gate_that_conductor_decides_keeps_the_lane() {
+    let f = Fixture::new(2);
+    let (first, _) = f.merging_and_approved();
+    f.syncs_base(&first);
+    f.open_gate(&first);
+    f.conn
+        .execute(
+            "UPDATE workflow_run_steps SET gate_type = 'pr_approval' WHERE workflow_run_id = ?1",
+            [&first],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Approved);
+}
+
+#[test]
+fn an_answered_merge_is_held_while_another_one_runs() {
+    let f = Fixture::new(2);
+    let (first, second) = f.passed_at_a_gate();
+    assert_eq!(f.waiting_for_merge(1), None);
+
+    assert_eq!(f.approve(&first), AfterAnswer::WaitsForMerge);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    assert!(f.is_held(&first));
+    let ahead = f.waiting_for_merge(1).unwrap();
+    assert_eq!(ahead.item_id, f.item(2).id);
+    assert_eq!(ahead.answered_step.as_deref(), Some("plan-approval"));
+    f.tick();
+    assert!(f.is_held(&first));
+
+    f.set_run_status(&second, "completed");
+    assert!(!f.is_held(&first));
+    assert_eq!(f.waiting_for_merge(1), None);
+}
+
+#[test]
+fn a_rejected_merge_waits_for_its_turn_like_an_approved_one() {
+    let f = Fixture::new(2);
+    let (first, _) = f.passed_at_a_gate();
+    let after = answer(&f.conn, &f.config, &f.host, &first, false);
+    assert_eq!(after, AfterAnswer::WaitsForMerge);
+    assert!(f.is_held(&first));
+}
+
+#[test]
+fn of_two_answered_merges_the_one_answered_first_goes_first() {
+    let f = Fixture::new(2);
+    let (first, second) = f.passed_at_a_gate();
+    f.open_gate(&second);
+    // The second in the queue is answered first.
+    assert_eq!(f.approve(&second), AfterAnswer::Continues);
+    assert_eq!(f.approve(&first), AfterAnswer::WaitsForMerge);
+    assert!(!f.is_held(&second));
+    assert!(f.is_held(&first));
+
+    // No gap between the answer, the running engine and the end of the merge.
+    f.goes_on(&second);
+    assert!(f.is_held(&first));
+    f.set_run_status(&second, "completed");
+    assert!(!f.is_held(&first));
+}
+
+#[test]
+fn an_answered_merge_goes_before_a_new_one() {
+    let f = Fixture::new(2);
+    let (first, _) = f.merging_and_approved();
+    f.syncs_base(&first);
+    f.open_gate(&first);
+    // Answered before the runner's next poll, so the new merge has lost its turn.
+    assert_eq!(f.approve(&first), AfterAnswer::Continues);
+    let two = f.item(2).id;
+    assert!(!lane::claim_merge(&f.conn, &two).unwrap());
+    let report = f.tick();
+    assert!(report.merges_started.is_empty());
+    assert_eq!(report.error, None);
+    assert_eq!(f.item(2).state, QueueState::Approved);
+    assert!(f.state.borrow().start_failures_is_empty());
+}
+
+#[test]
+fn a_merge_is_claimed_only_while_its_item_is_approved() {
+    let f = Fixture::new(1);
+    f.tick();
+    let id = f.item(1).id;
+    assert!(!lane::claim_merge(&f.conn, &id).unwrap());
+    assert_eq!(f.item(1).state, QueueState::Running);
+}
+
+// ---------------------------------------------------------------------------------------
+// Runs whose engine died (#3855)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// The engine of `run_id` is gone: it started long ago and nobody holds its lease.
+    fn kill_engine(&self, run_id: &str) {
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET lease_until = NULL, owner_token = NULL, \
+                 started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-10 minutes') WHERE id = ?1",
+                [run_id],
+            )
+            .unwrap();
+    }
+
+    /// The resumed engine marks `run_id` running and renews its lease.
+    fn engine_is_back(&self, run_id: &str) {
+        self.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running', error = NULL, ended_at = NULL, \
+                 owner_token = 'new', lease_until = datetime('now', '+1 hour') WHERE id = ?1",
+                [run_id],
+            )
+            .unwrap();
+    }
+
+    fn resumes(&self) -> Vec<String> {
+        self.host
+            .resumes
+            .borrow()
+            .iter()
+            .map(|(run, step)| {
+                assert_eq!(*step, None);
+                run.clone()
+            })
+            .collect()
+    }
+
+    fn gate_status(&self, run_id: &str) -> String {
+        self.conn
+            .query_row(
+                "SELECT status FROM workflow_run_steps WHERE id = ?1",
+                [format!("{run_id}-gate")],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_ticket_run_that_died_at_its_gate_is_resumed_and_stays_gated() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let run = f.run_of(1);
+    f.kill_engine(&run);
+    f.tick();
+    assert_eq!(f.resumes(), vec![run.clone()]);
+    assert_eq!(f.gate_status(&run), "skipped");
+
+    // While the gate opens again the item takes no slot, and nobody claims the run twice.
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    f.engine_is_back(&run);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    f.open_gate(&run);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Gated);
+    assert_eq!(f.resumes().len(), 1);
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_running_item_whose_engine_died_is_resumed() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.run_of(1);
+    f.tick();
+    assert!(f.resumes().is_empty(), "a young run without a lease");
+    f.kill_engine(&run);
+    f.tick();
+    f.tick();
+    assert_eq!(f.resumes(), vec![run]);
+    assert_eq!(f.item(1).state, QueueState::Running);
+}
+
+#[test]
+fn a_merge_that_died_at_its_gate_is_resumed() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.syncs_base(&run);
+    f.open_gate(&run);
+    f.kill_engine(&run);
+    f.tick();
+    f.tick();
+    assert_eq!(f.resumes(), vec![run]);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+}
+
+#[test]
+fn a_dead_answered_merge_waits_for_its_turn_before_it_is_resumed() {
+    let f = Fixture::new(2);
+    let (first, second) = f.passed_at_a_gate();
+    f.kill_engine(&first);
+    assert_eq!(f.approve(&first), AfterAnswer::WaitsForMerge);
+    f.tick();
+    assert!(f.resumes().is_empty());
+
+    f.set_run_status(&second, "completed");
+    f.tick();
+    assert_eq!(f.resumes(), vec![first.clone()]);
+    // The answer is kept: the resumed run skips the gate.
+    assert_eq!(f.gate_status(&first), "completed");
+}
+
+#[test]
+fn a_dead_answered_run_waits_for_a_slot_before_it_is_resumed() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let run = f.run_of(1);
+    f.kill_engine(&run);
+    assert_eq!(f.approve(&run), AfterAnswer::WaitsForSlot);
+    f.tick();
+    assert!(f.resumes().is_empty());
+    f.set_run_status(&f.run_of(2), "cancelled");
+    f.tick();
+    assert_eq!(f.resumes(), vec![run]);
+    assert_eq!(f.item(1).state, QueueState::Running);
+}
+
+#[test]
+fn a_run_the_dead_parent_reaper_failed_is_resumed_and_not_parked() {
+    let f = Fixture::new(1);
+    let run = f.to_merging(1);
+    f.syncs_base(&run);
+    f.open_gate(&run);
+    f.kill_engine(&run);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed', error = ?2, ended_at = ?3 WHERE id = ?1",
+            [
+                run.as_str(),
+                crate::workflow::manager::takeover::DEAD_PARENT_MSG,
+                &Utc::now().to_rfc3339(),
+            ],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.resumes(), vec![run]);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+}
+
+#[test]
+fn a_resume_that_never_starts_is_tried_again_and_then_parks_the_item() {
+    for launch_fails in [true, false] {
+        let f = Fixture::new(1);
+        f.tick();
+        let run = f.run_of(1);
+        f.host.resume_fails.set(launch_fails);
+        f.kill_engine(&run);
+        // At a gate, so that the limit on automatic resumes doesn't come first.
+        f.open_gate(&run);
+        for _ in 0..MAX_START_FAILURES {
+            let report = f.tick();
+            assert_eq!(report.error.is_some(), launch_fails);
+            assert_ne!(f.item(1).state, QueueState::Parked);
+            // The claim's grace lease ends.
+            f.kill_engine(&run);
+        }
+        f.tick();
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{launch_fails}");
+        let reason = item.parked_reason.unwrap();
+        assert!(reason.contains("didn't start it"), "{reason}");
+    }
+}
+
+#[test]
+fn a_run_resumed_too_often_parks_its_item() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.run_of(1);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET iteration = ?2 WHERE id = ?1",
+            rusqlite::params![run, f.config.general.auto_resume_limit],
+        )
+        .unwrap();
+    f.kill_engine(&run);
+    f.tick();
+    assert!(f.resumes().is_empty());
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(item.parked_reason.unwrap().contains("automatic resumes"));
+}
+
+#[test]
+fn a_gate_whose_time_ran_out_while_no_engine_ran_is_not_asked_again() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let run = f.run_of(1);
+    f.conn
+        .execute(
+            "UPDATE workflow_run_steps SET gate_timeout = '72h' WHERE workflow_run_id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.conn
+        .execute(
+            "UPDATE workflow_run_steps SET started_at = '2020-01-01T00:00:00Z' \
+             WHERE workflow_run_id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.kill_engine(&run);
+    f.tick();
+    assert!(f.resumes().is_empty());
+    assert_eq!(f.gate_status(&run), "timed_out");
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Parked);
+    assert!(item.parked_reason.unwrap().contains("ran out"));
+}
+
+#[test]
+fn a_claim_by_another_process_does_not_park_the_item() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.run_of(1);
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'needs_resume' WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    let claimed = crate::workflow::claim_needs_resume_runs(&f.conn, &f.config).unwrap();
+    assert_eq!(claimed, vec![run]);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert!(f.resumes().is_empty());
+}
+
+#[test]
+fn an_answer_to_a_replaced_gate_is_refused() {
+    let f = Fixture::new(2);
+    f.gate_items(1);
+    let run = f.run_of(1);
+    f.kill_engine(&run);
+    f.tick();
+    let err = answer_gate_with(
+        &f.conn,
+        &f.config,
+        &format!("{run}-gate"),
+        "alice",
+        GateAnswer::Reject { feedback: None },
+        f.host.now(),
+        &|p| f.host.pid_alive(p),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("asks again"), "{err}");
+    assert_eq!(f.gate_status(&run), "skipped");
 }

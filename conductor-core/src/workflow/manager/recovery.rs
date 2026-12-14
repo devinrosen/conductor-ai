@@ -12,6 +12,9 @@ use crate::error::Result;
 
 use super::helpers::row_to_workflow_run;
 use super::lease::ExpiredLeases;
+use super::takeover::{
+    DEAD_PARENT_MSG, ORPHAN_BETWEEN_STEPS_MSG, ORPHAN_NEEDS_RESUME_MSG, TAKEOVER_GRACE_SECS,
+};
 
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, FAILED_OR_STOPPED_SQL, FAILING_STEP_STATUSES_SQL, RUN_COLUMNS,
@@ -21,8 +24,9 @@ use crate::workflow::types::StepKey;
 use crate::workflow::WorkflowRun;
 use crate::workflow::{WorkflowRunStatus, WorkflowStepStatus};
 
-const ORPHAN_BETWEEN_STEPS_MSG: &str =
-    "Orphaned: executor died between steps \u{2014} auto-resumed by watchdog";
+/// `result_summary` of a run cancelled because its engine died at a gate.
+pub(super) const ORPHANED_AT_GATE_MSG: &str =
+    "Orphaned: executor died while waiting for gate \u{2014} run was automatically cancelled";
 
 /// A workflow run whose active step has been running longer than the
 /// configured threshold without progress.
@@ -251,6 +255,44 @@ pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Re
     recover_stuck_steps(read_conn, &persistence)
 }
 
+/// Has the gate `step` of `run_id` waited for its whole timeout, by the wall clock? A timeout or
+/// start time that can't be read is logged and never ends the wait.
+pub(super) fn gate_time_is_up(
+    run_id: &str,
+    step: &crate::workflow::WorkflowRunStep,
+    now: DateTime<Utc>,
+) -> bool {
+    let timeout_secs = step.gate_timeout.as_deref().and_then(|s| {
+        let result = crate::workflow::helpers::parse_gate_timeout_secs(s);
+        if result.is_none() {
+            tracing::warn!(
+                run_id = %run_id,
+                gate_timeout = %s,
+                "gate_timeout value could not be parsed — timeout will not be enforced"
+            );
+        }
+        result
+    });
+    let started_at =
+        step.started_at
+            .as_deref()
+            .and_then(|s| match DateTime::parse_from_rfc3339(s) {
+                Ok(dt) => Some(dt.with_timezone(&Utc)),
+                Err(_) => {
+                    tracing::warn!(
+                        run_id = %run_id,
+                        started_at = %s,
+                        "gate step started_at could not be parsed — timeout will not be enforced"
+                    );
+                    None
+                }
+            });
+    match (timeout_secs, started_at) {
+        (Some(secs), Some(start)) => (now - start).num_seconds() >= secs,
+        _ => false,
+    }
+}
+
 /// Cancel root runs left `waiting` at a gate by an executor that died.
 ///
 /// Since runkon 0.11 the engine sets a run `waiting` while it polls a gate. A
@@ -311,36 +353,7 @@ pub(crate) fn reap_orphaned_workflow_runs_gated(
 
         // Check if the active gate step's timeout has elapsed.
         let gate_step = gate_steps.get(&run_id);
-        let gate_timed_out = gate_step.is_some_and(|step| {
-                let timeout_secs = step.gate_timeout.as_deref().and_then(|s| {
-                    let result = crate::workflow::helpers::parse_gate_timeout_secs(s);
-                    if result.is_none() {
-                        tracing::warn!(
-                            run_id = %run_id,
-                            gate_timeout = %s,
-                            "gate_timeout value could not be parsed — timeout will not be enforced"
-                        );
-                    }
-                    result
-                });
-                let started_at = step.started_at.as_deref().and_then(|s| {
-                    match DateTime::parse_from_rfc3339(s) {
-                        Ok(dt) => Some(dt.with_timezone(&Utc)),
-                        Err(_) => {
-                            tracing::warn!(
-                                run_id = %run_id,
-                                started_at = %s,
-                                "gate step started_at could not be parsed — timeout will not be enforced"
-                            );
-                            None
-                        }
-                    }
-                });
-                match (timeout_secs, started_at) {
-                    (Some(secs), Some(start)) => (now - start).num_seconds() >= secs,
-                    _ => false,
-                }
-            });
+        let gate_timed_out = gate_step.is_some_and(|step| gate_time_is_up(&run_id, step, now));
 
         if !dead_parent && !gate_timed_out {
             continue;
@@ -364,10 +377,7 @@ pub(crate) fn reap_orphaned_workflow_runs_gated(
             conn,
             &run_id,
             WorkflowRunStatus::Cancelled,
-            Some(
-                "Orphaned: executor died while waiting for gate \
-                     — run was automatically cancelled",
-            ),
+            Some(ORPHANED_AT_GATE_MSG),
             None,
         )?;
         tracing::info!(run_id = %run_id, "Reaped orphaned workflow run");
@@ -589,6 +599,8 @@ pub(crate) fn reap_stale_workflow_runs_gated(
     })
 }
 
+/// Claim `run_id` for a resume by marking it failed. The unowned grace lease tells watchers
+/// (`classify_run`) and other claimers that the resume is on its way (#3855).
 fn cas_flip_run_to_failed_from(
     conn: &Connection,
     run_id: &str,
@@ -603,7 +615,8 @@ fn cas_flip_run_to_failed_from(
     };
     let sql = format!(
         "UPDATE workflow_runs \
-         SET status = 'failed', error = :error{iter_clause} \
+         SET status = 'failed', error = :error, owner_token = NULL, \
+             lease_until = datetime('now', '+{TAKEOVER_GRACE_SECS} seconds'){iter_clause} \
          WHERE id = :id AND status = :from"
     );
     let changed = conn.execute(
@@ -1185,19 +1198,26 @@ pub fn purge_count(conn: &Connection, repo_id: Option<&str>, statuses: &[&str]) 
     Ok(count as usize)
 }
 
+/// Mark the runs that the dead-parent reaper failed, and that can continue, `needs_resume`. A
+/// queue item's merge run is left to the queue runner, which resumes it only when no other merge
+/// runs (#3855).
 pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -> Result<usize> {
     let count = conn.execute(
             &format!("UPDATE workflow_runs \
              SET status = 'needs_resume' \
              WHERE status = 'failed' \
-               AND error = 'parent agent run reached terminal state without completing the workflow' \
+               AND error = :dead_parent \
                AND iteration < :limit \
                AND NOT EXISTS ( \
                  SELECT 1 FROM workflow_run_steps \
                  WHERE workflow_run_id = workflow_runs.id \
                    AND status IN ({FAILING_STEP_STATUSES_SQL}) \
+               ) \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM queue_items q \
+                 WHERE q.state = 'merging' AND q.merge_run_id = workflow_runs.id \
                )"),
-            named_params![":limit": auto_resume_limit],
+            named_params![":limit": auto_resume_limit, ":dead_parent": DEAD_PARENT_MSG],
         )?;
 
     if count > 0 {
@@ -1207,6 +1227,11 @@ pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -
     }
 
     Ok(count)
+}
+
+/// `error` of a run that was resumed automatically as often as it may be.
+pub(super) fn auto_resume_limit_msg(limit: u32) -> String {
+    format!("exceeded auto_resume_limit ({limit})")
 }
 
 pub fn claim_needs_resume_runs(conn: &Connection, config: &Config) -> Result<Vec<String>> {
@@ -1222,7 +1247,7 @@ pub fn claim_needs_resume_runs(conn: &Connection, config: &Config) -> Result<Vec
            AND iteration >= :limit",
         named_params![
             ":limit": limit,
-            ":error": format!("exceeded auto_resume_limit ({limit})"),
+            ":error": auto_resume_limit_msg(limit),
         ],
     )?;
     if escalated > 0 {
@@ -1253,7 +1278,7 @@ pub fn claim_needs_resume_runs(conn: &Connection, config: &Config) -> Result<Vec
         config,
         &candidates,
         "needs_resume",
-        "Orphaned: parent agent run died — auto-resumed by watchdog",
+        ORPHAN_NEEDS_RESUME_MSG,
         "claim_needs_resume_runs",
         true,
     )?;

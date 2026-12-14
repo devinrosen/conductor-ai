@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh and squash-merge.sh end to end against a stub gh (#3407).
+# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh and squash-merge.sh end to end against a stub gh (#3407).
 #
 # Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
 # (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
@@ -1055,6 +1055,44 @@ assert_stderr_contains "could not fetch origin/release/0.22.2"
 assert_no_stop_marker
 git remote set-url origin "$origin"
 
+case_begin "DEFER_BASE=true: a moved base is left to sync-base (#3855)"
+new_case
+review_head
+base_commit base.txt
+run_ready DEFER_BASE=true
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".base_deferred == \"true\" and .head_sha == \"$head\""
+assert_nothing_merged
+
+case_begin "DEFER_BASE=true: a conflicting base is left to sync-base, an unmoved one isn't deferred (#3855)"
+new_case
+review_head
+base_commit .conductor/verify-recipe.md
+set_pr '.mergeable = "CONFLICTING"'
+run_ready DEFER_BASE=true
+assert_exit 0
+assert_jq '.base_deferred == "true"'
+assert_nothing_merged
+new_case
+for v in true false; do
+  run_ready DEFER_BASE="$v"
+  assert_exit 0
+  assert_jq '.base_deferred == "false"'
+done
+
+case_begin "DEFER_BASE: off refuses as before, and another value is an error (#3855)"
+new_case
+base_commit base.txt
+run_ready DEFER_BASE=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "merged release/0.22.2 into the branch"
+run_ready DEFER_BASE=maybe
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "DEFER_BASE must be true or false"
+
 case_begin "behind the base with a conflict: merge aborted, refused"
 new_case
 git checkout -q main && commit_file "$repo" .conductor/verify-recipe.md other "conflicting base" && git push -q origin main:release/0.22.2 && git checkout -q feature
@@ -1733,7 +1771,7 @@ for st in pass deferred after_merge " After_Merge "; do
   run_gate "$(contexts "$(report "$(criterion "$st")")")"
   assert_exit 0
   assert_no_markers
-  assert_jq '.merge_gate_prompt == ""'
+  assert_jq '.merge_gate_prompt == "" and .asked_person == "false"'
 done
 run_gate "$(contexts "$(report "$(criterion pass)" "$(criterion deferred)" "$(criterion after_merge)")")"
 assert_no_markers
@@ -1743,6 +1781,7 @@ for st in needs_person NEEDS_PERSON not_verifiable someday ""; do
   run_gate "$(contexts "$(report "$(criterion "$st" "the thing" "do this")")")"
   assert_exit 0
   assert_marker ask_person
+  assert_jq '.asked_person == "true"'
   assert_prompt_has "PR #7"
   assert_prompt_has "1. **Criterion:** the thing"
   assert_prompt_has "**Check:** do this"
@@ -1768,6 +1807,7 @@ case_begin "merge-gate: confirm alone asks with the plain prompt"
 run_gate "$(contexts "$OK_REPORT")" CONFIRM=true
 assert_exit 0
 assert_marker ask_person
+assert_jq '.asked_person == "true"'
 assert_prompt_has "Approve to squash-merge, or reject to leave the PR open."
 assert_prompt_lacks "**Criterion:**"
 
@@ -1938,6 +1978,234 @@ run_answer approved "ok" DRY_RUN=true
 assert_exit 0
 assert_stdout_contains "conductor-gate-answer run=01RUN decision=approved"
 assert_commented no
+
+# --- sync-base.sh and push-base-merge.sh (#3855) ---
+
+BASE=release/0.22.2
+# sync_case — new_case after a gate: the PR's branch is called feature on origin too, and
+# both sides have a file to conflict in.
+sync_case() {
+  new_case
+  set_pr '.headRefName = "feature"'
+  commit_file "$repo" shared.txt ours "feature: shared"
+  review_head
+}
+run_sync() { # [ENV=VAL...]
+  run_script sync-base.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 GIT_PUSH_RETRY_DELAYS= \
+    HEAD_SHA="$head" PR_NUMBER=7 BASE_BRANCH="$BASE" ASKED=true BASE_DEFERRED=false "$@"
+}
+run_push_merge() { # [ENV=VAL...]
+  run_script push-base-merge.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 GIT_PUSH_RETRY_DELAYS= \
+    HEAD_SHA="$head" PR_NUMBER=7 BASE_BRANCH="$BASE" "$@"
+}
+# merge_base [TEXT] — merge origin's base into feature; with TEXT, shared.txt gets it, which
+# resolves a conflict there or edits the merge.
+merge_base() {
+  git fetch -q origin
+  git merge -q --no-commit --no-ff "origin/$BASE" >/dev/null 2>&1
+  if [ $# -gt 0 ]; then printf '%s\n' "$1" > shared.txt; fi
+  git add -A && git commit -q --no-edit
+}
+# push_head — push feature as a person would, and make it the PR's head; $head stays the
+# verified one.
+push_head() { git push -q -f origin feature; set_pr ".headRefOid = \"$(git rev-parse HEAD)\""; }
+assert_pushed() { assert_eq "$(git rev-parse HEAD)" "$(git -C "$origin" rev-parse feature)" "pushed head"; }
+assert_refused() {
+  assert_exit 1
+  assert_stop_marker
+  case "$STDERR" in *"a person must approve"*) fail "reads as a sign-off request: $STDERR" ;; esac
+}
+
+case_begin "sync-base: nobody was asked: does nothing, even when the base moved"
+sync_case
+base_commit base.txt
+run_sync ASKED=false
+assert_exit 0
+assert_no_markers
+assert_jq ".head_sha == \"$head\""
+assert_nothing_merged
+
+case_begin "sync-base: asked, the base didn't move: nothing to do"
+sync_case
+run_sync
+assert_exit 0
+assert_no_markers
+assert_jq ".head_sha == \"$head\""
+assert_nothing_merged
+
+case_begin "sync-base: the base moved cleanly: merged, pushed, base_synced"
+for e in ASKED=true "ASKED=false BASE_DEFERRED=true"; do
+  sync_case
+  base_commit base.txt
+  # shellcheck disable=SC2086
+  run_sync $e
+  assert_exit 0
+  assert_jq '.markers == ["base_synced"]'
+  assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$head\""
+  assert_pushed
+  git merge-base --is-ancestor "origin/$BASE" HEAD || fail "the base isn't merged"
+done
+
+case_begin "sync-base: run again after the push, or after a crash before it: base_synced again"
+push_head
+synced=$(git rev-parse HEAD)
+run_sync
+assert_jq ".markers == [\"base_synced\"] and .head_sha == \"$synced\""
+set_pr ".headRefOid = \"$head\""
+git push -q -f origin "$head:refs/heads/feature"
+run_sync
+assert_exit 0
+assert_jq ".markers == [\"base_synced\"] and .head_sha == \"$synced\""
+assert_pushed
+
+case_begin "sync-base: the base conflicts: merge aborted, an agent has to resolve it"
+sync_case
+base_commit shared.txt
+run_sync
+assert_exit 0
+assert_jq ".markers == [\"base_conflicts\", \"base_unresolved\"] and .head_sha == \"$head\""
+assert_context_contains "shared.txt"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+
+case_begin "sync-base: a person's clean base merge is accepted, also when the checkout is behind it"
+sync_case
+base_commit base.txt
+merge_base
+push_head
+merged=$(git rev-parse HEAD)
+run_sync
+assert_jq ".markers == [\"base_synced\"] and .head_sha == \"$merged\""
+git reset -q --hard "$head"
+run_sync
+assert_exit 0
+assert_jq ".markers == [\"base_synced\"] and .head_sha == \"$merged\""
+
+case_begin "sync-base: a base merge that was resolved or edited by hand is reviewed again"
+for f in shared.txt base.txt; do
+  sync_case
+  base_commit "$f"
+  merge_base "by hand"
+  push_head
+  run_sync
+  assert_exit 0
+  assert_jq ".markers == [\"base_conflicts\"] and .head_sha == \"$(git rev-parse HEAD)\""
+done
+
+case_begin "sync-base: another new commit is refused and named"
+sync_case
+commit_file "$repo" more.txt more "a follow-up"
+push_head
+run_sync
+assert_refused
+assert_stderr_contains "new commits since the answer ($(git rev-parse --short=7 HEAD))"
+# Also below a merge of the base.
+base_commit base.txt
+merge_base
+push_head
+run_sync
+assert_refused
+assert_stderr_contains "new commits since the answer"
+
+case_begin "sync-base: a rebased head is refused, whether or not the checkout has it"
+sync_case
+git commit -q --amend -m "feature: reworded"
+push_head
+run_sync
+assert_refused
+assert_stderr_contains "rebased or force-pushed"
+git reset -q --hard "$head"
+run_sync
+assert_refused
+assert_stderr_contains "rebased or force-pushed"
+
+case_begin "sync-base: uncommitted changes and a closed PR are refused; a merged PR passes"
+sync_case
+echo x > left.txt
+run_sync
+assert_refused
+assert_stderr_contains "uncommitted changes"
+rm left.txt
+set_pr '.state = "CLOSED"'
+run_sync
+assert_refused
+set_pr '.state = "MERGED"'
+run_sync
+assert_exit 0
+assert_no_markers
+
+case_begin "sync-base: a missing input is an error"
+sync_case
+for e in ASKED= BASE_DEFERRED= BASE_BRANCH= HEAD_SHA=abc; do
+  run_sync "$e"
+  assert_exit 1
+  assert_no_stop_marker
+done
+
+# conflict_case — the base conflicts in shared.txt.
+conflict_case() { sync_case; base_commit shared.txt; }
+
+case_begin "push-base-merge: one resolved merge is pushed, and again without harm"
+conflict_case
+merge_base "both"
+for _ in 1 2; do
+  run_push_merge
+  assert_exit 0
+  assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
+  assert_pushed
+done
+
+case_begin "push-base-merge: no merge, or an unfinished one, is refused"
+conflict_case
+git fetch -q origin
+run_push_merge
+assert_refused
+assert_stderr_contains "were not resolved"
+git merge -q "origin/$BASE" >/dev/null 2>&1
+run_push_merge
+assert_refused
+assert_stderr_contains "left unfinished"
+git merge --abort
+assert_nothing_merged
+
+case_begin "push-base-merge: an extra commit is refused"
+conflict_case
+merge_base "both"
+commit_file "$repo" extra.txt extra "extra"
+run_push_merge
+assert_refused
+assert_stderr_contains "is not one merge"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "push-base-merge: a merge of something else, or an ordinary commit, is refused"
+sync_case
+git checkout -q -b side main && commit_file "$repo" side.txt side "side work" && git checkout -q feature
+git merge -q --no-edit side >/dev/null
+run_push_merge
+assert_refused
+assert_stderr_contains "is not one merge"
+git reset -q --hard "$head"
+commit_file "$repo" plain.txt plain "plain"
+run_push_merge
+assert_refused
+
+case_begin "push-base-merge: conflict markers and uncommitted changes are refused"
+conflict_case
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+run_push_merge
+assert_refused
+assert_stderr_contains "conflict markers are left in shared.txt"
+git reset -q --hard "$head"
+merge_base "both"
+echo x > left.txt
+run_push_merge
+assert_refused
+assert_stderr_contains "uncommitted changes"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 
 # --- squash-merge.sh ---
 

@@ -18,7 +18,11 @@
 # registered the checks yet. The recheck steps set EMPTY_CHECKS_POLLS=0, since
 # wait-for-pr-checks has already waited before them. A dry run doesn't poll, and neither does a
 # PR whose base branch says `[ci] pr_checks = false` in .conductor/pipeline.toml (the repo's PRs
-# run no CI, #3812; pr_runs_no_ci in lib-pr-checks.sh). Checks that are reported always count.
+# run no CI, #3812; pr_runs_no_ci in lib-pr-checks.sh). Checks that are reported always count,
+# DEFER_BASE (true or false, default false; "true" only on the recheck after iterate-pr,
+# #3855): a base that moved or conflicts doesn't refuse. The queue lets other PRs merge while
+# one of iterate-pr's gates waits for a person, so that is normal there. base_deferred is then
+# "true", and sync-base.sh brings the base in before the merge.
 #
 # Checks, in order: an open non-draft PR; not a release/* -> default branch PR; the
 # repo's verify recipe exists on the branch, or the base gained it after the branch forked,
@@ -53,7 +57,7 @@
 # pending then refuses. A base merge takes priority over checks_pending: it replaces the head.
 #
 # On success emits pr_ready (or base_merged, needs_rereview or checks_pending) plus pr_number,
-# pr_title, base_branch, head_sha, rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
+# pr_title, base_branch, head_sha, base_deferred ("true" or "false"), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves) and required_checks (comma-separated names seen before a merge).
 set -euo pipefail
 
@@ -66,6 +70,8 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-trusted-review.sh)"
 # shellcheck source=lib-git-retry.sh
 source "$(lib_path lib-git-retry.sh)"
+# shellcheck source=lib-base-merge.sh
+source "$(lib_path lib-base-merge.sh)"
 # shellcheck source=lib-pr-checks.sh
 source "$(lib_path lib-pr-checks.sh)"
 # shellcheck source=lib-review-pipeline.sh
@@ -86,28 +92,19 @@ is_true() { [ "${1:-}" = "true" ]; }
 
 # base_merge_only REVIEW_COMMIT HEAD BASE: true when REVIEW_COMMIT is an ancestor of HEAD
 # and every first-parent commit after it is a merge whose other parents are all on
-# origin/BASE, i.e. the head differs from the review only by merges of the base.
+# origin/BASE, i.e. the head differs from the review only by merges of the base
+# (lib-base-merge.sh). Refuses when that can't be told.
 base_merge_only() {
-  local r="$1" head="$2" base="$3" line c first p oldest="" oldest_first="" out
+  local r="$1" head="$2" base="$3" rc=0
   [ -n "${r}" ] || refuse "the last conductor review has no commit id, so the head ${head:0:7} can't be checked against it"
   git cat-file -e "${r}^{commit}" 2>/dev/null \
     || refuse "the last conductor review's commit ${r:0:7} is not in this checkout, so the head ${head:0:7} can't be checked against it"
-  # Git errors refuse with their own message; only a genuine non-base-merge head returns 1.
-  git merge-base --is-ancestor "${r}" "${head}" \
-    || refuse "last conductor review (${r:0:7}) predates head ${head:0:7} and is not an ancestor of it (branch rebased or force-pushed?)"
-  out=$(git rev-list --first-parent --parents "${r}..${head}" 2>&1) \
-    || fail "could not list commits ${r:0:7}..${head:0:7}: ${out}"
-  while read -r -a line; do
-    c="${line[0]}"
-    [ "${#line[@]}" -ge 3 ] || return 1
-    first="${line[1]}"
-    for p in "${line[@]:2}"; do
-      git merge-base --is-ancestor "${p}" "origin/${base}" || return 1
-    done
-    oldest="${c}"
-    oldest_first="${first}"
-  done <<<"${out}"
-  [ -n "${oldest}" ] && [ "${oldest_first}" = "${r}" ]
+  base_merges_since "${r}" "${head}" "${base}" || rc=$?
+  case "${rc}" in
+    0 | 1) return "${rc}" ;;
+    2) refuse "last conductor review (${r:0:7}) predates head ${head:0:7} and is not an ancestor of it (branch rebased or force-pushed?)" ;;
+    *) fail "could not list commits ${r:0:7}..${head:0:7}: ${BASE_MERGE_ERROR}" ;;
+  esac
 }
 
 # emit MARKER SHA CONTEXT [REREVIEW_SINCE]: the base_merged / needs_rereview /
@@ -116,9 +113,10 @@ emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
     --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
     {markers: [$marker], context: $ctx,
-     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, rereview_since: $since, linked_issues: $issues, required_checks: $req}' \
+     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
+BASE_DEFERRED=false
 STALE_BASE_MERGE=""
 STALE_REREVIEW=""
 CHECKS_PENDING=""
@@ -135,6 +133,8 @@ case "${CONFIRM}" in true | false) ;; *) fail "CONFIRM must be true or false, go
 case "${AUTO_REREVIEW}" in true | false) ;; *) fail "AUTO_REREVIEW must be true or false, got '${AUTO_REREVIEW}' (the workflow's auto_rereview input has no value)" ;; esac
 case "${WAIT_FOR_CHECKS}" in true | false) ;; *) fail "WAIT_FOR_CHECKS must be true or false, got '${WAIT_FOR_CHECKS}' (the workflow's wait_for_checks input has no value)" ;; esac
 case "${SIGNED_OFF}" in true | false) ;; *) fail "SIGNED_OFF must be true or false, got '${SIGNED_OFF}' (the workflow's sign_off input has no value)" ;; esac
+DEFER_BASE="${DEFER_BASE:-false}"
+case "${DEFER_BASE}" in true | false) ;; *) fail "DEFER_BASE must be true or false, got '${DEFER_BASE}'" ;; esac
 # dry_run is an engine built-in, always set when run by the workflow engine.
 DRY_RUN="${DRY_RUN:-}"
 # number_or_default NAME DEFAULT: unset, empty or an unresolved {{…}} takes the default;
@@ -327,7 +327,10 @@ else
 fi
 
 # 6. Conflicts.
-[ "$(pr '.mergeable')" != "CONFLICTING" ] || refuse "PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
+if [ "$(pr '.mergeable')" = "CONFLICTING" ]; then
+  is_true "${DEFER_BASE}" || refuse "PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
+  BASE_DEFERRED=true
+fi
 
 # Linked issues: the rule close-linked-issues.yml uses, same-repo only.
 LINKED=$(pr '.body // ""' | tr -d '\r' | grep -oiE '(closes|fixes|resolves)[[:space:]]+#[0-9]+' | grep -oE '[0-9]+' | sort -un | tr '\n' ' ' | sed 's/ $//' || true)
@@ -337,7 +340,12 @@ fi
 
 # 7. The branch must contain its base.
 git fetch --quiet origin "${BASE_BRANCH}" || fail "could not fetch origin/${BASE_BRANCH}"
-if ! git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
+if git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
+  BASE_DEFERRED=false # gh's mergeable can lag behind a push
+elif is_true "${DEFER_BASE}"; then
+  echo "Note: origin/${BASE_BRANCH} moved again; sync-base merges it in before the merge." >&2
+  BASE_DEFERRED=true
+else
   if is_true "${DRY_RUN}"; then
     refuse "branch does not contain origin/${BASE_BRANCH} (dry run: not merging it in)"
   fi
@@ -379,8 +387,8 @@ if [ -n "${CHECKS_PENDING}" ]; then
 fi
 
 jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
-  --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" '
-  {markers: ["pr_ready"], rereview_since: "",
+  --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg deferred "${BASE_DEFERRED}" '
+  {markers: ["pr_ready"], rereview_since: "", base_deferred: $deferred,
    context: "PR #\($n) is ready to verify: reviewed on \($sha[0:7]), required checks green, base \($base).",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

@@ -31,6 +31,10 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
     )
 }
 
+/// SQL list of the gate types that a person decides. Interpolate inside `IN ( … )`. The other
+/// types are decided by a resolver inside the engine.
+pub(crate) const HUMAN_GATE_TYPES_SQL: &str = "'human_approval', 'human_review'";
+
 /// Fill a missing `gate_type` from the step name (the DSL guarantees they match).
 pub(crate) fn backfill_gate_type(mut step: super::WorkflowRunStep) -> super::WorkflowRunStep {
     if step.gate_type.is_none() && is_gate_step(&step) {

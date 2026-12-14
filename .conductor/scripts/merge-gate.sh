@@ -13,7 +13,8 @@
 #   CONFIRM         the workflow's confirm input, true or false
 #   PR_NUMBER       from check-pr-ready
 #
-# Emits merge_gate_prompt (Markdown, "" when not asking) and the ask_person marker when asking.
+# Emits merge_gate_prompt (Markdown, "" when not asking), asked_person ("true" or "false", for
+# sync-base.sh) and the ask_person marker when asking.
 # Fails closed: an unreadable report or a CONFIRM that isn't true or false fails the run,
 # which never goes on without a gate it may have needed.
 set -euo pipefail
@@ -49,6 +50,7 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" "${CRITERIA
   | ($ask | length) as $count
   | if $count > 0 then
       { markers: ["ask_person"],
+        asked_person: "true",
         context: "Asking a person before the merge: \($count) \(if $count == 1 then "criterion needs" else "criteria need" end) a check.",
         merge_gate_prompt: (
           [ "PR #\($n) passed its checks, but \(if $count == 1 then "1 acceptance criterion needs" else "\($count) acceptance criteria need" end) a person to check before the merge:",
@@ -67,10 +69,11 @@ OUTPUT=$(jq -c --argjson confirm "${CONFIRM}" --arg n "${PR_NUMBER}" "${CRITERIA
           | join("\n")) }
     elif $confirm then
       { markers: ["ask_person"],
+        asked_person: "true",
         context: "Asking a person before the merge: the run was started with confirm=true.",
         merge_gate_prompt: "verify-and-merge posted its verification report on the PR (see the post-verification step). The Summary may have been refreshed from the final diff. Approve to squash-merge, or reject to leave the PR open." }
     else
-      { markers: [], context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
+      { markers: [], asked_person: "false", context: "No criterion needs a person; merging without a gate.", merge_gate_prompt: "" }
     end
 ' <<< "${REPORT}") || fail "could not build the gate prompt; nothing was merged"
 
