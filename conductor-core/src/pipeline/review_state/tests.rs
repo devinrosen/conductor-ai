@@ -1061,6 +1061,11 @@ fn a_read_error_keeps_an_open_finding_blocking() {
         );
         assert!(!a.overall_approved);
         assert!(a.unverified_findings.is_empty());
+        let msg = &a.blocking_findings[0].message;
+        assert!(
+            msg.contains("could not check the quote at HEAD: git failed"),
+            "{msg}"
+        );
     }
 }
 

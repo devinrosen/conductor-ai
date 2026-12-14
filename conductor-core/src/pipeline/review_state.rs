@@ -206,6 +206,8 @@ struct Prev {
     elsewhere: bool,
     /// review-reply-check said open, but the evidence was cut and no quote was found (#3866).
     downgraded_open: bool,
+    /// Why git couldn't read a file for the quote check, when it couldn't (#3866).
+    quote_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,11 +421,17 @@ pub fn aggregate(
         let evidence_cut = p.get("evidence_complete") == Some(&Value::Bool(false));
         let could_be_unverified = (file_changed && looked_again.is_some()) || settled_elsewhere;
         // Read files only when the answer can change the outcome.
-        let downgraded_open = status_is("open")
-            && evidence_cut
-            && could_be_unverified
-            && !says_answered
-            && s.is_some_and(|s| quote_check(head, s, &f.file) == QuoteCheck::NotFound);
+        let check = if status_is("open") && evidence_cut && could_be_unverified && !says_answered
+        {
+            s.map(|s| quote_check(head, s, &f.file))
+        } else {
+            None
+        };
+        let downgraded_open = check == Some(QuoteCheck::NotFound);
+        let quote_error = match check {
+            Some(QuoteCheck::Unknown(e)) => Some(e),
+            _ => None,
+        };
         let state = if reviewer_findings
             .iter()
             .any(|w| w.f.reviewer == f.reviewer && same_place(&w.f.file, &w.f.line, &f))
@@ -468,6 +476,7 @@ pub fn aggregate(
             last_change: text(p, "last_change"),
             elsewhere,
             downgraded_open,
+            quote_error,
         });
     }
 
@@ -480,7 +489,13 @@ pub fn aggregate(
             PrevState::Open | PrevState::Unconfirmed => {
                 let why = one_line_reason(&c.reason);
                 let how = if c.state == PrevState::Open {
-                    CARRY_OPEN.to_string()
+                    match &c.quote_error {
+                        Some(e) => format!(
+                            "{CARRY_OPEN} (could not check the quote at HEAD: {})",
+                            one_line_reason(e)
+                        ),
+                        None => CARRY_OPEN.to_string(),
+                    }
                 } else if why.is_empty() {
                     CARRY_UNCONFIRMED.to_string()
                 } else {
@@ -1054,13 +1069,13 @@ const DOWNGRADED_OPEN: &str =
     "Reply check said open, but its evidence was cut off and it quoted no line found at HEAD: ";
 
 /// Whether review-reply-check's quote of an `open` finding is in the code at HEAD.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum QuoteCheck {
     Found,
     /// No quote, or a quote that is in neither file at HEAD.
     NotFound,
-    /// Git couldn't read a file; counts as found, so the finding keeps blocking.
-    Unknown,
+    /// Git couldn't read a file (the first error); counts as found, so the finding keeps blocking.
+    Unknown(String),
 }
 
 /// Look for a reply-check entry's `quote` in its `quote_file` and in the cited file at HEAD.
@@ -1090,7 +1105,7 @@ fn quote_check(head: &dyn HeadFiles, entry: &Object, cited_file: &str) -> QuoteC
     if !files.iter().any(|f| f == cited_file) {
         files.push(cited_file.to_string());
     }
-    let mut unknown = false;
+    let mut unknown: Option<String> = None;
     for path in &files {
         match head.read(path) {
             Ok(Some(content)) => {
@@ -1104,13 +1119,14 @@ fn quote_check(head: &dyn HeadFiles, entry: &Object, cited_file: &str) -> QuoteC
                 }
             }
             Ok(None) => {}
-            Err(_) => unknown = true,
+            Err(e) => {
+                unknown.get_or_insert(e);
+            }
         }
     }
-    if unknown {
-        QuoteCheck::Unknown
-    } else {
-        QuoteCheck::NotFound
+    match unknown {
+        Some(e) => QuoteCheck::Unknown(e),
+        None => QuoteCheck::NotFound,
     }
 }
 
