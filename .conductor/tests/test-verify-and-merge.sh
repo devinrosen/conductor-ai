@@ -973,6 +973,12 @@ run_ready AUTO_REREVIEW=true SIGNED_OFF=true
 assert_exit 1
 assert_stderr_contains "a person must approve"
 
+case_begin "sign-off rule: lib-findings.sh counts as a pipeline file (submit-review.sh reads it)"
+new_commit_case .conductor/scripts/lib-findings.sh
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+
 case_begin "sign-off rule: a pipeline file that only a base merge brought in does not count (#3610)"
 new_case
 git checkout -q main && commit_file "$repo" .conductor/agents/review-foo.md base "base pipeline change" && git push -q origin main:release/0.22.2 && git checkout -q feature
@@ -1237,11 +1243,20 @@ set_review $'## Conductor Review Swarm — Incomplete\n\n## Conductor Review Swa
 run_accepted
 assert_exit 1
 assert_stderr_contains "not All Clear"
+assert_stderr_contains "no readable data and is not the one the gate showed"
 # A payload that can't be read is not the same as none.
 set_review "$BARE"$'\n\n<!-- conductor-review-data:v1 AAAA -->'
 run_accepted
 assert_exit 1
-assert_stderr_contains "not All Clear"
+assert_stderr_contains "no readable data and is not the one the gate showed"
+
+case_begin "accepted findings: a comparison jq can't make is an error, not an unshown finding"
+accepted_case
+set_review "$(blocked_body '["not a finding"]')"
+run_accepted
+assert_exit 1
+assert_stderr_contains "could not compare the review with what the review stop showed: jq exited"
+assert_no_stop_marker
 
 # accepted_merge_case — accepted_case, then the base moved and was merged in cleanly and pushed.
 accepted_merge_case() {
@@ -1260,6 +1275,20 @@ for auto in true false; do
   assert_no_marker base_merged
   assert_jq ".head_sha == \"$now\" and .head_sha != \"$head\""
 done
+
+case_begin "accepted findings: a git that can't redo the merge is an error, with git's message"
+accepted_merge_case
+real_git=$(command -v git)
+cat > "$stub/bin/git" <<SHIM
+#!/usr/bin/env bash
+[ "\$1" != merge-tree ] || { echo "fatal: unknown rev --write-tree" >&2; exit 128; }
+exec "$real_git" "\$@"
+SHIM
+chmod +x "$stub/bin/git"
+run_accepted AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "this needs git 2.38 or later): git merge-tree exited 128: fatal: unknown rev --write-tree"
+assert_no_stop_marker
 
 case_begin "accepted findings: a merge of the base with something added by hand is refused"
 accepted_merge_case

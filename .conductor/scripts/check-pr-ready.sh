@@ -130,15 +130,25 @@ base_merge_only() {
 
 # plain_merges REVIEW_COMMIT HEAD: true when every first-parent commit after REVIEW_COMMIT is a
 # two-parent merge whose tree is git's own merge of the parents: no conflict, nothing resolved or
-# added by hand. Needs git 2.38 (merge-tree --write-tree); an older one gives false.
+# added by hand. A git command that fails is an error, not a "no": merge-tree exits 1 for a
+# conflict and higher when it can't merge at all, as before git 2.38 (no --write-tree).
 plain_merges() {
-  local line out tree merged
-  out=$(git rev-list --first-parent --parents "$1..$2" 2>/dev/null) && [ -n "${out}" ] || return 1
+  local line out tree merged rc err_file err
+  out=$(git rev-list --first-parent --parents "$1..$2" 2>&1) \
+    || fail "could not list commits ${1:0:7}..${2:0:7}: ${out}"
+  [ -n "${out}" ] || return 1
   while read -r -a line; do
     [ "${#line[@]}" -eq 3 ] || return 1
-    tree=$(git rev-parse "${line[0]}^{tree}" 2>/dev/null) || return 1
-    merged=$(git merge-tree --write-tree "${line[1]}" "${line[2]}" 2>/dev/null) || return 1
-    [ "${merged}" = "${tree}" ] || return 1
+    tree=$(git rev-parse "${line[0]}^{tree}" 2>&1) \
+      || fail "could not read the tree of ${line[0]:0:7}: ${tree}"
+    err_file=$(mktemp) || fail "could not create a temporary file"
+    rc=0
+    merged=$(git merge-tree --write-tree "${line[1]}" "${line[2]}" 2>"${err_file}") || rc=$?
+    err=$(head -c 300 "${err_file}")
+    rm -f "${err_file}"
+    [ "${rc}" -le 1 ] \
+      || fail "could not redo the merge ${line[0]:0:7} to check it (this needs git 2.38 or later): git merge-tree exited ${rc}: ${err}"
+    [ "${rc}" -eq 0 ] && [ "${merged}" = "${tree}" ] || return 1
   done <<<"${out}"
 }
 
@@ -171,18 +181,28 @@ find_acceptance() {
   [ "$(jq -r '.recorded' <<<"${answer}")" = "true" ] || return 1
   # What the review says now against what the gate showed. Without a payload (a body too long
   # for it) the findings can't be compared, so it must be the very review the gate was about.
-  NOT_ACCEPTED="it has a blocking finding that the approved review stop didn't show"
-  printf '%s' "$1" | jq -e --argjson a "${answer}" "${FINDINGS_JQ_DEFS}$(review_data_jq)"'
+  local verdict err_file err rc=0
+  err_file=$(mktemp) || fail "could not create a temporary file"
+  verdict=$(printf '%s' "$1" | jq -r --argjson a "${answer}" "${FINDINGS_JQ_DEFS}$(review_data_jq)"'
     ([ try review_data catch empty ] | .[0]) as $payload
     | if ($payload | type) == "object" and ($payload.blocking_findings | type) == "array" then
         [ $a.findings[] | finding_key ] as $shown
-        | ($payload.blocking_findings | length) > 0
-          and all($payload.blocking_findings[]; finding_key as $f | any($shown[]; . == $f))
-      elif (.body // "") | contains("<!-- conductor-review-data:v1 ") then false
-      else
-        ((.id | tostring) == $a.review_id)
-        and ((.body // "") | split("\n") | (.[0] // "") | rtrimstr("\r")) == "## Conductor Review Swarm — Changes Requested"
-      end' >/dev/null 2>&1 || return 1
+        | if ($payload.blocking_findings | length) > 0
+             and all($payload.blocking_findings[]; finding_key as $f | any($shown[]; . == $f))
+          then "covered" else "unshown" end
+      elif ((.body // "") | contains("<!-- conductor-review-data:v1 ") | not)
+           and (.id | tostring) == $a.review_id
+           and ((.body // "") | split("\n") | (.[0] // "") | rtrimstr("\r")) == "## Conductor Review Swarm — Changes Requested"
+      then "covered"
+      else "no_data" end' 2>"${err_file}") || rc=$?
+  err=$(head -c 300 "${err_file}")
+  rm -f "${err_file}"
+  [ "${rc}" -eq 0 ] || fail "could not compare the review with what the review stop showed: jq exited ${rc}: ${err}"
+  case "${verdict}" in
+    covered) ;;
+    unshown) NOT_ACCEPTED="it has a blocking finding that the approved review stop didn't show"; return 1 ;;
+    *) NOT_ACCEPTED="the review has no readable data and is not the one the gate showed"; return 1 ;;
+  esac
   ACCEPTED_BY=$(jq -r '.accepted_by' <<<"${answer}")
   NOT_ACCEPTED=""
 }
