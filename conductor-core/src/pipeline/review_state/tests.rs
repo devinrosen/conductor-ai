@@ -283,7 +283,12 @@ fn severity_ranks_and_person_rule() {
 
 #[test]
 fn no_reviewer_is_an_error() {
-    let e = aggregate(&[entry("detect-file-types", json!({}))], true, &HeadMap::default()).unwrap_err();
+    let e = aggregate(
+        &[entry("detect-file-types", json!({}))],
+        true,
+        &HeadMap::default(),
+    )
+    .unwrap_err();
     assert_eq!(e, NO_REVIEWER);
     let failure = review_state_json("[]", true, &HeadMap::default()).unwrap_err();
     assert!(failure.json.contains("\"overall_approved\":false"));
@@ -1084,7 +1089,10 @@ fn an_unquoted_open_finding_still_blocks_unless_every_condition_holds() {
                 prev_round(json!(true), json!({"evidence_complete": true})),
             ],
         ),
-        ("evidence absent", vec![approved(), prev_round(json!(true), json!({}))]),
+        (
+            "evidence absent",
+            vec![approved(), prev_round(json!(true), json!({}))],
+        ),
         (
             "evidence_complete not a boolean",
             vec![
