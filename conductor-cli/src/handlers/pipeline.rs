@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use conductor_core::pipeline::{self, DriftReport};
+use conductor_core::workflow::review_acceptance::{self, AcceptanceLookup};
 use rusqlite::Connection;
 
 use crate::commands::{
@@ -95,6 +96,12 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             replace_in.as_deref(),
             section_file.as_deref(),
         ),
+        PipelineCommands::ReviewAcceptance {
+            gate_run,
+            for_run,
+            pr,
+            head,
+        } => handle_review_acceptance(gate_run.as_deref(), for_run.as_deref(), pr, head.as_deref()),
         PipelineCommands::Bump { .. } | PipelineCommands::Smoke { .. } => {
             bail!(
                 "`pipeline bump` and `pipeline smoke` need the database and are dispatched after \
@@ -571,6 +578,71 @@ fn open_db_or_warn() -> Option<Connection> {
             None
         }
     }
+}
+
+/// Run `pipeline review-acceptance`: print whether a person accepted the review's findings.
+fn handle_review_acceptance(
+    gate_run: Option<&str>,
+    for_run: Option<&str>,
+    pr: Option<u64>,
+    head: Option<&str>,
+) -> Result<i32> {
+    let db_path = conductor_core::config::db_path();
+    let conn = conductor_core::db::open_database_read_only(&db_path)
+        .with_context(|| format!("cannot read the database at {}", db_path.display()))?;
+    let lookup = match conn {
+        Some(conn) => find_acceptance(&conn, gate_run, for_run, pr, head)?,
+        None => not_accepted("there is no conductor database"),
+    };
+    println!("{}", acceptance_json(&lookup)?);
+    Ok(0)
+}
+
+fn not_accepted(reason: &str) -> AcceptanceLookup {
+    AcceptanceLookup::NotAccepted {
+        reason: reason.to_string(),
+        approved: false,
+    }
+}
+
+fn find_acceptance(
+    conn: &Connection,
+    gate_run: Option<&str>,
+    for_run: Option<&str>,
+    pr: Option<u64>,
+    head: Option<&str>,
+) -> Result<AcceptanceLookup> {
+    if let Some(run_id) = gate_run {
+        return Ok(review_acceptance::acceptance_in_run(conn, run_id)?);
+    }
+    let (Some(run_id), Some(pr), Some(head)) = (for_run, pr, head) else {
+        bail!("pass --gate-run, or --for-run with --pr and --head");
+    };
+    let Some(run) = conductor_core::workflow::get_workflow_run(conn, run_id)? else {
+        return Ok(not_accepted("the run that asks is not in the database"));
+    };
+    let Some(repo_id) = run.repo_id.as_deref() else {
+        return Ok(not_accepted("the run that asks has no registered repo"));
+    };
+    Ok(review_acceptance::acceptance_for_pr(
+        conn, repo_id, pr, head,
+    )?)
+}
+
+/// One line of JSON: `accepted`, `reason` and, for an acceptance, its fields.
+fn acceptance_json(lookup: &AcceptanceLookup) -> Result<String> {
+    let value = match lookup {
+        AcceptanceLookup::Accepted(acceptance) => {
+            let mut value = serde_json::to_value(acceptance)?;
+            value["accepted"] = true.into();
+            value["reason"] = "".into();
+            value
+        }
+        AcceptanceLookup::NotAccepted { reason, .. } => {
+            serde_json::json!({ "accepted": false, "reason": reason })
+        }
+    };
+    Ok(value.to_string())
 }
 
 pub fn handle_drift(

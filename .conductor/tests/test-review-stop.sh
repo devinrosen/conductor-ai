@@ -37,7 +37,17 @@ tr_item() {
 }
 arr() { jq -cs '.'; }
 
+# submitted HEAD INCOMPLETE [ID] — the submit-review entry that follows a new review's aggregator.
+submitted() {
+  jq -cn --arg h "$1" --argjson inc "$2" --argjson id "${3:-55}" '{step: "submit-review", iteration: 0, context: "",
+    markers: [], structured_output: ({review_id: $id, reviewed_sha: $h, incomplete: $inc} | tojson)}'
+}
+HEAD_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+OLD_SHA=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
 assert_all_fields() {
+  assert_jq '[.review_stop_pr, .review_stop_head, .review_stop_review_id, .review_stop_incomplete] | all(type == "string")'
+  assert_jq '.review_stop_findings | type == "array"'
   assert_jq 'has("markers") and has("context") and has("review_stop_reason") and has("review_rounds") and has("review_stop_prompt")'
   assert_jq '[.review_blocking, .review_repeated, .review_max_rounds] | all(type == "string")'
 }
@@ -60,7 +70,8 @@ assert_jq '.context == "Stopping at the review gate (repeat): round 2 of 3, 1 bl
 assert_jq '.review_stop_prompt | contains("**Performance** `src/a.rs:12`")'
 assert_jq '.review_stop_prompt | contains("pushed back on in round 1: only ASCII reaches this path")'
 assert_jq '.review_stop_prompt | contains("raised in rounds 1, 2")'
-assert_jq '.review_stop_prompt | contains("**Approve** to accept the PR as it stands")'
+# No submit-review entry: nothing can be accepted, and the prompt says so (#3853).
+assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating: the PR will not merge on it")'
 assert_jq '.review_stop_prompt | contains("**Reject** to run another round")'
 
 case_begin "addressed and then raised again narrowed (a line within 10) stops"
@@ -215,5 +226,94 @@ assert_exit 0
 assert_no_markers
 assert_all_fields
 assert_counts "" "" ""
+
+# --- what the gate shows, for an acceptance (#3853) ---
+
+# two_findings_repeat — a repeat of one finding, with another one open, on a new review.
+two_findings_repeat() { # HEAD INCOMPLETE
+  { agg_entry "[$(bf Performance src/a.rs 10 'allocates')]"
+    submitted "$OLD_SHA" false 11
+    triage_entry "[$(tr_item Performance src/a.rs 10 pushback 'fine')]"
+    agg_entry "[$(bf Performance src/a.rs 12 'still allocates'), $(bf Security src/b.rs 3 'unchecked path')]"
+    submitted "$1" "$2" 6325627099; } | arr
+}
+
+case_begin "a stop records the PR, the commit, the review and every blocking finding"
+run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" false)" PR_NUMBER=7
+assert_marker stop_for_review
+assert_all_fields
+assert_jq '.review_stop_reason == "repeat"'
+assert_jq ".review_stop_pr == \"7\" and .review_stop_head == \"$HEAD_SHA\""
+assert_jq '.review_stop_review_id == "6325627099" and .review_stop_incomplete == "false"'
+assert_jq '.review_stop_findings == [
+  {reviewer: "Performance", file: "src/a.rs", line: 12, severity: "warning", message: "still allocates"},
+  {reviewer: "Security", file: "src/b.rs", line: 3, severity: "warning", message: "unchecked path"}]'
+
+case_begin "on a repeat the prompt also lists the other open blocking findings"
+assert_jq '.review_stop_prompt | contains("**Other open blocking findings:**")'
+assert_jq '.review_stop_prompt | contains("**Security** `src/b.rs:3` (warning): unchecked path")'
+assert_jq '[.review_stop_prompt | match("src/a.rs:12"; "g")] | length == 1'
+
+case_begin "the prompt names the commit and says what each answer leads to"
+assert_jq '.review_stop_prompt | contains("**Approve** to accept these findings at commit `aaaaaaa`")'
+assert_jq '.review_stop_prompt | contains("goes on to `verify-and-merge`") and contains("outside the queue, run `verify-and-merge`")'
+assert_jq '.review_stop_prompt | contains("New commits need a review") and contains("still needs its sign-off")'
+assert_jq '.review_stop_prompt | contains("**Reject** to run another round") and contains("**Cancel** the run")'
+
+case_begin "a long message is recorded whole, though the prompt cuts it"
+LONG=$(printf 'x%.0s' $(seq 1 400))
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry "[$(bf Security src/a.rs 1 "$LONG")]"; submitted "$HEAD_SHA" false; } | arr)" \
+  PR_NUMBER=7 MAX_REVIEW_ROUNDS=1
+assert_marker stop_for_review
+assert_jq '.review_stop_findings[0].message | length == 400'
+assert_jq '.review_stop_prompt | contains("**Open blocking findings**") and (contains("Other open") | not)'
+
+case_begin "a reused review gives its own ID and commit, not an earlier submit-review's"
+REUSED=$(agg_entry "[$(bf Security src/a.rs 1 'a')]" \
+  | jq -c --arg h "$HEAD_SHA" '.structured_output |= (fromjson + {review_id: 77, reviewed_sha: $h, incomplete: false} | tojson)')
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry '[]'; submitted "$OLD_SHA" false 11; printf '%s\n' "$REUSED"; } | arr)" \
+  PR_NUMBER=7 MAX_REVIEW_ROUNDS=1
+assert_marker stop_for_review
+assert_jq ".review_stop_head == \"$HEAD_SHA\" and .review_stop_review_id == \"77\" and .review_stop_incomplete == \"false\""
+
+case_begin "a submit-review entry from before the latest review is not used"
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry '[]'; submitted "$OLD_SHA" false 11; agg_entry "[$(bf Security src/a.rs 1 'a')]"; } | arr)" \
+  PR_NUMBER=7 MAX_REVIEW_ROUNDS=1
+assert_marker stop_for_review
+assert_jq '.review_stop_head == "" and .review_stop_review_id == "" and .review_stop_incomplete == ""'
+
+case_begin "an incomplete review, an unknown commit or an unknown PR: approving only stops iterating"
+run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" true)" PR_NUMBER=7
+assert_marker stop_for_review
+assert_jq '.review_stop_incomplete == "true"'
+assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("the review is incomplete") and contains("In the queue the item then fails.")'
+run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "" false)" PR_NUMBER=7
+assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("reviewed commit is not known")'
+for pr in "" '{{pr_number}}'; do
+  run_script review-stop.sh "PRIOR_CONTEXTS=$(two_findings_repeat "$HEAD_SHA" false)" "PR_NUMBER=$pr"
+  assert_jq '.review_stop_pr == ""'
+  assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating") and contains("PR number is not known")'
+done
+
+case_begin "a Security finding only a bot answered is shown and recorded, as the review posts it"
+ANSWERED=$(agg_entry "[$(bf Performance src/a.rs 1 'a')]" | jq -c '
+  def sec($line; $person): {reviewer: "Security", file: "src/b.rs", line: $line, severity: "warning",
+    message: "by \(if $person then "a person" else "a bot" end)", answered_by: "x", reply: "r", answered_by_person: $person};
+  .structured_output |= (fromjson + {answered_findings: [sec(3; false), sec(40; true),
+    {reviewer: "Architecture", file: "src/c.rs", line: 1, severity: "warning", message: "m"}]} | tojson)')
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { printf '%s\n' "$ANSWERED"; submitted "$HEAD_SHA" false; } | arr)" \
+  PR_NUMBER=7 MAX_REVIEW_ROUNDS=1
+assert_marker stop_for_review
+assert_counts 2 0 1
+assert_jq '.review_stop_findings == [
+  {reviewer: "Performance", file: "src/a.rs", line: 1, severity: "warning", message: "a"},
+  {reviewer: "Security", file: "src/b.rs", line: 3, severity: "warning", message: "by a bot"}]'
+assert_jq '.review_stop_prompt | contains("by a bot") and (contains("by a person") | not)'
+
+case_begin "no stop: the acceptance fields are empty"
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry "[$(bf Security src/a.rs 1 'a')]"; submitted "$HEAD_SHA" false; } | arr)" PR_NUMBER=7
+assert_no_markers
+assert_jq '[.review_stop_pr, .review_stop_head, .review_stop_review_id, .review_stop_incomplete] | all(. == "")'
+assert_jq '.review_stop_findings == []'
 
 finish

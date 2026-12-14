@@ -756,7 +756,7 @@ The Rust tests replay the old scripts' recorded outputs byte for byte, including
 for the same output: a multi-paragraph Summary loses its blank lines in the squash commit.
 
 **How scripts call `conductor pipeline`.** Script calls to the `verify-config`, `verify-plan`,
-`review-state`, `hook-context`, `commit-message` and `pr-body` subcommands go through
+`review-state`, `hook-context`, `commit-message`, `pr-body` and `review-acceptance` subcommands go through
 `pipeline_conductor` in `lib-pipeline-conductor.sh`. It runs `VERIFY_CONFIG_CONDUCTOR`
 (word-split) when that is set, else the installed `conductor`, and never the `conductor` key of
 `verify.toml`, which a PR can edit. `pipeline_conductor_unavailable` tells a caller that the
@@ -799,12 +799,23 @@ Besides its markers and context, the step outputs `review_stop_reason`, `review_
 `review_rounds`, `review_blocking` (blocking findings in the latest review), `review_repeated`
 (how many of them are repeats) and `review_max_rounds` (the cap in effect). All are strings. The
 last three are set whenever a review was read, stop or no stop (`"0"` for no findings), and are
-`""` when none was (#3833).
+`""` when none was (#3833). On a stop it also records what the gate is about, for the acceptance
+below: `review_stop_pr`, `review_stop_head` (the reviewed commit), `review_stop_review_id`,
+`review_stop_incomplete` and `review_stop_findings` (an array of every open blocking finding,
+all of which the prompt lists).
 The gate prompt lists each repeated finding with the triage outcome and reason that came before
-it and the rounds it appeared in, and at the cap every open blocking finding. The gate has
+it and the rounds it appeared in, then the other open blocking findings; at the cap it lists every
+open blocking finding. It also says what approving leads to. The gate has
 `on_reject = continue` (#3724), so its three answers are: **approve** (with or without a note)
-accepts the PR as it stands: triage is skipped, nothing is pushed and the loop ends, as the
-pushback gate does, and a note is not sent to the developer. **Reject** runs another round: a
+accepts the listed findings at the reviewed commit (#3853): triage is skipped, nothing is pushed
+and the loop ends, and a note is not sent to the developer. `record-review-acceptance`
+(`record-review-acceptance.sh`) posts who accepted which findings, with the note, on the PR; a
+failed post fails the run, and a resume tries again. The queue and verify-and-merge then take the
+acceptance for the missing All Clear, until a commit other than a plain merge of the base lands
+([Accepted findings](../docs/workflow/verify-and-merge.md#accepted-findings)). The proof is the
+gate's row in conductor's database, read by `conductor pipeline review-acceptance`, not the
+comment. Where nothing can be accepted (an Incomplete review, or no reviewed commit), approving only
+ends the loop, and the prompt says so. The pushback gate (`human_review`) records no acceptance. **Reject** runs another round: a
 `stop-gate-rejected` step records the rejection where `needs-triage` can read it, and triage
 runs, with the rejection's feedback, if any, exported as `review_gate_feedback` and treated as
 authoritative for the findings it names: a finding it dismisses becomes pushback citing it, and

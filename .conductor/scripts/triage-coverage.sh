@@ -11,7 +11,8 @@
 #   PRIOR_CONTEXTS  the engine's prior_contexts JSON array
 #
 # The round is the latest review-aggregator entry; the triage is the latest triage-reviews
-# entry after it. A blocking finding of that aggregator is covered when the triage has an
+# entry after it. A blocking finding of that aggregator (posted_blocking, lib-findings.sh: what
+# the posted review carries) is covered when the triage has an
 # entry with source "finding" (or no source; change requests never count) that has
 #   - the same file (compared exactly after trimming whitespace),
 #   - a reviewer that is the finding's reviewer or one of its also_raised_by,
@@ -63,7 +64,7 @@ if ! RESULT=$(jq -c "${FINDINGS_JQ_DEFS}"'
       elif ((($triage.o.halt_reason // "") | tostring | trim) != "") then
         {skip: "Triage halted (\($triage.o.halt_reason | tostring | trim))"}
       else
-        [ ($agg.o.blocking_findings // [])[]? | objects
+        [ $agg.o | posted_blocking | objects
           | . + {file: ((.file // "") | trim), line: lineno, names: names} ] as $blocking
         | if ($blocking | length) == 0 then {skip: "The latest review has no blocking findings"} else
           [ ($triage.o.triaged // [])[]? | objects
