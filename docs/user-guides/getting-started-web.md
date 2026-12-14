@@ -44,6 +44,24 @@ By default, active runs on merged and abandoned worktrees are hidden, also from 
 
 When a filter is applied, the response has an `X-Conductor-Filters` header that names it: `top_level_only`, `ticket`, or `top_level_only, ticket`. An older server ignores both parameters and sends no header, so a client that asked for a filter and gets no header has an unfiltered list.
 
+### An agent step's timeline
+
+`GET /api/agent/runs/{id}/timeline` shows where an agent step's time goes, with the same numbers as the MCP server. The ID is the step's `child_run_id`. For a step that calls another workflow, `child_run_id` is a workflow run, so this route answers 404.
+
+- **Times:** `total_ms` is the sum of `commands_ms`, `model_ms` and `idle_ms`. A command is any tool call. Commands can overlap, and overlapping time counts once. Idle time is the time between two sessions, or spent waiting for a person. While the run is active, the times go up to the moment of the answer.
+- **`sections`:** one for each text update of the agent, with its `heading`, when it started, how long it took and how much of that went to commands.
+- **`latest_update` and `current`:** the agent's latest text update, and the command running now. `current` is `null` when no command runs.
+
+The answer never has command output or a list of commands. `log` says whether there is a timeline:
+
+| `log` | Meaning |
+|---|---|
+| `found` | The log exists. If `started_at` is `null` and `sections` is empty, the agent hasn't written anything yet. |
+| `starting` | The run started less than a minute ago and has no log yet. Ask again. |
+| `missing` | There is no log, so there is no timeline. Asking again won't help. |
+
+A client can ask every few seconds while `status` is `running`, because a repeated request reads only the end of the log. Stop when the run has ended.
+
 ### The milestone queue
 
 `GET /api/queue` returns the [milestone queue](../queue.md): `runner` and `items`, with the fields of `conductor queue status --json`. It changes nothing and takes no parameters. An empty queue and a stopped runner are normal answers (200).

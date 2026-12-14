@@ -241,6 +241,39 @@
         ],
         "type": "object"
       },
+      "AgentRunCurrentCommand": {
+        "description": "The running command that started first.",
+        "properties": {
+          "label": {
+            "description": "The tool and a short description of the call, with secrets redacted and cut to 160\ncharacters. Never the command's output.",
+            "type": "string"
+          },
+          "others": {
+            "description": "How many other commands are running at the same time.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "`null` when the log has no time for it, as for `running_ms`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "label",
+          "others"
+        ],
+        "type": "object"
+      },
       "AgentRunStatus": {
         "description": "Lifecycle status of a conductor agent run.\n\nDefined natively in conductor-core (not re-exported from runkon-runtimes)\nso that workflow-engine states like `WaitingForFeedback` — which no\nruntime in `runkon-runtimes` ever emits — stay out of the portable crate.\nConvert to the runtime-layer [`runkon_runtimes::RunStatus`] at the\nboundary; `WaitingForFeedback` and `Idle` collapse to `RunStatus::Running` since\nthe runtime sees a paused-for-feedback run as \"logically still active,\nnot yet terminal\".",
         "enum": [
@@ -252,6 +285,141 @@
           "cancelled"
         ],
         "type": "string"
+      },
+      "AgentRunTimeline": {
+        "description": "Where an agent run's time goes. \"Command\" means any tool call. `total_ms` is the sum of\n`commands_ms`, `model_ms` and `idle_ms`. While the run is active, times go up to the moment\nof the answer.",
+        "properties": {
+          "commands_ms": {
+            "description": "Time during which at least one command ran. Commands can overlap, and overlapping time\ncounts once, so this is not the sum of their durations.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "commands_pct": {
+            "description": "Share of the working time (total without idle time) spent in commands, 0 to 100. `null`\nwhen there is no working time.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "current": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AgentRunCurrentCommand",
+                "description": "The command running now. `null` while no command runs, and after the run has ended."
+              }
+            ]
+          },
+          "idle_ms": {
+            "description": "Time between two sessions of the run, or spent waiting for a person.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "latest_update": {
+            "description": "The agent's latest text update: its first line, redacted and cut like a section's\n`heading`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_update_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "log": {
+            "$ref": "#/components/schemas/TimelineLogState",
+            "description": "Read this first: unless it is `found`, the times are 0 and the rest is empty."
+          },
+          "model_ms": {
+            "description": "Time the model worked: the total without commands and idle time.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "sections": {
+            "description": "The parts of the timeline in order, one for each text update of the agent.",
+            "items": {
+              "$ref": "#/components/schemas/AgentRunTimelineSection"
+            },
+            "type": "array"
+          },
+          "started_at": {
+            "description": "First time in the log. `null` when the agent hasn't written anything yet, or when the\nlog has no times.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentRunStatus"
+          },
+          "total_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "run_id",
+          "status",
+          "log",
+          "total_ms",
+          "commands_ms",
+          "model_ms",
+          "idle_ms",
+          "sections"
+        ],
+        "type": "object"
+      },
+      "AgentRunTimelineSection": {
+        "description": "One text update of the agent and the work that followed it.",
+        "properties": {
+          "commands_ms": {
+            "description": "Time during which at least one of the section's commands ran. A command can run on into\nthe next section, so this can be more than `duration_ms`.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "duration_ms": {
+            "description": "Time until the next section, or until the end of the timeline.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "heading": {
+            "description": "First line of the text, with secrets redacted and cut to 160 characters. `null` for work\ndone before the agent's first text.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset_ms": {
+            "description": "Time from the start of the timeline to the start of this section.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "`null` when the log has no time for it, as for `offset_ms` and `duration_ms`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "commands_ms"
+        ],
+        "type": "object"
       },
       "BlockedOn": {
         "description": "Describes what a workflow run is currently blocked on when in `Waiting` status.\n\n`gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus\n`step_name` with status `waiting`.",
@@ -1607,6 +1775,15 @@
         ],
         "type": "object"
       },
+      "TimelineLogState": {
+        "description": "Whether the agent run has a log to make a timeline from.",
+        "enum": [
+          "found",
+          "starting",
+          "missing"
+        ],
+        "type": "string"
+      },
       "UsageLimitState": {
         "description": "A usage-limit failure waiting for its window to reset.",
         "properties": {
@@ -2481,6 +2658,69 @@
           }
         },
         "summary": "List the questions an agent run has asked, with their answers.",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/api/agent/runs/{id}/timeline": {
+      "get": {
+        "description": "Gives the time spent in commands and in the model, the agent's text updates and, for a\nrunning run, the command running now. The numbers are those of the MCP server. No command\noutput is sent. The ID is the `child_run_id` of an agent step. A client can ask every few\nseconds while the run is active: a repeated request reads only the end of the log.",
+        "operationId": "get_agent_run_timeline",
+        "parameters": [
+          {
+            "description": "Agent run ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentRunTimeline"
+                }
+              }
+            },
+            "description": "The run's timeline. `log` tells a run whose log is missing from one that has just started"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The run's log file is outside conductor's log directory"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent run not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "Show where an agent run's time goes.",
         "tags": [
           "agents"
         ]

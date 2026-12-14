@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,8 @@ const PROGRESS_MARKER: &str = "[PROGRESS]";
 const FLOW_OUTPUT_MARKER: &str = "<<<FLOW_OUTPUT>>>";
 /// Heading for a text block that is only the step's output.
 const FINAL_OUTPUT_HEADING: &str = "Final output";
+/// Most logs a [`TimelineCache`] keeps a scanner for.
+const MAX_CACHED_TIMELINES: usize = 16;
 
 /// An agent step's time, split into the agent's own text updates and its commands.
 /// "Command" means any tool call.
@@ -157,9 +160,10 @@ impl From<&AgentRun> for TimelineRunFacts {
 
 /// Build the timeline of `run` as of `now`. A missing log gives `log_found: false`.
 ///
-/// Every call reads and parses the whole log, including on the running-step path, which
+/// Every call reads and parses the whole log, including on MCP's running-step path, which
 /// is polled. This is deliberate, with no cache: 95% of logs are under 0.5 MB, and the
-/// largest measured (23 MB) parses in about 30 ms.
+/// largest measured (23 MB) parses in about 30 ms. A long-lived process that polls every
+/// few seconds uses a [`TimelineCache`] instead.
 pub fn load_timeline(run: &AgentRun, now: DateTime<Utc>) -> Result<StepTimeline> {
     load_timeline_at(&run.log_path()?, &TimelineRunFacts::from(run), now)
 }
@@ -173,6 +177,91 @@ pub(crate) fn load_timeline_at(
     let mut scanner = TimelineScanner::default();
     scanner.read_new(path)?;
     Ok(scanner.finish(facts, now))
+}
+
+/// Timelines for a process that asks for the same running runs again and again. It keeps
+/// the scanners of the most recently used logs, so a repeated [`load`](Self::load) reads
+/// only the end of the log.
+#[derive(Debug, Default)]
+pub struct TimelineCache {
+    scanners: Mutex<CachedScanners>,
+}
+
+#[derive(Debug, Default)]
+struct CachedScanners {
+    /// Keyed by log path, so a run whose `log_file` changes gets a new scanner.
+    by_log: HashMap<PathBuf, CachedScanner>,
+    /// Counts lookups, to order the entries by their last use.
+    uses: u64,
+}
+
+#[derive(Debug)]
+struct CachedScanner {
+    last_used: u64,
+    scanner: Arc<Mutex<TimelineScanner>>,
+}
+
+impl TimelineCache {
+    /// The same timeline as [`load_timeline`]. A log is read under its own lock, so a slow
+    /// read holds up only requests for the same log.
+    pub fn load(&self, run: &AgentRun, now: DateTime<Utc>) -> Result<StepTimeline> {
+        let path = run.log_path()?;
+        let scanner = self.scanner(&path);
+        let timeline = {
+            let mut scanner = scanner.lock().unwrap_or_else(|poisoned| {
+                // A panic may have left it half updated: read the log again from the start.
+                scanner.clear_poison();
+                let mut guard = poisoned.into_inner();
+                *guard = TimelineScanner::default();
+                guard
+            });
+            scanner.read_new(&path)?;
+            scanner.finish(&TimelineRunFacts::from(run), now)
+        };
+        // The log of an ended run no longer grows, and a missing one has nothing to keep.
+        if !run.is_active() || !timeline.log_found {
+            self.with_scanners(|cached| cached.by_log.remove(&path));
+        }
+        Ok(timeline)
+    }
+
+    /// The scanner for the log at `path`. A new one evicts the least recently used.
+    fn scanner(&self, path: &Path) -> Arc<Mutex<TimelineScanner>> {
+        self.with_scanners(|cached| {
+            cached.uses += 1;
+            let last_used = cached.uses;
+            if let Some(entry) = cached.by_log.get_mut(path) {
+                entry.last_used = last_used;
+                return entry.scanner.clone();
+            }
+            if cached.by_log.len() >= MAX_CACHED_TIMELINES {
+                let oldest = cached
+                    .by_log
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(path, _)| path.clone());
+                if let Some(oldest) = oldest {
+                    cached.by_log.remove(&oldest);
+                }
+            }
+            let scanner = Arc::<Mutex<TimelineScanner>>::default();
+            cached.by_log.insert(
+                path.to_path_buf(),
+                CachedScanner {
+                    last_used,
+                    scanner: scanner.clone(),
+                },
+            );
+            scanner
+        })
+    }
+
+    fn with_scanners<T>(&self, f: impl FnOnce(&mut CachedScanners) -> T) -> T {
+        f(&mut self
+            .scanners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 type Time = DateTime<Utc>;
@@ -1172,5 +1261,127 @@ mod tests {
         assert_eq!(clean("api_key=abc123"), "api_key=[REDACTED]");
         let long = clean(&"é".repeat(400));
         assert_eq!(long.chars().count(), MAX_LABEL_CHARS + 1);
+    }
+
+    /// An agent run with the given status and its own log file holding `log`.
+    fn logged_run(status: &str, log: &str) -> AgentRun {
+        let id = ulid::Ulid::new().to_string();
+        std::fs::create_dir_all(crate::config::agent_log_dir()).unwrap();
+        std::fs::write(crate::config::agent_log_path(&id).unwrap(), log).unwrap();
+        serde_json::from_value(json!({
+            "id": id, "prompt": "p", "status": status,
+            "started_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    fn append(run: &AgentRun, lines: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(run.log_path().unwrap())
+            .unwrap()
+            .write_all(lines.as_bytes())
+            .unwrap();
+    }
+
+    fn cached_logs(cache: &TimelineCache) -> Vec<PathBuf> {
+        cache.with_scanners(|cached| cached.by_log.keys().cloned().collect())
+    }
+
+    #[test]
+    fn cached_timeline_equals_an_uncached_one() {
+        let cache = TimelineCache::default();
+        let first = [init(Some(0)), text(1, "Working"), call(2, "a"), call(3, "b")].concat();
+        let mut run = logged_run("running", &first);
+        let load = |run: &AgentRun, now: i64| {
+            let cached = cache.load(run, t(now)).unwrap();
+            assert_eq!(cached, load_timeline(run, t(now)).unwrap());
+            cached
+        };
+        assert_eq!(load(&run, 5).commands_ms, 3_000);
+
+        append(&run, &[done(8, "a"), done(9, "b"), text(10, "Next")].concat());
+        let tl = load(&run, 20);
+        assert_eq!((tl.sections.len(), tl.commands_ms), (2, 7_000));
+
+        append(&run, &session_result(30));
+        run.status = AgentRunStatus::Completed;
+        run.ended_at = Some(format_time(t(31)));
+        assert_eq!(load(&run, 500).total_ms, 30_000);
+        // Nothing is cached any more, and the answer is the same.
+        assert_eq!(load(&run, 500).total_ms, 30_000);
+    }
+
+    #[test]
+    fn repeated_load_does_not_read_the_old_part_of_the_log() {
+        let cache = TimelineCache::default();
+        let old = text(1, "Old");
+        let run = logged_run("running", &[old.clone(), text(2, "Middle")].concat());
+        cache.load(&run, t(3)).unwrap();
+
+        // Whoever reads the first line again no longer finds its section.
+        let path = run.log_path().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[..old.len() - 1].fill(b'x');
+        std::fs::write(&path, bytes).unwrap();
+        append(&run, &text(4, "New"));
+
+        let headings = |tl: StepTimeline| -> Vec<String> {
+            tl.sections.into_iter().filter_map(|s| s.heading).collect()
+        };
+        assert_eq!(
+            headings(cache.load(&run, t(5)).unwrap()),
+            ["Old", "Middle", "New"]
+        );
+        assert_eq!(
+            headings(load_timeline(&run, t(5)).unwrap()),
+            ["Middle", "New"]
+        );
+    }
+
+    #[test]
+    fn cache_drops_ended_and_missing_logs_and_stays_bounded() {
+        let cache = TimelineCache::default();
+        let mut first = logged_run("running", &text(1, "One"));
+        cache.load(&first, t(2)).unwrap();
+        assert_eq!(cached_logs(&cache).len(), 1);
+        first.status = AgentRunStatus::Failed;
+        cache.load(&first, t(2)).unwrap();
+        assert!(cached_logs(&cache).is_empty());
+
+        let missing = logged_run("running", "");
+        std::fs::remove_file(missing.log_path().unwrap()).unwrap();
+        assert!(!cache.load(&missing, t(2)).unwrap().log_found);
+        assert!(cached_logs(&cache).is_empty());
+
+        let runs: Vec<AgentRun> = (0..=MAX_CACHED_TIMELINES)
+            .map(|_| logged_run("running", &text(1, "One")))
+            .collect();
+        for run in &runs {
+            cache.load(run, t(2)).unwrap();
+            // The first run stays in use, so the second is the oldest.
+            cache.load(&runs[0], t(2)).unwrap();
+        }
+        let logs = cached_logs(&cache);
+        assert_eq!(logs.len(), MAX_CACHED_TIMELINES);
+        assert!(logs.contains(&runs[0].log_path().unwrap()));
+        assert!(!logs.contains(&runs[1].log_path().unwrap()));
+    }
+
+    #[test]
+    fn panic_while_reading_does_not_disable_the_timeline() {
+        let cache = TimelineCache::default();
+        let run = logged_run("running", &text(1, "One"));
+        let expected = cache.load(&run, t(2)).unwrap();
+        let scanner = cache.scanner(&run.log_path().unwrap());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut scanner = scanner.lock().unwrap();
+            scanner.sections.clear();
+            panic!("while reading");
+        }));
+        assert!(panicked.is_err() && scanner.is_poisoned());
+        assert_eq!(cache.load(&run, t(2)).unwrap(), expected);
+        assert!(!scanner.is_poisoned());
     }
 }
