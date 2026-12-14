@@ -30,9 +30,13 @@
 # blocking findings.
 #
 # Emits the stop_for_review marker on either stop, plus review_stop_reason (repeat, cap,
-# repeat+cap or ""), review_rounds (the round count, a string) and review_stop_prompt (the
-# gate prompt, markdown; "" without a stop). Every field is always emitted, since exported
-# variables persist across loop iterations. Never fails: bad input means no stop.
+# repeat+cap or ""), review_rounds (the round count, a string), review_stop_prompt (the
+# gate prompt, markdown; "" without a stop) and the latest review's numbers (#3833), also
+# strings: review_blocking (its blocking findings), review_repeated (how many of them repeat)
+# and review_max_rounds (the cap in effect). Those three are set whenever a review was read,
+# "0" for no findings, and all "" when none was: no aggregator entry yet, or unreadable
+# contexts. Every field is always emitted, since exported variables persist across loop
+# iterations. Never fails: bad input means no stop.
 # The matching helpers (trim, near, names, ...) live in lib-findings.sh, shared with
 # triage-coverage.sh (#3737).
 set -uo pipefail
@@ -45,9 +49,11 @@ source "$(lib_path lib-findings.sh)"
 
 DEFAULT_MAX_REVIEW_ROUNDS=3
 
-emit() { # MARKER_JSON CONTEXT REASON ROUNDS PROMPT
+emit() { # MARKER_JSON CONTEXT REASON ROUNDS PROMPT [BLOCKING REPEATED MAX_ROUNDS]
   jq -cn --argjson markers "$1" --arg context "$2" --arg reason "$3" --arg rounds "$4" --arg prompt "$5" \
+    --arg blocking "${6:-}" --arg repeated "${7:-}" --arg max_rounds "${8:-}" \
     '{markers: $markers, context: $context, review_stop_reason: $reason, review_rounds: $rounds,
+      review_blocking: $blocking, review_repeated: $repeated, review_max_rounds: $max_rounds,
       review_stop_prompt: $prompt}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
@@ -158,9 +164,9 @@ fi
 case "${REASON}" in
   "")
     emit '[]' "Review round ${ROUNDS} of ${MAX}, ${BLOCKING} blocking findings, none repeated; no stop.${MAX_NOTE}" \
-      "" "${ROUNDS}" "" ;;
+      "" "${ROUNDS}" "" "${BLOCKING}" "${REPEATED}" "${MAX}" ;;
   *)
     emit '["stop_for_review"]' \
       "Stopping at the review gate (${REASON}): round ${ROUNDS} of ${MAX}, ${BLOCKING} blocking findings, ${REPEATED} repeated.${MAX_NOTE}" \
-      "${REASON}" "${ROUNDS}" "${PROMPT}" ;;
+      "${REASON}" "${ROUNDS}" "${PROMPT}" "${BLOCKING}" "${REPEATED}" "${MAX}" ;;
 esac
