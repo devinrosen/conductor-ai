@@ -71,6 +71,11 @@ use crate::worktree::{Worktree, WorktreeCreateOptions, WorktreeManager, Worktree
 
 /// The fewest seconds without a heartbeat after which a runner counts as dead.
 const MIN_STALE_SECS: u64 = 60;
+/// How long, in time the machine is awake, the heartbeat of a runner whose process is alive
+/// must stay old before a waiter (a held run, `queue wait`) gives up on it. One old heartbeat
+/// proves nothing: every heartbeat is old right after the machine wakes from sleep (see #3504
+/// and #3551 for the same trap with leases).
+pub(crate) const SILENT_RUNNER_GRACE: Duration = Duration::from_secs(60);
 /// How often the runner re-evaluates which `pending` items became `ready` (each evaluation
 /// asks GitHub), unless a run just ended.
 pub const READINESS_EVERY: Duration = Duration::from_secs(60);
@@ -625,17 +630,7 @@ fn check_queue_empty(
     state: &mut RunnerState,
 ) -> Result<()> {
     let items = list_items(conn)?;
-    let busy = items.iter().any(|i| {
-        matches!(
-            i.state,
-            QueueState::Pending
-                | QueueState::Ready
-                | QueueState::Running
-                | QueueState::Gated
-                | QueueState::Approved
-                | QueueState::Merging
-        )
-    });
+    let busy = items.iter().any(|i| i.state.is_left_to_run());
     let was_busy = state.was_busy.replace(busy);
     if busy || was_busy != Some(true) || items.is_empty() {
         return Ok(());

@@ -143,7 +143,9 @@ pub use manager::wait::{
     wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
     WaitProgress, WaitStepSummary, WaitSummary,
 };
-pub(crate) use manager::wait::{waiting_gates_in_tree, RUN_TREE_CTE};
+pub(crate) use manager::wait::{
+    waiting_gates_in_tree, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
+};
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{
     flow_output_excerpt, is_output_parse_error, script_stderr_block, script_stderr_excerpt,

@@ -26,12 +26,51 @@ parking and retry (#3497) for what fails.
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise).
+- `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
+  [Waiting for the queue](#waiting-for-the-queue)).
 - `conductor queue approve <ticket>` signs off on an item parked because its PR's review was
   posted as a COMMENT (see [Merging](#merging)). `queue status` shows such an item as `sign-off`.
 - `conductor queue retry <ticket> [--from-step <step>]` re-queues a parked item (see
   [Parking and retry](#parking-and-retry)).
-- MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_approve` and
-  `conductor_queue_retry`.
+- MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
+  `conductor_queue_approve` and `conductor_queue_retry`.
+
+## Waiting for the queue
+
+`conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
+happens that a person or session should know about. It only reads the database: no `gh` calls,
+and no changes to the items.
+
+| Exit | `outcome` | Returned when |
+|---|---|---|
+| 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person |
+| 2 | `timeout` | `--timeout` seconds passed |
+| 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count |
+| 5 | `parked` | an item is parked. A `dependency` park doesn't count: it follows its root |
+| 6 | `runner_gone` | items are left to run, but no runner is running |
+
+Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Any other code is an error,
+such as an unknown repo.
+
+- **Order.** When several apply, a gate goes first, then a parked item, then nothing to run, then
+  the runner, then the timeout. `items` lists every gated and parked item either way, each with
+  its own `cause`.
+- **`--json`** prints `outcome`, `waited_secs`, `repos`, `remaining` (how many items are left to
+  run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
+  `parked`, `dependency` or `left_to_run`), `state`, `parked_reason`, `parked_from`, `sign_off`,
+  `waiting_gate` and `run_id`, the run to look at or answer.
+- **`--repo`** counts only that repo's items, for every condition, and can be given more than
+  once. The runner is machine-wide, so it is reported as gone only when one of those repos has
+  items left. An item parked behind another repo's item isn't left to run: the wait returns 0 and
+  lists it with cause `dependency`. `--repo` only filters who is told: it doesn't stop a session
+  from answering another repo's gate.
+- **An item left parked makes the next wait return at once**, and so does an unanswered gate.
+  Retry, approve or remove the item, or answer the gate, before waiting again.
+- **A runner whose process is alive but whose heartbeat is old** is reported after another minute
+  of awake time, because every heartbeat looks old right after the machine wakes from sleep.
+
+The MCP tool `conductor_queue_wait` (`repo`, `timeout_secs`) returns the same JSON. Its timeout
+default and caps are those of `conductor_wait_run`; a `note` says when a cap applied.
 
 ## Config
 
