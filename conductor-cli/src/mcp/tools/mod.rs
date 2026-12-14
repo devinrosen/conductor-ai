@@ -441,6 +441,9 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_get_run",
             "Get the status and step details of a workflow run. \
+             A running agent step also shows the command it is running and for how long, its \
+             latest text update, the elapsed time with the share spent in commands, and, when the \
+             agent echoes `[PROGRESS]` lines, a provisional count. \
              For richer detail including the conversation log tail (last 20 messages from \
              the Claude Code session), read the `conductor://run/{run_id}` resource — \
              this context is not available from this tool. \
@@ -932,7 +935,9 @@ fn all_tools() -> Vec<Tool> {
              step error. mode=tail returns the last N log messages (lines, default 20, max \
              200); mode=full returns the whole log, which can be hundreds of KB; mode=prompt returns the \
              prompt the agent was given, as stored on its run, with its length in characters and \
-             any run-time prompt warnings (agent steps only). Use this to \
+             any run-time prompt warnings (agent steps only); mode=timeline shows where a running \
+             or finished step's time went: the agent's text updates with the commands between them \
+             and their durations, and the share of time spent in commands (agent steps only). Use this to \
              diagnose step failures. The step must have an associated agent run (gate steps \
              and skipped steps do not have logs). For a script step the log is the script's \
              stderr and any stdout outside FLOW_OUTPUT (the last ~64 KiB of the latest attempt); \
@@ -943,7 +948,7 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "mode",
                     "string",
-                    "One of 'result' (default; the final result message), 'tail' (last N messages), 'full' (whole log) or 'prompt' (the stored prompt)",
+                    "One of 'result' (default; the final result message), 'tail' (last N messages), 'full' (whole log), 'prompt' (the stored prompt) or 'timeline' (where the time went)",
                     false,
                 ),
                 (

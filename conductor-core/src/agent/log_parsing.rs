@@ -728,7 +728,7 @@ fn find_case_insensitive(haystack: &str, pattern: &str) -> Option<usize> {
 ///
 /// Also handles `Authorization: Bearer <token>` style headers where the
 /// secret-key word appears *after* the colon.
-fn redact_secrets(text: &str) -> String {
+pub(super) fn redact_secrets(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     for line in text.lines() {
         if !result.is_empty() {
@@ -795,7 +795,7 @@ fn truncate_error_text(text: &str, max_bytes: usize) -> &str {
 }
 
 /// Extract a human-readable summary for a tool_use event.
-fn tool_summary(tool_name: &str, input: Option<&serde_json::Value>) -> String {
+pub(super) fn tool_summary(tool_name: &str, input: Option<&serde_json::Value>) -> String {
     let input = match input {
         Some(v) => v,
         None => return format!("[{tool_name}]"),

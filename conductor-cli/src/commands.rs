@@ -492,14 +492,14 @@ pub enum WorkflowCommands {
     /// Show the agent log of a workflow step: its final result, the last messages, or everything
     #[command(
         name = "step-log",
-        after_help = "Example:\n  conductor workflow step-log <run-id> plan\n  conductor workflow step-log <run-id> plan --mode tail --lines 50\n  conductor workflow step-log <run-id> plan --mode prompt"
+        after_help = "Example:\n  conductor workflow step-log <run-id> plan\n  conductor workflow step-log <run-id> plan --mode tail --lines 50\n  conductor workflow step-log <run-id> plan --mode prompt\n  conductor workflow step-log <run-id> plan --mode timeline"
     )]
     StepLog {
         /// Workflow run ID
         run_id: String,
         /// Step name (as shown by run-show)
         step_name: String,
-        /// What to show: result (final message), tail (last messages), full (whole log) or prompt (the prompt the agent was given)
+        /// What to show: result (final message), tail (last messages), full (whole log), prompt (the prompt the agent was given) or timeline (its text updates and commands with their durations)
         #[arg(long, default_value = "result")]
         mode: String,
         /// Number of messages for --mode tail (default 20, max 200)

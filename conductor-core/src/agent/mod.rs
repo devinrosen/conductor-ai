@@ -3,6 +3,7 @@ pub(crate) mod db;
 pub(crate) mod log_parsing;
 pub(crate) mod manager;
 pub(crate) mod status;
+pub(crate) mod timeline;
 pub(crate) mod types;
 
 // Re-export everything that was public in the old agent.rs
@@ -21,6 +22,11 @@ pub use status::{
     parse_feedback_marker, parse_feedback_marker_structured, AgentRunStatus, FeedbackStatus,
     FeedbackType, ParsedFeedbackMarker, StepStatus, DEFAULT_AGENT_ERROR_MSG, FEEDBACK_MARKER,
     FEEDBACK_MAX_LEN,
+};
+
+pub use timeline::{
+    load_timeline, CommandState, CurrentCommand, ProgressCount, ProgressItem, StepTimeline,
+    TimelineCommand, TimelineRunFacts, TimelineScanner, TimelineSection,
 };
 
 pub use types::{
