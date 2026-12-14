@@ -26,6 +26,16 @@ parking and retry (#3497) for what fails.
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise).
+  - **Finished items** (`merged` and `cancelled`) are hidden, and the last line counts them, for
+    example `24 finished items hidden (use --all to show them)`. `--all` shows them.
+    `conductor_queue_status` leaves them out too and returns their count in `finished_hidden`;
+    its input `all: true` returns every item. `--json` always has every item.
+  - **Color.** On a terminal the state is red when it needs a person to fix or sign off
+    (`parked`, `sign-off`, `failed`), yellow at a gate (`gated`, and `merging` while its run
+    waits at one), cyan in progress (`running`, `merging`), and dim when there is nothing to do
+    for it now (`pending`, `waiting`, `merged`, `cancelled`). Piped output and `NO_COLOR` have no
+    color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
+    never has color.
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
   [Waiting for the queue](#waiting-for-the-queue)).
 - `conductor queue approve <ticket>` signs off on an item parked because its PR's review was

@@ -1,3 +1,4 @@
+use anstyle::Style;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
@@ -5,10 +6,11 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, ParkedFrom, Placement, QueueItem, QueueState,
-    RunnerStatus, SignOff, StatusEntry,
+    self, AddReport, AddSource, GhMergeLookup, ParkedFrom, Placement, QueueState, RunnerStatus,
+    SignOff, StatusEntry,
 };
 
+use crate::color::{self, Painter};
 use crate::commands::QueueCommands;
 use crate::helpers::truncate_str;
 use crate::queue_host::{start_runner, stop_message, CliQueueHost};
@@ -39,7 +41,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             )?;
             println!("{}", render_add_report(&report));
         }
-        QueueCommands::Status { json } => {
+        QueueCommands::Status { json, all, color } => {
             let entries = queue::refresh(conn, config, &GhMergeLookup::new())?;
             let runner = runner::runner_status(conn, config)?;
             if json {
@@ -49,7 +51,10 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 );
             } else {
                 println!("{}", render_runner(&runner, Utc::now()));
-                println!("{}", render_status_text(&entries));
+                println!(
+                    "{}",
+                    render_status_text(&entries, all, Painter::stdout(color))
+                );
             }
         }
         QueueCommands::Wait {
@@ -205,24 +210,55 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 }
 
 /// The STATE column: the state, the sign-off a parked item needs from `queue approve`, and
-/// `waiting` for an item parked only because an item it depends on is.
-fn state_label(item: &QueueItem) -> String {
-    match (item.state, item.sign_off, item.parked_from) {
-        (QueueState::Parked, Some(SignOff::Needed), _) => "sign-off".to_string(),
-        (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => "waiting".to_string(),
-        _ => item.state.as_str().to_string(),
+/// `waiting` for an item parked only because an item it depends on is. The style goes with it.
+fn state_label(e: &StatusEntry) -> (&'static str, Style) {
+    let state = e.item.state;
+    match state {
+        QueueState::Parked => match (e.item.sign_off, e.item.parked_from) {
+            (Some(SignOff::Needed), _) => ("sign-off", color::ATTENTION),
+            (_, Some(ParkedFrom::Dependency)) => ("waiting", color::MUTED),
+            _ => (state.as_str(), color::ATTENTION),
+        },
+        QueueState::Failed => (state.as_str(), color::ATTENTION),
+        QueueState::Gated => (state.as_str(), color::WAITING_FOR_PERSON),
+        QueueState::Merging if e.waiting_gate.is_some() => {
+            (state.as_str(), color::WAITING_FOR_PERSON)
+        }
+        QueueState::Merging | QueueState::Running => (state.as_str(), color::ACTIVE),
+        QueueState::Approved | QueueState::Ready => (state.as_str(), color::DEFAULT),
+        QueueState::Pending | QueueState::Merged | QueueState::Cancelled => {
+            (state.as_str(), color::MUTED)
+        }
     }
 }
 
-pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
+/// The line that says how many finished items the table leaves out.
+fn hidden_line(hidden: usize) -> String {
+    match hidden {
+        1 => "1 finished item hidden (use --all to show it)".to_string(),
+        n => format!("{n} finished items hidden (use --all to show them)"),
+    }
+}
+
+/// The status table. Without `all`, finished items are left out and counted in the last line.
+pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Painter) -> String {
     if entries.is_empty() {
         return "Queue is empty.".to_string();
+    }
+    let shown: Vec<&StatusEntry> = entries
+        .iter()
+        .filter(|e| all || !e.item.state.is_finished())
+        .collect();
+    let hidden = entries.len() - shown.len();
+    if shown.is_empty() {
+        let count = hidden_line(hidden);
+        return format!("No unfinished items in the queue.\n{count}");
     }
     let mut out = format!(
         "{:<4} {:<22} {:<30} {:<9} {:<16} {:<10} {:<8} {}\n",
         "POS", "TICKET", "TITLE", "STATE", "BASE", "RUN", "PR", "WAITS ON"
     );
-    for e in entries {
+    for e in shown {
         let i = &e.item;
         // A merging item shows its verify-and-merge run, not the ticket run it came from.
         let run = match i.state {
@@ -285,25 +321,32 @@ pub(crate) fn render_status_text(entries: &[StatusEntry]) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let (label, style) = state_label(e);
         out.push_str(&format!(
-            "{:<4} {:<22} {:<30} {:<9} {:<16} {:<10} {:<8} {}\n",
+            "{:<4} {:<22} {:<30} {} {:<16} {:<10} {:<8} {}\n",
             i.position,
             truncate_str(&i.label(), 22),
             truncate_str(&i.ticket_title, 30),
-            state_label(i),
+            // Padded before it is painted, so the codes don't count toward the width.
+            painter.paint(&format!("{label:<9}"), style),
             truncate_str(&i.base_branch, 16),
             run,
             pr,
             waits
         ));
     }
-    out.trim_end().to_string()
+    let mut out = out.trim_end().to_string();
+    if hidden > 0 {
+        out.push('\n');
+        out.push_str(&hidden_line(hidden));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conductor_core::queue::{WaitingForMerge, WaitingForSlot};
+    use conductor_core::queue::{QueueItem, WaitingForMerge, WaitingForSlot};
     use conductor_core::workflow::WaitGateSummary;
 
     #[test]
@@ -366,8 +409,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn status_text_shows_a_merge_waiting_for_a_person() {
+    /// The default rendering, without color.
+    fn plain_text(entries: &[StatusEntry]) -> String {
+        render_status_text(entries, false, Painter::new(false))
+    }
+
+    fn merging_at_a_gate() -> StatusEntry {
         let mut waiting = entry(QueueState::Merging, None);
         waiting.waiting_gate = Some(WaitGateSummary {
             run_id: "GATERUN3".into(),
@@ -382,7 +429,110 @@ mod tests {
             context: None,
             waiting_since: None,
         });
-        let text = render_status_text(&[waiting]);
+        waiting
+    }
+
+    fn parked_behind_another() -> StatusEntry {
+        let mut waiting = entry(QueueState::Parked, None);
+        waiting.item.parked_from = Some(ParkedFrom::Dependency);
+        waiting
+    }
+
+    #[test]
+    fn status_text_colors_each_state() {
+        const RED: &str = "\x1b[31m";
+        const YELLOW: &str = "\x1b[33m";
+        const CYAN: &str = "\x1b[36m";
+        const DIM: &str = "\x1b[2m";
+        let cases = [
+            (entry(QueueState::Parked, None), RED, "parked   "),
+            (
+                entry(QueueState::Parked, Some(SignOff::Needed)),
+                RED,
+                "sign-off ",
+            ),
+            (entry(QueueState::Failed, None), RED, "failed   "),
+            (entry(QueueState::Gated, None), YELLOW, "gated    "),
+            (merging_at_a_gate(), YELLOW, "merging  "),
+            (entry(QueueState::Merging, None), CYAN, "merging  "),
+            (entry(QueueState::Running, None), CYAN, "running  "),
+            (entry(QueueState::Approved, None), "", "approved "),
+            (entry(QueueState::Ready, None), "", "ready    "),
+            (entry(QueueState::Pending, None), DIM, "pending  "),
+            (parked_behind_another(), DIM, "waiting  "),
+            (entry(QueueState::Merged, None), DIM, "merged   "),
+            (entry(QueueState::Cancelled, None), DIM, "cancelled"),
+        ];
+        for (e, code, cell) in &cases {
+            let text = render_status_text(std::slice::from_ref(e), true, Painter::new(true));
+            if code.is_empty() {
+                assert!(!text.contains('\x1b'), "{text:?}");
+                assert!(text.contains(&format!(" {cell} main")), "{text:?}");
+            } else {
+                assert!(
+                    text.contains(&format!(" {code}{cell}\x1b[0m main")),
+                    "{text:?}"
+                );
+                assert_eq!(text.matches('\x1b').count(), 2, "{text:?}");
+            }
+        }
+
+        let entries: Vec<_> = cases.into_iter().map(|(e, _, _)| e).collect();
+        for all in [false, true] {
+            let colored = render_status_text(&entries, all, Painter::new(true));
+            assert_eq!(
+                anstream::adapter::strip_str(&colored).to_string(),
+                render_status_text(&entries, all, Painter::new(false))
+            );
+        }
+    }
+
+    #[test]
+    fn status_text_hides_and_counts_finished_items_without_all() {
+        let running = entry(QueueState::Running, None);
+        let merged = entry(QueueState::Merged, None);
+        let cancelled = entry(QueueState::Cancelled, None);
+
+        let entries = [merged.clone(), running.clone(), cancelled.clone()];
+        let text = plain_text(&entries);
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("running"), "{text}");
+        assert!(
+            !text.contains("merged") && !text.contains("cancelled"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("\n2 finished items hidden (use --all to show them)"),
+            "{text}"
+        );
+
+        let text = plain_text(&[merged.clone(), running.clone()]);
+        assert!(
+            text.ends_with("\n1 finished item hidden (use --all to show it)"),
+            "{text}"
+        );
+
+        let text = render_status_text(&entries, true, Painter::new(false));
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(
+            text.contains("merged") && text.contains("cancelled"),
+            "{text}"
+        );
+        assert!(!text.contains("hidden"), "{text}");
+
+        assert!(!plain_text(&[running]).contains("hidden"));
+
+        assert_eq!(
+            plain_text(&[merged, cancelled]),
+            "No unfinished items in the queue.\n\
+             2 finished items hidden (use --all to show them)"
+        );
+    }
+
+    #[test]
+    fn status_text_shows_a_merge_waiting_for_a_person() {
+        let waiting = merging_at_a_gate();
+        let text = plain_text(&[waiting]);
         assert!(text.contains("merging"), "{text}");
         assert!(
             text.contains(
@@ -392,36 +542,35 @@ mod tests {
         );
         assert_eq!(text.lines().count(), 2, "the prompt is not shown: {text}");
 
-        let merging = render_status_text(&[entry(QueueState::Merging, None)]);
+        let merging = plain_text(&[entry(QueueState::Merging, None)]);
         assert!(!merging.contains("a person"), "{merging}");
     }
 
     #[test]
     fn status_text_shows_the_merge_run_and_marks_a_sign_off_park() {
-        let merging = render_status_text(&[entry(QueueState::Merging, None)]);
+        let merging = plain_text(&[entry(QueueState::Merging, None)]);
         assert!(
             merging.contains("merging") && merging.contains("MERGERUN"),
             "{merging}"
         );
         assert!(!merging.contains("TICKETRU"), "{merging}");
 
-        let parked = render_status_text(&[entry(QueueState::Parked, Some(SignOff::Needed))]);
+        let parked = plain_text(&[entry(QueueState::Parked, Some(SignOff::Needed))]);
         assert!(
             parked.contains("sign-off") && parked.contains("needs sign-off"),
             "{parked}"
         );
         assert!(parked.contains("TICKETRU"), "{parked}");
 
-        let plain = render_status_text(&[entry(QueueState::Parked, None)]);
+        let plain = plain_text(&[entry(QueueState::Parked, None)]);
         assert!(plain.contains("parked"), "{plain}");
     }
 
     #[test]
     fn status_text_shows_dependency_parks_and_pending_resumes() {
-        let mut waiting = entry(QueueState::Parked, None);
-        waiting.item.parked_from = Some(ParkedFrom::Dependency);
+        let mut waiting = parked_behind_another();
         waiting.item.parked_reason = Some("waiting on parked alpha#3".into());
-        let text = render_status_text(&[waiting]);
+        let text = plain_text(&[waiting]);
         assert!(
             text.contains("waiting ") && text.contains("waiting on parked alpha#3"),
             "{text}"
@@ -430,7 +579,7 @@ mod tests {
         let mut resuming = entry(QueueState::Ready, None);
         resuming.item.parked_reason = None;
         resuming.item.resume_from_step = Some("verify".into());
-        let text = render_status_text(&[resuming]);
+        let text = plain_text(&[resuming]);
         assert!(text.contains("resume from step verify"), "{text}");
     }
 
@@ -446,12 +595,12 @@ mod tests {
             state: QueueState::Merging,
             pr_number: Some(12),
         });
-        let text = render_status_text(std::slice::from_ref(&held));
+        let text = plain_text(std::slice::from_ref(&held));
         assert!(text.contains("ready"), "{text}");
         assert!(text.ends_with("waiting for #298 to merge"), "{text}");
 
         held.item.resume_from_step = Some("verify".into());
-        let text = render_status_text(&[held]);
+        let text = plain_text(&[held]);
         assert!(
             text.ends_with("waiting for #298 to merge, then resume from step verify"),
             "{text}"
@@ -467,7 +616,7 @@ mod tests {
             step_name: "review-stop".into(),
             answered_at: "2026-12-13T10:00:00Z".into(),
         });
-        let text = render_status_text(std::slice::from_ref(&held));
+        let text = plain_text(std::slice::from_ref(&held));
         assert!(text.contains("gated"), "{text}");
         assert!(
             text.ends_with("answered at gate review-stop; waiting for a free slot"),
@@ -490,7 +639,7 @@ mod tests {
 
     #[test]
     fn empty_queue_and_empty_add_have_messages() {
-        assert_eq!(render_status_text(&[]), "Queue is empty.");
+        assert_eq!(plain_text(&[]), "Queue is empty.");
         assert_eq!(
             render_add_report(&AddReport::default()),
             "Nothing to queue."

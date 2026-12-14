@@ -378,6 +378,8 @@ dependencies = [
 name = "conductor-cli"
 version = "0.30.0"
 dependencies = [
+ "anstream",
+ "anstyle",
  "anyhow",
  "assert_cmd",
  "chrono",
