@@ -197,6 +197,9 @@ impl QueueHost for CliQueueHost {
                 parked: summary.parked,
                 cancelled: summary.cancelled,
                 parked_tickets: &summary.parked_tickets,
+                failed: &summary.failed,
+                needs_sign_off: &summary.needs_sign_off,
+                waiting: &summary.waiting,
             },
         );
     }
@@ -212,7 +215,7 @@ fn dedup_store(conn: &Connection) -> std::sync::Arc<conductor_core::notify::Sqli
     })
 }
 
-/// `queue retry`: re-queue a parked item (the checks live in [`queue::retry_item`]). The one
+/// `queue retry`: re-queue a failed item (the checks live in [`queue::retry_item`]). The one
 /// path the CLI and `conductor_queue_retry` share. Returns the message to print.
 pub fn retry(
     conn: &Connection,
@@ -220,32 +223,14 @@ pub fn retry(
     spec: &str,
     from_step: Option<&str>,
 ) -> anyhow::Result<String> {
-    let outcome = queue::retry_item(conn, spec, from_step)?;
-    let label = outcome.item.label();
-    let what = match (&outcome.resume_from_step, outcome.item.state) {
-        (Some(step), _) => format!("its run resumes from step {step}"),
-        (None, queue::QueueState::Approved) => "verify-and-merge runs again".to_string(),
-        (None, _) => "it starts a new run once its blockers are done".to_string(),
-    };
-    let dependents = if outcome.unparked.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " {} go back to pending and become ready once it merges.",
-            outcome.unparked.join(", ")
-        )
-    };
+    // Read first: once the retry is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn, config)?;
-    let next = if runner.running {
-        "The queue runner picks it up at its next poll."
-    } else {
-        "The queue runner isn't running; start it with `conductor queue run`."
-    };
-    Ok(format!("Retrying {label}: {what}.{dependents} {next}"))
+    let outcome = queue::retry_item(conn, spec, from_step)?;
+    Ok(outcome.message(runner.running))
 }
 
-/// `queue approve`: record a person's sign-off on an item parked because its PR's review was
-/// a COMMENT (the checks live in [`queue::approve_item`]). The one path the CLI and
+/// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT
+/// (the checks live in [`queue::approve_item`]). The one path the CLI and
 /// `conductor_queue_approve` share. Returns the message to print.
 pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
     let approved = queue::approve_item(conn, config, spec)?;

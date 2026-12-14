@@ -2,7 +2,7 @@
 //!
 //! An item that needs a person (its run failed, a merge was refused, a sign-off is due) is a
 //! *root*. Every queued item downstream of a root can't merge before it, so it is parked too,
-//! as a `dependency` park with reason `waiting on parked <repo>#<n>`. The set is computed from
+//! as a `dependency` park with reason `waiting on <repo>#<n>`. The set is computed from
 //! the database each time ([`reconcile_parked`]) instead of pushed when an item parks: a retry,
 //! an approval, a removal, a second parked root and a runner restart then all come out right
 //! without a case of their own.
@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use rusqlite::Connection;
 
-use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState};
+use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
 
@@ -30,19 +30,48 @@ impl ReconcileReport {
     }
 }
 
-/// An item that needs a person: parked by its run or the merge lane (a sign-off park too), or
-/// a `failed` row from before failures parked.
-pub(super) fn is_root(item: &QueueItem) -> bool {
-    match item.state {
-        QueueState::Failed => true,
-        QueueState::Parked => item.parked_from != Some(ParkedFrom::Dependency),
-        _ => false,
+/// What `parked` (or a legacy `failed` row) means to a person. Every text shows this instead of
+/// the stored state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkKind {
+    /// Something broke or didn't pass: retry it.
+    Failed,
+    /// Its PR needs a person's sign-off: `queue approve`.
+    SignOff,
+    /// Only held back by an item it depends on.
+    Waiting,
+}
+
+impl ParkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParkKind::Failed => "failed",
+            ParkKind::SignOff => "sign-off",
+            ParkKind::Waiting => "waiting",
+        }
     }
 }
 
-/// The reason a dependency park shows.
+/// Why `item` is parked, or `None` when it isn't. A `failed` row is from before failures parked.
+pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
+    match (item.state, item.sign_off, item.parked_from) {
+        (QueueState::Failed, _, _) => Some(ParkKind::Failed),
+        (QueueState::Parked, Some(SignOff::Needed), _) => Some(ParkKind::SignOff),
+        (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => Some(ParkKind::Waiting),
+        (QueueState::Parked, _, _) => Some(ParkKind::Failed),
+        _ => None,
+    }
+}
+
+/// An item that needs a person: it failed, or its PR needs a sign-off.
+pub(super) fn is_root(item: &QueueItem) -> bool {
+    matches!(park_kind(item), Some(ParkKind::Failed | ParkKind::SignOff))
+}
+
+/// The reason a dependency park shows. It names only the root, which may have failed or need a
+/// sign-off.
 pub(crate) fn waiting_reason(root: &QueueItem) -> String {
-    format!("waiting on parked {}", root.label())
+    format!("waiting on {}", root.label())
 }
 
 /// Park every `pending` or `ready` item downstream of a root and release every dependency
@@ -93,6 +122,20 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
                     None,
                 )?;
                 report.parked.push((item.id.clone(), root.id.clone()));
+            }
+            // The same park with an older version's wording: not a new one, so not reported.
+            (QueueState::Parked, Some(root))
+                if item.parked_from == Some(ParkedFrom::Dependency)
+                    && item.parked_reason.as_deref() != Some(waiting_reason(root).as_str()) =>
+            {
+                park_item(
+                    &tx,
+                    &item.id,
+                    &waiting_reason(root),
+                    ParkedFrom::Dependency,
+                    Some(&root.id),
+                    None,
+                )?;
             }
             (QueueState::Parked, None) if item.parked_from == Some(ParkedFrom::Dependency) => {
                 set_state(&tx, &item.id, QueueState::Pending, None)?;

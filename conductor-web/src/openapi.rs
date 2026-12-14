@@ -52,6 +52,7 @@ with an empty body.";
         crate::routes::agents::submit_feedback,
         // Milestone queue
         crate::routes::queue::get_queue,
+        crate::routes::queue::retry_queue_item,
         // Workflows
         crate::routes::workflows::list_all_workflow_runs_handler,
         crate::routes::workflows::get_workflow_run,
@@ -320,7 +321,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 4] = [
+        let expected: [(&str, &[&str]); 8] = [
             ("QueueStatus", &["runner", "items"]),
             (
                 "RunnerStatus",
@@ -334,9 +335,25 @@ mod tests {
                     "parked_reason",
                     "workflow_run_id",
                     "waiting_on",
+                    "retry",
                 ],
             ),
             ("QueueStatusBlocker", &["repo", "ticket", "reason"]),
+            ("RetryPlan", &["options"]),
+            ("RetryOption", &["action", "from_step", "description"]),
+            ("QueueRetryRequest", &["action", "from_step"]),
+            (
+                "QueueRetryResponse",
+                &[
+                    "status",
+                    "item_id",
+                    "action",
+                    "from_step",
+                    "unparked",
+                    "runner_running",
+                    "message",
+                ],
+            ),
         ];
         for (schema, fields) in expected {
             let properties = &schemas[schema]["properties"];
