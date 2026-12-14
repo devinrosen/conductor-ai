@@ -41,7 +41,7 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
     let title = if args.sign_off_needed {
         "Conductor \u{2014} PR needs sign-off"
     } else {
-        "Conductor \u{2014} Queue item parked"
+        "Conductor \u{2014} Queue ticket failed"
     };
     Event {
         kind: QUEUE_ITEM_PARKED.into(),
@@ -54,7 +54,7 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
             if args.dependents.is_empty() {
                 String::new()
             } else {
-                format!("; also parked: {}", args.dependents.join(", "))
+                format!("; waiting on it: {}", args.dependents.join(", "))
             }
         ),
         severity: Severity::Warning,
@@ -94,19 +94,29 @@ pub struct QueueEmptyArgs<'a> {
     pub cancelled: usize,
     /// `<repo>#<n>` of the parked items.
     pub parked_tickets: &'a [String],
+    /// The parked items again, by what they mean to a person. For the body only: the fields
+    /// keep counting them together.
+    pub failed: &'a [String],
+    pub needs_sign_off: &'a [String],
+    pub waiting: &'a [String],
 }
 
 /// Build the `queue.empty` event: nothing is left to run.
 pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
-    let parked = if args.parked == 0 {
-        String::new()
-    } else {
-        format!(
-            ", {} parked ({})",
-            args.parked,
-            args.parked_tickets.join(", ")
-        )
-    };
+    let mut parked = String::new();
+    for (tickets, what) in [
+        (args.failed, "failed"),
+        (args.needs_sign_off, "waiting for a sign-off"),
+        (args.waiting, "waiting on another ticket"),
+    ] {
+        if !tickets.is_empty() {
+            parked.push_str(&format!(
+                ", {} {what} ({})",
+                tickets.len(),
+                tickets.join(", ")
+            ));
+        }
+    }
     Event {
         kind: QUEUE_EMPTY.into(),
         title: "Conductor \u{2014} Queue empty".into(),
