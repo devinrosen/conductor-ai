@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# record-review-acceptance.sh — posts a person's approval of iterate-pr's review stop on the PR:
-# who accepted which findings at which commit, with the note (#3853).
+# record-review-acceptance.sh — posts a person's approval of iterate-pr's review stop or pushback
+# gate on the PR: who accepted which findings at which commit, with the note (#3853, #3865).
 #
-# Runs in iterate-pr after the human_approval gate, unless it was rejected. The acceptance is the
+# Runs in iterate-pr after the human_approval gate, unless it was rejected, and after an approved
+# human_review gate (a rejection of that one ends the run). The acceptance is the
 # gate's own row in conductor's database, which `conductor pipeline review-acceptance` reads;
 # the comment only shows it. Nothing reads the comment as proof, so a forged one has no effect.
 #

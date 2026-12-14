@@ -1443,10 +1443,11 @@ pub enum PipelineCommands {
         section_file: Option<std::path::PathBuf>,
     },
     /// Say whether a person accepted a review's blocking findings at iterate-pr's review stop
-    /// (#3853), as one line of JSON.
+    /// (#3853) or pushback gate (#3865), as one line of JSON.
     ///
     /// The answer comes from the gate's own row in conductor's database, never from a review, a
-    /// comment or an agent's output. `--gate-run` reads the newest review stop of one iterate-pr
+    /// comment or an agent's output. "Review stop" below and in `reason` means either gate.
+    /// `--gate-run` reads the newest review stop of one iterate-pr
     /// run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the
     /// newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh.
     /// The rules are conductor-core's `workflow::review_acceptance`. Opens the database

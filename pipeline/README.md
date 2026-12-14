@@ -784,7 +784,8 @@ one. A repo hook honours it by running `select-reviewers.sh` in hook mode (no `C
 steps as `step` or `step:detect-step.marker`) under a name other than `select-reviewers`, and
 gating each call on its `run_<step>` marker, as conductor-ai's `hook-reviewers.wf` does. A hook
 that ignores the input still runs all its reviewers; their fresh results win over carried ones.
-The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`.
+The reviewer table and naming rules the scripts share are in `lib-reviewers.sh`. When the re-review
+still blocks, a person decides at the [pushback gate](#pushback-gate).
 
 **Review stop (#3721).** After each cycle's review and before triage, `iterate-pr`'s
 `review-stop` step (`review-stop.sh`, pure: it reads only the run's contexts) stops at the
@@ -815,7 +816,7 @@ acceptance for the missing All Clear, until a commit other than a plain merge of
 ([Accepted findings](../docs/workflow/verify-and-merge.md#accepted-findings)). The proof is the
 gate's row in conductor's database, read by `conductor pipeline review-acceptance`, not the
 comment. Where nothing can be accepted (an Incomplete review, or no reviewed commit), approving only
-ends the loop, and the prompt says so. The pushback gate (`human_review`) records no acceptance. **Reject** runs another round: a
+ends the loop, and the prompt says so. The pushback gate (`human_review`) accepts findings the same way ([below](#pushback-gate)). **Reject** runs another round: a
 `stop-gate-rejected` step records the rejection where `needs-triage` can read it, and triage
 runs, with the rejection's feedback, if any, exported as `review_gate_feedback` and treated as
 authoritative for the findings it names: a finding it dismisses becomes pushback citing it, and
@@ -830,6 +831,18 @@ with a repeat stops at the gate again. **Cancel** the run to stop it.
 The do-while's `max_iterations = 10` stays only as a backstop. A findings set that changes every
 round and resolves within the cap never stops. Each `iterate-pr` call counts its own rounds, so
 `ticket-to-pr`'s second call on the `auto_merge` path starts again at 1.
+
+<a id="pushback-gate"></a>
+**Pushback gate (#3865).** When the re-review after a pushback-only cycle still blocks, `iterate-pr`
+stops at its `human_review` gate. `pushback-disputed` (`pushback-disputed.sh`) first records the
+same `review_stop_pr`, `review_stop_head`, `review_stop_review_id`, `review_stop_incomplete` and
+`review_stop_findings` as the review stop, from the run's contexts (`PRIOR_CONTEXTS`) and never from
+comment text, and builds the gate's prompt, `pushback_gate_prompt`: every open blocking finding and
+what each answer does. **Approve** accepts those findings at the reviewed commit, posted by
+`record-pushback-acceptance` (the same script as `record-review-acceptance`), with the same limits as at the review stop. **Reject** stops the run and
+accepts nothing: there is no `on_reject` here. In `quick-fix-pr`, whose gate has a fixed prompt, an
+approval accepts nothing. A repo that overrides `pushback-disputed.sh` must emit these fields too: with
+an older copy the gate shows a literal `{{pushback_gate_prompt}}`, and an approval is not accepted.
 
 **review-pr's scope.** `review-pr`'s `scope` input takes `auto` (the default), `full` or
 `incremental` (with a commit in `since`). `auto`, which a review started by hand gets, reviews the

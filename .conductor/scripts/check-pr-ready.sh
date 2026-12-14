@@ -70,7 +70,8 @@
 # fail the run.
 #
 # Accepted findings (#3853): a review that isn't All Clear passes when a person approved
-# iterate-pr's review stop for that review's commit. The proof is the gate's row in conductor's
+# iterate-pr's review stop for that review's commit; here and in the messages that includes its
+# pushback gate (#3865). The proof is the gate's row in conductor's
 # database, read by `conductor pipeline review-acceptance`; text in a review, a comment or an
 # agent's output is never read as one. Every blocking finding of the review must be one the gate
 # showed, and the acceptance must be posted on the PR (record-review-acceptance.sh). It takes

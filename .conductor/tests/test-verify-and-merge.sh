@@ -1232,6 +1232,25 @@ run_accepted
 assert_exit 1
 assert_stderr_contains "not All Clear"
 
+case_begin "accepted findings: what pushback-disputed.sh records covers the review, and nothing more (#3865)"
+accepted_case
+mkdir -p "$stub/nogh"
+printf '#!/bin/sh\nexit 1\n' > "$stub/nogh/gh"
+chmod +x "$stub/nogh/gh"
+run_script pushback-disputed.sh PATH="$stub/nogh:$PATH" PR_NUMBER=7 PRIOR_CONTEXTS="$(jq -nc --argjson f "[$F1,$F2]" --arg head "$head" '
+  [{step: "review-aggregator", structured_output: ({blocking_findings: $f} | tojson)},
+   {step: "submit-review", structured_output: ({review_id: 1, reviewed_sha: $head, incomplete: false} | tojson)}]')"
+assert_marker needs_human
+assert_jq ".review_stop_head == \"$head\" and (.review_stop_findings | length) == 2"
+acceptance "$(flow_output | jq -c '.review_stop_findings')"
+run_accepted
+assert_exit 0
+assert_marker pr_ready
+set_review "$(blocked_body "[$F1,$F2,$(jq -c '.message = "a new one"' <<< "$F2")]")"
+run_accepted
+assert_exit 1
+assert_stderr_contains "a blocking finding that the approved review stop didn't show"
+
 case_begin "accepted findings: an incomplete review is refused without a lookup"
 accepted_case
 set_review "$(blocked_body "[$F1,$F2]" '{"incomplete": true}')"

@@ -120,7 +120,7 @@ poll_secs = 10       # seconds between polls
    | live, the gate answered, no slot yet | stays `gated` until step 4 gives it a slot |
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
-   | completed, a person approved `iterate-pr`'s review stop after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853) |
+   | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
    | completed without an approved review | failed, with the reason, with a notification |
    | failed | failed with `failed at <step>: <its error>`, with a notification |
    | cancelled, or deleted | failed with the reason, with a notification |
@@ -308,7 +308,7 @@ with `conductor workflow gate-approve` or `conductor_approve_gate`.
   ([details](workflow/verify-and-merge.md#sign-off)).
 - **The notification is `gate.waiting`,** not `queue.item_parked`. The TUI and `conductor-web` send
   it, so one of them must be running; `queue status` and `queue wait` show the gate either way.
-- Approving at `iterate-pr`'s review stop accepts findings. It isn't this sign-off.
+- Approving at `iterate-pr`'s review stop or pushback gate accepts findings. It isn't this sign-off.
 
 **With an older `verify-and-merge`** (no `ask_sign_off` input, or scripts older than the workflow),
 v&m refuses and the item shows as
