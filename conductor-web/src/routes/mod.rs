@@ -56,8 +56,9 @@ pub fn api_router() -> Router<AppState> {
             "/api/worktrees/{id}/agent/feedback/{feedback_id}/respond",
             post(agents::submit_feedback),
         )
-        // Milestone queue (read-only)
+        // Milestone queue
         .route("/api/queue", get(queue::get_queue))
+        .route("/api/queue/{item_id}/retry", post(queue::retry_queue_item))
         // Workflows
         .route(
             "/api/workflows/runs",

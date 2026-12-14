@@ -1,6 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use conductor_core::error::ConductorError;
+use conductor_core::queue::{RetryRefusal, RetryRefusalReason};
 use conductor_core::usage::admission::AdmissionDecision;
 use serde::Serialize;
 
@@ -12,6 +13,11 @@ pub struct ErrorResponse {
     /// The usage check that refused the run. Only on the 409 of a refused resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionDecision>,
+    /// Why a queue retry was refused: `queue_item_not_found`, `queue_item_not_failed`,
+    /// `queue_item_waiting`, `queue_item_needs_sign_off`, `queue_retry_unavailable` or
+    /// `queue_item_changed`. Only on a refused queue retry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
 }
 
 impl ErrorResponse {
@@ -19,8 +25,27 @@ impl ErrorResponse {
         Self {
             error,
             admission: None,
+            code: None,
         }
     }
+}
+
+/// A refused queue retry (#3848). Nothing was changed, and `error` is the sentence to show.
+fn retry_refusal_response(refusal: RetryRefusal) -> Response {
+    tracing::warn!("queue retry refused: {}", refusal.message);
+    let status = match refusal.reason {
+        RetryRefusalReason::NotFound => StatusCode::NOT_FOUND,
+        RetryRefusalReason::NotFailed
+        | RetryRefusalReason::Waiting
+        | RetryRefusalReason::NeedsSignOff
+        | RetryRefusalReason::Unavailable
+        | RetryRefusalReason::Changed => StatusCode::CONFLICT,
+    };
+    let body = ErrorResponse {
+        code: Some(refusal.code()),
+        ..ErrorResponse::new(refusal.message)
+    };
+    (status, axum::Json(body)).into_response()
 }
 
 #[derive(Debug)]
@@ -40,6 +65,9 @@ impl IntoResponse for ApiError {
         let (status, message) = match self {
             ApiError::Conflict(body) => {
                 return (StatusCode::CONFLICT, axum::Json(body)).into_response();
+            }
+            ApiError::Core(ConductorError::QueueRetryRefused(refusal)) => {
+                return retry_refusal_response(*refusal);
             }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             ApiError::UnprocessableEntity(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
@@ -145,6 +173,7 @@ mod tests {
         let (status, body) = body_json(ApiError::Conflict(Box::new(ErrorResponse {
             error: "over the limit".into(),
             admission: Some(serde_json::from_value(admission.clone()).unwrap()),
+            code: None,
         })))
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -152,6 +181,31 @@ mod tests {
             body,
             json!({"error": "over the limit", "admission": admission})
         );
+    }
+
+    #[tokio::test]
+    async fn retry_refusal_body_has_the_code() {
+        for (reason, expected, code) in [
+            (
+                RetryRefusalReason::NotFound,
+                StatusCode::NOT_FOUND,
+                "queue_item_not_found",
+            ),
+            (
+                RetryRefusalReason::Changed,
+                StatusCode::CONFLICT,
+                "queue_item_changed",
+            ),
+        ] {
+            let refusal = RetryRefusal {
+                reason,
+                message: "why".into(),
+            };
+            let err = ConductorError::QueueRetryRefused(Box::new(refusal));
+            let (status, body) = body_json(ApiError::Core(err)).await;
+            assert_eq!(status, expected);
+            assert_eq!(body, json!({"error": "why", "code": code}));
+        }
     }
 
     #[test]

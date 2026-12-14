@@ -89,15 +89,15 @@ mod tests {
     #[test]
     fn paint_adds_codes_only_when_enabled_and_styled() {
         let off = Painter::new(false);
-        assert_eq!(off.paint("parked   ", ATTENTION), "parked   ");
+        assert_eq!(off.paint("failed   ", ATTENTION), "failed   ");
         let on = Painter::new(true);
         assert_eq!(on.paint("ready", DEFAULT), "ready");
         for style in [ATTENTION, WAITING_FOR_PERSON, ACTIVE, MUTED] {
-            let painted = on.paint("parked   ", style);
+            let painted = on.paint("failed   ", style);
             assert!(painted.starts_with('\x1b'), "{painted:?}");
             assert_eq!(
                 anstream::adapter::strip_str(&painted).to_string(),
-                "parked   "
+                "failed   "
             );
         }
     }

@@ -4410,7 +4410,7 @@ fn queue_status_color_and_finished_items() {
         status(&["--color", "always"], &[]),
         status(&["--color", "always"], &[("NO_COLOR", "1")]),
     ] {
-        assert!(colored.contains("\x1b[31mparked   \x1b[0m"), "{colored:?}");
+        assert!(colored.contains("\x1b[31mfailed   \x1b[0m"), "{colored:?}");
     }
 
     let all = status(&["--all"], &[]);
@@ -4423,6 +4423,15 @@ fn queue_status_color_and_finished_items() {
     let items = json["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert!(items.iter().any(|i| i["state"] == "merged"));
+    // People read "failed"; scripts still read `parked` (#3848).
+    assert!(
+        plain.contains("failed at verify: boom; retry: conductor queue retry alpha#901"),
+        "{plain}"
+    );
+    assert!(!plain.contains("parked"), "{plain}");
+    let failed = items.iter().find(|i| i["ticket"] == "901").unwrap();
+    assert_eq!(failed["state"], "parked");
+    assert_eq!(failed["retry"]["options"][0]["action"], "start_over");
 }
 
 /// `queue wait` exits with the documented code for each outcome, and `--json` names the items
@@ -4504,6 +4513,9 @@ fn queue_wait_exit_codes_and_json() {
         .args(["queue", "wait"])
         .assert()
         .code(5)
+        .stdout(predicate::str::contains(
+            "failed: alpha#901: failed at verify: boom",
+        ))
         .stdout(predicate::str::contains("conductor queue retry alpha#901"));
 
     set(

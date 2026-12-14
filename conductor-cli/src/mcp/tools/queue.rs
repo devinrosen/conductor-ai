@@ -163,7 +163,7 @@ pub(super) fn tool_queue_remove(
     }
 }
 
-/// Sign off on an item parked for a COMMENT review so the runner merges it. Same path as
+/// Sign off on an item that waits for it after a COMMENT review, so the runner merges it. Same path as
 /// `conductor queue approve`.
 pub(super) fn tool_queue_approve(
     conductor: &Conductor,
@@ -176,7 +176,7 @@ pub(super) fn tool_queue_approve(
     }
 }
 
-/// Re-queue a parked item, optionally resuming its run from a step. Same path as
+/// Re-queue a failed item, optionally resuming its run from a step. Same path as
 /// `conductor queue retry`.
 pub(super) fn tool_queue_retry(
     conductor: &Conductor,
@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn approve_refuses_an_item_that_is_not_parked_for_sign_off() {
+    fn approve_refuses_an_item_that_is_not_waiting_for_a_sign_off() {
         let (_f, c) = seeded();
         queue_add(
             &c,
@@ -351,7 +351,7 @@ mod tests {
         );
         let refused = tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"})));
         assert!(
-            err_text(&refused).contains("not parked for sign-off"),
+            err_text(&refused).contains("not waiting for a sign-off"),
             "{}",
             err_text(&refused)
         );
@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_refuses_an_item_that_is_not_parked_and_a_missing_ticket() {
+    fn retry_refuses_an_item_that_did_not_fail_and_a_missing_ticket() {
         let (_f, c) = seeded();
         queue_add(
             &c,
@@ -422,7 +422,7 @@ mod tests {
         );
         let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1"})));
         assert!(
-            err_text(&refused).contains("not parked"),
+            err_text(&refused).contains("not failed"),
             "{}",
             err_text(&refused)
         );
@@ -480,7 +480,7 @@ mod tests {
         );
         let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#2"})));
         assert!(
-            err_text(&refused).contains("waits on parked alpha#1"),
+            err_text(&refused).contains("waits on alpha#1; retry that instead"),
             "{}",
             err_text(&refused)
         );
@@ -503,6 +503,10 @@ mod tests {
         assert_eq!(json["items"][0]["ticket"], "1");
         assert_eq!(json["items"][0]["parked_reason"], "failed at verify");
         assert_eq!(json["items"][0]["parked_from"], "run");
+        assert_eq!(
+            json["items"][0]["retry"]["options"][0]["action"],
+            "start_over"
+        );
         assert!(json.get("note").is_none());
 
         let result = tool_queue_wait(&c, &args(json!({"timeout_secs": 999_999})), None);
