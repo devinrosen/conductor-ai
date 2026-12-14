@@ -151,6 +151,19 @@ assert_exit 0
 assert_marker triage_incomplete
 assert_jq '.triage_missing | contains("qa-build-report.sh:48")'
 
+case_begin "a bot-answered Security finding needs a triage entry; a person's answer doesn't (#3853)"
+for person in false true; do
+  AGG="$(agg_entry '[]' | jq -c --argjson a "[$(bf Security src/s.rs 3 'injection' "{\"answered_by_person\": $person}")]" \
+    '.structured_output |= (fromjson + {answered_findings: $a} | tojson)')"
+  run_cov "$( { printf '%s\n' "$AGG"; triage_entry '[]'; } | arr)"
+  if [ "$person" = false ]; then
+    assert_marker triage_incomplete
+    assert_jq '.triage_missing | contains("`src/s.rs:3`")'
+  else
+    assert_no_markers
+  fi
+done
+
 case_begin "missing or malformed prior contexts: exit 0, no marker"
 for bad in "" "not json" '{"step": "x"}'; do
   run_cov "$bad"

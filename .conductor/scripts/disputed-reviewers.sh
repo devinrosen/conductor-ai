@@ -8,8 +8,8 @@
 # Env: PRIOR_CONTEXTS — the engine's prior_contexts JSON array.
 #
 # The disputed reviewers are the union of
-#   - every reviewer of the latest review-aggregator entry's blocking_findings (.reviewer and
-#     .also_raised_by[]): the review being disputed, and
+#   - every reviewer of the latest review-aggregator entry's blocking findings (.reviewer and
+#     .also_raised_by[] of posted_blocking, lib-findings.sh): the review being disputed, and
 #   - every reviewer of the latest triage-reviews entry's finding entries (source "finding" or
 #     none) with outcome pushback or clarify,
 # each mapped to its step name (lib-reviewers.sh's reviewer_step).
@@ -25,6 +25,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-reviewers.sh
 source "$(lib_path lib-reviewers.sh)"
+# shellcheck source=lib-findings.sh
+source "$(lib_path lib-findings.sh)"
 
 emit() { # ONLY_REVIEWERS CONTEXT
   jq -cn --arg only "$1" --arg context "$2" '{markers: [], context: $context, only_reviewers: $only}' \
@@ -38,17 +40,12 @@ if [ -z "${PRIOR_CONTEXTS}" ] || ! jq -e 'type == "array"' >/dev/null 2>&1 <<< "
 fi
 
 # {names: [display names], steps: [step names, "" when unmapped]}
-if ! RESULT=$(jq -c "$(reviewers_jq)"'
-  def json_obj: strings | try fromjson catch empty | objects;
-  def parsed:
-    ((.structured_output // empty) | json_obj)
-    // ((.context // empty) | json_obj)
-    // null;
-  def latest($s): [ .[] | select(.step == $s) ] | last // null | if . == null then {} else (parsed // {}) end;
+if ! RESULT=$(jq -c "$(reviewers_jq)${FINDINGS_JQ_DEFS}"'
+  def latest($s): [ .[] | select(.step == $s) ] | last // null | if . == null then {} else parsed end;
   . as $all
   | ($all | latest("review-aggregator")) as $agg
   | ($all | latest("triage-reviews")) as $triage
-  | [ ($agg.blocking_findings // [])[]? | objects | (.reviewer // empty), ((.also_raised_by // [])[]?) ]
+  | [ $agg | posted_blocking | objects | (.reviewer // empty), ((.also_raised_by // [])[]?) ]
     as $blocking
   | [ ($triage.triaged // [])[]? | objects
       | select(((.source // "finding") == "finding") and ((.outcome // "") | IN("pushback", "clarify")))

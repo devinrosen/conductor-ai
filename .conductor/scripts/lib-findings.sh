@@ -2,7 +2,8 @@
 # lib-findings.sh — jq helpers shared by the scripts that match a review's blocking findings
 # against triage-reviews entries: review-stop.sh (#3721) and triage-coverage.sh (#3737), or
 # against the findings a person accepted: check-pr-ready.sh (#3853). submit-review.sh takes
-# from it which answered findings still block.
+# from it which answered findings still block, and needs-triage.sh and disputed-reviewers.sh
+# read the same set.
 #
 # FINDINGS_JQ_DEFS is a jq prelude: prepend it to a jq program, as in
 #   jq -c "${FINDINGS_JQ_DEFS}"' ...program... '
