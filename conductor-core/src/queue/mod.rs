@@ -1221,83 +1221,151 @@ impl QueueStatus {
     }
 }
 
+// Each conversion destructures its source with no `..`, so a field added to a core struct
+// doesn't compile until it is put in the JSON or ignored here by name.
+
 impl From<&StatusEntry> for QueueStatusItem {
     fn from(e: &StatusEntry) -> Self {
-        let i = e.item.clone();
+        let StatusEntry {
+            item,
+            waiting_on,
+            waiting_gate,
+            waiting_for_merge,
+            waiting_for_slot,
+        } = e;
+        let QueueItem {
+            id,
+            repo_id: _,
+            repo_slug,
+            ticket_id,
+            ticket_source_id,
+            ticket_title,
+            ticket_url,
+            base_branch,
+            workflow,
+            position,
+            state,
+            workflow_run_id,
+            worktree_id,
+            pr_number,
+            parked_reason,
+            created_at,
+            updated_at,
+            merge_run_id,
+            sign_off,
+            parked_from,
+            parked_on,
+            resume_from_step,
+        } = item.clone();
         QueueStatusItem {
-            id: i.id,
-            position: i.position,
-            repo: i.repo_slug,
-            ticket: i.ticket_source_id,
-            ticket_id: i.ticket_id,
-            title: i.ticket_title,
-            url: i.ticket_url,
-            state: i.state,
-            base_branch: i.base_branch,
-            workflow: i.workflow,
-            workflow_run_id: i.workflow_run_id,
-            worktree_id: i.worktree_id,
-            pr_number: i.pr_number,
-            parked_reason: i.parked_reason,
-            merge_run_id: i.merge_run_id,
-            sign_off: i.sign_off,
-            parked_from: i.parked_from,
-            parked_on: i.parked_on,
-            resume_from_step: i.resume_from_step,
-            created_at: i.created_at,
-            updated_at: i.updated_at,
-            waiting_on: e.waiting_on.iter().map(QueueStatusBlocker::from).collect(),
-            waiting_gate: e.waiting_gate.as_ref().map(QueueStatusGate::from),
-            waiting_for_merge: e.waiting_for_merge.as_ref().map(QueueStatusMerge::from),
-            waiting_for_slot: e.waiting_for_slot.as_ref().map(QueueStatusSlot::from),
+            id,
+            position,
+            repo: repo_slug,
+            ticket: ticket_source_id,
+            ticket_id,
+            title: ticket_title,
+            url: ticket_url,
+            state,
+            base_branch,
+            workflow,
+            workflow_run_id,
+            worktree_id,
+            pr_number,
+            parked_reason,
+            merge_run_id,
+            sign_off,
+            parked_from,
+            parked_on,
+            resume_from_step,
+            created_at,
+            updated_at,
+            waiting_on: waiting_on.iter().map(QueueStatusBlocker::from).collect(),
+            waiting_gate: waiting_gate.as_ref().map(QueueStatusGate::from),
+            waiting_for_merge: waiting_for_merge.as_ref().map(QueueStatusMerge::from),
+            waiting_for_slot: waiting_for_slot.as_ref().map(QueueStatusSlot::from),
         }
     }
 }
 
 impl From<&WaitingOn> for QueueStatusBlocker {
     fn from(w: &WaitingOn) -> Self {
+        let WaitingOn {
+            ticket_id,
+            repo_slug,
+            source_id,
+            title,
+            base_branch,
+            reason,
+            origin,
+        } = w.clone();
         QueueStatusBlocker {
-            repo: w.repo_slug.clone(),
-            ticket: w.source_id.clone(),
-            ticket_id: w.ticket_id.clone(),
-            title: w.title.clone(),
-            base_branch: w.base_branch.clone(),
-            reason: w.reason.clone(),
-            origin: w.origin.clone(),
+            repo: repo_slug,
+            ticket: source_id,
+            ticket_id,
+            title,
+            base_branch,
+            reason,
+            origin,
         }
     }
 }
 
 impl From<&WaitGateSummary> for QueueStatusGate {
     fn from(g: &WaitGateSummary) -> Self {
+        let WaitGateSummary {
+            run_id,
+            workflow_name: _,
+            step_id: _,
+            step_name,
+            gate_type,
+            prompt,
+            timeout: _,
+            options: _,
+            plan_path: _,
+            context: _,
+            waiting_since,
+        } = g.clone();
         QueueStatusGate {
-            run_id: g.run_id.clone(),
-            step_name: g.step_name.clone(),
-            gate_type: g.gate_type.clone(),
-            prompt: g.prompt.clone(),
-            waiting_since: g.waiting_since.clone(),
+            run_id,
+            step_name,
+            gate_type,
+            prompt,
+            waiting_since,
         }
     }
 }
 
 impl From<&WaitingForMerge> for QueueStatusMerge {
     fn from(m: &WaitingForMerge) -> Self {
+        let WaitingForMerge {
+            item_id: _,
+            repo_slug,
+            source_id,
+            base_branch,
+            state,
+            pr_number,
+        } = m.clone();
         QueueStatusMerge {
-            repo: m.repo_slug.clone(),
-            ticket: m.source_id.clone(),
-            base_branch: m.base_branch.clone(),
-            state: m.state,
-            pr_number: m.pr_number,
+            repo: repo_slug,
+            ticket: source_id,
+            base_branch,
+            state,
+            pr_number,
         }
     }
 }
 
 impl From<&WaitingForSlot> for QueueStatusSlot {
     fn from(s: &WaitingForSlot) -> Self {
+        let WaitingForSlot {
+            run_id,
+            step_name,
+            answered_at,
+        } = s.clone();
         QueueStatusSlot {
-            run_id: s.run_id.clone(),
-            step_name: s.step_name.clone(),
-            answered_at: s.answered_at.clone(),
+            run_id,
+            step_name,
+            answered_at,
         }
     }
 }
