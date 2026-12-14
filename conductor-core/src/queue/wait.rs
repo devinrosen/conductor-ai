@@ -765,7 +765,10 @@ mod tests {
         let f = Fixture::new();
         f.gate("alpha#1", "run1", "human_approval", false);
         let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
-        let open = entries.iter().find(|e| e.item.label() == "alpha#1").unwrap();
+        let open = entries
+            .iter()
+            .find(|e| e.item.label() == "alpha#1")
+            .unwrap();
         assert!(open.needs_person());
         assert_eq!(open.shown_state(), "gated");
 
