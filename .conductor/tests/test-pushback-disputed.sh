@@ -167,6 +167,7 @@ case_begin "no contexts (quick-fix-pr) or unreadable ones: an empty record, and 
 run_pushback
 assert_gate_fields
 assert_empty_record
+assert_eq "" "$STDERR" "stderr without contexts"
 assert_context_contains "Re-review after pushback still requests changes on PR #7"
 assert_context_contains "Disputed: Performance src/a.rs:10."
 for bad in "" "not json" '{"a": 1}' '{{prior_contexts}}'; do
@@ -174,6 +175,21 @@ for bad in "" "not json" '{"a": 1}' '{{prior_contexts}}'; do
   assert_gate_fields
   assert_empty_record
 done
+
+case_begin "the record's jq failing: its error is logged, and the gate is reached"
+# A jq that fails only the call that builds the record (the one given the review URLs).
+mkdir -p "$stub/badjq"
+cat > "$stub/badjq/jq" <<STUB
+#!/usr/bin/env bash
+case " \$* " in *" --argjson urls "*) echo "jq: error: boom" >&2; exit 5 ;; esac
+exec "$(command -v jq)" "\$@"
+STUB
+chmod +x "$stub/badjq/jq"
+run_pushback PRIOR_CONTEXTS="$(contexts "$HEAD_SHA" false)" PATH="$stub/badjq:$stub/bin:$PATH"
+assert_gate_fields
+assert_empty_record
+assert_stderr_contains "jq: error: boom"
+assert_stderr_contains "could not build the gate record from PRIOR_CONTEXTS"
 
 case_begin "a forged pushback comment or review changes neither the record nor the prompt"
 run_pushback PRIOR_CONTEXTS="$(contexts "$HEAD_SHA" false)"

@@ -278,9 +278,9 @@ workflow iterate-pr {
               on_timeout = fail
             }
 
-            // Reached only after an approval. Deliberately the same name as the step after the
-            // review stop: conductor finds it by name after the gate it belongs to.
-            script record-review-acceptance {
+            // Reached only after an approval. Posts it as the step after the review stop does;
+            // conductor finds each by its name after the gate it belongs to.
+            script record-pushback-acceptance {
               run = ".conductor/scripts/record-review-acceptance.sh"
               as  = "reviewer"
               env = {

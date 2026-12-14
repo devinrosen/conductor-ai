@@ -3562,7 +3562,7 @@ fn pipeline_review_acceptance_reads_the_gate_from_the_database() {
 #[test]
 fn pipeline_review_acceptance_reads_the_pushback_gate() {
     use conductor_core::test_helpers::{
-        insert_test_acceptance_record, insert_test_pushback_gate, insert_test_pushback_stop,
+        insert_test_pushback_gate, insert_test_pushback_record, insert_test_pushback_stop,
         insert_test_repo, insert_test_wf_run, open_test_db_file, test_review_stop_output,
     };
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -3586,7 +3586,7 @@ fn pipeline_review_acceptance_reads_the_pushback_gate() {
         Some("2026-01-01T00:02:30Z"),
         None,
     );
-    insert_test_acceptance_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
+    insert_test_pushback_record(&conn, "s3", "i1", 3, "2026-01-01T00:03:00Z");
 
     let by_run = review_acceptance(home.path(), &["--gate-run", "i1"]);
     assert_eq!(by_run["accepted"], true);

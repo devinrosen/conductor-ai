@@ -528,9 +528,45 @@ fn insert_test_gate(
     .unwrap();
 }
 
-/// The `record-review-acceptance` script step that posted the acceptance.
+/// The `record-review-acceptance` script step that posted the review stop's acceptance.
 pub fn insert_test_acceptance_record(
     conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+) {
+    insert_test_record(
+        conn,
+        "record-review-acceptance",
+        id,
+        run_id,
+        position,
+        started,
+    );
+}
+
+/// The `record-pushback-acceptance` script step, after the pushback gate.
+pub fn insert_test_pushback_record(
+    conn: &Connection,
+    id: &str,
+    run_id: &str,
+    position: i64,
+    started: &str,
+) {
+    insert_test_record(
+        conn,
+        "record-pushback-acceptance",
+        id,
+        run_id,
+        position,
+        started,
+    );
+}
+
+fn insert_test_record(
+    conn: &Connection,
+    step: &str,
     id: &str,
     run_id: &str,
     position: i64,
@@ -540,7 +576,7 @@ pub fn insert_test_acceptance_record(
         conn,
         id,
         run_id,
-        "record-review-acceptance",
+        step,
         "script",
         position,
         started,

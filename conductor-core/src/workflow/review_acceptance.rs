@@ -43,6 +43,8 @@ struct StopKind {
     step: &'static str,
     /// The marker the step emits when it leads to the gate.
     marker: &'static str,
+    /// The script step after the gate that posts the acceptance on the PR.
+    record_step: &'static str,
 }
 
 static STOP_KINDS: [StopKind; 2] = [
@@ -50,16 +52,17 @@ static STOP_KINDS: [StopKind; 2] = [
         gate: "human_approval",
         step: "review-stop",
         marker: "stop_for_review",
+        record_step: "record-review-acceptance",
     },
     StopKind {
         gate: "human_review",
         step: "pushback-disputed",
         marker: "needs_human",
+        record_step: "record-pushback-acceptance",
     },
 ];
 
-/// The script step that posts the acceptance on the PR, and the marker it emits once posted.
-const RECORD_STEP: &str = "record-review-acceptance";
+/// The marker a gate's record step emits once the acceptance is posted.
 const RECORD_MARKER: &str = "acceptance_recorded";
 const SCRIPT_ROLE: &str = "script";
 
@@ -384,7 +387,7 @@ fn recorded(conn: &Connection, gate: &GateRow) -> Result<bool> {
     let rows = stmt.query_map(
         named_params! {
             ":run": gate.run_id,
-            ":step": RECORD_STEP,
+            ":step": gate.kind.record_step,
             ":pos": gate.position,
             ":role": SCRIPT_ROLE,
             ":since": gate.approved_at,
@@ -427,7 +430,7 @@ mod tests {
     use super::*;
     use crate::test_helpers::{
         insert_test_acceptance_record, insert_test_approval_gate, insert_test_pushback_gate,
-        insert_test_pushback_stop, insert_test_repo, insert_test_review_stop,
+        insert_test_pushback_record, insert_test_pushback_stop, insert_test_repo, insert_test_review_stop,
         insert_test_step_output, insert_test_wf_run, insert_test_worktree, setup_db,
         test_review_stop_output,
     };
@@ -524,6 +527,11 @@ mod tests {
         insert_test_acceptance_record(conn, &id, run, position, &started);
     }
 
+    fn pushback_record(conn: &Connection, run: &str, position: i64) {
+        let (id, started) = at(run, position);
+        insert_test_pushback_record(conn, &id, run, position, &started);
+    }
+
     /// Run `i1`, stopped on PR #7 at [`HEAD`], approved by `devin` with a note and recorded.
     fn accepted() -> Connection {
         let conn = setup_db();
@@ -540,7 +548,7 @@ mod tests {
         iterate_run(&conn, "i1");
         pushback(&conn, "i1", 4, HEAD, "false");
         pushback_gate(&conn, "i1", 5, "completed", Some("devin"), true);
-        record(&conn, "i1", 6);
+        pushback_record(&conn, "i1", 6);
         conn
     }
 
@@ -854,6 +862,21 @@ mod tests {
             acceptance_for_pr(&conn, "r1", 7, OTHER_HEAD).unwrap(),
             false,
         );
+    }
+
+    #[test]
+    fn each_gate_is_recorded_only_by_its_own_record_step() {
+        let conn = accepted();
+        conn.execute("DELETE FROM workflow_run_steps WHERE id = 'i1-6'", [])
+            .unwrap();
+        pushback_record(&conn, "i1", 6);
+        assert!(!is_accepted(for_pr(&conn)).recorded);
+
+        let conn = pushback_accepted();
+        conn.execute("DELETE FROM workflow_run_steps WHERE id = 'i1-6'", [])
+            .unwrap();
+        record(&conn, "i1", 6);
+        assert!(!is_accepted(for_pr(&conn)).recorded);
     }
 
     #[test]

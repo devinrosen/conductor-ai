@@ -839,7 +839,7 @@ same `review_stop_pr`, `review_stop_head`, `review_stop_review_id`, `review_stop
 `review_stop_findings` as the review stop, from the run's contexts (`PRIOR_CONTEXTS`) and never from
 comment text, and builds the gate's prompt, `pushback_gate_prompt`: every open blocking finding and
 what each answer does. **Approve** accepts those findings at the reviewed commit, posted by
-`record-review-acceptance`, with the same limits as at the review stop. **Reject** stops the run and
+`record-pushback-acceptance` (the same script as `record-review-acceptance`), with the same limits as at the review stop. **Reject** stops the run and
 accepts nothing: there is no `on_reject` here. In `quick-fix-pr`, whose gate has a fixed prompt, an
 approval accepts nothing. A repo that overrides `pushback-disputed.sh` must emit these fields too: with
 an older copy the gate shows a literal `{{pushback_gate_prompt}}`, and an approval is not accepted.

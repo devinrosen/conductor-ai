@@ -58,20 +58,25 @@ gate_fields() {
              else "**Approve** only ends the loop: the PR will not merge on it, because \($why_not). In the queue the item then fails."
              end),
             "", $reject ]
-        | join("\n"))}' 2>/dev/null <<< "${PRIOR_CONTEXTS}"
+        | join("\n"))}' <<< "${PRIOR_CONTEXTS}"
 }
 
 # emit CONTEXT [PR] [URLS_JSON]
 emit() {
   local fields urls="${3:-}"
   [ -n "${urls}" ] || urls='{}'
-  fields=$(gate_fields "${2:-}" "${urls}") || fields=$(jq -c --arg reject "${REJECT}" '
+  if ! fields=$(gate_fields "${2:-}" "${urls}"); then
+    # quick-fix-pr passes no contexts, so only contexts that were passed are reported.
+    [ -z "${PRIOR_CONTEXTS:-}" ] \
+      || echo "pushback-disputed: could not build the gate record from PRIOR_CONTEXTS" >&2
+    fields=$(jq -c --arg reject "${REJECT}" '
     . + {pushback_gate_prompt: (
       "### The re-review after triage pushed back still requests changes\n\n"
       + "The run'"'"'s review history could not be read, so the findings are not listed here: read the latest conductor "
       + "review and the `[Pushback on ...]` comments on the PR.\n\n"
       + "**Approve** only ends the loop: the PR will not merge on it, because the findings are not known. "
       + "In the queue the item then fails.\n\n" + $reject)}' <<< "${NO_REVIEW_RECORD}")
+  fi
   jq -c --arg context "$1" '{markers: ["needs_human"], context: $context} + .' <<< "${fields}" \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }

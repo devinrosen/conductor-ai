@@ -14,7 +14,7 @@ use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
     create_test_conn, insert_test_acceptance_record, insert_test_approval_gate,
-    insert_test_pushback_gate, insert_test_pushback_stop, insert_test_repo,
+    insert_test_pushback_gate, insert_test_pushback_record, insert_test_pushback_stop, insert_test_repo,
     insert_test_review_stop, insert_test_worktree, make_ticket, seed_workflow_run_on_worktree,
     test_review_stop_output,
 };
@@ -758,7 +758,12 @@ impl Fixture {
                 None,
             );
         }
-        insert_test_acceptance_record(&self.conn, &id("record"), &iterate, 3, &at);
+        let record = if pushback {
+            insert_test_pushback_record
+        } else {
+            insert_test_acceptance_record
+        };
+        record(&self.conn, &id("record"), &iterate, 3, &at);
         self.set_run_status(&run, "completed");
         run
     }
@@ -879,7 +884,7 @@ fn a_pushback_gate_that_is_no_acceptance_parks_the_item() {
         ),
         (
             "UPDATE workflow_run_steps SET status = 'failed' \
-             WHERE step_name = 'record-review-acceptance'",
+             WHERE step_name = 'record-pushback-acceptance'",
             "not posted on the PR",
         ),
         (
