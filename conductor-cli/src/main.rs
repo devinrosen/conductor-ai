@@ -5,6 +5,7 @@ use conductor_core::Conductor;
 
 #[cfg(unix)]
 mod background;
+mod color;
 mod commands;
 mod handlers;
 mod helpers;

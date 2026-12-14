@@ -667,11 +667,13 @@ fn all_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "conductor_queue_status",
-            "The machine-wide milestone queue: every item's state (pending, ready, running, \
+            "The machine-wide milestone queue: each item's state (pending, ready, running, \
              gated, approved, merging, merged, parked, failed, cancelled), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
-             (any repo). `waiting_gate` is set while a `gated` or `merging` item's run waits \
-             for a person at a gate: the `run_id` to answer (conductor_approve_gate or \
+             (any repo). Finished (merged and cancelled) items are left out by default and \
+             counted in `finished_hidden`; `all: true` returns every item. \
+             `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \
+             gate: the `run_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \
              null otherwise. `waiting_for_slot` is set while a `gated` item's gate is answered \
              and its run waits for a free `max_concurrent` slot (`run_id`, `step_name`, \
@@ -681,8 +683,14 @@ fn all_tools() -> Vec<Tool> {
              `parked_reason` and `parked_from` (`run`, `merge` \
              or `dependency`); a `dependency` park names the parked item it waits on in \
              `parked_on`. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
-             merged into its base. Same JSON as `conductor queue status --json`.",
-            schema(&[]),
+             merged into its base. Same JSON as `conductor queue status --json`, which always has \
+             every item and no `finished_hidden`.",
+            schema_typed(&[(
+                "all",
+                "boolean",
+                "Return finished (merged and cancelled) items too (default false)",
+                false,
+            )]),
         ),
         Tool::new(
             "conductor_queue_wait",
@@ -1188,7 +1196,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
-        "conductor_queue_status" => queue::tool_queue_status(conductor),
+        "conductor_queue_status" => queue::tool_queue_status(conductor, args),
         "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),

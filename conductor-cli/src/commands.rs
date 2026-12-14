@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
 
+use crate::color::ColorWhen;
+
 /// Environment variable name used to pass the current agent run ID to subprocesses.
 pub const CONDUCTOR_RUN_ID_ENV: &str = "CONDUCTOR_RUN_ID";
 
@@ -230,12 +232,20 @@ pub enum QueueCommands {
         #[arg(long)]
         force: bool,
     },
-    /// Show every queue item: state, run, PR, the dependencies a waiting item waits on, and the
-    /// gate where a run or merge waits for a person
+    /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
+    /// gate where a run or merge waits for a person. Finished (merged and cancelled) items are
+    /// hidden without `--all`
     Status {
-        /// Output JSON
+        /// Output JSON: every item, never with color
         #[arg(long)]
         json: bool,
+        /// Show finished (merged and cancelled) items too; `--json` always has them
+        #[arg(long)]
+        all: bool,
+        /// When to color the state. `auto` colors only a terminal and honors `NO_COLOR`;
+        /// `always` and `never` override both
+        #[arg(long, value_enum, value_name = "WHEN", default_value = "auto")]
+        color: ColorWhen,
     },
     /// Block until a queue item needs a person (a gate or a parked item), nothing is left to
     /// run, the runner is gone, or the wait times out. Reads only the database
@@ -1069,6 +1079,24 @@ mod tests {
             QueueCommands::Run { foreground: true }
         ));
         assert!(matches!(queue_command(&["stop"]), QueueCommands::Stop));
+    }
+
+    #[test]
+    fn test_queue_status_parses() {
+        match queue_command(&["status"]) {
+            QueueCommands::Status { json, all, color } => {
+                assert!(!json && !all);
+                assert_eq!(color, ColorWhen::Auto);
+            }
+            _ => panic!("expected status"),
+        }
+        match queue_command(&["status", "--json", "--all", "--color", "always"]) {
+            QueueCommands::Status { json, all, color } => {
+                assert!(json && all);
+                assert_eq!(color, ColorWhen::Always);
+            }
+            _ => panic!("expected status"),
+        }
     }
 
     #[test]
