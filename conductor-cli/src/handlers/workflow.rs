@@ -1905,7 +1905,7 @@ fn answer_named_gate(
     let user = std::env::var("USER").unwrap_or_else(|_| "cli".to_string());
     let gate = answer_gate(conn, config, run_id, step_id, &user, answer)?;
     println!("Gate '{}' {done} by {user}.", gate.step_name);
-    // The answered run may wait for a free queue slot (#3801).
+    // The answered run may wait for a free queue slot (#3801) or another merge (#3855).
     if let Some(message) = gate.after.message() {
         println!("{message}");
     }

@@ -2096,6 +2096,10 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
             skip_count
         };
 
+        // The resumed engine opens a new gate row: the one the dead engine waited at must
+        // neither be shown nor answered any more (#3855).
+        crate::workflow::supersede_waiting_gates(conn, &wf_run.id)?;
+
         // Reset run status to Running, under a grace lease so the dead-parent
         // reaper can't fail it before the engine takes ownership (#3076).
         crate::workflow::mark_run_resuming(conn, &wf_run.id)?;

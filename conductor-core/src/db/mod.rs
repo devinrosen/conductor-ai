@@ -4,7 +4,7 @@ pub(crate) mod trace;
 
 use rusqlite::config::DbConfig;
 use rusqlite::types::ToSql;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
@@ -22,6 +22,15 @@ fn configure_connection(conn: &Connection, busy_timeout: Duration) -> Result<()>
     conn.pragma_update(None, "journal_mode", "wal")?;
     conn.pragma_update(None, "foreign_keys", "on")?;
     Ok(())
+}
+
+/// A transaction that takes the write lock when it starts, so that what it reads can't change
+/// before it writes. Claims rely on this: of two claimers, one wins.
+pub(crate) fn immediate(conn: &Connection) -> Result<Transaction<'_>> {
+    Ok(Transaction::new_unchecked(
+        conn,
+        TransactionBehavior::Immediate,
+    )?)
 }
 
 /// Path of the file `conn` is open on, or `None` for an in-memory connection.

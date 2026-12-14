@@ -1,9 +1,9 @@
 //! Holds a queue item's run at an answered gate until it has a `[queue] max_concurrent` slot
-//! (#3801).
+//! (#3801), and a queue item's merge run until no other merge runs (#3855).
 //!
 //! The engine's gate loop checks the gate's timeout, reads the answer with
 //! `get_gate_approval` and acts on it. [`SlotHoldPersistence`] wraps the SQLite persistence and
-//! **blocks** in that read while the answered run has no slot. Reporting the gate as pending
+//! **blocks** in that read while the answered run has no slot, or another merge goes first. Reporting the gate as pending
 //! instead would let its timeout fire. The engine's refresh thread keeps renewing the lease
 //! meanwhile, so the run looks neither stalled nor orphaned.
 //!
@@ -39,7 +39,8 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// How often a held run looks whether it has its slot.
 const HOLD_POLL: Duration = Duration::from_secs(1);
 
-/// [`SqliteWorkflowPersistence`] whose `get_gate_approval` waits for a queue slot. One per run.
+/// [`SqliteWorkflowPersistence`] whose `get_gate_approval` waits for a queue slot or the merge
+/// lane. One per run.
 pub(crate) struct SlotHoldPersistence {
     inner: SqliteWorkflowPersistence,
     conn: Arc<Mutex<Connection>>,
@@ -118,7 +119,7 @@ impl SlotHoldPersistence {
             match self.check(step_id) {
                 Ok(GateHold::Free) => {
                     if let Some(run_id) = &held_run {
-                        tracing::info!("run {run_id}: continuing after waiting for a queue slot");
+                        tracing::info!("run {run_id}: continuing after waiting for the queue");
                     }
                     return Ok(());
                 }
@@ -128,7 +129,7 @@ impl SlotHoldPersistence {
                 }) => {
                     if held_run.is_none() {
                         tracing::info!(
-                            "run {run_id}: gate answered; waiting for a free queue slot"
+                            "run {run_id}: gate answered; waiting for a free queue slot or another merge"
                         );
                         // Look for a cancel before the first sleep.
                         held_run = Some(run_id);
@@ -147,7 +148,7 @@ impl SlotHoldPersistence {
                     }
                 }
                 // Going on because of a busy database would break the cap.
-                Err(e) => tracing::warn!("gate step {step_id}: queue slot check failed: {e}"),
+                Err(e) => tracing::warn!("gate step {step_id}: queue check failed: {e}"),
             }
             std::thread::sleep(self.poll);
         }

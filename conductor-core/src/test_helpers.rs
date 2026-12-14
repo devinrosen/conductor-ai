@@ -485,6 +485,52 @@ pub fn insert_test_acceptance_record(
 /// is free: the first item `gated` with `run_id` as its run, the second `running`. Returns
 /// both item ids.
 pub fn seed_full_queue(conn: &Connection, repo_id: &str, run_id: &str) -> (String, String) {
+    let (held, busy) = queue_two_tickets(conn, repo_id);
+    conn.execute(
+        "UPDATE queue_items SET state = 'gated', workflow_run_id = ?1 WHERE id = ?2",
+        [run_id, held.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE queue_items SET state = 'running' WHERE id = ?1",
+        [&busy],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) VALUES (1, ?1, ?2)",
+        rusqlite::params![std::process::id(), chrono::Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+    (held, busy)
+}
+
+/// Queue two new tickets of `repo_id` with two merges under way: the first item `merging` with
+/// `run_id` as its `verify-and-merge` run, the second `merging` with no run recorded yet, so it
+/// uses the lane. Returns both item ids.
+pub fn seed_busy_merge_lane(conn: &Connection, repo_id: &str, run_id: &str) -> (String, String) {
+    let (held, busy) = queue_two_tickets(conn, repo_id);
+    conn.execute(
+        "UPDATE queue_items SET state = 'merging', merge_run_id = ?1 WHERE id = ?2",
+        [run_id, held.as_str()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE queue_items SET state = 'merging' WHERE id = ?1",
+        [&busy],
+    )
+    .unwrap();
+    // The run's own definition, which has to have the step that lets it give the lane up.
+    let template = crate::workflow_template::get_embedded_template("verify-and-merge").unwrap();
+    let def = crate::workflow::parse_workflow_str(&template.body, "<test>").unwrap();
+    conn.execute(
+        "UPDATE workflow_runs SET definition_snapshot = ?2 WHERE id = ?1",
+        [run_id, &serde_json::to_string(&def).unwrap()],
+    )
+    .unwrap();
+    (held, busy)
+}
+
+fn queue_two_tickets(conn: &Connection, repo_id: &str) -> (String, String) {
     let config = crate::config::Config::default();
     let repo = crate::repo::RepoManager::new(conn, &config)
         .get_by_id(repo_id)
@@ -502,23 +548,7 @@ pub fn seed_full_queue(conn: &Connection, repo_id: &str, run_id: &str) -> (Strin
     let items = crate::queue::add_items(conn, &repo, &tickets, "main", "ticket-to-pr")
         .unwrap()
         .added;
-    let (held, busy) = (items[0].id.clone(), items[1].id.clone());
-    conn.execute(
-        "UPDATE queue_items SET state = 'gated', workflow_run_id = ?1 WHERE id = ?2",
-        [run_id, held.as_str()],
-    )
-    .unwrap();
-    conn.execute(
-        "UPDATE queue_items SET state = 'running' WHERE id = ?1",
-        [&busy],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) VALUES (1, ?1, ?2)",
-        rusqlite::params![std::process::id(), chrono::Utc::now().to_rfc3339()],
-    )
-    .unwrap();
-    (held, busy)
+    (items[0].id.clone(), items[1].id.clone())
 }
 
 pub fn make_ticket(source_id: &str, title: &str) -> TicketInput {

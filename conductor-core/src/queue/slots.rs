@@ -9,19 +9,25 @@
 //! `gated`, and a run in its tree is still `waiting` although a person decided its newest gate
 //! ([`held_answer`]). The engine moves a run out of `waiting` only when it acts on the answer,
 //! and it waits to do so while [`gate_hold`] says so (`workflow::slot_hold`).
+//!
+//! A merge run takes no slot. Its answered gate is held by the merge lane instead
+//! ([`super::lane`], #3855), through the same [`gate_hold`].
 
 use chrono::{DateTime, Utc};
 use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
-use rusqlite::{named_params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{named_params, Connection, OptionalExtension};
 
+use super::lane::Lanes;
 use super::runner::{read_row, stale_after_secs};
 use super::{list_items, set_state, QueueItem, QueueState};
 use crate::config::Config;
+use crate::db::immediate;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
 use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::helpers::gate_step_sql;
+use crate::workflow::manager::takeover::DEAD_PARENT_MSG;
 use crate::workflow::{
     get_workflow_run_status, waiting_gates_in_tree, GateRefusalReason, RUN_TREE_CTE,
 };
@@ -62,6 +68,8 @@ pub enum AfterAnswer {
     Continues,
     /// No queue slot is free: it continues when one is, before any other ready item starts.
     WaitsForSlot,
+    /// Another merge is running: this one continues after it.
+    WaitsForMerge,
 }
 
 impl AfterAnswer {
@@ -73,6 +81,10 @@ impl AfterAnswer {
             AfterAnswer::WaitsForSlot => Some(
                 "The answer is recorded. The run is waiting for a free queue slot and continues \
                  before any other ready item starts.",
+            ),
+            AfterAnswer::WaitsForMerge => Some(
+                "The answer is recorded. Another PR is being merged; this merge continues after \
+                 it, before any other approved item starts.",
             ),
         }
     }
@@ -111,20 +123,17 @@ fn runner_presence(
     })
 }
 
-fn immediate(conn: &Connection) -> Result<Transaction<'_>> {
-    Ok(Transaction::new_unchecked(
-        conn,
-        TransactionBehavior::Immediate,
-    )?)
-}
-
 fn answered_by_person(answered_by: Option<&str>) -> bool {
     answered_by.is_some_and(|by| !by.starts_with(GATE_RESOLVER_ACTOR_PREFIX))
 }
 
 /// The answered gate in `root_run_id`'s tree that its run hasn't acted on yet, the first
 /// answered one if there are several. For a `gated` item it means the run waits for a slot;
-/// for a `running` one, that the engine is about to continue.
+/// for a `running` one, that the engine is about to continue; for a `merging` one, that the
+/// run waits for the lane or is about to continue.
+///
+/// A run whose engine died counts too when the dead-parent reaper changed its status: nothing
+/// may have started after the gate then.
 pub(crate) fn held_answer(conn: &Connection, root_run_id: &str) -> Result<Option<WaitingForSlot>> {
     let sql = format!(
         "{RUN_TREE_CTE}
@@ -135,7 +144,13 @@ pub(crate) fn held_answer(conn: &Connection, root_run_id: &str) -> Result<Option
            WHERE g.workflow_run_id = r.id AND {newest}
            ORDER BY datetime(g.started_at) DESC, g.position DESC, g.id DESC LIMIT 1)
          WHERE r.id IN (SELECT id FROM tree)
-           AND r.status = 'waiting'
+           AND (r.status = 'waiting'
+             OR ((r.status = 'needs_resume' OR (r.status = 'failed' AND r.error = :dead_parent))
+               AND NOT EXISTS (
+                 SELECT 1 FROM workflow_run_steps n
+                 WHERE n.workflow_run_id = r.id AND n.id != s.id
+                   AND (datetime(n.started_at) > datetime(s.ended_at)
+                     OR n.position > s.position))))
            AND s.ended_at IS NOT NULL
            AND NOT EXISTS (
              SELECT 1 FROM workflow_run_steps w
@@ -143,16 +158,21 @@ pub(crate) fn held_answer(conn: &Connection, root_run_id: &str) -> Result<Option
         newest = gate_step_sql("g"),
         open = gate_step_sql("w"),
     );
-    let answered = query_collect(conn, &sql, named_params! { ":root": root_run_id }, |r| {
-        Ok((
-            WaitingForSlot {
-                run_id: r.get(0)?,
-                step_name: r.get(1)?,
-                answered_at: r.get(2)?,
-            },
-            r.get::<_, Option<String>>(3)?,
-        ))
-    })?;
+    let answered = query_collect(
+        conn,
+        &sql,
+        named_params! { ":root": root_run_id, ":dead_parent": DEAD_PARENT_MSG },
+        |r| {
+            Ok((
+                WaitingForSlot {
+                    run_id: r.get(0)?,
+                    step_name: r.get(1)?,
+                    answered_at: r.get(2)?,
+                },
+                r.get::<_, Option<String>>(3)?,
+            ))
+        },
+    )?;
     Ok(answered
         .into_iter()
         .filter(|(_, by)| answered_by_person(by.as_deref()))
@@ -231,9 +251,17 @@ pub(super) fn mark_gated(conn: &Connection, item_id: &str, run_id: &str) -> Resu
     Ok(true)
 }
 
-/// The `gated` item whose own run is `run_id` or an ancestor of it. A merge run is never
-/// matched: the merge lane is outside `max_concurrent`.
-fn gated_item_of_run(conn: &Connection, run_id: &str) -> Result<Option<String>> {
+/// What an answered gate's run needs from the queue before it continues.
+enum Needs {
+    /// A `max_concurrent` slot, for this `gated` item.
+    Slot(String),
+    /// The merge lane, for this `merging` item.
+    Lane(String),
+}
+
+/// The `gated` item whose own run, or the `merging` item whose merge run, is `run_id` or an
+/// ancestor of it.
+fn needs_of_run(conn: &Connection, run_id: &str) -> Result<Option<Needs>> {
     Ok(conn
         .query_row(
             "WITH RECURSIVE up(id) AS (
@@ -242,52 +270,72 @@ fn gated_item_of_run(conn: &Connection, run_id: &str) -> Result<Option<String>> 
                SELECT r.parent_workflow_run_id FROM workflow_runs r JOIN up ON r.id = up.id
                WHERE r.parent_workflow_run_id IS NOT NULL
              )
-             SELECT id FROM queue_items
-             WHERE state = 'gated' AND workflow_run_id IN (SELECT id FROM up) LIMIT 1",
+             SELECT id, state FROM queue_items
+             WHERE (state = 'gated' AND workflow_run_id IN (SELECT id FROM up))
+                OR (state = 'merging' AND merge_run_id IN (SELECT id FROM up)) LIMIT 1",
             named_params! { ":run": run_id },
-            |r| r.get(0),
+            |r| {
+                let id = r.get(0)?;
+                Ok(match r.get::<_, QueueState>(1)? {
+                    QueueState::Merging => Needs::Lane(id),
+                    _ => Needs::Slot(id),
+                })
+            },
         )
         .optional()?)
 }
 
-/// The gate step's run and who answered it.
-fn gate_row(conn: &Connection, step_id: &str) -> Result<Option<(String, Option<String>)>> {
-    Ok(conn
-        .query_row(
-            "SELECT workflow_run_id, gate_approved_by FROM workflow_run_steps WHERE id = :id",
-            named_params! { ":id": step_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+/// Does the answered merge `item_id` have to let another one go first?
+fn merge_is_blocked(conn: &Connection, item_id: &str, no_runner: bool) -> Result<bool> {
+    let lanes = Lanes::read(conn, &list_items(conn)?, no_runner)?;
+    Ok(lanes.is_held(item_id) && lanes.blocker(item_id).is_some())
 }
 
 /// Whether the engine may act on an answered gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateHold {
     Free,
-    /// The run has no slot yet. `runner_silent`: the runner that would grant it is alive but
-    /// hasn't heartbeated for a while.
+    /// The run has no slot yet, or another merge runs. `runner_silent`: the runner that would
+    /// grant the slot is alive but hasn't heartbeated for a while. Never set for a merge: it
+    /// waits for the other merge, not for the runner.
     Held {
         run_id: String,
         runner_silent: bool,
     },
 }
 
-/// Does the run at the answered gate `step_id` have to wait for a queue slot? Only when a
-/// person answered it, its run belongs to a `gated` item and a runner is there to grant one.
+/// Does the run at the answered gate `step_id` have to wait? Only when a person answered it and
+/// its run belongs to a `gated` item, with a runner there to grant a slot, or to a `merging`
+/// item whose turn it isn't.
 pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Result<GateHold> {
-    let Some((run_id, answered_by)) = gate_row(conn, step_id)? else {
+    let Some(target) = answer_target(conn, step_id)? else {
         return Ok(GateHold::Free);
     };
-    if !answered_by_person(answered_by.as_deref()) || gated_item_of_run(conn, &run_id)?.is_none() {
+    let run_id = target.run_id;
+    if !answered_by_person(target.answered_by.as_deref()) {
         return Ok(GateHold::Free);
     }
+    let Some(needs) = needs_of_run(conn, &run_id)? else {
+        return Ok(GateHold::Free);
+    };
     let presence = runner_presence(
         conn,
         config,
         Utc::now(),
         &crate::process_utils::pid_is_alive,
     )?;
+    if let Needs::Lane(item_id) = needs {
+        return Ok(
+            if merge_is_blocked(conn, &item_id, presence == RunnerPresence::Gone)? {
+                GateHold::Held {
+                    run_id,
+                    runner_silent: false,
+                }
+            } else {
+                GateHold::Free
+            },
+        );
+    }
     Ok(match presence {
         RunnerPresence::Gone => GateHold::Free,
         RunnerPresence::Live | RunnerPresence::Silent => GateHold::Held {
@@ -308,7 +356,8 @@ pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Re
 /// The run of a `gated` queue item continues when a slot is free and no run answered earlier
 /// waits for it, or when no runner is there to grant one later. The item then takes the slot in
 /// the same transaction as the answer. An item that is still `running` (the runner hasn't seen
-/// the gate yet) kept its slot. Any other run isn't the queue's to hold.
+/// the gate yet) kept its slot. The merge run of a `merging` item continues when no other merge
+/// runs and none was answered earlier. Any other run isn't the queue's to hold.
 pub fn answer_gate(
     conn: &Connection,
     config: &Config,
@@ -369,9 +418,17 @@ pub(super) fn answer_gate_with(
             crate::workflow::reject_gate(&tx, step_id, by, feedback)?;
         }
     }
-    let after = match gated_item_of_run(&tx, run_id)? {
+    let after = match needs_of_run(&tx, run_id)? {
         None => AfterAnswer::Continues,
-        Some(item_id) => {
+        Some(Needs::Lane(item_id)) => {
+            let no_runner = runner_presence(&tx, config, now, alive)? == RunnerPresence::Gone;
+            if merge_is_blocked(&tx, &item_id, no_runner)? {
+                AfterAnswer::WaitsForMerge
+            } else {
+                AfterAnswer::Continues
+            }
+        }
+        Some(Needs::Slot(item_id)) => {
             let continues = runner_presence(&tx, config, now, alive)? == RunnerPresence::Gone
                 || (free_slots(&tx, config)? > 0
                     && held_items(&tx)?.iter().all(|held| held.id == item_id));

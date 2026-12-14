@@ -31,6 +31,10 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
     )
 }
 
+/// SQL list of the gate types that a person decides. Interpolate inside `IN ( … )`. The other
+/// types are decided by a resolver inside the engine.
+pub(crate) const HUMAN_GATE_TYPES_SQL: &str = "'human_approval', 'human_review'";
+
 /// SQL predicate matching the gates that can still be answered, for a `workflow_run_steps`
 /// table aliased as `alias`.
 pub(crate) fn open_gate_sql(alias: &str) -> String {
