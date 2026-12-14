@@ -895,7 +895,11 @@ fn an_answer_that_names_no_waiting_gate_of_the_run_changes_nothing() {
         (None, "gate_step_id_required", "step ID"),
         (Some("  "), "gate_step_id_required", "step ID"),
         (Some("nope"), "gate_not_waiting", "no such step"),
-        (Some("other-id"), "gate_not_waiting", "it belongs to run run2"),
+        (
+            Some("other-id"),
+            "gate_not_waiting",
+            "it belongs to run run2",
+        ),
         (Some("build-id"), "gate_not_waiting", "it is not a gate"),
         (Some("late-id"), "gate_not_waiting", "it timed out"),
     ] {

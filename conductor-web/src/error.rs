@@ -39,9 +39,7 @@ impl ErrorResponse {
 fn gate_refusal_response(refusal: GateRefusal) -> Response {
     tracing::warn!("gate answer refused: {refusal}");
     let (status, error) = match refusal.reason {
-        GateRefusalReason::StepIdMissing => {
-            (StatusCode::UNPROCESSABLE_ENTITY, refusal.to_string())
-        }
+        GateRefusalReason::StepIdMissing => (StatusCode::UNPROCESSABLE_ENTITY, refusal.to_string()),
         GateRefusalReason::AlreadyAnswered { .. } => (StatusCode::CONFLICT, refusal.message()),
         GateRefusalReason::NotWaiting { .. } => (StatusCode::CONFLICT, refusal.to_string()),
     };
