@@ -20,6 +20,8 @@ pub(super) fn tool_approve_gate(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let run_id = require_arg!(args, "run_id");
+    // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
+    let step_id = get_arg(args, "step_id");
     let feedback = get_arg(args, "feedback");
 
     // Optional selections: JSON array of strings, e.g. ["finding-1","finding-2"]
@@ -33,22 +35,12 @@ pub(super) fn tool_approve_gate(
             });
 
     let conn = &conductor.conn;
-    let step = match conductor_core::workflow::find_waiting_gate(conn, run_id) {
-        Ok(Some(s)) => s,
-        Ok(None) => return tool_err(format!("No waiting gate found for run {run_id}")),
-        Err(e) => return tool_err(e),
-    };
-    let context_out = selections
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(conductor_core::workflow::helpers::format_gate_selection_context);
     let answer = GateAnswer::Approve {
         feedback,
         selections: selections.as_deref(),
-        context_out,
     };
-    match answer_gate(conn, &conductor.config, &step.id, "mcp", answer) {
-        Ok(after) => answered("approved", run_id, after),
+    match answer_gate(conn, &conductor.config, run_id, step_id, "mcp", answer) {
+        Ok(gate) => answered("approved", run_id, gate.after),
         Err(e) => tool_err(e),
     }
 }
@@ -58,16 +50,13 @@ pub(super) fn tool_reject_gate(
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let run_id = require_arg!(args, "run_id");
+    // Not `require_arg!`: the refusal of an answer without it names the waiting gate.
+    let step_id = get_arg(args, "step_id");
     let conn = &conductor.conn;
     let feedback = get_arg(args, "feedback");
-    let step = match conductor_core::workflow::find_waiting_gate(conn, run_id) {
-        Ok(Some(s)) => s,
-        Ok(None) => return tool_err(format!("No waiting gate found for run {run_id}")),
-        Err(e) => return tool_err(e),
-    };
     let answer = GateAnswer::Reject { feedback };
-    match answer_gate(conn, &conductor.config, &step.id, "mcp", answer) {
-        Ok(after) => answered("rejected", run_id, after),
+    match answer_gate(conn, &conductor.config, run_id, step_id, "mcp", answer) {
+        Ok(gate) => answered("rejected", run_id, gate.after),
         Err(e) => tool_err(e),
     }
 }
@@ -89,6 +78,12 @@ mod tests {
     fn args_with(key: &str, val: &str) -> serde_json::Map<String, Value> {
         let mut m = serde_json::Map::new();
         m.insert(key.to_string(), Value::String(val.to_string()));
+        m
+    }
+
+    fn answer_args(run_id: &str, step_id: &str) -> serde_json::Map<String, Value> {
+        let mut m = args_with("run_id", run_id);
+        m.insert("step_id".to_string(), Value::String(step_id.to_string()));
         m
     }
 
@@ -188,9 +183,9 @@ mod tests {
     #[test]
     fn test_dispatch_approve_gate_success() {
         let (_f, conductor) = make_test_conductor();
-        let (run_id, _step_id) = make_waiting_gate(&conductor);
+        let (run_id, step_id) = make_waiting_gate(&conductor);
 
-        let args = args_with("run_id", &run_id);
+        let args = answer_args(&run_id, &step_id);
         let result = tool_approve_gate(&conductor, &args);
         assert_ne!(
             result.is_error,
@@ -212,9 +207,9 @@ mod tests {
     #[test]
     fn test_dispatch_reject_gate_success() {
         let (_f, conductor) = make_test_conductor();
-        let (run_id, _step_id) = make_waiting_gate(&conductor);
+        let (run_id, step_id) = make_waiting_gate(&conductor);
 
-        let args = args_with("run_id", &run_id);
+        let args = answer_args(&run_id, &step_id);
         let result = tool_reject_gate(&conductor, &args);
         assert_ne!(
             result.is_error,
@@ -234,6 +229,25 @@ mod tests {
     }
 
     #[test]
+    fn test_gate_answer_without_a_waiting_step_id_is_refused() {
+        type Tool = fn(&Conductor, &serde_json::Map<String, Value>) -> CallToolResult;
+        for tool in [tool_approve_gate as Tool, tool_reject_gate as Tool] {
+            let (_f, conductor) = make_test_conductor();
+            let (run_id, step_id) = make_waiting_gate(&conductor);
+            for args in [args_with("run_id", &run_id), answer_args(&run_id, "nope")] {
+                let result = tool(&conductor, &args);
+                assert_eq!(result.is_error, Some(true));
+                let text = result.content[0].as_text().unwrap().text.clone();
+                assert!(text.contains("human_review"), "got: {text}");
+                assert!(text.contains(&step_id), "got: {text}");
+            }
+            let steps =
+                conductor_core::workflow::get_workflow_steps(&conductor.conn, &run_id).unwrap();
+            assert!(conductor_core::workflow::is_waiting_gate(&steps[0]));
+        }
+    }
+
+    #[test]
     fn test_gate_replies_say_when_the_run_waits_for_a_queue_slot() {
         type Tool = fn(&Conductor, &serde_json::Map<String, Value>) -> CallToolResult;
         for (tool, verb) in [
@@ -241,11 +255,11 @@ mod tests {
             (tool_reject_gate as Tool, "rejected"),
         ] {
             let (_f, conductor) = make_test_conductor();
-            let (run_id, _step_id) = make_waiting_gate(&conductor);
+            let (run_id, step_id) = make_waiting_gate(&conductor);
             conductor_core::test_helpers::insert_test_repo(&conductor.conn, "rq", "queued", "/q");
             conductor_core::test_helpers::seed_full_queue(&conductor.conn, "rq", &run_id);
 
-            let result = tool(&conductor, &args_with("run_id", &run_id));
+            let result = tool(&conductor, &answer_args(&run_id, &step_id));
             assert_ne!(result.is_error, Some(true));
             let text = result.content[0].as_text().unwrap().text.clone();
             assert!(text.contains(verb), "got: {text}");
@@ -259,10 +273,9 @@ mod tests {
     #[test]
     fn test_dispatch_approve_gate_with_feedback() {
         let (_f, conductor) = make_test_conductor();
-        let (run_id, _step_id) = make_waiting_gate(&conductor);
+        let (run_id, step_id) = make_waiting_gate(&conductor);
 
-        let mut args = serde_json::Map::new();
-        args.insert("run_id".to_string(), Value::String(run_id.clone()));
+        let mut args = answer_args(&run_id, &step_id);
         args.insert("feedback".to_string(), Value::String("LGTM".to_string()));
         let result = tool_approve_gate(&conductor, &args);
         assert_ne!(result.is_error, Some(true));
@@ -277,10 +290,9 @@ mod tests {
     #[test]
     fn test_dispatch_reject_gate_with_feedback() {
         let (_f, conductor) = make_test_conductor();
-        let (run_id, _step_id) = make_waiting_gate(&conductor);
+        let (run_id, step_id) = make_waiting_gate(&conductor);
 
-        let mut args = serde_json::Map::new();
-        args.insert("run_id".to_string(), Value::String(run_id.clone()));
+        let mut args = answer_args(&run_id, &step_id);
         args.insert(
             "feedback".to_string(),
             Value::String("Needs more work".to_string()),

@@ -219,6 +219,7 @@ fn fire_gates(conn: &Connection, hooks: NotifyHooks<'_>, run_id: &str, won: &[&W
     let event = if won.len() == 1 {
         let (repo_slug, branch) = parse_target_label(target_label);
         gate_event(&GateNotificationParams {
+            workflow_run_id: run_id,
             step_id: &step.id,
             step_name: &step.step_name,
             workflow_name,
@@ -235,6 +236,7 @@ fn fire_gates(conn: &Connection, hooks: NotifyHooks<'_>, run_id: &str, won: &[&W
             workflow_name,
             target_label,
             gate_types: types.iter().map(Option::as_ref).collect(),
+            step_ids: won.iter().map(|(s, _, _)| s.id.as_str()).collect(),
             count: won.len(),
         })
     };
@@ -392,7 +394,8 @@ mod tests {
         let hook = HookConfig::shell(
             "gate.waiting",
             format!(
-                "echo \"$RUNKON_NOTIFY_FIELD_STEP_NAME\" >> '{}'",
+                "echo \"$RUNKON_NOTIFY_FIELD_STEP_NAME|$RUNKON_NOTIFY_FIELD_WORKFLOW_RUN_ID|\
+                 $RUNKON_NOTIFY_FIELD_STEP_ID$RUNKON_NOTIFY_FIELD_STEP_IDS\" >> '{}'",
                 out.display()
             ),
         );
@@ -418,7 +421,13 @@ mod tests {
                 .collect();
         }
         lines.sort();
-        assert_eq!(lines, ["2 gates pending", "g1"]);
+        assert_eq!(
+            lines,
+            [
+                format!("2 gates pending|run1|{},{}", ids[1], ids[2]),
+                format!("g1|run1|{}", ids[0]),
+            ]
+        );
     }
 
     #[test]

@@ -35,6 +35,15 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
 /// types are decided by a resolver inside the engine.
 pub(crate) const HUMAN_GATE_TYPES_SQL: &str = "'human_approval', 'human_review'";
 
+/// SQL predicate matching the gates that can still be answered, for a `workflow_run_steps`
+/// table aliased as `alias`.
+pub(crate) fn open_gate_sql(alias: &str) -> String {
+    format!(
+        "({gate} AND {alias}.gate_approved_at IS NULL AND {alias}.status IN ('running', 'waiting'))",
+        gate = gate_step_sql(alias),
+    )
+}
+
 /// Fill a missing `gate_type` from the step name (the DSL guarantees they match).
 pub(crate) fn backfill_gate_type(mut step: super::WorkflowRunStep) -> super::WorkflowRunStep {
     if step.gate_type.is_none() && is_gate_step(&step) {
@@ -55,7 +64,7 @@ pub(crate) fn parse_gate_timeout_secs(s: &str) -> Option<i64> {
 }
 
 /// Format a list of gate selections into a human-readable context string.
-pub fn format_gate_selection_context(items: &[String]) -> String {
+pub(crate) fn format_gate_selection_context(items: &[String]) -> String {
     let mut out = String::from("User selected the following items:\n");
     for item in items {
         out.push_str("- ");

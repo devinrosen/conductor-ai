@@ -111,10 +111,12 @@ conductor workflow run <name> [--input k=v] [--dry-run]
 conductor workflow cancel <run-id>
 conductor workflow runs [--worktree id]              # run history
 conductor workflow run-show <run-id>                 # per-step detail
-conductor workflow gate-approve  <run-id>
-conductor workflow gate-reject   <run-id> [--feedback "<text>"]
-conductor workflow gate-feedback <run-id> "<text>"
+conductor workflow gate-approve  <run-id> --step-id <step-id>
+conductor workflow gate-reject   <run-id> --step-id <step-id> [--feedback "<text>"]
+conductor workflow gate-feedback <run-id> --step-id <step-id> "<text>"
 ```
+
+A gate answer names its gate by step ID, which `run-show`, `workflow wait` and `queue status` print. If that gate was already answered, the answer is refused and nothing changes.
 
 Workflow files live in `.conductor/workflows/<name>.wf`. Agent prompts live in `.conductor/agents/<name>.md`. The DSL supports sequential steps, `parallel` blocks, `if`/`unless`/`while`/`do-while` control flow, `gate` steps for human or automated approvals, `always` cleanup blocks, and `call workflow` for shallow composition.
 

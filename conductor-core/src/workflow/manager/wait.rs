@@ -40,7 +40,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::error::{ConductorError, Result};
-use crate::workflow::{ConductorWorkflowRun, WorkflowRunStatus, WorkflowStepStatus};
+use crate::workflow::{ConductorWorkflowRun, OpenGate, WorkflowRunStatus, WorkflowStepStatus};
 
 use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
 use crate::workflow::helpers::{gate_step_sql, gate_type_or_name, parse_gate_options};
@@ -51,7 +51,7 @@ use super::failure_chain::{
 };
 use super::helpers::waiting_gate_step_row_mapper;
 use super::lease::{engine_lease_ttl_secs, lease_confirm_window};
-use super::queries::{get_workflow_run, get_workflow_steps};
+use super::queries::{find_waiting_gate, get_workflow_run, get_workflow_steps};
 
 /// How often the wait loop re-checks the run.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -199,6 +199,16 @@ pub struct WaitGateSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     pub waiting_since: Option<String>,
+}
+
+impl WaitGateSummary {
+    /// The command that approves this gate.
+    pub fn approve_command(&self) -> String {
+        format!(
+            "conductor workflow gate-approve {} --step-id {}",
+            self.run_id, self.step_id
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -523,6 +533,29 @@ pub(crate) fn waiting_gates_in_tree(
         });
     }
     Ok(gates)
+}
+
+/// The gates an answer to `run_id` can be meant for: those waiting in its run tree, oldest
+/// first. With none, the run's own gate that can still be answered although its run ended or
+/// its step is only `running`.
+pub fn open_gates(conn: &Connection, run_id: &str) -> Result<Vec<OpenGate>> {
+    let waiting = waiting_gates_in_tree(conn, run_id)?;
+    if !waiting.is_empty() {
+        return Ok(waiting.into_iter().map(OpenGate::from).collect());
+    }
+    Ok(find_waiting_gate(conn, run_id)?
+        .map(OpenGate::from)
+        .into_iter()
+        .collect())
+}
+
+/// The gates to report for `run`: its [`open_gates`], and none once the run has ended. An ended
+/// run waits for nobody, although its last gate can still take an answer.
+pub fn gates_to_report(conn: &Connection, run: &ConductorWorkflowRun) -> Result<Vec<OpenGate>> {
+    if run.status.is_terminal() {
+        return Ok(Vec::new());
+    }
+    open_gates(conn, &run.id)
 }
 
 /// Classify one snapshot. `Some` if the run is finished, stalled or waiting at a gate, `None` to keep polling.
@@ -884,6 +917,7 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
                     "gate: {} [{}] in run {} ({})\n",
                     g.step_name, g.gate_type, g.run_id, g.workflow_name
                 ));
+                out.push_str(&format!("  step ID: {}\n", g.step_id));
                 if let Some(p) = &g.prompt {
                     let mut lines = p.lines();
                     out.push_str(&format!("  prompt: {}\n", lines.next().unwrap_or("")));
@@ -907,16 +941,12 @@ pub fn format_wait_summary(s: &WaitSummary) -> String {
                         out.push_str(&format!("    {line}\n"));
                     }
                 }
+                out.push_str(&format!("  approve: {}\n", g.approve_command()));
             }
-            let gate_run = s
-                .gates
-                .first()
-                .map(|g| g.run_id.as_str())
-                .unwrap_or(&s.run_id);
-            out.push_str(&format!(
-                "hint: waiting for a person. Approve with `conductor workflow gate-approve {gate_run}` \
-                 (or conductor_approve_gate), then wait again.\n"
-            ));
+            out.push_str(
+                "hint: waiting for a person. Approve with the command above (or \
+                 conductor_approve_gate with the gate's run_id and step_id), then wait again.\n",
+            );
         }
         WaitOutcome::Timeout => {
             out.push_str(&format!(
@@ -2108,7 +2138,11 @@ mod tests {
         assert!(text.contains("  options: a, b"));
         assert!(text.contains("  plan: /x/PLAN.md"));
         assert!(text.contains("  context:\n    Questions:\n    1. Q\n       Default: D\n"));
-        assert!(text.contains("conductor workflow gate-approve kid1"));
+        assert!(text.contains("  step ID: s1\n"), "{text}");
+        assert!(
+            text.contains("  approve: conductor workflow gate-approve kid1 --step-id s1\n"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -845,7 +845,12 @@ mod tests {
         let text = result_text(&result);
         assert!(text.starts_with("outcome: gate_waiting"), "got: {text}");
         assert!(text.contains("human_review"), "got: {text}");
-        assert!(text.contains("gate-approve"), "got: {text}");
+        let step_id: String = conductor
+            .conn
+            .query_row("SELECT id FROM workflow_run_steps", [], |r| r.get(0))
+            .unwrap();
+        let command = format!("gate-approve {id} --step-id {step_id}");
+        assert!(text.contains(&command), "got: {text}");
     }
 
     #[test]

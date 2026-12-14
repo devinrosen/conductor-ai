@@ -75,6 +75,13 @@ impl SlotHoldPersistence {
         }
     }
 
+    /// Record a decision the engine made itself, unless the gate was answered meanwhile. After
+    /// an error the gate loop reads the stored answer on its next poll (#3822).
+    fn decide(&self, write: impl FnOnce(&Connection) -> crate::error::Result<()>) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        write(&conn).map_err(|e| EngineError::Persistence(e.to_string()))
+    }
+
     /// Reads under the shared connection's lock, and releases it before the caller sleeps: the
     /// lease refresh thread needs the same connection.
     fn check(&self, step_id: &str) -> crate::error::Result<GateHold> {
@@ -172,12 +179,11 @@ impl GateApprovalStore for SlotHoldPersistence {
         feedback: Option<&str>,
         selections: Option<&[String]>,
     ) -> Result<()> {
-        self.inner
-            .approve_gate(step_id, approved_by, feedback, selections)
+        self.decide(|conn| super::approve_gate(conn, step_id, approved_by, feedback, selections))
     }
 
     fn reject_gate(&self, step_id: &str, rejected_by: &str, feedback: Option<&str>) -> Result<()> {
-        self.inner.reject_gate(step_id, rejected_by, feedback)
+        self.decide(|conn| super::reject_gate(conn, step_id, rejected_by, feedback))
     }
 }
 
@@ -304,7 +310,7 @@ mod tests {
                 None,
             );
             let item_id = queued.then(|| seed_full_queue(&conn, "r1", "run1").0);
-            crate::workflow::approve_gate(&conn, "step1", "alice", Some("go"), None, None).unwrap();
+            crate::workflow::approve_gate(&conn, "step1", "alice", Some("go"), None).unwrap();
             let conn = Arc::new(Mutex::new(conn));
             let persistence = Arc::new(SlotHoldPersistence::with_timing(
                 Arc::clone(&conn),
@@ -373,6 +379,32 @@ mod tests {
         let h = Held::new(true, LONG);
         h.sql("UPDATE workflow_run_steps SET gate_approved_by = 'gate_resolver:pr_checks'");
         assert_approved(h.persistence.get_gate_approval("step1"));
+    }
+
+    #[test]
+    fn a_resolver_decision_does_not_replace_a_persons_answer() {
+        let h = Held::new(false, LONG);
+        let resolver = "gate_resolver:pr_checks";
+        let p = &h.persistence;
+        for refused in [
+            p.approve_gate("step1", resolver, Some("green"), None),
+            p.reject_gate("step1", resolver, Some("red")),
+        ] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("already approved by alice"), "{error}");
+        }
+        assert_approved(p.get_gate_approval("step1"));
+        let by: String = h
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT gate_approved_by FROM workflow_run_steps WHERE id = 'step1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(by, "alice");
     }
 
     #[test]

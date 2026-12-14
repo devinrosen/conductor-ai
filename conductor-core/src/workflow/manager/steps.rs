@@ -6,6 +6,8 @@ use rusqlite::Connection;
 
 use super::helpers::execute_sql;
 use crate::error::{ConductorError, Result};
+use crate::workflow::gate_refusal::{ensure_open, refused_step};
+use crate::workflow::helpers::open_gate_sql;
 use crate::workflow::{GateType, WorkflowStepStatus};
 
 pub fn insert_step(
@@ -300,15 +302,20 @@ pub fn add_step_metrics_from_agent_run(
 /// Called from conductor-core web/TUI handlers, not from within the engine.
 /// The engine-facing path is `GateApprovalStore::approve_gate` on the
 /// `WorkflowPersistence` trait in runkon-flow.
+///
+/// The first answer wins: a step that isn't an open gate any more is left as it is, with
+/// [`ConductorError::GateAnswerRefused`].
 pub fn approve_gate(
     conn: &Connection,
     step_id: &str,
     approved_by: &str,
     feedback: Option<&str>,
     selections: Option<&[String]>,
-    context_out: Option<String>,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
+
+    // Before the selections, so a late answer hears that it is late.
+    ensure_open(conn, step_id)?;
 
     // Validate selections against stored gate options if provided
     if let Some(selections) = selections {
@@ -317,12 +324,20 @@ pub fn approve_gate(
 
     let selections_json = crate::workflow::helpers::serialize_gate_selections(selections)?;
 
-    execute_sql(
-        conn,
-        "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
+    // What the steps after the gate see of the choice.
+    let context_out = selections
+        .filter(|s| !s.is_empty())
+        .map(crate::workflow::helpers::format_gate_selection_context);
+
+    let changed = conn.execute(
+        &format!(
+            "UPDATE workflow_run_steps SET gate_approved_at = :now, \
+             gate_approved_by = :approved_by, \
              gate_feedback = :feedback, gate_selections = :selections_json, \
              context_out = COALESCE(:context_out, context_out), \
-             status = 'completed', ended_at = :now WHERE id = :id",
+             status = 'completed', ended_at = :now WHERE id = :id AND {open}",
+            open = open_gate_sql("workflow_run_steps"),
+        ),
         named_params![
             ":now": now,
             ":approved_by": approved_by,
@@ -331,7 +346,12 @@ pub fn approve_gate(
             ":context_out": context_out,
             ":id": step_id,
         ],
-    )
+    )?;
+    // Another connection can have answered since the check above.
+    if changed == 0 {
+        return Err(refused_step(conn, step_id));
+    }
+    Ok(())
 }
 
 /// API-layer bypass: writes a gate rejection directly to SQLite.
@@ -344,11 +364,24 @@ pub fn reject_gate(
     feedback: Option<&str>,
 ) -> Result<()> {
     let now = Utc::now().to_rfc3339();
-    execute_sql(conn,
-            "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
-             status = 'failed', ended_at = :ended_at WHERE id = :id",
-            named_params![":rejected_by": rejected_by, ":feedback": feedback, ":ended_at": now, ":id": step_id],
-        )
+    let changed = conn.execute(
+        &format!(
+            "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, \
+             gate_feedback = :feedback, \
+             status = 'failed', ended_at = :ended_at WHERE id = :id AND {open}",
+            open = open_gate_sql("workflow_run_steps"),
+        ),
+        named_params![
+            ":rejected_by": rejected_by,
+            ":feedback": feedback,
+            ":ended_at": now,
+            ":id": step_id,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(refused_step(conn, step_id));
+    }
+    Ok(())
 }
 
 /// `step_error` on a gate row that a resume or a takeover replaced.

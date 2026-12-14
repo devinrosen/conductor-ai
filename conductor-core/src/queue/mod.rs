@@ -64,7 +64,7 @@ pub use retry::{
     RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use runner::RunnerStatus;
-pub use slots::{answer_gate, AfterAnswer, GateAnswer, WaitingForSlot};
+pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};
 pub use wait::{
     format_queue_wait, format_queue_wait_progress, wait_for_queue, wait_json, QueueWaitCause,
     QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress, QueueWaitSummary,
@@ -1077,6 +1077,8 @@ pub struct QueueStatusBlocker {
 pub struct QueueStatusGate {
     /// The run that owns the gate (a child's, maybe): the one to answer.
     pub run_id: String,
+    /// The gate's step, which an answer has to name.
+    pub step_id: String,
     pub step_name: String,
     pub gate_type: String,
     pub prompt: Option<String>,
@@ -1211,7 +1213,7 @@ impl From<&WaitGateSummary> for QueueStatusGate {
         let WaitGateSummary {
             run_id,
             workflow_name: _,
-            step_id: _,
+            step_id,
             step_name,
             gate_type,
             prompt,
@@ -1223,6 +1225,7 @@ impl From<&WaitGateSummary> for QueueStatusGate {
         } = g.clone();
         QueueStatusGate {
             run_id,
+            step_id,
             step_name,
             gate_type,
             prompt,
