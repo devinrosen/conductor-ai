@@ -59,6 +59,7 @@ pub fn gate_notification_text(
 
 /// Parameters for `gate_event`.
 pub struct GateNotificationParams<'a> {
+    pub workflow_run_id: &'a str,
     pub step_id: &'a str,
     pub step_name: &'a str,
     pub workflow_name: &'a str,
@@ -98,7 +99,8 @@ pub fn should_notify_gate(config: &NotificationConfig, gate_type: Option<&GateTy
 /// Longest `gate_prompt` field, in bytes: shell hooks get it as an environment variable.
 pub(crate) const MAX_GATE_PROMPT_BYTES: usize = 8 * 1024;
 
-/// Build the `gate.waiting` event for one gate. `run_id` holds the workflow step id.
+/// Build the `gate.waiting` event for one gate. `run_id` holds the workflow step id, as it
+/// always has; an answer needs `workflow_run_id` and `step_id`.
 /// `gate_prompt` is left out when the gate has no prompt.
 pub(crate) fn gate_event(params: &GateNotificationParams<'_>) -> Event {
     let label = notification_body(params.workflow_name, params.target_label);
@@ -117,6 +119,8 @@ pub(crate) fn gate_event(params: &GateNotificationParams<'_>) -> Event {
         severity: Severity::Info,
         fields: [
             ("run_id".into(), params.step_id.into()),
+            ("workflow_run_id".into(), params.workflow_run_id.into()),
+            ("step_id".into(), params.step_id.into()),
             ("step_name".into(), params.step_name.into()),
             ("repo_slug".into(), params.repo_slug.into()),
             ("branch".into(), params.branch.into()),
@@ -189,6 +193,8 @@ pub struct GroupedGateNotificationParams<'a> {
     pub workflow_name: &'a str,
     pub target_label: Option<&'a str>,
     pub gate_types: Vec<Option<&'a GateType>>,
+    /// The steps of the gates this alert announces.
+    pub step_ids: Vec<&'a str>,
     /// Gates this alert announces, which can be fewer than the run has waiting.
     pub count: usize,
 }
@@ -206,6 +212,8 @@ pub(crate) fn grouped_gate_event(params: &GroupedGateNotificationParams<'_>) -> 
         severity: Severity::Info,
         fields: [
             ("run_id".into(), params.run_id.into()),
+            ("workflow_run_id".into(), params.run_id.into()),
+            ("step_ids".into(), params.step_ids.join(",")),
             (
                 "step_name".into(),
                 format!("{} gates pending", params.count),

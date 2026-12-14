@@ -4380,11 +4380,14 @@ fn reject_gate_and_wait(on_reject: &str) -> (Option<i32>, serde_json::Value) {
 
     let (code, id, summary) = run_wait_json(home.path(), &["gated", "r", "wt"]);
     assert_eq!(code, Some(4), "summary: {summary}");
+    let step_id = summary["gates"][0]["step_id"].as_str().unwrap();
     conductor_cmd(home.path())
         .args([
             "workflow",
             "gate-reject",
             &id,
+            "--step-id",
+            step_id,
             "--feedback",
             "another round",
         ])
@@ -4464,11 +4467,72 @@ fn workflow_gate_commands_say_when_the_run_waits_for_a_queue_slot() {
         );
         th::seed_full_queue(&conn, "r1", "run1");
         conductor_cmd(home.path())
-            .args(["workflow", command, "run1"])
+            .args(["workflow", command, "run1", "--step-id", "step1"])
             .args(args)
             .assert()
             .success()
             .stdout(predicate::str::contains("waiting for a free queue slot"));
+    }
+}
+
+/// Without `--step-id`, or for a gate that was already answered, the gate commands fail, name
+/// the waiting gate and change nothing (#3822).
+#[test]
+fn workflow_gate_commands_refuse_an_answer_that_names_no_waiting_gate() {
+    use conductor_core::test_helpers as th;
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_wf_run(&conn, "run1", "wf", "waiting", None);
+    // A live engine drives the run, so nothing reaps it.
+    conn.execute(
+        "UPDATE workflow_runs SET lease_until = datetime('now', '+1 hour')",
+        [],
+    )
+    .unwrap();
+    for (id, name, position) in [("step1", "plan", 0), ("step2", "merge", 1)] {
+        th::insert_test_wf_step(
+            &conn,
+            id,
+            "run1",
+            name,
+            "gate",
+            "waiting",
+            position,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+    }
+    conductor_core::workflow::approve_gate(&conn, "step1", "alice", None, None).unwrap();
+
+    let cases: [(&str, &[&str]); 3] = [
+        ("gate-approve", &[]),
+        ("gate-reject", &["--feedback", "a note"]),
+        ("gate-feedback", &["a note"]),
+    ];
+    let refused: [(&[&str], &str); 2] = [
+        (&[], "must name its gate"),
+        (&["--step-id", "step1"], "already approved by alice"),
+    ];
+    for (command, args) in cases {
+        for (step, says) in refused {
+            conductor_cmd(home.path())
+                .args(["workflow", command, "run1"])
+                .args(args)
+                .args(step)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(says))
+                .stderr(predicate::str::contains("step ID step2"));
+            let (status, by): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, gate_approved_by FROM workflow_run_steps WHERE id = 'step2'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((status.as_str(), by), ("waiting", None), "{command}");
+        }
     }
 }
 

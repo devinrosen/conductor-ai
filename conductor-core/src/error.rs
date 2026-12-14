@@ -111,6 +111,11 @@ pub enum ConductorError {
     #[error("gate plan unavailable: {reason}")]
     GatePlanUnavailable { reason: String },
 
+    /// A gate answer that named no gate, or one that takes no answer any more (#3822).
+    /// Nothing was written.
+    #[error("{0}")]
+    GateAnswerRefused(Box<crate::workflow::GateRefusal>),
+
     #[error("plan_path is outside the run's worktree and git dir: {path}")]
     PathNotAllowed { path: String },
 
@@ -200,6 +205,7 @@ impl ConductorError {
             Self::WorkflowRunNotFound { .. } => 62,
             Self::PathNotAllowed { .. } => 66,
             Self::GatePlanUnavailable { .. } => 67,
+            Self::GateAnswerRefused(_) => 69,
             Self::UnknownSourceType(_) => 43,
             Self::Notification(_) => 70,
             Self::UsageAdmissionRefused(_) => 71,
@@ -252,6 +258,10 @@ mod tests {
             ConductorError::WorkflowRunAlreadyActive { name: "wf".into() },
             ConductorError::WorkflowRunNotFound { id: "id".into() },
             ConductorError::PathNotAllowed { path: "p".into() },
+            ConductorError::GateAnswerRefused(Box::new(crate::workflow::GateRefusal {
+                reason: crate::workflow::GateRefusalReason::StepIdMissing,
+                waiting_gates: vec![],
+            })),
             ConductorError::UnknownSourceType("jira".into()),
             ConductorError::Notification("notif".into()),
         ]

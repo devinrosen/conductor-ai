@@ -13,6 +13,7 @@ pub(crate) mod coordinator;
 pub(crate) mod engine_error;
 pub mod estimation;
 pub(crate) mod executors;
+pub(crate) mod gate_refusal;
 pub mod helpers;
 pub mod review_acceptance;
 pub mod review_report;
@@ -30,6 +31,7 @@ pub(crate) mod placeholder_scan;
 // Internal callers address the type via the full path
 // `crate::workflow::persistence_sqlite::SqliteWorkflowPersistence`.
 pub mod gate_types;
+pub use gate_refusal::{GateRefusal, GateRefusalReason, OpenGate};
 pub use gate_types::GateType;
 pub(crate) mod persistence_sqlite;
 pub(crate) mod prompt_builder;
@@ -140,9 +142,9 @@ pub use manager::steps::{
     update_step_child_run_id, update_step_status, update_step_status_full,
 };
 pub use manager::wait::{
-    classify_run, format_wait_progress, format_wait_summary, wait_for_workflow_run,
-    wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
-    WaitProgress, WaitStepSummary, WaitSummary,
+    classify_run, format_wait_progress, format_wait_summary, gates_to_report, open_gates,
+    wait_for_workflow_run, wait_for_workflow_run_with_progress, RunClass, WaitGateSummary,
+    WaitOptions, WaitOutcome, WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
     waiting_gates_in_tree, DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,

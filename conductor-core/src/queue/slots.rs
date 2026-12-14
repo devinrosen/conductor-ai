@@ -18,10 +18,13 @@ use super::runner::{read_row, stale_after_secs};
 use super::{list_items, set_state, QueueItem, QueueState};
 use crate::config::Config;
 use crate::db::query_collect;
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 use crate::usage::parse_time;
+use crate::workflow::gate_refusal::{answer_target, no_such_step, refused};
 use crate::workflow::helpers::gate_step_sql;
-use crate::workflow::{waiting_gates_in_tree, RUN_TREE_CTE};
+use crate::workflow::{
+    get_workflow_run_status, waiting_gates_in_tree, GateRefusalReason, RUN_TREE_CTE,
+};
 
 /// An answered gate whose run waits for a free slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,11 +41,18 @@ pub enum GateAnswer<'a> {
     Approve {
         feedback: Option<&'a str>,
         selections: Option<&'a [String]>,
-        context_out: Option<String>,
     },
     Reject {
         feedback: Option<&'a str>,
     },
+}
+
+/// A recorded answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnsweredGate {
+    pub step_id: String,
+    pub step_name: String,
+    pub after: AfterAnswer,
 }
 
 /// What the run does once its gate is answered.
@@ -287,8 +297,13 @@ pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Re
     })
 }
 
-/// Record `by`'s answer to the waiting gate `step_id`, and say whether its run continues now.
-/// The one path every surface answers a gate through.
+/// Record `by`'s answer to the waiting gate `step_id` of run `run_id`, and say whether the run
+/// continues now. The one path every surface answers a gate through.
+///
+/// The answer has to name its gate, so it can't land on a later one (#3822). Without a
+/// `step_id`, or when that step isn't a waiting gate of this run (any more), it is refused
+/// with [`ConductorError::GateAnswerRefused`] and nothing changes. The check and the write are
+/// in one immediate transaction, so of two answers the first is kept.
 ///
 /// The run of a `gated` queue item continues when a slot is free and no run answered earlier
 /// waits for it, or when no runner is there to grant one later. The item then takes the slot in
@@ -297,13 +312,15 @@ pub(crate) fn gate_hold(conn: &Connection, config: &Config, step_id: &str) -> Re
 pub fn answer_gate(
     conn: &Connection,
     config: &Config,
-    step_id: &str,
+    run_id: &str,
+    step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
-) -> Result<AfterAnswer> {
+) -> Result<AnsweredGate> {
     answer_gate_with(
         conn,
         config,
+        run_id,
         step_id,
         by,
         answer,
@@ -313,33 +330,46 @@ pub fn answer_gate(
 }
 
 /// [`answer_gate`] at `now`, with `alive` deciding whether the runner's PID is a live process.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn answer_gate_with(
     conn: &Connection,
     config: &Config,
-    step_id: &str,
+    run_id: &str,
+    step_id: Option<&str>,
     by: &str,
     answer: GateAnswer<'_>,
     now: DateTime<Utc>,
     alive: &dyn Fn(u32) -> bool,
-) -> Result<AfterAnswer> {
+) -> Result<AnsweredGate> {
     let tx = immediate(conn)?;
+    if get_workflow_run_status(&tx, run_id)?.is_none() {
+        return Err(ConductorError::WorkflowRunNotFound { id: run_id.into() });
+    }
+    let refuse = |reason| Err(refused(&tx, Some(run_id), reason));
+    let Some(step_id) = step_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return refuse(GateRefusalReason::StepIdMissing);
+    };
+    let Some(target) = answer_target(&tx, step_id)? else {
+        return refuse(no_such_step(step_id));
+    };
+    if target.run_id != run_id {
+        return refuse(GateRefusalReason::NotWaiting {
+            step_id: step_id.to_string(),
+            detail: format!("it belongs to run {}", target.run_id),
+        });
+    }
     match answer {
         GateAnswer::Approve {
             feedback,
             selections,
-            context_out,
         } => {
-            crate::workflow::approve_gate(&tx, step_id, by, feedback, selections, context_out)?;
+            crate::workflow::approve_gate(&tx, step_id, by, feedback, selections)?;
         }
         GateAnswer::Reject { feedback } => {
             crate::workflow::reject_gate(&tx, step_id, by, feedback)?;
         }
     }
-    let item_id = match gate_row(&tx, step_id)? {
-        Some((run_id, _)) => gated_item_of_run(&tx, &run_id)?,
-        None => None,
-    };
-    let after = match item_id {
+    let after = match gated_item_of_run(&tx, run_id)? {
         None => AfterAnswer::Continues,
         Some(item_id) => {
             let continues = runner_presence(&tx, config, now, alive)? == RunnerPresence::Gone
@@ -354,5 +384,9 @@ pub(super) fn answer_gate_with(
         }
     };
     tx.commit()?;
-    Ok(after)
+    Ok(AnsweredGate {
+        step_id: step_id.to_string(),
+        step_name: target.step_name,
+        after,
+    })
 }

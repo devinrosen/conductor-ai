@@ -448,6 +448,9 @@ A workflow gate is waiting for a person (approval, review, CI).
 | Variable | Always set | Description |
 |---|---|---|
 | `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | Workflow step ID for a single gate, workflow run ID for a grouped notification |
+| `RUNKON_NOTIFY_FIELD_WORKFLOW_RUN_ID` | yes | The run that owns the gate, to answer it with `step_id` |
+| `RUNKON_NOTIFY_FIELD_STEP_ID` | no | The gate's step ID, which an answer has to name; single-gate notifications only |
+| `RUNKON_NOTIFY_FIELD_STEP_IDS` | no | The step IDs of the gates, comma-separated; grouped notifications only |
 | `RUNKON_NOTIFY_FIELD_STEP_NAME` | yes | Gate step name, or `<n> gates pending` for a grouped notification (`<n>` is `count`) |
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | no | Repository slug; single-gate notifications only |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | no | Branch name; single-gate notifications only |
@@ -463,6 +466,7 @@ A gate has been waiting longer than `gate_pending_ms` (default 30 minutes). (nee
 | Variable | Always set | Description |
 |---|---|---|
 | `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | Workflow run ID |
+| `RUNKON_NOTIFY_FIELD_STEP_ID` | yes | The gate's step ID, which an answer has to name |
 | `RUNKON_NOTIFY_FIELD_STEP_NAME` | yes | Gate step name |
 | `RUNKON_NOTIFY_FIELD_REPO_SLUG` | yes | Repository slug |
 | `RUNKON_NOTIFY_FIELD_BRANCH` | yes | Branch name |

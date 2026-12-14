@@ -1091,7 +1091,6 @@ fn answer(
         GateAnswer::Approve {
             feedback,
             selections: None,
-            context_out: None,
         }
     } else {
         GateAnswer::Reject { feedback }
@@ -1099,13 +1098,15 @@ fn answer(
     answer_gate_with(
         conn,
         config,
-        &format!("{run_id}-gate"),
+        run_id,
+        Some(&format!("{run_id}-gate")),
         "alice",
         answer,
         host.now(),
         &|p| host.pid_alive(p),
     )
     .unwrap()
+    .after
 }
 
 impl Fixture {
@@ -1385,8 +1386,7 @@ fn a_gate_conductor_decided_itself_is_not_held() {
     let f = Fixture::new(2);
     f.gate_items(1);
     let step = format!("{}-gate", f.run_of(1));
-    crate::workflow::approve_gate(&f.conn, &step, "gate_resolver:pr_checks", None, None, None)
-        .unwrap();
+    crate::workflow::approve_gate(&f.conn, &step, "gate_resolver:pr_checks", None, None).unwrap();
     assert_eq!(f.waiting_for_slot(1), None);
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Running);

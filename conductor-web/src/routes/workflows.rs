@@ -7,11 +7,12 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
-use conductor_core::queue::{answer_gate, AfterAnswer, GateAnswer};
+use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{
-    estimation, validate_resume_preconditions, ConductorWorkflowRun, WorkflowDef, WorkflowHistory,
-    WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
+    estimation, validate_resume_preconditions, ConductorWorkflowRun, OpenGate, WorkflowDef,
+    WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
+    WorkflowStepStatus,
 };
 use conductor_core::worktree::WorktreeManager;
 
@@ -79,6 +80,18 @@ impl WorkflowRunStepView {
             max_retry_attempts: attempt.and_then(|a| a.retry).map(|r| r.max_attempts),
         }
     }
+}
+
+/// One workflow run, with the gates that can be answered in it.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct WorkflowRunDetail {
+    #[serde(flatten)]
+    run: ConductorWorkflowRun,
+    /// The gates waiting in the run or a child run, oldest first, with the run and step ID an
+    /// answer needs. `blocked_on` describes the same gate without its ID. Left out when no gate
+    /// is waiting.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waiting_gates: Vec<OpenGate>,
 }
 
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
@@ -155,12 +168,12 @@ pub struct GateAnswerResponse {
 }
 
 impl GateAnswerResponse {
-    fn new(status: &'static str, step_id: String, after: AfterAnswer) -> Self {
+    fn new(status: &'static str, gate: AnsweredGate) -> Self {
         Self {
             status,
-            step_id,
-            waiting_for_slot: after == AfterAnswer::WaitsForSlot,
-            message: after.message(),
+            step_id: gate.step_id,
+            waiting_for_slot: gate.after == AfterAnswer::WaitsForSlot,
+            message: gate.after.message(),
         }
     }
 }
@@ -187,9 +200,8 @@ pub struct ResumeWorkflowRequest {
 fn admission_api_error(e: ConductorError) -> ApiError {
     match e {
         ConductorError::UsageAdmissionRefused(d) => ApiError::Conflict(Box::new(ErrorResponse {
-            error: d.message.clone(),
-            admission: Some(*d),
-            code: None,
+            admission: Some((*d).clone()),
+            ..ErrorResponse::new(d.message)
         })),
         e => ApiError::Core(e),
     }
@@ -222,12 +234,20 @@ async fn check_resume_admission(
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct GateActionRequest {
+    /// The gate to answer, by its step ID. Required: without it the answer is refused with the
+    /// 422 that names the waiting gate.
+    #[schema(value_type = String)]
+    pub step_id: Option<String>,
     pub feedback: Option<String>,
     pub selections: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Default, utoipa::ToSchema)]
 pub struct GateRejectRequest {
+    /// The gate to answer, by its step ID. Required: without it the answer is refused with the
+    /// 422 that names the waiting gate.
+    #[schema(value_type = String)]
+    pub step_id: Option<String>,
     pub feedback: Option<String>,
 }
 
@@ -563,21 +583,22 @@ pub async fn list_all_workflow_runs_handler(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
     responses(
-        (status = 200, description = "Workflow run", body = ConductorWorkflowRun),
+        (status = 200, description = "Workflow run", body = WorkflowRunDetail),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// Get one workflow run.
+/// Get one workflow run, with the gates waiting in it.
 pub async fn get_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ConductorWorkflowRun>, ApiError> {
+) -> Result<Json<WorkflowRunDetail>, ApiError> {
     let db = state.db.lock().await;
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
-    Ok(Json(run))
+    let waiting_gates = conductor_core::workflow::gates_to_report(&db, &run)?;
+    Ok(Json(WorkflowRunDetail { run, waiting_gates }))
 }
 
 #[utoipa::path(
@@ -887,17 +908,6 @@ pub async fn resume_workflow_endpoint(
     ))
 }
 
-fn find_waiting_gate_or_err(
-    conn: &rusqlite::Connection,
-    run_id: &str,
-) -> Result<WorkflowRunStep, ApiError> {
-    conductor_core::workflow::find_waiting_gate(conn, run_id)?.ok_or_else(|| {
-        ApiError::Core(ConductorError::Workflow(
-            "No waiting gate found for this workflow run".to_string(),
-        ))
-    })
-}
-
 #[utoipa::path(
     post,
     path = "/api/workflows/runs/{id}/gate/approve",
@@ -909,14 +919,20 @@ fn find_waiting_gate_or_err(
         (status = 200, description = "Gate approved. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it continues", body = GateAnswerResponse),
         (status = 400, description = "Not called from localhost (JSON), or the body is not valid JSON (plain text)",
             content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 404, description = "The run does not exist", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
-        (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
-        (status = 500, description = "No gate is waiting in this run, the run does not exist, or an internal error", body = ErrorResponse),
+        (status = 422, description = "The body has no `step_id` (JSON, `code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now), or a field of the wrong type (plain text)",
+            content((ErrorResponse = "application/json"), (String = "text/plain"))),
+        (status = 500, description = "An internal error", body = ErrorResponse),
     ),
     tag = "workflows",
     extensions(("x-localhost-only" = json!(true))),
 )]
 /// Approve the gate a workflow run is waiting at.
+///
+/// The body names the gate by its step ID, so an answer can't land on a later gate, and the
+/// first answer to a gate is kept.
 ///
 /// Only requests from localhost are accepted.
 pub async fn approve_gate(
@@ -929,30 +945,29 @@ pub async fn approve_gate(
     let config = state.config.read().await.clone();
     let db = state.db.lock().await;
 
-    let step = find_waiting_gate_or_err(&db, &id)?;
-
     let approved_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    let context_out = req
-        .selections
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(conductor_core::workflow::helpers::format_gate_selection_context);
     let answer = GateAnswer::Approve {
         feedback: req.feedback.as_deref(),
         selections: req.selections.as_deref(),
-        context_out,
     };
-    let after = answer_gate(&db, &config, &step.id, &approved_by, answer)?;
+    let gate = answer_gate(
+        &db,
+        &config,
+        &id,
+        req.step_id.as_deref(),
+        &approved_by,
+        answer,
+    )?;
 
     state
         .events
         .emit(ConductorEvent::WorkflowStepStatusChanged {
             run_id: id.clone(),
-            step_id: step.id.clone(),
+            step_id: gate.step_id.clone(),
             status: "completed".to_string(),
         });
 
-    Ok(Json(GateAnswerResponse::new("approved", step.id, after)))
+    Ok(Json(GateAnswerResponse::new("approved", gate)))
 }
 
 #[utoipa::path(
@@ -962,20 +977,25 @@ pub async fn approve_gate(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
     request_body(
-        content = Option<GateRejectRequest>,
+        content = GateRejectRequest,
         content_type = "application/json",
-        description = "Optional rejection feedback; the body may be left out",
+        description = "The gate to reject, and optional feedback",
     ),
     responses(
         (status = 200, description = "Gate rejected. `waiting_for_slot` is true, and `message` says so, when the run belongs to a queue item and waits for a free slot before it acts on the rejection", body = GateAnswerResponse),
         (status = 400, description = "Not called from localhost", body = ErrorResponse),
-        (status = 422, description = "Malformed request body; the gate is still waiting", body = ErrorResponse),
-        (status = 500, description = "No gate is waiting in this run, the run does not exist, or an internal error", body = ErrorResponse),
+        (status = 404, description = "The run does not exist", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the gate was already answered (`code` is `gate_already_answered`, and `error` says by whom and when), or the step is not a waiting gate of this run (`gate_not_waiting`). `waiting_gates` lists the gates waiting now", body = ErrorResponse),
+        (status = 422, description = "Malformed request body, or one without a `step_id` (`code` is `gate_step_id_required`, and `waiting_gates` lists the gates waiting now); the gate is still waiting", body = ErrorResponse),
+        (status = 500, description = "An internal error", body = ErrorResponse),
     ),
     tag = "workflows",
     extensions(("x-localhost-only" = json!(true))),
 )]
 /// Reject the gate a workflow run is waiting at.
+///
+/// The body names the gate by its step ID, so an answer can't land on a later gate, and the
+/// first answer to a gate is kept.
 ///
 /// Only requests from localhost are accepted.
 pub async fn reject_gate(
@@ -986,7 +1006,8 @@ pub async fn reject_gate(
 ) -> Result<Json<GateAnswerResponse>, ApiError> {
     super::ensure_loopback(peer, "gate rejection")?;
     // Not `Option<Json<_>>`: that is `None` only without a Content-Type header, and
-    // clients send an empty body with `Content-Type: application/json`.
+    // clients send an empty body with `Content-Type: application/json`. An empty body names no
+    // gate, so it gets the refusal that names the waiting one.
     let req = if body.trim_ascii().is_empty() {
         GateRejectRequest::default()
     } else {
@@ -997,23 +1018,28 @@ pub async fn reject_gate(
     let config = state.config.read().await.clone();
     let db = state.db.lock().await;
 
-    let step = find_waiting_gate_or_err(&db, &id)?;
-
     let rejected_by = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     let answer = GateAnswer::Reject {
         feedback: req.feedback.as_deref(),
     };
-    let after = answer_gate(&db, &config, &step.id, &rejected_by, answer)?;
+    let gate = answer_gate(
+        &db,
+        &config,
+        &id,
+        req.step_id.as_deref(),
+        &rejected_by,
+        answer,
+    )?;
 
     state
         .events
         .emit(ConductorEvent::WorkflowStepStatusChanged {
             run_id: id.clone(),
-            step_id: step.id.clone(),
+            step_id: gate.step_id.clone(),
             status: "failed".to_string(),
         });
 
-    Ok(Json(GateAnswerResponse::new("rejected", step.id, after)))
+    Ok(Json(GateAnswerResponse::new("rejected", gate)))
 }
 
 #[cfg(test)]
@@ -2681,8 +2707,11 @@ mod tests {
 
     #[tokio::test]
     async fn reject_gate_stores_feedback() {
-        let (status, step_status, feedback) =
-            reject_seeded_gate(Some("application/json"), r#"{"feedback":"split the PR"}"#).await;
+        let (status, step_status, feedback) = reject_seeded_gate(
+            Some("application/json"),
+            r#"{"step_id":"g1","feedback":"split the PR"}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(step_status, "failed");
         assert_eq!(feedback.as_deref(), Some("split the PR"));
@@ -2691,15 +2720,33 @@ mod tests {
     #[tokio::test]
     async fn reject_gate_without_feedback_still_rejects() {
         for (content_type, body) in [
-            (Some("application/json"), ""),
-            (None, ""),
-            (Some("application/json"), "null"),
-            (Some("application/json"), r#"{"feedback":null}"#),
+            (Some("application/json"), r#"{"step_id":"g1"}"#),
+            (None, r#"{"step_id":"g1"}"#),
+            (
+                Some("application/json"),
+                r#"{"step_id":"g1","feedback":null}"#,
+            ),
         ] {
             let (status, step_status, feedback) = reject_seeded_gate(content_type, body).await;
             let case = format!("content type {content_type:?}, body {body:?}");
             assert_eq!(status, StatusCode::OK, "{case}");
             assert_eq!(step_status, "failed", "{case}");
+            assert_eq!(feedback, None, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reject_gate_without_a_step_id_leaves_the_gate_waiting() {
+        for (content_type, body) in [
+            (Some("application/json"), ""),
+            (None, ""),
+            (Some("application/json"), "null"),
+            (Some("application/json"), r#"{"feedback":"no"}"#),
+        ] {
+            let (status, step_status, feedback) = reject_seeded_gate(content_type, body).await;
+            let case = format!("content type {content_type:?}, body {body:?}");
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+            assert_eq!(step_status, "waiting", "{case}");
             assert_eq!(feedback, None, "{case}");
         }
     }
@@ -2714,7 +2761,7 @@ mod tests {
     }
 
     #[test]
-    fn openapi_documents_the_optional_reject_body() {
+    fn openapi_documents_the_required_reject_body() {
         use utoipa::OpenApi;
 
         let doc = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
@@ -2724,9 +2771,11 @@ mod tests {
             schema.contains("#/components/schemas/GateRejectRequest"),
             "unexpected request body: {body}"
         );
-        assert_ne!(body["required"], true, "the body must be optional");
-        assert!(
-            doc["components"]["schemas"]["GateRejectRequest"]["properties"]["feedback"].is_object()
-        );
+        assert_eq!(body["required"], true, "the body names the gate");
+        for request in ["GateActionRequest", "GateRejectRequest"] {
+            let schema = &doc["components"]["schemas"][request];
+            assert!(schema["properties"]["feedback"].is_object(), "{schema}");
+            assert_eq!(schema["required"], serde_json::json!(["step_id"]));
+        }
     }
 }
