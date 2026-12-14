@@ -333,13 +333,7 @@ fn log_not_found(
     log_path: &std::path::Path,
     reason: &str,
 ) -> ConductorError {
-    log_error(
-        "Log file not found",
-        target,
-        child_run_id,
-        log_path,
-        reason,
-    )
+    log_error("Log file not found", target, child_run_id, log_path, reason)
 }
 
 /// An error about an agent step's log, naming the step, run, agent run and path.
