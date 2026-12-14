@@ -15,7 +15,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::lease::ExpiredLeases;
 use super::queries::find_waiting_gates_for_runs;
-use super::recovery::{gate_time_is_up, ORPHANED_AT_GATE_MSG};
+use super::recovery::gate_time_is_up;
 use super::wait::RUN_TREE_CTE;
 use crate::db::{immediate, query_collect};
 use crate::error::Result;
