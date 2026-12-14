@@ -301,12 +301,13 @@ fn read_timeline(target: &StepLogTarget, now: DateTime<Utc>) -> Result<StepTimel
         return Err(not_an_agent_step(target));
     };
     let timeline = load_timeline_at(log_path, run_facts, now).map_err(|e| {
-        ConductorError::Workflow(format!(
-            "Failed to read log for step '{}' of run {} (agent run {child_run_id}) at '{}': {e}",
-            target.step.step_name,
-            target.run_id,
-            log_path.display()
-        ))
+        log_error(
+            "Failed to read log",
+            target,
+            child_run_id,
+            log_path,
+            &e.to_string(),
+        )
     })?;
     if !timeline.log_found {
         return Err(log_not_found(
@@ -332,8 +333,25 @@ fn log_not_found(
     log_path: &std::path::Path,
     reason: &str,
 ) -> ConductorError {
+    log_error(
+        "Log file not found",
+        target,
+        child_run_id,
+        log_path,
+        reason,
+    )
+}
+
+/// An error about an agent step's log, naming the step, run, agent run and path.
+fn log_error(
+    problem: &str,
+    target: &StepLogTarget,
+    child_run_id: &str,
+    log_path: &std::path::Path,
+    reason: &str,
+) -> ConductorError {
     ConductorError::Workflow(format!(
-        "Log file not found for step '{}' of run {} (agent run {}) at '{}': {reason}",
+        "{problem} for step '{}' of run {} (agent run {}) at '{}': {reason}",
         target.step.step_name,
         target.run_id,
         child_run_id,
@@ -462,6 +480,11 @@ pub fn running_step_progress(
     Some(lines.iter().map(|l| format!("{indent}{l}\n")).collect())
 }
 
+/// The run's facts and timeline for [`running_step_progress`]. `None` when there is no
+/// such agent run.
+///
+/// Each poll of a running step re-reads the whole log. This is deliberate, with no cache:
+/// see [`load_timeline`].
 fn load_agent_timeline(
     conn: &Connection,
     agent_run_id: &str,
