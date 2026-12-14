@@ -923,6 +923,57 @@ async fn contract_cancel_and_live_event() {
     assert_eq!(status, 404);
 }
 
+/// The run names its waiting gates with the step ID an answer needs, a child run's too, and an
+/// ended run names none (#3822).
+#[tokio::test]
+async fn contract_workflow_run_detail_names_its_waiting_gates() {
+    let server = TestServer::spawn(|conn| {
+        let run_id = seed_waiting_gate(conn);
+        conn.execute(
+            "INSERT INTO workflow_runs \
+             (id, workflow_name, parent_run_id, parent_workflow_run_id, status, dry_run, \
+              trigger, started_at) \
+             SELECT 'child', 'child-wf', parent_run_id, id, 'waiting', 0, 'manual', started_at \
+             FROM workflow_runs WHERE id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, started_at, gate_type) \
+             VALUES ('g2', 'child', 'merge', 'gate', 1, 'waiting', '2026-01-03T00:00:00Z', \
+             'human_approval')",
+            [],
+        )
+        .unwrap();
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=waiting&top_level_only=true")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let (status, run) = get_json(format!("{runs}/{run_id}")).await;
+    assert_eq!(status, 200, "{run}");
+    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["waiting_gates"]]);
+    assert_eq!(
+        run["waiting_gates"],
+        json!([
+            {"run_id": run_id, "step_id": "g1", "step_name": "human_review", "gate_type": "human_review"},
+            {"run_id": "child", "step_id": "g2", "step_name": "merge", "gate_type": "human_approval"},
+        ])
+    );
+
+    server
+        .conn()
+        .execute(
+            "UPDATE workflow_runs SET status = 'cancelled' WHERE id = ?1",
+            [run_id],
+        )
+        .unwrap();
+    let (_, run) = get_json(format!("{runs}/{run_id}")).await;
+    assert_keys(&run, &[WORKFLOW_RUN_KEYS]);
+}
+
 /// Resuming answers at once and runs the workflow on the server's own database.
 #[tokio::test]
 async fn contract_resume_failed_run() {

@@ -10,8 +10,9 @@ use conductor_core::error::ConductorError;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::repo::RepoManager;
 use conductor_core::workflow::{
-    estimation, validate_resume_preconditions, ConductorWorkflowRun, WorkflowDef, WorkflowHistory,
-    WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
+    estimation, validate_resume_preconditions, ConductorWorkflowRun, OpenGate, WorkflowDef,
+    WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
+    WorkflowStepStatus,
 };
 use conductor_core::worktree::WorktreeManager;
 
@@ -79,6 +80,18 @@ impl WorkflowRunStepView {
             max_retry_attempts: attempt.and_then(|a| a.retry).map(|r| r.max_attempts),
         }
     }
+}
+
+/// One workflow run, with the gates that can be answered in it.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct WorkflowRunDetail {
+    #[serde(flatten)]
+    run: ConductorWorkflowRun,
+    /// The gates waiting in the run or a child run, oldest first, with the run and step ID an
+    /// answer needs. `blocked_on` describes the same gate without its ID. Left out when no gate
+    /// is waiting.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    waiting_gates: Vec<OpenGate>,
 }
 
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
@@ -570,21 +583,27 @@ pub async fn list_all_workflow_runs_handler(
         ("id" = String, Path, description = "Workflow run ID"),
     ),
     responses(
-        (status = 200, description = "Workflow run", body = ConductorWorkflowRun),
+        (status = 200, description = "Workflow run", body = WorkflowRunDetail),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
-/// Get one workflow run.
+/// Get one workflow run, with the gates waiting in it.
 pub async fn get_workflow_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<ConductorWorkflowRun>, ApiError> {
+) -> Result<Json<WorkflowRunDetail>, ApiError> {
     let db = state.db.lock().await;
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
-    Ok(Json(run))
+    // An ended run waits for nobody, although its last gate can still take an answer.
+    let waiting_gates = if run.status.is_terminal() {
+        Vec::new()
+    } else {
+        conductor_core::workflow::open_gates(&db, &run.id)?
+    };
+    Ok(Json(WorkflowRunDetail { run, waiting_gates }))
 }
 
 #[utoipa::path(

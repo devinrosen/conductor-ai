@@ -1653,6 +1653,26 @@
         ],
         "type": "object"
       },
+      "WorkflowRunDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ConductorWorkflowRun"
+          },
+          {
+            "properties": {
+              "waiting_gates": {
+                "description": "The gates waiting in the run or a child run, oldest first, with the run and step ID an\nanswer needs. `blocked_on` describes the same gate without its ID. Left out when no gate\nis waiting.",
+                "items": {
+                  "$ref": "#/components/schemas/OpenGate"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          }
+        ],
+        "description": "One workflow run, with the gates that can be answered in it."
+      },
       "WorkflowRunResponse": {
         "allOf": [
           {
@@ -2844,7 +2864,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ConductorWorkflowRun"
+                  "$ref": "#/components/schemas/WorkflowRunDetail"
                 }
               }
             },
@@ -2871,7 +2891,7 @@
             "description": "Internal error"
           }
         },
-        "summary": "Get one workflow run.",
+        "summary": "Get one workflow run, with the gates waiting in it.",
         "tags": [
           "workflows"
         ]
