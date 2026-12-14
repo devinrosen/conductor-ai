@@ -1203,7 +1203,8 @@ pub fn purge_count(conn: &Connection, repo_id: Option<&str>, statuses: &[&str]) 
 /// runs (#3855).
 pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -> Result<usize> {
     let count = conn.execute(
-            &format!("UPDATE workflow_runs \
+        &format!(
+            "UPDATE workflow_runs \
              SET status = 'needs_resume' \
              WHERE status = 'failed' \
                AND error = :dead_parent \
@@ -1216,9 +1217,10 @@ pub fn classify_resumable_workflows(conn: &Connection, auto_resume_limit: u32) -
                AND NOT EXISTS ( \
                  SELECT 1 FROM queue_items q \
                  WHERE q.state = 'merging' AND q.merge_run_id = workflow_runs.id \
-               )"),
-            named_params![":limit": auto_resume_limit, ":dead_parent": DEAD_PARENT_MSG],
-        )?;
+               )"
+        ),
+        named_params![":limit": auto_resume_limit, ":dead_parent": DEAD_PARENT_MSG],
+    )?;
 
     if count > 0 {
         tracing::info!(

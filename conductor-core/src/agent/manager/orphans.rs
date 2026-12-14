@@ -114,15 +114,13 @@ impl<'a> AgentManager<'a> {
                AND {}",
             leases.sql()
         );
-        let changed = self
-            .conn
-            .execute(
-                &sql,
-                rusqlite::named_params! {
-                    ":ended_at": now,
-                    ":error": crate::workflow::manager::takeover::DEAD_PARENT_MSG,
-                },
-            )?;
+        let changed = self.conn.execute(
+            &sql,
+            rusqlite::named_params! {
+                ":ended_at": now,
+                ":error": crate::workflow::manager::takeover::DEAD_PARENT_MSG,
+            },
+        )?;
         if changed > 0 {
             tracing::warn!(
                 "reap_workflow_runs_with_dead_parent: failed {changed} workflow run(s) whose parent agent run is terminal"

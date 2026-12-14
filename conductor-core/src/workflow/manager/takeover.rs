@@ -424,7 +424,11 @@ mod tests {
             rusqlite::params![
                 id,
                 run_id,
-                if gate_type.is_some() { "gate" } else { "script" },
+                if gate_type.is_some() {
+                    "gate"
+                } else {
+                    "script"
+                },
                 status,
                 Utc::now().to_rfc3339(),
                 gate_type
@@ -547,7 +551,9 @@ mod tests {
             set_lease(&conn, &run, SLEPT_LEASE);
         }
         assert_eq!(iteration(&conn, &run), 0);
-        let row = crate::workflow::get_step_by_id(&conn, &gate).unwrap().unwrap();
+        let row = crate::workflow::get_step_by_id(&conn, &gate)
+            .unwrap()
+            .unwrap();
         assert_eq!(row.status, WorkflowStepStatus::Skipped);
         // `find_resumable_child_run` continues a waiting child.
         assert_eq!(get_run_status(&conn, &child), "waiting");

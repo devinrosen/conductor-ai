@@ -95,9 +95,8 @@ impl Lanes {
 
 fn lane_of(conn: &Connection, item: &QueueItem, no_runner: bool) -> Result<Lane> {
     let Some(run_id) = item.merge_run_id.as_deref() else {
-        let fresh = parse_time(&item.updated_at).is_some_and(|t| {
-            (chrono::Utc::now() - t).num_seconds() < UNRECORDED_RUN_GRACE_SECS
-        });
+        let fresh = parse_time(&item.updated_at)
+            .is_some_and(|t| (chrono::Utc::now() - t).num_seconds() < UNRECORDED_RUN_GRACE_SECS);
         return Ok(if no_runner && !fresh {
             Lane::Finished
         } else {
