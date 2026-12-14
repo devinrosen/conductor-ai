@@ -178,14 +178,14 @@ impl ServerHandler for ConductorMcpServer {
         let limit = read_only_timeout(&name);
         let tool_name = name.clone();
 
-        // Only conductor_wait_run reports progress. Clients abort a call that stays silent
-        // for 30 minutes, so forward its progress as `notifications/progress`. The blocking
+        // Only the wait tools report progress. Clients abort a call that stays silent
+        // for 30 minutes, so forward it as `notifications/progress`. The blocking
         // thread sends over an unbounded channel so a slow stdout write never stalls polling.
         let mut forwarder = None;
         let mut progress_tx = None;
-        if name == "conductor_wait_run" {
+        if super::tools::reports_progress(&name) {
             if let Some(token) = context.meta.get_progress_token() {
-                tracing::debug!("conductor_wait_run request carries a progress token");
+                tracing::debug!("{name} request carries a progress token");
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let peer = context.peer.clone();
                 forwarder = Some(tokio::spawn(async move {
@@ -345,6 +345,7 @@ mod tests {
             Some(READ_TOOL_TIMEOUT)
         );
         assert_eq!(read_only_timeout("conductor_get_run"), None);
+        assert_eq!(read_only_timeout("conductor_queue_wait"), None);
         assert_eq!(read_only_timeout("conductor_run_workflow"), None);
         assert_eq!(read_only_timeout("conductor_create_worktree"), None);
         assert_eq!(read_only_timeout("conductor_list_prs"), None);

@@ -15,6 +15,9 @@
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
 //! waits at a gate gives its slot up, and once a person answers it waits for a free one.
 //!
+//! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
+//! reads.
+//!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
@@ -32,11 +35,13 @@ use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
+use crate::workflow::WaitGateSummary;
 
 pub mod parking;
 pub mod readiness;
 pub mod runner;
 pub mod slots;
+pub mod wait;
 
 #[cfg(test)]
 mod runner_tests;
@@ -49,6 +54,10 @@ pub use readiness::{
 };
 pub use runner::RunnerStatus;
 pub use slots::{answer_gate, AfterAnswer, GateAnswer, WaitingForSlot};
+pub use wait::{
+    format_queue_wait, format_queue_wait_progress, wait_for_queue, wait_json, QueueWaitCause,
+    QueueWaitItem, QueueWaitOptions, QueueWaitOutcome, QueueWaitProgress, QueueWaitSummary,
+};
 
 /// The workflow a queue item runs when none is given.
 pub const DEFAULT_WORKFLOW: &str = "ticket-to-pr";
@@ -106,6 +115,12 @@ impl QueueState {
             self,
             QueueState::Running | QueueState::Gated | QueueState::Approved | QueueState::Merging
         )
+    }
+
+    /// The runner still has something to do for the item. `queue.empty` fires, and
+    /// `queue wait` returns, when no item is in such a state.
+    pub fn is_left_to_run(self) -> bool {
+        self.is_active() || matches!(self, QueueState::Pending | QueueState::Ready)
     }
 }
 
@@ -1087,6 +1102,18 @@ pub fn find_repo(conn: &Connection, config: &Config, slug: &str) -> Result<Repo>
     RepoManager::new(conn, config).get_by_slug(slug)
 }
 
+/// The `waiting_gate` object of `queue status` and `queue wait`. `run_id` is the run that owns
+/// the gate (a child's, maybe): the one to answer.
+fn waiting_gate_json(g: &WaitGateSummary) -> Value {
+    json!({
+        "run_id": g.run_id,
+        "step_name": g.step_name,
+        "gate_type": g.gate_type,
+        "prompt": g.prompt,
+        "waiting_since": g.waiting_since,
+    })
+}
+
 /// The JSON shared by `conductor queue status --json` and `conductor_queue_status`.
 pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Value {
     let items: Vec<Value> = entries
@@ -1124,14 +1151,7 @@ pub fn status_json(entries: &[StatusEntry], runner: &runner::RunnerStatus) -> Va
                     "reason": w.reason,
                     "origin": w.origin,
                 })).collect::<Vec<_>>(),
-                // `run_id` is the run that owns the gate (a child's, maybe): the one to answer.
-                "waiting_gate": e.waiting_gate.as_ref().map(|g| json!({
-                    "run_id": g.run_id,
-                    "step_name": g.step_name,
-                    "gate_type": g.gate_type,
-                    "prompt": g.prompt,
-                    "waiting_since": g.waiting_since,
-                })),
+                "waiting_gate": e.waiting_gate.as_ref().map(waiting_gate_json),
                 "waiting_for_merge": e.waiting_for_merge.as_ref().map(|m| json!({
                     "repo": m.repo_slug,
                     "ticket": m.source_id,

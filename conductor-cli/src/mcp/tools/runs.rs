@@ -272,7 +272,7 @@ fn build_stale_warning(
     ))
 }
 
-/// Default and maximum `timeout_secs` for `conductor_wait_run`.
+/// Default and maximum `timeout_secs` for `conductor_wait_run` and `conductor_queue_wait`.
 pub(super) const WAIT_DEFAULT_TIMEOUT_SECS: usize = 600;
 pub(super) const WAIT_MAX_TIMEOUT_SECS: usize = 3600;
 /// Maximum `timeout_secs` when the client sent no progress token. Claude Code aborts an MCP
@@ -291,6 +291,19 @@ pub(super) fn effective_timeout(requested: usize, has_progress: bool) -> (usize,
         (cap, Some(cap))
     } else {
         (requested, None)
+    }
+}
+
+/// The note a wait result carries when [`effective_timeout`] capped `timeout_secs` at `cap`.
+pub(super) fn capped_note(cap: usize, has_progress: bool, tool: &str) -> String {
+    if has_progress {
+        format!("timeout_secs was capped at {cap}s.")
+    } else {
+        format!(
+            "timeout_secs was capped at {cap}s because the client sent no progress token and \
+             clients abort silent calls after 30 minutes. If the outcome is timeout, call {tool} \
+             again."
+        )
     }
 }
 
@@ -321,15 +334,8 @@ pub(super) fn tool_wait_run(
         Ok(summary) => {
             let mut text = format_wait_summary(&summary);
             if let Some(cap) = capped {
-                if progress.is_some() {
-                    text.push_str(&format!("note: timeout_secs was capped at {cap}s.\n"));
-                } else {
-                    text.push_str(&format!(
-                        "note: timeout_secs was capped at {cap}s because the client sent no \
-                         progress token and clients abort silent calls after 30 minutes. \
-                         If the outcome is timeout, call conductor_wait_run again.\n"
-                    ));
-                }
+                let note = capped_note(cap, progress.is_some(), "conductor_wait_run");
+                text.push_str(&format!("note: {note}\n"));
             }
             tool_ok(text)
         }

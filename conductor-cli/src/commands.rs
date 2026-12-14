@@ -237,6 +237,22 @@ pub enum QueueCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Block until a queue item needs a person (a gate or a parked item), nothing is left to
+    /// run, the runner is gone, or the wait times out. Reads only the database
+    #[command(
+        after_help = "Exit codes:\n  0  nothing left to run\n  2  timeout\n  4  an item's run or merge waits at a gate for a person\n  5  an item is parked (items parked only because they depend on it don't count)\n  6  items are left to run, but the queue runner is not running\n\nA gate goes before a parked item when there are both; the output lists them all. An item left parked makes the next wait return at once: retry, approve or remove it first. Any other exit code is an error, such as an unknown repo.\n\nExample:\n  conductor queue wait --repo my-repo --timeout 3600 --json"
+    )]
+    Wait {
+        /// Count only this repo's items (repeat for more repos) [default: every repo]
+        #[arg(long, value_name = "SLUG")]
+        repo: Vec<String>,
+        /// Give up after this many seconds [default: no limit]
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Print the result as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove tickets from the queue (refused while a run, gate or merge is in flight)
     Remove {
         /// Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
@@ -1053,6 +1069,22 @@ mod tests {
             QueueCommands::Run { foreground: true }
         ));
         assert!(matches!(queue_command(&["stop"]), QueueCommands::Stop));
+    }
+
+    #[test]
+    fn test_queue_wait_parses() {
+        match queue_command(&["wait", "--repo", "a", "--repo", "b", "--timeout", "5"]) {
+            QueueCommands::Wait {
+                repo,
+                timeout,
+                json,
+            } => {
+                assert_eq!(repo, ["a", "b"]);
+                assert_eq!(timeout, Some(5));
+                assert!(!json);
+            }
+            _ => panic!("expected wait"),
+        }
     }
 
     #[test]

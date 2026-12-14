@@ -76,6 +76,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_create_gh_issue",
     // Asks `gh` whether each blocker's PR merged, and writes the pending/ready state.
     "conductor_queue_status",
+    // Blocks by design like `conductor_wait_run`, so it must not get the read timeout.
+    "conductor_queue_wait",
     // Writes queue items; a milestone add lists the milestone with `gh`.
     "conductor_queue_add",
     "conductor_queue_remove",
@@ -91,6 +93,11 @@ const OTHER_TOOLS: &[&str] = &[
     // Creates a worktree, runs validate and the smokes as subprocesses, pushes and opens a PR.
     "conductor_pipeline_bump",
 ];
+
+/// Tools that block and report progress while they do.
+pub(super) fn reports_progress(name: &str) -> bool {
+    matches!(name, "conductor_wait_run" | "conductor_queue_wait")
+}
 
 pub(super) fn is_read_only(name: &str) -> bool {
     READ_ONLY_TOOLS.contains(&name)
@@ -678,6 +685,43 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
+            "conductor_queue_wait",
+            "Block until the milestone queue needs a person or has nothing left to run. Reads \
+             only the database. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
+             waits at a gate for a person), parked (an item is parked, other than behind a parked \
+             item it depends on), nothing_to_run, runner_gone (items are left but no runner is \
+             running: conductor_queue_run) or timeout (call again). `items` names every item \
+             behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
+             `run_id` (the run to look at or answer) and `waiting_gate`. For a gate call \
+             conductor_approve_gate or conductor_reject_gate with that run_id; for a parked item \
+             conductor_queue_retry, or conductor_queue_approve when `sign_off` is `needed`. An \
+             item left parked makes the next wait return at once. Pass `repo` to count only those \
+             repos' items. Prefer this over polling conductor_queue_status. Same JSON as \
+             `conductor queue wait --json`.",
+            schema_typed(&[
+                (
+                    "repo",
+                    "string_list",
+                    "Count only the items of these repos: slugs, as an array of strings or \
+                     comma-separated (default: every repo)",
+                    false,
+                ),
+                (
+                    "timeout_secs",
+                    "integer",
+                    format!(
+                        "Give up after this many seconds (default {}, max {} when the client sends \
+                         a progress token, otherwise capped at {}). On outcome timeout, call again.",
+                        runs::WAIT_DEFAULT_TIMEOUT_SECS,
+                        runs::WAIT_MAX_TIMEOUT_SECS,
+                        runs::WAIT_MAX_TIMEOUT_NO_PROGRESS_SECS
+                    )
+                    .as_str(),
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_queue_add",
             "Queue a milestone's open tickets (milestone, in issue order) or the given tickets \
              (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue. Skips a \
@@ -1145,6 +1189,7 @@ pub(super) fn dispatch_tool(
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
         "conductor_queue_status" => queue::tool_queue_status(conductor),
+        "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),

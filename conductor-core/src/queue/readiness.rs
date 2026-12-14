@@ -306,7 +306,7 @@ fn github_done(lookup: &dyn MergeLookup, repo: &Repo, source_id: &str, base: &st
 /// The oldest gate in the run of a `gated` or `merging` item that waits for a person. Gates
 /// conductor decides itself (`pr_checks`, `quality_gate`) don't count. A failed lookup is
 /// logged and gives `None`: it must not fail `queue status`.
-fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> {
+pub(super) fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> {
     let run_id = match item.state {
         QueueState::Merging => item.merge_run_id.as_deref(),
         QueueState::Gated => item.workflow_run_id.as_deref(),

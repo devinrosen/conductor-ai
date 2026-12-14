@@ -52,6 +52,32 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 println!("{}", render_status_text(&entries));
             }
         }
+        QueueCommands::Wait {
+            repo,
+            timeout,
+            json,
+        } => {
+            let opts = queue::QueueWaitOptions {
+                repos: repo,
+                timeout: timeout.map(std::time::Duration::from_secs),
+                ..Default::default()
+            };
+            let summary = queue::wait_for_queue(conn, config, &opts, &mut |_| {})?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&queue::wait_json(&summary))?
+                );
+            } else {
+                print!("{}", queue::format_queue_wait(&summary));
+            }
+            let code = summary.outcome.exit_code();
+            if code != 0 {
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                std::process::exit(code);
+            }
+        }
         QueueCommands::Remove { tickets } => {
             for item in queue::remove_items(conn, &tickets)? {
                 println!("Removed {} from the queue", item.label());

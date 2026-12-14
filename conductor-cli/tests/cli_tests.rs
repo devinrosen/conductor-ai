@@ -4352,6 +4352,109 @@ fn workflow_gate_commands_say_when_the_run_waits_for_a_queue_slot() {
     }
 }
 
+/// `queue wait` exits with the documented code for each outcome, and `--json` names the items
+/// behind it (#3794).
+#[test]
+fn queue_wait_exit_codes_and_json() {
+    use conductor_core::test_helpers as th;
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-wait-alpha");
+    th::insert_test_repo(&conn, "r2", "beta", "/tmp/queue-wait-beta");
+    th::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "waiting", None);
+    // A live engine drives the run, so nothing reaps it.
+    conn.execute(
+        "UPDATE workflow_runs SET lease_until = datetime('now', '+1 hour')",
+        [],
+    )
+    .unwrap();
+    th::insert_test_wf_step(
+        &conn,
+        "step1",
+        "run1",
+        "human_review",
+        "gate",
+        "waiting",
+        0,
+        "2026-01-01T00:00:00Z",
+        None,
+        None,
+    );
+    // alpha: a gated item and a running one, with this process as the live runner.
+    let (gated, busy) = th::seed_full_queue(&conn, "r1", "run1");
+    let set = |id: &str, assignments: &str| {
+        conn.execute(
+            &format!("UPDATE queue_items SET {assignments} WHERE id = ?1"),
+            [id],
+        )
+        .unwrap();
+    };
+    let wait = |repo: &str, code: i32| -> serde_json::Value {
+        let out = conductor_cmd(home.path())
+            .args(["queue", "wait", "--json"])
+            .args(["--repo", repo, "--timeout", "0"])
+            .assert()
+            .code(code)
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+
+    let json = wait("alpha", 4);
+    assert_eq!(json["outcome"], "gate_waiting");
+    assert_eq!(json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(json["items"][0]["run_id"], "run1");
+    assert_eq!(
+        json["items"][0]["waiting_gate"]["step_name"],
+        "human_review"
+    );
+
+    // beta has no items, whatever alpha's do.
+    let json = wait("beta", 0);
+    assert_eq!(json["outcome"], "nothing_to_run");
+    assert_eq!(json["repos"], serde_json::json!(["beta"]));
+
+    set(
+        &gated,
+        "state = 'parked', parked_reason = 'failed at verify: boom', parked_from = 'run'",
+    );
+    let json = wait("alpha", 5);
+    assert_eq!(json["outcome"], "parked");
+    let item = &json["items"][0];
+    assert_eq!(item["ticket"], "901");
+    assert_eq!(item["parked_reason"], "failed at verify: boom");
+    assert_eq!(item["parked_from"], "run");
+    assert!(item["sign_off"].is_null());
+    assert_eq!(item["run_id"], "run1");
+    conductor_cmd(home.path())
+        .args(["queue", "wait"])
+        .assert()
+        .code(5)
+        .stdout(predicate::str::contains("conductor queue retry alpha#901"));
+
+    set(
+        &gated,
+        "state = 'merged', parked_reason = NULL, parked_from = NULL",
+    );
+    let json = wait("alpha", 2);
+    assert_eq!(json["outcome"], "timeout");
+    assert_eq!(json["remaining"], 1);
+
+    conn.execute("UPDATE queue_runner SET pid = NULL", [])
+        .unwrap();
+    let json = wait("alpha", 6);
+    assert_eq!(json["outcome"], "runner_gone");
+    assert_eq!(json["items"][0]["id"], busy.as_str());
+    assert_eq!(json["runner"]["running"], false);
+
+    conductor_cmd(home.path())
+        .args(["queue", "wait", "--repo", "nope"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("repo not found: nope"));
+}
+
 /// Two registered repos, `alpha` and `beta`, that both have issue #305 (#3781). `alpha`
 /// also has #7 and a worktree.
 struct SharedNumber {

@@ -1,0 +1,810 @@
+//! Block until a queue item needs a person or nothing is left to run (#3794).
+//!
+//! One loop ([`wait_for_queue`]) backs both `conductor queue wait` and the
+//! `conductor_queue_wait` MCP tool. Each poll classifies one snapshot with [`evaluate`], in
+//! this order: a gate waits for a person, an item is parked, nothing is left to run, the runner
+//! is gone. A gate goes before a park because a live run, and the gate's own timeout, wait on
+//! it.
+//!
+//! The loop only reads the database. It never calls [`refresh`](super::refresh), which asks
+//! `gh` and writes item states.
+//!
+//! A gate counts while it is open, whatever the item's state says: a `merging` item can wait at
+//! one, and a `gated` item whose gate was just answered doesn't need a person any more.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use rusqlite::Connection;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::parking::is_root;
+use super::readiness::waiting_gate;
+use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
+use super::{
+    find_repo, list_items, waiting_gate_json, ParkedFrom, QueueItem, QueueState, RunnerStatus,
+    SignOff,
+};
+use crate::config::Config;
+use crate::error::Result;
+use crate::workflow::WaitGateSummary;
+
+/// How a wait ended. Maps to the `conductor queue wait` exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueWaitOutcome {
+    NothingToRun,
+    Timeout,
+    /// The run or merge of an item waits at a gate for a person.
+    GateWaiting,
+    /// An item is parked, and not only because an item it depends on is.
+    Parked,
+    /// Items are left to run, but no runner is running.
+    RunnerGone,
+}
+
+impl QueueWaitOutcome {
+    /// Process exit code. 0, 2 and 4 mean what they do for `conductor workflow wait`; 3 is
+    /// unused because it means "stalled" there.
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Self::NothingToRun => 0,
+            Self::Timeout => 2,
+            Self::GateWaiting => 4,
+            Self::Parked => 5,
+            Self::RunnerGone => 6,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NothingToRun => "nothing_to_run",
+            Self::Timeout => "timeout",
+            Self::GateWaiting => "gate_waiting",
+            Self::Parked => "parked",
+            Self::RunnerGone => "runner_gone",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueWaitOptions {
+    /// Slugs of the repos whose items count. Empty means every repo.
+    pub repos: Vec<String>,
+    /// Give up after this long. `None` waits until something happens.
+    pub timeout: Option<Duration>,
+    pub poll_interval: Duration,
+    /// How often the progress callback fires.
+    pub progress_interval: Duration,
+    /// How long, in time the machine is awake, a live runner's heartbeat must stay old before
+    /// the runner counts as gone.
+    pub silent_grace: Duration,
+}
+
+impl Default for QueueWaitOptions {
+    fn default() -> Self {
+        Self {
+            repos: Vec::new(),
+            timeout: None,
+            poll_interval: crate::workflow::DEFAULT_POLL_INTERVAL,
+            progress_interval: crate::workflow::DEFAULT_PROGRESS_INTERVAL,
+            silent_grace: SILENT_RUNNER_GRACE,
+        }
+    }
+}
+
+/// Why an item is in a [`QueueWaitSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueWaitCause {
+    Gate,
+    Parked,
+    /// Parked behind an item it depends on.
+    Dependency,
+    /// Left to run, with no runner to run it.
+    LeftToRun,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueWaitItem {
+    pub item: QueueItem,
+    pub cause: QueueWaitCause,
+    /// The open gate, for [`QueueWaitCause::Gate`].
+    pub waiting_gate: Option<WaitGateSummary>,
+}
+
+impl QueueWaitItem {
+    /// The run to look at or act on: the gate's own (a child's, maybe), the `verify-and-merge`
+    /// run of an item that is merging or was parked by its merge, else the ticket run.
+    pub fn run_id(&self) -> Option<&str> {
+        if let Some(gate) = &self.waiting_gate {
+            return Some(&gate.run_id);
+        }
+        let item = &self.item;
+        let in_merge =
+            item.state == QueueState::Merging || item.parked_from == Some(ParkedFrom::Merge);
+        if in_merge {
+            item.merge_run_id.as_deref()
+        } else {
+            item.workflow_run_id.as_deref()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct QueueWaitSummary {
+    pub outcome: QueueWaitOutcome,
+    pub waited_secs: u64,
+    /// The repos the wait was limited to. Empty means every repo.
+    pub repos: Vec<String>,
+    /// How many items are left to run in those repos.
+    pub remaining: usize,
+    pub runner: RunnerStatus,
+    /// The items behind the outcome, in queue order: every gated and parked one, or the
+    /// stranded ones when the runner is gone. With nothing left to run, the items parked
+    /// behind another repo's item. Empty after a timeout.
+    pub items: Vec<QueueWaitItem>,
+}
+
+/// Snapshot passed to the progress callback while a wait is in flight.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueWaitProgress {
+    pub remaining: usize,
+    pub waited_secs: u64,
+}
+
+/// One classified snapshot. `outcome` is `None` while there is nothing to report.
+struct Evaluation {
+    outcome: Option<QueueWaitOutcome>,
+    items: Vec<QueueWaitItem>,
+    remaining: usize,
+}
+
+/// Classify the queue as it is now, over the items of `scope` (repo ids; `None` is every repo).
+fn evaluate(
+    conn: &Connection,
+    scope: Option<&HashSet<String>>,
+    runner: &RunnerStatus,
+) -> Result<Evaluation> {
+    let mut items = list_items(conn)?;
+    if let Some(ids) = scope {
+        items.retain(|i| ids.contains(&i.repo_id));
+    }
+    let remaining = items.iter().filter(|i| i.state.is_left_to_run()).count();
+
+    let mut need_person = Vec::new();
+    let mut others = Vec::new();
+    for item in items {
+        let waiting_gate = waiting_gate(conn, &item);
+        let cause = if waiting_gate.is_some() {
+            QueueWaitCause::Gate
+        } else if is_root(&item) {
+            QueueWaitCause::Parked
+        } else if item.state == QueueState::Parked {
+            QueueWaitCause::Dependency
+        } else if item.state.is_left_to_run() {
+            QueueWaitCause::LeftToRun
+        } else {
+            continue;
+        };
+        let list = match cause {
+            QueueWaitCause::Gate | QueueWaitCause::Parked => &mut need_person,
+            QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
+        };
+        list.push(QueueWaitItem {
+            item,
+            cause,
+            waiting_gate,
+        });
+    }
+
+    let (outcome, items) = if !need_person.is_empty() {
+        let gated = need_person.iter().any(|i| i.cause == QueueWaitCause::Gate);
+        let outcome = if gated {
+            QueueWaitOutcome::GateWaiting
+        } else {
+            QueueWaitOutcome::Parked
+        };
+        (Some(outcome), need_person)
+    } else if remaining == 0 {
+        // Only dependency parks can be in `others` here.
+        (Some(QueueWaitOutcome::NothingToRun), others)
+    } else if !runner.running {
+        others.retain(|i| i.cause == QueueWaitCause::LeftToRun);
+        (Some(QueueWaitOutcome::RunnerGone), others)
+    } else {
+        (None, Vec::new())
+    };
+    Ok(Evaluation {
+        outcome,
+        items,
+        remaining,
+    })
+}
+
+/// Block until an item of `opts.repos` needs a person, none of them is left to run, the runner
+/// is gone while some are, or `opts.timeout` passes. Calls `on_progress` every
+/// `opts.progress_interval`.
+///
+/// Returns `RepoNotFound` for an unknown slug.
+pub fn wait_for_queue(
+    conn: &Connection,
+    config: &Config,
+    opts: &QueueWaitOptions,
+    on_progress: &mut dyn FnMut(&QueueWaitProgress),
+) -> Result<QueueWaitSummary> {
+    wait_with(
+        conn,
+        config,
+        opts,
+        &crate::process_utils::pid_is_alive,
+        on_progress,
+    )
+}
+
+/// [`wait_for_queue`], with `alive` deciding whether the runner's PID is a live process.
+fn wait_with(
+    conn: &Connection,
+    config: &Config,
+    opts: &QueueWaitOptions,
+    alive: &dyn Fn(u32) -> bool,
+    on_progress: &mut dyn FnMut(&QueueWaitProgress),
+) -> Result<QueueWaitSummary> {
+    let mut scope = HashSet::new();
+    let mut repos = Vec::new();
+    for slug in &opts.repos {
+        let repo = find_repo(conn, config, slug)?;
+        if scope.insert(repo.id) {
+            repos.push(repo.slug);
+        }
+    }
+    let scope = (!scope.is_empty()).then_some(scope);
+
+    let started = Instant::now();
+    let mut last_progress = started;
+    // `Instant` doesn't advance while the host sleeps, so the grace only counts time the
+    // runner could have written a heartbeat.
+    let mut silent_since: Option<Instant> = None;
+    loop {
+        let (runner, evaluation) = {
+            // One read transaction, so the items, their gates and the runner agree.
+            let tx = conn.unchecked_transaction()?;
+            let runner = runner_status_with(&tx, Utc::now(), stale_after_secs(config), alive)?;
+            let evaluation = evaluate(&tx, scope.as_ref(), &runner)?;
+            (runner, evaluation)
+        };
+        let silent = !runner.running && runner.pid.is_some_and(alive);
+        let held = if silent {
+            silent_since.get_or_insert_with(Instant::now).elapsed() < opts.silent_grace
+        } else {
+            silent_since = None;
+            false
+        };
+        let timed_out = opts.timeout.is_some_and(|t| started.elapsed() >= t);
+        let (outcome, items) = match evaluation.outcome {
+            Some(outcome) if !held || outcome != QueueWaitOutcome::RunnerGone => {
+                (Some(outcome), evaluation.items)
+            }
+            _ => (timed_out.then_some(QueueWaitOutcome::Timeout), Vec::new()),
+        };
+        if let Some(outcome) = outcome {
+            return Ok(QueueWaitSummary {
+                outcome,
+                waited_secs: started.elapsed().as_secs(),
+                repos,
+                remaining: evaluation.remaining,
+                runner,
+                items,
+            });
+        }
+        if last_progress.elapsed() >= opts.progress_interval {
+            last_progress = Instant::now();
+            on_progress(&QueueWaitProgress {
+                remaining: evaluation.remaining,
+                waited_secs: started.elapsed().as_secs(),
+            });
+        }
+        let nap = match opts.timeout {
+            Some(t) => opts.poll_interval.min(t.saturating_sub(started.elapsed())),
+            None => opts.poll_interval,
+        };
+        std::thread::sleep(nap);
+    }
+}
+
+/// One-line progress message, e.g. `3 queue items left to run (waited 12m)`.
+pub fn format_queue_wait_progress(p: &QueueWaitProgress) -> String {
+    format!(
+        "{} left to run (waited {}m)",
+        count_items(p.remaining),
+        p.waited_secs / 60
+    )
+}
+
+fn count_items(n: usize) -> String {
+    format!("{n} queue item{}", if n == 1 { "" } else { "s" })
+}
+
+/// The JSON shared by `conductor queue wait --json` and `conductor_queue_wait`.
+pub fn wait_json(s: &QueueWaitSummary) -> Value {
+    let items: Vec<Value> = s
+        .items
+        .iter()
+        .map(|w| {
+            let i = &w.item;
+            json!({
+                "id": i.id,
+                "repo": i.repo_slug,
+                "ticket": i.ticket_source_id,
+                "title": i.ticket_title,
+                "url": i.ticket_url,
+                "state": i.state,
+                "cause": w.cause,
+                "pr_number": i.pr_number,
+                "parked_reason": i.parked_reason,
+                "parked_from": i.parked_from,
+                "sign_off": i.sign_off,
+                "run_id": w.run_id(),
+                "workflow_run_id": i.workflow_run_id,
+                "merge_run_id": i.merge_run_id,
+                "waiting_gate": w.waiting_gate.as_ref().map(waiting_gate_json),
+            })
+        })
+        .collect();
+    json!({
+        "outcome": s.outcome,
+        "waited_secs": s.waited_secs,
+        "repos": s.repos,
+        "remaining": s.remaining,
+        "runner": s.runner,
+        "items": items,
+    })
+}
+
+/// Human-readable summary. Starts with `outcome: <x>`, and names the next command for each
+/// item that needs a person.
+pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
+    let mut out = format!("outcome: {}\n", s.outcome.as_str());
+    if !s.repos.is_empty() {
+        out.push_str(&format!("repos: {}\n", s.repos.join(", ")));
+    }
+    out.push_str(&format!(
+        "waited: {}s\nleft to run: {}\n",
+        s.waited_secs, s.remaining
+    ));
+    for w in &s.items {
+        let label = w.item.label();
+        let reason = w.item.parked_reason.as_deref().unwrap_or("no reason given");
+        let run = w
+            .run_id()
+            .map(|id| format!("  run: {id}\n"))
+            .unwrap_or_default();
+        match (w.cause, &w.waiting_gate) {
+            (QueueWaitCause::Gate, Some(g)) => {
+                out.push_str(&format!(
+                    "gate: {label} ({}) waits at {} [{}]\n",
+                    w.item.state, g.step_name, g.gate_type
+                ));
+                if let Some(prompt) = &g.prompt {
+                    let mut lines = prompt.lines();
+                    out.push_str(&format!("  prompt: {}\n", lines.next().unwrap_or("")));
+                    for line in lines {
+                        out.push_str(format!("    {line}").trim_end());
+                        out.push('\n');
+                    }
+                }
+                out.push_str(&format!(
+                    "  next: conductor workflow gate-approve {}\n",
+                    g.run_id
+                ));
+            }
+            (QueueWaitCause::Dependency, _) => {
+                out.push_str(&format!("waiting: {label}: {reason}\n"));
+            }
+            (QueueWaitCause::LeftToRun, _) => {
+                out.push_str(&format!("left to run: {label} ({})\n", w.item.state));
+            }
+            (QueueWaitCause::Parked | QueueWaitCause::Gate, _) => {
+                let verb = if w.item.sign_off == Some(SignOff::Needed) {
+                    "approve"
+                } else {
+                    "retry"
+                };
+                out.push_str(&format!(
+                    "parked: {label}: {reason}\n{run}  next: conductor queue {verb} {label}\n"
+                ));
+            }
+        }
+    }
+    if s.outcome == QueueWaitOutcome::RunnerGone {
+        out.push_str("next: conductor queue run\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ConductorError;
+    use crate::queue::{
+        add_items, park_item, resolve_item, set_merge_run, set_run, set_state, DEFAULT_WORKFLOW,
+    };
+    use crate::test_helpers::{
+        create_test_conn, insert_test_repo, insert_test_wf_run, insert_test_wf_step, make_ticket,
+    };
+    use crate::tickets::TicketSyncer;
+
+    const RUNNER_PID: u32 = 4242;
+
+    struct Fixture {
+        conn: Connection,
+        config: Config,
+    }
+
+    impl Fixture {
+        /// `alpha` with tickets 1 to 3 and `beta` with ticket 9, all queued as `pending`, and a
+        /// live runner.
+        fn new() -> Self {
+            let f = Fixture {
+                conn: create_test_conn(),
+                config: Config::default(),
+            };
+            let repos: [(&str, &str, &[&str]); 2] =
+                [("r1", "alpha", &["1", "2", "3"]), ("r2", "beta", &["9"])];
+            for (id, slug, numbers) in repos {
+                insert_test_repo(&f.conn, id, slug, &format!("/tmp/queue-wait-{slug}"));
+                let syncer = TicketSyncer::new(&f.conn);
+                let tickets: Vec<_> = numbers
+                    .iter()
+                    .map(|n| {
+                        syncer.upsert_tickets(id, &[make_ticket(n, "t")]).unwrap();
+                        syncer.get_by_source_id(id, n).unwrap()
+                    })
+                    .collect();
+                let repo = find_repo(&f.conn, &f.config, slug).unwrap();
+                add_items(&f.conn, &repo, &tickets, "main", DEFAULT_WORKFLOW).unwrap();
+            }
+            f.runner(0);
+            f
+        }
+
+        /// The runner holds the claim, with a heartbeat `age_secs` old.
+        fn runner(&self, age_secs: i64) {
+            let at = Utc::now() - chrono::Duration::seconds(age_secs);
+            self.conn
+                .execute(
+                    "INSERT OR REPLACE INTO queue_runner (id, pid, heartbeat_at) \
+                     VALUES (1, ?1, ?2)",
+                    rusqlite::params![RUNNER_PID, at.to_rfc3339()],
+                )
+                .unwrap();
+        }
+
+        fn no_runner(&self) {
+            self.conn.execute("DELETE FROM queue_runner", []).unwrap();
+        }
+
+        fn id(&self, spec: &str) -> String {
+            resolve_item(&self.conn, spec).unwrap().id
+        }
+
+        fn set(&self, state: QueueState, specs: &[&str]) {
+            for spec in specs {
+                set_state(&self.conn, &self.id(spec), state, None).unwrap();
+            }
+        }
+
+        fn park(&self, spec: &str, from: ParkedFrom, sign_off: Option<SignOff>) {
+            let id = self.id(spec);
+            park_item(&self.conn, &id, "the reason", from, None, sign_off).unwrap();
+        }
+
+        /// Give the item a run with a waiting gate of `gate_type`, as its merge when `merging`.
+        fn gate(&self, spec: &str, run: &str, gate_type: &str, merging: bool) {
+            insert_test_wf_run(&self.conn, run, "wf", "waiting", None);
+            insert_test_wf_step(
+                &self.conn,
+                &format!("{run}-gate"),
+                run,
+                "the-gate",
+                "gate",
+                "waiting",
+                0,
+                "2026-01-01T00:00:00Z",
+                None,
+                None,
+            );
+            self.conn
+                .execute(
+                    "UPDATE workflow_run_steps SET gate_type = ?1 WHERE workflow_run_id = ?2",
+                    [gate_type, run],
+                )
+                .unwrap();
+            let id = self.id(spec);
+            if merging {
+                set_merge_run(&self.conn, &id, Some(run)).unwrap();
+                self.set(QueueState::Merging, &[spec]);
+            } else {
+                set_run(&self.conn, &id, run).unwrap();
+                self.set(QueueState::Gated, &[spec]);
+            }
+        }
+
+        /// Wait with a 30 ms timeout, over `repos`.
+        fn wait(&self, repos: &[&str]) -> QueueWaitSummary {
+            self.try_wait(&options(repos), &mut |_| {}).unwrap()
+        }
+
+        fn try_wait(
+            &self,
+            opts: &QueueWaitOptions,
+            on_progress: &mut dyn FnMut(&QueueWaitProgress),
+        ) -> Result<QueueWaitSummary> {
+            let alive = |pid| pid == RUNNER_PID;
+            wait_with(&self.conn, &self.config, opts, &alive, on_progress)
+        }
+    }
+
+    fn options(repos: &[&str]) -> QueueWaitOptions {
+        QueueWaitOptions {
+            repos: repos.iter().map(|s| s.to_string()).collect(),
+            timeout: Some(Duration::from_millis(30)),
+            poll_interval: Duration::from_millis(5),
+            ..Default::default()
+        }
+    }
+
+    /// `(label, cause)` of every item in the summary.
+    fn causes(s: &QueueWaitSummary) -> Vec<(String, QueueWaitCause)> {
+        s.items.iter().map(|i| (i.item.label(), i.cause)).collect()
+    }
+
+    #[test]
+    fn exit_codes_match_the_documented_ones() {
+        let codes = [
+            (QueueWaitOutcome::NothingToRun, 0),
+            (QueueWaitOutcome::Timeout, 2),
+            (QueueWaitOutcome::GateWaiting, 4),
+            (QueueWaitOutcome::Parked, 5),
+            (QueueWaitOutcome::RunnerGone, 6),
+        ];
+        for (outcome, code) in codes {
+            assert_eq!(outcome.exit_code(), code);
+            assert_eq!(json!(outcome), outcome.as_str());
+        }
+    }
+
+    #[test]
+    fn times_out_while_the_runner_works_and_leaves_the_items_alone() {
+        let f = Fixture::new();
+        f.set(QueueState::Ready, &["alpha#2"]);
+        f.set(QueueState::Running, &["alpha#3"]);
+        let before: Vec<_> = list_items(&f.conn).unwrap();
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::Timeout);
+        assert_eq!((s.remaining, s.items.len()), (4, 0));
+        // `refresh` would have made the pending items ready.
+        for (b, a) in before.iter().zip(list_items(&f.conn).unwrap()) {
+            assert_eq!((b.state, &b.updated_at), (a.state, &a.updated_at));
+        }
+    }
+
+    #[test]
+    fn nothing_to_run_when_every_item_ended_or_the_queue_is_empty() {
+        let f = Fixture::new();
+        f.no_runner();
+        f.set(QueueState::Merged, &["alpha#1", "alpha#2", "beta#9"]);
+        f.set(QueueState::Cancelled, &["alpha#3"]);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert!(s.items.is_empty());
+
+        f.conn.execute("DELETE FROM queue_items", []).unwrap();
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::NothingToRun);
+    }
+
+    #[test]
+    fn a_gate_goes_before_a_park_and_both_are_listed() {
+        let f = Fixture::new();
+        f.park("alpha#1", ParkedFrom::Run, None);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Parked);
+
+        f.gate("alpha#2", "run2", "human_approval", false);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(
+            causes(&s),
+            [
+                ("alpha#1".to_string(), QueueWaitCause::Parked),
+                ("alpha#2".to_string(), QueueWaitCause::Gate),
+            ]
+        );
+        assert_eq!(s.items[1].run_id(), Some("run2"));
+    }
+
+    #[test]
+    fn a_merge_at_a_gate_counts_only_when_a_person_must_answer() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "merge1", "pr_checks", true);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+
+        f.gate("alpha#2", "merge2", "human_review", true);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(causes(&s), [("alpha#2".to_string(), QueueWaitCause::Gate)]);
+        let json = wait_json(&s);
+        assert_eq!(json["items"][0]["state"], "merging");
+        assert_eq!(json["items"][0]["run_id"], "merge2");
+        assert_eq!(json["items"][0]["waiting_gate"]["step_name"], "the-gate");
+        assert!(format_queue_wait(&s).contains("conductor workflow gate-approve merge2"));
+    }
+
+    #[test]
+    fn an_answered_gate_needs_the_runner_not_a_person() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        f.conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_approved_at = '2026-01-01T00:01:00Z', \
+                 status = 'completed'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+
+        f.no_runner();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::LeftToRun)]
+        );
+    }
+
+    #[test]
+    fn a_dependency_park_alone_is_nothing_to_run_but_is_listed() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#1", "alpha#2"]);
+        f.park("alpha#3", ParkedFrom::Dependency, None);
+        f.park("beta#9", ParkedFrom::Run, None);
+
+        let s = f.wait(&["alpha"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!(
+            causes(&s),
+            [("alpha#3".to_string(), QueueWaitCause::Dependency)]
+        );
+        assert!(format_queue_wait(&s).contains("waiting: alpha#3: the reason"));
+
+        // Over the whole queue the root is the one that needs a person.
+        let s = f.wait(&[]);
+        assert_eq!(causes(&s), [("beta#9".to_string(), QueueWaitCause::Parked)]);
+    }
+
+    #[test]
+    fn repos_limit_every_condition() {
+        let f = Fixture::new();
+        // beta is done; alpha has a parked, a gated and a pending item.
+        f.set(QueueState::Merged, &["beta#9"]);
+        f.park("alpha#1", ParkedFrom::Run, None);
+        f.gate("alpha#2", "run2", "human_approval", false);
+        let s = f.wait(&["beta"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::NothingToRun);
+        assert_eq!((s.remaining, s.items.len()), (0, 0));
+        assert_eq!(s.repos, ["beta"]);
+
+        // A stopped runner matters only to a repo with items left.
+        f.no_runner();
+        assert_eq!(f.wait(&["beta"]).outcome, QueueWaitOutcome::NothingToRun);
+        f.set(QueueState::Pending, &["beta#9"]);
+        let s = f.wait(&["beta"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(
+            causes(&s),
+            [("beta#9".to_string(), QueueWaitCause::LeftToRun)]
+        );
+
+        let s = f.wait(&["beta", "alpha", "beta"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::GateWaiting);
+        assert_eq!(s.repos, ["beta", "alpha"]);
+    }
+
+    #[test]
+    fn an_unknown_repo_is_an_error() {
+        let f = Fixture::new();
+        let err = f
+            .try_wait(&options(&["alpha", "nope"]), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ConductorError::RepoNotFound { slug } if slug == "nope"));
+    }
+
+    #[test]
+    fn a_dead_runner_is_reported_at_once() {
+        let f = Fixture::new();
+        // A fresh heartbeat, but the process is gone.
+        f.conn
+            .execute("UPDATE queue_runner SET pid = 1", [])
+            .unwrap();
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(s.items.len(), 4);
+        assert!(format_queue_wait(&s).ends_with("next: conductor queue run\n"));
+    }
+
+    #[test]
+    fn an_old_heartbeat_of_a_live_runner_must_last_for_the_grace() {
+        let f = Fixture::new();
+        f.runner(3600);
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+
+        // A fresh heartbeat in between starts the grace over.
+        let grace = Duration::from_millis(60);
+        let opts = QueueWaitOptions {
+            timeout: Some(Duration::from_secs(30)),
+            progress_interval: Duration::ZERO,
+            silent_grace: grace,
+            ..options(&[])
+        };
+        let mut polls = 0;
+        let mut old_again = None;
+        let s = f
+            .try_wait(&opts, &mut |_| {
+                polls += 1;
+                match polls {
+                    1 => f.runner(0),
+                    2 => {
+                        f.runner(3600);
+                        old_again = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+            })
+            .unwrap();
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert!(old_again.expect("the heartbeat was renewed").elapsed() >= grace);
+    }
+
+    #[test]
+    fn json_and_text_explain_a_park() {
+        let f = Fixture::new();
+        f.park("alpha#1", ParkedFrom::Merge, Some(SignOff::Needed));
+        insert_test_wf_run(&f.conn, "merge1", "verify-and-merge", "failed", None);
+        set_merge_run(&f.conn, &f.id("alpha#1"), Some("merge1")).unwrap();
+        f.park("alpha#2", ParkedFrom::Run, None);
+
+        let s = f.wait(&[]);
+        let json = wait_json(&s);
+        assert_eq!(json["outcome"], "parked");
+        assert_eq!(json["remaining"], 2);
+        assert_eq!(json["runner"]["running"], true);
+        let item = &json["items"][0];
+        assert_eq!(item["repo"], "alpha");
+        assert_eq!(item["ticket"], "1");
+        assert_eq!(item["cause"], "parked");
+        assert_eq!(item["parked_reason"], "the reason");
+        assert_eq!(item["parked_from"], "merge");
+        assert_eq!(item["sign_off"], "needed");
+        assert_eq!(item["run_id"], "merge1");
+        assert!(item["waiting_gate"].is_null());
+
+        let text = format_queue_wait(&s);
+        assert!(text.starts_with("outcome: parked\n"), "{text}");
+        assert!(text.contains("conductor queue approve alpha#1"), "{text}");
+        assert!(text.contains("conductor queue retry alpha#2"), "{text}");
+    }
+
+    #[test]
+    fn progress_counts_the_items_left() {
+        let one = QueueWaitProgress {
+            remaining: 1,
+            waited_secs: 125,
+        };
+        assert_eq!(
+            format_queue_wait_progress(&one),
+            "1 queue item left to run (waited 2m)"
+        );
+    }
+}
