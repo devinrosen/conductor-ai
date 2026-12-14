@@ -4,6 +4,9 @@
 //! done: the blocker's own queue item is `merged`, or a PR that closes it merged into the
 //! blocker's base branch, or the blocker is closed as completed. Anything else, including a
 //! failed GitHub lookup, keeps the item waiting.
+//!
+//! [`refresh`] applies the rule to every item and stores the result. [`snapshot`] only reads the
+//! database, for a caller that asks too often to wait for GitHub (#3817).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -124,6 +127,20 @@ impl MergeLookup for GhMergeLookup {
         )?;
         self.closed.borrow_mut().insert(key, closed);
         Ok(closed)
+    }
+}
+
+/// [`MergeLookup`] for [`snapshot`]: no answer from GitHub, so a GitHub blocker counts as done
+/// only through its own merged queue item.
+struct StoredLookup;
+
+impl MergeLookup for StoredLookup {
+    fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
+    fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -383,7 +400,43 @@ pub fn refresh(
         }
         blockers.push(waiting_on);
     }
-    // After the loop, so it sees the states the loop settled.
+    Ok(status_entries(conn, items, blockers))
+}
+
+/// The unfinished items in queue order, as [`refresh`] returns them but from the database alone:
+/// it never asks GitHub and writes nothing.
+///
+/// A stored `ready` is trusted, because whoever stored it had GitHub's answer. A `pending` item
+/// is evaluated with what the database knows: a blocker is done when its own queue item is
+/// `merged`, or it is a closed ticket of another tracker. With no blocker left the entry says
+/// `ready`, like `refresh`, but the stored state stays. A blocker that only GitHub knows is done
+/// is still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
+/// whether it was closed as completed isn't stored.)
+pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
+    let mut items = list_items(conn)?;
+    items.retain(|item| !item.state.is_finished());
+    let mut blockers = Vec::with_capacity(items.len());
+    for item in &mut items {
+        let mut waiting_on = Vec::new();
+        if item.state == QueueState::Pending {
+            let readiness = evaluate(conn, config, item, &StoredLookup)?;
+            if readiness.ready {
+                item.state = QueueState::Ready;
+            }
+            waiting_on = readiness.waiting_on;
+        }
+        blockers.push(waiting_on);
+    }
+    Ok(status_entries(conn, items, blockers))
+}
+
+/// Join `items`, whose states are settled, with their `blockers` (one list per item) and the
+/// gate, merge or slot each waits for.
+fn status_entries(
+    conn: &Connection,
+    items: Vec<QueueItem>,
+    blockers: Vec<Vec<WaitingOn>>,
+) -> Vec<StatusEntry> {
     let merges: Vec<Option<WaitingForMerge>> = items
         .iter()
         .map(|item| {
@@ -392,7 +445,7 @@ pub fn refresh(
                 .flatten()
         })
         .collect();
-    Ok(items
+    items
         .into_iter()
         .zip(blockers)
         .zip(merges)
@@ -403,5 +456,5 @@ pub fn refresh(
             waiting_on,
             waiting_for_merge,
         })
-        .collect())
+        .collect()
 }

@@ -39,6 +39,9 @@ pub enum ConductorEvent {
         #[serde(rename = "stepIndex", skip_serializing_if = "Option::is_none")]
         step_index: Option<i64>,
     },
+    /// The queue runner's state or an unfinished item changed: fetch `/api/queue` again.
+    #[serde(rename = "queue_changed")]
+    QueueChanged {},
 }
 
 impl ConductorEvent {
@@ -51,6 +54,7 @@ impl ConductorEvent {
             Self::WorkflowStepStatusChanged { .. } => "workflow_step_status_changed",
             Self::WorkflowGateWaiting { .. } => "workflow_gate_waiting",
             Self::AgentStep { .. } => "agent_step",
+            Self::QueueChanged {} => "queue_changed",
         }
     }
 }
@@ -158,6 +162,7 @@ mod tests {
                 },
                 json!({"agentRunId": "a", "description": "d", "stepIndex": 3}),
             ),
+            (ConductorEvent::QueueChanged {}, json!({})),
         ] {
             assert_eq!(
                 serde_json::to_value(&event).unwrap(),
@@ -216,6 +221,7 @@ mod tests {
                 },
                 "agent_step",
             ),
+            (ConductorEvent::QueueChanged {}, "queue_changed"),
         ];
         for (event, expected) in cases {
             assert_eq!(event.event_name(), expected);

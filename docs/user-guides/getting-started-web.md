@@ -21,7 +21,7 @@ The server starts at **http://localhost:3000**. Check it with `curl http://local
 
 ## Routes
 
-The server has only the routes the iPhone app calls, plus `/health` and the API reference:
+The server has only the routes for the iPhone app, plus `/health` and the API reference:
 
 | Method | Path |
 |---|---|
@@ -31,6 +31,7 @@ The server has only the routes the iPhone app calls, plus `/health` and the API 
 | GET | `/api/worktrees/{id}` |
 | POST | `/api/repos/{id}/sessions` (same machine only) |
 | GET | `/api/sessions/{handle}` (same machine only) |
+| GET | `/api/queue` |
 | GET | `/api/workflows/runs` |
 | GET | `/api/workflows/runs/{id}` |
 | GET | `/api/workflows/runs/{id}/steps` |
@@ -60,6 +61,18 @@ For anything else, such as registering repos, creating worktrees, syncing ticket
 By default, active runs on merged and abandoned worktrees are hidden, also from a ticket search. Add `include_inactive=true` to find them.
 
 When a filter is applied, the response has an `X-Conductor-Filters` header that names it: `top_level_only`, `ticket`, or `top_level_only, ticket`. An older server ignores both parameters and sends no header, so a client that asked for a filter and gets no header has an unfiltered list.
+
+### The milestone queue
+
+`GET /api/queue` returns the [milestone queue](../queue.md): `runner` and `items`, with the fields of `conductor queue status --json`. It is read-only and takes no parameters. An empty queue and a stopped runner are normal answers (200).
+
+It differs from `conductor queue status --json` in three ways:
+
+- **Finished items are left out.** It has no `merged` or `cancelled` items.
+- **It never asks GitHub.** It reads the database, so it is quick and can be called often. `waiting_on[].reason` is therefore always `not_merged`, never `lookup_failed: …`, and a blocker that only GitHub knows is done can still be listed.
+- **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute, but not while its slots are full or an admission hold is on. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
+
+When an item or the runner's state changes, `/api/events` sends `queue_changed` within a few seconds. It has no details (`{"event":"queue_changed","data":{}}`): fetch `/api/queue` again. The runner's heartbeat alone doesn't send it. Events aren't replayed, so also fetch after connecting and after a `lagged` event.
 
 ## Upgrading to 0.30.0
 

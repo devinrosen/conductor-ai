@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType};
 use conductor_core::config::Config;
+use conductor_core::queue::{self, QueueState};
 use conductor_core::tickets::TicketSyncer;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -1027,9 +1028,110 @@ async fn contract_gate_answer_says_when_the_run_waits_for_a_queue_slot() {
     }
 }
 
+// ── The milestone queue ──────────────────────────────────────────────
+
+/// Queue new tickets `numbers` of `r1` against `main`, in that order; returns the item ids.
+fn queue_tickets(conn: &Connection, numbers: &[&str]) -> Vec<String> {
+    let repo = queue::find_repo(conn, &Config::default(), "test-repo").unwrap();
+    let syncer = TicketSyncer::new(conn);
+    let tickets: Vec<_> = numbers
+        .iter()
+        .map(|n| {
+            let input = conductor_core::test_helpers::make_ticket(n, &format!("ticket {n}"));
+            syncer.upsert_tickets(&repo.id, &[input]).unwrap();
+            syncer.get_by_source_id(&repo.id, n).unwrap()
+        })
+        .collect();
+    let report = queue::add_items(conn, &repo, &tickets, "main", "ticket-to-pr").unwrap();
+    report.added.into_iter().map(|i| i.id).collect()
+}
+
+#[tokio::test]
+async fn contract_queue_empty_without_a_runner() {
+    let server = TestServer::spawn(|_| {}).await;
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"], json!([]));
+    assert_eq!(body["runner"]["running"], false);
+    assert!(body["runner"]["pid"].is_null());
+}
+
+#[tokio::test]
+async fn contract_queue_shows_a_stopped_runners_hold() {
+    let server = TestServer::spawn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO queue_runner \
+             (id, heartbeat_at, admission_hold_until, admission_message) \
+             VALUES (1, '2026-01-01T00:00:00Z', '2026-01-01T05:00:00Z', 'the window is full')",
+            [],
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let runner = &body["runner"];
+    assert_eq!(runner["running"], false);
+    assert_eq!(runner["admission_hold_until"], "2026-01-01T05:00:00Z");
+    assert_eq!(runner["admission_message"], "the window is full");
+}
+
+#[tokio::test]
+async fn contract_queue_lists_unfinished_items() {
+    let server = TestServer::spawn(|conn| {
+        let run_id = seed_check_run(conn, "running");
+        // #1 merged, #2 parked, #3 running, #4 waits on #2.
+        let ids = queue_tickets(conn, &["1", "2", "3", "4"]);
+        let ticket_id = |item: &str| queue::get_item(conn, item).unwrap().ticket_id;
+        conductor_core::test_helpers::insert_blocks_edge(
+            conn,
+            &ticket_id(&ids[1]),
+            &ticket_id(&ids[3]),
+        );
+        queue::set_state(conn, &ids[0], QueueState::Merged, None).unwrap();
+        queue::set_state(conn, &ids[1], QueueState::Parked, Some("failed at verify")).unwrap();
+        queue::set_state(conn, &ids[2], QueueState::Running, None).unwrap();
+        conn.execute(
+            "UPDATE queue_items SET workflow_run_id = ?1 WHERE id = ?2",
+            [&run_id, &ids[2]],
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/queue", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+
+    let items = body["items"].as_array().unwrap();
+    let shown: Vec<Value> = items
+        .iter()
+        .map(|i| json!([i["ticket"], i["state"], i["position"], i["parked_reason"]]))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            json!(["2", "parked", 1, "failed at verify"]),
+            json!(["3", "running", 2, null]),
+            json!(["4", "pending", 3, null]),
+        ]
+    );
+    assert!(items[0]["workflow_run_id"].is_null());
+    assert!(items[1]["workflow_run_id"].is_string());
+    assert_eq!(items[0]["waiting_on"], json!([]));
+    let waiting_on = items[2]["waiting_on"].as_array().unwrap();
+    assert_eq!(waiting_on.len(), 1);
+    assert_eq!(waiting_on[0]["ticket"], "2");
+    assert_eq!(waiting_on[0]["reason"], "not_merged");
+
+    // The same JSON as `conductor queue status --json` gives for these entries.
+    let (conn, config) = (server.conn(), Config::default());
+    let entries = queue::snapshot(&conn, &config).unwrap();
+    let runner = queue::runner::runner_status(&conn, &config).unwrap();
+    assert_eq!(body, queue::status_json(&entries, &runner));
+}
+
 // ── The route list ───────────────────────────────────────────────────
 
-/// Every route the server documents: what the iPhone app calls, and `/health`.
+/// Every route the server documents: what the iPhone app needs, and `/health`.
 const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/health"),
     ("get", "/api/events"),
@@ -1038,6 +1140,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/worktrees/{id}"),
     ("post", "/api/repos/{id}/sessions"),
     ("get", "/api/sessions/{handle}"),
+    ("get", "/api/queue"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
     ("get", "/api/workflows/runs/{id}/steps"),
@@ -1195,6 +1298,7 @@ async fn removed_methods_on_kept_paths_answer_405() {
         ("POST", "/api/repos/r1/worktrees"),
         ("DELETE", "/api/worktrees/w1"),
         ("POST", "/api/workflows/runs"),
+        ("POST", "/api/queue"),
     ] {
         let resp = client
             .request(method.parse().unwrap(), format!("{}{path}", server.base))
