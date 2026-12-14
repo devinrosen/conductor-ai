@@ -421,8 +421,7 @@ pub fn aggregate(
         let evidence_cut = p.get("evidence_complete") == Some(&Value::Bool(false));
         let could_be_unverified = (file_changed && looked_again.is_some()) || settled_elsewhere;
         // Read files only when the answer can change the outcome.
-        let check = if status_is("open") && evidence_cut && could_be_unverified && !says_answered
-        {
+        let check = if status_is("open") && evidence_cut && could_be_unverified && !says_answered {
             s.map(|s| quote_check(head, s, &f.file))
         } else {
             None
