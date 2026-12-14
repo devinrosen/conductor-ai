@@ -1832,6 +1832,15 @@ fn test_label_prefix_first_match_wins() {
     );
 }
 
+#[test]
+fn test_source_id_for_worktree_name_replaces_slashes() {
+    assert_eq!(
+        manager::source_id_for_worktree_name("team/proj/7"),
+        "team-proj-7"
+    );
+    assert_eq!(manager::source_id_for_worktree_name("PROJ-7"), "PROJ-7");
+}
+
 // -----------------------------------------------------------------------
 // WorktreeManager::create prefix normalization tests
 // -----------------------------------------------------------------------
