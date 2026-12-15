@@ -155,7 +155,7 @@ Read the matching section of [pipeline/README.md](pipeline/README.md) before cha
 
 ## Further reading
 
-- Vision: [docs/VISION.md](docs/VISION.md), [docs/AUTONOMOUS-SDLC.md](docs/AUTONOMOUS-SDLC.md)
+- Direction: [docs/DIRECTION.md](docs/DIRECTION.md). History: [docs/VISION.md](docs/VISION.md), [docs/AUTONOMOUS-SDLC.md](docs/AUTONOMOUS-SDLC.md)
 - Current priorities: https://github.com/devinrosen/conductor-ai/issues?q=is%3Aopen+label%3Aroadmap
 - Workflow engine design: [docs/workflow/engine.md](docs/workflow/engine.md)
 - Workflow language reference, for `.wf` authors and reviewers: [docs/workflow/language.md](docs/workflow/language.md). Update it and the Workflow Semantics brief together.

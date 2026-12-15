@@ -10,7 +10,7 @@ details, see:
 - [docs/DIRECTION.md](./DIRECTION.md) — current product direction
 - [docs/workflow/engine.md](./workflow/engine.md) — workflow engine design
 - [docs/workflow/agent-path-resolution.md](./workflow/agent-path-resolution.md) — agent resolution
-- [docs/ROADMAP.md](./ROADMAP.md) — current priorities
+- [Open issues and milestones](https://github.com/devinrosen/conductor-ai/milestones) — current priorities
 
 **Date:** 2026-02-20
 
