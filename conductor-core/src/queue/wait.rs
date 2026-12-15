@@ -186,7 +186,9 @@ fn evaluate(
         let cause = if let Some(reason) = needs_person_reason(&item, waiting_gate.as_ref()) {
             match reason {
                 NeedsPerson::Gate => QueueWaitCause::Gate,
-                NeedsPerson::Failure | NeedsPerson::SignOff => QueueWaitCause::Parked,
+                NeedsPerson::Failure | NeedsPerson::SignOff | NeedsPerson::AlreadyFixed => {
+                    QueueWaitCause::Parked
+                }
             }
         } else if item.state == QueueState::Parked {
             QueueWaitCause::Dependency
@@ -424,7 +426,11 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                     ));
                     continue;
                 }
-                out.push_str(&format!("failed: {label}: {reason}\n{run}"));
+                let shown = match park_kind(&w.item) {
+                    Some(ParkKind::AlreadyFixed) => "already fixed",
+                    _ => "failed",
+                };
+                out.push_str(&format!("{shown}: {label}: {reason}\n{run}"));
                 if let Some(option) = w.retry.as_ref().and_then(RetryPlan::recommended) {
                     out.push_str(&format!("  retry: {}\n", option.description));
                 }
@@ -517,7 +523,7 @@ mod tests {
 
         fn park(&self, spec: &str, from: ParkedFrom, sign_off: Option<SignOff>) {
             let id = self.id(spec);
-            park_item(&self.conn, &id, "the reason", from, None, sign_off).unwrap();
+            park_item(&self.conn, &id, "the reason", from, None, sign_off, None).unwrap();
         }
 
         /// Give the item a run with a waiting gate of `gate_type`, as its merge when `merging`.

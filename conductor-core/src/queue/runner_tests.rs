@@ -26,6 +26,42 @@ use crate::worktree::{Worktree, WorktreeManager};
 
 const RUNNER: u32 = 1000;
 
+/// An [`IssueCloser`] for retries that never close an issue.
+struct NoClose;
+
+impl IssueCloser for NoClose {
+    fn close_issue(&self, _: &str, issue: &str, _: &str) -> Result<()> {
+        panic!("closed issue {issue} unexpectedly")
+    }
+}
+
+/// An [`IssueCloser`] that records each close, or fails it when `fail` is set.
+#[derive(Default)]
+struct FakeCloser {
+    /// `(remote url, issue, comment)` of each close.
+    calls: RefCell<Vec<(String, String, String)>>,
+    fail: Cell<bool>,
+}
+
+impl IssueCloser for FakeCloser {
+    fn close_issue(&self, remote_url: &str, issue: &str, comment: &str) -> Result<()> {
+        if self.fail.get() {
+            return Err(ConductorError::TicketSync("HTTP 403".into()));
+        }
+        self.calls
+            .borrow_mut()
+            .push((remote_url.into(), issue.into(), comment.into()));
+        Ok(())
+    }
+}
+
+/// `conductor queue retry <spec> [--from-step <step>]`, which closes no issue.
+fn retry_spec(conn: &Connection, spec: &str, from_step: Option<&str>) -> Result<RetryOutcome> {
+    let request = RetryRequest::new(None, from_step.map(str::to_string))
+        .map_err(ConductorError::InvalidInput)?;
+    retry_item(conn, spec, &request, &NoClose)
+}
+
 /// Answers the readiness rule: nothing is merged. The items here have no dependencies, so it
 /// is never asked.
 struct NoLookup;
@@ -86,6 +122,8 @@ struct FakeHost {
     steal_claim: Cell<bool>,
     /// A person approves this run's gate during the next `create_worktree`.
     answer_during_worktree: RefCell<Option<String>>,
+    /// `already_fixed` of each `notify_parked` call (#3891).
+    already_fixed_notices: RefCell<Vec<bool>>,
     lookup: NoLookup,
 }
 
@@ -113,6 +151,7 @@ impl FakeHost {
             worktree_secs: Cell::new(0),
             steal_claim: Cell::new(false),
             answer_during_worktree: RefCell::default(),
+            already_fixed_notices: RefCell::default(),
             lookup: NoLookup,
         }
     }
@@ -323,6 +362,9 @@ impl QueueHost for FakeHost {
             notice.failed_step.map(str::to_string),
             notice.dependents.to_vec(),
         ));
+        self.already_fixed_notices
+            .borrow_mut()
+            .push(notice.already_fixed);
     }
 
     fn notify_queue_empty(&self, _: &Connection, _: &Config, summary: &QueueEmptySummary) {
@@ -1101,7 +1143,7 @@ fn retry_requeues_an_item_parked_before_its_run_started() {
     assert_eq!(f.item(1).state, QueueState::Parked);
 
     f.host.missing_workflows.borrow_mut().clear();
-    retry_item(&f.conn, "alpha#1", None).unwrap();
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
     let one = f.item(1);
     assert_eq!(one.state, QueueState::Pending);
     assert_eq!(one.parked_reason, None);
@@ -1843,7 +1885,7 @@ fn a_rejected_sign_off_fails_the_item_and_a_retry_asks_again() {
         .unwrap()
         .contains("rejected at human_review: drop the new reviewer"));
 
-    retry_item(&f.conn, "alpha#1", None).unwrap();
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Merging);
     assert_eq!(merge_input(&f, 1, "ask_sign_off").as_deref(), Some("true"));
@@ -2323,7 +2365,7 @@ fn a_resume_from_a_step_waits_for_the_merge_too() {
     let merge_run = f.to_merging(1);
     assert_eq!(f.item(2).state, QueueState::Parked);
 
-    retry_item(&f.conn, "alpha#2", Some("verify")).unwrap();
+    retry_spec(&f.conn, "alpha#2", Some("verify")).unwrap();
     assert!(f.tick().started.is_empty());
     assert!(f.host.resumes.borrow().is_empty());
     let two = f.item(2);
@@ -2613,7 +2655,7 @@ fn retry_from_a_step_resumes_the_parked_run_and_the_dependents_follow_the_merge(
     let f = parked_chain();
     let run = f.item(1).workflow_run_id.unwrap();
 
-    let outcome = retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    let outcome = retry_spec(&f.conn, "alpha#1", Some("verify")).unwrap();
     assert_eq!(
         outcome.unparked,
         vec!["alpha#2".to_string(), "beta#1".to_string()]
@@ -2674,7 +2716,7 @@ fn retry_from_a_step_resumes_the_parked_run_and_the_dependents_follow_the_merge(
 fn a_resume_that_fails_again_parks_the_item_again() {
     let f = parked_chain();
     let run = f.item(1).workflow_run_id.unwrap();
-    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    retry_spec(&f.conn, "alpha#1", Some("verify")).unwrap();
     f.tick();
     // The resumed run went live and failed again, later than the retry.
     f.conn
@@ -2703,7 +2745,7 @@ fn a_resume_that_fails_again_parks_the_item_again() {
 #[test]
 fn a_resume_that_never_starts_parks_after_the_grace_period() {
     let f = parked_chain();
-    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    retry_spec(&f.conn, "alpha#1", Some("verify")).unwrap();
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Running);
 
@@ -2728,7 +2770,7 @@ fn a_resume_that_never_starts_parks_after_the_grace_period() {
 #[test]
 fn a_resume_launch_error_parks_the_item_instead_of_looping() {
     let f = parked_chain();
-    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    retry_spec(&f.conn, "alpha#1", Some("verify")).unwrap();
     f.host.resume_fails.set(true);
     let report = f.tick();
     assert!(report.started.is_empty());
@@ -2749,7 +2791,7 @@ fn a_resume_launch_error_parks_the_item_instead_of_looping() {
 #[test]
 fn a_resume_is_held_by_the_admission_check_and_keeps_its_retry() {
     let f = parked_chain();
-    retry_item(&f.conn, "alpha#1", Some("verify")).unwrap();
+    retry_spec(&f.conn, "alpha#1", Some("verify")).unwrap();
     let resets = f.host.now() + chrono::Duration::seconds(600);
     *f.host.refuse_resume.borrow_mut() = Some(Some(resets));
 
@@ -2771,7 +2813,7 @@ fn a_resume_is_held_by_the_admission_check_and_keeps_its_retry() {
 fn retry_without_a_step_starts_a_new_run() {
     let f = parked_chain();
     let old_run = f.item(1).workflow_run_id.unwrap();
-    retry_item(&f.conn, "alpha#1", None).unwrap();
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
     let one = f.item(1);
     assert_eq!(one.state, QueueState::Pending);
     assert_eq!(one.workflow_run_id, None);
@@ -2795,12 +2837,12 @@ fn retry_of_a_merge_park_runs_verify_and_merge_again() {
     f.tick();
     assert_eq!(f.item(1).parked_from, Some(ParkedFrom::Merge));
 
-    let err = retry_item(&f.conn, "alpha#1", Some("verify"))
+    let err = retry_spec(&f.conn, "alpha#1", Some("verify"))
         .unwrap_err()
         .to_string();
     assert!(err.contains("reruns from the start"), "{err}");
 
-    retry_item(&f.conn, "alpha#1", None).unwrap();
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
     let item = f.item(1);
     assert_eq!(item.state, QueueState::Approved);
     assert_eq!(item.merge_run_id, None);
@@ -2814,7 +2856,7 @@ fn retry_of_a_merge_park_runs_verify_and_merge_again() {
 fn retry_refuses_what_it_cannot_retry() {
     let f = parked_chain();
     let msg =
-        |spec: &str, step: Option<&str>| retry_item(&f.conn, spec, step).unwrap_err().to_string();
+        |spec: &str, step: Option<&str>| retry_spec(&f.conn, spec, step).unwrap_err().to_string();
 
     // A dependency park names its root.
     assert!(msg("alpha#2", None).contains("waits on alpha#1; retry that instead"));
@@ -2843,7 +2885,7 @@ fn retry_refuses_what_it_cannot_retry() {
         .unwrap();
     assert!(msg("alpha#1", Some("verify")).contains("has no run to resume"));
     // A pending item.
-    retry_item(&f.conn, "alpha#1", None).unwrap();
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
     assert!(msg("alpha#1", None).contains("is pending, not failed"));
 }
 
@@ -2870,6 +2912,7 @@ fn a_dependent_of_two_parked_roots_waits_on_the_other_when_one_is_retried() {
             &f.item(n).id,
             "failed at verify: x",
             ParkedFrom::Run,
+            None,
             None,
             None,
         )
@@ -2916,6 +2959,7 @@ fn reconcile_ends_on_a_dependency_cycle_walks_unqueued_tickets_and_spares_starte
         &f.item(1).id,
         "failed",
         ParkedFrom::Run,
+        None,
         None,
         None,
     )
@@ -2991,7 +3035,7 @@ fn queue_empty_fires_once_when_the_last_item_is_done() {
     assert_eq!(f.host.empties.borrow().len(), 1);
 
     // Retrying the parked item makes the queue busy again, and empty once more.
-    retry_item(&f.conn, "alpha#2", None).unwrap();
+    retry_spec(&f.conn, "alpha#2", None).unwrap();
     f.host.advance(61);
     f.tick();
     let run = f.item(2).workflow_run_id.unwrap();
@@ -3582,7 +3626,7 @@ fn refusal_code(err: ConductorError) -> &'static str {
 #[track_caller]
 fn assert_refused(f: &Fixture, item_id: &str, request: &RetryRequest, code: &str) {
     let before = format!("{:?}", get_item(&f.conn, item_id).unwrap());
-    let err = retry_item_by_id(&f.conn, item_id, request).unwrap_err();
+    let err = retry_item_by_id(&f.conn, item_id, request, &NoClose).unwrap_err();
     assert_eq!(refusal_code(err), code, "{request:?}");
     let after = format!("{:?}", get_item(&f.conn, item_id).unwrap());
     assert_eq!(after, before, "{request:?}");
@@ -3636,7 +3680,7 @@ fn a_failure_in_a_child_run_resumes_at_the_step_that_called_it() {
     assert_eq!(retry_options(&f)[0], (RetryAction::Resume, step.clone()));
 
     // The recommended step is one the resume takes.
-    let outcome = retry_item_by_id(&f.conn, &f.item(1).id, &RetryRequest::Resume(None)).unwrap();
+    let outcome = retry_item_by_id(&f.conn, &f.item(1).id, &RetryRequest::Resume(None), &NoClose).unwrap();
     assert_eq!(outcome.resume_from_step, step);
 }
 
@@ -3730,7 +3774,7 @@ fn a_failed_merge_only_runs_the_merge_checks_again() {
     ] {
         assert_refused(&f, &id, &request, "queue_retry_unavailable");
     }
-    let outcome = retry_item_by_id(&f.conn, &id, &RetryRequest::MergeAgain).unwrap();
+    let outcome = retry_item_by_id(&f.conn, &id, &RetryRequest::MergeAgain, &NoClose).unwrap();
     assert_eq!(outcome.item.state, QueueState::Approved);
     assert_eq!(outcome.action, RetryAction::MergeAgain);
     let message = outcome.message(false);
@@ -3756,7 +3800,7 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
     for request in &all {
         assert_refused(&f, &dependent.id, request, "queue_item_waiting");
     }
-    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default).unwrap_err();
+    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose).unwrap_err();
     assert!(err.to_string().contains("alpha#1"), "{err}");
 
     assert_refused(
@@ -3779,7 +3823,7 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
         assert_refused(&f, &dependent.id, request, "queue_item_waiting");
     }
     // A retry of the root would be refused too, so the dependent is told to approve it.
-    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default).unwrap_err();
+    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose).unwrap_err();
     assert!(
         err.to_string()
             .contains("`conductor queue approve alpha#1`"),
@@ -3801,7 +3845,7 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
 
     // Only an item's own ID names it: "1" is a ticket here.
     for id in ["nope", "1", "alpha#1"] {
-        let err = retry_item_by_id(&f.conn, id, &RetryRequest::Default).unwrap_err();
+        let err = retry_item_by_id(&f.conn, id, &RetryRequest::Default, &NoClose).unwrap_err();
         assert_eq!(refusal_code(err), "queue_item_not_found");
     }
 }
@@ -3832,7 +3876,7 @@ fn a_retry_request_refuses_a_step_that_does_not_fit_the_action() {
 fn a_retry_of_an_item_that_failed_again_since_is_refused() {
     let f = parked_chain();
     let seen = f.item(1);
-    retry_item(&f.conn, "alpha#1", None).unwrap();
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
     park_item(
         &f.conn,
         &seen.id,
@@ -3840,10 +3884,11 @@ fn a_retry_of_an_item_that_failed_again_since_is_refused() {
         ParkedFrom::Run,
         None,
         None,
+        None,
     )
     .unwrap();
     let before = format!("{:?}", f.item(1));
-    let err = retry::retry_loaded(&f.conn, &seen, &RetryRequest::Default).unwrap_err();
+    let err = retry::retry_loaded(&f.conn, &seen, &RetryRequest::Default, &NoClose).unwrap_err();
     assert_eq!(refusal_code(err), "queue_item_changed");
     assert_eq!(format!("{:?}", f.item(1)), before);
 }
@@ -3854,7 +3899,7 @@ fn two_retries_at_once_start_one_run() {
     let db = dir.path().join("conductor.db");
     let f = Fixture::with_conn(crate::test_helpers::open_test_db_file(&db), 1);
     let id = f.item(1).id;
-    park_item(&f.conn, &id, "failed", ParkedFrom::Run, None, None).unwrap();
+    park_item(&f.conn, &id, "failed", ParkedFrom::Run, None, None, None).unwrap();
 
     let start = std::sync::Barrier::new(2);
     let results: Vec<Result<RetryOutcome>> = std::thread::scope(|s| {
@@ -3863,7 +3908,7 @@ fn two_retries_at_once_start_one_run() {
                 s.spawn(|| {
                     let conn = crate::db::open_database(&db).unwrap();
                     start.wait();
-                    retry_item_by_id(&conn, &id, &RetryRequest::Default)
+                    retry_item_by_id(&conn, &id, &RetryRequest::Default, &NoClose)
                 })
             })
             .collect();
@@ -3904,4 +3949,274 @@ fn an_older_versions_waiting_reason_is_rewritten_without_a_new_park() {
         assert_eq!(item.shown_state(), "waiting");
         assert_eq!(item.state, QueueState::Parked);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// A run that found its ticket already fixed (#3891)
+// ---------------------------------------------------------------------------------------
+
+const FIXED_BY: &str = "d0e341df (#3624)";
+const EVIDENCE: &str = "https://github.com/test/repo/issues/1#issuecomment-9";
+
+impl Fixture {
+    /// End item `n`'s run as `ticket-to-pr` does when its plan finds the ticket already fixed:
+    /// a plan with `already_fixed` and `fixed_by`, then (with `report`) `report-already-fixed`
+    /// with its marker and `comment_url`. Returns the run.
+    fn finish_already_fixed(&self, n: usize, report: bool) -> String {
+        let run = self.item(n).workflow_run_id.unwrap();
+        let step = |name: &str, role: &str, position: i64, markers: &str, output: String| {
+            self.conn
+                .execute(
+                    "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                     position, started_at, iteration, markers_out, structured_output) \
+                     VALUES (?1, ?2, ?3, ?4, 'completed', ?5, '2026-01-01T00:00:00Z', 0, ?6, ?7)",
+                    rusqlite::params![
+                        format!("{run}-{name}"),
+                        run,
+                        name,
+                        role,
+                        position,
+                        markers,
+                        output
+                    ],
+                )
+                .unwrap();
+        };
+        step(
+            "plan",
+            "actor",
+            0,
+            r#"["already_fixed"]"#,
+            serde_json::json!({
+                "tasks": [],
+                "summary": "Already fixed",
+                "already_fixed": "- Item one: `src/a.rs:12` does it",
+                "fixed_by": FIXED_BY,
+            })
+            .to_string(),
+        );
+        if report {
+            step(
+                "report-already-fixed",
+                "script",
+                1,
+                r#"["already_fixed"]"#,
+                serde_json::json!({
+                    "markers": ["already_fixed"],
+                    "context": "No change needed",
+                    "comment_url": EVIDENCE,
+                })
+                .to_string(),
+            );
+        }
+        self.set_run_status(&run, "completed");
+        run
+    }
+
+    /// alpha#1's run found it already fixed, with alpha#2 waiting on it.
+    fn already_fixed_with_a_dependent() -> (Self, String) {
+        let f = Fixture::new(2);
+        f.block("alpha#1", "alpha#2");
+        f.tick();
+        assert_eq!(f.item(1).state, QueueState::Running);
+        let run = f.finish_already_fixed(1, true);
+        f.tick();
+        (f, run)
+    }
+}
+
+#[test]
+fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm_not_as_failed() {
+    let (f, run) = Fixture::already_fixed_with_a_dependent();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Run));
+    assert_eq!(park_kind(&one), Some(ParkKind::AlreadyFixed));
+    assert_eq!(one.shown_state(), "already-fixed");
+    assert!(needs_person(&one, None));
+    assert_eq!(needs_person_reason(&one, None), Some(NeedsPerson::AlreadyFixed));
+    let reason = format!(
+        "already fixed on main by {FIXED_BY}: confirm and close the issue (evidence: {EVIDENCE})"
+    );
+    assert_eq!(one.parked_reason.as_deref(), Some(reason.as_str()));
+    assert_eq!(
+        one.already_fixed,
+        Some(AlreadyFixed {
+            run_id: run.clone(),
+            base: "main".into(),
+            fixed_by: Some(FIXED_BY.into()),
+            comment_url: Some(EVIDENCE.into()),
+        })
+    );
+    // No review and no merge: nothing failed.
+    assert!(f.host.merge_launches.borrow().is_empty());
+    let parked = f.host.parked.borrow();
+    assert_eq!(parked.len(), 1);
+    assert_eq!((parked[0].0.as_str(), parked[0].1.as_str()), ("alpha#1", reason.as_str()));
+    assert_eq!(*f.host.already_fixed_notices.borrow(), vec![true]);
+    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#2".to_string()]);
+
+    // The item waiting on it is held back, as behind a failure.
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Parked);
+    assert_eq!(two.parked_on.as_deref(), Some(one.id.as_str()));
+
+    let plan = retry_plan(&f.conn, &one).unwrap().unwrap();
+    let actions: Vec<RetryAction> = plan.options.iter().map(|o| o.action).collect();
+    assert_eq!(actions, [RetryAction::CloseAsFixed, RetryAction::StartOver]);
+    assert_eq!(
+        plan.command("alpha#1"),
+        "conductor queue retry alpha#1 --close-as-fixed"
+    );
+}
+
+#[test]
+fn an_already_fixed_plan_without_its_report_step_parks_as_already_fixed() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.finish_already_fixed(1, false);
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(park_kind(&one), Some(ParkKind::AlreadyFixed));
+    // No comment URL: the evidence is named by the run.
+    assert_eq!(
+        one.parked_reason.unwrap(),
+        format!("already fixed on main by {FIXED_BY}: confirm and close the issue (evidence: run {run})")
+    );
+    assert_eq!(one.already_fixed.unwrap().comment_url, None);
+}
+
+#[test]
+fn a_completed_run_whose_plan_was_not_already_fixed_still_parks_as_failed() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.conn
+        .execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+             position, started_at, iteration, structured_output) \
+             VALUES (?1, ?2, 'plan', 'actor', 'completed', 0, '2026-01-01T00:00:00Z', 0, \
+             '{\"tasks\":[],\"already_fixed\":\"\"}')",
+            rusqlite::params![format!("{run}-plan"), run],
+        )
+        .unwrap();
+    f.set_run_status(&run, "completed");
+    f.review(&run, false);
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(park_kind(&one), Some(ParkKind::Failed));
+    assert_eq!(one.already_fixed, None);
+    assert!(one
+        .parked_reason
+        .unwrap()
+        .starts_with("the run completed without an approved review"));
+    assert_eq!(*f.host.already_fixed_notices.borrow(), vec![false]);
+}
+
+#[test]
+fn closing_as_fixed_closes_the_issue_finishes_the_item_and_its_dependent_starts() {
+    let (f, _run) = Fixture::already_fixed_with_a_dependent();
+    let closer = FakeCloser::default();
+    let outcome = retry_item(&f.conn, "alpha#1", &RetryRequest::CloseAsFixed, &closer).unwrap();
+    assert_eq!(outcome.action, RetryAction::CloseAsFixed);
+    assert!(outcome.issue_closed);
+    assert_eq!(outcome.unparked, vec!["alpha#2".to_string()]);
+    let message = outcome.message(true);
+    assert!(
+        message.starts_with("Closed alpha#1 as already fixed: its issue is closed as completed"),
+        "{message}"
+    );
+    assert!(message.contains("alpha#2 go back to pending"), "{message}");
+
+    let calls = closer.calls.borrow();
+    assert_eq!(calls.len(), 1);
+    let (remote, issue, comment) = &calls[0];
+    assert_eq!(remote, "https://github.com/test/repo.git");
+    assert_eq!(issue, "1");
+    assert!(comment.contains(EVIDENCE), "{comment}");
+
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Closed);
+    assert!(one.state.is_finished() && one.state.is_done());
+    assert_eq!(one.parked_reason, None);
+    assert_eq!(one.parked_from, None);
+    assert_eq!(park_kind(&one), None);
+    assert!(!needs_person(&one, None));
+    // The record of why stays with the closed item.
+    assert_eq!(
+        one.already_fixed.as_ref().and_then(|a| a.comment_url.as_deref()),
+        Some(EVIDENCE)
+    );
+    assert_eq!(retry_plan(&f.conn, &one).unwrap(), None);
+
+    // The dependent is released and ready: a closed blocker counts as done, as a merged one.
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Pending);
+    assert_eq!(two.parked_on, None);
+    assert!(evaluate(&f.conn, &f.config, &two, &NoLookup).unwrap().ready);
+    // The runner's next readiness pass makes it ready and starts it.
+    f.host.advance(120);
+    assert_eq!(f.tick().started, vec![two.id]);
+    assert_eq!(f.item(2).state, QueueState::Running);
+}
+
+#[test]
+fn a_failed_close_writes_nothing() {
+    let (f, _run) = Fixture::already_fixed_with_a_dependent();
+    let closer = FakeCloser::default();
+    closer.fail.set(true);
+    let before = (format!("{:?}", f.item(1)), format!("{:?}", f.item(2)));
+    let err = retry_item(&f.conn, "alpha#1", &RetryRequest::CloseAsFixed, &closer).unwrap_err();
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+    assert_eq!(
+        (format!("{:?}", f.item(1)), format!("{:?}", f.item(2))),
+        before
+    );
+}
+
+#[test]
+fn close_as_fixed_is_refused_for_a_plain_failure() {
+    let f = parked_chain();
+    assert!(!retry_options(&f)
+        .iter()
+        .any(|(a, _)| *a == RetryAction::CloseAsFixed));
+    let id = f.item(1).id;
+    assert_refused(&f, &id, &RetryRequest::CloseAsFixed, "queue_retry_unavailable");
+    assert_eq!(
+        RetryRequest::new(Some(RetryAction::CloseAsFixed), None),
+        Ok(RetryRequest::CloseAsFixed)
+    );
+    assert!(RetryRequest::new(Some(RetryAction::CloseAsFixed), Some("verify".into())).is_err());
+}
+
+#[test]
+fn starting_an_already_fixed_item_over_clears_its_marker() {
+    let (f, _run) = Fixture::already_fixed_with_a_dependent();
+    // A retry without options starts over: closing an issue needs the explicit action.
+    let outcome = retry_spec(&f.conn, "alpha#1", None).unwrap();
+    assert_eq!(outcome.action, RetryAction::StartOver);
+    assert!(!outcome.issue_closed);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert_eq!(one.already_fixed, None);
+    assert_eq!(one.workflow_run_id, None);
+    assert_eq!(park_kind(&one), None);
+}
+
+#[test]
+fn the_queue_empty_summary_counts_closed_and_lists_already_fixed_items() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_already_fixed(1, true);
+    // alpha#1 parks, and alpha#2 takes its slot: nothing is announced yet.
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Running);
+    assert!(f.host.empties.borrow().is_empty());
+    f.finish_already_fixed(2, true);
+    f.tick();
+    let empties = f.host.empties.borrow();
+    assert_eq!(empties.len(), 1);
+    assert_eq!(empties[0].already_fixed, vec!["alpha#1", "alpha#2"]);
+    assert_eq!(empties[0].closed, 0);
+    assert!(empties[0].failed.is_empty());
 }

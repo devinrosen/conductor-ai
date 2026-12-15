@@ -494,12 +494,18 @@ fn queue_state_round_trips_through_strings() {
 }
 
 #[test]
-fn only_merged_and_cancelled_items_are_finished() {
+fn only_merged_closed_and_cancelled_items_are_finished() {
     let finished: Vec<_> = QueueState::ALL
         .into_iter()
         .filter(|s| s.is_finished())
         .collect();
-    assert_eq!(finished, [QueueState::Merged, QueueState::Cancelled]);
+    assert_eq!(
+        finished,
+        [QueueState::Merged, QueueState::Closed, QueueState::Cancelled]
+    );
+    // Merged and closed (as already fixed, #3891) count as done for the items waiting on them.
+    let done: Vec<_> = QueueState::ALL.into_iter().filter(|s| s.is_done()).collect();
+    assert_eq!(done, [QueueState::Merged, QueueState::Closed]);
     assert!(finished.iter().all(|s| !s.is_left_to_run()));
 }
 
@@ -1103,6 +1109,7 @@ fn parked_from_round_trips_and_the_park_fields_show_in_status_json() {
         ParkedFrom::Run,
         None,
         None,
+        None,
     )
     .unwrap();
     set_resume_from_step(&f.conn, &item.id, Some("verify")).unwrap();
@@ -1401,7 +1408,7 @@ fn status_json_has_exactly_these_keys() {
 #[test]
 fn clear_removes_only_items_not_in_flight_or_finished() {
     let f = Fixture::new();
-    let tickets: Vec<Ticket> = (1..=10)
+    let tickets: Vec<Ticket> = (1..=QueueState::ALL.len())
         .map(|n| f.ticket("alpha", &n.to_string()))
         .collect();
     let refs: Vec<&Ticket> = tickets.iter().collect();
@@ -1418,7 +1425,7 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
     );
     assert_eq!(
         list_items(&f.conn).unwrap().len(),
-        10,
+        QueueState::ALL.len(),
         "a preview removes nothing"
     );
     assert!(preview.dry_run);
@@ -1446,6 +1453,7 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
             QueueState::Approved,
             QueueState::Merging,
             QueueState::Merged,
+            QueueState::Closed,
             QueueState::Cancelled,
         ]
     );

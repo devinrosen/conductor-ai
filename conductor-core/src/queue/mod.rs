@@ -8,12 +8,15 @@
 //! same runner merges it (#3496): one `verify-and-merge` run at a time, and a person's
 //! sign-off ([`approve_item`]) resumes an item parked on a COMMENT review.
 //!
+//! A ticket run that found its ticket already fixed parks the item as already fixed
+//! ([`already_fixed`], #3891); closing it as fixed makes it `closed`, which counts as done.
+//!
 //! A failure parks the item instead of ending it (#3497): [`parking`] parks every queued item
 //! downstream of a parked one, and [`retry`] re-queues a parked item (resuming its run
 //! from a step, or starting over) and lets the dependents go back to `pending`.
 //!
-//! `parked` is the stored state and the JSON value. People read "failed", "sign-off" or
-//! "waiting" instead ([`parking::park_kind`], #3848).
+//! `parked` is the stored state and the JSON value. People read "failed", "sign-off",
+//! "waiting" or "already-fixed" instead ([`parking::park_kind`], #3848, #3891).
 //!
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
 //! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
@@ -41,6 +44,7 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::workflow::WaitGateSummary;
 
+pub mod already_fixed;
 pub(crate) mod lane;
 pub mod parking;
 pub mod readiness;
@@ -54,14 +58,15 @@ mod runner_tests;
 #[cfg(test)]
 mod tests;
 
+pub use already_fixed::AlreadyFixed;
 pub use parking::{needs_person, needs_person_reason, park_kind, NeedsPerson, ParkKind};
 pub use readiness::{
     evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
 };
 pub use retry::{
-    retry_item, retry_item_by_id, retry_plan, RetryAction, RetryOption, RetryOutcome, RetryPlan,
-    RetryRefusal, RetryRefusalReason, RetryRequest,
+    retry_item, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser, RetryAction,
+    RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
 };
 pub use runner::RunnerStatus;
 pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};
@@ -86,13 +91,16 @@ pub enum QueueState {
     Approved,
     Merging,
     Merged,
+    /// Closed as already fixed (#3891): finished, with no PR merged. Counts as done for the
+    /// items that wait on it, as `merged` does.
+    Closed,
     Parked,
     Failed,
     Cancelled,
 }
 
 impl QueueState {
-    pub const ALL: [QueueState; 10] = [
+    pub const ALL: [QueueState; 11] = [
         QueueState::Pending,
         QueueState::Ready,
         QueueState::Running,
@@ -100,6 +108,7 @@ impl QueueState {
         QueueState::Approved,
         QueueState::Merging,
         QueueState::Merged,
+        QueueState::Closed,
         QueueState::Parked,
         QueueState::Failed,
         QueueState::Cancelled,
@@ -114,6 +123,7 @@ impl QueueState {
             QueueState::Approved => "approved",
             QueueState::Merging => "merging",
             QueueState::Merged => "merged",
+            QueueState::Closed => "closed",
             QueueState::Parked => "parked",
             QueueState::Failed => "failed",
             QueueState::Cancelled => "cancelled",
@@ -135,10 +145,19 @@ impl QueueState {
         self.is_active() || matches!(self, QueueState::Pending | QueueState::Ready)
     }
 
+    /// The item's work is done: its PR merged, or it was closed as already fixed. An item that
+    /// waits on it can go ahead.
+    pub fn is_done(self) -> bool {
+        matches!(self, QueueState::Merged | QueueState::Closed)
+    }
+
     /// Done with, and nobody has to act: `queue status` and `conductor_queue_status` hide these
     /// items by default. A parked or failed item isn't finished, because it needs a person.
     pub fn is_finished(self) -> bool {
-        matches!(self, QueueState::Merged | QueueState::Cancelled)
+        matches!(
+            self,
+            QueueState::Merged | QueueState::Closed | QueueState::Cancelled
+        )
     }
 
     /// `queue clear` deletes the item: nothing is in flight for it, and it isn't history.
@@ -279,6 +298,9 @@ pub struct QueueItem {
     pub parked_on: Option<String>,
     /// Set by `queue retry --from-step`: the runner resumes the item's run from this step.
     pub resume_from_step: Option<String>,
+    /// What the item's run found when its plan said the ticket is already fixed (#3891): set
+    /// while it is parked as already fixed, and kept once it is `closed`.
+    pub already_fixed: Option<AlreadyFixed>,
 }
 
 impl QueueItem {
@@ -300,7 +322,7 @@ const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket
      t.source_id AS ticket_source_id, t.title AS ticket_title, t.url AS ticket_url, \
      q.base_branch, q.workflow, q.position, q.state, q.workflow_run_id, q.worktree_id, \
      q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off, \
-     q.parked_from, q.parked_on, q.resume_from_step \
+     q.parked_from, q.parked_on, q.resume_from_step, q.already_fixed \
      FROM queue_items q \
      JOIN repos r ON r.id = q.repo_id \
      JOIN tickets t ON t.id = q.ticket_id";
@@ -329,7 +351,16 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         parked_from: row.get("parked_from")?,
         parked_on: row.get("parked_on")?,
         resume_from_step: row.get("resume_from_step")?,
+        already_fixed: parse_already_fixed(row.get("id")?, row.get("already_fixed")?),
     })
+}
+
+/// The `already_fixed` column; JSON that doesn't parse is logged and read as `None`.
+fn parse_already_fixed(id: String, json: Option<String>) -> Option<AlreadyFixed> {
+    let json = json?;
+    serde_json::from_str(&json)
+        .map_err(|e| tracing::warn!("queue item {id}: unreadable already_fixed {json:?}: {e}"))
+        .ok()
 }
 
 /// Every queue item, in queue order.
@@ -495,7 +526,7 @@ pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem
 }
 
 /// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
-/// it. Finished (merged or cancelled) items are history: a clear keeps them and doesn't list
+/// it. Finished (merged, closed or cancelled) items are history: a clear keeps them and doesn't list
 /// them.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ClearReport {
@@ -676,8 +707,9 @@ pub fn set_state(
 }
 
 /// Park an item in one statement: its reason, the lane that parked it, the root a dependency
-/// park waits on and whether it waits for a sign-off (any other park clears a sign-off left
-/// from an earlier approval).
+/// park waits on, whether it waits for a sign-off (any other park clears a sign-off left
+/// from an earlier approval) and what its run found when it found the ticket already fixed
+/// (any other park clears it).
 pub(crate) fn park_item(
     conn: &Connection,
     item_id: &str,
@@ -685,12 +717,14 @@ pub(crate) fn park_item(
     from: ParkedFrom,
     parked_on: Option<&str>,
     sign_off: Option<SignOff>,
+    already_fixed: Option<&AlreadyFixed>,
 ) -> Result<()> {
     let n = conn.execute(
         "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
-         parked_on = :on, sign_off = :so, updated_at = :now WHERE id = :id",
+         parked_on = :on, sign_off = :so, already_fixed = :af, updated_at = :now WHERE id = :id",
         named_params! {
             ":r": reason, ":f": from, ":on": parked_on, ":so": sign_off,
+            ":af": already_fixed.map(AlreadyFixed::to_json),
             ":now": Utc::now().to_rfc3339(), ":id": item_id,
         },
     )?;
@@ -833,6 +867,11 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
         let why = match park_kind(&item) {
             Some(ParkKind::Failed) => format!("it failed for another reason ({reason})"),
             Some(ParkKind::Waiting) => format!("it is held back by another item ({reason})"),
+            Some(ParkKind::AlreadyFixed) => format!(
+                "its run found it already fixed; run `conductor queue retry {} --close-as-fixed` \
+                 to close it",
+                item.label()
+            ),
             _ => format!("it is {}, not waiting for a sign-off", item.state),
         };
         return Err(ConductorError::InvalidInput(format!(
@@ -1142,12 +1181,14 @@ pub struct QueueStatusItem {
     pub title: String,
     pub url: String,
     /// `parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is
-    /// `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as
-    /// failed, sign-off or waiting. A `gated` item whose gate was answered and whose run waits for
+    /// `needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it
+    /// already fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or
+    /// already fixed. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for
     /// a free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready.
     pub state: QueueState,
     /// Whether the item needs a person now: its run or merge waits at a gate a person has to
-    /// answer, it failed, or it needs a sign-off. False for everything else, including a gate that
+    /// answer, it failed, it needs a sign-off, or its run found it already fixed and a person
+    /// confirms that. False for everything else, including a gate that
     /// was answered (the item then waits for a slot or a merge), a gate conductor decides itself
     /// (`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't
     /// change when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.
@@ -1166,6 +1207,9 @@ pub struct QueueStatusItem {
     pub parked_on: Option<String>,
     /// The step the runner resumes the item's run from.
     pub resume_from_step: Option<String>,
+    /// What the item's run found when its plan said the ticket is already fixed (#3891): the
+    /// run, the base, the fixing commit and the evidence comment. Kept once it is `closed`.
+    pub already_fixed: Option<AlreadyFixed>,
     pub created_at: String,
     pub updated_at: String,
     /// What a retry of a failed item can do, the recommended option first. `null` when there is
@@ -1281,6 +1325,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             parked_from,
             parked_on,
             resume_from_step,
+            already_fixed,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -1303,6 +1348,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             parked_from,
             parked_on,
             resume_from_step,
+            already_fixed,
             created_at,
             updated_at,
             retry: retry.clone(),

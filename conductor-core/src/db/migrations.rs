@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 99;
+pub const LATEST_SCHEMA_VERSION: u32 = 100;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1578,6 +1578,24 @@ pub fn run(conn: &Connection) -> Result<()> {
             "workflow_run_steps.status and role (#3747)",
         )?;
         bump_version(conn, 99)?;
+    }
+
+    // 100: queue_items.state admits 'closed', and queue_items.already_fixed holds what the run
+    // found when its plan said the ticket is already fixed on the base (#3891). A closed item
+    // was closed as already fixed: finished, with no PR merged.
+    if version < 100 {
+        if table_exists(conn, "queue_items")? {
+            widen_check_in(
+                conn,
+                "queue_items",
+                &[("state", "closed")],
+                "queue_items.state (#3891)",
+            )?;
+            if !column_exists(conn, "queue_items", "already_fixed")? {
+                conn.execute_batch(include_str!("migrations/100_queue_already_fixed.sql"))?;
+            }
+        }
+        bump_version(conn, 100)?;
     }
 
     Ok(())
@@ -4061,7 +4079,7 @@ mod tests {
         let triggers_before = count(&conn, trigger_sql);
 
         run(&conn).unwrap();
-        assert_eq!(read_schema_version(&conn).unwrap(), 99);
+        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
         const { assert!(LATEST_SCHEMA_VERSION >= 99) };
 
         // Rows and host columns survive.
@@ -4156,7 +4174,128 @@ mod tests {
         )
         .unwrap();
         run(&conn).unwrap();
-        assert_eq!(read_schema_version(&conn).unwrap(), 99);
+        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
         assert!(!table_exists(&conn, "workflow_runs").unwrap());
+    }
+
+    /// Turns a database migrated to the latest version back into version 99's queue_items:
+    /// no `already_fixed` column and a state CHECK without 'closed'. Reopens the file so the
+    /// edited schema is read.
+    fn downgrade_to_099(path: &std::path::Path) -> Connection {
+        {
+            let conn = Connection::open(path).unwrap();
+            conn.execute_batch("ALTER TABLE queue_items DROP COLUMN already_fixed;")
+                .unwrap();
+            let cookie: i64 = conn
+                .query_row("PRAGMA schema_version", [], |r| r.get(0))
+                .unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA writable_schema = ON;
+                 UPDATE sqlite_master SET sql = replace(sql, ',''closed''', '')
+                   WHERE type = 'table' AND name = 'queue_items';
+                 PRAGMA schema_version = {};
+                 PRAGMA writable_schema = OFF;
+                 UPDATE _conductor_meta SET value = '99' WHERE key = 'schema_version';",
+                cookie + 1
+            ))
+            .unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn
+    }
+
+    #[test]
+    fn test_migration_100_admits_closed_queue_items_and_adds_already_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conductor.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            run(&conn).unwrap();
+        }
+        let conn = downgrade_to_099(&path);
+        assert!(!table_sql(&conn, "queue_items").contains("'closed'"));
+        assert!(!column_exists(&conn, "queue_items", "already_fixed").unwrap());
+
+        crate::test_helpers::insert_test_repo(&conn, "r", "r", "/tmp/r");
+        conn.execute_batch(
+            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, url, synced_at)
+                 VALUES ('t1', 'r', 'github', '1', 't', 'u', 'now'),
+                        ('t2', 'r', 'github', '2', 't', 'u', 'now');
+             INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state,
+                                      parked_reason, parked_from, created_at, updated_at)
+                 VALUES ('q1', 'r', 't1', 'main', 0, 'parked', 'failed', 'run', 'now', 'now');
+             INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state,
+                                      parked_reason, parked_from, parked_on, created_at,
+                                      updated_at)
+                 VALUES ('q2', 'r', 't2', 'main', 1, 'parked', 'waiting on #1', 'dependency',
+                         'q1', 'now', 'now');",
+        )
+        .unwrap();
+        // At version 99 the CHECK refuses 'closed'.
+        assert!(conn
+            .execute("UPDATE queue_items SET state = 'closed' WHERE id = 'q1'", [])
+            .is_err());
+        let index_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+                         AND tbl_name = 'queue_items' AND sql IS NOT NULL";
+        let indexes_before = count(&conn, index_sql);
+        assert_eq!(indexes_before, 3);
+
+        run(&conn).unwrap();
+        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
+        const { assert!(LATEST_SCHEMA_VERSION >= 100) };
+
+        // Rows and the parked_on link survive.
+        let (from, on): (String, String) = conn
+            .query_row(
+                "SELECT parked_from, parked_on FROM queue_items WHERE id = 'q2'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((from.as_str(), on.as_str()), ("dependency", "q1"));
+        assert_eq!(count(&conn, index_sql), indexes_before);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0
+        );
+
+        conn.execute(
+            "UPDATE queue_items SET state = 'closed', already_fixed = '{}' WHERE id = 'q1'",
+            [],
+        )
+        .expect("a closed item must satisfy the CHECK");
+        assert!(conn
+            .execute("UPDATE queue_items SET state = 'bogus' WHERE id = 'q1'", [])
+            .is_err());
+        // A closed item still holds its ticket: the partial unique index counts it.
+        assert!(conn
+            .execute(
+                "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position,
+                                          created_at, updated_at)
+                 VALUES ('q3', 'r', 't1', 'main', 2, 'now', 'now')",
+                [],
+            )
+            .is_err());
+
+        // Removing the root item still clears the dependency link.
+        conn.execute("DELETE FROM queue_items WHERE id = 'q1'", [])
+            .unwrap();
+        let on: Option<String> = conn
+            .query_row("SELECT parked_on FROM queue_items WHERE id = 'q2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(on, None);
+
+        // A second run is a no-op.
+        let sql_before = table_sql(&conn, "queue_items");
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '99' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("100 must tolerate the widened CHECK and the existing column");
+        assert_eq!(table_sql(&conn, "queue_items"), sql_before);
     }
 }

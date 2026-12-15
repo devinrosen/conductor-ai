@@ -114,10 +114,25 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Approve { ticket } => {
             println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
         }
-        QueueCommands::Retry { ticket, from_step } => println!(
-            "{}",
-            crate::queue_host::retry(conn, config, &ticket, from_step.as_deref())?
-        ),
+        QueueCommands::Retry {
+            ticket,
+            from_step,
+            close_as_fixed,
+            start_over,
+        } => {
+            let action = if close_as_fixed {
+                Some(queue::RetryAction::CloseAsFixed)
+            } else if start_over {
+                Some(queue::RetryAction::StartOver)
+            } else {
+                None
+            };
+            let request = queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
+            println!(
+                "{}",
+                crate::queue_host::retry(conn, config, &ticket, &request)?
+            )
+        }
         QueueCommands::Run { foreground: true } => run_foreground(conn, config)?,
         QueueCommands::Run { foreground: false } => {
             let exe = std::env::current_exe().context("failed to locate the conductor binary")?;
@@ -253,14 +268,16 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 }
 
 /// The STATE column: the state, or for a stored `parked` what it means: `failed`, `sign-off`
-/// (`queue approve` gives it) or `waiting` behind an item it depends on. The style goes with it.
+/// (`queue approve` gives it), `waiting` behind an item it depends on or `already-fixed` (a
+/// person confirms it with `queue retry --close-as-fixed`). The style goes with it.
 fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     let shown = e.shown_state();
-    // The color follows `needs_person` first (#3867): an open person gate is yellow, a failure
-    // or a sign-off red. Anything else only waits or is in progress.
+    // The color follows `needs_person` first (#3867): an open person gate or an already-fixed
+    // item to confirm is yellow, a failure or a sign-off red. Anything else only waits or is in
+    // progress.
     let style = if let Some(reason) = e.needs_person_reason() {
         match reason {
-            NeedsPerson::Gate => color::WAITING_FOR_PERSON,
+            NeedsPerson::Gate | NeedsPerson::AlreadyFixed => color::WAITING_FOR_PERSON,
             NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
         }
     } else if shown == QueueState::Ready.as_str() {
@@ -275,6 +292,7 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
             | QueueState::Failed
             | QueueState::Pending
             | QueueState::Merged
+            | QueueState::Closed
             | QueueState::Cancelled => color::MUTED,
         }
     };
@@ -362,6 +380,13 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
                         None => reason.to_string(),
                     }
                 }
+                (QueueState::Closed, _, _) => match &i.already_fixed {
+                    Some(found) => format!(
+                        "closed as already fixed (evidence: {})",
+                        found.evidence_link(&i.ticket_url)
+                    ),
+                    None => "closed as already fixed".to_string(),
+                },
                 // A retry with --from-step: the runner resumes the run when it has a slot.
                 (QueueState::Ready | QueueState::Running, _, Some(step)) => {
                     format!("resume from step {step}")
@@ -560,6 +585,7 @@ mod tests {
                 parked_from: None,
                 parked_on: None,
                 resume_from_step: None,
+                already_fixed: None,
             },
             waiting_on: vec![],
             waiting_gate: None,

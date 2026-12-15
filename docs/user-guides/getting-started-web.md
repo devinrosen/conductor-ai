@@ -96,8 +96,9 @@ Each failed item has a `retry` object whose `options` say what a retry can do, t
 ```
 
 - **No body, or `{}`,** does what `conductor queue retry <ticket>` does: it runs the merge checks again for an item that failed in the merge, and starts any other ticket over.
+- **`close_as_fixed`** is offered, first, for an item whose run found its ticket already fixed on the base (`state` `parked` with an `already_fixed` object; `needs_person` is true). It closes the GitHub issue as completed with a link to the evidence comment and makes the item `closed` at once, so the items waiting on it become ready. `start_over` is the other option, for a person who disagrees. If the issue can't be closed, nothing changes and the answer is a 502.
 - **`resume` without `from_step`** takes the recommended step, and `from_step` alone means `resume`. An unknown field, or a `from_step` with another action, is a 422.
-- **The answer** has `status` (`retrying`), `item_id`, `action`, `from_step`, `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person. The route only records the retry. With no queue runner nothing starts until `conductor queue run` on the Mac, and `message` says so.
+- **The answer** has `status` (`retrying`), `item_id`, `action`, `issue_closed` (`close_as_fixed` closed the GitHub issue), `from_step`, `unparked` (the items that go back to pending), `runner_running` and `message`, a sentence for a person. The route only records the retry. With no queue runner nothing starts until `conductor queue run` on the Mac, and `message` says so.
 
 A refused retry changes nothing. `error` is the sentence to show, and `code` says why:
 
@@ -107,8 +108,9 @@ A refused retry changes nothing. `error` is the sentence to show, and `code` say
 | 409 | `queue_item_not_failed` | the item is in another state, for example because it was already retried |
 | 409 | `queue_item_waiting` | it waits behind another item, which `error` names |
 | 409 | `queue_item_needs_sign_off` | it needs `conductor queue approve` |
-| 409 | `queue_retry_unavailable` | the action or step doesn't apply, or the run can't be resumed |
-| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again |
+| 409 | `queue_retry_unavailable` | the action or step doesn't apply (such as `close_as_fixed` for an item that wasn't found already fixed), or the run can't be resumed |
+| 409 | `queue_item_changed` | it changed during the retry: fetch the queue again. After `close_as_fixed` the issue may already be closed, which `error` says |
+| 502 | (none) | `close_as_fixed` couldn't close the GitHub issue; nothing changed |
 
 ## Upgrading to 0.30.0
 

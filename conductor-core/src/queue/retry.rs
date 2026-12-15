@@ -1,6 +1,10 @@
 //! Retrying a failed queue item (#3497, #3848): what a retry can do ([`retry_plan`]) and doing
 //! it ([`retry_item`] for the CLI and MCP, [`retry_item_by_id`] for the web API).
 //!
+//! An item whose run found its ticket already fixed (#3891) is retried the same way: closing it
+//! as fixed ([`RetryAction::CloseAsFixed`], which closes the GitHub issue through an
+//! [`IssueCloser`] and makes the item `closed`) or starting it over.
+//!
 //! An item that can't be retried is refused with a [`RetryRefusal`], and nothing is written.
 
 use chrono::Utc;
@@ -14,6 +18,7 @@ use super::{
 };
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
+use crate::github::parse_github_remote;
 use crate::workflow::WorkflowStepStatus;
 
 /// What a retry does with a failed item.
@@ -27,6 +32,9 @@ pub enum RetryAction {
     Resume,
     /// Start the ticket over with a new run.
     StartOver,
+    /// Close the ticket as already fixed (#3891): closes the GitHub issue with a link to the
+    /// evidence and finishes the item (`closed`).
+    CloseAsFixed,
 }
 
 impl RetryAction {
@@ -35,6 +43,7 @@ impl RetryAction {
             RetryAction::MergeAgain => "merge_again",
             RetryAction::Resume => "resume",
             RetryAction::StartOver => "start_over",
+            RetryAction::CloseAsFixed => "close_as_fixed",
         }
     }
 }
@@ -65,12 +74,18 @@ impl RetryPlan {
 
     /// The command that does the recommended option for the item `label`.
     pub fn command(&self, label: &str) -> String {
-        let step = self
-            .recommended()
-            .and_then(|o| o.from_step.as_deref())
-            .map(|step| format!(" --from-step {step}"))
-            .unwrap_or_default();
-        format!("conductor queue retry {label}{step}")
+        let flag = match self.recommended() {
+            Some(RetryOption {
+                action: RetryAction::CloseAsFixed,
+                ..
+            }) => " --close-as-fixed".to_string(),
+            Some(RetryOption {
+                from_step: Some(step),
+                ..
+            }) => format!(" --from-step {step}"),
+            _ => String::new(),
+        };
+        format!("conductor queue retry {label}{flag}")
     }
 }
 
@@ -84,6 +99,8 @@ pub enum RetryRequest {
     StartOver,
     /// Resume from this step, or from the recommended one when `None`.
     Resume(Option<String>),
+    /// Close an item whose run found its ticket already fixed (#3891).
+    CloseAsFixed,
 }
 
 impl RetryRequest {
@@ -101,6 +118,7 @@ impl RetryRequest {
             (None | Some(RetryAction::Resume), step) => Ok(RetryRequest::Resume(step)),
             (Some(RetryAction::MergeAgain), None) => Ok(RetryRequest::MergeAgain),
             (Some(RetryAction::StartOver), None) => Ok(RetryRequest::StartOver),
+            (Some(RetryAction::CloseAsFixed), None) => Ok(RetryRequest::CloseAsFixed),
             (Some(other), Some(_)) => Err(format!(
                 "from_step applies only to the action resume, not to {}",
                 other.as_str()
@@ -135,7 +153,7 @@ macro_rules! refusal_reasons {
 refusal_reasons! {
     /// No queue item has the ID.
     NotFound => "queue_item_not_found",
-    /// The item is in another state than failed.
+    /// The item is in another state than failed (or already fixed).
     NotFailed => "queue_item_not_failed",
     /// The item waits behind another one.
     Waiting => "queue_item_waiting",
@@ -144,6 +162,26 @@ refusal_reasons! {
     Unavailable => "queue_retry_unavailable",
     /// Someone else moved the item between the read and the write.
     Changed => "queue_item_changed",
+}
+
+/// Closes a ticket's GitHub issue for [`RetryAction::CloseAsFixed`]. A trait so tests close
+/// nothing.
+pub trait IssueCloser {
+    /// Close issue `issue` of the repo whose remote is `remote_url` as completed, with `comment`.
+    fn close_issue(&self, remote_url: &str, issue: &str, comment: &str) -> Result<()>;
+}
+
+/// [`IssueCloser`] backed by `gh issue close --reason completed --comment`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GhIssueCloser;
+
+impl IssueCloser for GhIssueCloser {
+    fn close_issue(&self, remote_url: &str, issue: &str, comment: &str) -> Result<()> {
+        let (owner, repo) = parse_github_remote(remote_url).ok_or_else(|| {
+            ConductorError::InvalidInput(format!("{remote_url} is not a GitHub remote"))
+        })?;
+        crate::github::close_issue_with_comment(&owner, &repo, issue, comment)
+    }
 }
 
 /// A refused retry. Nothing was changed.
@@ -172,11 +210,17 @@ pub struct RetryOutcome {
     pub unparked: Vec<String>,
     /// The step the item's run resumes from, when the retry resumes it.
     pub resume_from_step: Option<String>,
+    /// [`RetryAction::CloseAsFixed`] closed the ticket's GitHub issue. False for a ticket of
+    /// another tracker, which a person closes there.
+    pub issue_closed: bool,
 }
 
 impl RetryOutcome {
     /// What happens now, in words for a person. The CLI, MCP and the web API all show it.
     pub fn message(&self, runner_running: bool) -> String {
+        if self.action == RetryAction::CloseAsFixed {
+            return self.closed_message(runner_running);
+        }
         let what = match (self.action, &self.resume_from_step) {
             (RetryAction::MergeAgain, _) => "verify-and-merge runs again".to_string(),
             (RetryAction::Resume, Some(step)) => format!("its run resumes from step {step}"),
@@ -184,6 +228,7 @@ impl RetryOutcome {
             (RetryAction::StartOver, _) => {
                 "it starts a new run once its blockers are done".to_string()
             }
+            (RetryAction::CloseAsFixed, _) => unreachable!("handled above"),
         };
         let dependents = if self.unparked.is_empty() {
             String::new()
@@ -200,6 +245,31 @@ impl RetryOutcome {
         };
         format!("Retrying {}: {what}.{dependents} {next}", self.item.label())
     }
+
+    /// [`Self::message`] for [`RetryAction::CloseAsFixed`].
+    fn closed_message(&self, runner_running: bool) -> String {
+        let issue = if self.issue_closed {
+            "its issue is closed as completed"
+        } else {
+            "its ticket isn't on GitHub, so close it in its tracker"
+        };
+        let mut out = format!(
+            "Closed {} as already fixed: {issue}, and the item is finished.",
+            self.item.label()
+        );
+        if !self.unparked.is_empty() {
+            out.push_str(&format!(
+                " {} go back to pending and become ready.",
+                self.unparked.join(", ")
+            ));
+            out.push_str(if runner_running {
+                " The queue runner picks them up at its next poll."
+            } else {
+                " The queue runner isn't running; start it on the Mac with `conductor queue run`."
+            });
+        }
+        out
+    }
 }
 
 /// The lane that parked the item; a row from before lanes were recorded counts as its run's.
@@ -207,10 +277,13 @@ fn lane(item: &QueueItem) -> ParkedFrom {
     item.parked_from.unwrap_or(ParkedFrom::Run)
 }
 
-/// What a retry of `item` can do, or `None` unless the item failed. Only reads.
+/// What a retry of `item` can do, or `None` unless the item failed or its run found it already
+/// fixed. Only reads.
 pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
-    if park_kind(item) != Some(ParkKind::Failed) {
-        return Ok(None);
+    match park_kind(item) {
+        Some(ParkKind::Failed) => {}
+        Some(ParkKind::AlreadyFixed) => return already_fixed_plan(conn, item).map(Some),
+        _ => return Ok(None),
     }
     if lane(item) == ParkedFrom::Merge {
         return Ok(Some(RetryPlan {
@@ -244,6 +317,53 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
         },
     });
     Ok(Some(RetryPlan { options }))
+}
+
+/// The options for an item whose run found its ticket already fixed (#3891): close it, or start
+/// it over for a person who disagrees. Its run completed, so there is nothing to resume.
+fn already_fixed_plan(conn: &Connection, item: &QueueItem) -> Result<RetryPlan> {
+    let close = if ticket_source_type(conn, item)?.as_deref() == Some("github") {
+        "Closes the issue as completed with a link to the evidence, and finishes the item; the \
+         items waiting on it become ready."
+    } else {
+        "Finishes the item; close the ticket in its tracker yourself. The items waiting on it \
+         become ready."
+    };
+    Ok(RetryPlan {
+        options: vec![
+            RetryOption {
+                action: RetryAction::CloseAsFixed,
+                from_step: None,
+                description: close.to_string(),
+            },
+            RetryOption {
+                action: RetryAction::StartOver,
+                from_step: None,
+                description: "Starts the ticket over with a new run, for when it isn't fixed."
+                    .to_string(),
+            },
+        ],
+    })
+}
+
+/// The item's ticket source (`github`, `jira`, ...), `None` when the ticket row is gone.
+fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT source_type FROM tickets WHERE id = :id",
+            named_params! { ":id": item.ticket_id },
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The remote URL of the item's repo.
+fn repo_remote(conn: &Connection, item: &QueueItem) -> Result<String> {
+    Ok(conn.query_row(
+        "SELECT remote_url FROM repos WHERE id = :id",
+        named_params! { ":id": item.repo_id },
+        |r| r.get(0),
+    )?)
 }
 
 /// [`retry_plan`] for a status or a wait, which a failed lookup must not fail: it is logged and
@@ -341,25 +461,29 @@ fn check_resumable(conn: &Connection, item: &QueueItem, step: &str) -> Result<()
 }
 
 /// Re-queue the failed item that `spec` names (`conductor queue retry` and
-/// `conductor_queue_retry`).
+/// `conductor_queue_retry`), doing what `request` asks.
 ///
 /// - An item its run parked (or a legacy `failed` one) starts a fresh run (`pending`; readiness
 ///   makes it `ready`), or with `from_step` resumes the parked run from that step (`ready`, the
 ///   runner does the resume through its admission check and cap).
 /// - An item the merge lane parked reruns `verify-and-merge` (`approved`). `from_step` doesn't
 ///   apply to it.
+/// - An item whose run found its ticket already fixed (#3891) is closed as fixed with
+///   [`RetryRequest::CloseAsFixed`]: `closer` closes its GitHub issue, then it becomes `closed`.
+///   Without that request it starts over.
 /// - An item that waits behind another one is refused (retry that one), and so is one that
 ///   needs a sign-off (`queue approve`).
 ///
 /// The item's dependents parked behind it go back to `pending` and become `ready` once it
-/// merges.
-pub fn retry_item(conn: &Connection, spec: &str, from_step: Option<&str>) -> Result<RetryOutcome> {
+/// merges, or at once when it is closed as fixed.
+pub fn retry_item(
+    conn: &Connection,
+    spec: &str,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+) -> Result<RetryOutcome> {
     let item = resolve_item(conn, spec)?;
-    let request = match from_step {
-        Some(step) => RetryRequest::Resume(Some(step.to_string())),
-        None => RetryRequest::Default,
-    };
-    retry_loaded(conn, &item, &request)
+    retry_loaded(conn, &item, request, closer)
 }
 
 /// [`retry_item`] for the item whose ID is exactly `item_id`. A named action is refused when it
@@ -368,6 +492,7 @@ pub fn retry_item_by_id(
     conn: &Connection,
     item_id: &str,
     request: &RetryRequest,
+    closer: &dyn IssueCloser,
 ) -> Result<RetryOutcome> {
     let item = find_item(conn, item_id)?.ok_or_else(|| {
         refusal(
@@ -375,14 +500,14 @@ pub fn retry_item_by_id(
             format!("queue item {item_id} not found; it may have been removed from the queue"),
         )
     })?;
-    retry_loaded(conn, &item, request)
+    retry_loaded(conn, &item, request, closer)
 }
 
-/// Refuse an item that didn't fail.
+/// Refuse an item that didn't fail (or wasn't found already fixed).
 fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
     match park_kind(item) {
-        Some(ParkKind::Failed) => Ok(()),
+        Some(ParkKind::Failed | ParkKind::AlreadyFixed) => Ok(()),
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,
             format!("{label} is waiting for a sign-off; run `conductor queue approve {label}`"),
@@ -426,7 +551,12 @@ fn choose_action(
 ) -> Result<(RetryAction, Option<String>)> {
     let label = item.label();
     let in_merge = lane(item) == ParkedFrom::Merge;
+    let already_fixed = park_kind(item) == Some(ParkKind::AlreadyFixed);
     match request {
+        RetryRequest::CloseAsFixed if already_fixed => Ok((RetryAction::CloseAsFixed, None)),
+        RetryRequest::CloseAsFixed => Err(unavailable(format!(
+            "{label}'s run didn't find it already fixed, so there is nothing to close it as"
+        ))),
         RetryRequest::Default if in_merge => Ok((RetryAction::MergeAgain, None)),
         RetryRequest::Default => Ok((RetryAction::StartOver, None)),
         RetryRequest::MergeAgain if in_merge => Ok((RetryAction::MergeAgain, None)),
@@ -460,13 +590,22 @@ fn choose_action(
 }
 
 /// Retry `item` as it was read. Refused when it changed since.
+///
+/// [`RetryAction::CloseAsFixed`] closes the GitHub issue first, so a failed close writes
+/// nothing; the item is then closed by the same guarded `UPDATE` as any retry.
 pub(super) fn retry_loaded(
     conn: &Connection,
     item: &QueueItem,
     request: &RetryRequest,
+    closer: &dyn IssueCloser,
 ) -> Result<RetryOutcome> {
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
+    let issue_closed = if action == RetryAction::CloseAsFixed {
+        close_issue(conn, item, closer)?
+    } else {
+        false
+    };
     let unparked: Vec<String> = query_collect(
         conn,
         &format!("{ITEM_SELECT} WHERE q.parked_on = :id AND q.state = 'parked'"),
@@ -480,9 +619,12 @@ pub(super) fn retry_loaded(
     let assignments = match action {
         RetryAction::MergeAgain => "state = 'approved', merge_run_id = NULL",
         RetryAction::StartOver => {
-            "state = 'pending', workflow_run_id = NULL, resume_from_step = NULL"
+            "state = 'pending', workflow_run_id = NULL, resume_from_step = NULL, \
+             already_fixed = NULL"
         }
-        RetryAction::Resume => "state = 'ready', resume_from_step = :step",
+        RetryAction::Resume => "state = 'ready', resume_from_step = :step, already_fixed = NULL",
+        // `already_fixed` stays: it is the closed item's record of why.
+        RetryAction::CloseAsFixed => "state = 'closed'",
     };
     // The UPDATE rechecks the item, so of two retries, or a retry and the runner, only the first
     // takes effect. `updated_at` also tells apart an item that was retried and failed again.
@@ -500,10 +642,16 @@ pub(super) fn retry_loaded(
         params.push((":step", &step));
     }
     if conn.execute(&sql, params.as_slice())? == 0 {
+        let closed = if issue_closed {
+            " Its issue was closed on GitHub, but the item wasn't; remove it with \
+             `conductor queue remove` if it is done."
+        } else {
+            ""
+        };
         return Err(refusal(
             RetryRefusalReason::Changed,
             format!(
-                "{} changed while it was being retried; check the queue again",
+                "{} changed while it was being retried; check the queue again.{closed}",
                 item.label()
             ),
         ));
@@ -518,5 +666,34 @@ pub(super) fn retry_loaded(
         action,
         unparked,
         resume_from_step: step,
+        issue_closed,
     })
+}
+
+/// Close the item's GitHub issue as completed, with a comment linking the evidence. True when
+/// it closed one; false for a ticket of another tracker, which a person closes there.
+fn close_issue(conn: &Connection, item: &QueueItem, closer: &dyn IssueCloser) -> Result<bool> {
+    if ticket_source_type(conn, item)?.as_deref() != Some("github") {
+        return Ok(false);
+    }
+    let found = item.already_fixed.as_ref().ok_or_else(|| {
+        unavailable(format!(
+            "{}'s run didn't find it already fixed, so there is nothing to close it as",
+            item.label()
+        ))
+    })?;
+    let remote = repo_remote(conn, item)?;
+    closer
+        .close_issue(
+            &remote,
+            &item.ticket_source_id,
+            &found.close_comment(&item.ticket_url),
+        )
+        .map_err(|e| {
+            ConductorError::TicketSync(format!(
+                "closing {}'s issue failed, so the item is unchanged: {e}",
+                item.label()
+            ))
+        })?;
+    Ok(true)
 }

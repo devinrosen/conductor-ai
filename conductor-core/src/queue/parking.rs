@@ -41,6 +41,9 @@ pub enum ParkKind {
     SignOff,
     /// Only held back by an item it depends on.
     Waiting,
+    /// Its run found the ticket already fixed on the base (#3891): a person confirms and closes
+    /// it (`queue retry --close-as-fixed`) or starts it over.
+    AlreadyFixed,
 }
 
 impl ParkKind {
@@ -49,6 +52,7 @@ impl ParkKind {
             ParkKind::Failed => "failed",
             ParkKind::SignOff => "sign-off",
             ParkKind::Waiting => "waiting",
+            ParkKind::AlreadyFixed => "already-fixed",
         }
     }
 }
@@ -57,6 +61,9 @@ impl ParkKind {
 pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
     match (item.state, item.sign_off, item.parked_from) {
         (QueueState::Failed, _, _) => Some(ParkKind::Failed),
+        (QueueState::Parked, _, Some(ParkedFrom::Run)) if item.already_fixed.is_some() => {
+            Some(ParkKind::AlreadyFixed)
+        }
         (QueueState::Parked, Some(SignOff::Needed), _) => Some(ParkKind::SignOff),
         (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => Some(ParkKind::Waiting),
         (QueueState::Parked, _, _) => Some(ParkKind::Failed),
@@ -64,18 +71,23 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
     }
 }
 
-/// A root of the dependency parks: the item failed, or its PR needs a sign-off. Whether an item
-/// needs a person, which also counts an open gate, is [`needs_person`].
+/// A root of the dependency parks: the item failed, its PR needs a sign-off, or it waits for a
+/// person to confirm it is already fixed. Whether an item needs a person, which also counts an
+/// open gate, is [`needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
-    matches!(park_kind(item), Some(ParkKind::Failed | ParkKind::SignOff))
+    matches!(
+        park_kind(item),
+        Some(ParkKind::Failed | ParkKind::SignOff | ParkKind::AlreadyFixed)
+    )
 }
 
 /// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
 /// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
-/// conductor decides itself or an answered gate), it failed, or it needs a sign-off. An item that
+/// conductor decides itself or an answered gate), it failed, it needs a sign-off, or its run
+/// found it already fixed and a person confirms that (#3891). An item that
 /// only waits (for a slot after an answer, for a merge, behind another item) doesn't. `queue
 /// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
-/// they cover only failed and sign-off items, which always need a person.
+/// they cover only failed, sign-off and already-fixed items, which always need a person.
 pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
     needs_person_reason(item, waiting_gate).is_some()
 }
@@ -91,6 +103,8 @@ pub enum NeedsPerson {
     Failure,
     /// The item's PR needs a sign-off.
     SignOff,
+    /// The item's run found its ticket already fixed; a person confirms and closes it.
+    AlreadyFixed,
 }
 
 /// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first.
@@ -104,12 +118,13 @@ pub fn needs_person_reason(
     match park_kind(item) {
         Some(ParkKind::Failed) => Some(NeedsPerson::Failure),
         Some(ParkKind::SignOff) => Some(NeedsPerson::SignOff),
+        Some(ParkKind::AlreadyFixed) => Some(NeedsPerson::AlreadyFixed),
         _ => None,
     }
 }
 
-/// The reason a dependency park shows. It names only the root, which may have failed or need a
-/// sign-off.
+/// The reason a dependency park shows. It names only the root, which may have failed, need a
+/// sign-off or be already fixed.
 pub(crate) fn waiting_reason(root: &QueueItem) -> String {
     format!("waiting on {}", root.label())
 }
@@ -160,6 +175,7 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
                     ParkedFrom::Dependency,
                     Some(&root.id),
                     None,
+                    None,
                 )?;
                 report.parked.push((item.id.clone(), root.id.clone()));
             }
@@ -174,6 +190,7 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
                     &waiting_reason(root),
                     ParkedFrom::Dependency,
                     Some(&root.id),
+                    None,
                     None,
                 )?;
             }

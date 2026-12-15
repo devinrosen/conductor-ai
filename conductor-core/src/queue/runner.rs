@@ -4,7 +4,8 @@
 //! through the database and moves each item along: `running` -> `gated` while a human gate
 //! waits (which frees the slot) -> `approved` when the run completes with an approved
 //! review, or `parked` with a reason when the run failed, was cancelled or never got an
-//! approved review (#3497). A person's approval at `iterate-pr`'s review stop counts as an
+//! approved review (#3497). A run that found its ticket already fixed on the base parks the
+//! item as already fixed instead, for a person to confirm and close (#3891). A person's approval at `iterate-pr`'s review stop counts as an
 //! approved review for the findings it showed, and so does one at its pushback gate (#3853,
 //! #3865, [`crate::workflow::review_acceptance`]);
 //! `verify-and-merge` checks it again against the PR. A park is announced (`queue.item_parked`, which names the failing
@@ -67,6 +68,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
+use super::already_fixed::AlreadyFixed;
 use super::lane::{claim_merge, Lane, Lanes};
 use super::parking::{park_kind, reconcile_parked, ParkKind};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
@@ -144,12 +146,16 @@ pub struct ParkNotice<'a> {
     pub failed_step: Option<&'a str>,
     /// `<repo>#<n>` of the items parked with this one because they depend on it.
     pub dependents: &'a [String],
+    /// The run found the ticket already fixed (#3891): a person confirms, nothing failed.
+    pub already_fixed: bool,
 }
 
 /// Where the queue ended up when nothing was left to run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEmptySummary {
     pub merged: usize,
+    /// Items closed as already fixed (#3891).
+    pub closed: usize,
     pub parked: usize,
     pub cancelled: usize,
     /// `<repo>#<n>` of the parked items.
@@ -158,8 +164,10 @@ pub struct QueueEmptySummary {
     pub failed: Vec<String>,
     /// ... the ones that need a sign-off, ...
     pub needs_sign_off: Vec<String>,
-    /// ... and the ones that wait behind another.
+    /// ... the ones that wait behind another, ...
     pub waiting: Vec<String>,
+    /// ... and the ones whose run found them already fixed, for a person to confirm (#3891).
+    pub already_fixed: Vec<String>,
     /// Identifies this emptying (the newest item change), so two runners or a restart
     /// mid-tick announce it once.
     pub dedup_key: String,
@@ -803,7 +811,8 @@ fn check_queue_empty(
         .iter()
         .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
         .collect();
-    // A failure or a sign-off is listed because it needs a person; a dependency park only waits.
+    // A failure, a sign-off or an already-fixed item is listed because it needs a person; a
+    // dependency park only waits.
     let of_kind = |kind: ParkKind| -> Vec<String> {
         parked
             .iter()
@@ -817,12 +826,14 @@ fn check_queue_empty(
         .expect("items is not empty");
     let summary = QueueEmptySummary {
         merged: count(QueueState::Merged),
+        closed: count(QueueState::Closed),
         parked: parked.len(),
         cancelled: count(QueueState::Cancelled),
         parked_tickets: parked.iter().map(|i| i.label()).collect(),
         failed: of_kind(ParkKind::Failed),
         needs_sign_off: of_kind(ParkKind::SignOff),
         waiting: of_kind(ParkKind::Waiting),
+        already_fixed: of_kind(ParkKind::AlreadyFixed),
         dedup_key: format!("{}:{}", newest.id, newest.updated_at),
     };
     host.notify_queue_empty(conn, config, &summary);
@@ -884,6 +895,14 @@ fn watch_item(
         }
     }
     state.reopening.remove(&item.id);
+    // The plan found the ticket already fixed (#3891): no PR, and nothing failed. A person
+    // confirms and closes it, or starts it over.
+    if matches!(class, RunClass::Completed) {
+        if let Some(found) = AlreadyFixed::from_run(conn, run_id, &item.base_branch)? {
+            park_already_fixed(conn, config, host, item, &found)?;
+            return Ok(true);
+        }
+    }
     match class {
         RunClass::Live { gated } => {
             // Read after `classify_run`: an answer that landed in between shows up here, so it
@@ -1138,6 +1157,8 @@ struct ParkSpec<'a> {
     sign_off_needed: bool,
     run_id: Option<&'a str>,
     failed_step: Option<&'a str>,
+    /// The run found the ticket already fixed (#3891); any other park clears it.
+    already_fixed: Option<&'a AlreadyFixed>,
 }
 
 /// Park `item`, park the queued items that depend on it and tell a person. The notification
@@ -1156,6 +1177,7 @@ fn park(
         spec.from,
         None,
         spec.sign_off_needed.then_some(SignOff::Needed),
+        spec.already_fixed,
     )?;
     let dependents: Vec<String> = reconcile_parked(conn)?
         .parked
@@ -1164,7 +1186,7 @@ fn park(
         .map(|(id, _)| super::get_item(conn, id).map(|i| i.label()))
         .collect::<Result<_>>()?;
     let parked = super::get_item(conn, &item.id)?;
-    // A failure or sign-off park always needs a person, so it always notifies.
+    // A failure, sign-off or already-fixed park always needs a person, so it always notifies.
     host.notify_parked(
         conn,
         config,
@@ -1175,6 +1197,7 @@ fn park(
             run_id: spec.run_id,
             failed_step: spec.failed_step,
             dependents: &dependents,
+            already_fixed: spec.already_fixed.is_some(),
         },
     );
     Ok(())
@@ -1204,6 +1227,34 @@ fn park_run(
             sign_off_needed: false,
             run_id,
             failed_step,
+            already_fixed: None,
+        },
+    )
+}
+
+/// Park an item whose run found its ticket already fixed on the base (#3891). It is a run park
+/// that a person confirms (`queue retry --close-as-fixed`) rather than a failure.
+fn park_already_fixed(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    found: &AlreadyFixed,
+) -> Result<()> {
+    let item = super::get_item(conn, &item.id)?;
+    let reason = found.reason(&item.ticket_url);
+    park(
+        conn,
+        config,
+        host,
+        &item,
+        &ParkSpec {
+            reason: &reason,
+            from: ParkedFrom::Run,
+            sign_off_needed: false,
+            run_id: Some(found.run_id.as_str()),
+            failed_step: None,
+            already_fixed: Some(found),
         },
     )
 }
@@ -1228,6 +1279,7 @@ fn park_merge(
             sign_off_needed,
             run_id: item.merge_run_id.as_deref(),
             failed_step: None,
+            already_fixed: None,
         },
     )
 }

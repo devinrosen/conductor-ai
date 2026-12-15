@@ -1460,6 +1460,7 @@ async fn contract_queue_retry_does_what_the_cli_does() {
         assert_eq!(reply["from_step"], from_step, "{case}");
         assert_eq!(reply["unparked"], json!(["test-repo#2"]), "{case}");
         assert_eq!(reply["runner_running"], false, "{case}");
+        assert_eq!(reply["issue_closed"], false, "{case}");
         let message = reply["message"].as_str().unwrap();
         assert!(
             message.contains("test-repo#1") && message.contains("isn't running"),
@@ -1468,7 +1469,8 @@ async fn contract_queue_retry_does_what_the_cli_does() {
 
         let twin = TestServer::spawn(seed).await.conn();
         let twin_items = queue::list_items(&twin).unwrap();
-        queue::retry_item(&twin, "test-repo#1", cli_step).unwrap();
+        let request = queue::RetryRequest::new(None, cli_step.map(str::to_string)).unwrap();
+        queue::retry_item(&twin, "test-repo#1", &request, &queue::GhIssueCloser).unwrap();
         for (ours, theirs) in items.iter().zip(&twin_items) {
             assert_eq!(
                 retried_row(&conn, &ours.id),

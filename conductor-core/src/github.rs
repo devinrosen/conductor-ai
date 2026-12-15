@@ -1008,6 +1008,28 @@ pub fn close_github_issue(owner: &str, repo: &str, issue_number: &str) -> Result
     Ok(())
 }
 
+/// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
+pub fn close_issue_with_comment(
+    owner: &str,
+    repo: &str,
+    issue_number: &str,
+    comment: &str,
+) -> Result<()> {
+    let repo_slug = repo_slug(owner, repo);
+    run_gh(&[
+        "issue",
+        "close",
+        issue_number,
+        "--repo",
+        &repo_slug,
+        "--reason",
+        "completed",
+        "--comment",
+        comment,
+    ])?;
+    Ok(())
+}
+
 /// Squash-merge a PR via the `gh` CLI. Deletes the remote branch after merge.
 pub fn squash_merge_pr(owner: &str, repo: &str, pr_number: i64) -> Result<()> {
     let repo_slug = repo_slug(owner, repo);

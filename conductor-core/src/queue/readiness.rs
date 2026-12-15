@@ -1,8 +1,8 @@
 //! The readiness rule, shared by `conductor queue status` and the future runner.
 //!
 //! An item is ready when every ticket that blocks it (a `blocks` edge, from any repo) is
-//! done: the blocker's own queue item is `merged`, or a PR that closes it merged into the
-//! blocker's base branch, or the blocker is closed as completed. Anything else, including a
+//! done: the blocker's own queue item is `merged` (or `closed` as already fixed, #3891), or a PR
+//! that closes it merged into the blocker's base branch, or the blocker is closed as completed. Anything else, including a
 //! failed GitHub lookup, keeps the item waiting.
 //!
 //! [`refresh`] applies the rule to every item and stores the result. [`snapshot`] only reads the
@@ -322,7 +322,8 @@ pub fn evaluate(
     let mut waiting_on = Vec::new();
     for blocker in &blockers {
         let own = live_item_for_ticket(conn, &blocker.id)?;
-        if matches!(own, Some((_, QueueState::Merged))) {
+        // Merged, or closed as already fixed (#3891): either way it is done.
+        if own.as_ref().is_some_and(|(_, state)| state.is_done()) {
             continue;
         }
         let blocker_repo = repos.get_by_id(&blocker.repo_id)?;
@@ -450,7 +451,7 @@ pub fn refresh(
 ///
 /// A stored `ready` is trusted, because whoever stored it had GitHub's answer. A `pending` item
 /// is evaluated with what the database knows: a blocker is done when its own queue item is
-/// `merged`, or it is a closed ticket of another tracker. With no blocker left the entry says
+/// `merged` or `closed`, or it is a closed ticket of another tracker. With no blocker left the entry says
 /// `ready`, like `refresh`, but the stored state stays. A blocker that only GitHub knows is done
 /// is still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
 /// whether it was closed as completed isn't stored.)

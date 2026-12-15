@@ -5,6 +5,7 @@ source "$(dirname "$0")/lib.sh"
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   comments.json  the issue's comments as {"comments": [...]}; `gh issue comment` appends one
+#                  with a url and prints that url, as gh does
 #   view.fail      `gh issue view` fails
 #   comment.fail   `gh issue comment` fails
 #   calls          written: every call
@@ -25,8 +26,11 @@ case "$1 $2" in
     f=""
     while [ $# -gt 0 ]; do [ "$1" = "--body-file" ] && f="$2"; shift; done
     cp "$f" "$d/body"
-    jq --rawfile b "$f" '.comments += [{body: $b}]' "$d/comments.json" > "$d/comments.tmp" \
-      && mv "$d/comments.tmp" "$d/comments.json"
+    n=$(jq '.comments | length' "$d/comments.json")
+    url="https://github.com/o/r/issues/42#issuecomment-$((1000 + n))"
+    jq --rawfile b "$f" --arg url "$url" '.comments += [{body: $b, url: $url}]' \
+      "$d/comments.json" > "$d/comments.tmp" && mv "$d/comments.tmp" "$d/comments.json"
+    echo "$url"
     exit 0 ;;
 esac
 echo "gh stub: unexpected call: $*" >&2
@@ -72,6 +76,7 @@ body_contains '`src/a.rs:12` does it'
 body_contains "b2cb7101 (#3563)"
 body_contains "01RUN"
 body_contains "gh issue close 42 --reason completed"
+assert_jq '.comment_url == "https://github.com/o/r/issues/42#issuecomment-1000"'
 
 case_begin "missing fixed_by still posts, without a commit"
 new_case
@@ -91,6 +96,16 @@ assert_marker already_fixed
 assert_context_contains "already had the comment"
 assert_stderr_contains "not posting another"
 assert_eq 1 "$(comment_count)" "comments posted"
+assert_jq '.comment_url == "https://github.com/o/r/issues/42#issuecomment-1000"'
+
+case_begin "an existing comment without a url gives an empty comment_url"
+new_case
+echo '{"comments":[{"body":"<!-- conductor:already-fixed -->\nold"}]}' > "$stub/comments.json"
+run_raf "$PLAN"
+assert_exit 0
+assert_context_contains "already had the comment"
+assert_jq '.comment_url == ""'
+assert_eq 0 "$(comment_count)" "comments posted"
 
 case_begin "a failed comment fails the step"
 new_case
@@ -115,6 +130,7 @@ assert_exit 0
 assert_marker already_fixed
 assert_context_contains "No change needed: already fixed by b2cb7101"
 assert_context_contains "No comment posted"
+assert_jq '.comment_url == ""'
 [ -s "$stub/calls" ] && fail "gh was called: $(cat "$stub/calls")"
 
 case_begin "empty PRIOR_OUTPUT still posts and emits the result"
