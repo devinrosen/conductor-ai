@@ -145,6 +145,7 @@ pub(super) fn resolve_and_update_base(
         force_dirty,
         pre_verified_clean,
         false,
+        require_remote_base,
     ) {
         Ok(mut update) => {
             update.warnings.extend(fetch_warnings);
