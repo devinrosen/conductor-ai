@@ -396,6 +396,7 @@ conductor queue status --json
 conductor queue wait --repo my-repo --timeout 3600                      # block until an item needs a person or none is left
 conductor queue move my-repo#102 --before my-repo#101
 conductor queue remove my-repo#101
+conductor queue clear --yes                                            # remove every item not in flight; without --yes it only lists them
 conductor queue retry my-repo#101 --from-step verify                    # a failed item; without --from-step it starts over
 conductor queue run                                                     # start the runner (one per machine)
 conductor queue stop                                                    # stop starting items; started runs keep going
