@@ -1,5 +1,7 @@
 # Feature Table Replacement Exploration
 
+> **History (2026-12-15).** The `features` table and `FeatureManager` are gone. This exploration is kept as a record of the April 2026 compact-core direction, which [DIRECTION.md](./DIRECTION.md) has since replaced.
+
 Design exploration: can the `features` table and `FeatureManager` be removed, replaced by workflows and/or smarter worktree creation?
 
 This exploration is part of a broader direction: **compact conductor to its core essence**. Remove hardcoded, special-purpose features in favor of general primitives (engine constructs, WorktreeManager) that let workflows and plugins encode the logic. The right product boundary is a small, hard-to-break Rust core paired with a growing library of `.wf` files and agents that users can fork and customize.
