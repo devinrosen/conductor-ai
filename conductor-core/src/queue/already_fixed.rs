@@ -167,7 +167,10 @@ mod tests {
 
     #[test]
     fn reason_names_base_commit_and_evidence() {
-        let f = fixed(Some("https://x/issues/1#issuecomment-9"), Some("d0e341df (#3624)"));
+        let f = fixed(
+            Some("https://x/issues/1#issuecomment-9"),
+            Some("d0e341df (#3624)"),
+        );
         assert_eq!(
             f.reason("https://x/issues/1"),
             "already fixed on release/1.2.3 by d0e341df (#3624): confirm and close the issue \

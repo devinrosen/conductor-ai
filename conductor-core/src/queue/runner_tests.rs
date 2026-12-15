@@ -3680,7 +3680,13 @@ fn a_failure_in_a_child_run_resumes_at_the_step_that_called_it() {
     assert_eq!(retry_options(&f)[0], (RetryAction::Resume, step.clone()));
 
     // The recommended step is one the resume takes.
-    let outcome = retry_item_by_id(&f.conn, &f.item(1).id, &RetryRequest::Resume(None), &NoClose).unwrap();
+    let outcome = retry_item_by_id(
+        &f.conn,
+        &f.item(1).id,
+        &RetryRequest::Resume(None),
+        &NoClose,
+    )
+    .unwrap();
     assert_eq!(outcome.resume_from_step, step);
 }
 
@@ -3800,7 +3806,8 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
     for request in &all {
         assert_refused(&f, &dependent.id, request, "queue_item_waiting");
     }
-    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose).unwrap_err();
+    let err =
+        retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose).unwrap_err();
     assert!(err.to_string().contains("alpha#1"), "{err}");
 
     assert_refused(
@@ -3823,7 +3830,8 @@ fn a_retry_is_refused_with_a_code_in_every_other_state() {
         assert_refused(&f, &dependent.id, request, "queue_item_waiting");
     }
     // A retry of the root would be refused too, so the dependent is told to approve it.
-    let err = retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose).unwrap_err();
+    let err =
+        retry_item_by_id(&f.conn, &dependent.id, &RetryRequest::Default, &NoClose).unwrap_err();
     assert!(
         err.to_string()
             .contains("`conductor queue approve alpha#1`"),
@@ -4034,7 +4042,10 @@ fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm_not_as_failed() {
     assert_eq!(park_kind(&one), Some(ParkKind::AlreadyFixed));
     assert_eq!(one.shown_state(), "already-fixed");
     assert!(needs_person(&one, None));
-    assert_eq!(needs_person_reason(&one, None), Some(NeedsPerson::AlreadyFixed));
+    assert_eq!(
+        needs_person_reason(&one, None),
+        Some(NeedsPerson::AlreadyFixed)
+    );
     let reason = format!(
         "already fixed on main by {FIXED_BY}: confirm and close the issue (evidence: {EVIDENCE})"
     );
@@ -4052,9 +4063,15 @@ fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm_not_as_failed() {
     assert!(f.host.merge_launches.borrow().is_empty());
     let parked = f.host.parked.borrow();
     assert_eq!(parked.len(), 1);
-    assert_eq!((parked[0].0.as_str(), parked[0].1.as_str()), ("alpha#1", reason.as_str()));
+    assert_eq!(
+        (parked[0].0.as_str(), parked[0].1.as_str()),
+        ("alpha#1", reason.as_str())
+    );
     assert_eq!(*f.host.already_fixed_notices.borrow(), vec![true]);
-    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#2".to_string()]);
+    assert_eq!(
+        f.host.park_details.borrow()[0].2,
+        vec!["alpha#2".to_string()]
+    );
 
     // The item waiting on it is held back, as behind a failure.
     let two = f.item(2);
@@ -4144,7 +4161,9 @@ fn closing_as_fixed_closes_the_issue_finishes_the_item_and_its_dependent_starts(
     assert!(!needs_person(&one, None));
     // The record of why stays with the closed item.
     assert_eq!(
-        one.already_fixed.as_ref().and_then(|a| a.comment_url.as_deref()),
+        one.already_fixed
+            .as_ref()
+            .and_then(|a| a.comment_url.as_deref()),
         Some(EVIDENCE)
     );
     assert_eq!(retry_plan(&f.conn, &one).unwrap(), None);
@@ -4181,7 +4200,12 @@ fn close_as_fixed_is_refused_for_a_plain_failure() {
         .iter()
         .any(|(a, _)| *a == RetryAction::CloseAsFixed));
     let id = f.item(1).id;
-    assert_refused(&f, &id, &RetryRequest::CloseAsFixed, "queue_retry_unavailable");
+    assert_refused(
+        &f,
+        &id,
+        &RetryRequest::CloseAsFixed,
+        "queue_retry_unavailable",
+    );
     assert_eq!(
         RetryRequest::new(Some(RetryAction::CloseAsFixed), None),
         Ok(RetryRequest::CloseAsFixed)

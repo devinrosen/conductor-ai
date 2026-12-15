@@ -130,8 +130,7 @@ pub async fn retry_queue_item(
         let conn = conductor_core::db::open_database(&db_path)?;
         // Read first: once the retry is recorded, nothing may report it as failed.
         let runner_running = runner::runner_status(&conn, &config)?.running;
-        let outcome =
-            queue::retry_item_by_id(&conn, &item_id, &request, &queue::GhIssueCloser)?;
+        let outcome = queue::retry_item_by_id(&conn, &item_id, &request, &queue::GhIssueCloser)?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),

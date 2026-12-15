@@ -1,5 +1,7 @@
 use conductor_core::queue::runner;
-use conductor_core::queue::{self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest};
+use conductor_core::queue::{
+    self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
+};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;

@@ -501,10 +501,17 @@ fn only_merged_closed_and_cancelled_items_are_finished() {
         .collect();
     assert_eq!(
         finished,
-        [QueueState::Merged, QueueState::Closed, QueueState::Cancelled]
+        [
+            QueueState::Merged,
+            QueueState::Closed,
+            QueueState::Cancelled
+        ]
     );
     // Merged and closed (as already fixed, #3891) count as done for the items waiting on them.
-    let done: Vec<_> = QueueState::ALL.into_iter().filter(|s| s.is_done()).collect();
+    let done: Vec<_> = QueueState::ALL
+        .into_iter()
+        .filter(|s| s.is_done())
+        .collect();
     assert_eq!(done, [QueueState::Merged, QueueState::Closed]);
     assert!(finished.iter().all(|s| !s.is_left_to_run()));
 }

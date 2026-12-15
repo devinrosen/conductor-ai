@@ -4079,7 +4079,10 @@ mod tests {
         let triggers_before = count(&conn, trigger_sql);
 
         run(&conn).unwrap();
-        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         const { assert!(LATEST_SCHEMA_VERSION >= 99) };
 
         // Rows and host columns survive.
@@ -4174,7 +4177,10 @@ mod tests {
         )
         .unwrap();
         run(&conn).unwrap();
-        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         assert!(!table_exists(&conn, "workflow_runs").unwrap());
     }
 
@@ -4234,7 +4240,10 @@ mod tests {
         .unwrap();
         // At version 99 the CHECK refuses 'closed'.
         assert!(conn
-            .execute("UPDATE queue_items SET state = 'closed' WHERE id = 'q1'", [])
+            .execute(
+                "UPDATE queue_items SET state = 'closed' WHERE id = 'q1'",
+                []
+            )
             .is_err());
         let index_sql = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
                          AND tbl_name = 'queue_items' AND sql IS NOT NULL";
@@ -4242,7 +4251,10 @@ mod tests {
         assert_eq!(indexes_before, 3);
 
         run(&conn).unwrap();
-        assert_eq!(read_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION as i64);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
         const { assert!(LATEST_SCHEMA_VERSION >= 100) };
 
         // Rows and the parked_on link survive.
@@ -4282,9 +4294,11 @@ mod tests {
         conn.execute("DELETE FROM queue_items WHERE id = 'q1'", [])
             .unwrap();
         let on: Option<String> = conn
-            .query_row("SELECT parked_on FROM queue_items WHERE id = 'q2'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT parked_on FROM queue_items WHERE id = 'q2'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(on, None);
 

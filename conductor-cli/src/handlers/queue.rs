@@ -127,7 +127,8 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             } else {
                 None
             };
-            let request = queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
+            let request =
+                queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
                 crate::queue_host::retry(conn, config, &ticket, &request)?
