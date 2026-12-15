@@ -15,7 +15,9 @@ The following clarifications were provided in response to a previous assessment:
 
 {{gate_feedback}}
 
-Re-assess the ticket in light of these answers.
+Before re-assessing, fetch the ticket again (for a GitHub ticket: `gh issue view {{ticket_source_id}} --json title,body,comments`). The person may have attached pictures, added a comment or edited the criteria since the context above was gathered, and the context above is not refreshed between assessments.
+
+Re-assess the ticket in light of these answers and the ticket as it reads now.
 {{/if}}
 
 **Assessment criteria — be strict. When in doubt, flag it.**
@@ -36,12 +38,33 @@ Re-assess the ticket in light of these answers.
 
 8. **Invalid or resolved** — Is the ticket a duplicate, already closed/merged, clearly off-scope for this project, or so vaguely described that it cannot ever be qualified? If yes, flag `should_close` and provide a `close_reason`.
 
+9. **Can an agent open everything the ticket depends on?** The agent works alone, with the repo, `gh` and the public web. It can't sign in anywhere else, and it can't see anybody's screen or disk.
+   - Sort every link, image and file path in the ticket (body and comments) into **needed for the work** (a design the result must match, a spec, data, an API document) and **background** (a related discussion, history, "see also"). Background links don't matter: don't try them and don't flag them.
+   - Try each needed one:
+     - GitHub issues, PRs and files: `gh issue view`, `gh pr view`, `gh api`.
+     - An image attached to the issue (`github.com/user-attachments/…`, `user-images.githubusercontent.com/…`, `private-user-images.githubusercontent.com/…`): download it into a new empty temp directory with `curl -sSL -H "Authorization: Bearer $(gh auth token)" -o <dir>/<name> <url>`, then open the file with Read to see that it is a picture of what the ticket says.
+     - Any other URL: WebFetch, or `curl -sSL`. A sign-in page, a 401, 403 or 404, or a redirect to a login counts as "can't open".
+     - A file path: it must exist in the repo. A path on somebody's machine (`~/…`, `/Users/…`, `C:\…`) that isn't in the repo counts as "can't open".
+   - Design and document tools behind an account (Figma, Google Docs, Drive or Slides, Notion, Confluence, Miro, Sketch and the like) count as "can't open" without trying. A ticket whose only design is such a page is NOT READY: ask for pictures of the result attached to the issue.
+   - **A visual change** (the ticket changes how a screen or page looks: layout, colours, spacing, a new screen or view) needs both pictures of the result in the issue, in the body or a comment, **and** a line saying whether the pictures or the text win where they differ. Missing either is NOT READY; ask for what is missing, for example "Attach pictures of the five screens to this issue, and say whether the pictures or the text win where they differ".
+   - **A small visual change** described fully in text, such as a new label, a renamed button or one changed colour, needs no pictures.
+   - If an image is plainly attached to the issue but your download fails, say so in the assessment and don't count it as missing. A failed download is a tool problem, not a ticket problem.
+
+10. **Can the pipeline meet and check each criterion?** Go through the acceptance criteria one by one and give each a short verdict: *pipeline* (an agent can do it and a script or agent can check it), *person* (the criterion says a person checks it), or *can't* (say why).
+    - What the pipeline does: an agent edits code in a worktree, runs the repo's build and tests and the commands in the repo's `.conductor/verify-recipe.md`, commits, pushes, opens a PR and writes its description, and posts comments on the PR and the issue. Before the merge, `verify-and-merge` has an agent check the PR's branch against each criterion by following that recipe.
+    - What it doesn't do, unless the recipe says it can: attach images or screenshots to a PR or issue, sign in to a third-party account or service, use a physical device or a simulator, deploy, or act in another system.
+    - Read `.conductor/verify-recipe.md` in the repo when there is one: a criterion it covers is checkable.
+    - A criterion that says a person checks it (for example "checked by a person on a device before the merge") is fine and doesn't make the ticket NOT READY. Note that `verify-and-merge` will ask about it at its gate before the merge.
+    - A criterion the pipeline can't meet and that isn't marked for a person makes the ticket NOT READY. Quote the criterion as the issue words it, say what the pipeline lacks, and offer the fixes: mark it for a person to check before the merge, reword it to something the pipeline can do, or drop it.
+
+A ticket with no visual change, no link or file the work needs, and criteria the pipeline can meet passes 9 and 10 without comment: its verdict rests on criteria 1–8 alone. Don't invent problems under 9 and 10 for such a ticket.
+
 **Output:**
 
 Write a structured assessment with:
 - A clear READY, NOT READY, or SHOULD CLOSE verdict
-- For NOT READY: a numbered list of specific questions or issues that must be resolved, written so a human can answer them directly
-- For READY: a one-paragraph summary of what the agent will implement and why you are confident the ticket is unambiguous
+- For NOT READY: a numbered list of specific questions or issues that must be resolved, written so a human can answer them directly. Write each problem from criteria 9 and 10 as a request a person can act on, for example "Attach pictures of the five screens to this issue" or "Criterion 'Screenshots in the PR' needs an action the pipeline doesn't take: mark it for a person to check before the merge, or drop it"
+- For READY: a one-paragraph summary of what the agent will implement and why you are confident the ticket is unambiguous, then one sentence on criteria 9 and 10: the links and pictures you checked, and any criteria left to a person at `verify-and-merge`'s gate (or "no links or pictures needed" when there were none)
 - For SHOULD CLOSE: a brief explanation of why the ticket is invalid, already resolved, or no longer actionable (this becomes the `close_reason`)
 
 Emit `<<<FLOW_OUTPUT>>>` with:
