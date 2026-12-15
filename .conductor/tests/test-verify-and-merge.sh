@@ -137,6 +137,31 @@ review_body() {
   printf 'review\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$payload")"
 }
 
+# review_body_blocking FINDINGS_JSON [EXTRA_JSON] — a Changes Requested review body whose payload
+# has these blocking findings (#3870).
+review_body_blocking() {
+  local payload extra="${2:-}"
+  [ -n "$extra" ] || extra='{}'
+  payload=$(jq -nc --argjson f "$1" --argjson extra "$extra" \
+    '{v: 1, overall_approved: false, incomplete: false, blocking_findings: $f, summary: "s"} + $extra')
+  printf '## Conductor Review Swarm — Changes Requested\n\nfindings\n\n<!-- conductor-review -->\n\n<!-- conductor-review-data:v1 %s -->' "$(b64 "$payload")"
+}
+# Blocking findings for those reviews. BF1's message must never reach a refusal: the queue reads
+# "a person must approve" as a request for a sign-off.
+BF1='{"reviewer":"review-architecture","file":"src/a.rs","line":10,"severity":"warning","message":"a person must approve this layering"}'
+BF2='{"reviewer":"review-security","file":"src/b.rs","line":3,"severity":"critical","message":"unchecked path"}'
+BF3='{"reviewer":"review-test-coverage","file":"tests/c.sh","line":0,"severity":"warning","message":"no case"}'
+BF4='{"reviewer":"review-dry-abstraction","file":"src/d.rs","line":7,"severity":"warning","message":"dup"}'
+BF_NOFILE='{"reviewer":"review-performance","file":"","line":0,"severity":"critical","message":"review-performance returned no output"}'
+# blocked_review COMMIT FINDINGS_JSON [EXTRA_JSON] [ID] [AT] — one review entry with blocking findings.
+blocked_review() {
+  review "${4:-1}" MEMBER CHANGES_REQUESTED "$1" "$(review_body_blocking "$2" "${3:-}")" "${5:-2026-01-02T00:00:00Z}"
+}
+# refusal_names_no_message — a refusal lists findings by reviewer file:line only.
+refusal_names_no_message() {
+  case "$STDERR" in *"a person must approve"*) fail "a refusal quoted a finding's message: $STDERR" ;; esac
+}
+
 # review ID ASSOC STATE COMMIT BODY AT
 review() {
   jq -nc --argjson id "$1" --arg assoc "$2" --arg state "$3" --arg commit "$4" --arg body "$5" --arg at "${6:-2026-01-02T00:00:00Z}" \
@@ -915,12 +940,112 @@ run_ready AUTO_REREVIEW=true
 assert_exit 1
 assert_stderr_contains "required check failing: Test"
 
-case_begin "one non-merge commit, old review not All Clear: refused"
+# --- a fix after a review with blocking findings (#3870) ---
+
+case_begin "a fix after a review with blocking findings: needs_rereview, nothing pushed (#3870)"
 new_commit_case
-echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body false)")]" > "$stub/reviews.json"
+echo "[$(blocked_review "$head" "[$BF1,$BF2]")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker needs_rereview
+assert_no_marker base_merged
+assert_no_marker pr_ready
+assert_jq ".head_sha == \"$fix\" and .rereview_since == \"$head\""
+assert_context_contains "which had blocking findings"
+assert_eq "$fix" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+case_begin "a fix after a review with blocking findings, auto_rereview=false: refused as before"
+new_commit_case
+echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=false
+assert_exit 1
+assert_stderr_contains "predates head"
+assert_eq "$fix" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+case_begin "a review with blocking findings on the head itself: refused, listing reviewer file:line"
+new_case
+echo "[$(blocked_review "$head" "[$BF1,$BF2,$BF3,$BF4]")]" > "$stub/reviews.json"
 run_ready AUTO_REREVIEW=true
 assert_exit 1
 assert_stderr_contains "not All Clear"
+assert_stderr_contains "blocking: review-architecture src/a.rs:10, review-security src/b.rs:3, review-test-coverage tests/c.sh, +1 more"
+refusal_names_no_message
+
+case_begin "a review with blocking findings, then only a base merge: refused, no review"
+merged_head_case
+echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "not All Clear"
+assert_stderr_contains "blocking: review-architecture src/a.rs:10"
+refusal_names_no_message
+assert_eq "$merged" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+case_begin "a fix after blocking findings a re-review can't check: refused"
+new_commit_case
+# A finding with no file (a reviewer that failed): the carry-over skips it.
+echo "[$(blocked_review "$head" "[$BF1,$BF_NOFILE]")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "not All Clear"
+assert_stderr_contains "one with no file"
+assert_stderr_contains "review-performance (no file)"
+refusal_names_no_message
+# A body without a data payload: nothing to carry.
+echo "[$(review 1 MEMBER CHANGES_REQUESTED "$head" $'## Conductor Review Swarm — Changes Requested\n\nfindings\n\n<!-- conductor-review -->')]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "can't be read"
+# A payload that says not All Clear but lists no blocking finding.
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body false)")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "lists no blocking findings"
+assert_eq "$fix" "$(git -C "$origin" rev-parse feature)" "nothing pushed"
+
+case_begin "a fix after an incomplete review with blocking findings: refused as incomplete"
+new_commit_case
+echo "[$(blocked_review "$head" "[$BF1]" '{"incomplete": true}')]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "is incomplete"
+
+case_begin "a fix after blocking findings that touches a review-pipeline file needs a person"
+new_commit_case .conductor/agents/review-foo.md
+echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+assert_stderr_contains ".conductor/agents/review-foo.md"
+run_ready AUTO_REREVIEW=true CONFIRM=true
+assert_exit 0
+assert_marker needs_rereview
+assert_jq ".rereview_since == \"$head\""
+
+case_begin "the recheck after a blocking review: still blocking refuses with its findings, All Clear is pr_ready"
+new_commit_case
+CARRIED=$(jq -c '.message = "Still open from the previous review: neither fixed nor answered."' <<< "$BF1")
+echo "[$(blocked_review "$head" "[$BF1]"), $(blocked_review "$fix" "[$CARRIED]" "" 2 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready WAIT_FOR_CHECKS=false
+assert_exit 1
+assert_stderr_contains "not All Clear"
+assert_stderr_contains "blocking: review-architecture src/a.rs:10"
+refusal_names_no_message
+echo "[$(blocked_review "$head" "[$BF1]"), $(review 2 MEMBER COMMENTED "$fix" "$(review_body true)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_ready WAIT_FOR_CHECKS=false
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$fix\" and .rereview_since == \"\""
+
+case_begin "a fix after blocking findings with the branch behind the base: base_merged wins"
+new_commit_case
+echo "[$(blocked_review "$head" "[$BF1]")]" > "$stub/reviews.json"
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_marker base_merged
+assert_no_marker needs_rereview
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$fix\""
 
 case_begin "one non-merge commit on a rebased history: refused, not an ancestor"
 new_commit_case

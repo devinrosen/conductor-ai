@@ -43,7 +43,7 @@
 # treated the same way when every commit since the last review is a merge of the base
 # branch: the stale review and still-running required checks don't refuse, and the script
 # emits base_merged for the current head (#3452). A failing check or a review that isn't
-# All Clear still refuses. recheck-pr-ready runs with AUTO_REREVIEW=false and refuses a
+# All Clear still refuses, with no review: nothing answered its findings. recheck-pr-ready runs with AUTO_REREVIEW=false and refuses a
 # stale review, so there is only one automatic round.
 #
 # With AUTO_REREVIEW=true any other commit after the last review (a follow-up fix) emits
@@ -51,7 +51,13 @@
 # commit is still an ancestor of the head (a rebased or force-pushed head refuses). The
 # workflow runs an incremental review-pr on just those commits, waits for the checks and
 # rechecks with AUTO_REREVIEW=false, which needs an All Clear review on the new head: a
-# blocking finding refuses, with no triage here (#3610). sign_off doesn't cover new commits
+# blocking finding refuses, with no triage here (#3610). Since #3870 this also covers a last
+# review with blocking findings (not incomplete, not accepted): the incremental review-pr loads
+# them (fetch-previous-round.sh) and carries each one over as blocking unless it is fixed or
+# answered (#3587), so a finding still open stops the merge even when the new commits have none.
+# A review it couldn't check refuses as before: a blocking finding with no file (a reviewer that
+# failed), no blocking findings listed, or a payload that can't be read. A refusal for a review
+# that isn't All Clear lists up to 3 blocking findings as `reviewer file:line`. sign_off doesn't cover new commits
 # that touch review-pipeline files (lib-review-pipeline.sh): that refuses before the
 # re-review, with the "a person must approve" wording, unless confirm=true or a person
 # approved on GitHub. A base merge (step 7) takes priority over needs_rereview.
@@ -240,6 +246,40 @@ find_acceptance() {
   esac
   ACCEPTED_BY=$(jq -r '.accepted_by' <<<"${answer}")
   NOT_ACCEPTED=""
+}
+
+# blocking_state REVIEW: whether a re-review can check this review's blocking findings (#3870).
+# Prints "carryable" when its payload is readable as fetch-previous-round.sh reads it and every
+# blocking finding has a file, "fileless" when one has none (a synthetic finding such as a
+# reviewer that returned nothing, which the carry-over skips), "none" when it lists none, and
+# "unreadable" otherwise.
+blocking_state() {
+  printf '%s' "$1" | jq -r "$(review_data_jq)"'
+    ([ try review_data catch empty ] | .[0]) as $p
+    | if ($p | type) != "object" or ($p.blocking_findings | type) != "array"
+         or (($p.answered_findings // []) | type) != "array" then "unreadable"
+      elif ($p.blocking_findings | length) == 0 then "none"
+      elif all($p.blocking_findings[];
+               type == "object" and (((.file // "") | tostring | gsub("^\\s+|\\s+$"; "")) != ""))
+      then "carryable"
+      else "fileless" end' 2>/dev/null || echo unreadable
+}
+
+# blocking_list REVIEW: up to 3 of the review's blocking findings as `reviewer file:line`, comma
+# separated, plus "+N more"; empty when its payload can't be read.
+blocking_list() {
+  printf '%s' "$1" | jq -r "$(review_data_jq)"'
+    def part: tostring | gsub("\\s+"; " ") | gsub("^ | $"; "") | .[0:100];
+    ([ try review_data catch empty ] | .[0]) as $p
+    | if ($p | type) == "object" and ($p.blocking_findings | type) == "array" then
+        [ $p.blocking_findings[] | objects ] as $b
+        | [ $b[:3][]
+            | ((.reviewer // "reviewer") | part) + " "
+              + (if ((.file // "") | part) == "" then "(no file)"
+                 else ((.file | part) + (((.line // 0) | tonumber? // 0 | floor) as $l
+                                        | if $l > 0 then ":\($l)" else "" end)) end) ]
+        | join(", ") + (if ($b | length) > 3 then ", +\(($b | length) - 3) more" else "" end)
+      else "" end' 2>/dev/null || true
 }
 
 # emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES]: the base_merged / base_conflicts /
@@ -452,8 +492,23 @@ fi
 if [ -n "${INCOMPLETE}" ]; then
   refuse "last conductor review (${REVIEW_COMMIT:0:7}) is incomplete (a reviewer that should have run didn't); re-run review-pr"
 fi
+REREVIEW_BLOCKING=""
 if [ "${APPROVED}" != "true" ] && [ -z "${ACCEPTED}" ]; then
-  refuse "last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear, and its findings are not accepted: ${NOT_ACCEPTED}"
+  NOT_CLEAR="last conductor review (${REVIEW_COMMIT:0:7}) is not All Clear, and its findings are not accepted: ${NOT_ACCEPTED}"
+  # Up to 3 blocking findings as `reviewer file:line`, never their text: a message could say
+  # "a person must approve", which the queue reads as a request for a sign-off (#3870).
+  BLOCKING_LIST=$(blocking_list "${REVIEW}")
+  [ -z "${BLOCKING_LIST}" ] || BLOCKING_LIST="; blocking: ${BLOCKING_LIST}"
+  [ -n "${STALE_REREVIEW}" ] || refuse "${NOT_CLEAR}${BLOCKING_LIST}"
+  # Commits of the PR's own follow a review with blocking findings: a re-review decides whether
+  # each is fixed, through review-pr's previous-round carry-over (#3587), which carries only
+  # findings with a file, read from a readable payload (header).
+  case "$(blocking_state "${REVIEW}")" in
+    carryable) REREVIEW_BLOCKING=1 ;;
+    fileless) refuse "${NOT_CLEAR}; its blocking findings include one with no file (a reviewer that failed?), which a re-review of the new commits can't check; re-run review-pr${BLOCKING_LIST}" ;;
+    none) refuse "${NOT_CLEAR}; its data lists no blocking findings, so a re-review of the new commits couldn't check what kept it from All Clear; re-run review-pr" ;;
+    *) refuse "${NOT_CLEAR}; its data payload can't be read, so a re-review of the new commits couldn't check its findings; re-run review-pr" ;;
+  esac
 fi
 
 # submit-review posts an All Clear as a COMMENT, not an APPROVE, when the PR changes
@@ -637,6 +692,10 @@ fi
 
 if [ -n "${STALE_REREVIEW}" ]; then
   NEW_COMMITS=$(git rev-list --count "${REVIEW_COMMIT}..${PR_HEAD}" 2>/dev/null || echo "?")
+  if [ -n "${REREVIEW_BLOCKING}" ]; then
+    emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}), which had blocking findings; running an incremental review-pr that checks whether each is fixed" "${REVIEW_COMMIT}"
+    exit 0
+  fi
   emit needs_rereview "${PR_HEAD}" "head ${PR_HEAD:0:7} has ${NEW_COMMITS} commit(s) since the last review (${REVIEW_COMMIT:0:7}); running an incremental review-pr" "${REVIEW_COMMIT}"
   exit 0
 fi
