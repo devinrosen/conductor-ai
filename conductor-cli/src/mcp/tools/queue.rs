@@ -164,6 +164,38 @@ pub(super) fn tool_queue_remove(
     }
 }
 
+/// Remove every pending, ready, parked or failed item (optionally one repo's), or with
+/// `dry_run` only list them. Returns the `ClearReport` JSON with `dry_run`. Same as
+/// `conductor queue clear --yes`.
+pub(super) fn tool_queue_clear(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let repo_id = match get_arg(args, "repo").filter(|r| !r.trim().is_empty()) {
+        Some(slug) => match queue::find_repo(&conductor.conn, &conductor.config, slug) {
+            Ok(r) => Some(r.id),
+            Err(e) => return tool_err(e),
+        },
+        None => None,
+    };
+    let dry_run = get_bool_arg(args, "dry_run");
+    let report = if dry_run {
+        queue::clear_preview(&conductor.conn, repo_id.as_deref())
+    } else {
+        queue::clear_items(&conductor.conn, repo_id.as_deref())
+    };
+    let mut json = match report.map(|r| serde_json::to_value(&r)) {
+        Ok(Ok(json)) => json,
+        Ok(Err(e)) => return tool_err(e),
+        Err(e) => return tool_err(e),
+    };
+    json["dry_run"] = dry_run.into();
+    match serde_json::to_string_pretty(&json) {
+        Ok(json) => tool_ok(json),
+        Err(e) => tool_err(e),
+    }
+}
+
 /// Sign off on an item that waits for it after a COMMENT review, so the runner merges it. Same path as
 /// `conductor queue approve`.
 pub(super) fn tool_queue_approve(
@@ -309,6 +341,40 @@ mod tests {
         let status = status_json(&c, false);
         assert_eq!(status["items"].as_array().unwrap().len(), 1);
         assert!(tool_queue_remove(&c, &args(json!({}))).is_error == Some(true));
+    }
+
+    #[test]
+    fn clear_previews_then_removes_and_keeps_in_flight_items() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        let two = queue::resolve_item(&c.conn, "alpha#2").unwrap();
+        queue::set_state(&c.conn, &two.id, queue::QueueState::Running, None).unwrap();
+
+        let preview: Value = serde_json::from_str(&text(&tool_queue_clear(
+            &c,
+            &args(json!({"dry_run": true})),
+        )))
+        .unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["removed"][0]["ticket_source_id"], "1");
+        assert_eq!(queue::list_items(&c.conn).unwrap().len(), 2);
+
+        let cleared: Value =
+            serde_json::from_str(&text(&tool_queue_clear(&c, &args(json!({"repo": "alpha"})))))
+                .unwrap();
+        assert_eq!(cleared["dry_run"], false);
+        assert_eq!(cleared["removed"].as_array().unwrap().len(), 1);
+        assert_eq!(cleared["in_flight"][0]["ticket_source_id"], "2");
+        let left = queue::list_items(&c.conn).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, two.id);
+
+        let unknown = tool_queue_clear(&c, &args(json!({"repo": "nope"})));
+        assert_eq!(unknown.is_error, Some(true));
     }
 
     #[test]

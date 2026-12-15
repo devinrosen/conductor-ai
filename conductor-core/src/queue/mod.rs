@@ -489,6 +489,74 @@ pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem
     Ok(removed)
 }
 
+/// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
+/// it. Finished (merged or cancelled) items are history: a clear keeps them and doesn't list
+/// them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ClearReport {
+    /// In queue order.
+    pub removed: Vec<QueueItem>,
+    /// In queue order.
+    pub in_flight: Vec<QueueItem>,
+}
+
+/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. A pending,
+/// ready, parked or failed item is removed; an active one is kept and listed; a finished one
+/// is in neither list.
+pub fn clear_plan(items: Vec<QueueItem>) -> (Vec<QueueItem>, Vec<QueueItem>) {
+    let mut to_remove = Vec::new();
+    let mut in_flight = Vec::new();
+    for item in items {
+        if item.state.is_active() {
+            in_flight.push(item);
+        } else if !item.state.is_finished() {
+            to_remove.push(item);
+        }
+    }
+    (to_remove, in_flight)
+}
+
+/// The items, optionally only `repo_id`'s, in queue order.
+fn items_for_repo(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<QueueItem>> {
+    Ok(list_items(conn)?
+        .into_iter()
+        .filter(|i| repo_id.is_none_or(|r| i.repo_id == r))
+        .collect())
+}
+
+/// What [`clear_items`] would do now, without removing anything.
+pub fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
+    let (removed, in_flight) = clear_plan(items_for_repo(conn, repo_id)?);
+    Ok(ClearReport { removed, in_flight })
+}
+
+/// Remove every pending, ready, parked or failed item (only `repo_id`'s when given), in one
+/// transaction. Items whose run, gate or merge is in flight are kept and reported in
+/// `in_flight`; finished items are kept. The delete re-checks each item's state, so an item a
+/// live runner starts meanwhile is kept, and only rows actually deleted are reported.
+pub fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
+    let tx = crate::db::immediate(conn)?;
+    let (to_remove, mut in_flight) = clear_plan(items_for_repo(&tx, repo_id)?);
+    let mut removed = Vec::new();
+    for item in to_remove {
+        let n = tx.execute(
+            "DELETE FROM queue_items WHERE id = :id \
+             AND state IN ('pending', 'ready', 'parked', 'failed')",
+            named_params! { ":id": item.id },
+        )?;
+        if n > 0 {
+            removed.push(item);
+        } else if let Some(now) = find_item(&tx, &item.id)? {
+            if now.state.is_active() {
+                in_flight.push(now);
+            }
+        }
+    }
+    tx.commit()?;
+    in_flight.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    Ok(ClearReport { removed, in_flight })
+}
+
 /// Which side of the anchor [`move_item`] puts the item on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {

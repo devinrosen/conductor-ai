@@ -88,6 +88,24 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 println!("Removed {} from the queue", item.label());
             }
         }
+        QueueCommands::Clear { repo, yes, json } => {
+            let repo_id = match repo.as_deref() {
+                Some(slug) => Some(queue::find_repo(conn, config, slug)?.id),
+                None => None,
+            };
+            let report = if yes {
+                queue::clear_items(conn, repo_id.as_deref())?
+            } else {
+                queue::clear_preview(conn, repo_id.as_deref())?
+            };
+            if json {
+                let mut value = serde_json::to_value(&report)?;
+                value["dry_run"] = serde_json::Value::Bool(!yes);
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", render_clear_report(&report, !yes, repo.as_deref()));
+            }
+        }
         QueueCommands::Move {
             ticket,
             before,
@@ -121,6 +139,39 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
         QueueCommands::Stop => println!("{}", stop_message(runner::request_stop(conn, config)?)),
     }
     Ok(())
+}
+
+/// The text `queue clear` prints: a line per removed (or, in a dry run, removable) item and per
+/// item kept because it is in flight, then what is left.
+fn render_clear_report(report: &queue::ClearReport, dry_run: bool, repo: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    for item in &report.removed {
+        lines.push(if dry_run {
+            format!("Would remove {} ({})", item.label(), item.shown_state())
+        } else {
+            format!("Removed {} from the queue", item.label())
+        });
+    }
+    for item in &report.in_flight {
+        lines.push(format!(
+            "Kept {}: {}; cancel its run before removing it",
+            item.label(),
+            item.state
+        ));
+    }
+    if dry_run {
+        lines.push(if report.removed.is_empty() {
+            "Nothing to remove.".to_string()
+        } else {
+            "Nothing removed; pass --yes to remove them.".to_string()
+        });
+    } else if report.in_flight.is_empty() {
+        lines.push(match repo {
+            Some(slug) => format!("Nothing of {slug}'s is left in the queue"),
+            None => "The queue is empty".to_string(),
+        });
+    }
+    lines.join("\n")
 }
 
 /// `queue run --foreground`: the runner loop, in this process.
