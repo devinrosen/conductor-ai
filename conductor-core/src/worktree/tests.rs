@@ -2618,9 +2618,7 @@ fn test_resolve_and_update_base_prefix_fallback() {
         local.to_str().unwrap(),
         Some("user-auth"),
         "main",
-        false,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions::default(),
     );
     assert!(
         result.is_ok(),
@@ -2644,9 +2642,7 @@ fn test_resolve_and_update_base_no_prefix_fallback_when_already_prefixed() {
         local.to_str().unwrap(),
         Some("feat/nonexistent"),
         "main",
-        false,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions::default(),
     );
     assert!(
         result.is_err(),
@@ -3072,9 +3068,10 @@ fn test_resolve_and_update_base_force_dirty_explicit_branch_uses_remote_ref() {
         local.to_str().unwrap(),
         Some("main"),
         "main",
-        true,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions {
+            force_dirty: true,
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -3093,9 +3090,10 @@ fn test_resolve_and_update_base_force_dirty_prefix_fallback_uses_remote_ref() {
         local.to_str().unwrap(),
         Some("base"),
         "main",
-        true,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions {
+            force_dirty: true,
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -3113,9 +3111,10 @@ fn test_resolve_and_update_base_force_dirty_default_branch_uses_remote_ref() {
         local.to_str().unwrap(),
         None,
         "main",
-        true,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions {
+            force_dirty: true,
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -3221,9 +3220,7 @@ fn test_resolve_and_update_base_base_checked_out_elsewhere_uses_origin() {
         local.to_str().unwrap(),
         Some("feat/base"),
         "main",
-        false,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions::default(),
     )
     .unwrap();
 
@@ -3248,9 +3245,10 @@ fn test_resolve_and_update_base_from_remote_ignores_diverged_local_base() {
         local.to_str().unwrap(),
         Some("main"),
         "main",
-        false,
-        false,
-        true,
+        git_helpers::BaseUpdateOptions {
+            require_remote_base: true,
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -3270,9 +3268,10 @@ fn test_resolve_and_update_base_fetch_failure_is_an_error_only_from_remote() {
         local.to_str().unwrap(),
         Some("main"),
         "main",
-        false,
-        false,
-        true,
+        git_helpers::BaseUpdateOptions {
+            require_remote_base: true,
+            ..Default::default()
+        },
     );
     let err = result
         .expect_err("a failed fetch must be an error")
@@ -3283,9 +3282,7 @@ fn test_resolve_and_update_base_fetch_failure_is_an_error_only_from_remote() {
         local.to_str().unwrap(),
         Some("main"),
         "main",
-        false,
-        false,
-        false,
+        git_helpers::BaseUpdateOptions::default(),
     )
     .unwrap();
     assert!(
@@ -3307,9 +3304,10 @@ fn test_resolve_and_update_base_from_remote_local_only_base_is_an_error() {
         local.to_str().unwrap(),
         Some("feat/local-only"),
         "main",
-        false,
-        false,
-        true,
+        git_helpers::BaseUpdateOptions {
+            require_remote_base: true,
+            ..Default::default()
+        },
     )
     .expect_err("a base missing on origin must be an error")
     .to_string();

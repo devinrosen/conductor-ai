@@ -544,9 +544,11 @@ impl<'a> WorktreeManager<'a> {
                 &repo.local_path,
                 explicit_base.as_deref(),
                 &repo.default_branch,
-                force_dirty,
-                pre_verified_clean,
-                from_remote_base,
+                BaseUpdateOptions {
+                    force_dirty,
+                    pre_verified_clean,
+                    require_remote_base: from_remote_base,
+                },
             )?;
             check_output(git_in(&repo.local_path).args([
                 "branch",

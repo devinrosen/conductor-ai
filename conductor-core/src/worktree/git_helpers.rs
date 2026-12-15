@@ -88,6 +88,32 @@ impl BaseUpdate {
     }
 }
 
+/// How a worktree's base branch is brought up to date.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BaseUpdateOptions {
+    /// Skip the dirty-checkout check; a dirty base checkout is left untouched.
+    pub force_dirty: bool,
+    /// The caller already verified the base checkout is clean.
+    pub pre_verified_clean: bool,
+    /// Fetching `origin` is mandatory and the start point is always the remote ref.
+    pub require_remote_base: bool,
+}
+
+/// A `ConductorError::Git` carrying `message`.
+fn git_error(message: String) -> ConductorError {
+    ConductorError::Git(SubprocessFailure::from_message("git", message))
+}
+
+/// Whether running `git <args>` in `repo_path` exits zero. A git that can't be run
+/// counts as `false`.
+fn git_succeeds(repo_path: &str, args: &[&str]) -> bool {
+    git_in(repo_path)
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Resolve the base branch name (with prefix fallback) and ensure it's up to date.
 ///
 /// When an explicit `from_branch` is provided (e.g. from a Vantage ticket), we try:
@@ -97,11 +123,11 @@ impl BaseUpdate {
 ///
 /// If no explicit branch is given, falls back to `resolve_base_branch`.
 ///
-/// The `force_dirty` and `pre_verified_clean` flags are forwarded to
+/// The `force_dirty` and `pre_verified_clean` options are forwarded to
 /// `ensure_base_up_to_date`. The returned `BaseUpdate::start_point` is the ref the
 /// worktree should branch from (see `ensure_base_up_to_date`).
 ///
-/// When `require_remote_base` is `true` (the queue sets it), fetching `origin` is
+/// When `opts.require_remote_base` is `true` (the queue sets it), fetching `origin` is
 /// mandatory and a failed fetch is an error, the base must exist on `origin`, and the
 /// start point is always `refs/remotes/origin/<base>`, so the worktree contains
 /// everything merged into the base on origin, whatever the state of the local branch.
@@ -109,20 +135,11 @@ pub(super) fn resolve_and_update_base(
     repo_path: &str,
     from_branch: Option<&str>,
     configured_default: &str,
-    force_dirty: bool,
-    pre_verified_clean: bool,
-    require_remote_base: bool,
+    opts: BaseUpdateOptions,
 ) -> Result<(String, BaseUpdate)> {
     let Some(requested) = from_branch else {
         let base = resolve_base_branch(repo_path, configured_default);
-        let update = ensure_base_up_to_date_with_fetch_control(
-            repo_path,
-            &base,
-            force_dirty,
-            pre_verified_clean,
-            true,
-            require_remote_base,
-        )?;
+        let update = ensure_base_up_to_date_with_fetch_control(repo_path, &base, opts, true)?;
         return Ok((base, update));
     };
 
@@ -131,7 +148,7 @@ pub(super) fn resolve_and_update_base(
     let mut fetch_warnings = Vec::new();
     let fetch = git_in(repo_path).args(["fetch", "origin"]).output();
     if let Some(reason) = fetch_failure(fetch) {
-        if require_remote_base {
+        if opts.require_remote_base {
             return Err(remote_fetch_error(requested, &reason));
         }
         fetch_warnings
@@ -139,14 +156,7 @@ pub(super) fn resolve_and_update_base(
     }
 
     // Try exact name first (skip fetch since we already did it)
-    match ensure_base_up_to_date_with_fetch_control(
-        repo_path,
-        requested,
-        force_dirty,
-        pre_verified_clean,
-        false,
-        require_remote_base,
-    ) {
+    match ensure_base_up_to_date_with_fetch_control(repo_path, requested, opts, false) {
         Ok(mut update) => {
             update.warnings.extend(fetch_warnings);
             Ok((requested.to_string(), update))
@@ -160,14 +170,8 @@ pub(super) fn resolve_and_update_base(
             // Try feat/ and fix/ prefixes (skip fetch since we already did it)
             for prefix in &["feat/", "fix/"] {
                 let candidate = format!("{prefix}{requested}");
-                if let Ok(mut update) = ensure_base_up_to_date_with_fetch_control(
-                    repo_path,
-                    &candidate,
-                    force_dirty,
-                    pre_verified_clean,
-                    false,
-                    require_remote_base,
-                ) {
+                if let Ok(mut update) = ensure_base_up_to_date_with_fetch_control(repo_path, &candidate, opts, false)
+                {
                     update.warnings.extend(fetch_warnings);
                     return Ok((candidate, update));
                 }
@@ -298,10 +302,12 @@ pub(super) fn ensure_base_up_to_date(
     ensure_base_up_to_date_with_fetch_control(
         repo_path,
         base_branch,
-        force_dirty,
-        pre_verified_clean,
+        BaseUpdateOptions {
+            force_dirty,
+            pre_verified_clean,
+            require_remote_base: false,
+        },
         true,
-        false,
     )
 }
 
@@ -316,20 +322,15 @@ fn fetch_failure(fetch: std::io::Result<std::process::Output>) -> Option<String>
 
 /// The error for a fetch that failed when the caller required the remote base.
 fn remote_fetch_error(base_branch: &str, reason: &str) -> ConductorError {
-    ConductorError::Git(SubprocessFailure::from_message(
-        "git",
-        format!("could not fetch origin before branching from '{base_branch}': {reason}"),
+    git_error(format!(
+        "could not fetch origin before branching from '{base_branch}': {reason}"
     ))
 }
 
 /// Whether `ancestor` is an ancestor of (or equal to) `descendant`, by
 /// `git merge-base --is-ancestor`. A git that can't be run counts as `false`.
 fn is_ancestor(repo_path: &str, ancestor: &str, descendant: &str) -> bool {
-    git_in(repo_path)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    git_succeeds(repo_path, &["merge-base", "--is-ancestor", ancestor, descendant])
 }
 
 /// Returns whether the tracked files of the checkout at `repo_path` have uncommitted
@@ -372,14 +373,33 @@ pub(crate) fn tracked_changes(repo_path: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Bring `base_branch` up to date and pick the ref to branch from. With
+/// `opts.require_remote_base` the start point is always `refs/remotes/origin/<base>`
+/// (every other outcome of the update is then an error or a warning only).
 fn ensure_base_up_to_date_with_fetch_control(
     repo_path: &str,
     base_branch: &str,
-    force_dirty: bool,
-    pre_verified_clean: bool,
+    opts: BaseUpdateOptions,
     should_fetch: bool,
-    require_remote_base: bool,
 ) -> Result<BaseUpdate> {
+    let mut update = update_base(repo_path, base_branch, opts, should_fetch)?;
+    if opts.require_remote_base {
+        update.start_point = format!("refs/remotes/origin/{base_branch}");
+    }
+    Ok(update)
+}
+
+fn update_base(
+    repo_path: &str,
+    base_branch: &str,
+    opts: BaseUpdateOptions,
+    should_fetch: bool,
+) -> Result<BaseUpdate> {
+    let BaseUpdateOptions {
+        force_dirty,
+        pre_verified_clean,
+        require_remote_base,
+    } = opts;
     let mut warnings = Vec::new();
 
     // 1. Check for uncommitted changes in the repo working tree. Untracked files are
@@ -409,24 +429,14 @@ fn ensure_base_up_to_date_with_fetch_control(
 
     // 3. Check if the remote tracking branch exists
     let remote_ref = format!("refs/remotes/origin/{base_branch}");
-    let has_remote = git_in(repo_path)
-        .args(["rev-parse", "--verify", &remote_ref])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let has_remote = git_succeeds(repo_path, &["rev-parse", "--verify", &remote_ref]);
 
     let has_local = branch_exists(repo_path, base_branch);
 
     if !has_remote && !has_local {
-        return Err(ConductorError::Git(
-            crate::error::SubprocessFailure::from_message(
-                "git",
-                format!(
-                    "base branch '{}' not found locally or on remote 'origin'",
-                    base_branch
-                ),
-            ),
-        ));
+        return Err(git_error(format!(
+            "base branch '{base_branch}' not found locally or on remote 'origin'"
+        )));
     }
 
     // 3b. If the branch exists on the remote but not locally, create a local tracking branch
@@ -452,34 +462,19 @@ fn ensure_base_up_to_date_with_fetch_control(
         match create {
             Ok(o) if o.status.success() => {}
             _ => {
-                return Err(ConductorError::Git(
-                    crate::error::SubprocessFailure::from_message(
-                        "git",
-                        format!(
-                            "base branch '{}' exists on remote but could not create local tracking branch",
-                            base_branch
-                        ),
-                    ),
-                ));
+                return Err(git_error(format!(
+                    "base branch '{base_branch}' exists on remote but could not create local tracking branch"
+                )));
             }
         }
         // Local branch is now set to the remote tip — no need to fast-forward.
-        if require_remote_base {
-            return Ok(BaseUpdate {
-                warnings,
-                start_point: remote_ref,
-            });
-        }
         return Ok(BaseUpdate::local(base_branch, warnings));
     }
 
     if !has_remote {
         if require_remote_base {
-            return Err(ConductorError::Git(SubprocessFailure::from_message(
-                "git",
-                format!(
-                    "base branch '{base_branch}' is not on origin; push it before branching from it"
-                ),
+            return Err(git_error(format!(
+                "base branch '{base_branch}' is not on origin; push it before branching from it"
             )));
         }
         // Local branch exists but no remote tracking — use local state as-is.
@@ -527,25 +522,20 @@ fn ensure_base_up_to_date_with_fetch_control(
     } else {
         let fast_forwarded = if current_branch == base_branch {
             // Base is already checked out — merge directly
-            git_in(repo_path)
-                .args(["merge", "--ff-only", &origin_ref])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+            git_succeeds(repo_path, &["merge", "--ff-only", &origin_ref])
         } else {
             // Base exists locally but is not checked out here — update it without
             // checkout by using `git fetch . origin/{base}:refs/heads/{base}` (local
             // fast-forward). Git refuses this when the base is checked out in another
             // worktree.
-            git_in(repo_path)
-                .args([
+            git_succeeds(
+                repo_path,
+                &[
                     "fetch",
                     ".",
                     &format!("refs/remotes/origin/{base_branch}:refs/heads/{base_branch}"),
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+                ],
+            )
         };
         if !fast_forwarded {
             let local_ref = format!("refs/heads/{base_branch}");
@@ -560,7 +550,6 @@ fn ensure_base_up_to_date_with_fetch_control(
                     ));
                 }
             } else if require_remote_base {
-                start_point = remote_ref.clone();
                 warnings.push(format!(
                     "local '{base_branch}' has diverged from origin; worktree branched from origin/{base_branch}"
                 ));
@@ -569,8 +558,6 @@ fn ensure_base_up_to_date_with_fetch_control(
                     "base branch '{base_branch}' has diverged from origin; consider `git pull --rebase`"
                 ));
             }
-        } else if require_remote_base {
-            start_point = remote_ref.clone();
         }
     }
 
