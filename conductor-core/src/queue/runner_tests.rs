@@ -5550,6 +5550,121 @@ fn a_usage_refusal_holds_the_check_without_failing_it() {
     assert_eq!(f.check_launches(), 1);
 }
 
+#[test]
+fn a_hold_rereads_a_stored_verdict_at_most_once_per_refresh_interval() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    // Add it again with the stored verdict, while usage holds the runs.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET state = 'pending' WHERE id = ?1",
+            [f.item(1).id],
+        )
+        .unwrap();
+    remove_items(&f.conn, &["alpha#1".to_string()]).unwrap();
+    f.add_checked(&["1"]);
+    *f.state.borrow_mut() = RunnerState::default();
+    let hold = |hours: i64| {
+        f.conn
+            .execute(
+                "UPDATE queue_runner SET admission_hold_until = ?1",
+                [(f.host.now() + chrono::Duration::hours(hours)).to_rfc3339()],
+            )
+            .unwrap();
+    };
+
+    // The ticket changed since its verdict: it can't be applied, and no check starts.
+    f.host
+        .fingerprints
+        .borrow_mut()
+        .insert("1".into(), "fp-1-edited".into());
+    hold(2);
+    let reads = f.host.fingerprint_calls.get();
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 1);
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+    assert_eq!(f.check_launches(), 1);
+    assert!(f.state.borrow().check_read_during_hold.contains_key(&f.item(1).id));
+
+    // Not read again within the interval, but again after it.
+    f.host.advance(30);
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 1);
+    f.host.advance(301);
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 2);
+
+    // Back to the verdict's text: it applies without a run, even during the hold.
+    f.host.fingerprints.borrow_mut().clear();
+    f.host.advance(301);
+    f.tick();
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.check_launches(), 1);
+}
+
+#[test]
+fn the_hold_read_record_is_dropped_when_the_hold_ends() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    f.conn
+        .execute(
+            "UPDATE queue_items SET state = 'pending' WHERE id = ?1",
+            [f.item(1).id],
+        )
+        .unwrap();
+    remove_items(&f.conn, &["alpha#1".to_string()]).unwrap();
+    f.add_checked(&["1"]);
+    *f.state.borrow_mut() = RunnerState::default();
+    f.host
+        .fingerprints
+        .borrow_mut()
+        .insert("1".into(), "fp-1-edited".into());
+    f.conn
+        .execute(
+            "UPDATE queue_runner SET admission_hold_until = ?1",
+            [(f.host.now() + chrono::Duration::hours(1)).to_rfc3339()],
+        )
+        .unwrap();
+    f.tick();
+    assert_eq!(f.state.borrow().check_read_during_hold.len(), 1);
+
+    f.conn
+        .execute("UPDATE queue_runner SET admission_hold_until = NULL", [])
+        .unwrap();
+    f.tick();
+    assert!(f.state.borrow().check_read_during_hold.is_empty());
+    assert_eq!(f.check_launches(), 2, "checked again once the hold ended");
+}
+
+#[test]
+fn held_tickets_are_reread_a_few_per_tick() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1", "2", "3"]);
+    for _ in 0..3 {
+        f.tick();
+        f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    }
+    f.tick();
+    for n in 1..=3 {
+        assert_eq!(f.item(n).shown_state(), "not-ready");
+    }
+    // A fresh runner: every held ticket is due for a read.
+    *f.state.borrow_mut() = RunnerState::default();
+    let reads = f.host.fingerprint_calls.get();
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 2, "two in a tick");
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 3, "the third next");
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 3, "none due now");
+}
+
 /// The ticket-run hold in the runner row.
 fn read_row_hold(f: &Fixture) -> Option<String> {
     runner_status_with(&f.conn, f.host.now(), 60, &|_| true)
