@@ -44,15 +44,18 @@ IN_FILES=""
 # refuse REASON: with RESTORE_ON_REFUSE, put the checkout back on HEAD_SHA first (header). Git's
 # own output goes to /dev/null, so FLOW_STOP stays the last stderr line.
 refuse() {
+  local note="" err=""
   if [ "${RESTORE_ON_REFUSE}" = "true" ]; then
     if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
-      git merge --abort >/dev/null 2>&1 || true
+      err=$(git merge --abort 2>&1) || note="; the checkout could not be restored to ${HEAD_SHA:0:7} (merge --abort failed: ${err:0:200})"
     fi
     if git merge-base --is-ancestor "${HEAD_SHA}" HEAD 2>/dev/null; then
-      git reset --hard --quiet "${HEAD_SHA}" >/dev/null 2>&1 || true
+      err=$(git reset --hard --quiet "${HEAD_SHA}" 2>&1) || note="; the checkout could not be restored to ${HEAD_SHA:0:7} (reset failed: ${err:0:200})"
+    else
+      note="; the checkout could not be restored to ${HEAD_SHA:0:7}: HEAD does not descend from it"
     fi
   fi
-  stop "$@"
+  stop "$@${note}"
 }
 
 emit() { # SHA CONTEXT

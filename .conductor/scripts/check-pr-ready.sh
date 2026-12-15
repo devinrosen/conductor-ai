@@ -538,15 +538,22 @@ fi
 # 6. Conflicts. With AUTO_REREVIEW the local merge in step 7 decides (#3869, header).
 GH_CONFLICT=""
 GH_CONFLICT_MSG="PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
-# A full review of an agent's resolution would raise the accepted findings again.
-NOT_COVERED="; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
+# Whether an agent may resolve a conflict, decided once for step 6 and step 7. A full review of
+# an agent's resolution would raise the accepted findings again, so they rule it out.
+AGENT_RESOLVES=""
+CONFLICT_SUFFIX=""
+if is_true "${AUTO_REREVIEW}" && ! is_true "${DRY_RUN}"; then
+  if [ -z "${ACCEPTED}" ]; then
+    AGENT_RESOLVES=1
+  else
+    CONFLICT_SUFFIX="; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
+  fi
+fi
 if [ "$(pr '.mergeable')" = "CONFLICTING" ]; then
   if is_true "${DEFER_BASE}"; then
     BASE_DEFERRED=true
-  elif ! is_true "${AUTO_REREVIEW}" || is_true "${DRY_RUN}"; then
-    refuse "${GH_CONFLICT_MSG}"
-  elif [ -n "${ACCEPTED}" ]; then
-    refuse "${GH_CONFLICT_MSG}${NOT_COVERED}"
+  elif [ -z "${AGENT_RESOLVES}" ]; then
+    refuse "${GH_CONFLICT_MSG}${CONFLICT_SUFFIX}"
   else
     GH_CONFLICT=1
   fi
@@ -590,19 +597,16 @@ else
   if ! MERGE_OUT=$(git merge --no-edit "origin/${BASE_BRANCH}" 2>&1); then
     # Unmerged paths mean a real conflict; anything else (no git identity, a hook,
     # unrelated histories, a dirty index) keeps git's own message.
-    CONFLICTED=$(git ls-files -u | head -1)
-    CONFLICT_FILES=$(git diff --name-only --diff-filter=U | awk 'NR <= 20' | paste -sd, - | sed 's/,/, /g')
+    CONFLICTED=$(git ls-files -u | head -1) || CONFLICTED=""
+    CONFLICT_FILES=$(git diff --name-only --diff-filter=U | awk 'NR <= 20' | paste -sd, - | sed 's/,/, /g') || CONFLICT_FILES=""
     git merge --abort >/dev/null 2>&1 || true
     if [ -n "${CONFLICTED}" ]; then
-      if is_true "${AUTO_REREVIEW}" && [ -z "${ACCEPTED}" ]; then
+      if [ -n "${AGENT_RESOLVES}" ]; then
         # Nothing was committed or pushed: the workflow resolves it on PR_HEAD (#3869).
         emit base_conflicts "${PR_HEAD}" "${BASE_BRANCH} conflicts with the branch in: ${CONFLICT_FILES}; resolving it with an agent, then a full review" "" "${CONFLICT_FILES}"
         exit 0
       fi
-      if is_true "${AUTO_REREVIEW}"; then
-        refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix${NOT_COVERED}"
-      fi
-      refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix"
+      refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix${CONFLICT_SUFFIX}"
     fi
     fail "merging origin/${BASE_BRANCH} failed: $(printf '%s' "${MERGE_OUT}" | tr '\n' ' ' | head -c 300)"
   fi

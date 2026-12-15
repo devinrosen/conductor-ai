@@ -3222,6 +3222,21 @@ assert_no_stop_marker
 assert_stderr_contains "RESTORE_ON_REFUSE must be true or false"
 assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
 
+case_begin "push-base-merge at the start: a failed restore is named in the refusal (#3869)"
+conflict_case
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+real_git=$(command -v git)
+printf '#!/bin/sh\n[ "$1" != reset ] || { echo "reset boom" >&2; exit 128; }\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the checkout could not be restored to ${head:0:7} (reset failed: reset boom)"
+rm "$stub/bin/git"
+
 case_begin "push-base-merge at the start: a resolved merge is pushed (#3869)"
 conflict_case
 merge_base "both"
