@@ -434,7 +434,7 @@ impl<'a> TicketSyncer<'a> {
         }
 
         // Third pass: GitHub-sourced `blocks` edges (#3522). Only the GitHub origins of
-        // each synced issue are replaced, so declared edges (Jira, Vantage,
+        // each synced issue are replaced, so declared edges (Jira,
         // `conductor_upsert_ticket`) survive.
         let mut part_indexes: HashMap<String, PartIndex> = HashMap::new();
         for (ticket, ticket_id) in &ticket_ids {
