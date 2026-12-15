@@ -196,8 +196,7 @@ fn test_ensure_base_up_to_date_diverged_branch() {
 
     // Now ensure_base_up_to_date should warn about divergence
     let update =
-        git_helpers::ensure_base_up_to_date(local.to_str().unwrap(), "main", false, false)
-            .unwrap();
+        git_helpers::ensure_base_up_to_date(local.to_str().unwrap(), "main", false, false).unwrap();
     let warnings = update.warnings;
     assert!(
         warnings.iter().any(|w| w.contains("diverged")),
@@ -3275,7 +3274,9 @@ fn test_resolve_and_update_base_fetch_failure_is_an_error_only_from_remote() {
         false,
         true,
     );
-    let err = result.expect_err("a failed fetch must be an error").to_string();
+    let err = result
+        .expect_err("a failed fetch must be an error")
+        .to_string();
     assert!(err.contains("could not fetch origin"), "{err}");
 
     let (_, update) = git_helpers::resolve_and_update_base(
@@ -3288,7 +3289,10 @@ fn test_resolve_and_update_base_fetch_failure_is_an_error_only_from_remote() {
     )
     .unwrap();
     assert!(
-        update.warnings.iter().any(|w| w.contains("could not fetch")),
+        update
+            .warnings
+            .iter()
+            .any(|w| w.contains("could not fetch")),
         "expected a fetch warning: {:?}",
         update.warnings
     );

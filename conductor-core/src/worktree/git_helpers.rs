@@ -398,8 +398,9 @@ fn ensure_base_up_to_date_with_fetch_control(
             if require_remote_base {
                 return Err(remote_fetch_error(base_branch, &reason));
             }
-            warnings
-                .push("could not fetch from origin; creating worktree from local state".to_string());
+            warnings.push(
+                "could not fetch from origin; creating worktree from local state".to_string(),
+            );
             return Ok(BaseUpdate::local(base_branch, warnings));
         }
     }
