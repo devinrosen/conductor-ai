@@ -276,15 +276,18 @@ enum TicketRefresh {
 fn refresh_run_ticket(
     conn: &Connection,
     ticket: crate::tickets::Ticket,
-    fetch: impl FnOnce(
-        &crate::ticket_source::TicketSource,
-        &str,
-    ) -> Result<crate::tickets::TicketInput>,
+    fetch: impl FnOnce(&crate::ticket_source::TicketSource, &str) -> Result<crate::tickets::TicketInput>,
 ) -> TicketRefresh {
-    let stored = |ticket: crate::tickets::Ticket, reason: String| TicketRefresh::Stored { ticket, reason };
+    let stored =
+        |ticket: crate::tickets::Ticket, reason: String| TicketRefresh::Stored { ticket, reason };
     let sources = match crate::issue_source::IssueSourceManager::new(conn).list(&ticket.repo_id) {
         Ok(s) => s,
-        Err(e) => return stored(ticket, format!("could not list the repo's issue sources: {e}")),
+        Err(e) => {
+            return stored(
+                ticket,
+                format!("could not list the repo's issue sources: {e}"),
+            )
+        }
     };
     let Some(src) = sources
         .into_iter()
@@ -328,10 +331,7 @@ fn first_line(s: &str) -> String {
 fn refresh_and_log_run_ticket(
     conn: &Connection,
     ticket: crate::tickets::Ticket,
-    fetch: impl FnOnce(
-        &crate::ticket_source::TicketSource,
-        &str,
-    ) -> Result<crate::tickets::TicketInput>,
+    fetch: impl FnOnce(&crate::ticket_source::TicketSource, &str) -> Result<crate::tickets::TicketInput>,
 ) -> crate::tickets::Ticket {
     match refresh_run_ticket(conn, ticket, fetch) {
         TicketRefresh::Fresh(t) => {
@@ -4434,7 +4434,11 @@ mod usage_admission_tests {
                 "error connecting to api.github.com\ncheck your internet connection".into(),
             ))
         });
-        let TicketRefresh::Stored { ticket: kept, reason } = refreshed else {
+        let TicketRefresh::Stored {
+            ticket: kept,
+            reason,
+        } = refreshed
+        else {
             panic!("expected the stored copy, got {refreshed:?}");
         };
         assert!(
@@ -4465,10 +4469,17 @@ mod usage_admission_tests {
         let refreshed = refresh_run_ticket(&conn, ticket, |_, _| {
             panic!("the fetcher must not run without an issue source")
         });
-        let TicketRefresh::Stored { ticket: kept, reason } = refreshed else {
+        let TicketRefresh::Stored {
+            ticket: kept,
+            reason,
+        } = refreshed
+        else {
             panic!("expected the stored copy, got {refreshed:?}");
         };
-        assert!(reason.contains("no github issue source"), "reason: {reason}");
+        assert!(
+            reason.contains("no github issue source"),
+            "reason: {reason}"
+        );
         assert_eq!(kept.body, OLD_CRITERION);
     }
 }
