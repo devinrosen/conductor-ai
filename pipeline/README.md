@@ -752,11 +752,11 @@ never runs it twice and a merge never sends a ticket back to In Progress. A repo
 - Values a run doesn't have (no linked ticket, no PR yet) arrive as `""`, never as a literal
   placeholder. `ticket_source_type` and `ticket_source_id` name the ticket in its tracker
   (`github` and the issue number, for example); `base_branch` is the PR's base.
-- The call is `on_fail = continue`: a failing hook is recorded `skipped` and the run goes on, so
+- The call is `on_fail = continue`: a failing hook is recorded `failed` and the run goes on, so
   tracker hygiene never blocks the work. To block the run instead, end the hook with a script
   that writes `FLOW_STOP: <reason>` as its last stderr line and exits non-zero: the run stops,
   and the milestone queue parks the item with the reason.
-- A completed hook isn't run again on resume. A failed, skipped one is tried again when the run
+- A completed hook isn't run again on resume. A failed or skipped one is tried again when the run
   is resumed, so make the hook idempotent.
 - It also runs on a run whose plan then finds the ticket already fixed.
 

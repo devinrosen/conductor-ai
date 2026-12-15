@@ -41,7 +41,7 @@ workflow ticket-to-pr {
   }
 
   // Extension point (#3879): a repo's hook-at-start workflow runs once, before the plan (move
-  // the ticket to In Progress). Skipped when absent; a failing hook is skipped and the run goes
+  // the ticket to In Progress). Skipped when absent; a failing hook is recorded failed and the run goes
   // on. A hook that must block ends with a FLOW_STOP: <reason> script, which stops the run.
   call workflow hook-at-start {
     optional = true

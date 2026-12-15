@@ -418,7 +418,7 @@ fn a_hook_called_without_inputs_runs_on_its_defaults() {
 /// workflow fails is recorded failed (`optional` only skips a missing workflow), and the run
 /// goes on and succeeds.
 #[test]
-fn a_failing_hook_with_on_fail_continue_is_skipped_and_the_run_succeeds() {
+fn a_failing_hook_with_on_fail_continue_is_recorded_failed_and_the_run_succeeds() {
     let version = "7.1.11";
     install_fixture_base(&base_cache_root(), version, &[]);
     let e = env(version);

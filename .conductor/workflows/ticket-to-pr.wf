@@ -23,7 +23,7 @@ workflow ticket-to-pr {
 
   // Extension point (#3879): a repo's hook-at-start workflow runs once, after qualify and
   // before the plan (move the ticket to In Progress, assign it). Skipped when no layer has one.
-  // on_fail = continue: a failing hook is recorded skipped and the run goes on. A hook that
+  // on_fail = continue: a failing hook is recorded failed and the run goes on. A hook that
   // must block ends with a script that writes FLOW_STOP: <reason>, which stops the run. A
   // completed hook isn't re-run on resume. The context step is named hook-context-start, not
   // hook-context, so it doesn't shift resume's occurrence matching of the hook-context steps

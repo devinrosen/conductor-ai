@@ -24,7 +24,7 @@ workflow iterate-pr {
 
   // Extension point (#3879): a repo's hook-at-start workflow runs once, before the review loop,
   // on a hand-run iterate-pr (move the ticket back to In Progress). Skipped when no layer has
-  // one or when skip_start_hook is set. on_fail = continue: a failing hook is recorded skipped
+  // one or when skip_start_hook is set. on_fail = continue: a failing hook is recorded failed
   // and the run goes on; a hook that must block ends with a script that writes
   // FLOW_STOP: <reason>. A completed hook isn't re-run on resume. The context step is named
   // hook-context-start so it doesn't shift resume's occurrence matching of the hook-context

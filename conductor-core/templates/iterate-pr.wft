@@ -29,8 +29,8 @@ workflow iterate-pr {
   }
 
   // Extension point (#3879): a repo's hook-at-start workflow runs once, before the review loop,
-  // on a hand-run iterate-pr (a ticket back from QA). Skipped when absent; a failing hook is
-  // skipped and the run goes on.
+  // on a hand-run iterate-pr (a ticket back from QA). Skipped when absent; a failing hook is recorded failed
+  // and the run goes on.
   unless skip_start_hook {
     call workflow hook-at-start {
       optional = true
