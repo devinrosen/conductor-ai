@@ -251,10 +251,12 @@ pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result
 pub enum StartOutcome {
     /// A new runner process claimed the queue.
     Started { pid: u32 },
-    /// A live runner already holds the claim; a pending stop request was cleared.
+    /// A live runner already holds the claim; a pending stop request and the usage hold were
+    /// cleared. `cleared_hold`: a usage hold was in place, so the next launch is checked again.
     AlreadyRunning {
         pid: u32,
         heartbeat_at: Option<String>,
+        cleared_hold: bool,
     },
     /// The process started but hadn't claimed the queue in time; see the log.
     NoClaim { pid: u32, log: std::path::PathBuf },
@@ -265,10 +267,19 @@ impl StartOutcome {
     pub fn describe(&self) -> (String, bool) {
         match self {
             StartOutcome::Started { pid } => (format!("Queue runner started (pid {pid})"), false),
-            StartOutcome::AlreadyRunning { pid, heartbeat_at } => (
+            StartOutcome::AlreadyRunning {
+                pid,
+                heartbeat_at,
+                cleared_hold,
+            } => (
                 format!(
-                    "Queue runner already running (pid {pid}, heartbeat {})",
-                    heartbeat_at.as_deref().unwrap_or("unknown")
+                    "Queue runner already running (pid {pid}, heartbeat {}){}",
+                    heartbeat_at.as_deref().unwrap_or("unknown"),
+                    if *cleared_hold {
+                        "; cleared the usage hold, the next launch is checked again"
+                    } else {
+                        ""
+                    }
                 ),
                 false,
             ),
@@ -299,7 +310,7 @@ pub fn stop_message(stopped: Option<u32>) -> String {
 const CLAIM_WAIT: Duration = Duration::from_secs(10);
 
 /// Start the detached runner with `exe`, unless one is live (then clear a pending stop and
-/// report it). The one path `conductor queue run` and `conductor_queue_run` share.
+/// the usage hold, and report it). A new runner clears the hold when it claims the queue. The one path `conductor queue run` and `conductor_queue_run` share.
 pub fn start_runner(
     conn: &Connection,
     config: &Config,
@@ -308,9 +319,11 @@ pub fn start_runner(
     let status = runner::runner_status(conn, config)?;
     if let (true, Some(pid)) = (status.running, status.pid) {
         runner::clear_stop(conn)?;
+        let cleared_hold = runner::clear_holds(conn)?;
         return Ok(StartOutcome::AlreadyRunning {
             pid,
             heartbeat_at: status.heartbeat_at,
+            cleared_hold,
         });
     }
     let db_path = conductor_core::db::connection_db_path(conn);
@@ -387,6 +400,7 @@ mod tests {
         let running = |heartbeat_at| StartOutcome::AlreadyRunning {
             pid: 8,
             heartbeat_at,
+            cleared_hold: false,
         };
         let (msg, failed) = running(Some("2026-12-03T10:00:00Z".into())).describe();
         assert_eq!(
@@ -396,6 +410,17 @@ mod tests {
         assert!(!failed);
         let (msg, failed) = running(None).describe();
         assert!(msg.ends_with("heartbeat unknown)"), "{msg}");
+        assert!(!failed);
+        let (msg, failed) = StartOutcome::AlreadyRunning {
+            pid: 8,
+            heartbeat_at: None,
+            cleared_hold: true,
+        }
+        .describe();
+        assert!(
+            msg.ends_with("; cleared the usage hold, the next launch is checked again"),
+            "{msg}"
+        );
         assert!(!failed);
 
         let (msg, failed) = StartOutcome::NoClaim {

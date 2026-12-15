@@ -289,6 +289,9 @@ pub struct RunnerStatus {
     pub heartbeat_at: Option<String>,
     pub build: Option<String>,
     pub stop_requested_at: Option<String>,
+    // Ticket runs (starts and `queue retry --from-step` resumes) are held until this time, by
+    // any usage refusal. A refused merge also holds merges, but only in the runner's memory,
+    // so this row doesn't show it (#3875). A plain comment: the API schema is unchanged.
     pub admission_hold_until: Option<String>,
     pub admission_message: Option<String>,
     pub last_error: Option<String>,
@@ -370,7 +373,8 @@ pub enum Claim {
 
 /// Make `pid` the runner, unless another live runner (its PID alive and its heartbeat fresh)
 /// is. A dead or stale claim is taken over. One immediate transaction, so two processes
-/// racing to start can't both win. Clears a pending stop request and the last error.
+/// racing to start can't both win. Clears a pending stop request, the last error and the
+/// usage hold, so the next launch is checked again.
 pub fn claim(
     conn: &Connection,
     host: &dyn QueueHost,
@@ -393,7 +397,8 @@ pub fn claim(
         }
         conn.execute(
             "UPDATE queue_runner SET pid = :pid, started_at = :now, heartbeat_at = :now, \
-             build = :build, stop_requested_at = NULL, last_error = NULL WHERE id = 1",
+             build = :build, stop_requested_at = NULL, last_error = NULL, \
+             admission_hold_until = NULL, admission_message = NULL WHERE id = 1",
             named_params! { ":pid": i64::from(pid), ":now": now.to_rfc3339(), ":build": build },
         )?;
         Ok(Claim::Claimed)
@@ -455,12 +460,44 @@ pub fn clear_stop(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn set_hold(conn: &Connection, until: Option<DateTime<Utc>>, message: Option<&str>) -> Result<()> {
+/// Clear the usage hold, so the next launch of either kind is checked again (`queue run` does
+/// this, on a live runner or through [`claim`]). It forces nothing: the check still decides.
+/// Returns whether a hold was set. A live runner drops its in-memory merge hold when it sees
+/// the row's hold gone ([`RunnerState::merge_held`]).
+pub fn clear_holds(conn: &Connection) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE queue_runner SET admission_hold_until = NULL, admission_message = NULL \
+         WHERE id = 1 AND admission_hold_until IS NOT NULL",
+        [],
+    )?;
+    Ok(n > 0)
+}
+
+fn set_hold(conn: &Connection, until: Option<&str>, message: Option<&str>) -> Result<()> {
     conn.execute(
         "UPDATE queue_runner SET admission_hold_until = :u, admission_message = :m WHERE id = 1",
-        named_params! { ":u": until.map(|t| t.to_rfc3339()), ":m": message },
+        named_params! { ":u": until, ":m": message },
     )?;
     Ok(())
+}
+
+/// What a usage refusal holds (#3875). A refused ticket run holds only ticket runs; a refused
+/// merge holds merges and ticket runs, since a ticket run is bigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldKind {
+    /// A ticket run's start, or a `queue retry --from-step` resume.
+    Run,
+    /// A `verify-and-merge` launch.
+    Merge,
+}
+
+/// A refused merge's hold, in the runner's memory only. `row_until` is the run hold the
+/// refusal wrote to the row: the merge hold lasts only while the row still says that, so an
+/// admitted ticket run, `queue run` or a later run hold ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MergeHold {
+    until: DateTime<Utc>,
+    row_until: String,
 }
 
 fn set_last_error(conn: &Connection, pid: u32, error: Option<&str>) -> Result<()> {
@@ -490,6 +527,8 @@ pub struct RunnerState {
     recoveries: HashMap<String, u32>,
     /// When a `gated` item's dead run was claimed, per item id ([`REOPEN_GATE_SECS`]).
     reopening: HashMap<String, DateTime<Utc>>,
+    /// A refused merge's hold (#3875). In memory: it ends when the runner restarts.
+    merge_hold: Option<MergeHold>,
 }
 
 /// Consecutive transient start failures after which an item is parked: about 50 s at the
@@ -553,6 +592,68 @@ impl RunnerState {
     #[cfg(test)]
     pub(super) fn start_failures_is_empty(&self) -> bool {
         self.start_failures.is_empty()
+    }
+
+    /// When a refused merge holds merges until, if it still does.
+    #[cfg(test)]
+    pub(super) fn merge_hold_until(&self) -> Option<DateTime<Utc>> {
+        self.merge_hold.as_ref().map(|h| h.until)
+    }
+
+    /// True while a refused merge holds merges. The hold is dropped once the row's run hold no
+    /// longer matches the one the refusal wrote: `queue run` cleared it, or a ticket run was
+    /// admitted since.
+    fn merge_held(&mut self, conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
+        let Some(hold) = &self.merge_hold else {
+            return Ok(false);
+        };
+        if read_row(conn)?.admission_hold_until.as_deref() != Some(hold.row_until.as_str()) {
+            self.merge_hold = None;
+            return Ok(false);
+        }
+        Ok(hold.until > now)
+    }
+
+    /// Hold `kind` until `until` after a refusal. A ticket refusal sets the row's run hold. A
+    /// merge refusal holds merges in memory, and ticket runs in the row until the later of
+    /// their current hold and `until`.
+    fn hold(
+        &mut self,
+        conn: &Connection,
+        kind: HoldKind,
+        until: DateTime<Utc>,
+        message: &str,
+    ) -> Result<()> {
+        let run_until = match kind {
+            HoldKind::Run => until,
+            HoldKind::Merge => read_row(conn)?
+                .admission_hold_until
+                .as_deref()
+                .and_then(parse_time)
+                .map_or(until, |current| current.max(until)),
+        };
+        let row_until = run_until.to_rfc3339();
+        set_hold(conn, Some(&row_until), Some(message))?;
+        if kind == HoldKind::Merge {
+            self.merge_hold = Some(MergeHold { until, row_until });
+        }
+        Ok(())
+    }
+
+    /// End the holds an admitted launch of `kind` shows are over. An admitted ticket run ends
+    /// both (a merge is smaller). An admitted merge ends the merge hold, and the row's run hold
+    /// only once it has passed, so a refused ticket run still waits for its reset.
+    fn release_hold(
+        &mut self,
+        conn: &Connection,
+        kind: HoldKind,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.merge_hold = None;
+        if kind == HoldKind::Merge && run_held(conn, now)? {
+            return Ok(());
+        }
+        set_hold(conn, None, None)
     }
 }
 
@@ -1214,8 +1315,8 @@ fn watch_merging(
     }
 }
 
-/// True while an admission refusal holds new launches.
-fn admission_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
+/// True while a usage refusal holds ticket runs (the row's `admission_hold_until`).
+fn run_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
     Ok(read_row(conn)?
         .admission_hold_until
         .as_deref()
@@ -1355,13 +1456,14 @@ fn start_merge(
     {
         return Ok(());
     }
-    if admission_held(conn, host.now())? {
+    // Only a refused merge holds merges: a refused ticket run doesn't (#3875).
+    if state.merge_held(conn, host.now())? {
         return Ok(());
     }
     if !beat(conn, host, pid, report)? {
         return Ok(());
     }
-    match merge_item(conn, config, host, item) {
+    match merge_item(conn, config, host, state, item) {
         Ok(true) => {
             state.start_failures.remove(&item.id);
             report.merges_started.push(item.id.clone());
@@ -1398,6 +1500,7 @@ fn merge_item(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
     item: &QueueItem,
 ) -> std::result::Result<bool, StartError> {
     let label = item.label();
@@ -1415,7 +1518,16 @@ fn merge_item(
         return Ok(false);
     };
 
-    let admitted = admit_or_hold(conn, config, host, item, MERGE_WORKFLOW, &repo)?;
+    let admitted = admit_or_hold(
+        conn,
+        config,
+        host,
+        state,
+        HoldKind::Merge,
+        item,
+        MERGE_WORKFLOW,
+        &repo,
+    )?;
 
     // The admission check can take a while, and an answered merge may have taken the lane.
     if !claim_merge(conn, &item.id)? {
@@ -1481,7 +1593,8 @@ fn start_ready(
     if running(&items) >= max {
         return Ok(());
     }
-    if admission_held(conn, now)? {
+    // A refused merge holds ticket runs too, in the row, so this covers both refusals.
+    if run_held(conn, now)? {
         return Ok(());
     }
 
@@ -1522,7 +1635,7 @@ fn start_ready(
         if !beat(conn, host, pid, report)? {
             break;
         }
-        match start_item(conn, config, host, item) {
+        match start_item(conn, config, host, state, item) {
             Ok(true) => {
                 state.start_failures.remove(&item.id);
                 running_now += 1;
@@ -1558,7 +1671,7 @@ fn start_ready(
 }
 
 enum StartError {
-    /// Admission refused: starts are held, the item stays `ready` (`approved`).
+    /// Admission refused: launches of its kind are held, the item stays `ready` (`approved`).
     Held,
     /// An answered run took the last slot, or waits for one, since the start began (#3801); for
     /// a merge, an answered one took the lane (#3855). The item stays `ready` (`approved`), and
@@ -1605,12 +1718,16 @@ pub(super) fn start_failure_is_transient(e: &ConductorError) -> bool {
     }
 }
 
-/// The admission check for launching `workflow` for `item`. A refusal holds every launch
-/// until the window resets (`Held`); success clears the hold.
+/// The admission check for launching `workflow` for `item`, a launch of `kind`. A refusal
+/// holds launches of that kind and bigger until the window resets (`Held`); success ends the
+/// holds it shows are over ([`RunnerState::release_hold`]).
+#[allow(clippy::too_many_arguments)]
 fn admit_or_hold(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
+    kind: HoldKind,
     item: &QueueItem,
     workflow: &str,
     repo: &Repo,
@@ -1618,15 +1735,20 @@ fn admit_or_hold(
     hold_on_refusal(
         conn,
         host,
+        state,
+        kind,
         item,
         host.admit(conn, config, item, workflow, repo),
     )
 }
 
-/// Turn the outcome of an admission check into a hold (a refusal) or a cleared hold.
+/// Turn the outcome of an admission check for a launch of `kind` into a hold (a refusal) or
+/// the end of the holds it shows are over.
 fn hold_on_refusal<T>(
     conn: &Connection,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
+    kind: HoldKind,
     item: &QueueItem,
     admitted: Result<T>,
 ) -> std::result::Result<T, StartError> {
@@ -1636,7 +1758,7 @@ fn hold_on_refusal<T>(
             let now = host.now();
             let until = crate::usage::waiter::refusal_reset(&d, now)
                 .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_HOLD_SECS));
-            set_hold(conn, Some(until), Some(&d.message))?;
+            state.hold(conn, kind, until, &d.message)?;
             return Err(StartError::Held);
         }
         Err(e) => {
@@ -1646,7 +1768,7 @@ fn hold_on_refusal<T>(
             ))
         }
     };
-    set_hold(conn, None, None)?;
+    state.release_hold(conn, kind, host.now())?;
     Ok(admitted)
 }
 
@@ -1658,6 +1780,7 @@ fn start_item(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
     item: &QueueItem,
 ) -> std::result::Result<bool, StartError> {
     let label = item.label();
@@ -1667,10 +1790,19 @@ fn start_item(
         item.resume_from_step.as_deref(),
         item.workflow_run_id.as_deref(),
     ) {
-        return resume_item(conn, config, host, item, run_id, step);
+        return resume_item(conn, config, host, state, item, run_id, step);
     }
 
-    let admitted = admit_or_hold(conn, config, host, item, &item.workflow, &repo)?;
+    let admitted = admit_or_hold(
+        conn,
+        config,
+        host,
+        state,
+        HoldKind::Run,
+        item,
+        &item.workflow,
+        &repo,
+    )?;
 
     let worktree = host.create_worktree(conn, config, item).map_err(|e| {
         StartError::classified(format!("creating the worktree for {label}: {e}"), &e)
@@ -1712,6 +1844,7 @@ fn resume_item(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
     item: &QueueItem,
     run_id: &str,
     step: &str,
@@ -1726,6 +1859,8 @@ fn resume_item(
     let admitted = hold_on_refusal(
         conn,
         host,
+        state,
+        HoldKind::Run,
         item,
         host.admit_resume(conn, config, item, &run),
     )?;
