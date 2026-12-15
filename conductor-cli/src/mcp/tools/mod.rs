@@ -683,12 +683,13 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_status",
             "The machine-wide milestone queue: each item's state (pending, ready, running, \
-             gated, approved, merging, merged, parked, failed, cancelled), base branch, \
+             gated, approved, merging, merged, closed, parked, failed, cancelled), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
-             (any repo). Finished (merged and cancelled) items are left out by default and \
+             (any repo). Finished (merged, closed and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
              `needs_person` is true when the item's run or merge waits at a gate a person has \
-             to answer, it failed, or it needs a sign-off, and false otherwise: an answered gate \
+             to answer, it failed, it needs a sign-off, or its run found it already fixed, and \
+             false otherwise: an answered gate \
              (whose item keeps state `gated` while it waits for a slot), a gate conductor \
              decides itself (`pr_checks`, `quality_gate`) and an item waiting behind another. \
              Use it to decide whether to involve a person. \
@@ -700,20 +701,24 @@ fn all_tools() -> Vec<Tool> {
              `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
              one waits for, because both have the same repo and base, or the merge that a `merging` \
              item whose gate is answered lets go first (`repo`, `ticket`, \
-             `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers three \
-             things, with the reason in `parked_reason`. The item failed (`parked_from` `run` or \
+             `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers four \
+             things, with the reason in `parked_reason`. Its ticket run found the ticket already \
+             fixed on the base (`already_fixed` set, with `run_id`, `base`, `fixed_by` and the \
+             evidence `comment_url`): nothing failed, a person confirms it, and `retry.options` \
+             offers `close_as_fixed` (recommended: closes the issue and finishes the item as \
+             state `closed`, which counts as done for the items waiting on it) and `start_over`. The item failed (`parked_from` `run` or \
              `merge`): call it failed, and `retry.options` lists what conductor_queue_retry can \
-             do, the recommended one first, each with `action` (`merge_again`, `resume` or \
-             `start_over`), `from_step` to pass on and `description`. It needs a sign-off \
+             do, the recommended one first, each with `action` (`merge_again`, `resume`, \
+             `start_over` or `close_as_fixed`), `from_step` to pass on and `description`. It needs a sign-off \
              (`sign_off` `needed`). Or it only waits on another item (`parked_from` \
              `dependency`), named in `parked_on`. `retry` is null for any item that didn't \
-             fail. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
+             fail or wasn't found already fixed. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \
              every item and no `finished_hidden`.",
             schema_typed(&[(
                 "all",
                 "boolean",
-                "Return finished (merged and cancelled) items too (default false)",
+                "Return finished (merged, closed and cancelled) items too (default false)",
                 false,
             )]),
         ),
@@ -856,9 +861,12 @@ fn all_tools() -> Vec<Tool> {
              `from_step` resumes from that step through the runner's usage check and concurrency \
              cap; an item that failed in verify-and-merge (`merge`) runs it again (`from_step` \
              doesn't apply). The items waiting behind it (`dependency`) return to pending and \
-             become ready once it merges. Refused for an item that only waits on another (retry \
-             that one), for an item waiting for a sign-off (`conductor_queue_approve`) and for \
-             one that didn't fail. Same as `conductor \
+             become ready once it merges. An item whose run found it already fixed (`retry` offers \
+             `close_as_fixed`) is closed with `action` `close_as_fixed`: its GitHub issue is \
+             closed as completed with a link to the evidence, the item becomes `closed` and the \
+             items waiting on it become ready; without an action it starts over. Refused for an \
+             item that only waits on another (retry that one), for an item waiting for a sign-off \
+             (`conductor_queue_approve`) and for one that didn't fail. Same as `conductor \
              queue retry`.",
             schema_typed(&[
                 (
@@ -871,6 +879,15 @@ fn all_tools() -> Vec<Tool> {
                     "from_step",
                     "string",
                     "Resume the failed run from this step instead of starting a new run",
+                    false,
+                ),
+                (
+                    "action",
+                    "string",
+                    "What to do, from the item's `retry.options`: `close_as_fixed`, `start_over`, \
+                     `resume` (with `from_step`, or the recommended step) or `merge_again`. \
+                     Without it: run the merge checks again for an item the merge lane parked, \
+                     resume with `from_step` when given, else start over",
                     false,
                 ),
             ]),

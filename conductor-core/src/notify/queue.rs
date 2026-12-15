@@ -1,5 +1,5 @@
 //! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
-//! person (#3496, #3497), or has nothing left to run (#3497).
+//! person (#3496, #3497, #3891), or has nothing left to run (#3497).
 
 use std::sync::Arc;
 
@@ -30,6 +30,9 @@ pub struct QueueParkedArgs<'a> {
     pub failed_step: Option<&'a str>,
     /// `<repo>#<n>` of the items parked with this one because they depend on it.
     pub dependents: &'a [String],
+    /// The run found the ticket already fixed (#3891): a person confirms and closes it
+    /// (`conductor queue retry --close-as-fixed`); nothing failed.
+    pub already_fixed: bool,
 }
 
 /// Build the `queue.item_parked` event. The body names the repo, the ticket and the PR.
@@ -40,6 +43,8 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
         .unwrap_or_default();
     let title = if args.sign_off_needed {
         "Conductor \u{2014} PR needs sign-off"
+    } else if args.already_fixed {
+        "Conductor \u{2014} Already fixed, confirm"
     } else {
         "Conductor \u{2014} Queue ticket failed"
     };
@@ -69,6 +74,7 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
             ("pr_url".into(), args.pr_url.unwrap_or("").to_string()),
             ("reason".into(), args.reason.to_string()),
             ("sign_off_needed".into(), args.sign_off_needed.to_string()),
+            ("already_fixed".into(), args.already_fixed.to_string()),
             (
                 "merge_run_id".into(),
                 args.merge_run_id.unwrap_or("").to_string(),
@@ -90,6 +96,8 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
 #[derive(Debug, Clone, Copy)]
 pub struct QueueEmptyArgs<'a> {
     pub merged: usize,
+    /// Items closed as already fixed (#3891).
+    pub closed: usize,
     pub parked: usize,
     pub cancelled: usize,
     /// `<repo>#<n>` of the parked items.
@@ -99,6 +107,8 @@ pub struct QueueEmptyArgs<'a> {
     pub failed: &'a [String],
     pub needs_sign_off: &'a [String],
     pub waiting: &'a [String],
+    /// Items whose run found them already fixed, waiting for a person to confirm (#3891).
+    pub already_fixed: &'a [String],
 }
 
 /// Build the `queue.empty` event: nothing is left to run.
@@ -107,6 +117,7 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
     for (tickets, what) in [
         (args.failed, "failed"),
         (args.needs_sign_off, "waiting for a sign-off"),
+        (args.already_fixed, "already fixed, to confirm"),
         (args.waiting, "waiting on another ticket"),
     ] {
         if !tickets.is_empty() {
@@ -120,10 +131,19 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
     Event {
         kind: QUEUE_EMPTY.into(),
         title: "Conductor \u{2014} Queue empty".into(),
-        body: format!("Milestone queue is empty: {} merged{parked}", args.merged),
+        body: format!(
+            "Milestone queue is empty: {} merged{}{parked}",
+            args.merged,
+            if args.closed > 0 {
+                format!(", {} closed as already fixed", args.closed)
+            } else {
+                String::new()
+            }
+        ),
         severity: Severity::Info,
         fields: [
             ("merged".to_string(), args.merged.to_string()),
+            ("closed".into(), args.closed.to_string()),
             ("parked".into(), args.parked.to_string()),
             ("cancelled".into(), args.cancelled.to_string()),
             ("parked_tickets".into(), args.parked_tickets.join(",")),

@@ -179,6 +179,7 @@ impl QueueHost for CliQueueHost {
                 run_id: notice.run_id,
                 failed_step: notice.failed_step,
                 dependents: notice.dependents,
+                already_fixed: notice.already_fixed,
             },
         );
     }
@@ -194,12 +195,14 @@ impl QueueHost for CliQueueHost {
             &summary.dedup_key,
             &QueueEmptyArgs {
                 merged: summary.merged,
+                closed: summary.closed,
                 parked: summary.parked,
                 cancelled: summary.cancelled,
                 parked_tickets: &summary.parked_tickets,
                 failed: &summary.failed,
                 needs_sign_off: &summary.needs_sign_off,
                 waiting: &summary.waiting,
+                already_fixed: &summary.already_fixed,
             },
         );
     }
@@ -221,11 +224,11 @@ pub fn retry(
     conn: &Connection,
     config: &Config,
     spec: &str,
-    from_step: Option<&str>,
+    request: &queue::RetryRequest,
 ) -> anyhow::Result<String> {
     // Read first: once the retry is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn, config)?;
-    let outcome = queue::retry_item(conn, spec, from_step)?;
+    let outcome = queue::retry_item(conn, spec, request, &queue::GhIssueCloser)?;
     Ok(outcome.message(runner.running))
 }
 

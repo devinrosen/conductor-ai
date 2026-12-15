@@ -7,9 +7,11 @@ the retry (#3497) of what fails.
 
 **Words and stored values.** An item that stopped is shown as *failed* (something broke or didn't
 pass: retry it), *sign-off* (its PR needs a person's approval, in a repo whose `verify-and-merge`
-can't ask at its gate: see [Sign-off](#sign-off)) or *waiting* (it only waits behind
-another item). The database and the JSON store all three as the state `parked`, and the
-notification is `queue.item_parked` (#3848).
+can't ask at its gate: see [Sign-off](#sign-off)), *waiting* (it only waits behind
+another item) or *already-fixed* (its run found the ticket already fixed on the base: a person
+confirms and closes it, see [Already fixed](#already-fixed)). The database and the JSON store all
+four as the state `parked`, and the notification is `queue.item_parked` (#3848). An item closed as
+already fixed is `closed`: finished, with no PR merged.
 
 ## Commands
 
@@ -40,32 +42,33 @@ notification is `queue.item_parked` (#3848).
   object, and WAITS ON says `answered at gate <step>; waiting for #298 to merge`.
   - **`needs_person`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has
     a `needs_person` boolean. It is true when the item's run or merge waits at a gate a person
-    has to answer (`waiting_gate` is set), when it failed, and when it needs a sign-off. It is
+    has to answer (`waiting_gate` is set), when it failed, when it needs a sign-off, and when its
+    run found it already fixed (`already_fixed` is set). It is
     false for everything else: a gate that was answered (the item waits for a slot or a merge),
     a gate conductor decides itself (`pr_checks`, `quality_gate`), and an item that only waits
     behind another one. One function in conductor-core decides it, and `queue wait` and the
     colors below use the same one. The runner's `queue.item_parked` and `queue.empty`
-    notifications don't call it: they report only failed and sign-off items, which always need a
-    person, so they never report an answered gate. `state` doesn't change when a
+    notifications don't call it: they report only failed, sign-off and already-fixed items, which
+    always need a person, so they never report an answered gate. `state` doesn't change when a
     gate is answered, so a client that asks whether to bother a person should read
     `needs_person`, not `state`.
-  - **Finished items** (`merged` and `cancelled`) are hidden, and the last line counts them, for
+  - **Finished items** (`merged`, `closed` and `cancelled`) are hidden, and the last line counts them, for
     example `24 finished items hidden (use --all to show them)`. `--all` shows them.
     `conductor_queue_status` leaves them out too and returns their count in `finished_hidden`;
     its input `all: true` returns every item. `--json` always has every item.
   - **Color.** On a terminal the color follows `needs_person` first: red when the item needs a
     person to fix or sign off (`failed`, `sign-off`), yellow at a gate a person has to answer
-    (`gated`, and `merging` while its run waits at one). Otherwise it follows the shown state:
+    (`gated`, and `merging` while its run waits at one) and for an `already-fixed` item to confirm. Otherwise it follows the shown state:
     the default color for `ready` (also an answered `gated` item waiting for a slot) and
     `approved`, cyan in progress (`running`, `merging`, and `gated` at a gate conductor decides
     itself), and dim when there is nothing to do for it now (`pending`, `waiting`, `merged`,
-    `cancelled`). Piped output and `NO_COLOR` have no
+    `closed`, `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
 - `GET /api/queue` in `conductor-web` returns the same fields for the iPhone app, without the
   finished items and from the database alone, so `waiting_on` and readiness can lag behind GitHub
   ([differences](user-guides/getting-started-web.md#the-milestone-queue)).
-  `POST /api/queue/{item_id}/retry` retries a failed item (see
+  `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
   [Failures and retry](#failures-and-retry)).
 - `conductor queue clear [--repo <slug>] [--yes] [--json]` removes every pending, ready, failed
   and waiting item (only that repo's with `--repo`). Items whose run, gate or merge is in flight
@@ -77,9 +80,10 @@ notification is `queue.item_parked` (#3848).
 - `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
   Only a repo on a pipeline base before 0.31.0 needs it; otherwise the merge asks at its gate, and
   the answer to that gate is the sign-off (see [Sign-off](#sign-off)).
-- `conductor queue retry <ticket> [--from-step <step>]` re-queues a failed item (see
-  [Failures and retry](#failures-and-retry)). For a failed item, WAITS ON in `queue status` shows
-  the reason and the recommended retry command.
+- `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over]`
+  re-queues a failed item, or closes one whose run found it already fixed (see
+  [Failures and retry](#failures-and-retry)). For a failed or already-fixed item, WAITS ON in
+  `queue status` shows the reason and the recommended retry command.
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
   `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_approve` and
   `conductor_queue_retry`. The plugin's `/conductor-queue-reset` skill walks through stopping,
@@ -97,7 +101,7 @@ and no changes to the items. It returns `gate_waiting` or `parked` for exactly t
 | 0 | `nothing_to_run` | no item is left to run (the `queue.empty` condition, also an empty queue) and none needs a person |
 | 2 | `timeout` | `--timeout` seconds passed |
 | 4 | `gate_waiting` | an item's run or merge waits at a gate for a person. Gates conductor decides itself (`pr_checks`, `quality_gate`) and gates already answered don't count. A sign-off asked at the merge's gate returns this too, not `parked` (#3846) |
-| 5 | `parked` | an item failed or shows as `sign-off`. One that only waits behind it doesn't count |
+| 5 | `parked` | an item failed, shows as `sign-off` or is already fixed and waits for a person to confirm it. One that only waits behind it doesn't count |
 | 6 | `runner_gone` | items are left to run, but no runner is running |
 
 Codes 0, 2 and 4 mean what they do for `conductor workflow wait`. Any other code is an error,
@@ -111,7 +115,8 @@ such as an unknown repo.
   `parked`, `dependency` or `left_to_run`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
   [Failures and retry](#failures-and-retry)) and `run_id`, the run to look at or answer. The
-  cause `parked` covers a failure and a sign-off.
+  cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
+  `already fixed:` instead of `failed:` for the last.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
   items left. An item waiting behind another repo's failed item isn't left to run: the wait returns 0 and
@@ -147,6 +152,7 @@ poll_secs = 10       # seconds between polls
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
    | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
+   | completed after its plan found the ticket already fixed (`report-already-fixed`) | already-fixed, with the reason, with a notification (see [Already fixed](#already-fixed)) |
    | completed without an approved review | failed, with the reason, with a notification |
    | failed | failed with `failed at <step>: <its error>`, with a notification |
    | cancelled, or deleted | failed with the reason, with a notification |
@@ -154,7 +160,8 @@ poll_secs = 10       # seconds between polls
 
    A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
    failure, see [Usage limits](#usage-limits).
-3. Re-derives which queued items depend on one that failed or needs a sign-off, and makes them
+3. Re-derives which queued items depend on one that failed, needs a sign-off or is already
+   fixed, and makes them
    wait behind it (see [Failures and retry](#failures-and-retry)). It reads only the database, so it also covers a
    retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
 4. Gives free slots to the answered runs that wait for one, first answered first (see
@@ -393,14 +400,15 @@ Removing them breaks a command, an MCP tool and a workflow input, so it needs it
 
 ## Failures and retry
 
-An item that failed, needs a sign-off or waits behind another one is stored as `parked`, with a
-reason (`parked_reason`) and the lane that parked it (`parked_from` in `queue status --json`):
+An item that failed, needs a sign-off, is already fixed or waits behind another one is stored as
+`parked`, with a reason (`parked_reason`) and the lane that parked it (`parked_from` in
+`queue status --json`):
 
 | Lane | When |
 |---|---|
-| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
+| `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
 | `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts) |
-| `dependency` | an item it waits on failed or needs a sign-off (`waiting on <repo>#<n>`) |
+| `dependency` | an item it waits on failed, needs a sign-off or is already fixed (`waiting on <repo>#<n>`) |
 
 **Dependents.** Every queued item downstream of such an item (a `blocks` edge, transitively,
 across repos, through tickets that aren't queued too) shows as `waiting` (the lane `dependency`),
@@ -408,18 +416,21 @@ with `parked_on` naming the root: the item that actually needs a person, even fo
 dependent of a dependent. Only `pending` and `ready` items wait this way; one that
 already started had its blockers merged. The set is recomputed from the database on every
 poll, so it also follows a second root, a runner restart, and a root that is retried,
-approved or removed: its dependents go back to `pending`. Independent items keep starting.
+approved, closed as already fixed or removed: its dependents go back to `pending`. Independent
+items keep starting.
 
-**Notification.** A failure or a sign-off fires `queue.item_parked` ([notification
+**Notification.** A failure, a sign-off or an already-fixed item fires `queue.item_parked` ([notification
 hooks](notification-hooks.md)) with the repo, ticket, PR number and URL, the reason, the
 failing `run_id` and `failed_step`, `sign_off_needed`, and the `dependents` that now wait on it.
 Dependents get none of their own, so one failure doesn't page five times. It is deduped on the
 item, the run and the time it stopped, so a restarted runner doesn't announce it twice. An item that
 shows as `sign-off` fires the same event with `sign_off_needed` true; a sign-off asked at the merge's
-gate fires `gate.waiting` instead (see [Sign-off](#sign-off)).
-`queue.empty` fires once when no item is left to run (every item merged, failed, waiting or
-cancelled). Its text counts the failed, sign-off and waiting items apart; the fields `parked` and
-`parked_tickets` hold them together.
+gate fires `gate.waiting` instead (see [Sign-off](#sign-off)). An already-fixed item fires it with
+`already_fixed` true and the title "Already fixed, confirm".
+`queue.empty` fires once when no item is left to run (every item merged, closed, failed, waiting,
+already fixed or cancelled). Its text counts the failed, sign-off, already-fixed and waiting items
+apart, and the items closed as already fixed; the fields `parked` and `parked_tickets` hold the
+parked ones together, and `closed` counts the closed ones.
 
 **Retry.** `conductor queue retry <ticket>` (or `conductor_queue_retry`):
 
@@ -432,6 +443,8 @@ cancelled). Its text counts the failed, sign-off and waiting items apart; the fi
   reason.
 - An item that failed in `verify-and-merge` runs it again (`approved`). `--from-step` doesn't apply
   to it.
+- An already-fixed item is closed with `--close-as-fixed` (see [Already fixed](#already-fixed)).
+  Without it, or with `--start-over`, it starts over.
 - An item that only waits is refused (retry the item it waits on, which the message names), and
   so is one waiting for a sign-off (`queue approve`) and one that didn't fail. A refusal changes
   nothing, and of two retries at once only the first takes effect.
@@ -447,9 +460,10 @@ have an `action`, a `from_step` and a `description` for a person, the recommende
 | failed in the merge (`merge`) | `merge_again`: run the merge checks again |
 | failed in its run, which can be resumed | `resume` from the step it stopped at, then `start_over` |
 | failed in its run, otherwise (the run completed, was cancelled or is gone, or its worktree is) | `start_over` |
+| already fixed | `close_as_fixed`, then `start_over` |
 
 `queue status` and `queue wait` print the command for the recommended option. `queue retry` without
-`--from-step` still starts over. A resume at a `workflow:<name>` step starts that child workflow
+`--from-step` or `--close-as-fixed` still starts over. A resume at a `workflow:<name>` step starts that child workflow
 afresh, so one at `workflow:iterate-pr` repeats the review rounds, but keeps the plan and the
 implementation.
 
@@ -457,7 +471,38 @@ implementation.
 localhost only, like a gate answer. Without a body it does what `queue retry` does. With an option's
 `action` and `from_step` it does that, or refuses when it no longer applies
 ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only records the
-retry: the runner, which has to be running on the Mac, starts it.
+retry: the runner, which has to be running on the Mac, starts it. `close_as_fixed` is the
+exception: it closes the issue and the item at once.
+
+### Already fixed
+
+When `ticket-to-pr`'s plan finds every acceptance item already met on the base, it sets
+`already_fixed`, `report-already-fixed` comments the evidence on the issue, and the run completes
+with no PR (#3682). The runner doesn't count that as a failure (#3891). It parks the item as
+*already-fixed*, which needs a person (`needs_person` true) and holds back the items that wait on
+it, with the reason
+
+```
+already fixed on <base> by <commit>: confirm and close the issue (evidence: <comment url>)
+```
+
+The `by <commit>` part is left out when the plan named no commit. When the comment's URL isn't
+known (a ticket outside GitHub, or a pipeline base before 0.32.0, whose `report-already-fixed`
+doesn't emit `comment_url`), the evidence is the ticket's URL and the run. The JSON has an
+`already_fixed` object with the `run_id`, the `base`, `fixed_by` and `comment_url`. The runner
+recognizes the outcome by the `report-already-fixed` step completing with the `already_fixed`
+marker, or by a plan that set `already_fixed` with no step after it.
+
+A person decides:
+
+- **`conductor queue retry <ticket> --close-as-fixed`** (`action` `close_as_fixed` in MCP and
+  `POST /api/queue/{item_id}/retry`, the recommended option) closes the GitHub issue as completed,
+  with a comment that links the evidence, then makes the item `closed`. If the issue can't be
+  closed, nothing changes. A ticket outside GitHub isn't closed: the message says to close it in
+  its tracker. A `closed` item is finished and keeps its `already_fixed` object. It counts as done
+  for the items that wait on it, as `merged` does, so they go back to `pending` and become `ready`.
+- **`--start-over`** (or `queue retry` without options) starts the ticket over, for a person who
+  disagrees with the plan.
 
 ## Usage limits
 

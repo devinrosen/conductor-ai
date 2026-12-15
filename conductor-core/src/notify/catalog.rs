@@ -326,10 +326,17 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
     TICKET_URL,
     f("pr_number", "The PR's number; empty when not known"),
     f("pr_url", "The PR's URL; empty when not known"),
-    f("reason", "Why the item failed or needs a sign-off, one line"),
+    f(
+        "reason",
+        "Why the item failed, needs a sign-off or is already fixed, one line",
+    ),
     f(
         "sign_off_needed",
         "`true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false`",
+    ),
+    f(
+        "already_fixed",
+        "`true` when the run found the ticket already fixed on the base and a person confirms it (`conductor queue retry --close-as-fixed`), else `false`",
     ),
     f(
         "merge_run_id",
@@ -349,9 +356,10 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
 
 const QUEUE_EMPTY_FIELDS: &[EventField] = &[
     f("merged", "How many items merged"),
+    f("closed", "How many items were closed as already fixed"),
     f(
         "parked",
-        "How many items failed, need a sign-off or wait on one that does",
+        "How many items failed, need a sign-off, are already fixed (to confirm) or wait on one that does",
     ),
     f("cancelled", "How many items were cancelled"),
     f(
@@ -478,13 +486,13 @@ pub const EVENTS: &[EventSpec] = &[
     },
     EventSpec {
         name: QUEUE_ITEM_PARKED,
-        description: "A milestone queue item failed or needs a sign-off: its ticket run failed, `verify-and-merge` refused to merge its PR, or its review was a COMMENT",
+        description: "A milestone queue item failed, needs a sign-off or is already fixed: its ticket run failed, `verify-and-merge` refused to merge its PR, its review was a COMMENT, or its run found the ticket already fixed on the base",
         is_workflow: false,
         fields: QUEUE_ITEM_PARKED_FIELDS,
     },
     EventSpec {
         name: QUEUE_EMPTY,
-        description: "The milestone queue has nothing left to run: every item merged, failed, waits for a sign-off or on another item, or was cancelled",
+        description: "The milestone queue has nothing left to run: every item merged, was closed as already fixed, failed, waits for a sign-off, a confirmation or another item, or was cancelled",
         is_workflow: false,
         fields: QUEUE_EMPTY_FIELDS,
     },

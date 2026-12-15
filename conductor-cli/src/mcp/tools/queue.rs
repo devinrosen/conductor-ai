@@ -1,5 +1,7 @@
 use conductor_core::queue::runner;
-use conductor_core::queue::{self, AddSource, GhMergeLookup, MergeLookup};
+use conductor_core::queue::{
+    self, AddSource, GhMergeLookup, MergeLookup, RetryAction, RetryRequest,
+};
 use conductor_core::Conductor;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
@@ -196,15 +198,32 @@ pub(super) fn tool_queue_approve(
     }
 }
 
-/// Re-queue a failed item, optionally resuming its run from a step. Same path as
-/// `conductor queue retry`.
+/// Re-queue a failed item, optionally resuming its run from a step, or close an item its run
+/// found already fixed (`action` `close_as_fixed`). Same path as `conductor queue retry`.
 pub(super) fn tool_queue_retry(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
     let ticket = require_arg!(args, "ticket");
-    let from_step = get_arg(args, "from_step").filter(|s| !s.trim().is_empty());
-    match crate::queue_host::retry(&conductor.conn, &conductor.config, ticket, from_step) {
+    let from_step = get_arg(args, "from_step")
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let action = match get_arg(args, "action").filter(|s| !s.trim().is_empty()) {
+        None => None,
+        Some(a) => match serde_json::from_value::<RetryAction>(Value::String(a.trim().into())) {
+            Ok(action) => Some(action),
+            Err(_) => {
+                return tool_err(format!(
+                    "unknown action '{a}': use close_as_fixed, start_over, resume or merge_again"
+                ))
+            }
+        },
+    };
+    let request = match RetryRequest::new(action, from_step) {
+        Ok(request) => request,
+        Err(e) => return tool_err(e),
+    };
+    match crate::queue_host::retry(&conductor.conn, &conductor.config, ticket, &request) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -517,6 +536,50 @@ mod tests {
         let two = queue::resolve_item(&c.conn, "alpha#2").unwrap();
         assert_eq!(two.state, queue::QueueState::Pending);
         assert_eq!(two.parked_on, None);
+    }
+
+    #[test]
+    fn retry_takes_an_action() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+        let unknown = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "action": "nope"})));
+        assert!(
+            err_text(&unknown).contains("unknown action 'nope'"),
+            "{}",
+            err_text(&unknown)
+        );
+        // A plain failure has nothing to close as fixed; nothing is written.
+        let refused = tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "action": "close_as_fixed"})),
+        );
+        assert!(
+            err_text(&refused).contains("didn't find it already fixed"),
+            "{}",
+            err_text(&refused)
+        );
+        assert_eq!(
+            queue::resolve_item(&c.conn, "alpha#1").unwrap().state,
+            queue::QueueState::Parked
+        );
+        let mixed = tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "action": "start_over", "from_step": "verify"})),
+        );
+        assert!(err_text(&mixed).contains("from_step applies only"));
+        text(&tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "action": "start_over"})),
+        ));
+        assert_eq!(
+            queue::resolve_item(&c.conn, "alpha#1").unwrap().state,
+            queue::QueueState::Pending
+        );
     }
 
     #[test]
