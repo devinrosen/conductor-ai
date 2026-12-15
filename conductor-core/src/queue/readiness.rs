@@ -417,7 +417,7 @@ pub fn evaluate(
                 Err(e) => format!("lookup_failed: {e}"),
             }
         } else if blocker.state == "closed" {
-            // Jira, Vantage: the tracker's own state, when conductor knows it.
+            // Jira and upserted tickets: the tracker's own state, when conductor knows it.
             continue;
         } else {
             // Or its own PR merged, which a person may have done outside the queue (#3880).

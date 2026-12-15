@@ -3477,7 +3477,7 @@ fn test_resolve_any_repo_two_source_types_in_one_repo_lists_ulids() {
     let conn = setup_shared_number();
     let syncer = TicketSyncer::new(&conn);
     let mut other = make_ticket("7", "Other source");
-    other.source_type = "vantage".to_string();
+    other.source_type = "linear".to_string();
     syncer.upsert_tickets("c", &[other]).unwrap();
 
     let gamma = repo_named("c", "gamma");

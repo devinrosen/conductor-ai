@@ -150,72 +150,6 @@ fn map_enriched_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeWithSta
     })
 }
 
-/// Look up a ticket's dependencies and return the branch of the first parent that has
-/// an active worktree.  Returns `None` if the ticket has no resolvable parent branch
-/// (no dependency metadata for its source type, no deps, or no parent worktree).
-///
-/// Dependency IDs are extracted via [`crate::ticket_source::get_dependency_ids`];
-/// swap to a `ticket_dependencies` table query once RFC 009 lands.
-fn resolve_parent_branch(conn: &Connection, ticket_id: &str, repo_id: &str) -> Option<String> {
-    let syncer = TicketSyncer::new(conn);
-    let ticket = match syncer.get_by_id(ticket_id) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!("resolve_parent_branch: failed to look up ticket {ticket_id}: {e}");
-            return None;
-        }
-    };
-
-    let dep_ids = crate::ticket_source::get_dependency_ids(&ticket.raw_json, &ticket.source_type);
-    if dep_ids.is_empty() {
-        return None;
-    }
-
-    // Query 1: Get all parent tickets and their worktrees in a single JOIN query
-    // This reduces N+1 queries to just 2 total: one to get the child ticket, one to get all relevant data
-    let placeholders = dep_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT w.branch, t.source_id \
-         FROM tickets t \
-         LEFT JOIN worktrees w ON w.ticket_id = t.id AND w.status = 'active' \
-         WHERE t.repo_id = ?1 AND t.source_id IN ({placeholders}) \
-         ORDER BY w.created_at DESC"
-    );
-
-    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&repo_id];
-    for dep_id in &dep_ids {
-        params.push(dep_id);
-    }
-
-    let results: Vec<(Option<String>, String)> =
-        match query_collect(conn, &sql, params.as_slice(), |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?, // branch (nullable if no active worktree)
-                row.get::<_, String>(1)?,         // source_id
-            ))
-        }) {
-            Ok(results) => results,
-            Err(e) => {
-                tracing::warn!("resolve_parent_branch: batch query failed: {e}");
-                return None;
-            }
-        };
-
-    // Return the first active worktree branch we find, respecting dependency order
-    for dep_id in &dep_ids {
-        for (branch_opt, source_id) in &results {
-            if source_id == dep_id {
-                if let Some(branch) = branch_opt {
-                    return Some(branch.clone());
-                }
-                break; // Found the ticket but no active worktree, move to next dependency
-            }
-        }
-    }
-
-    None
-}
-
 /// Options for [`WorktreeManager::set_base_branch`].
 #[derive(Debug, Default)]
 pub struct SetBaseBranchOptions {
@@ -530,19 +464,12 @@ impl<'a> WorktreeManager<'a> {
             //   - explicit from_branch with prefix fallback (feat/, fix/)
             //   - auto-creating a local tracking branch from remote
             //   - non-checkout fast-forward updates
-            let explicit_base = if let Some(b) = from_branch {
-                Some(b)
-            } else {
-                ticket_id
-                    .as_deref()
-                    .and_then(|tid| resolve_parent_branch(self.conn, tid, &repo.id))
-            };
             let pre_verified_clean = pre_health
                 .map(|h| !h.is_dirty && !h.status_check_failed)
                 .unwrap_or(false);
             let (base, update) = resolve_and_update_base(
                 &repo.local_path,
-                explicit_base.as_deref(),
+                from_branch.as_deref(),
                 &repo.default_branch,
                 BaseUpdateOptions {
                     force_dirty,
@@ -1955,28 +1882,6 @@ mod tests {
     use super::*;
     use crate::test_helpers::create_test_conn;
 
-    fn insert_ticket(conn: &Connection, id: &str, repo_id: &str, source_id: &str, raw_json: &str) {
-        conn.execute(
-            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
-             VALUES (:id, :repo_id, 'vantage', :source_id, 'Test', '', 'open', '[]', '', '2024-01-01T00:00:00Z', :raw_json)",
-            rusqlite::named_params! { ":id": id, ":repo_id": repo_id, ":source_id": source_id, ":raw_json": raw_json },
-        ).unwrap();
-    }
-
-    fn insert_worktree_with_ticket(
-        conn: &Connection,
-        id: &str,
-        repo_id: &str,
-        ticket_id: &str,
-        status: &str,
-    ) {
-        conn.execute(
-            "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, ticket_id, created_at) \
-             VALUES (:id, :repo_id, :id, 'feat/dep', '/tmp/dep', :status, :ticket_id, '2024-01-01T00:00:00Z')",
-            rusqlite::named_params! { ":id": id, ":repo_id": repo_id, ":status": status, ":ticket_id": ticket_id },
-        ).unwrap();
-    }
-
     fn insert_repo(conn: &Connection) {
         conn.execute(
             "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) \
@@ -2070,73 +1975,6 @@ mod tests {
         let mgr = WorktreeManager::new(&conn, &config);
         let results = mgr.list_paginated(None, false, 2, 0).unwrap();
         assert_eq!(results.len(), 2);
-    }
-
-    #[test]
-    fn resolve_parent_branch_returns_none_for_non_vantage_ticket() {
-        let conn = create_test_conn();
-        conn.execute(
-            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) VALUES ('r1','repo','/p','u','/w','2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
-             VALUES ('t1', 'r1', 'github', '42', 'Issue', '', 'open', '[]', '', '2024-01-01T00:00:00Z', '{}')",
-            [],
-        ).unwrap();
-        assert!(resolve_parent_branch(&conn, "t1", "r1").is_none());
-    }
-
-    #[test]
-    fn resolve_parent_branch_returns_none_when_no_dependencies() {
-        let conn = create_test_conn();
-        conn.execute(
-            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) VALUES ('r1','repo','/p','u','/w','2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-        insert_ticket(&conn, "t1", "r1", "D-001", r#"{"id":"D-001"}"#);
-        assert!(resolve_parent_branch(&conn, "t1", "r1").is_none());
-    }
-
-    #[test]
-    fn resolve_parent_branch_finds_active_parent_worktree() {
-        let conn = create_test_conn();
-        conn.execute(
-            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) VALUES ('r1','repo','/p','u','/w','2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-        // Parent ticket (dep D-000) with an active worktree
-        insert_ticket(&conn, "parent", "r1", "D-000", r#"{"id":"D-000"}"#);
-        insert_worktree_with_ticket(&conn, "wt-parent", "r1", "parent", "active");
-        // Child ticket depending on D-000
-        insert_ticket(
-            &conn,
-            "child",
-            "r1",
-            "D-001",
-            r#"{"id":"D-001","dependencies":["D-000"]}"#,
-        );
-        let branch = resolve_parent_branch(&conn, "child", "r1");
-        assert_eq!(branch, Some("feat/dep".to_string()));
-    }
-
-    #[test]
-    fn resolve_parent_branch_returns_none_when_parent_worktree_not_active() {
-        let conn = create_test_conn();
-        conn.execute(
-            "INSERT INTO repos (id, slug, local_path, remote_url, workspace_dir, created_at) VALUES ('r1','repo','/p','u','/w','2024-01-01T00:00:00Z')",
-            [],
-        ).unwrap();
-        insert_ticket(&conn, "parent", "r1", "D-000", r#"{"id":"D-000"}"#);
-        insert_worktree_with_ticket(&conn, "wt-parent", "r1", "parent", "merged");
-        insert_ticket(
-            &conn,
-            "child",
-            "r1",
-            "D-001",
-            r#"{"id":"D-001","dependencies":["D-000"]}"#,
-        );
-        assert!(resolve_parent_branch(&conn, "child", "r1").is_none());
     }
 
     // ── cleanup_merged_worktrees pull_fn tests ──────────────────────────────
