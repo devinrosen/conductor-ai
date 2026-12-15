@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (100 migrations)
+%% Entity-relationship diagram for conductor.db (101 migrations)
 erDiagram
 
     _conductor_meta {
@@ -132,6 +132,10 @@ erDiagram
         text fixing_note
         text fixing_since
         text fixing_until
+        text check_state
+        text check_run_id
+        text check_note
+        text check_fingerprint
     }
 
     queue_runner {
@@ -162,6 +166,15 @@ erDiagram
         text created_at
         bool allow_agent_issue_creation
         text runtime_overrides
+    }
+
+    ticket_checks {
+        text ticket_id FK
+        text fingerprint
+        text verdict
+        text questions
+        text run_id
+        text checked_at
     }
 
     ticket_dependencies {
