@@ -30,7 +30,10 @@ Excluded, and why:
 - `cargo-audit.sh`, which hardcodes cargo, and the workflow that runs it, with the agent only
   that uses (#3567): `security-audit` (cargo audit, files RUSTSEC advisories; Rust only) with
   `file-vulnerability-issues`;
-- the tests of conductor-ai's release scripts and of the packaging of the base.
+- the tests of conductor-ai's release scripts and of the packaging of the base;
+- conductor-ai's fillings of the `release` workflow's hooks (`hook-release-check`,
+  `hook-release-test`, `hook-release-version`, `hook-release-after-merge`), the six
+  `release-*.sh` scripts only they run and their test (#3842).
 
 **Adding a conductor-ai-specific file** under one of the six directories means adding it to
 `exclude` in the same change, or it ships to every repo that pins the base. That includes a
@@ -715,6 +718,7 @@ validate` lists an unfilled hook as info.
 | `hook-at-start` | `ticket-to-pr`, once, after `qualify-ticket` and before `plan`; the start of a hand-run `iterate-pr`, before the review loop (not in an `iterate-pr` that `ticket-to-pr` or `verify-and-merge` calls). Called with `on_fail = continue` | the [caller values](#caller-values), plus `ticket_id`, `ticket_source_type`, `ticket_source_id`, `base_branch`, `caller` (`ticket-to-pr` or `iterate-pr`) and the run's inputs (`qualify` and `auto_merge`; `force_review`, `plan_decisions` and `max_review_rounds`) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies`; skipped in a disputed-only re-review that selects none of its reviewers | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions`, `only_reviewers` |
+| `hook-release-check`, `hook-release-test`, `hook-release-version`, `hook-release-after-merge` | `release`: see [Release workflow](#release-workflow) | the release values |
 
 To replace a whole stage instead of adding steps around it, see [Replaceable workflows](#replaceable-workflows). To fill a hook, add `.conductor/workflows/<hook>.wf` to the repo. A child sees only the inputs it
 is passed and the host variables, so `hook-reviewers` declares all six inputs (and `hook-before-review` its three) with
@@ -1368,6 +1372,7 @@ below. A child sees only the inputs it is passed and the host variables
 | `lint-fix` | the same three after verify; `iterate-pr` also after a rebase that pulled commits | none |
 | `rebase-worktree` | `iterate-pr` each cycle; `ticket-to-pr`'s `auto_merge` path | none |
 | `qualify-ticket` | `ticket-to-pr` when `qualify` is set | `ticket_id` (required) |
+| `release-merge` | `release`, after its gate's approval and `check-release-head` | `pr_number`, `approved_head`, `release_branch`, `default_branch`, `merge_method`, `repo`, `version` |
 
 **What callers rely on, and the identity of fix steps**
 
@@ -1397,10 +1402,142 @@ below. A child sees only the inputs it is passed and the host variables
   `resolve-conflicts` runs with no `as`.
 - **`qualify-ticket`.** No marker is read. Its `human_review` gate blocks the parent, and it
   fails after 3 rounds of open questions.
+- **`release-merge`.** No marker is read. It must merge the PR only at `approved_head` and fail
+  when it can't merge. `release` checks the approved head before it (`check-release-head`) and
+  the merge after it (`confirm-release-merged`, which fails on a PR that is still open or was
+  merged at another head), so a replacement can't skip either. The base's step is
+  `merge-release.sh`: `gh pr merge --<merge_method> --match-head-commit <approved_head>`, keeping
+  the branch.
 
 aperture-live-ios replaces `lint-fix` today and `verify` with an agent-driven loop. How
 `call workflow` passes markers, context and failure to its caller is in
 [language.md](../docs/workflow/language.md#call-workflow).
+
+## Release workflow
+
+`release` takes a finished release branch to a merged release PR (#3842). It runs in a worktree
+cut from the release branch, never on the release branch itself:
+
+```bash
+conductor worktree create <repo> chore-release-X.Y.Z --from release/X.Y.Z
+conductor workflow run release <repo> chore-release-X.Y.Z --wait --json
+```
+
+(A worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with it.) The
+optional `version` input must match the branch; by default it is the branch's suffix, `X.Y.Z` or
+`X.Y`. The run's base branch, `{{feature_base_branch}}`, is the release branch. The worktree's own
+branch is never pushed: the release commit goes to `release/X.Y.Z` as a fast-forward.
+
+### Steps
+
+Each step is separate and named, so the TUI and the iPhone app show where a run is and what
+stopped it.
+
+| Step | What it does |
+|---|---|
+| `check-release-ready` | Refuses, with every reason it finds: a base branch that isn't `release/<version>`, a version input that doesn't match it, the milestone queue running or merging an item (the run would compete for the agent-run slot), a milestone that is missing or has open issues, a PR open against the release branch, a release branch that lacks the default branch, a failing check on the branch's head (running ones are waited for up to 10 minutes), uncommitted changes, or a worktree that diverged from the branch. Fast-forwards a worktree that is behind. Notes, but allows, a branch with no checks. Raises `release_pr_open` when a run already opened the release PR. |
+| `hook-release-check` | The repo's extra checks (optional). |
+| `hook-release-test` | The repo's tests (optional). A failure stops the run before anything is pushed. |
+| `hook-release-version` | The version commit, in the worktree (optional). |
+| `push-release` | Pushes HEAD to the release branch with `--force-with-lease` on the tip the tests ran on. Nothing when the branch is HEAD already; refuses when the branch moved during the run. |
+| `fetch-release-changes`, `write-release-notes` | Skipped when the release PR is already open. The script gathers the merged PRs, the issues they close, the previous release's notes and the test results into one file in the git dir; the agent, the only model step the base adds, writes the notes in the previous release's format and lists the breaking changes (schema `release-notes`). |
+| `open-release-pr` | Opens `release: X.Y.Z`, release branch into the default branch, with the notes and a `<!-- release-pr-only -->` block holding the merge method and the test results. An open release PR is reused, unchanged. Its head must be the pushed HEAD. |
+| `wait-for-release-checks` | `wait-for-pr-checks.sh` on the release PR. |
+| `release-gate-prompt`, gate `human_review` | Asks a person. The prompt: the version, the PR link, the head the answer is for, each test result, what to check first, the breaking changes, the hooks' notes and what each answer does. Timeout 72 hours. Nothing reaches the default branch without an approval. |
+| `record-release-rejection` | After a rejection: posts the note on the PR (once), leaves the PR open and stops the run with the note. |
+| `check-release-head` | The PR is open, targets the default branch, and its head and the branch's are the approved head; no required check is failing or running. A PR already merged at that head passes (a resume). |
+| `release-merge` | A [replaceable](#replaceable-workflows) child: the base merges by `[release] merge_method` with `--match-head-commit`. |
+| `confirm-release-merged` | The PR is merged, at the approved head. A merge at another head fails loudly. |
+| `hook-release-after-merge` | The repo's steps after the merge (optional). |
+| `release-done` | Prints the merge and the steps left by hand: the `[release] after_merge` lines, then each hook's `release_manual_step`, else closing the milestone; removing the worktree last. |
+
+A resumed run skips what is done: the version hook must skip a commit that is already there,
+`push-release` pushes nothing twice, and `open-release-pr` reuses the PR. A second run after the
+PR was opened does the same.
+
+### Hooks
+
+Each is an optional `call workflow`, skipped when no layer has it, and gets the same inputs as
+strings: `version`, `release_branch`, `default_branch`, `start_sha` (the tip the tests run on) and
+`repo` (`owner/name`); `hook-release-after-merge` also gets `pr_number`, `pr_url`, `head_sha` (the
+approved head) and `merge_commit`. A hook declares the ones it reads with `default = ""`. In a
+dry-run smoke the scripts that set them are skipped, so a hook gets the literal `{{release_*}}`
+text there, as with the [caller values](#caller-values).
+
+| Hook | Runs | Use it for |
+|---|---|---|
+| `hook-release-check` | after `check-release-ready` | checks the base doesn't know: conductor-ai refuses a migration in a patch release |
+| `hook-release-test` | after `hook-release-check` | the suite and smokes |
+| `hook-release-version` | after the tests, before `push-release` | the version commit; skip it when it is already there |
+| `hook-release-after-merge` | after `confirm-release-merged` | anything the run may do after the merge, and the steps a person must do |
+
+Conventions, read from the run's `prior_contexts` (a hook's steps reach the parent one level up):
+
+- **Test results.** Each step of `hook-release-test` named `release-test-*` puts a one-line result
+  in its FLOW_OUTPUT `context`: `"512 tests passed"`, a smoke's run ID. The notes, the PR's
+  `release-pr-only` block and the gate list them. With no test hook they say no tests ran.
+- **Gate notes.** Any hook step can export a string field `release_gate_note`, for example
+  conductor-ai's `"Migration: no."`. The gate lists each one.
+- **Manual steps.** Any hook step can export `release_manual_step`; `release-done` prints each.
+- **Refusing.** A hook refuses by writing `FLOW_STOP: <reason>` as its last stderr line and exiting
+  non-zero: the run stops with the reason. A failing hook fails the run.
+- **Idempotent.** A completed hook isn't run again on resume, and a failed one is. A version hook
+  must make no second commit.
+- Don't export a field named like the workflow's own `release_*` values (`release_version`,
+  `release_pr_number`, …): a child step's exports reach the parent and would replace them.
+
+conductor-ai fills all four: `release-check-migration.sh`, `release-test-suite.sh` (build,
+`cargo test --workspace`, clippy, fmt and `.conductor/tests/run.sh`), `release-test-smokes.sh` (the
+dry-run smokes through `smoke-workflows.sh`, on a copy of the home when the release adds a
+migration), `release-test-downstream.sh` (`scripts/release/smoke-downstream.sh` with the branch
+build, refused rather than run against a newer real database), `release-bump.sh` (`bump.sh`,
+skipped when HEAD is the release commit) and `release-after-merge.sh` (the `finish.sh` step, which
+the run never runs: it reinstalls the `conductor` the run uses). They are in `exclude`.
+
+### Settings: `[release]`
+
+```toml
+# .conductor/pipeline.toml
+[release]
+milestone = "{version}"        # the GitHub milestone that must have no open issues; "" skips the check
+merge_method = "rebase"        # rebase (default), squash or merge: how the base release-merge merges
+check_before_merge = "Test the {version} build on a real iPhone."   # shown at the gate under "Check first"
+after_merge = ["Tag v{version}.", "Close the {version} milestone."]  # printed by release-done
+```
+
+- `{version}` is replaced in every value. Every key is optional; the defaults are the comments'.
+- **Read from the release branch** (`origin/release/X.Y.Z`, fetched first) by
+  `lib-release-config.sh`, never from the worktree or the environment, so what is released decides
+  its own process. An unknown key, a value that isn't a string (or for `after_merge` an array of
+  strings) or another `merge_method` refuses the run; conductor refuses the same file.
+- A `pipeline.toml` with only a `[release]` table (no `base`) is allowed.
+- It needs base 0.32.0 or later and the binary from the same release: older binaries refuse a
+  `pipeline.toml` with a `[release]` table, so upgrade every installed binary before committing one.
+  The base's scripts call no new `conductor` subcommand, so `min_conductor` stays.
+
+How the other repos fit, as `test-release.sh`'s fixtures show (their hook files are their own
+follow-up issues):
+
+- **conductor-mobile-ios**: the defaults, plus `check_before_merge` for the test on a real iPhone,
+  `after_merge` for the tag, the GitHub release and the milestone, and a `hook-release-version`
+  that sets only `MARKETING_VERSION`.
+- **aperture-live-ios**: `milestone = ""` (its releases are Jira Fix Versions), a `release/X.Y`
+  branch, `check_before_merge` for the App Store submission, and its own `release-merge.wf` that runs
+  `scripts/merge-release.py --check`, then `scripts/merge-release.py`. Its version is checked by
+  that script, so it needs no version hook.
+
+### Dry run
+
+A dry run (`--dry-run`, or `conductor workflow validate --dry-run release`) skips every script and
+auto-approves the gate, so nothing is pushed, opened or merged; `validate --dry-run` stops at
+`write-release-notes`. Each script also honours `DRY_RUN` when run by hand: it prints the push, the
+PR body, the merge or the comment instead.
+
+### When the workflow can't be used
+
+A release's own changes can break the workflow, and it is read from the release branch being
+released. Each repo keeps its manual release steps documented as the fallback; conductor-ai's are
+in [docs/releasing.md](../docs/releasing.md).
 
 ## Known gaps
 

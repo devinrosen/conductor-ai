@@ -1,0 +1,17 @@
+// !$*UTF8*$!
+{
+	objects = {
+		A1 /* Debug */ = {
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 1.4.0;
+			};
+		};
+		A2 /* Release */ = {
+			buildSettings = {
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 1.4.0;
+			};
+		};
+	};
+}
