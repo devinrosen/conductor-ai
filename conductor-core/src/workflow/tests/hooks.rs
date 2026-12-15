@@ -426,7 +426,11 @@ fn a_failing_hook_with_on_fail_continue_is_skipped_and_the_run_succeeds() {
         "workflows/hook-at-start.wf",
         &hook("hook-at-start", "broken"),
     );
-    write_repo_file(&e, "scripts/broken.sh", "#!/bin/sh\necho 'tracker down' >&2\nexit 1\n");
+    write_repo_file(
+        &e,
+        "scripts/broken.sh",
+        "#!/bin/sh\necho 'tracker down' >&2\nexit 1\n",
+    );
     let def = parent(
         " call workflow hook-at-start {\n   optional = true\n   on_fail  = continue\n }\n \
          script after { run = \"true\" }",
@@ -515,9 +519,7 @@ fn hook_at_start_in(
     nodes: &[runkon_flow::dsl::WorkflowNode],
 ) -> Option<&runkon_flow::dsl::CallWorkflowNode> {
     nodes.iter().find_map(|n| match n {
-        runkon_flow::dsl::WorkflowNode::CallWorkflow(c) if c.workflow == "hook-at-start" => {
-            Some(c)
-        }
+        runkon_flow::dsl::WorkflowNode::CallWorkflow(c) if c.workflow == "hook-at-start" => Some(c),
         _ => None,
     })
 }
@@ -570,6 +572,9 @@ fn the_base_workflows_call_hook_at_start_before_the_work() {
         .iter()
         .position(|n| matches!(n, WorkflowNode::DoWhile(_)))
         .expect("iterate-pr has its review loop");
-    assert!(unless_at < loop_at, "hook-at-start must come before the loop");
+    assert!(
+        unless_at < loop_at,
+        "hook-at-start must come before the loop"
+    );
     assert_optional_continue(call);
 }
