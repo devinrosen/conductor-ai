@@ -76,7 +76,7 @@ When an item or the runner's state changes, `/api/events` sends `queue_changed` 
 
 An item with the state `parked` failed, needs a sign-off (`sign_off` is `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people in those words.
 
-To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does.
+To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does. A failed item that a person marked as being fixed (`conductor queue fixing`) keeps the state `parked` with `needs_person` false and a `being_fixed` object (`note`, `since`, `until`): show it as waiting, with the note. A `pending` item with a `waiting_after` object (`repo`, `ticket`, `state`, `action`, `from_step`) waits for that item to merge, then the runner retries it (`conductor queue retry --after`). The API can't set either; both are `null` otherwise.
 
 #### Retrying a failed item
 

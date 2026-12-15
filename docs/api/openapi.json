@@ -453,6 +453,29 @@
         ],
         "type": "object"
       },
+      "BeingFixed": {
+        "description": "A failed item marked as being fixed (`queue fixing`).",
+        "properties": {
+          "note": {
+            "description": "What the person said is being done.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the item was marked.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the mark runs out and the item needs a person again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "note",
+          "since",
+          "until"
+        ],
+        "type": "object"
+      },
       "BlockedOn": {
         "description": "Describes what a workflow run is currently blocked on when in `Waiting` status.\n\n`gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus\n`step_name` with status `waiting`.",
         "oneOf": [
@@ -1203,6 +1226,50 @@
         ],
         "type": "object"
       },
+      "QueueStatusAfter": {
+        "description": "The item a `retry --after` waits for.",
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RetryAction",
+            "description": "The retry applied once it merges: `start_over`, `resume` or `merge_again`."
+          },
+          "from_step": {
+            "description": "The step `resume` resumes from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "description": "The queue item waited for.",
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueState",
+                "description": "Its state; `null` once it left the queue (the waiting item is then failed again at the\nrunner's next poll)."
+              }
+            ]
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "repo",
+          "ticket",
+          "action"
+        ],
+        "type": "object"
+      },
       "QueueStatusBlocker": {
         "description": "A ticket an item waits on.",
         "properties": {
@@ -1297,6 +1364,17 @@
           "base_branch": {
             "type": "string"
           },
+          "being_fixed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BeingFixed",
+                "description": "The mark of a failed item that a person is fixing (`conductor queue fixing`). Set only\nwhile it counts: once `until` passes the item is failed again."
+              }
+            ]
+          },
           "created_at": {
             "type": "string"
           },
@@ -1311,7 +1389,7 @@
             ]
           },
           "needs_person": {
-            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, it needs a sign-off, or its run found it already fixed and a person\nconfirms that. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
+            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, it needs a sign-off, or its run found it already fixed and a person\nconfirms that. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for\nanother to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
             "type": "boolean"
           },
           "parked_from": {
@@ -1382,7 +1460,7 @@
           },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it\nalready fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or\nalready fixed. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it\nalready fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or\nalready fixed; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -1399,6 +1477,17 @@
           },
           "url": {
             "type": "string"
+          },
+          "waiting_after": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/QueueStatusAfter",
+                "description": "The item a `pending` item waits for after `conductor queue retry --after`, and the retry\nthe runner applies once it merges."
+              }
+            ]
           },
           "waiting_for_merge": {
             "oneOf": [

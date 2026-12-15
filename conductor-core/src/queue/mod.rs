@@ -22,6 +22,10 @@
 //! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
 //! does the same with the merge lane ([`lane`], #3855).
 //!
+//! A person who already decided what to do about a failed item records it (#3877): `queue retry
+//! --after` makes it wait for another item to merge and then retries it, and `queue fixing`
+//! marks it as being fixed for a few hours ([`after`]). Neither needs a person while it waits.
+//!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
 //!
@@ -44,6 +48,7 @@ use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::workflow::WaitGateSummary;
 
+pub mod after;
 pub mod already_fixed;
 pub(crate) mod lane;
 pub mod parking;
@@ -58,15 +63,22 @@ mod runner_tests;
 #[cfg(test)]
 mod tests;
 
+pub use after::{
+    clear_fixing, mark_fixing, BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS,
+    FIXING_NOTE_MAX_CHARS,
+};
 pub use already_fixed::AlreadyFixed;
-pub use parking::{needs_person, needs_person_reason, park_kind, NeedsPerson, ParkKind};
+pub use parking::{
+    needs_person, needs_person_reason, park_kind, park_kind_at, NeedsPerson, ParkKind,
+};
 pub use readiness::{
     evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
 };
 pub use retry::{
-    retry_item, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption,
-    RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
+    retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser,
+    RetryAction, RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason,
+    RetryRequest,
 };
 pub use runner::RunnerStatus;
 pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};
@@ -140,7 +152,8 @@ impl QueueState {
     }
 
     /// The runner still has something to do for the item. `queue.empty` fires, and
-    /// `queue wait` returns, when no item is in such a state.
+    /// `queue wait` returns, when no item is in such a state and none is being fixed
+    /// ([`item_left_to_run`]).
     pub fn is_left_to_run(self) -> bool {
         self.is_active() || matches!(self, QueueState::Pending | QueueState::Ready)
     }
@@ -301,9 +314,23 @@ pub struct QueueItem {
     /// What the item's run found when its plan said the ticket is already fixed (#3891): set
     /// while it is parked as already fixed, and kept once it is `closed`.
     pub already_fixed: Option<AlreadyFixed>,
+    /// Set by `queue retry --after` (#3877): the item is `pending` and waits for another item
+    /// to merge, then the runner applies the retry.
+    pub after: Option<RetryAfter>,
+    /// Set by `queue fixing` (#3877): a person is fixing the failed item. It counts only until
+    /// `until`; see [`QueueItem::being_fixed_now`].
+    pub being_fixed: Option<BeingFixed>,
 }
 
 impl QueueItem {
+    /// The item's being-fixed mark, when it still counts: the item is failed and the mark
+    /// hasn't run out.
+    pub fn being_fixed_now(&self) -> Option<&BeingFixed> {
+        self.being_fixed
+            .as_ref()
+            .filter(|_| park_kind(self) == Some(ParkKind::BeingFixed))
+    }
+
     /// `<repo-slug>#<source-id>`, the form `resolve_item` accepts.
     pub fn label(&self) -> String {
         format!("{}#{}", self.repo_slug, self.ticket_source_id)
@@ -322,7 +349,8 @@ const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket
      t.source_id AS ticket_source_id, t.title AS ticket_title, t.url AS ticket_url, \
      q.base_branch, q.workflow, q.position, q.state, q.workflow_run_id, q.worktree_id, \
      q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off, \
-     q.parked_from, q.parked_on, q.resume_from_step, q.already_fixed \
+     q.parked_from, q.parked_on, q.resume_from_step, q.already_fixed, q.after_item_id, \
+     q.after_ticket_id, q.after_action, q.fixing_note, q.fixing_since, q.fixing_until \
      FROM queue_items q \
      JOIN repos r ON r.id = q.repo_id \
      JOIN tickets t ON t.id = q.ticket_id";
@@ -352,7 +380,25 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
         parked_on: row.get("parked_on")?,
         resume_from_step: row.get("resume_from_step")?,
         already_fixed: parse_already_fixed(row.get("id")?, row.get("already_fixed")?),
+        after: after::parse_after(
+            row.get("id")?,
+            row.get("after_item_id")?,
+            row.get("after_ticket_id")?,
+            row.get("after_action")?,
+        ),
+        being_fixed: after::parse_being_fixed(
+            row.get("fixing_note")?,
+            row.get("fixing_since")?,
+            row.get("fixing_until")?,
+        ),
     })
+}
+
+/// Whether the runner still has something to do for `item` at `now`: its state is left to run
+/// ([`QueueState::is_left_to_run`]), or it is being fixed (#3877). `queue.empty` and `queue
+/// wait`'s `nothing_to_run` wait for both, so a fix under way doesn't end them.
+pub fn item_left_to_run(item: &QueueItem, now: chrono::DateTime<Utc>) -> bool {
+    item.state.is_left_to_run() || park_kind_at(item, now) == Some(ParkKind::BeingFixed)
 }
 
 /// The `already_fixed` column; JSON that doesn't parse is logged and read as `None`.
@@ -380,7 +426,7 @@ pub fn get_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
 }
 
 /// [`get_item`], with `None` for an unknown id.
-fn find_item(conn: &Connection, item_id: &str) -> Result<Option<QueueItem>> {
+pub(crate) fn find_item(conn: &Connection, item_id: &str) -> Result<Option<QueueItem>> {
     Ok(conn
         .query_row(
             &format!("{ITEM_SELECT} WHERE q.id = :id"),
@@ -675,10 +721,24 @@ pub fn move_item(
     Ok(())
 }
 
-/// The assignments that clear everything a park records. Interpolated into the `UPDATE`s
-/// that leave `parked`, so a new park column is added in one place. ([`set_state`] clears the
-/// lane and root conditionally, so it spells them out.)
-const CLEAR_PARK_SQL: &str = "parked_reason = NULL, parked_from = NULL, parked_on = NULL";
+/// The one spelling of the being-fixed columns' reset, for `concat!` and for the constants.
+macro_rules! clear_fixing_sql {
+    () => {
+        "fixing_note = NULL, fixing_since = NULL, fixing_until = NULL"
+    };
+}
+
+/// The assignments that clear everything a park records, the being-fixed mark included (#3877).
+/// Interpolated into the `UPDATE`s that leave `parked`, so a new park column is added in one
+/// place. ([`set_state`] clears the lane and root conditionally, so it spells them out.) The
+/// wait of a `retry --after` isn't part of a park: only its release and a new park clear it.
+const CLEAR_PARK_SQL: &str = concat!(
+    "parked_reason = NULL, parked_from = NULL, parked_on = NULL, ",
+    clear_fixing_sql!()
+);
+
+/// The assignments that end a being-fixed mark; part of [`CLEAR_PARK_SQL`].
+const CLEAR_FIXING_SQL: &str = clear_fixing_sql!();
 
 /// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
 /// also clears the park lane and root, so a stale lane never outlives the park. Parking goes
@@ -709,7 +769,8 @@ pub fn set_state(
 /// Park an item in one statement: its reason, the lane that parked it, the root a dependency
 /// park waits on, whether it waits for a sign-off (any other park clears a sign-off left
 /// from an earlier approval) and what its run found when it found the ticket already fixed
-/// (any other park clears it).
+/// (any other park clears it). A park is a new failure, so it also ends a `retry --after` wait
+/// and a being-fixed mark (#3877).
 pub(crate) fn park_item(
     conn: &Connection,
     item_id: &str,
@@ -720,8 +781,14 @@ pub(crate) fn park_item(
     already_fixed: Option<&AlreadyFixed>,
 ) -> Result<()> {
     let n = conn.execute(
-        "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
-         parked_on = :on, sign_off = :so, already_fixed = :af, updated_at = :now WHERE id = :id",
+        concat!(
+            "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
+         parked_on = :on, sign_off = :so, already_fixed = :af, after_item_id = NULL, \
+         after_ticket_id = NULL, after_action = NULL, ",
+            clear_fixing_sql!(),
+            ", \
+         updated_at = :now WHERE id = :id"
+        ),
         named_params! {
             ":r": reason, ":f": from, ":on": parked_on, ":so": sign_off,
             ":af": already_fixed.map(AlreadyFixed::to_json),
@@ -867,6 +934,9 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
         let why = match park_kind(&item) {
             Some(ParkKind::Failed) => format!("it failed for another reason ({reason})"),
             Some(ParkKind::Waiting) => format!("it is held back by another item ({reason})"),
+            Some(ParkKind::BeingFixed) => format!(
+                "it failed ({reason}) and is marked as being fixed; retry it once it is fixed"
+            ),
             Some(ParkKind::AlreadyFixed) => format!(
                 "its run found it already fixed; run `conductor queue retry {} --close-as-fixed` \
                  to close it",
@@ -1183,14 +1253,16 @@ pub struct QueueStatusItem {
     /// `parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is
     /// `needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it
     /// already fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or
-    /// already fixed. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for
+    /// already fixed; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
+    /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for
     /// a free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready.
     pub state: QueueState,
     /// Whether the item needs a person now: its run or merge waits at a gate a person has to
     /// answer, it failed, it needs a sign-off, or its run found it already fixed and a person
     /// confirms that. False for everything else, including a gate that
     /// was answered (the item then waits for a slot or a merge), a gate conductor decides itself
-    /// (`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't
+    /// (`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for
+    /// another to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't
     /// change when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.
     pub needs_person: bool,
     pub base_branch: String,
@@ -1224,6 +1296,29 @@ pub struct QueueStatusItem {
     pub waiting_for_merge: Option<QueueStatusMerge>,
     /// The answered gate of a `gated` item whose run waits for a free slot.
     pub waiting_for_slot: Option<QueueStatusSlot>,
+    /// The item a `pending` item waits for after `conductor queue retry --after`, and the retry
+    /// the runner applies once it merges.
+    pub waiting_after: Option<QueueStatusAfter>,
+    /// The mark of a failed item that a person is fixing (`conductor queue fixing`). Set only
+    /// while it counts: once `until` passes the item is failed again.
+    pub being_fixed: Option<BeingFixed>,
+}
+
+/// The item a `retry --after` waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct QueueStatusAfter {
+    /// The queue item waited for.
+    pub item_id: String,
+    pub repo: String,
+    pub ticket: String,
+    /// Its state; `null` once it left the queue (the waiting item is then failed again at the
+    /// runner's next poll).
+    pub state: Option<QueueState>,
+    /// The retry applied once it merges: `start_over`, `resume` or `merge_again`.
+    pub action: RetryAction,
+    /// The step `resume` resumes from.
+    pub from_step: Option<String>,
 }
 
 /// A ticket an item waits on.
@@ -1301,7 +1396,9 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_for_merge,
             waiting_for_slot,
             retry,
+            waiting_after,
         } = e;
+        let being_fixed = e.item.being_fixed_now().cloned();
         let QueueItem {
             id,
             repo_id: _,
@@ -1326,6 +1423,9 @@ impl From<&StatusEntry> for QueueStatusItem {
             parked_on,
             resume_from_step,
             already_fixed,
+            // Shown as `waiting_after`, which names the item, and `being_fixed`, while it counts.
+            after: _,
+            being_fixed: _,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -1356,6 +1456,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_gate: waiting_gate.as_ref().map(QueueStatusGate::from),
             waiting_for_merge: waiting_for_merge.as_ref().map(QueueStatusMerge::from),
             waiting_for_slot: waiting_for_slot.as_ref().map(QueueStatusSlot::from),
+            waiting_after: waiting_after.clone(),
+            being_fixed,
         }
     }
 }

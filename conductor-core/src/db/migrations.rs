@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 100;
+pub const LATEST_SCHEMA_VERSION: u32 = 101;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1596,6 +1596,27 @@ pub fn run(conn: &Connection) -> Result<()> {
             }
         }
         bump_version(conn, 100)?;
+    }
+
+    // 101: queue_items.after_* record a retry that waits for another item to merge, and
+    // queue_items.fixing_* a failed item marked as being fixed (#3877). Each column is added
+    // only when it is missing, so a half-applied run finishes.
+    if version < 101 {
+        if table_exists(conn, "queue_items")? {
+            for statement in include_str!("migrations/101_queue_retry_after.sql")
+                .lines()
+                .filter(|l| l.starts_with("ALTER TABLE"))
+            {
+                let column = statement
+                    .split_whitespace()
+                    .nth(5)
+                    .expect("101 adds columns as `ALTER TABLE t ADD COLUMN c TYPE`");
+                if !column_exists(conn, "queue_items", column)? {
+                    conn.execute_batch(statement)?;
+                }
+            }
+        }
+        bump_version(conn, 101)?;
     }
 
     Ok(())
@@ -4311,5 +4332,55 @@ mod tests {
         .unwrap();
         run(&conn).expect("100 must tolerate the widened CHECK and the existing column");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
+    }
+
+    #[test]
+    fn test_migration_101_adds_the_retry_after_and_fixing_columns_idempotently() {
+        const COLUMNS: [&str; 6] = [
+            "after_item_id",
+            "after_ticket_id",
+            "after_action",
+            "fixing_note",
+            "fixing_since",
+            "fixing_until",
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        const { assert!(LATEST_SCHEMA_VERSION >= 101) };
+        for column in COLUMNS {
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        // A run that stopped half way adds only what is missing.
+        conn.execute_batch(
+            "ALTER TABLE queue_items DROP COLUMN fixing_until;
+             ALTER TABLE queue_items DROP COLUMN after_action;
+             UPDATE _conductor_meta SET value = '100' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        run(&conn).expect("101 must add the missing columns");
+        for column in COLUMNS {
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        // A second run is a no-op.
+        let sql_before = table_sql(&conn, "queue_items");
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '100' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("101 must tolerate the existing columns");
+        assert_eq!(table_sql(&conn, "queue_items"), sql_before);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
     }
 }
