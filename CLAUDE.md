@@ -123,7 +123,7 @@ Read [docs/releasing.md](docs/releasing.md) before doing any of steps 3 to 6.
 1. **Per-issue PRs** target the release branch and are squash-merged, one issue per PR, with a written commit message. The `verify-and-merge` workflow does this for a reviewed PR.
 2. **After each merge,** merge the release branch into the next open PR, build and test it, and let CI run again. Parallel PRs can break each other without a textual conflict.
 3. **Smoke** `ticket-to-pr`, `iterate-pr` and `review-pr`, and the downstream repos (`scripts/release/smoke-downstream.sh`), with the binary built from the release branch. Try a migration against a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.
-4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. If a change must land after it, merge the change and run `bump.sh --remake X.Y.Z`.
+4. **Release commit:** `scripts/release/bump.sh X.Y.Z` makes `release: X.Y.Z`, the last commit on the branch. If a change must land after it, drop the release commit, merge the change and run `bump.sh` again (it prints the steps), then force-push the branch before the release PR merges. Raise `min_conductor` first when `pipeline/base.toml` says so.
 5. **Release PR:** `release/X.Y.Z` → `main`, **rebase-merged**. Its description becomes the release notes. The Release workflow then tags `vX.Y.Z`.
 6. **Finish:** run `scripts/release/finish.sh X.Y.Z` from the main checkout, then do the manual steps it prints.
 7. **On another machine or checkout,** run `./install-cli.sh` after pulling, then reconnect the MCP server (`/mcp`). `./restart.sh` only rebuilds the TUI.

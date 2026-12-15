@@ -128,6 +128,8 @@ case "$1 $2" in
       *) exit 0 ;;
     esac ;;
   api*) echo '[{"title":"0.9.9","state":"closed","number":1,"open_issues":0}]'; exit 0 ;;
+  "run list") printf '[{"databaseId":7,"headSha":"%s","createdAt":"2026-01-01T00:00:00Z"}]\n' "${RUN_SHA:-none}"; exit 0 ;;
+  "run watch") exit 0 ;;
 esac
 exit 1
 STUBEOF
@@ -208,6 +210,61 @@ install-web
 conductor pipeline fetch 0.9.9" "$(cat "$CALLS")" "calls"
 assert_eq "conductor dev processes --json" "$(cat "$CALLS.probe")" "probe calls"
 assert_stdout_contains "no running conductor-web predates the install"
+
+# new_tagged_clone TAG_AT — like new_release_clone, but with commits after `release: 0.9.9`
+# and the tag placed by TAG_AT: "late" (a later commit on main, as when the Release
+# workflow was started by hand after a late change), "past" (after a second `release:`
+# commit) or "side" (a commit that isn't on main). Sets RELEASE_SHA.
+new_tagged_clone() {
+  new_clone
+  printf '#!/bin/sh\necho install-cli >> "$CALLS"\n' > install-cli.sh
+  printf '#!/bin/sh\necho install-web >> "$CALLS"\nexit "${INSTALL_WEB_RC:-0}"\n' > install-web.sh
+  chmod +x install-cli.sh install-web.sh
+  git add -A
+  git commit -q -m "install stub"
+  commit_file "$clone" release.txt x "release: 0.9.9"
+  RELEASE_SHA=$(git rev-parse HEAD)
+  commit_file "$clone" late.txt x "late change"
+  case $1 in
+    late) git tag -a v0.9.9 -m v0.9.9 ;;
+    past)
+      commit_file "$clone" release.txt y "release: 0.9.10"
+      git tag -a v0.9.9 -m v0.9.9 ;;
+    side)
+      git checkout -q -b side
+      commit_file "$clone" side.txt x "side"
+      git tag -a v0.9.9 -m v0.9.9
+      git checkout -q main ;;
+  esac
+  git push -q origin main v0.9.9 >/dev/null 2>&1 || die "git push failed"
+}
+
+case_begin "tag on a later commit after the release commit: accepted, says how far, exit 0"
+new_tagged_clone late
+CALLS=$(scratch_dir)/calls
+export CALLS
+GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 0
+assert_stdout_contains "already released"
+assert_stdout_contains "1 commit(s) after the release commit ${RELEASE_SHA:0:8}"
+assert_stdout_contains "pipeline base assets present"
+
+case_begin "tag past another release commit: refused, exit 1"
+new_tagged_clone past
+CALLS=$(scratch_dir)/calls
+export CALLS
+RUN_SHA=$RELEASE_SHA GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "neither the release commit $RELEASE_SHA nor a later commit on main"
+if [ -e "$CALLS" ]; then fail "ran past step 1: $(cat "$CALLS")"; fi
+
+case_begin "tag on a commit that isn't on main: refused, exit 1"
+new_tagged_clone side
+CALLS=$(scratch_dir)/calls
+export CALLS
+RUN_SHA=$RELEASE_SHA GH_ASSETS="$ASSETS" run_release_finish 0.9.9
+assert_exit 1
+assert_stderr_contains "neither the release commit $RELEASE_SHA nor a later commit on main"
 
 case_begin "a failed fetch is listed as left over, exit 1"
 new_release_clone

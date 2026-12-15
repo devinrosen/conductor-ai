@@ -51,7 +51,17 @@ It bumps the version in three places and refreshes the lockfile:
 It then commits only those four files as `release: X.Y.Z`, checks the commit's subject and files, and prints `git push origin HEAD:release/X.Y.Z` without running it. It refuses to start when anything is staged, or when one of the files it edits has uncommitted changes. When a check fails, the edits stay in place for inspection and it prints the undo command.
 
 - `--no-commit` stops before the commit and prints the commit command.
-- `--remake X.Y.Z` is for a change that must land after the release commit. Merge the change, then run it: with every version file already at X.Y.Z and an earlier `release: X.Y.Z` in the history, it adds an empty `release: X.Y.Z` commit on top. The release commit is then the last again, with no revert and no force push. `finish.sh` and the Release workflow use the newest one. If the release PR's rebase-merge drops the empty commit, run the Release workflow by hand with `workflow_dispatch`.
+- **A change that must land after the release commit:** drop the release commit, keeping the change, and run `bump.sh` again. Then force-push the release branch, before its PR merges. A repo admin can, because the `release/**` ruleset lets admins bypass it. Running `bump.sh X.Y.Z` at the version the files already have prints the commands:
+
+  ```bash
+  git rebase --onto <release commit>~1 <release commit>
+  scripts/release/bump.sh X.Y.Z
+  git push --force-with-lease origin HEAD:release/X.Y.Z
+  ```
+
+  There is no empty re-stamp commit (`--remake` was removed in #3885). GitHub's rebase-merge drops empty commits, so `main` would end with the change and the Release workflow would skip.
+- **`min_conductor`:** when the base's scripts start calling a `conductor` subcommand that only this release has, `pipeline/base.toml` carries a comment line `Raise it to "X.Y.Z" with the X.Y.Z release`. `bump.sh X.Y.Z` refuses until `min_conductor` is X.Y.Z, so set it and reword the comment before the bump.
+- **If the release commit isn't `main`'s head after the merge anyway,** the Release workflow skips. Run it by hand on `main`'s head: `gh workflow run release.yml -f version=X.Y.Z -f commit=<sha>`. `finish.sh` accepts a tag on a commit after the release commit, as long as no other `release:` commit lies between them.
 
 When you need a worktree for the release commit, name it `chore-bump-XYZ`: a worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with it.
 
@@ -75,7 +85,7 @@ scripts/release/finish.sh X.Y.Z
 
 It pulls main first and re-runs itself when the pull changed `finish.sh`, so the release's own script changes take effect. (When the previous release's script lacks this, run `git pull --ff-only origin main` first.) Then it:
 
-1. waits for the Release workflow, verifies the `vX.Y.Z` tag and the GitHub release, and checks the release has the pipeline base assets;
+1. waits for the Release workflow, verifies the `vX.Y.Z` tag (on the release commit, or on a later commit before the next `release:` commit) and the GitHub release, and checks the release has the pipeline base assets;
 2. closes the `X.Y.Z` milestone, unless it still has open issues;
 3. fast-forwards each later unreleased `release/*` branch that has no commits of its own, and says which ones need main merged in instead;
 4. runs `./install-cli.sh`, then `./install-web.sh` (installs `conductor-web`);
