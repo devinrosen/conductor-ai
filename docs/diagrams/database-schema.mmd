@@ -125,6 +125,7 @@ erDiagram
         text parked_from
         text parked_on FK
         text resume_from_step
+        text already_fixed
     }
 
     queue_runner {
@@ -296,9 +297,6 @@ erDiagram
         text resume_after
         int resume_waiter_pid
         int usage_limit_resumes
-        text pipeline_base_version
-        text pipeline_base_sha256
-        text pipeline_overrides
     }
 
     worktrees {
