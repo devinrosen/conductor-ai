@@ -464,7 +464,20 @@ pr_checks = false   # true (the default): wait for checks to register
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,
-REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed. A repo whose reviews are
+REQUEST_CHANGES or COMMENT, with earlier conductor reviews dismissed.
+
+The review is recorded against the commit the reviewers read, not the PR head at submit time
+(#3860). `review-scope.sh` captures it as `review_head` before any reviewer runs, and
+`review-pr` passes it to `submit-review` as `REVIEW_HEAD`. A formal review is posted through the
+reviews API with `commit_id` set to that commit; the `<!-- conductor-review-commit: SHA -->`
+marker and the step's `reviewed_sha` carry it too. When the PR head moved while the reviewers
+ran, or can't be read when the review is posted, the review is **stale**: it is still posted,
+anchored to the reviewed commit, with a "Stale review" section, never as an approval, and the
+step's output has `stale: true`. The readers that compare a review's commit with HEAD
+(`review-scope.sh`, `check-pr-ready.sh`) then don't count it for the newer commits, and the next
+round reviews them. A local HEAD that was never pushed fails the step, since GitHub rejects a
+`commit_id` that isn't on the PR. An overriding `review-pr.wf` or `review-scope.sh` that doesn't
+pass `review_head` keeps the old behaviour, the PR head read at submit time, with a warning. A repo whose reviews are
 posted under the PR author's own identity, where GitHub refuses an approval or a change request
 on your own PR, can post it as a marked PR issue comment instead (#3626):
 
@@ -654,7 +667,7 @@ the findings. The hook gets these env vars:
 |---|---|
 | `PR_NUMBER`, `BASE_BRANCH` | the PR and its base branch |
 | `SCOPE`, `SINCE` | the scope this round ran with (`full` / `incremental`) |
-| `REVIEWED_SHA` | the PR head the review covers |
+| `REVIEWED_SHA` | the commit the review covers: the one the reviewers read (#3860) |
 | `OVERALL_APPROVED` | `true` or `false` |
 | `DELIVERY` | `review` or `comment` |
 | `REVIEW_DATA_FILE` | a file holding the final aggregate JSON (blocking, answered, decided and off-diff findings) |
@@ -868,7 +881,9 @@ the shared reviewer prompt receive `full` or `incremental`, never `auto` (#3627)
 `scope` and `since` (as well as `review_scope`/`review_since`/`reuse_review_id`, which
 `iterate-pr` and `quick-fix-pr` read when they call it without `SCOPE`). An override without it
 leaves `scope` as `auto`, which the scripts treat as a full review but the reviewers' prompt shows
-as `auto`.
+as `auto`. With `SCOPE` set it should also emit `review_head`, the local HEAD the reviewers diff,
+which `submit-review` records as the reviewed commit; without it, `submit-review` falls back to the
+PR head at submit time and warns ([Review delivery](#review-delivery), #3860).
 
 **Making the verdict depend on `hook-before-review`.** No engine change is needed: a child's step
 contexts reach `review-pr`'s `prior_contexts`, so a step the hook names `review-<name>` (a script
