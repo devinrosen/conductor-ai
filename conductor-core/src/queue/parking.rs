@@ -74,7 +74,8 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
 /// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
 /// conductor decides itself or an answered gate), it failed, or it needs a sign-off. An item that
 /// only waits (for a slot after an answer, for a merge, behind another item) doesn't. `queue
-/// status`, `queue wait` and the runner's notifications all ask this.
+/// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
+/// they cover only failed and sign-off items, which always need a person.
 pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
     needs_person_reason(item, waiting_gate).is_some()
 }

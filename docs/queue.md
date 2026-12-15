@@ -40,8 +40,10 @@ notification is `queue.item_parked` (#3848).
     has to answer (`waiting_gate` is set), when it failed, and when it needs a sign-off. It is
     false for everything else: a gate that was answered (the item waits for a slot or a merge),
     a gate conductor decides itself (`pr_checks`, `quality_gate`), and an item that only waits
-    behind another one. One function in conductor-core decides it, and `queue wait`, the
-    runner's notifications and the colors below use the same one. `state` doesn't change when a
+    behind another one. One function in conductor-core decides it, and `queue wait` and the
+    colors below use the same one. The runner's `queue.item_parked` and `queue.empty`
+    notifications don't call it: they report only failed and sign-off items, which always need a
+    person, so they never report an answered gate. `state` doesn't change when a
     gate is answered, so a client that asks whether to bother a person should read
     `needs_person`, not `state`.
   - **Finished items** (`merged` and `cancelled`) are hidden, and the last line counts them, for
