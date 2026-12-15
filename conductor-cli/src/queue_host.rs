@@ -492,6 +492,37 @@ fn spawn_queue_runner(exe: &Path, db_path: Option<&Path>, log: &Path) -> anyhow:
     Ok(pid)
 }
 
+/// Launch `workflow` for `item`'s ticket as a background run: the one place the queue's run
+/// spec and the mapping of a launch error live.
+#[allow(clippy::too_many_arguments)]
+fn launch_run(
+    conn: &Connection,
+    workflow: &str,
+    worktree: Option<&Worktree>,
+    working_dir: &str,
+    repo: &Repo,
+    item: &QueueItem,
+    inputs: HashMap<String, String>,
+    admitted: &AdmissionDecision,
+) -> CoreResult<String> {
+    let spec = LaunchSpec::Run {
+        workflow_name: workflow.to_string(),
+        worktree_id: worktree.map(|w| w.id.clone()),
+        working_dir: working_dir.to_string(),
+        repo_path: repo.local_path.clone(),
+        ticket_id: Some(item.ticket_id.clone()),
+        repo_id: Some(repo.id.clone()),
+        inputs,
+        dry_run: false,
+        target_label: Some(repo.slug.clone()),
+        db_path: conductor_core::db::connection_db_path(conn),
+        usage_admission: Some(admitted.clone()),
+    };
+    crate::background::launch::launch(&spec)
+        .map(|launched| launched.run_id)
+        .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,35 +613,4 @@ mod tests {
         }
         assert_eq!(got, want);
     }
-}
-
-/// Launch `workflow` for `item`'s ticket as a background run: the one place the queue's run
-/// spec and the mapping of a launch error live.
-#[allow(clippy::too_many_arguments)]
-fn launch_run(
-    conn: &Connection,
-    workflow: &str,
-    worktree: Option<&Worktree>,
-    working_dir: &str,
-    repo: &Repo,
-    item: &QueueItem,
-    inputs: HashMap<String, String>,
-    admitted: &AdmissionDecision,
-) -> CoreResult<String> {
-    let spec = LaunchSpec::Run {
-        workflow_name: workflow.to_string(),
-        worktree_id: worktree.map(|w| w.id.clone()),
-        working_dir: working_dir.to_string(),
-        repo_path: repo.local_path.clone(),
-        ticket_id: Some(item.ticket_id.clone()),
-        repo_id: Some(repo.id.clone()),
-        inputs,
-        dry_run: false,
-        target_label: Some(repo.slug.clone()),
-        db_path: conductor_core::db::connection_db_path(conn),
-        usage_admission: Some(admitted.clone()),
-    };
-    crate::background::launch::launch(&spec)
-        .map(|launched| launched.run_id)
-        .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
 }
