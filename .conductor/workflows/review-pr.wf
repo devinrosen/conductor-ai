@@ -38,6 +38,8 @@ workflow review-pr {
   // Resolve the scope input (auto, full or incremental + since) to full or incremental.
   // The script exports `scope` and `since`, which overwrite the inputs, so every later
   // step, hook and the shared review-diff-scope prompt see the resolved value (#3627).
+  // It also exports `review_head`, the commit the reviewers read, which submit-review
+  // records as reviewed and compares with the PR head at submit time (#3860).
   // An unknown scope fails here. Never name this step review-*: aggregate-reviews.sh
   // counts every review-* step as a reviewer.
   script resolve-scope {
@@ -267,6 +269,7 @@ workflow review-pr {
       REVIEW_NOTICE_WITHHOLD = "{{pipeline_notice_withhold}}"
       PRIOR_CONTEXTS         = "{{prior_contexts}}"
       TRUSTED_REVIEW_BOTS    = "conductor-ai-reviewer[bot]"
+      REVIEW_HEAD            = "{{review_head}}"
     }
   }
 }

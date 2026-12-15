@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # review-scope.sh in review-pr mode (SCOPE set, #3627): explicit scopes pass through without gh,
 # auto chooses from the last conductor review without reusing it, and an unknown scope fails.
-# Without SCOPE it keeps the iterate-pr contract (no scope/since fields).
+# Without SCOPE it keeps the iterate-pr contract (no scope/since fields). review-pr mode also
+# emits review_head, the commit the reviewers read (#3860).
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -156,5 +157,26 @@ assert_exit 0
 assert_jq '.review_scope == "incremental"'
 assert_jq ".review_since == \"$base\""
 assert_jq 'has("scope") or has("since") | not'
+
+case_begin "review-pr mode emits review_head, the local HEAD the reviewers diff, from every branch (#3860)"
+for args in "SCOPE=full SINCE=" "SCOPE=incremental SINCE=BASE" "SCOPE=auto SINCE="; do
+  new_case
+  reviewed_on "$base"
+  # shellcheck disable=SC2086
+  run_scope ${args/BASE/$base}
+  assert_exit 0
+  assert_jq ".review_head == \"$head\""
+done
+
+case_begin "caller mode emits no review_head (#3860)"
+new_case
+reviewed_on "$base"
+run_scope
+assert_exit 0
+assert_jq 'has("review_head") | not'
+new_case
+run_scope SCOPE='{{scope}}' SINCE='{{since}}'
+assert_exit 0
+assert_jq 'has("review_head") | not'
 
 finish
