@@ -281,6 +281,15 @@ mod tests {
         fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
             Ok(false)
         }
+        fn merged_pr_of(
+            &self,
+            _: &Repo,
+            _: Option<i64>,
+            _: Option<&str>,
+            _: &str,
+        ) -> Result<Option<i64>> {
+            Ok(None)
+        }
     }
 
     fn args(v: Value) -> serde_json::Map<String, Value> {

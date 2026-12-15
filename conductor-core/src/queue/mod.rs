@@ -444,18 +444,42 @@ pub struct Skipped {
     pub reason: String,
 }
 
-/// The ticket's live (non-cancelled) queue item as `(base_branch, state)`. The one place
-/// that decides which item counts as the ticket's own.
-pub(crate) fn live_item_for_ticket(
-    conn: &Connection,
-    ticket_id: &str,
-) -> Result<Option<(String, QueueState)>> {
+/// The parts of a ticket's live queue item that readiness and `add` need.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveItem {
+    pub base_branch: String,
+    pub state: QueueState,
+    pub pr_number: Option<i64>,
+    pub worktree_id: Option<String>,
+}
+
+/// The ticket's live (non-cancelled) queue item. The one place that decides which item counts
+/// as the ticket's own.
+pub(crate) fn live_item_for_ticket(conn: &Connection, ticket_id: &str) -> Result<Option<LiveItem>> {
     Ok(conn
         .query_row(
-            "SELECT base_branch, state FROM queue_items \
+            "SELECT base_branch, state, pr_number, worktree_id FROM queue_items \
              WHERE ticket_id = :t AND state != 'cancelled'",
             named_params! { ":t": ticket_id },
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| {
+                Ok(LiveItem {
+                    base_branch: r.get(0)?,
+                    state: r.get(1)?,
+                    pr_number: r.get(2)?,
+                    worktree_id: r.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// The branch of worktree `worktree_id`, if the worktree still exists.
+pub(crate) fn worktree_branch(conn: &Connection, worktree_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT branch FROM worktrees WHERE id = :id",
+            named_params! { ":id": worktree_id },
+            |r| r.get(0),
         )
         .optional()?)
 }

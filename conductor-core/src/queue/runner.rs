@@ -79,8 +79,8 @@ use super::parking::{park_kind, reconcile_parked, ParkKind};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, item_left_to_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
-    set_resume_from_step, set_run, set_state, set_worktree, MergeLookup, ParkedFrom, QueueItem,
-    QueueState, SignOff,
+    set_resume_from_step, set_run, set_state, set_worktree, worktree_branch, MergeLookup,
+    ParkedFrom, QueueItem, QueueState, SignOff,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -541,6 +541,9 @@ fn set_last_error(conn: &Connection, pid: u32, error: Option<&str>) -> Result<()
 #[derive(Debug, Default)]
 pub struct RunnerState {
     last_readiness: Option<DateTime<Utc>>,
+    /// When the runner last asked whether a merge-parked item's PR merged outside the queue
+    /// ([`adopt_outside_merges`], #3880).
+    last_outside_merge: Option<DateTime<Utc>>,
     /// Whether the previous tick left something to run; `None` before the first tick, so a
     /// runner started on an idle queue says nothing.
     was_busy: Option<bool>,
@@ -698,7 +701,8 @@ pub struct TickReport {
     pub error: Option<String>,
 }
 
-/// One pass: heartbeat, watch the running, gated and merging items, retry the items whose
+/// One pass: heartbeat, watch the running, gated and merging items, mark `merged` an item
+/// parked at merge whose PR a person merged outside the queue (#3880), retry the items whose
 /// `retry --after` wait is over and end being-fixed marks that ran out (#3877), give free slots
 /// to the answered runs that wait for one, resume the runs whose engine died, start the next merge, then start ready items while fewer
 /// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
@@ -717,6 +721,9 @@ pub fn tick(
         report.lost = true;
         return Ok(report);
     };
+    // Each tick asks GitHub afresh, or a merge made outside the queue would never show (#3880).
+    // The lookups themselves are still spaced by `READINESS_EVERY`.
+    host.lookup().forget();
 
     // Watching comes first and runs even when a stop is pending: it only records what the
     // runs already did.
@@ -740,6 +747,13 @@ pub fn tick(
             Ok(false) => {}
             Err(e) => note_error(&mut report, format!("watching {}: {e}", item.label())),
         }
+    }
+
+    // Before the dependency parks are reconciled, so the dependents of an item merged outside
+    // the queue are released in this tick. Like watching, it only records what happened.
+    adopt_outside_merges(conn, config, host, pid, state, &mut report)?;
+    if report.lost {
+        return Ok(report);
     }
 
     // Dependents of a parked item wait, and are released when the item is retried, approved
@@ -804,6 +818,66 @@ pub fn tick(
     }
     set_last_error(conn, pid, report.error.as_deref())?;
     Ok(report)
+}
+
+/// Mark `merged` each item parked at merge (refused, or waiting for a sign-off) whose PR a
+/// person merged into its base outside the queue (#3880): its dependents are then released by
+/// [`reconcile_parked`] and count it done. A run park isn't asked about: its PR was never
+/// reviewed, so a merge of it isn't a queue success. Asks GitHub, so at most once every
+/// [`READINESS_EVERY`].
+fn adopt_outside_merges(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    pid: u32,
+    state: &mut RunnerState,
+    report: &mut TickReport,
+) -> Result<()> {
+    let now = host.now();
+    let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
+    if state.last_outside_merge.is_some_and(|t| now - t < every) {
+        return Ok(());
+    }
+    let candidates: Vec<QueueItem> = list_items(conn)?
+        .into_iter()
+        .filter(|i| i.state == QueueState::Parked && i.parked_from == Some(ParkedFrom::Merge))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    state.last_outside_merge = Some(now);
+    let repos = RepoManager::new(conn, config);
+    for item in &candidates {
+        if !beat(conn, host, pid, report)? {
+            return Ok(());
+        }
+        let label = item.label();
+        let adopted = (|| -> Result<Option<i64>> {
+            let own = readiness::own_pr_of(conn, item.pr_number, item.worktree_id.as_deref())?;
+            let repo = repos.get_by_id(&item.repo_id)?;
+            let Some(n) = readiness::merged_own_pr(host.lookup(), &repo, &own, &item.base_branch)?
+            else {
+                return Ok(None);
+            };
+            if item.pr_number.is_none() {
+                set_pr_number(conn, &item.id, n)?;
+            }
+            set_state(conn, &item.id, QueueState::Merged, None)?;
+            Ok(Some(n))
+        })();
+        match adopted {
+            Ok(Some(n)) => {
+                tracing::info!(
+                    "queue runner: {label}: PR #{n} merged into {} outside the queue",
+                    item.base_branch
+                );
+                report.moved.push(item.id.clone());
+            }
+            Ok(None) => {}
+            Err(e) => note_error(report, format!("checking whether {label}'s PR merged: {e}")),
+        }
+    }
+    Ok(())
 }
 
 /// Refresh the heartbeat in the middle of a tick. A tick can block on `gh` lookups and
@@ -1024,13 +1098,7 @@ fn record_pr_number(
         return Ok(());
     };
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
-    let branch: Option<String> = conn
-        .query_row(
-            "SELECT branch FROM worktrees WHERE id = :id",
-            named_params! { ":id": wt_id },
-            |r| r.get(0),
-        )
-        .optional()?;
+    let branch = worktree_branch(conn, wt_id)?;
     if let Some(pr) = branch.and_then(|b| host.pr_number(&repo, &b)) {
         set_pr_number(conn, &item.id, pr)?;
     }

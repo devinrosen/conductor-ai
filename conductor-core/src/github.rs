@@ -593,7 +593,7 @@ fn pr_closes_issue(pr: &serde_json::Value, issue_number: i64) -> bool {
     false
 }
 
-/// Parse `gh pr list --json number,body,closingIssuesReferences` output.
+/// Parse `gh pr list --json number,body,closingIssuesReferences,headRefName` output.
 fn parse_merged_prs(json: &str) -> Result<Vec<serde_json::Value>> {
     serde_json::from_str(json)
         .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh pr list output: {e}")))
@@ -606,12 +606,28 @@ pub fn pr_closing_issue(prs: &[serde_json::Value], issue_number: i64) -> Option<
         .and_then(|pr| pr["number"].as_i64())
 }
 
+/// The number of the first PR in `prs` that is PR `pr` or whose head branch is `branch`. With
+/// neither given, nothing matches.
+pub fn merged_pr_matching(
+    prs: &[serde_json::Value],
+    pr: Option<i64>,
+    branch: Option<&str>,
+) -> Option<i64> {
+    prs.iter()
+        .find(|p| {
+            pr.is_some_and(|n| p["number"].as_i64() == Some(n))
+                || branch.is_some_and(|b| p["headRefName"].as_str() == Some(b))
+        })
+        .and_then(|p| p["number"].as_i64())
+}
+
 /// How many merged PRs [`list_merged_prs`] asks for. A list this long may be cut off.
 pub const MERGED_PR_LIMIT: usize = 200;
 
-/// The most recent PRs merged into `base`, as `number`, `body` and `closingIssuesReferences`
-/// objects. One call answers "did a PR close issue N?" for every issue of the repo and base;
-/// match with [`pr_closing_issue`].
+/// The most recent PRs merged into `base`, as `number`, `body`, `closingIssuesReferences` and
+/// `headRefName` objects. One call answers "did a PR close issue N?" for every issue of the repo
+/// and base, and "did PR N, or a PR from branch B, merge?"; match with [`pr_closing_issue`] or
+/// [`merged_pr_matching`].
 pub fn list_merged_prs(owner: &str, repo: &str, base: &str) -> Result<Vec<serde_json::Value>> {
     let slug = repo_slug(owner, repo);
     let output = run_gh(&[
@@ -624,7 +640,7 @@ pub fn list_merged_prs(owner: &str, repo: &str, base: &str) -> Result<Vec<serde_
         "--base",
         base,
         "--json",
-        "number,body,closingIssuesReferences",
+        "number,body,closingIssuesReferences,headRefName",
         "--limit",
         &MERGED_PR_LIMIT.to_string(),
     ])?;
@@ -1762,6 +1778,25 @@ mod tests {
         assert_eq!(pr_closing_issue(&prs, 42), Some(6));
         assert_eq!(pr_closing_issue(&prs, 1), None);
         assert!(parse_merged_prs("nope").is_err());
+    }
+
+    #[test]
+    fn test_merged_pr_matching_by_number_or_branch() {
+        let json = r#"[{"number":5,"body":"","headRefName":"feat/mob-1-x"},
+                       {"number":6,"body":"","headRefName":"fix/mob-2-y"}]"#;
+        let prs = parse_merged_prs(json).unwrap();
+        assert_eq!(merged_pr_matching(&prs, Some(6), None), Some(6));
+        assert_eq!(
+            merged_pr_matching(&prs, None, Some("feat/mob-1-x")),
+            Some(5)
+        );
+        assert_eq!(
+            merged_pr_matching(&prs, Some(7), Some("fix/mob-2-y")),
+            Some(6),
+            "the branch matches when the number doesn't"
+        );
+        assert_eq!(merged_pr_matching(&prs, Some(7), Some("feat/other")), None);
+        assert_eq!(merged_pr_matching(&prs, None, None), None);
     }
 
     #[test]

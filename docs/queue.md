@@ -168,7 +168,7 @@ poll_secs = 10       # seconds between polls
    | The run | The item becomes |
    |---|---|
    | live, a human gate waiting | `gated` (frees its slot) |
-   | live, the gate answered, no slot yet | stays `gated` until step 4 gives it a slot |
+   | live, the gate answered, no slot yet | stays `gated` until step 5 gives it a slot |
    | live again after the gate | `running` |
    | completed, its last `review-pr` run approved | `approved`, with the PR number |
    | completed, a person approved `iterate-pr`'s review stop or pushback gate after its last review | `approved`, with the PR number ([accepted findings](workflow/verify-and-merge.md#accepted-findings), #3853, #3865) |
@@ -180,7 +180,13 @@ poll_secs = 10       # seconds between polls
 
    A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
    failure, see [Usage limits](#usage-limits).
-3. Re-derives which queued items depend on one that failed, needs a sign-off or is already
+3. Marks `merged` an item parked at merge (`verify-and-merge` refused it, or it needs a sign-off)
+   whose PR a person merged into its base outside the queue (#3880). The PR is the item's
+   `pr_number`, else the PR from its worktree branch, looked up in the base's merged PRs. The
+   item stops being a failure, so step 4 releases its dependents in the same poll. A failed run
+   isn't asked about: its PR was never reviewed. This asks GitHub, so it runs at most once a
+   minute, and runs even when a stop is pending, since it only records what already happened.
+4. Re-derives which queued items depend on one that failed, needs a sign-off or is already
    fixed, and makes them
    wait behind it (see [Failures and retry](#failures-and-retry)). It reads only the database, so it also covers a
    retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
@@ -188,12 +194,12 @@ poll_secs = 10       # seconds between polls
    over, or fails it again when the item it waited for can't merge, and ends the being-fixed
    marks that ran out, with a notification each (see
    [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
-4. Gives free slots to the answered runs that wait for one, first answered first (see
+5. Gives free slots to the answered runs that wait for one, first answered first (see
    [Gates and slots](#gates-and-slots)).
-5. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
-6. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
+6. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
+7. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
    unblocks its dependents.
-7. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
+8. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
    usage admission check (#3491), a worktree cut from the freshly fetched `origin/<base>`, then the item's
    workflow through `workflow launch-detached`. An item is skipped while another one with the
    same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A refusal leaves the item `ready` and holds
@@ -206,7 +212,7 @@ poll_secs = 10       # seconds between polls
    launch error) leaves it `ready` and fails it after 5 consecutive failures. Either way the
    runner moves on to the next ready item. The count is kept in memory and restarts with the
    runner.
-8. When the queue goes from something to run to nothing, fires `queue.empty`.
+9. When the queue goes from something to run to nothing, fires `queue.empty`.
 
 The item is marked `running` with its worktree before the run is launched. After a crash the
 new runner matches an item that has no recorded run to the run started in its worktree, so
@@ -353,6 +359,15 @@ A merge keeps the lane at its gate, as before, when its `verify-and-merge` has n
 (template older than 1.9.0, also a run that started before the upgrade): it would merge on a base it
 never saw. So does one at a gate that conductor decides itself, such as `pr_approval`.
 
+**When a blocker counts as done.** A dependent becomes `ready` when each ticket that blocks it
+is done: its queue item is `merged` (or `closed` as already fixed), a PR that closes it merged
+into the base (GitHub), its own PR merged into the base (any tracker, #3880), or it is closed
+(as completed, for GitHub). Its own PR is its queue item's `pr_number`, else the PR from its
+item's worktree branch, else from the newest worktree conductor made for the ticket. So a Jira
+blocker whose PR a person merged outside the queue counts as done without anyone closing it in
+conductor. A blocker repo with no GitHub remote is never looked up this way. Each runner poll
+asks GitHub afresh (at most once a minute), so such a merge shows up within a minute or so.
+
 **Dependents start from the updated base.** `merged` is what the readiness rule waits for, and
 the runner creates an item's worktree by fetching `origin` and cutting it from `origin/<base>`,
 so a dependent that starts after a merge through `verify-and-merge` starts from a base that
@@ -431,7 +446,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 | Lane | When |
 |---|---|
 | `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
-| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts) |
+| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880) |
 | `dependency` | an item it waits on failed, needs a sign-off or is already fixed (`waiting on <repo>#<n>`) |
 
 **Dependents.** Every queued item downstream of such an item (a `blocks` edge, transitively,
