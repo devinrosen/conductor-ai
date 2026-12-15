@@ -415,7 +415,8 @@ fn a_hook_called_without_inputs_runs_on_its_defaults() {
 }
 
 /// hook-at-start (#3879): a hook called with `optional = true  on_fail = continue` whose
-/// workflow fails is recorded skipped, and the run goes on and succeeds.
+/// workflow fails is recorded failed (`optional` only skips a missing workflow), and the run
+/// goes on and succeeds.
 #[test]
 fn a_failing_hook_with_on_fail_continue_is_skipped_and_the_run_succeeds() {
     let version = "7.1.11";
@@ -442,7 +443,7 @@ fn a_failing_hook_with_on_fail_continue_is_skipped_and_the_run_succeeds() {
     let steps = steps_of(&e, "parent");
     assert_eq!(
         status_of(&steps, "workflow:hook-at-start"),
-        Some(WorkflowStepStatus::Skipped),
+        Some(WorkflowStepStatus::Failed),
         "{steps:?}"
     );
     assert_eq!(
