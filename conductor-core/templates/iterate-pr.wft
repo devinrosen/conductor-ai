@@ -1,7 +1,7 @@
 ---
 name: iterate-pr
 description: Sync with main, resolve conflicts, lint, then iterate review until all blocking findings are addressed
-version: "1.0.0"
+version: "1.1.0"
 target_types:
   - worktree
 hints:
@@ -23,6 +23,19 @@ workflow iterate-pr {
 
   inputs {
     plan_decisions default = ""
+    // "true" skips hook-at-start: ticket-to-pr (which ran it before its plan) and
+    // verify-and-merge (a merge, not a restart) set it. A hand run leaves it "false".
+    skip_start_hook boolean
+  }
+
+  // Extension point (#3879): a repo's hook-at-start workflow runs once, before the review loop,
+  // on a hand-run iterate-pr (a ticket back from QA). Skipped when absent; a failing hook is
+  // skipped and the run goes on.
+  unless skip_start_hook {
+    call workflow hook-at-start {
+      optional = true
+      on_fail  = continue
+    }
   }
 
   do {

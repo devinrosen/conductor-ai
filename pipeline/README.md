@@ -712,6 +712,7 @@ validate` lists an unfilled hook as info.
 | `hook-after-pr` | end of `ticket-to-pr`, after `iterate-pr` (and the merge, with `auto_merge`) | the [caller values](#caller-values) |
 | `hook-after-pr-opened` | `ticket-to-pr` and `quick-fix-pr`, right after `push-and-pr` opens the PR and before the first review | the [caller values](#caller-values), including `pr_number`, `pr_url` and `pr_created` |
 | `hook-after-iterate` | end of `iterate-pr`, after the review loop settles; end of `quick-fix-pr`'s review handling | the [caller values](#caller-values) |
+| `hook-at-start` | `ticket-to-pr`, once, after `qualify-ticket` and before `plan`; the start of a hand-run `iterate-pr`, before the review loop (not in an `iterate-pr` that `ticket-to-pr` or `verify-and-merge` calls). Called with `on_fail = continue` | the [caller values](#caller-values), plus `ticket_id`, `ticket_source_type`, `ticket_source_id`, `base_branch`, `caller` (`ticket-to-pr` or `iterate-pr`) and the run's inputs (`qualify` and `auto_merge`; `force_review`, `plan_decisions` and `max_review_rounds`) |
 | `hook-before-review` | `review-pr`, after the setup and detect steps and just before the base reviewers | `base_branch`, `scope`, `since` |
 | `hook-reviewers` | `review-pr`, after the base reviewers and before `fetch-pr-replies`; skipped in a disputed-only re-review that selects none of its reviewers | `base_branch`, `scope`, `since`, `previous_round`, `user_decisions`, `only_reviewers` |
 
@@ -738,6 +739,26 @@ the second `iterate-pr` in `ticket-to-pr`'s `auto_merge` path, so it can run twi
 `ticket-to-pr` run: make a hook that must run once idempotent. Anything it commits it must push
 itself, and that commit is not reviewed. In `quick-fix-pr` it is not reached when the run fails or
 a gate is rejected.
+
+**`hook-at-start`** (#3879) is for telling a tracker the work has started: moving the ticket to
+In Progress, or assigning it. It runs once per run, before `ticket-to-pr`'s plan (after
+`qualify-ticket`, so a ticket `qualify` refuses isn't moved), and at the start of a hand-run
+`iterate-pr`, for example a ticket back from QA. An `iterate-pr` that `ticket-to-pr` or
+`verify-and-merge` calls passes `skip_start_hook = "true"` and doesn't run it, so `ticket-to-pr`
+never runs it twice and a merge never sends a ticket back to In Progress. A repo with its own
+`verify-and-merge.wf`, or its own workflow that calls `iterate-pr`, should pass
+`skip_start_hook = "true"` there too where the call isn't a restart.
+
+- Values a run doesn't have (no linked ticket, no PR yet) arrive as `""`, never as a literal
+  placeholder. `ticket_source_type` and `ticket_source_id` name the ticket in its tracker
+  (`github` and the issue number, for example); `base_branch` is the PR's base.
+- The call is `on_fail = continue`: a failing hook is recorded `skipped` and the run goes on, so
+  tracker hygiene never blocks the work. To block the run instead, end the hook with a script
+  that writes `FLOW_STOP: <reason>` as its last stderr line and exits non-zero: the run stops,
+  and the milestone queue parks the item with the reason.
+- A completed hook isn't run again on resume. A failed, skipped one is tried again when the run
+  is resumed, so make the hook idempotent.
+- It also runs on a run whose plan then finds the ticket already fixed.
 
 **Reviewers.** `aggregate-reviews.sh` finds reviewers by name: every step named `review-*`
 except `review-reply-check` and `review-aggregator`, plus `validate-workflows`. A reviewer a
@@ -898,13 +919,13 @@ markers are visible to `if <step>.<marker>`. `conductor workflow validate` check
 Hooks need a base that contains them (0.24.0 or later) and a conductor that implements
 runkon's existence checks (0.24.0 or later). An older binary can't run any optional call, even
 an unfilled one. The caller values need base 0.26.1 or later; on an older base a hook that
-declares them sees its defaults.
+declares them sees its defaults. `hook-at-start` needs base 0.32.0 or later.
 
 ### Caller values
 
 A hook is a child workflow: it starts with no prior contexts, so it can't see the caller's
 steps (#3620). Before each non-review hook call (`hook-before-push`, `hook-before-push-review`,
-`hook-after-pr-opened`, `hook-after-iterate`, `hook-after-pr`), a script step named
+`hook-after-pr-opened`, `hook-after-iterate`, `hook-after-pr`, `hook-at-start`), a script step named
 `hook-context` (`hook-context.sh`) reads the calling workflow's `prior_contexts`, the PR and
 HEAD, and the call passes the same fixed set of values as inputs:
 
@@ -927,6 +948,12 @@ HEAD, and the call passes the same fixed set of values as inputs:
   hand run of the hook works, and ignores the rest (undeclared inputs are accepted).
 - A hook reads them like any input: `{{verify_result}}` in a script's `env`, or in an agent's
   prompt.
+- Before `hook-at-start` the step is named `hook-context-start`, not `hook-context`. It runs the
+  same script and exports the same values, but a new first `hook-context` at the top of
+  `ticket-to-pr` would shift resume's occurrence matching of the existing ones in a run resumed
+  across the upgrade, and `iterate-pr`'s final `hook-context`, which a caller reads for the review
+  values, must stay the one before `hook-after-iterate`. `hook-at-start` also receives the ticket
+  values and the run's inputs ([Hooks](#hooks)).
 - The values come from the **calling workflow's** contexts. An `iterate-pr` run in which no cycle
   ran `address-reviews` has no verify, so `verify_result` is empty in its `hook-after-iterate`:
   `ticket-to-pr`'s verify is in the parent run. Only a child's own steps reach its parent, one

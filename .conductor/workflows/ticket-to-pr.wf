@@ -21,6 +21,46 @@ workflow ticket-to-pr {
     }
   }
 
+  // Extension point (#3879): a repo's hook-at-start workflow runs once, after qualify and
+  // before the plan (move the ticket to In Progress, assign it). Skipped when no layer has one.
+  // on_fail = continue: a failing hook is recorded skipped and the run goes on. A hook that
+  // must block ends with a script that writes FLOW_STOP: <reason>, which stops the run. A
+  // completed hook isn't re-run on resume. The context step is named hook-context-start, not
+  // hook-context, so it doesn't shift resume's occurrence matching of the hook-context steps
+  // below. Ticket values a run doesn't have arrive as "" (pipeline/README.md, Hooks).
+  script hook-context-start {
+    run = ".conductor/scripts/hook-context.sh"
+    env = {
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+      PR_NUMBER      = "{{pr_number}}"
+      PR_URL         = "{{pr_url}}"
+    }
+  }
+  call workflow hook-at-start {
+    optional = true
+    on_fail  = continue
+    inputs {
+      pr_number          = "{{hook_pr_number}}"
+      pr_url             = "{{hook_pr_url}}"
+      head_sha           = "{{hook_head_sha}}"
+      verify_result      = "{{hook_verify_result}}"
+      verify_failures    = "{{hook_verify_failures}}"
+      verify_runs        = "{{hook_verify_runs}}"
+      review_verdict     = "{{hook_review_verdict}}"
+      review_rounds      = "{{hook_review_rounds}}"
+      review_blocking    = "{{hook_review_blocking}}"
+      review_summary     = "{{hook_review_summary}}"
+      pr_created         = "{{hook_pr_created}}"
+      ticket_id          = "{{#if ticket_id}}{{ticket_id}}{{/if}}"
+      ticket_source_type = "{{#if ticket_source_type}}{{ticket_source_type}}{{/if}}"
+      ticket_source_id   = "{{#if ticket_source_id}}{{ticket_source_id}}{{/if}}"
+      base_branch        = "{{#if feature_base_branch}}{{feature_base_branch}}{{/if}}"
+      caller             = "ticket-to-pr"
+      qualify            = "{{qualify}}"
+      auto_merge         = "{{auto_merge}}"
+    }
+  }
+
   call plan {
     output = "task-plan"
     with = ["developer-context"]
@@ -198,7 +238,9 @@ workflow ticket-to-pr {
 
       call workflow iterate-pr {
         inputs {
-          plan_decisions = "{{plan_decisions}}"
+          plan_decisions  = "{{plan_decisions}}"
+          // hook-at-start already ran before the plan.
+          skip_start_hook = "true"
         }
       }
 
@@ -220,7 +262,8 @@ workflow ticket-to-pr {
         if rebase-worktree.pulled_new_commits {
           call workflow iterate-pr {
             inputs {
-              plan_decisions = "{{plan_decisions}}"
+              plan_decisions  = "{{plan_decisions}}"
+              skip_start_hook = "true"
             }
           }
         }
