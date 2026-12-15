@@ -254,6 +254,109 @@ fn inject_ticket_variables(
     set_input(merged_inputs, "ticket_raw_json", ticket.raw_json.clone());
 }
 
+/// The outcome of refreshing a run's ticket from its source (#3883).
+#[derive(Debug)]
+enum TicketRefresh {
+    /// Fetched from the source and saved to the tickets table.
+    Fresh(crate::tickets::Ticket),
+    /// The stored copy, because the refresh failed for `reason`.
+    Stored {
+        ticket: crate::tickets::Ticket,
+        reason: String,
+    },
+}
+
+/// Refresh `ticket` from its source before a run starts (#3883), so a run started after
+/// someone edited the issue sees the edited text in its `ticket_*` inputs. `fetch` reads
+/// one ticket from the source (`TicketSource::fetch_one` in production; tests inject
+/// one). The fresh copy is upserted into the tickets table, keeping the ticket's ID, so
+/// child runs and later readers see it too. No notify hooks fire and no worktrees are
+/// marked for closed tickets: those stay with a real sync. Any failure returns the
+/// stored copy with the reason.
+fn refresh_run_ticket(
+    conn: &Connection,
+    ticket: crate::tickets::Ticket,
+    fetch: impl FnOnce(
+        &crate::ticket_source::TicketSource,
+        &str,
+    ) -> Result<crate::tickets::TicketInput>,
+) -> TicketRefresh {
+    let stored = |ticket: crate::tickets::Ticket, reason: String| TicketRefresh::Stored { ticket, reason };
+    let sources = match crate::issue_source::IssueSourceManager::new(conn).list(&ticket.repo_id) {
+        Ok(s) => s,
+        Err(e) => return stored(ticket, format!("could not list the repo's issue sources: {e}")),
+    };
+    let Some(src) = sources
+        .into_iter()
+        .find(|s| s.source_type == ticket.source_type)
+    else {
+        let reason = format!(
+            "no {} issue source is configured for the repo",
+            ticket.source_type
+        );
+        return stored(ticket, reason);
+    };
+    let ts = match crate::ticket_source::TicketSource::from_issue_source(&src) {
+        Ok(ts) => ts,
+        Err(e) => return stored(ticket, first_line(&e.to_string())),
+    };
+    let input = match fetch(&ts, &ticket.source_id) {
+        Ok(i) => i,
+        Err(e) => return stored(ticket, first_line(&e.to_string())),
+    };
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    if let Err(e) = syncer.upsert_tickets(&ticket.repo_id, &[input]) {
+        return stored(ticket, format!("could not save the fetched copy: {e}"));
+    }
+    match syncer.get_by_id(&ticket.id) {
+        Ok(t) => TicketRefresh::Fresh(t),
+        Err(e) => stored(ticket, format!("could not re-read the saved copy: {e}")),
+    }
+}
+
+/// The first non-empty line of `s`, trimmed, so a multi-line `gh` error doesn't flood the log.
+fn first_line(s: &str) -> String {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// [`refresh_run_ticket`], logging the outcome, and the ticket the run should use:
+/// the fresh copy, or the stored one with a warning naming the reason and its age.
+fn refresh_and_log_run_ticket(
+    conn: &Connection,
+    ticket: crate::tickets::Ticket,
+    fetch: impl FnOnce(
+        &crate::ticket_source::TicketSource,
+        &str,
+    ) -> Result<crate::tickets::TicketInput>,
+) -> crate::tickets::Ticket {
+    match refresh_run_ticket(conn, ticket, fetch) {
+        TicketRefresh::Fresh(t) => {
+            tracing::info!(
+                "Refreshed ticket {} ({} #{}) from its source",
+                t.id,
+                t.source_type,
+                t.source_id
+            );
+            t
+        }
+        TicketRefresh::Stored { ticket: t, reason } => {
+            tracing::warn!(
+                "Could not refresh ticket {} ({} #{}) from its source: {reason}; the run uses \
+                 the copy synced at {}",
+                t.id,
+                t.source_type,
+                t.source_id,
+                t.synced_at
+            );
+            t
+        }
+    }
+}
+
 /// The ticket a run is about (#3711).
 struct RunTicket {
     ticket: crate::tickets::Ticket,
@@ -1336,6 +1439,19 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
                 }
             }
         }
+
+        // Refresh the run's ticket from its source (#3883), so a run started after the
+        // issue was edited gets the edited text in its `ticket_*` inputs. Top-level real
+        // runs only, after admission passed; children read the row this updates. A
+        // failure keeps the stored copy and warns.
+        let run_ticket = if top_level_real_run {
+            run_ticket.map(|rt| RunTicket {
+                ticket: refresh_and_log_run_ticket(conn, rt.ticket, |ts, id| ts.fetch_one(id)),
+                from_input: rt.from_input,
+            })
+        } else {
+            run_ticket
+        };
 
         // Create parent agent run.
         let parent_prompt = format!("Workflow: {} — {}", workflow.name, workflow.description);
@@ -4251,5 +4367,108 @@ mod usage_admission_tests {
         .unwrap()
         .unwrap();
         assert_eq!(d.reason, AdmissionReason::NoAgentSteps);
+    }
+
+    // -------------------------------------------------------------------------
+    // refresh_run_ticket (#3883)
+    // -------------------------------------------------------------------------
+
+    const OLD_CRITERION: &str = "- [ ] old criterion";
+    const NEW_CRITERION: &str = "- [ ] edited criterion";
+
+    /// A repo `r1` with a stored ticket #42 whose body holds the old criterion, and a
+    /// `github` issue source when `with_source`.
+    fn refresh_fixture(with_source: bool) -> (Connection, crate::tickets::Ticket) {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_repo(&conn, "r1", "test-repo", "/tmp/repo");
+        if with_source {
+            crate::issue_source::IssueSourceManager::new(&conn)
+                .add("r1", "github", r#"{"owner":"o","repo":"r"}"#, "test-repo")
+                .unwrap();
+        }
+        let mut input = crate::test_helpers::make_ticket("42", "Fix bug");
+        input.body = OLD_CRITERION.to_string();
+        input.raw_json = Some(serde_json::json!({ "body": OLD_CRITERION }).to_string());
+        let syncer = crate::tickets::TicketSyncer::new(&conn);
+        syncer.upsert_tickets("r1", &[input]).unwrap();
+        let ticket = syncer.list_by_source_id("42").unwrap().remove(0);
+        (conn, ticket)
+    }
+
+    #[test]
+    fn refresh_run_ticket_uses_the_edited_issue() {
+        let (conn, ticket) = refresh_fixture(true);
+        let id = ticket.id.clone();
+        let refreshed = refresh_run_ticket(&conn, ticket, |ts, source_id| {
+            assert!(matches!(ts, crate::ticket_source::TicketSource::GitHub(_)));
+            assert_eq!(source_id, "42");
+            let mut input = crate::test_helpers::make_ticket("42", "Fix bug");
+            input.body = NEW_CRITERION.to_string();
+            input.raw_json = Some(serde_json::json!({ "body": NEW_CRITERION }).to_string());
+            Ok(input)
+        });
+        let TicketRefresh::Fresh(fresh) = refreshed else {
+            panic!("expected a fresh ticket, got {refreshed:?}");
+        };
+        assert_eq!(fresh.id, id, "the upsert keeps the ticket's ID");
+        assert_eq!(fresh.body, NEW_CRITERION);
+
+        let stored = crate::tickets::TicketSyncer::new(&conn)
+            .get_by_id(&id)
+            .unwrap();
+        assert_eq!(stored.body, NEW_CRITERION, "the stored row is updated");
+
+        let mut inputs = HashMap::new();
+        inject_ticket_variables(&fresh, &mut inputs);
+        assert_eq!(inputs["ticket_body"], NEW_CRITERION);
+        assert!(inputs["ticket_raw_json"].contains("edited criterion"));
+        assert!(!inputs["ticket_raw_json"].contains("old criterion"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn refresh_run_ticket_falls_back_to_the_stored_copy_when_the_fetch_fails() {
+        let (conn, ticket) = refresh_fixture(true);
+        let refreshed = refresh_run_ticket(&conn, ticket.clone(), |_, _| {
+            Err(ConductorError::TicketSync(
+                "error connecting to api.github.com\ncheck your internet connection".into(),
+            ))
+        });
+        let TicketRefresh::Stored { ticket: kept, reason } = refreshed else {
+            panic!("expected the stored copy, got {refreshed:?}");
+        };
+        assert!(
+            reason.contains("error connecting to api.github.com"),
+            "reason: {reason}"
+        );
+        assert!(!reason.contains('\n'), "the reason is one line: {reason}");
+        assert_eq!(kept.body, OLD_CRITERION);
+
+        let mut inputs = HashMap::new();
+        inject_ticket_variables(&kept, &mut inputs);
+        assert_eq!(inputs["ticket_body"], OLD_CRITERION);
+        assert!(inputs["ticket_raw_json"].contains("old criterion"));
+
+        // The wrapper the run start calls logs why and how old the copy is.
+        let used = refresh_and_log_run_ticket(&conn, ticket.clone(), |_, _| {
+            Err(ConductorError::TicketSync("gh: HTTP 502".into()))
+        });
+        assert_eq!(used.body, OLD_CRITERION);
+        assert!(logs_contain("Could not refresh ticket"));
+        assert!(logs_contain("gh: HTTP 502"));
+        assert!(logs_contain(&format!("synced at {}", ticket.synced_at)));
+    }
+
+    #[test]
+    fn refresh_run_ticket_without_a_matching_source_keeps_the_stored_copy() {
+        let (conn, ticket) = refresh_fixture(false);
+        let refreshed = refresh_run_ticket(&conn, ticket, |_, _| {
+            panic!("the fetcher must not run without an issue source")
+        });
+        let TicketRefresh::Stored { ticket: kept, reason } = refreshed else {
+            panic!("expected the stored copy, got {refreshed:?}");
+        };
+        assert!(reason.contains("no github issue source"), "reason: {reason}");
+        assert_eq!(kept.body, OLD_CRITERION);
     }
 }
