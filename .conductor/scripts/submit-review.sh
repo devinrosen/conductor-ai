@@ -13,6 +13,13 @@
 # PRIOR_CONTEXTS (review-pr's prior_contexts: fetch-previous-round's entry gives the previous
 # round's blocking findings and head for "Since the last review"; unset or a placeholder: no
 # such section).
+# REVIEW_HEAD (review-scope.sh's review_head: the local HEAD the reviewers diffed, captured
+# before they ran, #3860). It is the reviewed commit: the commit marker, the hook's
+# REVIEWED_SHA, FLOW_OUTPUT's reviewed_sha and the formal review's commit_id. The PR head is
+# read again here; when it moved while the reviewers ran, or can't be read, the review is
+# stale: it is still posted, anchored to REVIEW_HEAD, with a "Stale review" section, never as
+# an approval, and FLOW_OUTPUT has stale: true. Unset or a placeholder (an older review-pr.wf
+# or review-scope.sh override): the PR head read here is recorded, as before, with a warning.
 #
 # Body sections (#3665, lib-review-sections.sh), each switched by `[review]` in
 # .conductor/pipeline.toml (lib-review-delivery.sh's review_setting; all default to true):
@@ -44,8 +51,10 @@
 # holding the final verdict, findings and scope. review-scope.sh and reuse-review.sh
 # read it back so iterate-pr can triage this review instead of re-reviewing the
 # same commit (#3307). It is left out when the body would near GitHub's size cap.
-# The body also carries <!-- conductor-review-commit: SHA --> (the PR head it reviewed), which is
+# The body also carries <!-- conductor-review-commit: SHA --> (the commit it reviewed), which is
 # where the readers take a review comment's commit from (a formal review has commit_id).
+# The formal review is posted through the reviews API with commit_id = that commit, not with
+# `gh pr review`, which always takes the PR head at the moment it posts (#3860).
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -713,14 +722,49 @@ if [ -n "${REVIEW_NOTICE}" ]; then
 ${REVIEW_NOTICE}"
 fi
 
-# The commit this review covers: the PR head, which is what GitHub records as a formal
-# review's commit_id. A review comment has no commit_id, so the readers take it from the
-# marker appended below (lib-review-delivery.sh, #3626). Carried in both deliveries.
-REVIEWED_SHA=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
-if ! [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]]; then
-  REVIEWED_SHA=$(git rev-parse HEAD 2>/dev/null || true)
+# The commit this review covers: REVIEW_HEAD, the commit the reviewers diffed, captured by
+# review-scope.sh before they ran (#3860). The formal review is posted with it as commit_id
+# (step 6); a review comment has no commit_id, so the readers take it from the marker appended
+# below (lib-review-delivery.sh, #3626). Carried in both deliveries.
+REVIEW_HEAD_VAL="${REVIEW_HEAD:-}"
+[[ "${REVIEW_HEAD_VAL}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEW_HEAD_VAL=""
+REVIEW_HEAD_VAL=$(printf '%s' "${REVIEW_HEAD_VAL}" | tr 'A-F' 'a-f')
+PR_HEAD_NOW=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefOid -q .headRefOid 2>/dev/null || true)
+[[ "${PR_HEAD_NOW}" =~ ^[0-9a-fA-F]{40}$ ]] || PR_HEAD_NOW=""
+PR_HEAD_NOW=$(printf '%s' "${PR_HEAD_NOW}" | tr 'A-F' 'a-f')
+REVIEW_STALE="false"
+REVIEW_STALE_REASON=""
+if [ -n "${REVIEW_HEAD_VAL}" ]; then
+  REVIEWED_SHA="${REVIEW_HEAD_VAL}"
+  if [ -z "${PR_HEAD_NOW}" ]; then
+    # Fail closed, like the self-review notice (#3293): an unconfirmed head never gets an approval.
+    REVIEW_STALE="true"
+    REVIEW_STALE_REASON="could not confirm the PR head when the review was posted"
+  elif [ "${PR_HEAD_NOW}" != "${REVIEW_HEAD_VAL}" ]; then
+    REVIEW_STALE="true"
+    REVIEW_STALE_REASON="the PR head moved from ${REVIEW_HEAD_VAL:0:7} to ${PR_HEAD_NOW:0:7} while the reviewers ran"
+  fi
+else
+  # An older review-pr.wf or review-scope.sh override that doesn't pass review_head.
+  echo "Warning: REVIEW_HEAD is not set (an older review-pr.wf or review-scope.sh override?); recording the PR head read now as the reviewed commit, which may include commits pushed while the reviewers ran (#3860)." >&2
+  REVIEWED_SHA="${PR_HEAD_NOW}"
+  if [ -z "${REVIEWED_SHA}" ]; then
+    REVIEWED_SHA=$(git rev-parse HEAD 2>/dev/null || true)
+  fi
+  [[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEWED_SHA=""
 fi
-[[ "${REVIEWED_SHA}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEWED_SHA=""
+
+# stale_review_section SHA REASON — the visible notice on a stale review (#3860).
+stale_review_section() {
+  printf '### Stale review\nThis review covers `%s` only: %s. It is not an approval; the commits after it need a review.\n' \
+    "${1:0:7}" "$2"
+}
+if [ "${REVIEW_STALE}" = "true" ]; then
+  echo "Stale review: ${REVIEW_STALE_REASON}. Posting it anchored to ${REVIEWED_SHA:0:7}, never as an approval." >&2
+  REVIEW_BODY="${REVIEW_BODY}
+
+$(stale_review_section "${REVIEWED_SHA}" "${REVIEW_STALE_REASON}")"
+fi
 
 # A repo's own sections (#3665): review-body-sections.sh in the repo's scripts (the base ships
 # none), for what only the repo knows, such as the result of its hook-before-review check.
@@ -860,7 +904,7 @@ if [ -n "${REVIEWED_SHA}" ]; then
 
 <!-- conductor-review-commit: ${REVIEWED_SHA} -->"
 else
-  echo "Warning: could not resolve the PR head commit; the review carries no commit marker." >&2
+  echo "Warning: could not resolve the reviewed commit; the review carries no commit marker." >&2
 fi
 
 # Machine-readable payload for review reuse (#3307). Built from the final,
@@ -890,8 +934,37 @@ else
 fi
 
 REVIEW_BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_body.XXXXXXXXXX")
-trap 'rm -f "${REVIEW_BODY_FILE}"' EXIT
+REVIEW_REQUEST_FILE=""
+trap 'rm -f "${REVIEW_BODY_FILE}" ${REVIEW_REQUEST_FILE:+"${REVIEW_REQUEST_FILE}"}' EXIT
 echo "${REVIEW_BODY}" > "${REVIEW_BODY_FILE}"
+
+# post_formal_review EVENT — post the formal review (APPROVE, REQUEST_CHANGES or COMMENT),
+# anchored to REVIEWED_SHA through the reviews API's commit_id (#3860): `gh pr review` always
+# takes the PR head at the moment it posts, which may be a commit no reviewer read. The request
+# goes in a file, not stdin, so gh_retry can send it again. The response (id, html_url) is kept
+# in POSTED_REVIEW_JSON for step 7. GitHub rejects a commit_id that isn't on the PR with a 422,
+# which isn't retried and fails the step: the reviewers read code the PR doesn't contain (a
+# local HEAD that was never pushed). Without a commit or a repo, it falls back to
+# `gh pr review`, as before.
+POSTED_REVIEW_JSON=""
+post_formal_review() {
+  local event="$1" flag
+  if [ -n "${REVIEWED_SHA}" ] && [ -n "${OWNER_REPO:-}" ]; then
+    REVIEW_REQUEST_FILE=$(mktemp "${TMPDIR:-/tmp}/conductor_review_request.XXXXXXXXXX")
+    jq -n --rawfile body "${REVIEW_BODY_FILE}" --arg commit "${REVIEWED_SHA}" --arg event "${event}" \
+      '{commit_id: $commit, event: $event, body: $body}' > "${REVIEW_REQUEST_FILE}"
+    POSTED_REVIEW_JSON=$(gh_retry gh api --method POST "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews" \
+      --input "${REVIEW_REQUEST_FILE}")
+    return
+  fi
+  case "${event}" in
+    APPROVE)         flag="--approve" ;;
+    REQUEST_CHANGES) flag="--request-changes" ;;
+    *)               flag="--comment" ;;
+  esac
+  echo "Warning: no reviewed commit or repo; posting with gh pr review, which records the PR head as the reviewed commit." >&2
+  gh_retry gh pr review "${PR_NUMBER}" "${flag}" --body-file "${REVIEW_BODY_FILE}"
+}
 
 # ---------------------------------------------------------------------------
 # 6. Submit formal review (comment delivery: post a marked issue comment)
@@ -939,25 +1012,31 @@ else
   if [ "${OVERALL_APPROVED}" = "true" ] && [ "${WITHHOLD_APPROVAL}" = "true" ]; then
     echo "Approval withheld (review pipeline changed or unchecked) — submitting a COMMENT review so a person must approve (#3293)…"
     EVENT="COMMENT"
-    gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+    post_formal_review COMMENT
+  elif [ "${OVERALL_APPROVED}" = "true" ] && [ "${REVIEW_STALE}" = "true" ]; then
+    # The reviewers didn't read the PR head (#3860): their All Clear covers the reviewed commit
+    # only, so it must not read as an approval of the commits after it.
+    echo "Stale review (${REVIEW_STALE_REASON}) — submitting a COMMENT review on ${REVIEWED_SHA:0:7}, not an approval…"
+    EVENT="COMMENT"
+    post_formal_review COMMENT
   elif [ "${OVERALL_APPROVED}" = "true" ] && [ "${REVIEW_INCOMPLETE}" = "true" ]; then
     # A reviewer that should have run didn't (#3665): nothing for iterate-pr to fix, but the
     # review must not read as an approval. A person re-runs review-pr.
     echo "Review incomplete (a reviewer that should have run didn't) — submitting a COMMENT review, not an approval…"
     EVENT="COMMENT"
-    gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+    post_formal_review COMMENT
   elif [ "${OVERALL_APPROVED}" = "true" ]; then
     echo "Submitting APPROVE review for PR #${PR_NUMBER}…"
     EVENT="APPROVE"
-    gh_retry gh pr review "${PR_NUMBER}" --approve --body-file "${REVIEW_BODY_FILE}"
+    post_formal_review APPROVE
   elif [ "${IS_OWN_PR}" = "true" ]; then
     echo "PR author matches current user — submitting COMMENT review (GitHub disallows REQUEST_CHANGES on own PRs)…"
     EVENT="COMMENT"
-    gh_retry gh pr review "${PR_NUMBER}" --comment --body-file "${REVIEW_BODY_FILE}"
+    post_formal_review COMMENT
   else
     echo "Submitting REQUEST CHANGES review for PR #${PR_NUMBER}…"
     EVENT="REQUEST_CHANGES"
-    gh_retry gh pr review "${PR_NUMBER}" --request-changes --body-file "${REVIEW_BODY_FILE}"
+    post_formal_review REQUEST_CHANGES
   fi
 
   echo "Review submitted successfully."
@@ -966,8 +1045,9 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Record the posted review (#3092)
 #
-# Comment delivery takes the URL `gh pr comment` prints (#3626). Review delivery:
-# `gh pr review` prints no URL, so look up the review just posted: the newest
+# Comment delivery takes the URL `gh pr comment` prints (#3626). Review delivery: the id and
+# html_url from the reviews API's response (#3860). When that can't be read (or the review went
+# through `gh pr review`, which prints no URL), look up the review just posted: the newest
 # conductor review submitted since this step started, preferring one by the
 # current gh user, else by a bot. Pipeline reviews are posted by the
 # conductor-ai-reviewer App, where `gh api user` fails, so the lookup must not
@@ -999,6 +1079,11 @@ if [ "${DELIVERY}" = "comment" ]; then
       REVIEW_URL="${LOOKUP#*$'\t'}"
     fi
   fi
+elif POSTED_LOOKUP=$(printf '%s' "${POSTED_REVIEW_JSON}" \
+    | jq -er 'select((.id // null) != null and ((.html_url // "") | tostring) != "")
+              | "\(.id)\t\(.html_url)"' 2>/dev/null) && [ -n "${POSTED_LOOKUP}" ]; then
+  REVIEW_ID="${POSTED_LOOKUP%%$'\t'*}"
+  REVIEW_URL="${POSTED_LOOKUP#*$'\t'}"
 elif REVIEWS_JSON=$(gh_retry gh api --paginate "repos/${OWNER_REPO}/pulls/${PR_NUMBER}/reviews"); then
   # --paginate emits one JSON array per page; slurp and flatten them.
   LOOKUP=$(printf '%s' "${REVIEWS_JSON}" | jq -rs --arg user "${CURRENT_USER}" \
@@ -1021,6 +1106,10 @@ INCOMPLETE_NOTE_CTX=""
 if [ "${REVIEW_INCOMPLETE}" = "true" ]; then
   INCOMPLETE_NOTE_CTX=" The review is incomplete: a reviewer that should have run didn't; re-run review-pr."
 fi
+STALE_NOTE_CTX=""
+if [ "${REVIEW_STALE}" = "true" ]; then
+  STALE_NOTE_CTX=" The PR head moved while the review ran; this review covers ${REVIEWED_SHA:0:7} only."
+fi
 if [ -z "${REVIEW_URL}" ]; then
   echo "Warning: could not look up the URL of the review just posted on PR #${PR_NUMBER}; it is not recorded." >&2
   LOOKUP_NOTE=" (its URL could not be looked up)"
@@ -1030,14 +1119,15 @@ if FLOW_JSON=$(jq -nc \
   --arg id "${REVIEW_ID}" --arg url "${REVIEW_URL}" --arg event "${EVENT}" \
   --arg pr "${PR_NUMBER}" --arg note "${LOOKUP_NOTE}" --argjson approved "${OVERALL_APPROVED}" \
   --arg incomplete "${INCOMPLETE_NOTE_CTX}" --argjson is_incomplete "${REVIEW_INCOMPLETE}" \
-  --arg sha "${REVIEWED_SHA}" '
+  --arg sha "${REVIEWED_SHA}" --arg stale "${STALE_NOTE_CTX}" --argjson is_stale "${REVIEW_STALE}" '
   {markers: [],
-   context: ("Submitted \($event) review for PR #\($pr)" + (if $url != "" then ": \($url)" else $note end) + $incomplete),
+   context: ("Submitted \($event) review for PR #\($pr)" + (if $url != "" then ": \($url)" else $note end) + $incomplete + $stale),
    review_id: (if $id == "" then null else ($id | tonumber? // null) end),
    review_url: (if $url == "" then null else $url end),
    event: $event,
    reviewed_sha: $sha,
    incomplete: $is_incomplete,
+   stale: $is_stale,
    overall_approved: $approved}' 2>/dev/null); then
   echo "<<<FLOW_OUTPUT>>>"
   echo "${FLOW_JSON}"

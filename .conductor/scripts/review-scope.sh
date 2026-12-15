@@ -14,7 +14,10 @@
 #   is the commit the last review covered, the PR is reviewed in full, as with
 #   FORCE_REVIEW=true. Any other SCOPE fails the step. This mode also emits `scope` and
 #   `since`, which overwrite review-pr's inputs, so every later step, hook and the
-#   shared reviewer prompt see the resolved value rather than `auto`.
+#   shared reviewer prompt see the resolved value rather than `auto`. It also emits
+#   `review_head`, the local HEAD the reviewers diff ("" when it can't be read), which
+#   review-pr passes to submit-review as REVIEW_HEAD: the commit the review is recorded
+#   against, and the one submit-review compares with the PR head at submit time (#3860).
 #
 # Emits `review_scope` ("full" or "incremental") and `review_since` (a commit
 # SHA, or "") as FLOW_OUTPUT fields, exposed to later steps as
@@ -25,7 +28,9 @@
 #
 # A repo that overrides this script should keep both modes: honour SCOPE/SINCE and emit
 # `scope`/`since` when SCOPE is set, or review-pr's reviewers see the literal `auto`
-# (the detect scripts and submit-review then treat the review as full).
+# (the detect scripts and submit-review then treat the review as full). It should emit
+# `review_head` too: without it, submit-review reads the reviewed commit at submit time
+# and warns.
 #
 # - incremental, since <sha>: the most recent conductor review on this PR was
 #   submitted on <sha>, and <sha> is still an ancestor of HEAD. The next review
@@ -65,13 +70,21 @@ if [ -n "${SCOPE:-}" ] && [[ "${SCOPE}" != *"{{"* ]]; then
   fi
 fi
 
+# review-pr mode: the commit the reviewers diff (their diff ends at local HEAD), captured
+# before any reviewer runs, so submit-review records what they read (#3860).
+REVIEW_HEAD=""
+if [ "${REVIEW_PR_MODE}" = "true" ]; then
+  REVIEW_HEAD=$(git rev-parse HEAD 2>/dev/null || true)
+  [[ "${REVIEW_HEAD}" =~ ^[0-9a-fA-F]{40}$ ]] || REVIEW_HEAD=""
+fi
+
 emit() {
   # $1 = scope, $2 = since, $3 = context, $4 = reused review id (optional)
   jq -cn --arg scope "$1" --arg since "$2" --arg context "$3" --arg reuse "${4:-}" \
-    --arg mode "${REVIEW_PR_MODE}" \
+    --arg mode "${REVIEW_PR_MODE}" --arg head "${REVIEW_HEAD}" \
     '{markers: (if $reuse != "" then ["reuse_review"] else [] end), context: $context,
       review_scope: $scope, review_since: $since, reuse_review_id: $reuse}
-     + (if $mode == "true" then {scope: $scope, since: $since} else {} end)' \
+     + (if $mode == "true" then {scope: $scope, since: $since, review_head: $head} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 

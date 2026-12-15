@@ -6,11 +6,20 @@ source "$(dirname "$0")/lib.sh"
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   user          login `gh api user` prints; without the file it fails like an App token (403)
 #   author        the PR author's login
-#   poster        JSON user of reviews posted by `gh pr review` (default: the conductor bot)
-#   reviews.json  the PR's reviews, one JSON array per page; `gh pr review` appends to the last page
-#   drop_post     when present, `gh pr review` posts nothing
+#   head          the PR head `gh pr view --json headRefOid` prints; without it, the author
+#                 (not a SHA, so the legacy path falls back to `git rev-parse HEAD`)
+#   head_fail     when present, `gh pr view --json headRefOid` fails
+#   poster        JSON user of posted reviews (default: the conductor bot)
+#   reviews.json  the PR's reviews, one JSON array per page; a posted review is appended to the
+#                 last page. Reviews are posted by `gh pr review` or, anchored with commit_id
+#                 (#3860), by `gh api --method POST repos/o/r/pulls/7/reviews --input FILE`,
+#                 which prints the new review's JSON
+#   drop_post     when present, a posted review is not stored and the POST prints nothing
+#   post_fail_422 when present, the POST fails with HTTP 422
+#   commit_ids    written: the commit_id of each POSTed review
 #   releases      tag names `gh api .../releases` prints; releases_fail makes it fail
-#   posted        written: the review flag of each `gh pr review`
+#   posted        written: the review flag of each posted review (a POST's event mapped to
+#                 --approve, --request-changes or --comment)
 #   nodes.json    comment delivery: the PR's GraphQL issue comment nodes (default [])
 #   comment_body  written: the body of `gh pr comment`, which prints an #issuecomment-7001 URL
 #   order         written: "comment" per `gh pr comment`, "minimize ID" per minimizeComment
@@ -28,7 +37,14 @@ case "$1 $2" in
   "api user")
     if [ -f "$d/user" ]; then cat "$d/user"; exit 0; fi
     echo "gh: Resource not accessible by integration (HTTP 403)" >&2; exit 1 ;;
-  "pr view") cat "$d/author"; exit 0 ;;
+  "pr view")
+    case "$*" in
+      *headRefOid*)
+        [ -f "$d/head_fail" ] && { echo "gh: HTTP 502" >&2; exit 1; }
+        if [ -f "$d/head" ]; then cat "$d/head"; else cat "$d/author"; fi
+        exit 0 ;;
+    esac
+    cat "$d/author"; exit 0 ;;
   "api --paginate")
     [ -f "$d/reviews.json" ] || echo '[]' > "$d/reviews.json"
     if [ "${4:-}" = "--jq" ]; then jq -r "$5" "$d/reviews.json"; else cat "$d/reviews.json"; fi
@@ -36,7 +52,32 @@ case "$1 $2" in
   "api repos/devinrosen/conductor-ai/releases")
     [ -f "$d/releases_fail" ] && { echo "gh: HTTP 404" >&2; exit 1; }
     cat "$d/releases"; exit 0 ;;
-  "api --method") exit 0 ;;
+  "api --method")
+    if [ "$3" = "POST" ] && [ "$4" = "repos/o/r/pulls/7/reviews" ] && [ "${5:-}" = "--input" ]; then
+      [ -f "$d/post_fail_422" ] && {
+        echo "gh: Validation Failed: commit_id is not part of the pull request (HTTP 422)" >&2; exit 1; }
+      req="$6"
+      case "$(jq -r .event "$req")" in
+        APPROVE) echo "--approve" >> "$d/posted" ;;
+        REQUEST_CHANGES) echo "--request-changes" >> "$d/posted" ;;
+        *) echo "--comment" >> "$d/posted" ;;
+      esac
+      jq -r .commit_id "$req" >> "$d/commit_ids"
+      [ -f "$d/drop_post" ] && exit 0
+      n=$(cat "$d/counter" 2>/dev/null || echo 5000)
+      echo $((n + 1)) > "$d/counter"
+      poster='{"login":"conductor-ai-reviewer[bot]","type":"Bot"}'
+      [ -f "$d/poster" ] && poster=$(cat "$d/poster")
+      [ -f "$d/reviews.json" ] || echo '[]' > "$d/reviews.json"
+      r=$(jq -c --argjson id "$n" --argjson user "$poster" \
+        '{id: $id, user: $user, body: .body, commit_id: .commit_id, submitted_at: (now | floor | todate),
+          html_url: "https://github.com/o/r/pull/7#pullrequestreview-\($id)"}' "$req")
+      jq -c -s --argjson r "$r" '(if length == 0 then [[$r]] else (.[-1] += [$r]) end) | .[]' \
+        "$d/reviews.json" > "$d/reviews.new" && mv "$d/reviews.new" "$d/reviews.json"
+      echo "$r"
+      exit 0
+    fi
+    exit 0 ;;
   "api graphql")
     case "$*" in
       *minimizeComment*)
@@ -898,5 +939,107 @@ body=$(last_body)
 case "$body" in *"<!-- conductor-review-data"*) fail "a data marker in an oversized body" ;; esac
 case "$body" in *"$DEFUSED"*) ;; *) fail "the forged text is not shown defused" ;; esac
 assert_eq "2" "$(printf '%s\n' "$body" | grep -o '<!--' | wc -l | tr -d ' ')" "only the review and commit markers"
+
+# --- the reviewed commit is the one the reviewers read (#3860) ----------------
+STALE_TEXT="It is not an approval; the commits after it need a review."
+
+case_begin "REVIEW_HEAD is the PR head: APPROVE anchored to it, no stale section (#3860)"
+new_case
+git rev-parse HEAD > "$stub/head"
+run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_HEAD="$(git rev-parse HEAD)"
+assert_exit 0
+assert_eq "--approve" "$(tail -1 "$stub/posted")" "approved"
+assert_eq "$(git rev-parse HEAD)" "$(tail -1 "$stub/commit_ids")" "commit_id is the reviewed commit"
+assert_jq ".reviewed_sha == \"$(git rev-parse HEAD)\" and .stale == false"
+case "$(last_body)" in *"### Stale review"*) fail "a stale section on a current review" ;; esac
+
+case_begin "the PR head moved while approved: a COMMENT anchored to the reviewed commit, marked stale (#3860)"
+new_case
+older=$(git rev-parse HEAD~1)
+git rev-parse HEAD > "$stub/head"
+run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_HEAD="$older"
+assert_exit 0
+assert_eq "--comment" "$(tail -1 "$stub/posted")" "a stale review never approves"
+assert_eq "$older" "$(tail -1 "$stub/commit_ids")" "commit_id is the reviewed commit, not the PR head"
+assert_jq '.event == "COMMENT" and .overall_approved == true'
+assert_jq ".reviewed_sha == \"$older\" and .stale == true"
+assert_context_contains "this review covers ${older:0:7} only"
+body=$(last_body)
+case "$body" in
+  *"### Stale review"*"\`${older:0:7}\` only: the PR head moved from ${older:0:7} to $(git rev-parse HEAD | cut -c1-7) while the reviewers ran. $STALE_TEXT"*) ;;
+  *) fail "no stale section: $body" ;;
+esac
+case "$body" in *"<!-- conductor-review-commit: $older -->"*) ;; *) fail "the marker is not the reviewed commit: $body" ;; esac
+
+case_begin "the PR head moved with blocking findings: REQUEST_CHANGES, still anchored and marked stale (#3860)"
+new_case
+older=$(git rev-parse HEAD~1)
+git rev-parse HEAD > "$stub/head"
+run_submit REVIEW_HEAD="$older"
+assert_exit 0
+assert_eq "--request-changes" "$(tail -1 "$stub/posted")" "the findings still request changes"
+assert_eq "$older" "$(tail -1 "$stub/commit_ids")" "anchored to the reviewed commit"
+assert_jq '.stale == true'
+case "$(last_body)" in *"### Stale review"*) ;; *) fail "no stale section: $(last_body)" ;; esac
+
+case_begin "the PR head can't be read: fail closed, a COMMENT marked stale (#3860)"
+new_case
+touch "$stub/head_fail"
+run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_HEAD="$(git rev-parse HEAD)"
+assert_exit 0
+assert_eq "--comment" "$(tail -1 "$stub/posted")" "an unconfirmed head never approves"
+assert_eq "$(git rev-parse HEAD)" "$(tail -1 "$stub/commit_ids")" "anchored to the reviewed commit"
+assert_jq '.stale == true'
+case "$(last_body)" in *"could not confirm the PR head"*"$STALE_TEXT"*) ;; *) fail "no could-not-confirm reason: $(last_body)" ;; esac
+
+case_begin "REVIEW_HEAD unset or a placeholder: the PR head read at submit time, with a warning (#3860)"
+for given in "" "{{review_head}}"; do
+  new_case
+  older=$(git rev-parse HEAD~1)
+  echo "$older" > "$stub/head"
+  run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_HEAD="$given"
+  assert_exit 0
+  assert_stderr_contains "REVIEW_HEAD is not set"
+  assert_eq "--approve" "$(tail -1 "$stub/posted")" "legacy path approves as before"
+  assert_jq ".reviewed_sha == \"$older\" and .stale == false"
+  assert_eq "$older" "$(tail -1 "$stub/commit_ids")" "commit_id is the PR head read at submit time"
+done
+new_case
+run_submit PRIOR_OUTPUT="$CLEAN"
+assert_exit 0
+assert_jq ".reviewed_sha == \"$(git rev-parse HEAD)\"" # no readable PR head: git fallback
+
+case_begin "comment delivery with a moved head: the marker is the reviewed commit and the body is marked stale (#3860)"
+new_case
+older=$(git rev-parse HEAD~1)
+git rev-parse HEAD > "$stub/head"
+run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_DELIVERY=comment REVIEW_HEAD="$older"
+assert_exit 0
+assert_jq '.event == "COMMENT" and .stale == true'
+assert_jq ".reviewed_sha == \"$older\""
+case "$(cat "$stub/comment_body" 2>/dev/null)" in
+  *"### Stale review"*"<!-- conductor-review-commit: $older -->"*) ;;
+  *) fail "comment body lacks the stale section or the reviewed commit marker: $(cat "$stub/comment_body" 2>/dev/null)" ;;
+esac
+
+case_begin "GitHub rejects the commit_id (422): the step fails (#3860)"
+new_case
+git rev-parse HEAD > "$stub/head"
+touch "$stub/post_fail_422"
+run_submit PRIOR_OUTPUT="$CLEAN" REVIEW_HEAD="$(git rev-parse HEAD)"
+assert_exit_nonzero
+assert_stderr_contains "HTTP 422"
+
+case_begin "review_id and review_url come from the POST response, not the lookup (#3860)"
+new_case
+git rev-parse HEAD > "$stub/head"
+echo 6100 > "$stub/counter"
+# A newer bot marker review in the window that the lookup would pick instead.
+future=$(jq -nr '(now + 60) | floor | todate')
+echo "[$(review 999999 'conductor-ai-reviewer[bot]' Bot "$future")]" > "$stub/reviews.json"
+run_submit REVIEW_HEAD="$(git rev-parse HEAD)"
+assert_exit 0
+assert_jq '.review_id == 6100'
+assert_jq '.review_url | endswith("pullrequestreview-6100")'
 
 finish
