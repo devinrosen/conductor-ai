@@ -649,7 +649,10 @@ fn delete_unless_active_keeps_an_item_started_meanwhile() {
     let err = delete_unless_active(&f.conn, &stale)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("cancel its run") && err.contains("running"), "{err}");
+    assert!(
+        err.contains("cancel its run") && err.contains("running"),
+        "{err}"
+    );
     assert_eq!(list_items(&f.conn).unwrap().len(), 1);
 }
 
