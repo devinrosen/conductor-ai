@@ -583,9 +583,6 @@ pub fn add_items_checked(
 pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
     let tx = crate::db::immediate(conn)?;
     let item = get_item(&tx, item_id)?;
-    if item.state.is_active() {
-        return Err(in_flight_error(&item));
-    }
     let removed = delete_unless_active(&tx, &item)?;
     tx.commit()?;
     Ok(removed)
@@ -603,9 +600,6 @@ pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem
         if !items.iter().any(|i| i.id == item.id) {
             items.push(item);
         }
-    }
-    if let Some(busy) = items.iter().find(|i| i.state.is_active()) {
-        return Err(in_flight_error(busy));
     }
     let mut removed = Vec::new();
     for item in &items {
