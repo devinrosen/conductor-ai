@@ -4104,6 +4104,27 @@ fn an_already_fixed_plan_without_its_report_step_parks_as_already_fixed() {
 }
 
 #[test]
+fn an_already_fixed_plan_followed_by_a_later_step_parks_as_failed() {
+    let f = Fixture::new(1);
+    f.tick();
+    // The plan says already fixed, but the run went on to implement and left no report step.
+    let run = f.finish_already_fixed(1, false);
+    f.conn
+        .execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+             position, started_at, iteration) \
+             VALUES (?1, ?2, 'implement', 'actor', 'completed', 1, '2026-01-01T00:00:00Z', 0)",
+            rusqlite::params![format!("{run}-implement"), run],
+        )
+        .unwrap();
+    f.review(&run, false);
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(park_kind(&one), Some(ParkKind::Failed));
+    assert_eq!(one.already_fixed, None);
+}
+
+#[test]
 fn a_completed_run_whose_plan_was_not_already_fixed_still_parks_as_failed() {
     let f = Fixture::new(1);
     f.tick();
@@ -4177,6 +4198,42 @@ fn closing_as_fixed_closes_the_issue_finishes_the_item_and_its_dependent_starts(
     f.host.advance(120);
     assert_eq!(f.tick().started, vec![two.id]);
     assert_eq!(f.item(2).state, QueueState::Running);
+}
+
+#[test]
+fn closing_a_non_github_ticket_as_fixed_leaves_the_ticket_to_a_person() {
+    let (f, _run) = Fixture::already_fixed_with_a_dependent();
+    f.conn
+        .execute(
+            "UPDATE tickets SET source_type = 'jira' WHERE id = ?1",
+            [f.item(1).ticket_id],
+        )
+        .unwrap();
+    let plan = retry_plan(&f.conn, &f.item(1)).unwrap().unwrap();
+    let close = plan.recommended().unwrap();
+    assert_eq!(close.action, RetryAction::CloseAsFixed);
+    assert!(
+        close
+            .description
+            .contains("close the ticket in its tracker"),
+        "{}",
+        close.description
+    );
+
+    // `NoClose` panics if an issue is closed.
+    let outcome = retry_item(&f.conn, "alpha#1", &RetryRequest::CloseAsFixed, &NoClose).unwrap();
+    assert!(!outcome.issue_closed);
+    let message = outcome.message(true);
+    assert!(
+        message.contains("its ticket isn't on GitHub, so close it in its tracker"),
+        "{message}"
+    );
+    assert_eq!(f.item(1).state, QueueState::Closed);
+    assert_eq!(outcome.unparked, vec!["alpha#2".to_string()]);
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Pending);
+    assert_eq!(two.parked_on, None);
+    assert!(evaluate(&f.conn, &f.config, &two, &NoLookup).unwrap().ready);
 }
 
 #[test]

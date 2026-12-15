@@ -696,6 +696,23 @@ mod tests {
     }
 
     #[test]
+    fn status_text_links_the_evidence_of_an_item_closed_as_already_fixed() {
+        let mut closed = entry(QueueState::Closed, None);
+        closed.item.parked_reason = None;
+        closed.item.already_fixed = Some(conductor_core::queue::AlreadyFixed {
+            run_id: "01RUN".into(),
+            base: "main".into(),
+            fixed_by: None,
+            comment_url: Some("https://x/issues/7#issuecomment-9".into()),
+        });
+        let text = render_status_text(&[closed], true, Painter::new(false));
+        assert!(
+            text.contains("closed as already fixed (evidence: https://x/issues/7#issuecomment-9)"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn status_text_hides_and_counts_finished_items_without_all() {
         let running = entry(QueueState::Running, None);
         let merged = entry(QueueState::Merged, None);

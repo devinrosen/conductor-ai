@@ -995,17 +995,7 @@ pub(crate) fn parse_merged_branches_json(
 
 /// Close a GitHub issue as completed via the `gh` CLI.
 pub fn close_github_issue(owner: &str, repo: &str, issue_number: &str) -> Result<()> {
-    let repo_slug = repo_slug(owner, repo);
-    run_gh(&[
-        "issue",
-        "close",
-        issue_number,
-        "--repo",
-        &repo_slug,
-        "--reason",
-        "completed",
-    ])?;
-    Ok(())
+    close_issue_as_completed(owner, repo, issue_number, None)
 }
 
 /// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
@@ -1015,8 +1005,17 @@ pub fn close_issue_with_comment(
     issue_number: &str,
     comment: &str,
 ) -> Result<()> {
+    close_issue_as_completed(owner, repo, issue_number, Some(comment))
+}
+
+fn close_issue_as_completed(
+    owner: &str,
+    repo: &str,
+    issue_number: &str,
+    comment: Option<&str>,
+) -> Result<()> {
     let repo_slug = repo_slug(owner, repo);
-    run_gh(&[
+    let mut args = vec![
         "issue",
         "close",
         issue_number,
@@ -1024,9 +1023,11 @@ pub fn close_issue_with_comment(
         &repo_slug,
         "--reason",
         "completed",
-        "--comment",
-        comment,
-    ])?;
+    ];
+    if let Some(comment) = comment {
+        args.extend(["--comment", comment]);
+    }
+    run_gh(&args)?;
     Ok(())
 }
 

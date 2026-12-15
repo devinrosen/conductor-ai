@@ -1320,7 +1320,8 @@ and `fixed_by` to the commit, which raises the `already_fixed` marker. A partial
 plan instead. On the marker ticket-to-pr runs one script step, `report-already-fixed`, and skips
 everything else: the decision gate, implement, verify, the hooks, `push-and-pr` and review. The
 script comments the evidence on the GitHub issue, with how to close it, and posts it once (a
-hidden `<!-- conductor:already-fixed -->` tag marks it, so a rerun doesn't post again); a failed
+hidden `<!-- conductor:already-fixed -->` tag marks it, so a rerun doesn't post again; only the
+posting account's tagged comments count, so another user's can't pass as the evidence); a failed
 post fails the step, and another ticket source gets no comment. The run ends `completed`, and its
 last step's context, which `conductor workflow wait` and the run's step list show, reads
 "No change needed: already fixed by <commit> on <base>". Closing the issue is left to a person.

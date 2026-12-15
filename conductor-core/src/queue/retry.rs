@@ -230,20 +230,8 @@ impl RetryOutcome {
             }
             (RetryAction::CloseAsFixed, _) => unreachable!("handled above"),
         };
-        let dependents = if self.unparked.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " {} go back to pending and become ready once it merges.",
-                self.unparked.join(", ")
-            )
-        };
-        let next = if runner_running {
-            "The queue runner picks it up at its next poll."
-        } else {
-            "The queue runner isn't running; start it on the Mac with `conductor queue run`."
-        };
-        format!("Retrying {}: {what}.{dependents} {next}", self.item.label())
+        let follow_up = self.follow_up(runner_running, " once it merges", Some("it"));
+        format!("Retrying {}: {what}.{follow_up}", self.item.label())
     }
 
     /// [`Self::message`] for [`RetryAction::CloseAsFixed`].
@@ -253,20 +241,37 @@ impl RetryOutcome {
         } else {
             "its ticket isn't on GitHub, so close it in its tracker"
         };
-        let mut out = format!(
-            "Closed {} as already fixed: {issue}, and the item is finished.",
-            self.item.label()
+        // The closed item itself is finished: the runner has only its dependents to pick up.
+        let follow_up = self.follow_up(
+            runner_running,
+            "",
+            (!self.unparked.is_empty()).then_some("them"),
         );
+        format!(
+            "Closed {} as already fixed: {issue}, and the item is finished.{follow_up}",
+            self.item.label()
+        )
+    }
+
+    /// The sentences after what a retry did, each with a leading space: the dependents that go
+    /// back to `pending` (ready `ready_when`), and, when the runner has something to pick up
+    /// (`picks_up`), what the runner does about it.
+    fn follow_up(&self, runner_running: bool, ready_when: &str, picks_up: Option<&str>) -> String {
+        let mut out = String::new();
         if !self.unparked.is_empty() {
             out.push_str(&format!(
-                " {} go back to pending and become ready.",
+                " {} go back to pending and become ready{ready_when}.",
                 self.unparked.join(", ")
             ));
-            out.push_str(if runner_running {
-                " The queue runner picks them up at its next poll."
-            } else {
-                " The queue runner isn't running; start it on the Mac with `conductor queue run`."
-            });
+        }
+        match picks_up {
+            Some(what) if runner_running => out.push_str(&format!(
+                " The queue runner picks {what} up at its next poll."
+            )),
+            Some(_) => out.push_str(
+                " The queue runner isn't running; start it on the Mac with `conductor queue run`.",
+            ),
+            None => {}
         }
         out
     }

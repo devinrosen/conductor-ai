@@ -233,13 +233,13 @@ pub enum QueueCommands {
         force: bool,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
-    /// gate where a run or merge waits for a person. Finished (merged and cancelled) items are
+    /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
     /// hidden without `--all`
     Status {
         /// Output JSON: every item, never with color
         #[arg(long)]
         json: bool,
-        /// Show finished (merged and cancelled) items too; `--json` always has them
+        /// Show finished (merged, closed and cancelled) items too; `--json` always has them
         #[arg(long)]
         all: bool,
         /// When to color the state. `auto` colors only a terminal and honors `NO_COLOR`;

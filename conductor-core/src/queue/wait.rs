@@ -934,6 +934,36 @@ mod tests {
     }
 
     #[test]
+    fn text_labels_an_already_fixed_park_as_such_not_as_failed() {
+        let f = Fixture::new();
+        let found = crate::queue::AlreadyFixed {
+            run_id: "01RUN".into(),
+            base: "main".into(),
+            fixed_by: None,
+            comment_url: None,
+        };
+        let id = f.id("alpha#1");
+        park_item(
+            &f.conn,
+            &id,
+            "the reason",
+            ParkedFrom::Run,
+            None,
+            None,
+            Some(&found),
+        )
+        .unwrap();
+
+        let text = format_queue_wait(&f.wait(&[]));
+        assert!(
+            text.lines()
+                .any(|l| l == "already fixed: alpha#1: the reason"),
+            "{text}"
+        );
+        assert!(!text.contains("failed:"), "{text}");
+    }
+
+    #[test]
     fn json_and_text_explain_a_park() {
         let f = Fixture::new();
         f.park("alpha#1", ParkedFrom::Merge, Some(SignOff::Needed));

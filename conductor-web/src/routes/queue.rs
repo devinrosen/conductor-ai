@@ -15,7 +15,7 @@ use crate::state::AppState;
     get,
     path = "/api/queue",
     responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",

@@ -10,10 +10,11 @@
 #   TICKET_SOURCE_ID    the issue number
 #   FEATURE_BASE_BRANCH the base branch the plan checked
 #   WORKFLOW_RUN_ID     named in the comment
-# One comment per issue: a hidden tag marks it, and a comment already holding
-# the tag (a rerun on the same ticket) is not posted again. The output's
-# comment_url is the evidence comment's URL (the one posted, or the one already
-# there; empty when no comment exists, as for a non-GitHub ticket): the queue
+# One comment per issue: a hidden tag marks it, and a comment of the posting
+# account already holding the tag (a rerun on the same ticket) is not posted
+# again. Anyone can write the tag, so another account's comment never counts.
+# The output's comment_url is the evidence comment's URL (the one posted, or the
+# newest one already there; empty when no comment exists, as for a non-GitHub ticket): the queue
 # links it when it asks a person to close the issue (#3891). A failed post fails
 # the step, so the run can be resumed. Unreadable evidence still posts, pointing
 # at PLAN.md.
@@ -82,11 +83,11 @@ if ! comments=$(gh_retry gh issue view "$ISSUE" --json comments 2>"$err"); then
   cat "$err" >&2
   exit 1
 fi
-if jq -e --arg tag "$TAG" '[(.comments // [])[] | (.body // "") | contains($tag)] | any' \
-  <<< "$comments" >/dev/null 2>"$err"; then
+# This account's tagged comments, for both the skip check and the URL.
+OWN_TAGGED='[(.comments // [])[] | select(.viewerDidAuthor == true and ((.body // "") | contains($tag)))]'
+if jq -e --arg tag "$TAG" "${OWN_TAGGED} | length > 0" <<< "$comments" >/dev/null 2>"$err"; then
   echo "report-already-fixed: issue #${ISSUE} already has the already-fixed comment; not posting another" >&2
-  existing_url=$(jq -r --arg tag "$TAG" \
-    '[(.comments // [])[] | select((.body // "") | contains($tag)) | (.url // "")] | first // ""' \
+  existing_url=$(jq -r --arg tag "$TAG" "${OWN_TAGGED} | last | .url // \"\"" \
     <<< "$comments" 2>/dev/null || true)
   emit "${summary} The issue already had the comment, so none was posted." "$existing_url"
   exit 0

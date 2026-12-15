@@ -68,7 +68,7 @@ A client can ask every few seconds while `status` is `running`, because a repeat
 
 It differs from `conductor queue status --json` in three ways:
 
-- **Finished items are left out.** It has no `merged` or `cancelled` items.
+- **Finished items are left out.** It has no `merged`, `closed` or `cancelled` items.
 - **It never asks GitHub.** It reads the database, so it is quick and can be called often. `waiting_on[].reason` is therefore always `not_merged`, never `lookup_failed: …`, and a blocker that only GitHub knows is done can still be listed.
 - **Readiness can be out of date.** It is what the queue runner, `conductor queue status` or the MCP tool last stored. A running runner normally refreshes it about once a minute, but not while its slots are full or an admission hold is on. With the runner stopped, the next `conductor queue status` or `conductor queue run` corrects it.
 

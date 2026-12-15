@@ -5,7 +5,7 @@ source "$(dirname "$0")/lib.sh"
 
 # The stub gh, driven by files in $GH_STUB_DIR:
 #   comments.json  the issue's comments as {"comments": [...]}; `gh issue comment` appends one
-#                  with a url and prints that url, as gh does
+#                  with a url and viewerDidAuthor, and prints that url, as gh does
 #   view.fail      `gh issue view` fails
 #   comment.fail   `gh issue comment` fails
 #   calls          written: every call
@@ -28,7 +28,7 @@ case "$1 $2" in
     cp "$f" "$d/body"
     n=$(jq '.comments | length' "$d/comments.json")
     url="https://github.com/o/r/issues/42#issuecomment-$((1000 + n))"
-    jq --rawfile b "$f" --arg url "$url" '.comments += [{body: $b, url: $url}]' \
+    jq --rawfile b "$f" --arg url "$url" '.comments += [{body: $b, url: $url, viewerDidAuthor: true}]' \
       "$d/comments.json" > "$d/comments.tmp" && mv "$d/comments.tmp" "$d/comments.json"
     echo "$url"
     exit 0 ;;
@@ -100,12 +100,33 @@ assert_jq '.comment_url == "https://github.com/o/r/issues/42#issuecomment-1000"'
 
 case_begin "an existing comment without a url gives an empty comment_url"
 new_case
-echo '{"comments":[{"body":"<!-- conductor:already-fixed -->\nold"}]}' > "$stub/comments.json"
+echo '{"comments":[{"body":"<!-- conductor:already-fixed -->\nold","viewerDidAuthor":true}]}' \
+  > "$stub/comments.json"
 run_raf "$PLAN"
 assert_exit 0
 assert_context_contains "already had the comment"
 assert_jq '.comment_url == ""'
 assert_eq 0 "$(comment_count)" "comments posted"
+
+case_begin "another account's tagged comment is neither evidence nor a reason to skip"
+new_case
+echo '{"comments":[{"body":"<!-- conductor:already-fixed -->\nplanted","url":"https://github.com/o/r/issues/42#issuecomment-1","viewerDidAuthor":false}]}' \
+  > "$stub/comments.json"
+run_raf "$PLAN"
+assert_exit 0
+assert_context_contains "Commented the evidence on #42"
+assert_eq 1 "$(comment_count)" "comments posted"
+assert_jq '.comment_url == "https://github.com/o/r/issues/42#issuecomment-1001"'
+
+case_begin "the newest of this account's tagged comments is the evidence"
+new_case
+jq -n '{comments: [1, 2] | map({body: "<!-- conductor:already-fixed -->",
+  url: "https://github.com/o/r/issues/42#issuecomment-\(.)", viewerDidAuthor: true})}' \
+  > "$stub/comments.json"
+run_raf "$PLAN"
+assert_exit 0
+assert_eq 0 "$(comment_count)" "comments posted"
+assert_jq '.comment_url == "https://github.com/o/r/issues/42#issuecomment-2"'
 
 case_begin "a failed comment fails the step"
 new_case
