@@ -153,7 +153,7 @@ poll_secs = 10       # seconds between polls
 6. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
    unblocks its dependents.
 7. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
-   usage admission check (#3491), a worktree from the item's base branch, then the item's
+   usage admission check (#3491), a worktree cut from the freshly fetched `origin/<base>`, then the item's
    workflow through `workflow launch-detached`. An item is skipped while another one with the
    same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A refusal leaves the item `ready` and holds
    starts until the window resets (15 minutes when the refusal names no reset time); the hold
@@ -289,8 +289,12 @@ A merge keeps the lane at its gate, as before, when its `verify-and-merge` has n
 never saw. So does one at a gate that conductor decides itself, such as `pr_approval`.
 
 **Dependents start from the updated base.** `merged` is what the readiness rule waits for, and
-a worktree is created by fetching `origin` and fast-forwarding the base branch before it is cut,
-so a dependent that starts after a merge starts from a base that contains it.
+the runner creates an item's worktree by fetching `origin` and cutting it from `origin/<base>`,
+so a dependent that starts after a merge through `verify-and-merge` starts from a base that
+contains it, even when the local base branch is stale or checked out in another worktree
+(#3886). The local base branch is still fast-forwarded where git allows it. A fetch that fails,
+or a base that isn't on `origin`, is a transient start failure: the item stays `ready`, is
+retried, and fails after 5 attempts.
 
 **A failed item blocks its dependents** (it isn't `merged`), and they wait behind it: see
 [Failures and retry](#failures-and-retry).

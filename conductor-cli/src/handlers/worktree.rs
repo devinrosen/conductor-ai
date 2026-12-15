@@ -84,6 +84,7 @@ pub fn handle_worktree(
                     from_pr,
                     force_dirty,
                     pre_health,
+                    from_remote_base: false,
                 },
             )?;
 

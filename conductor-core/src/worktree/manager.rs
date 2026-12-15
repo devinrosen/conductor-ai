@@ -298,6 +298,12 @@ pub struct WorktreeCreateOptions {
     /// When `Some` and the working tree is clean, the redundant `git status`
     /// inside `ensure_base_up_to_date()` is skipped.
     pub pre_health: Option<super::git_helpers::MainHealthStatus>,
+    /// When `true`, cut the worktree from the freshly fetched `origin/<base>`: the
+    /// fetch of `origin` is mandatory (a failure is an error), the base must exist on
+    /// `origin`, and the local base branch's state never changes the start point. The
+    /// queue sets this so a dependent always contains its blockers' merges. Ignored
+    /// when `from_pr` is set.
+    pub from_remote_base: bool,
 }
 
 /// Options for adopting an existing on-disk git worktree into conductor's DB.
@@ -443,6 +449,12 @@ impl<'a> WorktreeManager<'a> {
     /// the redundant `git status --porcelain` call inside `ensure_base_up_to_date()` is
     /// skipped. Callers that already ran `check_main_health()` should pass the result here.
     ///
+    /// The worktree is cut from the local base branch after fast-forwarding it, or from
+    /// `origin/<base>` when the local branch is only behind but couldn't be
+    /// fast-forwarded (for example, because it is checked out in another worktree).
+    /// When `opts.from_remote_base` is `true`, it is always cut from the fetched
+    /// `origin/<base>`, and a failed fetch or a base missing on origin is an error.
+    ///
     /// A `name` with characters other than letters, digits and `- _ . + @`, or that is only `.`
     /// or `..`, is refused with `InvalidInput` before anything changes, also with `from_pr`.
     /// The PR's branch may contain `/`; only the worktree's name may not.
@@ -458,6 +470,7 @@ impl<'a> WorktreeManager<'a> {
             ticket_id,
             force_dirty,
             pre_health,
+            from_remote_base,
         } = opts;
         ensure_safe_worktree_name(name)?;
         let repo_mgr = RepoManager::new(self.conn, self.config);
@@ -531,8 +544,11 @@ impl<'a> WorktreeManager<'a> {
                 &repo.local_path,
                 explicit_base.as_deref(),
                 &repo.default_branch,
-                force_dirty,
-                pre_verified_clean,
+                BaseUpdateOptions {
+                    force_dirty,
+                    pre_verified_clean,
+                    require_remote_base: from_remote_base,
+                },
             )?;
             check_output(git_in(&repo.local_path).args([
                 "branch",

@@ -245,8 +245,10 @@ pub trait QueueHost {
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
 }
 
-/// The worktree for `item`, created from its base branch. An active worktree with the
-/// ticket's name (from an earlier attempt) is reused.
+/// The worktree for `item`, created from the freshly fetched `origin/<base>`, so a
+/// blocker's merge into the base is always in it, even when the local base branch is
+/// stale or checked out in another worktree. A failed fetch is an error. An active
+/// worktree with the ticket's name (from an earlier attempt) is reused.
 pub fn ensure_worktree(conn: &Connection, config: &Config, item: &QueueItem) -> Result<Worktree> {
     let name =
         crate::text_util::worktree_name_for_ticket(&item.ticket_source_id, &item.ticket_title);
@@ -262,6 +264,7 @@ pub fn ensure_worktree(conn: &Connection, config: &Config, item: &QueueItem) -> 
         WorktreeCreateOptions {
             from_branch: Some(item.base_branch.clone()),
             ticket_id: Some(item.ticket_id.clone()),
+            from_remote_base: true,
             ..Default::default()
         },
     )?;
