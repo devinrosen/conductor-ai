@@ -73,6 +73,63 @@ impl MergeLookup for NoLookup {
     fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
         Ok(false)
     }
+    fn merged_pr_of(
+        &self,
+        _: &Repo,
+        _: Option<i64>,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<Option<i64>> {
+        Ok(None)
+    }
+}
+
+/// One `merged_pr_of` call: `(pr, branch, base)`.
+type AskedMerge = (Option<i64>, Option<String>, String);
+
+/// The runner's lookup: nothing closes an issue, and a PR counts as merged outside the queue
+/// when its number or branch is in `merged_prs` / `merged_branches` (#3880).
+#[derive(Default)]
+struct HostLookup {
+    merged_prs: RefCell<HashSet<i64>>,
+    merged_branches: RefCell<HashSet<String>>,
+    fail: Cell<bool>,
+    /// `(pr, branch, base)` of each `merged_pr_of` call.
+    asked: RefCell<Vec<AskedMerge>>,
+    forgets: Cell<u32>,
+}
+
+impl MergeLookup for HostLookup {
+    fn merged_pr_into(&self, _: &Repo, _: &str, _: &str) -> Result<Option<i64>> {
+        Ok(None)
+    }
+    fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn merged_pr_of(
+        &self,
+        _: &Repo,
+        pr: Option<i64>,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<Option<i64>> {
+        self.asked
+            .borrow_mut()
+            .push((pr, branch.map(str::to_string), base.to_string()));
+        if self.fail.get() {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        if let Some(n) = pr.filter(|n| self.merged_prs.borrow().contains(n)) {
+            return Ok(Some(n));
+        }
+        if branch.is_some_and(|b| self.merged_branches.borrow().contains(b)) {
+            return Ok(Some(pr.unwrap_or(99)));
+        }
+        Ok(None)
+    }
+    fn forget(&self) {
+        self.forgets.set(self.forgets.get() + 1);
+    }
 }
 
 /// One `notify_parked` call: label, reason, sign-off needed, PR number.
@@ -128,7 +185,7 @@ struct FakeHost {
     base_syncs: RefCell<Vec<String>>,
     /// `sync_worktree_base` fails with this message.
     base_sync_fails: RefCell<Option<String>>,
-    lookup: NoLookup,
+    lookup: HostLookup,
 }
 
 impl FakeHost {
@@ -158,7 +215,7 @@ impl FakeHost {
             already_fixed_notices: RefCell::default(),
             base_syncs: RefCell::default(),
             base_sync_fails: RefCell::default(),
-            lookup: NoLookup,
+            lookup: HostLookup::default(),
         }
     }
 
@@ -4847,4 +4904,154 @@ fn a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed() {
     .unwrap();
     assert!(err(f.mark("alpha#3", "x", now)).contains("only waits on another item"));
     assert!(err(f.mark("alpha#4", "x", now)).contains("not failed"));
+}
+
+// ---------------------------------------------------------------------------------------
+// A merge-parked item whose PR a person merged outside the queue (#3880)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// `alpha#1` blocks `alpha#2`; `alpha#1` is parked at merge (needing a sign-off when
+    /// `sign_off`) with PR #5, and `alpha#2` waits behind it.
+    fn merge_parked_blocker(&self, sign_off: bool) {
+        self.block("alpha#1", "alpha#2");
+        let one = self.item(1).id;
+        set_pr_number(&self.conn, &one, 5).unwrap();
+        park_item(
+            &self.conn,
+            &one,
+            "verify-and-merge refused",
+            ParkedFrom::Merge,
+            None,
+            sign_off.then_some(SignOff::Needed),
+            None,
+        )
+        .unwrap();
+        park_item(
+            &self.conn,
+            &self.item(2).id,
+            "waiting on alpha#1",
+            ParkedFrom::Dependency,
+            Some(&one),
+            None,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_merge_parked_item_merged_outside_the_queue_becomes_merged_and_releases_its_dependent() {
+    for sign_off in [false, true] {
+        let f = Fixture::new(2);
+        f.merge_parked_blocker(sign_off);
+
+        // Not merged yet: both stay parked.
+        f.tick();
+        assert_eq!(f.item(1).state, QueueState::Parked, "sign_off={sign_off}");
+        assert_eq!(f.item(2).state, QueueState::Parked, "sign_off={sign_off}");
+
+        f.host.lookup.merged_prs.borrow_mut().insert(5);
+        f.host.advance(runner::READINESS_EVERY.as_secs() as i64);
+        let report = f.tick();
+        let one = f.item(1);
+        assert_eq!(one.state, QueueState::Merged, "sign_off={sign_off}");
+        assert_eq!(one.parked_from, None);
+        assert!(report.moved.contains(&one.id));
+        let two = f.item(2);
+        assert_ne!(two.state, QueueState::Parked, "sign_off={sign_off}");
+        assert_eq!(two.parked_from, None);
+        assert!(f.host.lookup.forgets.get() >= 2, "each tick forgets");
+    }
+}
+
+#[test]
+fn a_merge_parked_item_is_matched_by_its_worktree_branch() {
+    let f = Fixture::new(1);
+    let one = f.item(1).id;
+    insert_test_worktree(&f.conn, "wt-a", "r1", "wt-a", "/tmp/wt-a");
+    f.conn
+        .execute(
+            "UPDATE queue_items SET worktree_id = 'wt-a' WHERE id = ?1",
+            [&one],
+        )
+        .unwrap();
+    park_item(
+        &f.conn,
+        &one,
+        "verify-and-merge refused",
+        ParkedFrom::Merge,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    f.host
+        .lookup
+        .merged_branches
+        .borrow_mut()
+        .insert("feat/test".into());
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.state, QueueState::Merged);
+    assert_eq!(
+        item.pr_number,
+        Some(99),
+        "the merged PR's number is recorded"
+    );
+    assert_eq!(
+        f.host.lookup.asked.borrow()[0],
+        (None, Some("feat/test".to_string()), "main".to_string())
+    );
+}
+
+#[test]
+fn a_run_parked_item_is_not_asked_about_an_outside_merge() {
+    let f = Fixture::new(1);
+    let one = f.item(1).id;
+    set_pr_number(&f.conn, &one, 5).unwrap();
+    park_item(
+        &f.conn,
+        &one,
+        "run failed",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    f.host.lookup.merged_prs.borrow_mut().insert(5);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert!(f.host.lookup.asked.borrow().is_empty());
+}
+
+#[test]
+fn a_merge_parked_item_in_a_repo_without_a_github_remote_is_not_asked() {
+    let f = Fixture::new(2);
+    f.merge_parked_blocker(false);
+    f.conn
+        .execute("UPDATE repos SET remote_url = '/tmp/not-github'", [])
+        .unwrap();
+    f.host.lookup.merged_prs.borrow_mut().insert(5);
+    f.host.lookup.fail.set(true);
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert!(f.host.lookup.asked.borrow().is_empty());
+    assert!(report.error.is_none(), "{:?}", report.error);
+}
+
+#[test]
+fn a_failed_outside_merge_lookup_keeps_the_item_parked() {
+    let f = Fixture::new(2);
+    f.merge_parked_blocker(false);
+    f.host.lookup.fail.set(true);
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    let error = report.error.unwrap();
+    assert!(
+        error.contains("checking whether alpha#1's PR merged"),
+        "{error}"
+    );
 }

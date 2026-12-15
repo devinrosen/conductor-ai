@@ -2,8 +2,10 @@
 //!
 //! An item is ready when every ticket that blocks it (a `blocks` edge, from any repo) is
 //! done: the blocker's own queue item is `merged` (or `closed` as already fixed, #3891), or a PR
-//! that closes it merged into the blocker's base branch, or the blocker is closed as completed. Anything else, including a
-//! failed GitHub lookup, keeps the item waiting.
+//! that closes it merged into the blocker's base branch, or the blocker's own PR (from its queue
+//! item or worktree branch) merged into the base, for any tracker (#3880), or the blocker is
+//! closed (as completed, for GitHub). Anything else, including a failed GitHub lookup, keeps the
+//! item waiting.
 //!
 //! An item that waits for another to merge after `queue retry --after` (#3877) stays `pending`
 //! and isn't evaluated: the runner retries it once that item is done.
@@ -14,14 +16,17 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use rusqlite::{named_params, Connection};
+use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::after::waiting_after;
 use super::lane::{Lane, Lanes};
 use super::parking::{needs_person, needs_person_reason, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
-use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState, QueueStatusAfter};
+use super::{
+    list_items, live_item_for_ticket, set_state, worktree_branch, LiveItem, QueueItem, QueueState,
+    QueueStatusAfter,
+};
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -40,6 +45,20 @@ pub trait MergeLookup {
 
     /// Is issue `ticket_source_id` closed as completed (not "not planned")?
     fn closed_as_completed(&self, repo: &Repo, ticket_source_id: &str) -> Result<bool>;
+
+    /// The number of PR `pr`, or of a PR from `branch`, if it merged into `base` in `repo`.
+    /// With neither given the answer is `None`, without asking GitHub.
+    fn merged_pr_of(
+        &self,
+        repo: &Repo,
+        pr: Option<i64>,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<Option<i64>>;
+
+    /// Drop any remembered answers, so the next question asks GitHub again. The runner calls
+    /// it once per tick: a merge made outside the queue must show up (#3880).
+    fn forget(&self) {}
 }
 
 /// A repo's merged PRs for one base, or the message of the failed listing.
@@ -68,6 +87,27 @@ impl Default for GhMergeLookup {
 impl GhMergeLookup {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Run `f` over the merged PRs into `base` in `repo`, listing them the first time.
+    fn with_listing<T>(
+        &self,
+        repo: &Repo,
+        base: &str,
+        f: impl FnOnce(&[serde_json::Value]) -> Result<T>,
+    ) -> Result<T> {
+        let key = (repo.id.clone(), base.to_string());
+        if !self.merged.borrow().contains_key(&key) {
+            let listed = owner_repo(repo)
+                .and_then(|(owner, name)| (self.fetch)(&owner, &name, base))
+                .map_err(|e| e.to_string());
+            self.merged.borrow_mut().insert(key.clone(), listed);
+        }
+        let merged = self.merged.borrow();
+        let prs = merged[&key]
+            .as_ref()
+            .map_err(|e| ConductorError::TicketSync(e.clone()))?;
+        f(prs)
     }
 
     /// A lookup that lists merged PRs through `fetch` instead of `gh`.
@@ -99,26 +139,50 @@ impl MergeLookup for GhMergeLookup {
         base: &str,
     ) -> Result<Option<i64>> {
         let issue = issue_number(ticket_source_id)?;
-        let key = (repo.id.clone(), base.to_string());
-        if !self.merged.borrow().contains_key(&key) {
-            let listed = owner_repo(repo)
-                .and_then(|(owner, name)| (self.fetch)(&owner, &name, base))
-                .map_err(|e| e.to_string());
-            self.merged.borrow_mut().insert(key.clone(), listed);
+        self.with_listing(repo, base, |prs| {
+            let found = crate::github::pr_closing_issue(prs, issue);
+            if found.is_none() && prs.len() >= crate::github::MERGED_PR_LIMIT {
+                return Err(ConductorError::TicketSync(format!(
+                    "{} merged PRs into {base} were listed, the most gh returns, so an older PR \
+                     closing #{ticket_source_id} may be missing",
+                    prs.len()
+                )));
+            }
+            Ok(found)
+        })
+    }
+
+    fn merged_pr_of(
+        &self,
+        repo: &Repo,
+        pr: Option<i64>,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<Option<i64>> {
+        if pr.is_none() && branch.is_none() {
+            return Ok(None);
         }
-        let merged = self.merged.borrow();
-        let prs = merged[&key]
-            .as_ref()
-            .map_err(|e| ConductorError::TicketSync(e.clone()))?;
-        let found = crate::github::pr_closing_issue(prs, issue);
-        if found.is_none() && prs.len() >= crate::github::MERGED_PR_LIMIT {
-            return Err(ConductorError::TicketSync(format!(
-                "{} merged PRs into {base} were listed, the most gh returns, so an older PR \
-                 closing #{ticket_source_id} may be missing",
-                prs.len()
-            )));
-        }
-        Ok(found)
+        self.with_listing(repo, base, |prs| {
+            let found = crate::github::merged_pr_matching(prs, pr, branch);
+            if found.is_none() && prs.len() >= crate::github::MERGED_PR_LIMIT {
+                let what = match (pr, branch) {
+                    (Some(n), _) => format!("#{n}"),
+                    (None, Some(b)) => format!("the PR from {b}"),
+                    (None, None) => unreachable!("checked above"),
+                };
+                return Err(ConductorError::TicketSync(format!(
+                    "{} merged PRs into {base} were listed, the most gh returns, so {what} \
+                     may be missing",
+                    prs.len()
+                )));
+            }
+            Ok(found)
+        })
+    }
+
+    fn forget(&self) {
+        self.merged.borrow_mut().clear();
+        self.closed.borrow_mut().clear();
     }
 
     fn closed_as_completed(&self, repo: &Repo, ticket_source_id: &str) -> Result<bool> {
@@ -148,6 +212,16 @@ impl MergeLookup for StoredLookup {
 
     fn closed_as_completed(&self, _: &Repo, _: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    fn merged_pr_of(
+        &self,
+        _: &Repo,
+        _: Option<i64>,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<Option<i64>> {
+        Ok(None)
     }
 }
 
@@ -286,13 +360,13 @@ struct Blocker {
 /// dependent's base when they share a repo, else the blocker repo's default branch (a PR in
 /// another repo can't merge into a branch of this one).
 fn dependency_base(
-    own: Option<(String, QueueState)>,
+    own: Option<&LiveItem>,
     item: &QueueItem,
     blocker: &Blocker,
     blocker_repo: &Repo,
 ) -> String {
     match own {
-        Some((base, _)) => base,
+        Some(own) => own.base_branch.clone(),
         None if blocker.repo_id == item.repo_id => item.base_branch.clone(),
         None => blocker_repo.default_branch.clone(),
     }
@@ -330,22 +404,28 @@ pub fn evaluate(
     for blocker in &blockers {
         let own = live_item_for_ticket(conn, &blocker.id)?;
         // Merged, or closed as already fixed (#3891): either way it is done.
-        if own.as_ref().is_some_and(|(_, state)| state.is_done()) {
+        if own.as_ref().is_some_and(|own| own.state.is_done()) {
             continue;
         }
         let blocker_repo = repos.get_by_id(&blocker.repo_id)?;
-        let base = dependency_base(own, item, blocker, &blocker_repo);
+        let base = dependency_base(own.as_ref(), item, blocker, &blocker_repo);
+        let own_pr = blocker_pr(conn, blocker, own.as_ref())?;
         let reason = if blocker.source_type == "github" {
-            match github_done(lookup, &blocker_repo, &blocker.source_id, &base) {
+            match github_done(lookup, &blocker_repo, &blocker.source_id, &own_pr, &base) {
                 Ok(true) => continue,
                 Ok(false) => "not_merged".to_string(),
                 Err(e) => format!("lookup_failed: {e}"),
             }
         } else if blocker.state == "closed" {
-            // Jira, Vantage: no merge to look for, only the tracker's own state.
+            // Jira, Vantage: the tracker's own state, when conductor knows it.
             continue;
         } else {
-            "not_merged".to_string()
+            // Or its own PR merged, which a person may have done outside the queue (#3880).
+            match own_pr_merged(lookup, &blocker_repo, &own_pr, &base) {
+                Ok(true) => continue,
+                Ok(false) => "not_merged".to_string(),
+                Err(e) => format!("lookup_failed: {e}"),
+            }
         };
         waiting_on.push(WaitingOn {
             ticket_id: blocker.id.clone(),
@@ -363,8 +443,77 @@ pub fn evaluate(
     })
 }
 
-fn github_done(lookup: &dyn MergeLookup, repo: &Repo, source_id: &str, base: &str) -> Result<bool> {
+/// The blocker's own PR as far as conductor knows it: the PR number of its live queue item, and
+/// the branch of that item's worktree, else of the blocker's newest worktree in its repo.
+pub(super) struct OwnPr {
+    pub(super) pr: Option<i64>,
+    pub(super) branch: Option<String>,
+}
+
+/// A queue item's PR number and the branch of its worktree, when it has one.
+pub(super) fn own_pr_of(
+    conn: &Connection,
+    pr: Option<i64>,
+    worktree_id: Option<&str>,
+) -> Result<OwnPr> {
+    let branch = match worktree_id {
+        Some(wt) => worktree_branch(conn, wt)?,
+        None => None,
+    };
+    Ok(OwnPr { pr, branch })
+}
+
+fn blocker_pr(conn: &Connection, blocker: &Blocker, own: Option<&LiveItem>) -> Result<OwnPr> {
+    let mut found = own_pr_of(
+        conn,
+        own.and_then(|o| o.pr_number),
+        own.and_then(|o| o.worktree_id.as_deref()),
+    )?;
+    if found.branch.is_none() {
+        found.branch = conn
+            .query_row(
+                "SELECT branch FROM worktrees WHERE ticket_id = :t AND repo_id = :r \
+                 ORDER BY created_at DESC LIMIT 1",
+                named_params! { ":t": blocker.id, ":r": blocker.repo_id },
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+    Ok(found)
+}
+
+/// The number of the PR that merged into `base` for this item, if one did. None without asking
+/// when conductor knows no PR or branch for it, or its repo has no GitHub remote.
+pub(super) fn merged_own_pr(
+    lookup: &dyn MergeLookup,
+    repo: &Repo,
+    own: &OwnPr,
+    base: &str,
+) -> Result<Option<i64>> {
+    if own.pr.is_none() && own.branch.is_none() {
+        return Ok(None);
+    }
+    if crate::github::parse_github_remote(&repo.remote_url).is_none() {
+        return Ok(None);
+    }
+    lookup.merged_pr_of(repo, own.pr, own.branch.as_deref(), base)
+}
+
+fn own_pr_merged(lookup: &dyn MergeLookup, repo: &Repo, own: &OwnPr, base: &str) -> Result<bool> {
+    Ok(merged_own_pr(lookup, repo, own, base)?.is_some())
+}
+
+fn github_done(
+    lookup: &dyn MergeLookup,
+    repo: &Repo,
+    source_id: &str,
+    own: &OwnPr,
+    base: &str,
+) -> Result<bool> {
     if lookup.merged_pr_into(repo, source_id, base)?.is_some() {
+        return Ok(true);
+    }
+    if own_pr_merged(lookup, repo, own, base)? {
         return Ok(true);
     }
     lookup.closed_as_completed(repo, source_id)
@@ -460,7 +609,8 @@ pub fn refresh(
 /// is evaluated with what the database knows: a blocker is done when its own queue item is
 /// `merged` or `closed`, or it is a closed ticket of another tracker. With no blocker left the entry says
 /// `ready`, like `refresh`, but the stored state stays. A blocker that only GitHub knows is done
-/// is still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
+/// (a closing PR, or its own PR from its queue item or worktree branch, merged into the base) is
+/// still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
 /// whether it was closed as completed isn't stored.)
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
     let mut items = list_items(conn)?;
