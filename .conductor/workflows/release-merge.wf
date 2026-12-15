@@ -1,0 +1,27 @@
+workflow release-merge {
+  meta {
+    title       = "Release: merge"
+    description = "Merge an approved release PR at the approved head. Called by release after its gate; a repo replaces it to merge its own way"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Release"
+  }
+
+  // What release passes. A repo's replacement can use any of them; it must merge only at
+  // approved_head and fail when it can't merge. release checks the head before this workflow
+  // (check-release-head) and the merge after it (confirm-release-merged).
+  inputs {
+    pr_number default = ""
+    approved_head default = ""
+    release_branch default = ""
+    default_branch default = ""
+    merge_method default = "rebase"
+    repo default = ""
+    version default = ""
+  }
+
+  script merge-release {
+    run = ".conductor/scripts/merge-release.sh"
+    env = { PR_NUMBER = "{{pr_number}}" REPO = "{{repo}}" APPROVED_HEAD = "{{approved_head}}" MERGE_METHOD = "{{merge_method}}" DRY_RUN = "{{dry_run}}" }
+  }
+}

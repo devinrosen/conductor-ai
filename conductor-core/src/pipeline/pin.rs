@@ -30,6 +30,41 @@ struct PipelineConfig {
     cache_ttl: BTreeMap<String, CacheTtl>,
     /// `[ci]`: whether the repo's PRs run any CI (#3812).
     ci: Option<CiConfig>,
+    /// `[release]`: the `release` workflow's settings (#3842).
+    release: Option<ReleaseConfig>,
+}
+
+/// `[release]` in `pipeline.toml` (#3842): the plain values the pipeline base's `release`
+/// workflow reads. The scripts read the table from the release branch
+/// (`lib-release-config.sh`); conductor parses it here so that a bad value or an unknown key
+/// is refused like any other `pipeline.toml` error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseConfig {
+    /// `[release] milestone`: the GitHub milestone title whose issues must all be closed, with
+    /// `{version}` replaced by the release's version. Unset means `"{version}"`; `""` skips the
+    /// milestone check (a repo that tracks releases elsewhere, such as Jira).
+    pub milestone: Option<String>,
+    /// `[release] merge_method`: how the base `release-merge` merges the release PR.
+    #[serde(default)]
+    pub merge_method: ReleaseMergeMethod,
+    /// `[release] check_before_merge`: what a person must check before approving, shown at
+    /// the gate. Unset: "the notes and the test results".
+    pub check_before_merge: Option<String>,
+    /// `[release] after_merge`: the steps left to do by hand after the merge, printed by the
+    /// last step, with `{version}` replaced.
+    #[serde(default)]
+    pub after_merge: Vec<String>,
+}
+
+/// `[release] merge_method`: rebase (the default), squash or merge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseMergeMethod {
+    #[default]
+    Rebase,
+    Squash,
+    Merge,
 }
 
 /// `[ci]` in `pipeline.toml` (#3812).
@@ -124,9 +159,9 @@ pub enum ReviewDelivery {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineToml {
     /// The pinned base version. `None` only in a file whose content is a non-empty
-    /// `[models]` or `[cache_ttl]` table and/or a `[review]`, `[agents]` or `[ci]` table (a
-    /// repo not on the base may still override its own briefs' models or set its review, agent
-    /// or CI settings).
+    /// `[models]` or `[cache_ttl]` table and/or a `[review]`, `[agents]`, `[ci]` or `[release]`
+    /// table (a repo not on the base may still override its own briefs' models or set its
+    /// review, agent, CI or release settings).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
@@ -138,6 +173,8 @@ pub struct PipelineToml {
     pub cache_ttl: BTreeMap<String, CacheTtl>,
     /// `[ci]`, when the file has one.
     pub ci: Option<CiConfig>,
+    /// `[release]`, when the file has one.
+    pub release: Option<ReleaseConfig>,
 }
 
 /// Where a repo's pin file lives.
@@ -170,7 +207,7 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
 /// unless the file has a non-empty `[models]` or `[cache_ttl]` table, or a `[review]`,
-/// `[agents]` or `[ci]` table.
+/// `[agents]`, `[ci]` or `[release]` table.
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
@@ -198,7 +235,8 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
             && config.cache_ttl.is_empty()
             && config.review.is_none()
             && config.agents.is_none()
-            && config.ci.is_none() =>
+            && config.ci.is_none()
+            && config.release.is_none() =>
         {
             return Err(ConductorError::InvalidInput(format!(
                 "{origin} has no `base` version"
@@ -213,11 +251,13 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         agents: config.agents,
         cache_ttl: config.cache_ttl,
         ci: config.ci,
+        release: config.release,
     })
 }
 
 /// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
-/// has only `[models]`, `[cache_ttl]`, `[review]`, `[agents]` and/or `[ci]` tables.
+/// has only `[models]`, `[cache_ttl]`, `[review]`, `[agents]`, `[ci]` and/or `[release]`
+/// tables.
 pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
     parse_pipeline_toml(text, origin).map(|p| p.base)
 }
@@ -677,6 +717,53 @@ mod tests {
         let msg = err_of("base = \"0.30.0\"\n[ci]\npr_check = false\n");
         assert!(msg.contains("pipeline.toml"), "{msg}");
         assert!(msg.contains("unknown field `pr_check`"), "{msg}");
+    }
+
+    #[test]
+    fn release_table_parses_and_defaults() {
+        let release_of = |text: &str| parse_pipeline_toml(text, "t").unwrap().release;
+        let r = release_of(
+            "base = \"0.32.0\"\n[release]\nmilestone = \"\"\nmerge_method = \"squash\"\n\
+             check_before_merge = \"Test the build on a real iPhone\"\n\
+             after_merge = [\"Tag v{version}\", \"Close the milestone\"]\n",
+        )
+        .unwrap();
+        assert_eq!(r.milestone.as_deref(), Some(""));
+        assert_eq!(r.merge_method, ReleaseMergeMethod::Squash);
+        assert_eq!(
+            r.check_before_merge.as_deref(),
+            Some("Test the build on a real iPhone")
+        );
+        assert_eq!(r.after_merge, vec!["Tag v{version}", "Close the milestone"]);
+
+        let r = release_of("base = \"0.32.0\"\n[release]\n").unwrap();
+        assert_eq!(r, ReleaseConfig::default());
+        assert_eq!(r.merge_method, ReleaseMergeMethod::Rebase);
+        assert_eq!(r.milestone, None);
+        assert!(r.after_merge.is_empty());
+        assert_eq!(release_of("base = \"0.32.0\"\n"), None);
+    }
+
+    #[test]
+    fn release_only_file_has_no_pin() {
+        let dir = repo_with(Some("[release]\nmerge_method = \"merge\"\n"));
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let release = read_pipeline_toml(dir.path()).unwrap().unwrap().release;
+        assert_eq!(
+            release.map(|r| r.merge_method),
+            Some(ReleaseMergeMethod::Merge)
+        );
+    }
+
+    #[test]
+    fn bad_release_entries_are_refused_and_named() {
+        let msg = err_of("base = \"0.32.0\"\n[release]\nmerge_method = \"fast-forward\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("fast-forward"), "{msg}");
+        let msg = err_of("base = \"0.32.0\"\n[release]\nmilestones = \"x\"\n");
+        assert!(msg.contains("unknown field `milestones`"), "{msg}");
+        let msg = err_of("base = \"0.32.0\"\n[release]\nafter_merge = \"one line\"\n");
+        assert!(msg.contains("after_merge"), "{msg}");
     }
 
     #[test]

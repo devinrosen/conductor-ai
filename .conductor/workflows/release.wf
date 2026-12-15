@@ -1,0 +1,168 @@
+workflow release {
+  meta {
+    title       = "Release"
+    description = "Take a finished release branch to a release PR with drafted notes, ask a person at a gate, then merge it at the approved head and print what is left by hand"
+    trigger     = "manual"
+    targets     = ["worktree"] // a worktree cut from the release branch: --from release/<version>
+    group       = "Release"
+  }
+
+  // "" takes the version from the release branch's name (release/<version>). When given, it
+  // must match it.
+  inputs {
+    version default = ""
+  }
+
+  // The release branch, version, settings ([release] in .conductor/pipeline.toml on the release
+  // branch) and readiness: queue idle, milestone done, no PR open against the branch, the
+  // default branch merged in, branch CI green, worktree on the branch's tip. Every reason is
+  // reported. release_pr_open: a run already opened the release PR (a resume or a second run).
+  script check-release-ready {
+    run     = ".conductor/scripts/check-release-ready.sh"
+    env     = { BASE_BRANCH = "{{feature_base_branch}}" VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 900
+  }
+
+  // The repo's hooks (pipeline/README.md, "Release workflow"). Each is skipped when no layer has
+  // it. A hook refuses by ending with a script that writes FLOW_STOP: <reason>, which stops the
+  // run; a failing one fails it. A hook step can export release_gate_note (shown at the gate) or
+  // release_manual_step (printed by release-done); hook-release-test's steps are named
+  // release-test-* and put a one-line result in their context.
+  call workflow hook-release-check {
+    optional = true
+    inputs {
+      version        = "{{release_version}}"
+      release_branch = "{{release_branch}}"
+      default_branch = "{{release_default_branch}}"
+      start_sha      = "{{release_start_sha}}"
+      repo           = "{{release_repo}}"
+    }
+  }
+
+  // A failed test stops the run here, before anything is pushed.
+  call workflow hook-release-test {
+    optional = true
+    inputs {
+      version        = "{{release_version}}"
+      release_branch = "{{release_branch}}"
+      default_branch = "{{release_default_branch}}"
+      start_sha      = "{{release_start_sha}}"
+      repo           = "{{release_repo}}"
+    }
+  }
+
+  // The version commit, made in the worktree and not pushed. It must skip when the commit is
+  // already there, so that a resume or a second run makes no second commit.
+  call workflow hook-release-version {
+    optional = true
+    inputs {
+      version        = "{{release_version}}"
+      release_branch = "{{release_branch}}"
+      default_branch = "{{release_default_branch}}"
+      start_sha      = "{{release_start_sha}}"
+      repo           = "{{release_repo}}"
+    }
+  }
+
+  // HEAD to the release branch, fast-forward only, leased on the tested tip.
+  script push-release {
+    run = ".conductor/scripts/push-release.sh"
+    env = { RELEASE_BRANCH = "{{release_branch}}" START_SHA = "{{release_start_sha}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  // The notes, only for a PR not opened yet: a reused PR keeps its description.
+  unless check-release-ready.release_pr_open {
+    script fetch-release-changes {
+      run     = ".conductor/scripts/fetch-release-changes.sh"
+      env     = { RELEASE_BRANCH = "{{release_branch}}" DEFAULT_BRANCH = "{{release_default_branch}}" VERSION = "{{release_version}}" REPO = "{{release_repo}}" PRIOR_CONTEXTS = "{{prior_contexts}}" }
+      timeout = 900
+    }
+
+    call write-release-notes {
+      output  = "release-notes"
+      retries = 1
+    }
+  }
+
+  script open-release-pr {
+    run = ".conductor/scripts/open-release-pr.sh"
+    env = { RELEASE_BRANCH = "{{release_branch}}" DEFAULT_BRANCH = "{{release_default_branch}}" VERSION = "{{release_version}}" REPO = "{{release_repo}}" MERGE_METHOD = "{{release_merge_method}}" NOTES_FILE = "{{notes_file}}" PRIOR_CONTEXTS = "{{prior_contexts}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  // The PR's CI, where the repo has any.
+  script wait-for-release-checks {
+    run     = ".conductor/scripts/wait-for-pr-checks.sh"
+    env     = { PR_NUMBER = "{{release_pr_number}}" REQUIRED_CHECKS = "" DRY_RUN = "{{dry_run}}" }
+    timeout = 3000
+  }
+
+  script release-gate-prompt {
+    run = ".conductor/scripts/release-gate-prompt.sh"
+    env = { VERSION = "{{release_version}}" PR_NUMBER = "{{release_pr_number}}" PR_URL = "{{release_pr_url}}" HEAD_SHA = "{{release_head_sha}}" DEFAULT_BRANCH = "{{release_default_branch}}" MERGE_METHOD = "{{release_merge_method}}" CHECK_BEFORE_MERGE = "{{release_check_before_merge}}" PRIOR_CONTEXTS = "{{prior_contexts}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  // Nothing reaches the default branch without this approval. on_reject = continue, so that
+  // a rejection is posted on the PR: record-release-rejection then stops the run with the
+  // note, and only the approved branch below merges.
+  gate human_review {
+    prompt     = "{{release_gate_prompt}}"
+    timeout    = "72h"
+    on_timeout = fail
+    on_reject  = continue
+  }
+
+  if human_review.rejected {
+    script record-release-rejection {
+      run = ".conductor/scripts/record-release-rejection.sh"
+      env = { NOTE = "{{human_review.feedback}}" PR_NUMBER = "{{release_pr_number}}" REPO = "{{release_repo}}" HEAD_SHA = "{{release_approved_head}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" DRY_RUN = "{{dry_run}}" }
+    }
+  }
+
+  unless human_review.rejected {
+    // The approved head is still the PR's and the branch's: checked here, in the parent, so a
+    // repo's own release-merge can't skip it.
+    script check-release-head {
+      run = ".conductor/scripts/check-release-head.sh"
+      env = { PR_NUMBER = "{{release_pr_number}}" REPO = "{{release_repo}}" APPROVED_HEAD = "{{release_approved_head}}" RELEASE_BRANCH = "{{release_branch}}" DEFAULT_BRANCH = "{{release_default_branch}}" DRY_RUN = "{{dry_run}}" }
+    }
+
+    // Replaceable (pipeline/README.md, "Replaceable workflows"): the base merges by
+    // [release] merge_method with --match-head-commit.
+    call workflow release-merge {
+      inputs {
+        pr_number      = "{{release_pr_number}}"
+        approved_head  = "{{release_approved_head}}"
+        release_branch = "{{release_branch}}"
+        default_branch = "{{release_default_branch}}"
+        merge_method   = "{{release_merge_method}}"
+        repo           = "{{release_repo}}"
+        version        = "{{release_version}}"
+      }
+    }
+
+    script confirm-release-merged {
+      run = ".conductor/scripts/confirm-release-merged.sh"
+      env = { PR_NUMBER = "{{release_pr_number}}" REPO = "{{release_repo}}" APPROVED_HEAD = "{{release_approved_head}}" DEFAULT_BRANCH = "{{release_default_branch}}" DRY_RUN = "{{dry_run}}" }
+    }
+
+    call workflow hook-release-after-merge {
+      optional = true
+      inputs {
+        version        = "{{release_version}}"
+        release_branch = "{{release_branch}}"
+        default_branch = "{{release_default_branch}}"
+        start_sha      = "{{release_start_sha}}"
+        repo           = "{{release_repo}}"
+        pr_number      = "{{release_pr_number}}"
+        pr_url         = "{{release_pr_url}}"
+        head_sha       = "{{release_approved_head}}"
+        merge_commit   = "{{release_merge_commit}}"
+      }
+    }
+
+    script release-done {
+      run = ".conductor/scripts/release-done.sh"
+      env = { VERSION = "{{release_version}}" PR_NUMBER = "{{release_pr_number}}" PR_URL = "{{release_pr_url}}" MERGE_COMMIT = "{{release_merge_commit}}" DEFAULT_BRANCH = "{{release_default_branch}}" MILESTONE = "{{release_milestone}}" AFTER_MERGE = "{{release_after_merge}}" PRIOR_CONTEXTS = "{{prior_contexts}}" DRY_RUN = "{{dry_run}}" }
+    }
+  }
+}

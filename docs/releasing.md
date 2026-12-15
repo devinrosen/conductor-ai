@@ -19,6 +19,25 @@ Per-issue PRs target the release branch and are squash-merged, one issue per PR,
 
 A PR that changes a pipeline script, a workflow or a template has extra checks: see [Pipeline changes](development.md#pipeline-changes).
 
+## Release workflow
+
+The `release` workflow runs steps 3 to 5 of [CLAUDE.md](../CLAUDE.md#steps) in order: the checks, the smokes, the release commit, the release PR with drafted notes, a person's approval, and the rebase-merge. Its steps, hooks and settings are in [pipeline/README.md](../pipeline/README.md#release-workflow). The sections below stay the manual steps, and the fallback when the workflow can't be used, for example when the release's own changes break it.
+
+Start it from a worktree cut from the release branch, when the milestone is done:
+
+```bash
+conductor worktree create conductor-ai chore-release-X.Y.Z --from release/X.Y.Z
+conductor workflow run release conductor-ai chore-release-X.Y.Z --wait --json
+```
+
+- **Not while the milestone queue runs an item.** The run needs the agent-run slot, so `check-release-ready` refuses while an item is running or merging. Wait for the queue, or stop it with `conductor queue stop`.
+- **What it checks first:** the `X.Y.Z` milestone has no open issues, no PR is open against the branch, the branch contains `main`, its checks aren't failing, and (conductor-ai's `hook-release-check`) a patch release adds no migration. It refuses with every reason it finds.
+- **What it runs:** the build, `cargo test --workspace`, clippy, the format check and `.conductor/tests/run.sh`; the dry-run smokes of `ticket-to-pr`, `iterate-pr`, `review-pr` and `verify-and-merge` and of the workflows that call them, with the branch build (on a copy of the home when the release adds a migration); and `smoke-downstream.sh` with the branch build. A failure stops the run before anything is pushed.
+- **Then:** `bump.sh X.Y.Z` (skipped when the release commit is already there), the push to `release/X.Y.Z`, the notes from the merged PRs in the previous release's format, and the release PR with a `<!-- release-pr-only -->` block holding the rebase-merge instruction and the test results.
+- **The gate**, in the TUI, the iPhone app or the CLI, shows the version, the PR, the test results, whether there is a migration, and the breaking changes. Read the notes in the PR before approving; edit them there if needed. Approve to rebase-merge the PR at the head shown; a push after the approval stops the merge. Reject with a note to leave the PR open: the note is posted on it and the run stops.
+- **After the merge** it prints what is left: wait for the Release workflow to tag `vX.Y.Z`, then run `scripts/release/finish.sh X.Y.Z` from the main checkout ([Finishing](#finishing)). The run never runs `finish.sh` itself, because `finish.sh` reinstalls the `conductor` the run is using.
+- **A resumed or repeated run** makes no second release commit and no second PR: it reuses the open PR, and its notes, as they are.
+
 ## Smoke before releasing
 
 Before the release commit, using the `conductor` binary built from the release branch:
