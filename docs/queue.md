@@ -28,20 +28,35 @@ notification is `queue.item_parked` (#3848).
   the run to answer, a child run's when the gate is in one, and `step_id` the gate an answer has
   to name. For a `gated` item whose answered run waits
   for a slot (see [Gates and slots](#gates-and-slots)), WAITS ON says
-  `answered at gate <step>; waiting for a free slot`, and the JSON has a `waiting_for_slot`
-  object (`run_id`, `step_name`, `answered_at`; `null` otherwise). For a `ready` item held by a merge into its
+  `answered at gate <step>; waiting for a free slot`, STATE shows `ready` (the gate needs no
+  person any more), and the JSON has a `waiting_for_slot` object (`run_id`, `step_name`,
+  `answered_at`; `null` otherwise). Its JSON `state` stays `gated`. For a `ready` item held by a merge into its
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise). A `merging` item whose gate was answered while another PR merges has the same
   object, and WAITS ON says `answered at gate <step>; waiting for #298 to merge`.
+  - **`needs_person`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has
+    a `needs_person` boolean. It is true when the item's run or merge waits at a gate a person
+    has to answer (`waiting_gate` is set), when it failed, and when it needs a sign-off. It is
+    false for everything else: a gate that was answered (the item waits for a slot or a merge),
+    a gate conductor decides itself (`pr_checks`, `quality_gate`), and an item that only waits
+    behind another one. One function in conductor-core decides it, and `queue wait` and the
+    colors below use the same one. The runner's `queue.item_parked` and `queue.empty`
+    notifications don't call it: they report only failed and sign-off items, which always need a
+    person, so they never report an answered gate. `state` doesn't change when a
+    gate is answered, so a client that asks whether to bother a person should read
+    `needs_person`, not `state`.
   - **Finished items** (`merged` and `cancelled`) are hidden, and the last line counts them, for
     example `24 finished items hidden (use --all to show them)`. `--all` shows them.
     `conductor_queue_status` leaves them out too and returns their count in `finished_hidden`;
     its input `all: true` returns every item. `--json` always has every item.
-  - **Color.** On a terminal the state is red when it needs a person to fix or sign off
-    (`failed`, `sign-off`), yellow at a gate (`gated`, and `merging` while its run
-    waits at one), cyan in progress (`running`, `merging`), and dim when there is nothing to do
-    for it now (`pending`, `waiting`, `merged`, `cancelled`). Piped output and `NO_COLOR` have no
+  - **Color.** On a terminal the color follows `needs_person` first: red when the item needs a
+    person to fix or sign off (`failed`, `sign-off`), yellow at a gate a person has to answer
+    (`gated`, and `merging` while its run waits at one). Otherwise it follows the shown state:
+    the default color for `ready` (also an answered `gated` item waiting for a slot) and
+    `approved`, cyan in progress (`running`, `merging`, and `gated` at a gate conductor decides
+    itself), and dim when there is nothing to do for it now (`pending`, `waiting`, `merged`,
+    `cancelled`). Piped output and `NO_COLOR` have no
     color. `--color always` or `--color never` overrides both (the default is `auto`). `--json`
     never has color.
 - `GET /api/queue` in `conductor-web` returns the same fields for the iPhone app, without the
@@ -64,7 +79,8 @@ notification is `queue.item_parked` (#3848).
 
 `conductor queue wait [--repo <slug>]... [--timeout <secs>] [--json]` blocks until something
 happens that a person or session should know about. It only reads the database: no `gh` calls,
-and no changes to the items.
+and no changes to the items. It returns `gate_waiting` or `parked` for exactly the items whose
+`needs_person` is true in `queue status --json`, so an answered gate never makes it return.
 
 | Exit | `outcome` | Returned when |
 |---|---|---|

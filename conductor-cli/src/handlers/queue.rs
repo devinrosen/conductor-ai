@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, ParkKind, Placement, QueueState, RunnerStatus,
+    self, AddReport, AddSource, GhMergeLookup, NeedsPerson, Placement, QueueState, RunnerStatus,
     StatusEntry,
 };
 
@@ -212,18 +212,30 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 /// The STATE column: the state, or for a stored `parked` what it means: `failed`, `sign-off`
 /// (`queue approve` gives it) or `waiting` behind an item it depends on. The style goes with it.
 fn state_label(e: &StatusEntry) -> (&'static str, Style) {
-    let style = match e.item.state {
-        QueueState::Parked | QueueState::Failed => match queue::park_kind(&e.item) {
-            Some(ParkKind::Waiting) => color::MUTED,
-            _ => color::ATTENTION,
-        },
-        QueueState::Gated => color::WAITING_FOR_PERSON,
-        QueueState::Merging if e.waiting_gate.is_some() => color::WAITING_FOR_PERSON,
-        QueueState::Merging | QueueState::Running => color::ACTIVE,
-        QueueState::Approved | QueueState::Ready => color::DEFAULT,
-        QueueState::Pending | QueueState::Merged | QueueState::Cancelled => color::MUTED,
+    let shown = e.shown_state();
+    // The color follows `needs_person` first (#3867): an open person gate is yellow, a failure
+    // or a sign-off red. Anything else only waits or is in progress.
+    let style = if let Some(reason) = e.needs_person_reason() {
+        match reason {
+            NeedsPerson::Gate => color::WAITING_FOR_PERSON,
+            NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
+        }
+    } else if shown == QueueState::Ready.as_str() {
+        // Also a `gated` item whose answered gate waits for a free slot.
+        color::DEFAULT
+    } else {
+        match e.item.state {
+            QueueState::Approved | QueueState::Ready => color::DEFAULT,
+            // A gate conductor decides itself (`pr_checks`, `quality_gate`): it is working on it.
+            QueueState::Gated | QueueState::Merging | QueueState::Running => color::ACTIVE,
+            QueueState::Parked
+            | QueueState::Failed
+            | QueueState::Pending
+            | QueueState::Merged
+            | QueueState::Cancelled => color::MUTED,
+        }
     };
-    (e.item.shown_state(), style)
+    (shown, style)
 }
 
 /// The line that says how many finished items the table leaves out.
@@ -433,7 +445,12 @@ mod tests {
     }
 
     fn merging_at_a_gate() -> StatusEntry {
-        let mut waiting = entry(QueueState::Merging, None);
+        at_a_gate(QueueState::Merging)
+    }
+
+    /// An item of `state` whose run waits at an open `human_review` gate.
+    fn at_a_gate(state: QueueState) -> StatusEntry {
+        let mut waiting = entry(state, None);
         waiting.waiting_gate = Some(WaitGateSummary {
             run_id: "GATERUN3".into(),
             workflow_name: "verify-and-merge".into(),
@@ -448,6 +465,18 @@ mod tests {
             waiting_since: None,
         });
         waiting
+    }
+
+    /// A `gated` item whose gate was answered and whose run waits for a free slot.
+    fn answered_waiting_for_a_slot() -> StatusEntry {
+        let mut held = entry(QueueState::Gated, None);
+        held.item.parked_reason = None;
+        held.waiting_for_slot = Some(WaitingForSlot {
+            run_id: "GATERUN3".into(),
+            step_name: "review-stop".into(),
+            answered_at: "2026-12-13T10:00:00Z".into(),
+        });
+        held
     }
 
     fn parked_behind_another() -> StatusEntry {
@@ -470,7 +499,11 @@ mod tests {
                 "sign-off ",
             ),
             (entry(QueueState::Failed, None), RED, "failed   "),
-            (entry(QueueState::Gated, None), YELLOW, "gated    "),
+            (at_a_gate(QueueState::Gated), YELLOW, "gated    "),
+            // An answered gate waiting for a slot reads as ready, in ready's color (#3867).
+            (answered_waiting_for_a_slot(), "", "ready    "),
+            // Only a gate conductor decides itself (`pr_checks`, `quality_gate`) is open.
+            (entry(QueueState::Gated, None), CYAN, "gated    "),
             (merging_at_a_gate(), YELLOW, "merging  "),
             (entry(QueueState::Merging, None), CYAN, "merging  "),
             (entry(QueueState::Running, None), CYAN, "running  "),
@@ -691,21 +724,20 @@ mod tests {
 
     #[test]
     fn status_text_shows_an_answered_run_waiting_for_a_slot() {
-        let mut held = entry(QueueState::Gated, None);
-        held.item.parked_reason = None;
-        held.waiting_for_slot = Some(WaitingForSlot {
-            run_id: "GATERUN3".into(),
-            step_name: "review-stop".into(),
-            answered_at: "2026-12-13T10:00:00Z".into(),
-        });
+        let held = answered_waiting_for_a_slot();
+        assert_eq!(held.shown_state(), "ready");
+        assert!(!held.needs_person());
         let text = plain_text(std::slice::from_ref(&held));
-        assert!(text.contains("gated"), "{text}");
+        assert!(text.contains(" ready     main"), "{text}");
+        assert!(!text.contains("gated"), "{text}");
         assert!(
             text.ends_with("answered at gate review-stop; waiting for a free slot"),
             "{text}"
         );
 
         let json = conductor_core::queue::status_json(&[held], &RunnerStatus::default());
+        assert_eq!(json["items"][0]["state"], "gated");
+        assert_eq!(json["items"][0]["needs_person"], false);
         assert_eq!(
             json["items"][0]["waiting_for_slot"],
             serde_json::json!({

@@ -686,6 +686,11 @@ fn all_tools() -> Vec<Tool> {
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
              (any repo). Finished (merged and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
+             `needs_person` is true when the item's run or merge waits at a gate a person has \
+             to answer, it failed, or it needs a sign-off, and false otherwise: an answered gate \
+             (whose item keeps state `gated` while it waits for a slot), a gate conductor \
+             decides itself (`pr_checks`, `quality_gate`) and an item waiting behind another. \
+             Use it to decide whether to involve a person. \
              `waiting_gate` is set while a `gated` or `merging` item's run waits for a person at a \
              gate: the `run_id` and `step_id` to answer (conductor_approve_gate or \
              conductor_reject_gate), `step_name`, `gate_type`, `prompt` and `waiting_since`; \

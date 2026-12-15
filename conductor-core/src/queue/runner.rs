@@ -699,6 +699,7 @@ fn check_queue_empty(
         .iter()
         .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
         .collect();
+    // A failure or a sign-off is listed because it needs a person; a dependency park only waits.
     let of_kind = |kind: ParkKind| -> Vec<String> {
         parked
             .iter()
@@ -1059,6 +1060,7 @@ fn park(
         .map(|(id, _)| super::get_item(conn, id).map(|i| i.label()))
         .collect::<Result<_>>()?;
     let parked = super::get_item(conn, &item.id)?;
+    // A failure or sign-off park always needs a person, so it always notifies.
     host.notify_parked(
         conn,
         config,

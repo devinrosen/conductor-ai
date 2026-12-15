@@ -9,8 +9,11 @@
 //! The loop only reads the database. It never calls [`refresh`](super::refresh), which asks
 //! `gh` and writes item states.
 //!
-//! A gate counts while it is open, whatever the item's state says: a `merging` item can wait at
-//! one, and a `gated` item whose gate was just answered doesn't need a person any more.
+//! Which items need a person is [`super::needs_person`], the rule `queue status` uses too. (The
+//! runner's park and `queue.empty` notifications don't call it: they cover only failed and
+//! sign-off items, which always need a person.) A gate counts while it is open, whatever the item's state says: a
+//! `merging` item can wait at one, and a `gated` item whose gate was just answered doesn't need
+//! a person any more.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -20,7 +23,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::parking::{is_root, park_kind, ParkKind};
+use super::parking::{needs_person_reason, park_kind, NeedsPerson, ParkKind};
 use super::readiness::try_waiting_gate;
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
@@ -180,10 +183,11 @@ fn evaluate(
     let mut others = Vec::new();
     for item in items {
         let waiting_gate = try_waiting_gate(conn, &item)?;
-        let cause = if waiting_gate.is_some() {
-            QueueWaitCause::Gate
-        } else if is_root(&item) {
-            QueueWaitCause::Parked
+        let cause = if let Some(reason) = needs_person_reason(&item, waiting_gate.as_ref()) {
+            match reason {
+                NeedsPerson::Gate => QueueWaitCause::Gate,
+                NeedsPerson::Failure | NeedsPerson::SignOff => QueueWaitCause::Parked,
+            }
         } else if item.state == QueueState::Parked {
             QueueWaitCause::Dependency
         } else if item.state.is_left_to_run() {
@@ -674,6 +678,11 @@ mod tests {
             .unwrap();
         assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
 
+        // A merge whose gate was answered waits for the lane, not a person (#3867).
+        f.gate("alpha#2", "merge2", "human_review", true);
+        answer(&f, "merge2");
+        assert_eq!(f.wait(&[]).outcome, QueueWaitOutcome::Timeout);
+
         f.no_runner();
         f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
         let s = f.wait(&[]);
@@ -682,6 +691,104 @@ mod tests {
             causes(&s),
             [("alpha#1".to_string(), QueueWaitCause::LeftToRun)]
         );
+    }
+
+    /// Answer the gate of `run` as a person would.
+    fn answer(f: &Fixture, run: &str) {
+        f.conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_approved_at = '2026-01-01T00:01:00Z', \
+                 gate_approved_by = 'someone', ended_at = '2026-01-01T00:01:00Z', \
+                 status = 'completed' WHERE workflow_run_id = ?1",
+                [run],
+            )
+            .unwrap();
+    }
+
+    /// `needs_person` for the item, with its gate read from the database.
+    fn needs(f: &Fixture, spec: &str) -> bool {
+        let item = resolve_item(&f.conn, spec).unwrap();
+        let gate = try_waiting_gate(&f.conn, &item).unwrap();
+        crate::queue::needs_person(&item, gate.as_ref())
+    }
+
+    #[test]
+    fn needs_person_for_each_case() {
+        let f = Fixture::new();
+        // A gate a person has to answer, in a ticket run and in a merge.
+        f.gate("alpha#1", "run1", "human_approval", false);
+        f.gate("alpha#2", "merge2", "human_review", true);
+        assert!(needs(&f, "alpha#1"));
+        assert!(needs(&f, "alpha#2"));
+
+        // Gates conductor decides itself.
+        f.gate("alpha#3", "run3", "pr_checks", false);
+        f.gate("beta#9", "merge9", "quality_gate", true);
+        assert!(!needs(&f, "alpha#3"));
+        assert!(!needs(&f, "beta#9"));
+
+        // Answered: the run waits for a slot, the merge for the lane.
+        answer(&f, "run1");
+        answer(&f, "merge2");
+        assert!(!needs(&f, "alpha#1"));
+        assert!(!needs(&f, "alpha#2"));
+
+        // Failed (from the run, from the merge, a legacy row) and a sign-off.
+        f.park("alpha#1", ParkedFrom::Run, None);
+        f.park("alpha#2", ParkedFrom::Merge, None);
+        f.park("alpha#3", ParkedFrom::Merge, Some(SignOff::Needed));
+        assert!(needs(&f, "alpha#1"));
+        assert!(needs(&f, "alpha#2"));
+        assert!(needs(&f, "alpha#3"));
+        f.set(QueueState::Failed, &["alpha#1"]);
+        assert!(needs(&f, "alpha#1"));
+
+        // Only waiting behind another item.
+        f.park("beta#9", ParkedFrom::Dependency, None);
+        assert!(!needs(&f, "beta#9"));
+
+        for state in [
+            QueueState::Pending,
+            QueueState::Ready,
+            QueueState::Running,
+            QueueState::Approved,
+            QueueState::Merged,
+            QueueState::Cancelled,
+        ] {
+            f.set(state, &["beta#9"]);
+            assert!(!needs(&f, "beta#9"), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn an_answered_gate_waiting_for_a_slot_shows_ready_and_keeps_gated() {
+        let f = Fixture::new();
+        f.gate("alpha#1", "run1", "human_approval", false);
+        let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+        let open = entries
+            .iter()
+            .find(|e| e.item.label() == "alpha#1")
+            .unwrap();
+        assert!(open.needs_person());
+        assert_eq!(open.needs_person_reason(), Some(NeedsPerson::Gate));
+        assert_eq!(open.shown_state(), "gated");
+
+        answer(&f, "run1");
+        let entries = crate::queue::snapshot(&f.conn, &f.config).unwrap();
+        let (pos, held) = entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.item.label() == "alpha#1")
+            .unwrap();
+        assert!(held.waiting_for_slot.is_some());
+        assert!(!held.needs_person());
+        assert_eq!(held.needs_person_reason(), None);
+        assert_eq!(held.shown_state(), "ready");
+        let json = crate::queue::status_json(&entries, &RunnerStatus::default());
+        let item = &json["items"][pos];
+        assert_eq!(item["state"], "gated");
+        assert_eq!(item["needs_person"], false);
+        assert_eq!(item["waiting_for_slot"]["step_name"], "the-gate");
     }
 
     #[test]
