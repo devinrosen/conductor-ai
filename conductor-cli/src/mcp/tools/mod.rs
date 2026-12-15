@@ -870,9 +870,10 @@ fn all_tools() -> Vec<Tool> {
              the review pipeline, the merge asks a person at its `human_review` gate; in a repo \
              with a pipeline base before 0.31.0 the item waits for a sign-off instead, with a \
              notification, and `conductor_queue_approve` resumes it. `queue.empty` fires when nothing is left to \
-             run. A usage-admission refusal holds starts \
-             until the window resets. If a runner is already running, reports it and cancels \
-             its pending stop. See the runner's state in `conductor_queue_status`.",
+             run. A usage-admission refusal of a ticket run holds ticket runs until the \
+             window resets; merges are still checked, and a refused merge holds both. If a \
+             runner is already running, reports it, cancels its pending stop and clears a usage \
+             hold so the next launch is checked again. See the runner's state in `conductor_queue_status`.",
             schema(&[]),
         ),
         Tool::new(

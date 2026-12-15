@@ -71,6 +71,8 @@ struct FakeHost {
     admit_calls: Cell<u32>,
     /// `Some(resets_at)`: admission refuses, naming that reset time.
     refuse: RefCell<Option<Option<DateTime<Utc>>>>,
+    /// Admission of these workflows refuses, naming the reset time; asked before `refuse`.
+    refuse_workflows: RefCell<HashMap<String, Option<DateTime<Utc>>>>,
     launch_fails: Cell<bool>,
     /// Workflows `admit` reports as not found.
     missing_workflows: RefCell<HashSet<String>>,
@@ -103,6 +105,7 @@ impl FakeHost {
             admitted_workflows: RefCell::default(),
             admit_calls: Cell::new(0),
             refuse: RefCell::new(None),
+            refuse_workflows: RefCell::default(),
             launch_fails: Cell::new(false),
             missing_workflows: RefCell::default(),
             worktree_failures: Cell::new(0),
@@ -182,7 +185,13 @@ impl QueueHost for FakeHost {
                 "Workflow '{workflow}' not found in any of the configured workflow directories"
             )));
         }
-        match *self.refuse.borrow() {
+        let refused = self
+            .refuse_workflows
+            .borrow()
+            .get(workflow)
+            .copied()
+            .or(*self.refuse.borrow());
+        match refused {
             Some(resets_at) => Err(ConductorError::UsageAdmissionRefused(Box::new(refusal(
                 resets_at,
             )))),
@@ -1915,11 +1924,211 @@ fn an_admission_refusal_holds_the_merge_and_leaves_the_item_approved() {
     assert_eq!(f.item(1).state, QueueState::Approved);
     assert!(f.host.merge_launches.borrow().is_empty());
     assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+    assert_eq!(f.state.borrow().merge_hold_until(), Some(resets));
 
     *f.host.refuse.borrow_mut() = None;
     f.host.advance(601);
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Merging);
+    assert_eq!(f.state.borrow().merge_hold_until(), None);
+    assert_eq!(f.runner().admission_hold_until, None);
+}
+
+// ---------------------------------------------------------------------------------------
+// A hold per kind of launch (#3875)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// How many times admission was asked about `workflow`.
+    fn admits_of(&self, workflow: &str) -> usize {
+        self.host
+            .admitted_workflows
+            .borrow()
+            .iter()
+            .filter(|w| *w == workflow)
+            .count()
+    }
+
+    /// Item 1 running, then item 2's ticket run refused until `resets` (two slots, so the
+    /// refusal comes while item 1 still runs, as in #3875).
+    fn refuse_second_ticket(&mut self, resets: DateTime<Utc>) {
+        assert_eq!(self.tick().started, vec![self.item(1).id]);
+        self.config.queue.max_concurrent = 2;
+        self.host
+            .refuse_workflows
+            .borrow_mut()
+            .insert(DEFAULT_WORKFLOW.to_string(), Some(resets));
+        assert!(self.tick().started.is_empty());
+        assert_eq!(self.item(2).state, QueueState::Ready);
+        assert_eq!(self.admits_of(DEFAULT_WORKFLOW), 2);
+        assert_eq!(
+            self.runner().admission_hold_until,
+            Some(resets.to_rfc3339())
+        );
+    }
+}
+
+#[test]
+fn a_refused_ticket_run_does_not_hold_a_merge_that_fits() {
+    let mut f = Fixture::new(2);
+    let resets = f.host.now() + chrono::Duration::seconds(3600);
+    f.refuse_second_ticket(resets);
+
+    f.host.advance(120);
+    f.finish_approved(1);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+    assert_eq!(f.item(1).state, QueueState::Merging);
+    // The admitted merge leaves the ticket hold in place: item 2 still waits for its reset.
+    assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+    assert_eq!(f.state.borrow().merge_hold_until(), None);
+    assert_eq!(f.item(2).state, QueueState::Ready);
+    assert_eq!(f.admits_of(DEFAULT_WORKFLOW), 2);
+}
+
+#[test]
+fn a_held_ticket_run_is_not_checked_again_at_every_poll() {
+    let mut f = Fixture::new(2);
+    let resets = f.host.now() + chrono::Duration::seconds(600);
+    f.refuse_second_ticket(resets);
+
+    for _ in 0..5 {
+        f.host.advance(100);
+        assert!(f.tick().started.is_empty());
+    }
+    assert_eq!(f.admits_of(DEFAULT_WORKFLOW), 2);
+
+    // After the reset the usual check decides again.
+    f.host.refuse_workflows.borrow_mut().clear();
+    f.host.advance(101);
+    assert_eq!(f.tick().started, vec![f.item(2).id]);
+    assert_eq!(f.admits_of(DEFAULT_WORKFLOW), 3);
+    assert_eq!(f.runner().admission_hold_until, None);
+}
+
+#[test]
+fn a_merge_that_does_not_fit_is_refused_and_waits_for_the_reset() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_approved(1);
+    let resets = f.host.now() + chrono::Duration::seconds(600);
+    f.host
+        .refuse_workflows
+        .borrow_mut()
+        .insert(MERGE_WORKFLOW.to_string(), Some(resets));
+
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(f.host.merge_launches.borrow().is_empty());
+    assert_eq!(f.admits_of(MERGE_WORKFLOW), 1);
+    // A refused merge holds merges, and ticket runs too: a ticket run is bigger.
+    assert_eq!(f.state.borrow().merge_hold_until(), Some(resets));
+    assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+
+    let calls = f.host.admit_calls.get();
+    for _ in 0..5 {
+        f.host.advance(100);
+        f.tick();
+    }
+    assert_eq!(f.host.admit_calls.get(), calls, "nothing is checked before the reset");
+    assert_eq!(f.item(1).state, QueueState::Approved);
+
+    f.host.refuse_workflows.borrow_mut().clear();
+    f.host.advance(101);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+    assert_eq!(f.state.borrow().merge_hold_until(), None);
+    assert_eq!(f.runner().admission_hold_until, None);
+}
+
+#[test]
+fn a_merge_refusal_keeps_a_later_ticket_hold() {
+    let mut f = Fixture::new(2);
+    let ticket_resets = f.host.now() + chrono::Duration::seconds(3600);
+    f.refuse_second_ticket(ticket_resets);
+
+    f.finish_approved(1);
+    let merge_resets = f.host.now() + chrono::Duration::seconds(600);
+    f.host
+        .refuse_workflows
+        .borrow_mut()
+        .insert(MERGE_WORKFLOW.to_string(), Some(merge_resets));
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert_eq!(f.state.borrow().merge_hold_until(), Some(merge_resets));
+    assert_eq!(
+        f.runner().admission_hold_until,
+        Some(ticket_resets.to_rfc3339())
+    );
+
+    // The merge's reset ends the merge hold only; the ticket run still waits for its own.
+    f.host
+        .refuse_workflows
+        .borrow_mut()
+        .remove(MERGE_WORKFLOW);
+    f.host.advance(601);
+    assert_eq!(f.tick().merges_started, vec![f.item(1).id]);
+    assert_eq!(
+        f.runner().admission_hold_until,
+        Some(ticket_resets.to_rfc3339())
+    );
+    assert_eq!(f.admits_of(DEFAULT_WORKFLOW), 2);
+}
+
+#[test]
+fn clearing_the_holds_makes_the_next_launch_checked_again() {
+    let mut f = Fixture::new(2);
+    let resets = f.host.now() + chrono::Duration::seconds(3600);
+    f.refuse_second_ticket(resets);
+
+    // Cleared, the next tick checks again; still refused, it holds again.
+    assert!(runner::clear_holds(&f.conn).unwrap());
+    assert!(!runner::clear_holds(&f.conn).unwrap(), "nothing left to clear");
+    assert_eq!(f.runner().admission_hold_until, None);
+    assert!(f.tick().started.is_empty());
+    assert_eq!(f.admits_of(DEFAULT_WORKFLOW), 3);
+    assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+
+    // Cleared once it fits, it starts.
+    runner::clear_holds(&f.conn).unwrap();
+    f.host.refuse_workflows.borrow_mut().clear();
+    assert_eq!(f.tick().started, vec![f.item(2).id]);
+}
+
+#[test]
+fn clearing_the_holds_ends_a_live_runners_merge_hold() {
+    let f = Fixture::new(1);
+    f.tick();
+    f.finish_approved(1);
+    let resets = f.host.now() + chrono::Duration::seconds(3600);
+    f.host
+        .refuse_workflows
+        .borrow_mut()
+        .insert(MERGE_WORKFLOW.to_string(), Some(resets));
+    f.tick();
+    assert_eq!(f.state.borrow().merge_hold_until(), Some(resets));
+
+    assert!(runner::clear_holds(&f.conn).unwrap());
+    f.host.refuse_workflows.borrow_mut().clear();
+    assert_eq!(f.tick().merges_started, vec![f.item(1).id]);
+    assert_eq!(f.admits_of(MERGE_WORKFLOW), 2);
+    assert_eq!(f.state.borrow().merge_hold_until(), None);
+}
+
+#[test]
+fn a_new_claim_clears_the_hold() {
+    let f = Fixture::new(1);
+    let resets = f.host.now() + chrono::Duration::seconds(3600);
+    *f.host.refuse.borrow_mut() = Some(Some(resets));
+    f.tick();
+    assert_eq!(f.runner().admission_hold_until, Some(resets.to_rfc3339()));
+
+    assert_eq!(f.claim(RUNNER), Claim::Claimed);
+    let status = f.runner();
+    assert_eq!(status.admission_hold_until, None);
+    assert_eq!(status.admission_message, None);
+    *f.host.refuse.borrow_mut() = None;
+    assert_eq!(f.tick().started, vec![f.item(1).id]);
 }
 
 #[test]

@@ -173,8 +173,10 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
         _ => "Queue runner: not running (start it with `conductor queue run`)".to_string(),
     };
     if let Some(until) = &r.admission_hold_until {
+        // A refused merge's hold lives in the runner's memory, so status can't show it (#3875).
         out.push_str(&format!(
-            "\n  starts held until {until}: {}",
+            "\n  ticket runs held until {until}: {}; merges are still checked unless a refused \
+             merge holds them (`conductor queue run` checks again now)",
             r.admission_message
                 .as_deref()
                 .unwrap_or("usage admission refused")
@@ -400,8 +402,13 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("starts held until 2099-01-01T00:00:00+00:00: over the 5-hour threshold")
+            text.contains(
+                "ticket runs held until 2099-01-01T00:00:00+00:00: over the 5-hour threshold; \
+                 merges are still checked"
+            ),
+            "{text}"
         );
+        assert!(text.contains("`conductor queue run` checks again now"), "{text}");
         assert!(text.contains("last error: boom"));
     }
 

@@ -303,7 +303,8 @@ pub enum QueueCommands {
     /// Start the queue runner: one detached process per machine that starts ready items
     /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
     /// one at a time with verify-and-merge and moves each item along. Reports the runner
-    /// already running, and cancels its pending stop
+    /// already running, cancels its pending stop and clears a usage hold, so the next launch
+    /// is checked again
     Run {
         /// Run the loop in this process instead of starting a detached one
         #[arg(long)]
