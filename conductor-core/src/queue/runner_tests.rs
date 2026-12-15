@@ -124,6 +124,10 @@ struct FakeHost {
     answer_during_worktree: RefCell<Option<String>>,
     /// `already_fixed` of each `notify_parked` call (#3891).
     already_fixed_notices: RefCell<Vec<bool>>,
+    /// Ids of the items whose worktree got the new base before a retry after another (#3877).
+    base_syncs: RefCell<Vec<String>>,
+    /// `sync_worktree_base` fails with this message.
+    base_sync_fails: RefCell<Option<String>>,
     lookup: NoLookup,
 }
 
@@ -152,6 +156,8 @@ impl FakeHost {
             steal_claim: Cell::new(false),
             answer_during_worktree: RefCell::default(),
             already_fixed_notices: RefCell::default(),
+            base_syncs: RefCell::default(),
+            base_sync_fails: RefCell::default(),
             lookup: NoLookup,
         }
     }
@@ -369,6 +375,20 @@ impl QueueHost for FakeHost {
 
     fn notify_queue_empty(&self, _: &Connection, _: &Config, summary: &QueueEmptySummary) {
         self.empties.borrow_mut().push(summary.clone());
+    }
+
+    fn sync_worktree_base(
+        &self,
+        _: &Connection,
+        _: &Config,
+        item: &QueueItem,
+        _: &Worktree,
+    ) -> Result<()> {
+        if let Some(message) = self.base_sync_fails.borrow().clone() {
+            return Err(ConductorError::InvalidInput(message));
+        }
+        self.base_syncs.borrow_mut().push(item.id.clone());
+        Ok(())
     }
 }
 
@@ -4300,4 +4320,523 @@ fn the_queue_empty_summary_counts_closed_and_lists_already_fixed_items() {
     assert_eq!(empties[0].already_fixed, vec!["alpha#1", "alpha#2"]);
     assert_eq!(empties[0].closed, 0);
     assert!(empties[0].failed.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Retry after another item, and being fixed (#3877)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// Park the item `label` as failed by hand, with no run.
+    fn fail(&self, label: &str) {
+        park_item(
+            &self.conn,
+            &self.item_of(label).id,
+            "failed at verify: boom",
+            ParkedFrom::Run,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+
+    /// `queue retry <label> [--from-step] --after <after>`.
+    fn retry_after(
+        &self,
+        label: &str,
+        request: RetryRequest,
+        after: &str,
+    ) -> Result<RetryOutcome> {
+        retry_item_after(&self.conn, label, &request, &NoClose, Some(after))
+    }
+
+    /// Start alpha#1 and fail its run at step `verify`; alpha#2 then takes the slot.
+    fn first_run_fails(&self) -> String {
+        self.tick();
+        let run = self.item(1).workflow_run_id.unwrap();
+        self.fail_step(&run, "verify", "boom", 0);
+        self.tick();
+        assert_eq!(self.item(1).state, QueueState::Parked);
+        assert_eq!(self.item(2).state, QueueState::Running);
+        run
+    }
+
+    /// Take alpha#2 through its review and merge.
+    fn second_merges(&self) {
+        self.finish_approved(2);
+        self.tick();
+        let merge = self.item(2).merge_run_id.unwrap();
+        self.set_run_status(&merge, "completed");
+    }
+
+    fn mark(&self, label: &str, note: &str, now: DateTime<Utc>) -> Result<QueueItem> {
+        mark_fixing(&self.conn, label, note, None, now)
+    }
+}
+
+#[test]
+fn retry_after_waits_for_the_other_item_then_starts_over_on_the_new_base() {
+    let f = Fixture::new(2);
+    f.first_run_fails();
+    let one = f.item(1);
+    assert!(needs_person(&one, None));
+
+    let outcome = f
+        .retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    assert_eq!(outcome.action, RetryAction::StartOver);
+    assert_eq!(outcome.after.as_deref(), Some("alpha#2"));
+    assert!(!outcome.after_done);
+    let message = outcome.message(true);
+    assert!(
+        message.contains("waits for alpha#2 to merge, then it starts a new run"),
+        "{message}"
+    );
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert!(!needs_person(&one, None));
+    assert_eq!(one.parked_reason, None);
+    // Its run is kept until the release, so a failed wait still offers a resume.
+    assert!(one.workflow_run_id.is_some());
+
+    // It waits while alpha#2 runs and merges.
+    f.tick();
+    f.second_merges();
+    assert_eq!(f.item(1).state, QueueState::Pending);
+    assert_eq!(f.launches(), 2);
+    assert!(f.host.base_syncs.borrow().is_empty());
+
+    // alpha#2 merged: alpha#1 gets the new base, then starts over.
+    let report = f.tick();
+    assert_eq!(f.item(2).state, QueueState::Merged);
+    assert_eq!(*f.host.base_syncs.borrow(), vec![one.id.clone()]);
+    assert_eq!(report.started, vec![one.id.clone()]);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(one.after, None);
+    assert_eq!(f.launches(), 3);
+}
+
+#[test]
+fn retry_after_with_a_step_resumes_the_run_once_the_other_item_merged() {
+    let f = Fixture::new(2);
+    let run = f.first_run_fails();
+    let outcome = f
+        .retry_after(
+            "alpha#1",
+            RetryRequest::Resume(Some("verify".into())),
+            "alpha#2",
+        )
+        .unwrap();
+    assert_eq!(outcome.action, RetryAction::Resume);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert_eq!(one.resume_from_step.as_deref(), Some("verify"));
+    let entries = readiness::refresh(&f.conn, &f.config, &NoLookup).unwrap();
+    let after = entries[0].waiting_after.clone().unwrap();
+    assert_eq!(after.label(), "alpha#2");
+    assert_eq!(after.then(), "resume from step verify");
+
+    f.tick();
+    f.second_merges();
+    f.tick();
+    assert_eq!(*f.host.base_syncs.borrow(), vec![one.id.clone()]);
+    assert_eq!(
+        *f.host.resumes.borrow(),
+        vec![(run.clone(), Some("verify".to_string()))]
+    );
+    assert_eq!(f.item(1).state, QueueState::Running);
+    // No new run: it resumed.
+    assert_eq!(f.launches(), 2);
+}
+
+#[test]
+fn retry_after_of_a_failed_merge_runs_the_merge_only_after_the_other_item_merged() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_approved(1);
+    f.tick();
+    let merge = f.item(1).merge_run_id.unwrap();
+    f.fail_merge(&merge, "verify-and-merge: CI failed on main");
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(f.item(2).state, QueueState::Running);
+
+    let outcome = f
+        .retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    assert_eq!(outcome.action, RetryAction::MergeAgain);
+    assert_eq!(f.host.merge_launches.borrow().len(), 1);
+
+    f.tick();
+    f.finish_approved(2);
+    f.tick();
+    // alpha#2's merge runs; alpha#1's waits for it.
+    assert_eq!(f.host.merge_launches.borrow().len(), 2);
+    assert_eq!(f.item(1).state, QueueState::Pending);
+    let merge = f.item(2).merge_run_id.unwrap();
+    f.set_run_status(&merge, "completed");
+
+    let report = f.tick();
+    assert_eq!(f.item(2).state, QueueState::Merged);
+    // verify-and-merge brings the new base in itself: no sync from the runner.
+    assert!(f.host.base_syncs.borrow().is_empty());
+    assert_eq!(report.merges_started, vec![one.id.clone()]);
+    let launches = f.host.merge_launches.borrow();
+    assert_eq!(launches.len(), 3);
+    assert_eq!(launches[2].0, one.id);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Merging);
+    assert_ne!(one.merge_run_id.as_deref(), Some(merge.as_str()));
+}
+
+#[test]
+fn a_waiting_retry_is_failed_again_when_the_other_item_fails() {
+    let f = Fixture::new(2);
+    f.first_run_fails();
+    f.retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    let parked_before = f.host.parked.borrow().len();
+
+    let run = f.item(2).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "tests failed", 0);
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Run));
+    assert_eq!(one.after, None);
+    assert!(needs_person(&one, None));
+    let reason = one.parked_reason.unwrap();
+    assert!(
+        reason.starts_with("alpha#2, which it waited on, failed: ") && reason.contains("tests"),
+        "{reason}"
+    );
+    let parked = f.host.parked.borrow();
+    assert_eq!(parked.len(), parked_before + 2, "{parked:?}");
+    assert!(parked
+        .iter()
+        .any(|(label, r, _, _)| label == "alpha#1" && *r == reason));
+}
+
+#[test]
+fn a_waiting_retry_is_failed_again_when_the_other_item_needs_a_sign_off_or_leaves() {
+    for case in ["sign-off", "removed", "cancelled"] {
+        let f = Fixture::new(3);
+        f.fail("alpha#1");
+        f.retry_after("alpha#1", RetryRequest::Default, "alpha#3")
+            .unwrap();
+        let three = f.item(3).id;
+        match case {
+            "sign-off" => park_item(
+                &f.conn,
+                &three,
+                "needs sign-off",
+                ParkedFrom::Merge,
+                None,
+                Some(SignOff::Needed),
+                None,
+            )
+            .unwrap(),
+            "removed" => {
+                remove_item(&f.conn, &three).unwrap();
+            }
+            _ => set_state(&f.conn, &three, QueueState::Cancelled, None).unwrap(),
+        }
+        f.tick();
+        let one = f.item(1);
+        assert_eq!(one.state, QueueState::Parked, "{case}");
+        let reason = one.parked_reason.unwrap();
+        let want = if case == "sign-off" {
+            "alpha#3, which it waited on, needs a sign-off"
+        } else {
+            "alpha#3 left the queue before it merged; retry alpha#1 again"
+        };
+        assert_eq!(reason, want, "{case}");
+        assert!(
+            f.host
+                .parked
+                .borrow()
+                .iter()
+                .any(|(label, r, _, _)| label == "alpha#1" && r == want),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_base_that_does_not_merge_into_the_worktree_fails_the_retry_with_the_reason() {
+    let f = Fixture::new(2);
+    f.first_run_fails();
+    f.retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    f.tick();
+    f.second_merges();
+    *f.host.base_sync_fails.borrow_mut() = Some("merging origin/main conflicts in a.rs".into());
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    let reason = one.parked_reason.unwrap();
+    assert!(
+        reason.starts_with("couldn't merge main into its worktree after alpha#2 merged: ")
+            && reason.contains("a.rs"),
+        "{reason}"
+    );
+    assert_eq!(f.launches(), 2);
+}
+
+#[test]
+fn retry_after_an_item_that_already_merged_retries_at_the_next_poll() {
+    let f = Fixture::new(2);
+    f.first_run_fails();
+    set_state(&f.conn, &f.item(2).id, QueueState::Merged, None).unwrap();
+    let outcome = f
+        .retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    assert!(outcome.after_done);
+    assert!(
+        outcome.message(true).contains("alpha#2 already merged"),
+        "{}",
+        outcome.message(true)
+    );
+    let report = f.tick();
+    assert_eq!(report.started, vec![f.item(1).id]);
+    assert_eq!(f.host.base_syncs.borrow().len(), 1);
+}
+
+#[test]
+fn retry_after_refuses_what_it_cannot_wait_for() {
+    let f = Fixture::new(4);
+    f.fail("alpha#1");
+    let refused = |after: &str, request: RetryRequest| -> String {
+        match f.retry_after("alpha#1", request, after) {
+            Err(ConductorError::QueueRetryRefused(r)) => r.message,
+            other => panic!("expected a refusal for {after}, got {other:?}"),
+        }
+    };
+    assert!(refused("alpha#9", RetryRequest::Default).contains("queue it first"));
+    assert!(refused("alpha#1", RetryRequest::Default).contains("itself"));
+    set_state(&f.conn, &f.item(4).id, QueueState::Cancelled, None).unwrap();
+    assert!(refused("alpha#4", RetryRequest::Default).contains("isn't queued"));
+
+    // A target that needs a person: retry or mark it first.
+    f.fail("alpha#2");
+    let message = refused("alpha#2", RetryRequest::Default);
+    assert!(message.contains("conductor queue fixing alpha#2"), "{message}");
+    // ... but one being fixed is fine.
+    f.mark("alpha#2", "fixing CI", Utc::now()).unwrap();
+    f.retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    assert_eq!(f.item(1).state, QueueState::Pending);
+
+    // A cycle through another wait: alpha#2 can't wait for alpha#1, which waits for it.
+    let message = match f.retry_after("alpha#2", RetryRequest::Default, "alpha#1") {
+        Err(ConductorError::QueueRetryRefused(r)) => r.message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(
+        message.contains("alpha#1 can't merge before alpha#2 (alpha#2 -> alpha#1)"),
+        "{message}"
+    );
+    // Nothing changed.
+    assert_eq!(park_kind(&f.item(2)), Some(ParkKind::BeingFixed));
+}
+
+#[test]
+fn retry_after_refuses_a_cycle_through_blocks_and_close_as_fixed() {
+    let f = Fixture::new(3);
+    // alpha#1 blocks alpha#2, which blocks alpha#3: alpha#3 can't merge before alpha#1.
+    f.block("alpha#1", "alpha#2");
+    f.block("alpha#2", "alpha#3");
+    f.fail("alpha#1");
+    parking::reconcile_parked(&f.conn).unwrap();
+    let message = match f.retry_after("alpha#1", RetryRequest::Default, "alpha#3") {
+        Err(ConductorError::QueueRetryRefused(r)) => r.message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(
+        message.contains("(alpha#1 -> alpha#2 -> alpha#3)"),
+        "{message}"
+    );
+    assert_eq!(f.item(1).state, QueueState::Parked);
+
+    // close_as_fixed finishes the item now, so it can't wait.
+    let f = Fixture::new(2);
+    f.tick();
+    f.finish_already_fixed(1, true);
+    f.tick();
+    let message = match f.retry_after("alpha#1", RetryRequest::CloseAsFixed, "alpha#2") {
+        Err(ConductorError::QueueRetryRefused(r)) => r.message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(message.contains("--after"), "{message}");
+}
+
+#[test]
+fn a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge() {
+    let f = Fixture::new(3);
+    f.block("alpha#1", "alpha#3");
+    f.fail("alpha#1");
+    parking::reconcile_parked(&f.conn).unwrap();
+    assert_eq!(f.item(3).parked_from, Some(ParkedFrom::Dependency));
+
+    let outcome = f
+        .retry_after("alpha#1", RetryRequest::Default, "alpha#2")
+        .unwrap();
+    assert_eq!(outcome.unparked, vec!["alpha#3".to_string()]);
+    let three = f.item(3);
+    assert_eq!(three.state, QueueState::Pending);
+    assert_eq!(three.parked_reason, None);
+
+    for entries in [
+        readiness::refresh(&f.conn, &f.config, &NoLookup).unwrap(),
+        readiness::snapshot(&f.conn, &f.config).unwrap(),
+    ] {
+        let one = &entries[0];
+        assert_eq!(one.item.state, QueueState::Pending);
+        assert!(!one.needs_person());
+        assert_eq!(one.waiting_after.as_ref().unwrap().label(), "alpha#2");
+        // alpha#3 waits for alpha#1 to merge, and nothing says it failed.
+        let three = &entries[2];
+        assert_eq!(three.item.state, QueueState::Pending);
+        assert_eq!(three.waiting_on[0].reason, "not_merged");
+        assert!(!three.needs_person());
+    }
+    // A retry of the waiting item is refused and names what it waits for.
+    let err = retry_spec(&f.conn, "alpha#1", None).unwrap_err().to_string();
+    assert!(err.contains("already waits for alpha#2"), "{err}");
+}
+
+#[test]
+fn an_item_being_fixed_waits_needs_no_person_and_holds_its_dependents() {
+    let f = Fixture::new(2);
+    f.block("alpha#1", "alpha#2");
+    f.fail("alpha#1");
+    let marked = f.mark("alpha#1", "  fixing the test on the PR ", Utc::now()).unwrap();
+    let mark = marked.being_fixed.clone().unwrap();
+    assert_eq!(mark.note, "fixing the test on the PR");
+    assert_eq!(park_kind(&marked), Some(ParkKind::BeingFixed));
+    assert_eq!(marked.shown_state(), "waiting");
+    assert!(!needs_person(&marked, None));
+    assert!(marked.being_fixed_now().is_some());
+
+    f.tick();
+    let two = f.item(2);
+    assert_eq!(two.parked_from, Some(ParkedFrom::Dependency));
+    assert_eq!(two.parked_reason.as_deref(), Some("waiting on alpha#1"));
+    assert_eq!(f.launches(), 0);
+    assert!(f.host.parked.borrow().is_empty());
+    // A retry of the dependent names the root as being fixed, not as failed.
+    let err = retry_spec(&f.conn, "alpha#2", None).unwrap_err().to_string();
+    assert!(
+        err.contains("waits on alpha#1, which is being fixed (fixing the test on the PR)"),
+        "{err}"
+    );
+
+    // Marking again replaces the note and restarts the clock.
+    let later = Utc::now() + chrono::Duration::minutes(30);
+    let again = f.mark("alpha#1", "now on main", later).unwrap();
+    let again_mark = again.being_fixed.unwrap();
+    assert_eq!(again_mark.note, "now on main");
+    assert!(again_mark.until > mark.until);
+
+    // A retry ends the mark.
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Pending);
+    assert_eq!(one.being_fixed, None);
+}
+
+#[test]
+fn a_being_fixed_mark_that_runs_out_needs_a_person_again_and_is_announced_once() {
+    let f = Fixture::new(1);
+    f.tick();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "boom", 0);
+    f.tick();
+    assert_eq!(f.host.parked.borrow().len(), 1);
+    assert_eq!(f.host.empties.borrow().len(), 1);
+
+    f.mark("alpha#1", "fixing it", f.host.now()).unwrap();
+    f.tick();
+    assert_eq!(f.host.parked.borrow().len(), 1);
+    assert_eq!(f.launches(), 1);
+
+    // Four hours later the mark has run out.
+    f.host.advance(4 * 3600 + 60);
+    let report = f.tick();
+    let one = f.item(1);
+    assert!(report.moved.contains(&one.id));
+    assert_eq!(one.being_fixed, None);
+    assert_eq!(one.state, QueueState::Parked);
+    assert!(needs_person(&one, None));
+    {
+        let parked = f.host.parked.borrow();
+        assert_eq!(parked.len(), 2);
+        let reason = &parked[1].1;
+        assert!(
+            reason.starts_with("marked as being fixed (\"fixing it\") 4h ago, and the mark ran out: ")
+                && reason.contains("boom"),
+            "{reason}"
+        );
+    }
+    // The queue was busy while the fix was under way, and is empty again now.
+    let empties = f.host.empties.borrow().clone();
+    assert_eq!(empties.len(), 2);
+    assert_eq!(empties[1].failed, vec!["alpha#1".to_string()]);
+
+    f.tick();
+    assert_eq!(f.host.parked.borrow().len(), 2, "announced once");
+}
+
+#[test]
+fn a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed() {
+    let f = Fixture::new(4);
+    f.fail("alpha#1");
+    f.mark("alpha#1", "fixing", Utc::now()).unwrap();
+    let cleared = clear_fixing(&f.conn, "alpha#1").unwrap();
+    assert_eq!(cleared.being_fixed, None);
+    assert_eq!(park_kind(&cleared), Some(ParkKind::Failed));
+    assert!(clear_fixing(&f.conn, "alpha#1")
+        .unwrap_err()
+        .to_string()
+        .contains("isn't marked"));
+
+    // Validation.
+    let now = Utc::now();
+    let err = |r: Result<QueueItem>| r.unwrap_err().to_string();
+    assert!(err(f.mark("alpha#1", "   ", now)).contains("empty"));
+    assert!(err(f.mark("alpha#1", &"x".repeat(201), now)).contains("200"));
+    assert!(err(mark_fixing(&f.conn, "alpha#1", "x", Some(0), now)).contains("1 to 24"));
+    assert!(err(mark_fixing(&f.conn, "alpha#1", "x", Some(25), now)).contains("1 to 24"));
+    let marked = mark_fixing(&f.conn, "alpha#1", "x", Some(24), now).unwrap();
+    assert!(marked.being_fixed.unwrap().counts_at(now + chrono::Duration::hours(23)));
+
+    // A sign-off, an already-fixed item, one waiting behind another and a pending one.
+    let two = f.item(2).id;
+    park_item(
+        &f.conn,
+        &two,
+        "needs sign-off",
+        ParkedFrom::Merge,
+        None,
+        Some(SignOff::Needed),
+        None,
+    )
+    .unwrap();
+    assert!(err(f.mark("alpha#2", "x", now)).contains("conductor queue approve alpha#2"));
+    let three = f.item(3).id;
+    park_item(
+        &f.conn,
+        &three,
+        "waiting on alpha#1",
+        ParkedFrom::Dependency,
+        Some(&f.item(1).id),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(err(f.mark("alpha#3", "x", now)).contains("only waits on another item"));
+    assert!(err(f.mark("alpha#4", "x", now)).contains("not failed"));
 }

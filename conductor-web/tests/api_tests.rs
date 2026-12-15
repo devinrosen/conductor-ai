@@ -1282,6 +1282,11 @@ async fn contract_queue_lists_unfinished_items() {
     // Only the failed #2 needs a person; #3 runs and #4 waits behind #2.
     let needs: Vec<&Value> = items.iter().map(|i| &i["needs_person"]).collect();
     assert_eq!(needs, [&json!(true), &json!(false), &json!(false)]);
+    // No item waits for another to merge or is being fixed (#3877): both keys are there, null.
+    for item in items {
+        assert!(item["waiting_after"].is_null(), "{item}");
+        assert!(item["being_fixed"].is_null(), "{item}");
+    }
 
     // The same JSON as `conductor queue status --json` gives for these entries.
     let (conn, config) = (server.conn(), Config::default());

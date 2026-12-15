@@ -86,6 +86,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_approve",
     // Writes the retry; a --from-step retry reads the failed run's steps.
     "conductor_queue_retry",
+    // Writes the being-fixed mark.
+    "conductor_queue_fixing",
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
@@ -711,7 +713,13 @@ fn all_tools() -> Vec<Tool> {
              do, the recommended one first, each with `action` (`merge_again`, `resume`, \
              `start_over` or `close_as_fixed`), `from_step` to pass on and `description`. It needs a sign-off \
              (`sign_off` `needed`). Or it only waits on another item (`parked_from` \
-             `dependency`), named in `parked_on`. `retry` is null for any item that didn't \
+             `dependency`), named in `parked_on`. A failed item that a person marked as being \
+             fixed (conductor_queue_fixing) has `being_fixed` set (`note`, `since`, `until`): \
+             show it as waiting with the note; it needs a person again once `until` passes. A \
+             `pending` item with `waiting_after` set (`item_id`, `repo`, `ticket`, `state`, \
+             `action`, `from_step`) waits for that item to merge after conductor_queue_retry with \
+             `after`, then the runner retries it; `state` is null once that item left the queue. \
+             `needs_person` is false for both. `retry` is null for any item that didn't \
              fail or wasn't found already fixed. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \
              every item and no `finished_hidden`.",
@@ -735,7 +743,12 @@ fn all_tools() -> Vec<Tool> {
              conductor_approve_gate or conductor_reject_gate with `waiting_gate`'s `run_id` and \
              `step_id`; for a failed item \
              conductor_queue_retry, or conductor_queue_approve when `sign_off` is `needed`. An \
-             item left failed or unsigned makes the next wait return at once. Pass `repo` to count only those \
+             item left failed or unsigned makes the next wait return at once. An item marked as \
+             being fixed (conductor_queue_fixing) or waiting for another to merge \
+             (conductor_queue_retry with `after`) needs no person: the wait doesn't return \
+             `parked` for it until the mark runs out or the other item fails, and an item being \
+             fixed keeps `nothing_to_run` from returning. Each item has `waiting_after` and \
+             `being_fixed` as in conductor_queue_status. Pass `repo` to count only those \
              repos' items. Prefer this over polling conductor_queue_status. Same JSON as \
              `conductor queue wait --json`.",
             schema_typed(&[
@@ -866,7 +879,15 @@ fn all_tools() -> Vec<Tool> {
              closed as completed with a link to the evidence, the item becomes `closed` and the \
              items waiting on it become ready; without an action it starts over. Refused for an \
              item that only waits on another (retry that one), for an item waiting for a sign-off \
-             (`conductor_queue_approve`) and for one that didn't fail. Same as `conductor \
+             (`conductor_queue_approve`) and for one that didn't fail. A retry of an item being \
+             fixed ends the mark. With `after` the retry waits for that queued ticket to merge \
+             (or be closed as fixed): the item becomes `pending` with `waiting_after` set and \
+             needs no person, and the runner then does the retry (a ticket run gets the new base \
+             merged into its worktree first; verify-and-merge brings it in itself). If that \
+             ticket fails, needs a sign-off, is found already fixed or leaves the queue, the item \
+             is failed again with a reason naming it. `after` is refused for a ticket that isn't \
+             queued, the item itself, one that can't merge before it (a cycle), one that needs a \
+             person now (retry or mark it first) and with `close_as_fixed`. Same as `conductor \
              queue retry`.",
             schema_typed(&[
                 (
@@ -888,6 +909,51 @@ fn all_tools() -> Vec<Tool> {
                      `resume` (with `from_step`, or the recommended step) or `merge_again`. \
                      Without it: run the merge checks again for an item the merge lane parked, \
                      resume with `from_step` when given, else start over",
+                    false,
+                ),
+                (
+                    "after",
+                    "string",
+                    "Wait for this queued ticket (`<repo>#<n>`, a bare number, a ticket ULID or a \
+                     queue item id) to merge first, then do the retry",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_fixing",
+            "Mark a failed queue item as being fixed, with a short note, so it stops needing a \
+             person: `needs_person` is false, it shows as waiting with the note (`being_fixed` \
+             in conductor_queue_status), the runner doesn't start it, the items behind it keep \
+             waiting, and conductor_queue_wait doesn't return for it. The mark lasts `hours` \
+             (default 4, 1 to 24); after that the item is failed again and `queue.item_parked` \
+             fires again. A retry ends the mark, and so does `clear`. Marking it again replaces \
+             the note and restarts the clock. Refused for an item that isn't failed (a sign-off, \
+             an item found already fixed or one waiting on another each say what to do). Same as \
+             `conductor queue fixing`.",
+            schema_typed(&[
+                (
+                    "ticket",
+                    "string",
+                    "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                    true,
+                ),
+                (
+                    "note",
+                    "string",
+                    "What is being done about it, at most 200 characters; required unless clear",
+                    false,
+                ),
+                (
+                    "hours",
+                    "integer",
+                    "How many hours the mark lasts, 1 to 24 (default 4)",
+                    false,
+                ),
+                (
+                    "clear",
+                    "boolean",
+                    "Remove the mark instead: the item is failed again and needs a person",
                     false,
                 ),
             ]),
@@ -1277,6 +1343,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_clear" => queue::tool_queue_clear(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
+        "conductor_queue_fixing" => queue::tool_queue_fixing(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),

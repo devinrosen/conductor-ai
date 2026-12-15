@@ -5,6 +5,9 @@
 //! that closes it merged into the blocker's base branch, or the blocker is closed as completed. Anything else, including a
 //! failed GitHub lookup, keeps the item waiting.
 //!
+//! An item that waits for another to merge after `queue retry --after` (#3877) stays `pending`
+//! and isn't evaluated: the runner retries it once that item is done.
+//!
 //! [`refresh`] applies the rule to every item and stores the result. [`snapshot`] only reads the
 //! database, for a caller that asks too often to wait for GitHub (#3817).
 
@@ -13,6 +16,7 @@ use std::collections::HashMap;
 
 use rusqlite::{named_params, Connection};
 
+use super::after::{waiting_after, WaitingAfter};
 use super::lane::{Lane, Lanes};
 use super::parking::{needs_person, needs_person_reason, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
@@ -237,6 +241,9 @@ pub struct StatusEntry {
     pub waiting_for_slot: Option<WaitingForSlot>,
     /// What a retry can do, for an item that failed (#3848). Worked out each time, never stored.
     pub retry: Option<RetryPlan>,
+    /// The item a `pending` item waits for after `queue retry --after`, and the retry applied
+    /// once it merges (#3877).
+    pub waiting_after: Option<WaitingAfter>,
 }
 
 impl StatusEntry {
@@ -428,7 +435,7 @@ pub fn refresh(
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
         let mut waiting_on = Vec::new();
-        if matches!(item.state, QueueState::Pending | QueueState::Ready) {
+        if matches!(item.state, QueueState::Pending | QueueState::Ready) && item.after.is_none() {
             let readiness = evaluate(conn, config, item, lookup)?;
             let want = if readiness.ready {
                 QueueState::Ready
@@ -461,7 +468,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
         let mut waiting_on = Vec::new();
-        if item.state == QueueState::Pending {
+        if item.state == QueueState::Pending && item.after.is_none() {
             let readiness = evaluate(conn, config, item, &StoredLookup)?;
             if readiness.ready {
                 item.state = QueueState::Ready;
@@ -505,6 +512,7 @@ fn status_entries(
             waiting_gate: waiting_gate(conn, &item),
             waiting_for_slot: waiting_for_slot(conn, &item),
             retry: retry_plan_or_none(conn, &item),
+            waiting_after: waiting_after(conn, &item),
             item,
             waiting_on,
             waiting_for_merge,

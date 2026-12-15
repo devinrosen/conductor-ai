@@ -14,6 +14,11 @@
 //! sign-off items, which always need a person.) A gate counts while it is open, whatever the item's state says: a
 //! `merging` item can wait at one, and a `gated` item whose gate was just answered doesn't need
 //! a person any more.
+//!
+//! An item marked as being fixed (#3877) needs no person and counts as left to run, so the
+//! wait doesn't end while the fix is under way; once the mark runs out it is failed and the wait
+//! returns `parked`. It doesn't keep a wait from returning `runner_gone`: the runner has nothing
+//! to do for it.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -23,12 +28,14 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use super::after::{waiting_after, WaitingAfter};
 use super::parking::{needs_person_reason, park_kind, NeedsPerson, ParkKind};
 use super::readiness::try_waiting_gate;
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
-    find_repo, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusGate, RunnerStatus,
+    find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState,
+    QueueStatusAfter, QueueStatusGate, RunnerStatus,
 };
 use crate::config::Config;
 use crate::error::Result;
@@ -118,6 +125,8 @@ pub struct QueueWaitItem {
     pub waiting_gate: Option<WaitGateSummary>,
     /// What a retry can do, for an item that failed.
     pub retry: Option<RetryPlan>,
+    /// The item a `pending` item waits for after `queue retry --after` (#3877).
+    pub waiting_after: Option<WaitingAfter>,
 }
 
 impl QueueWaitItem {
@@ -177,7 +186,10 @@ fn evaluate(
     if let Some(ids) = scope {
         items.retain(|i| ids.contains(&i.repo_id));
     }
-    let remaining = items.iter().filter(|i| i.state.is_left_to_run()).count();
+    let now = Utc::now();
+    // An item being fixed is left to run, but not for the runner (#3877).
+    let remaining = items.iter().filter(|i| item_left_to_run(i, now)).count();
+    let for_runner = items.iter().filter(|i| i.state.is_left_to_run()).count();
 
     let mut need_person = Vec::new();
     let mut others = Vec::new();
@@ -202,11 +214,13 @@ fn evaluate(
             QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
         };
         let retry = retry_plan_or_none(conn, &item);
+        let waiting_after = waiting_after(conn, &item);
         list.push(QueueWaitItem {
             item,
             cause,
             waiting_gate,
             retry,
+            waiting_after,
         });
     }
 
@@ -221,7 +235,7 @@ fn evaluate(
     } else if remaining == 0 {
         // Only dependency parks can be in `others` here.
         (Some(QueueWaitOutcome::NothingToRun), others)
-    } else if !runner.running {
+    } else if !runner.running && for_runner > 0 {
         others.retain(|i| i.cause == QueueWaitCause::LeftToRun);
         (Some(QueueWaitOutcome::RunnerGone), others)
     } else {
@@ -362,6 +376,8 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "merge_run_id": i.merge_run_id,
                 "waiting_gate": w.waiting_gate.as_ref().map(QueueStatusGate::from),
                 "retry": w.retry,
+                "waiting_after": w.waiting_after.as_ref().map(QueueStatusAfter::from),
+                "being_fixed": i.being_fixed_now(),
             })
         })
         .collect();
