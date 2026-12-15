@@ -15,7 +15,8 @@
 #
 #   1. Verify the release: find the `release: X.Y.Z` commit on origin/main, wait for the
 #      Release workflow run on it, then check that tag vX.Y.Z on origin points at that
-#      commit and that the GitHub release vX.Y.Z exists with the pipeline base assets
+#      commit, or at a later commit on origin/main with no other `release:` commit between
+#      (the Release workflow started by hand there, after a late change; #3885), and that the GitHub release vX.Y.Z exists with the pipeline base assets
 #      (conductor-pipeline-base-X.Y.Z.tar.gz and its .sha256; missing ones are reported at
 #      the end, not fatal).
 #   2. Close the X.Y.Z milestone (left open, and reported, if it still has open issues).
@@ -227,29 +228,48 @@ echo "release commit: $sha"
 
 tag_sha() { git ls-remote --tags origin "refs/tags/$tag^{}" | awk '{print $1}'; }
 
-if [[ $(tag_sha) == "$sha" ]] && gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+# tag_ok SHA: the tag may point at the release commit, or at a later commit on origin/main
+# when no other `release:` commit lies between them (#3885).
+tag_ok() {
+  local t=$1
+  [[ -n $t ]] || return 1
+  [[ $t == "$sha" ]] && return 0
+  git merge-base --is-ancestor "$sha" "$t" 2>/dev/null || return 1
+  git merge-base --is-ancestor "$t" origin/main 2>/dev/null || return 1
+  [[ -z $(git log --format=%s "$sha..$t" | awk '/^release: / { print }') ]]
+}
+
+found=$(tag_sha)
+if tag_ok "$found" && gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
   echo "already released: tag and GitHub release exist"
 else
+  # A tag already on a later commit means the run was started by hand there.
+  wait_sha=$sha
+  tag_ok "$found" && wait_sha=$found
   run_id=
   for _ in $(seq 1 30); do
     run_id=$(gh run list --repo "$repo" --workflow release.yml --limit 30 \
       --json databaseId,headSha,createdAt \
-      | jq -r --arg sha "$sha" '[.[] | select(.headSha == $sha)] | sort_by(.createdAt) | last | .databaseId // empty')
+      | jq -r --arg sha "$wait_sha" '[.[] | select(.headSha == $sha)] | sort_by(.createdAt) | last | .databaseId // empty')
     [[ -n $run_id ]] && break
-    echo "waiting for the Release workflow run on ${sha:0:8}..."
+    echo "waiting for the Release workflow run on ${wait_sha:0:8}..."
     sleep 10
   done
-  [[ -n $run_id ]] || die "no Release workflow run for $sha; see https://github.com/$repo/actions/workflows/release.yml"
+  [[ -n $run_id ]] || die "no Release workflow run for $wait_sha; when it skipped (the release commit isn't main's head), run it by hand: gh workflow run release.yml --repo $repo -f version=$v -f commit=<main's head>"
   if ! gh run watch "$run_id" --repo "$repo" --exit-status; then
     die "Release workflow run $run_id failed; see: gh run view $run_id --repo $repo --log-failed"
   fi
   git fetch --prune --tags origin
   found=$(tag_sha)
   [[ -n $found ]] || die "tag $tag not found on origin after the Release workflow finished"
-  [[ $found == "$sha" ]] || die "tag $tag points at $found, not the release commit $sha"
+  tag_ok "$found" || die "tag $tag points at $found, which is neither the release commit $sha nor a later commit on main before the next release commit"
 fi
 url=$(gh release view "$tag" --repo "$repo" --json url -q .url) || die "no GitHub release $tag"
-echo "tag $tag -> ${sha:0:8}; release: $url"
+if [[ $found == "$sha" ]]; then
+  echo "tag $tag -> ${sha:0:8}; release: $url"
+else
+  echo "tag $tag -> ${found:0:8}, $(git rev-list --count "$sha..$found") commit(s) after the release commit ${sha:0:8}; release: $url"
+fi
 
 # The pipeline base assets the Release workflow attaches (pipeline/README.md).
 base_asset="conductor-pipeline-base-$v.tar.gz"

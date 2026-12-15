@@ -16,7 +16,9 @@ version = "0.31.0"
 # commit-message` and `pr-body` (#3708; an older conductor merges nothing and opens PRs with
 # --fill bodies). Set to "0.31.0" since the 0.31.0 release: check-pr-ready.sh and
 # record-review-acceptance.sh call `conductor pipeline review-acceptance` (#3853; with an older
-# conductor no findings are accepted).
+# conductor no findings are accepted). To ask for a raise with a later release, add a line
+# `Raise it to "X.Y.Z" with the X.Y.Z release`: scripts/release/bump.sh X.Y.Z refuses
+# until min_conductor is X.Y.Z.
 min_conductor = "0.31.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
