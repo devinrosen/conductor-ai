@@ -1350,6 +1350,7 @@ fn status_json_has_exactly_these_keys() {
     assert_eq!(
         keys(item),
         [
+            "already_fixed",
             "base_branch",
             "created_at",
             "id",
@@ -1381,6 +1382,7 @@ fn status_json_has_exactly_these_keys() {
     );
     for absent in [
         "merge_run_id",
+        "already_fixed",
         "parked_from",
         "parked_on",
         "parked_reason",
