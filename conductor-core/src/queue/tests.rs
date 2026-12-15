@@ -623,6 +623,52 @@ fn remove_deletes_but_refuses_active_states() {
 }
 
 #[test]
+fn remove_still_deletes_finished_items() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.queue("alpha", &[&a, &b], "main");
+    for (spec, state) in [
+        ("alpha#1", QueueState::Merged),
+        ("alpha#2", QueueState::Cancelled),
+    ] {
+        let item = resolve_item(&f.conn, spec).unwrap();
+        set_state(&f.conn, &item.id, state, None).unwrap();
+        assert_eq!(remove_item(&f.conn, &item.id).unwrap().id, item.id);
+    }
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
+#[test]
+fn delete_unless_active_keeps_an_item_started_meanwhile() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "1");
+    f.queue("alpha", &[&a], "main");
+    // The stale copy is the remover's read; the state change is a runner starting the item.
+    let stale = resolve_item(&f.conn, "alpha#1").unwrap();
+    set_state(&f.conn, &stale.id, QueueState::Running, None).unwrap();
+    let err = delete_unless_active(&f.conn, &stale)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("cancel its run") && err.contains("running"), "{err}");
+    assert_eq!(list_items(&f.conn).unwrap().len(), 1);
+}
+
+#[test]
+fn delete_unless_active_reports_a_row_deleted_meanwhile() {
+    let f = Fixture::new();
+    let a = f.ticket("alpha", "1");
+    f.queue("alpha", &[&a], "main");
+    let stale = resolve_item(&f.conn, "alpha#1").unwrap();
+    f.conn
+        .execute("DELETE FROM queue_items WHERE id = ?1", [&stale.id])
+        .unwrap();
+    let err = delete_unless_active(&f.conn, &stale)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not found"), "{err}");
+}
+
+#[test]
 fn resolve_item_accepts_each_form_and_reports_ambiguity() {
     let f = Fixture::new();
     let (a, b) = (f.ticket("alpha", "5"), f.ticket("beta", "5"));
@@ -753,7 +799,8 @@ fn remove_items_resolves_everything_before_deleting() {
     assert_eq!(list_items(&f.conn).unwrap().len(), 2);
 
     set_state(&f.conn, &two.id, QueueState::Parked, Some("x")).unwrap();
-    let removed = remove_items(&f.conn, &specs(&["alpha#1", "alpha#2"])).unwrap();
+    // Two specs for one item remove it once.
+    let removed = remove_items(&f.conn, &specs(&["alpha#1", "alpha#2", two.id.as_str()])).unwrap();
     assert_eq!(removed.len(), 2);
     assert!(list_items(&f.conn).unwrap().is_empty());
 }
