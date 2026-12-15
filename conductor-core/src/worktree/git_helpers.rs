@@ -170,7 +170,8 @@ pub(super) fn resolve_and_update_base(
             // Try feat/ and fix/ prefixes (skip fetch since we already did it)
             for prefix in &["feat/", "fix/"] {
                 let candidate = format!("{prefix}{requested}");
-                if let Ok(mut update) = ensure_base_up_to_date_with_fetch_control(repo_path, &candidate, opts, false)
+                if let Ok(mut update) =
+                    ensure_base_up_to_date_with_fetch_control(repo_path, &candidate, opts, false)
                 {
                     update.warnings.extend(fetch_warnings);
                     return Ok((candidate, update));
@@ -330,7 +331,10 @@ fn remote_fetch_error(base_branch: &str, reason: &str) -> ConductorError {
 /// Whether `ancestor` is an ancestor of (or equal to) `descendant`, by
 /// `git merge-base --is-ancestor`. A git that can't be run counts as `false`.
 fn is_ancestor(repo_path: &str, ancestor: &str, descendant: &str) -> bool {
-    git_succeeds(repo_path, &["merge-base", "--is-ancestor", ancestor, descendant])
+    git_succeeds(
+        repo_path,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
 }
 
 /// Returns whether the tracked files of the checkout at `repo_path` have uncommitted
