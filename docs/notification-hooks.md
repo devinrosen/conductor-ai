@@ -540,7 +540,7 @@ A worktree's folder and branch were removed (delete, cleanup, ticket sync or pur
 
 #### `queue.item_parked`
 
-A milestone queue item failed or needs a sign-off: its ticket run failed, `verify-and-merge` refused to merge its PR, or its review was a COMMENT.
+A milestone queue item failed, needs a sign-off or is already fixed: its ticket run failed, `verify-and-merge` refused to merge its PR, its review was a COMMENT, or its run found the ticket already fixed on the base.
 
 | Variable | Always set | Description |
 |---|---|---|
@@ -549,8 +549,9 @@ A milestone queue item failed or needs a sign-off: its ticket run failed, `verif
 | `RUNKON_NOTIFY_FIELD_TICKET_URL` | yes | Linked ticket URL; empty when none |
 | `RUNKON_NOTIFY_FIELD_PR_NUMBER` | yes | The PR's number; empty when not known |
 | `RUNKON_NOTIFY_FIELD_PR_URL` | yes | The PR's URL; empty when not known |
-| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the item failed or needs a sign-off, one line |
+| `RUNKON_NOTIFY_FIELD_REASON` | yes | Why the item failed, needs a sign-off or is already fixed, one line |
 | `RUNKON_NOTIFY_FIELD_SIGN_OFF_NEEDED` | yes | `true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false` |
+| `RUNKON_NOTIFY_FIELD_ALREADY_FIXED` | yes | `true` when the run found the ticket already fixed on the base and a person confirms it (`conductor queue retry --close-as-fixed`), else `false` |
 | `RUNKON_NOTIFY_FIELD_MERGE_RUN_ID` | yes | The `verify-and-merge` run that refused; empty when none ran |
 | `RUNKON_NOTIFY_FIELD_RUN_ID` | yes | The run that failed (the ticket run or `verify-and-merge`); empty when none |
 | `RUNKON_NOTIFY_FIELD_FAILED_STEP` | yes | The step the run failed at; empty when not known |
@@ -559,12 +560,13 @@ A milestone queue item failed or needs a sign-off: its ticket run failed, `verif
 
 #### `queue.empty`
 
-The milestone queue has nothing left to run: every item merged, failed, waits for a sign-off or on another item, or was cancelled.
+The milestone queue has nothing left to run: every item merged, was closed as already fixed, failed, waits for a sign-off, a confirmation or another item, or was cancelled.
 
 | Variable | Always set | Description |
 |---|---|---|
 | `RUNKON_NOTIFY_FIELD_MERGED` | yes | How many items merged |
-| `RUNKON_NOTIFY_FIELD_PARKED` | yes | How many items failed, need a sign-off or wait on one that does |
+| `RUNKON_NOTIFY_FIELD_CLOSED` | yes | How many items were closed as already fixed |
+| `RUNKON_NOTIFY_FIELD_PARKED` | yes | How many items failed, need a sign-off, are already fixed (to confirm) or wait on one that does |
 | `RUNKON_NOTIFY_FIELD_CANCELLED` | yes | How many items were cancelled |
 | `RUNKON_NOTIFY_FIELD_PARKED_TICKETS` | yes | Comma-separated `<repo>#<n>` of the items `parked` counts; empty when none |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
@@ -573,9 +575,9 @@ The milestone queue has nothing left to run: every item merged, failed, waits fo
 
 ### Queue events
 
-`queue.item_parked` fires from the queue runner (`conductor queue run`) when an item fails or needs a sign-off: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), or it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). The items that wait on it because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the time it stopped, so a restarted runner doesn't announce it twice. The title and body say "failed"; the event keeps its name, because hooks filter on it.
+`queue.item_parked` fires from the queue runner (`conductor queue run`) when an item fails or needs a sign-off: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), or it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). A run that found the ticket already fixed on the base (#3891) fires it with `already_fixed` `true`, the title "Already fixed, confirm" and the reason `already fixed on <base> by <commit>: confirm and close the issue (evidence: <comment url>)`; nothing failed, and `conductor queue retry <ticket> --close-as-fixed` closes the issue. The items that wait on it because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the time it stopped, so a restarted runner doesn't announce it twice. The title and body say "failed" (or "already fixed, confirm"); the event keeps its name, because hooks filter on it.
 
-`queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, failed, waiting or cancelled). The body counts the failed items, the sign-offs and the items waiting on another apart; `parked` and `parked_tickets` hold them together. A runner started on an idle queue says nothing. See [queue.md](queue.md).
+`queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, closed as already fixed, failed, waiting or cancelled). The body counts the failed items, the sign-offs, the already-fixed items to confirm and the items waiting on another apart; `parked` and `parked_tickets` hold them together, and `closed` counts the items closed as already fixed. A runner started on an idle queue says nothing. See [queue.md](queue.md).
 
 ### Worktree events
 

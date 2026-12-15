@@ -1381,18 +1381,21 @@ fn every_produced_event_matches_registry() {
             run_id: None,
             failed_step: None,
             dependents: &[],
+            already_fixed: false,
         }),
         "queue_parked_event",
     );
     check(
         crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
             merged: 0,
+            closed: 0,
             parked: 0,
             cancelled: 0,
             parked_tickets: &[],
             failed: &[],
             needs_sign_off: &[],
             waiting: &[],
+            already_fixed: &[],
         }),
         "queue_empty_event",
     );
@@ -1930,6 +1933,7 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         run_id: Some("RUN1"),
         failed_step: None,
         dependents: &[],
+        already_fixed: false,
     });
     assert_eq!(ev.kind, "queue.item_parked");
     assert_eq!(ev.title, "Conductor \u{2014} PR needs sign-off");
@@ -1954,6 +1958,7 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         run_id: Some("RUN2"),
         failed_step: Some("verify"),
         dependents: &["alpha#8".to_string(), "beta#9".to_string()],
+        already_fixed: false,
     });
     assert_eq!(plain.fields["run_id"], "RUN2");
     assert_eq!(plain.fields["failed_step"], "verify");
@@ -1971,6 +1976,7 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
     assert_eq!(
         fields,
         [
+            "already_fixed",
             "dependents",
             "failed_step",
             "merge_run_id",
@@ -1993,12 +1999,14 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
 fn queue_empty_event_counts_the_outcome() {
     let ev = crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
         merged: 5,
+        closed: 0,
         parked: 4,
         cancelled: 2,
         parked_tickets: &["alpha#7", "alpha#8", "beta#1", "beta#2"].map(String::from),
         failed: &["alpha#7".to_string()],
         needs_sign_off: &["alpha#8".to_string()],
         waiting: &["beta#1", "beta#2"].map(String::from),
+        already_fixed: &[],
     });
     assert_eq!(ev.kind, "queue.empty");
     assert_eq!(
@@ -2013,13 +2021,60 @@ fn queue_empty_event_counts_the_outcome() {
 
     let clean = crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
         merged: 3,
+        closed: 0,
         parked: 0,
         cancelled: 0,
         parked_tickets: &[],
         failed: &[],
         needs_sign_off: &[],
         waiting: &[],
+        already_fixed: &[],
     });
     assert_eq!(clean.body, "Milestone queue is empty: 3 merged");
     assert_eq!(clean.fields["parked_tickets"], "");
+}
+
+#[test]
+fn queue_parked_event_says_already_fixed_confirm() {
+    let ev = crate::notify::queue::queue_parked_event(&crate::notify::QueueParkedArgs {
+        repo_slug: "alpha",
+        ticket: "7",
+        ticket_url: "https://example.com/7",
+        pr_number: None,
+        pr_url: None,
+        reason: "already fixed on main by abc123: confirm and close the issue \
+                 (evidence: https://example.com/7#issuecomment-1)",
+        sign_off_needed: false,
+        merge_run_id: None,
+        run_id: Some("RUN1"),
+        failed_step: None,
+        dependents: &["alpha#8".to_string()],
+        already_fixed: true,
+    });
+    assert_eq!(ev.kind, "queue.item_parked");
+    assert_eq!(ev.title, "Conductor \u{2014} Already fixed, confirm");
+    assert_eq!(ev.fields["already_fixed"], "true");
+    assert!(ev.body.contains("already fixed on main"), "{}", ev.body);
+    assert!(ev.body.ends_with("; waiting on it: alpha#8"), "{}", ev.body);
+}
+
+#[test]
+fn queue_empty_event_lists_closed_and_already_fixed_items() {
+    let ev = crate::notify::queue::queue_empty_event(&crate::notify::QueueEmptyArgs {
+        merged: 2,
+        closed: 1,
+        parked: 1,
+        cancelled: 0,
+        parked_tickets: &["alpha#7".to_string()],
+        failed: &[],
+        needs_sign_off: &[],
+        waiting: &[],
+        already_fixed: &["alpha#7".to_string()],
+    });
+    assert_eq!(
+        ev.body,
+        "Milestone queue is empty: 2 merged, 1 closed as already fixed, \
+         1 already fixed, to confirm (alpha#7)"
+    );
+    assert_eq!(ev.fields["closed"], "1");
 }

@@ -421,6 +421,38 @@
         ],
         "type": "object"
       },
+      "AlreadyFixed": {
+        "description": "What a ticket run found when its plan said the ticket is already fixed. Stored as JSON in\n`queue_items.already_fixed`.",
+        "properties": {
+          "base": {
+            "description": "The base branch the plan checked.",
+            "type": "string"
+          },
+          "comment_url": {
+            "description": "The issue comment that holds the evidence. Absent for a ticket outside GitHub, or a\npipeline base older than 0.32.0, whose report step doesn't emit it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fixed_by": {
+            "description": "The commit (or PR) that fixed it, as the plan named it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The ticket run that found it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "base"
+        ],
+        "type": "object"
+      },
       "BlockedOn": {
         "description": "Describes what a workflow run is currently blocked on when in `Waiting` status.\n\n`gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus\n`step_name` with status `waiting`.",
         "oneOf": [
@@ -1069,7 +1101,7 @@
               },
               {
                 "$ref": "#/components/schemas/RetryAction",
-                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over."
+                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an\nitem whose run found it already fixed, closes its GitHub issue as completed with a link to\nthe evidence and finishes the item (state `closed`); the items waiting on it become\nready."
               }
             ]
           },
@@ -1095,6 +1127,10 @@
               "string",
               "null"
             ]
+          },
+          "issue_closed": {
+            "description": "`close_as_fixed` closed the ticket's GitHub issue. False for any other action, and for a\nticket of another tracker, which a person closes there.",
+            "type": "boolean"
           },
           "item_id": {
             "type": "string"
@@ -1123,6 +1159,7 @@
           "status",
           "item_id",
           "action",
+          "issue_closed",
           "unparked",
           "runner_running",
           "message"
@@ -1139,6 +1176,7 @@
           "approved",
           "merging",
           "merged",
+          "closed",
           "parked",
           "failed",
           "cancelled"
@@ -1245,6 +1283,17 @@
       "QueueStatusItem": {
         "description": "One item of [`QueueStatus`].",
         "properties": {
+          "already_fixed": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AlreadyFixed",
+                "description": "What the item's run found when its plan said the ticket is already fixed (#3891): the\nrun, the base, the fixing commit and the evidence comment. Kept once it is `closed`."
+              }
+            ]
+          },
           "base_branch": {
             "type": "string"
           },
@@ -1262,7 +1311,7 @@
             ]
           },
           "needs_person": {
-            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, or it needs a sign-off. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
+            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, it needs a sign-off, or its run found it already fixed and a person\nconfirms that. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
             "type": "boolean"
           },
           "parked_from": {
@@ -1333,7 +1382,7 @@
           },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as\nfailed, sign-off or waiting. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it\nalready fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or\nalready fixed. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -1568,7 +1617,8 @@
         "enum": [
           "merge_again",
           "resume",
-          "start_over"
+          "start_over",
+          "close_as_fixed"
         ],
         "type": "string"
       },
@@ -2766,7 +2816,7 @@
                 }
               }
             },
-            "description": "The queue runner's state and the unfinished items in queue order. Merged and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again"
+            "description": "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again"
           },
           "500": {
             "content": {
@@ -2787,7 +2837,7 @@
     },
     "/api/queue/{item_id}/retry": {
       "post": {
-        "description": "Only requests from localhost are accepted. `retry` of the item in `/api/queue` lists what a\nretry can do. The request starts no run itself: the queue runner does.",
+        "description": "Only requests from localhost are accepted. `retry` of the item in `/api/queue` lists what a\nretry can do. The request starts no run itself: the queue runner does. `close_as_fixed` closes\nthe GitHub issue before it records anything.",
         "operationId": "retry_queue_item",
         "parameters": [
           {
@@ -2826,7 +2876,7 @@
                 }
               }
             },
-            "description": "The retry is recorded, and the queue runner picks it up. `message` says what happens, also when no runner is running"
+            "description": "The retry is recorded, and the queue runner picks it up; or, for `close_as_fixed`, the issue is closed and the item is `closed`. `message` says what happens, also when no runner is running"
           },
           "400": {
             "content": {
@@ -2856,7 +2906,7 @@
                 }
               }
             },
-            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (the action or step doesn't apply, or the run can't be resumed) or `queue_item_changed` (it changed during the retry: fetch the queue again)"
+            "description": "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (the action or step doesn't apply, such as `close_as_fixed` for an item that wasn't found already fixed, or the run can't be resumed) or `queue_item_changed` (it changed during the retry: fetch the queue again; after `close_as_fixed` the issue may already be closed, which `error` says)"
           },
           "422": {
             "content": {
@@ -2877,9 +2927,19 @@
               }
             },
             "description": "Internal error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "`close_as_fixed` couldn't close the GitHub issue; nothing changed"
           }
         },
-        "summary": "Retry a failed item of the milestone queue.",
+        "summary": "Retry a failed item of the milestone queue, or close one its run found already fixed.",
         "tags": [
           "queue"
         ],

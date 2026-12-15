@@ -226,16 +226,19 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 run_id: Some(&run_id),
                 failed_step: Some("verify"),
                 dependents: &["test-repo#44".to_string()],
+                already_fixed: false,
             })
         }
         catalog::QUEUE_EMPTY => super::queue::queue_empty_event(&super::queue::QueueEmptyArgs {
             merged: 3,
+            closed: 1,
             parked: 1,
             cancelled: 0,
             parked_tickets: &["test-repo#42".to_string()],
             failed: &["test-repo#42".to_string()],
             needs_sign_off: &[],
             waiting: &[],
+            already_fixed: &[],
         }),
         other => {
             return Err(ConductorError::InvalidInput(format!(

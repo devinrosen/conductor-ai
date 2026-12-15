@@ -35,7 +35,7 @@ Call `conductor_queue_status` (`all: false`). Note:
 1. Read the status (above).
 2. If the user didn't name tickets, preview first: `conductor_queue_clear` with `dry_run: true` (and `repo` when they named one repo). It lists `removed` (what would go) and `in_flight` (what stays) and removes nothing. Show the user the list when it holds anything they might not expect, such as failed items they may want to retry.
 3. Remove:
-   - Everything not in flight: `conductor_queue_clear` (optionally `repo`). Pending, ready, failed and waiting items go; in-flight items are kept and returned in `in_flight`; finished (merged and cancelled) items are history and stay.
+   - Everything not in flight: `conductor_queue_clear` (optionally `repo`). Pending, ready, failed and waiting items go; in-flight items are kept and returned in `in_flight`; finished (merged, closed and cancelled) items are history and stay.
    - Only named tickets: `conductor_queue_remove` with `tickets`. It refuses the whole call if any named item is in flight; then remove the others and report the busy one.
 4. Removing a failed item leaves its worktree (and any open PR) behind. Say so, and name the worktrees if the status showed them; don't delete them unless asked.
 5. Call `conductor_queue_status` again and confirm that only the in-flight items (if any) are left.

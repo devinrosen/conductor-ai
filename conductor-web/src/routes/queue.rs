@@ -15,7 +15,7 @@ use crate::state::AppState;
     get,
     path = "/api/queue",
     responses(
-        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
+        (status = 200, description = "The queue runner's state and the unfinished items in queue order. Merged, closed and cancelled items are left out. The `queue_changed` event on `/api/events` says when to fetch it again", body = QueueStatus),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
@@ -47,7 +47,10 @@ pub async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueStatus
 pub struct QueueRetryRequest {
     /// Refused when it doesn't apply to the item any more. Without it, and without `from_step`,
     /// the retry does what `conductor queue retry` does: it runs the merge checks again for an
-    /// item that failed in the merge, and starts any other ticket over.
+    /// item that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an
+    /// item whose run found it already fixed, closes its GitHub issue as completed with a link to
+    /// the evidence and finishes the item (state `closed`); the items waiting on it become
+    /// ready.
     pub action: Option<RetryAction>,
     /// The step to resume the run from, only with the action `resume` (or alone, which means
     /// `resume`). Without it, `resume` takes the recommended step.
@@ -61,6 +64,9 @@ pub struct QueueRetryResponse {
     pub item_id: String,
     /// What the retry does.
     pub action: RetryAction,
+    /// `close_as_fixed` closed the ticket's GitHub issue. False for any other action, and for a
+    /// ticket of another tracker, which a person closes there.
+    pub issue_closed: bool,
     /// The step the run resumes from; `null` unless `action` is `resume`.
     pub from_step: Option<String>,
     /// `<repo>#<n>` of the items that waited behind this one and go back to pending.
@@ -83,20 +89,22 @@ pub struct QueueRetryResponse {
         description = "What the retry should do; the body may be left out",
     ),
     responses(
-        (status = 200, description = "The retry is recorded, and the queue runner picks it up. `message` says what happens, also when no runner is running", body = QueueRetryResponse),
+        (status = 200, description = "The retry is recorded, and the queue runner picks it up; or, for `close_as_fixed`, the issue is closed and the item is `closed`. `message` says what happens, also when no runner is running", body = QueueRetryResponse),
         (status = 400, description = "Not called from localhost", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID (`code` is `queue_item_not_found`)", body = ErrorResponse),
-        (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (the action or step doesn't apply, or the run can't be resumed) or `queue_item_changed` (it changed during the retry: fetch the queue again)", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed, and `error` says why. `code` is `queue_item_not_failed` (the item is in another state), `queue_item_waiting` (it waits behind another item, which `error` names), `queue_item_needs_sign_off`, `queue_retry_unavailable` (the action or step doesn't apply, such as `close_as_fixed` for an item that wasn't found already fixed, or the run can't be resumed) or `queue_item_changed` (it changed during the retry: fetch the queue again; after `close_as_fixed` the issue may already be closed, which `error` says)", body = ErrorResponse),
+        (status = 502, description = "`close_as_fixed` couldn't close the GitHub issue; nothing changed", body = ErrorResponse),
         (status = 422, description = "Malformed request body, an unknown field, or a `from_step` that doesn't fit the action; nothing changed", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
     extensions(("x-localhost-only" = json!(true))),
 )]
-/// Retry a failed item of the milestone queue.
+/// Retry a failed item of the milestone queue, or close one its run found already fixed.
 ///
 /// Only requests from localhost are accepted. `retry` of the item in `/api/queue` lists what a
-/// retry can do. The request starts no run itself: the queue runner does.
+/// retry can do. The request starts no run itself: the queue runner does. `close_as_fixed` closes
+/// the GitHub issue before it records anything.
 pub async fn retry_queue_item(
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     State(state): State<AppState>,
@@ -122,12 +130,13 @@ pub async fn retry_queue_item(
         let conn = conductor_core::db::open_database(&db_path)?;
         // Read first: once the retry is recorded, nothing may report it as failed.
         let runner_running = runner::runner_status(&conn, &config)?.running;
-        let outcome = queue::retry_item_by_id(&conn, &item_id, &request)?;
+        let outcome = queue::retry_item_by_id(&conn, &item_id, &request, &queue::GhIssueCloser)?;
         Ok(QueueRetryResponse {
             status: "retrying",
             message: outcome.message(runner_running),
             item_id: outcome.item.id,
             action: outcome.action,
+            issue_closed: outcome.issue_closed,
             from_step: outcome.resume_from_step,
             unparked: outcome.unparked,
             runner_running,

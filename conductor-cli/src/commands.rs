@@ -233,13 +233,13 @@ pub enum QueueCommands {
         force: bool,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
-    /// gate where a run or merge waits for a person. Finished (merged and cancelled) items are
+    /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
     /// hidden without `--all`
     Status {
         /// Output JSON: every item, never with color
         #[arg(long)]
         json: bool,
-        /// Show finished (merged and cancelled) items too; `--json` always has them
+        /// Show finished (merged, closed and cancelled) items too; `--json` always has them
         #[arg(long)]
         all: bool,
         /// When to color the state. `auto` colors only a terminal and honors `NO_COLOR`;
@@ -303,16 +303,25 @@ pub enum QueueCommands {
         ticket: String,
     },
     /// Retry a failed item: a failed ticket run starts over with a new run, or with --from-step
-    /// resumes from that step; an item that failed in verify-and-merge runs it again. The items
-    /// waiting behind it return to pending and become ready once it merges. `queue status` shows
-    /// the recommended command for each failed item
+    /// resumes from that step; an item that failed in verify-and-merge runs it again. An item
+    /// whose run found it already fixed is closed with --close-as-fixed, or started over. The
+    /// items waiting behind it return to pending and become ready once it merges (at once when
+    /// it is closed as fixed). `queue status` shows the recommended command for each item
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
         /// Resume the failed run from this step instead of starting a new run (not for an
         /// item that failed in verify-and-merge)
-        #[arg(long, value_name = "STEP")]
+        #[arg(long, value_name = "STEP", conflicts_with_all = ["close_as_fixed", "start_over"])]
         from_step: Option<String>,
+        /// For an item whose run found it already fixed: close its GitHub issue as completed,
+        /// with a link to the evidence, and finish the item
+        #[arg(long, conflicts_with = "start_over")]
+        close_as_fixed: bool,
+        /// Start the ticket over with a new run (what a retry without options does for an item
+        /// its run parked)
+        #[arg(long)]
+        start_over: bool,
     },
     /// Start the queue runner: one detached process per machine that starts ready items
     /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
@@ -1172,20 +1181,52 @@ mod tests {
     #[test]
     fn test_queue_retry_parses() {
         match queue_command(&["retry", "alpha#7"]) {
-            QueueCommands::Retry { ticket, from_step } => {
+            QueueCommands::Retry {
+                ticket,
+                from_step,
+                close_as_fixed,
+                start_over,
+            } => {
                 assert_eq!(ticket, "alpha#7");
                 assert_eq!(from_step, None);
+                assert!(!close_as_fixed && !start_over);
             }
             _ => panic!("expected retry"),
         }
         match queue_command(&["retry", "7", "--from-step", "verify"]) {
-            QueueCommands::Retry { ticket, from_step } => {
+            QueueCommands::Retry {
+                ticket, from_step, ..
+            } => {
                 assert_eq!(ticket, "7");
                 assert_eq!(from_step.as_deref(), Some("verify"));
             }
             _ => panic!("expected retry"),
         }
+        match queue_command(&["retry", "7", "--close-as-fixed"]) {
+            QueueCommands::Retry {
+                close_as_fixed,
+                start_over,
+                from_step,
+                ..
+            } => {
+                assert!(close_as_fixed && !start_over && from_step.is_none());
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--start-over"]) {
+            QueueCommands::Retry { start_over, .. } => assert!(start_over),
+            _ => panic!("expected retry"),
+        }
         assert!(Cli::try_parse_from(["conductor", "queue", "retry"]).is_err());
+        for conflict in [
+            &["--close-as-fixed", "--start-over"][..],
+            &["--close-as-fixed", "--from-step", "verify"][..],
+            &["--start-over", "--from-step", "verify"][..],
+        ] {
+            let mut argv = vec!["conductor", "queue", "retry", "7"];
+            argv.extend_from_slice(conflict);
+            assert!(Cli::try_parse_from(argv).is_err(), "{conflict:?}");
+        }
     }
 }
 
