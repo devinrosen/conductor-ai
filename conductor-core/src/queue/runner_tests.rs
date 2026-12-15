@@ -84,6 +84,9 @@ impl MergeLookup for NoLookup {
     }
 }
 
+/// One `merged_pr_of` call: `(pr, branch, base)`.
+type AskedMerge = (Option<i64>, Option<String>, String);
+
 /// The runner's lookup: nothing closes an issue, and a PR counts as merged outside the queue
 /// when its number or branch is in `merged_prs` / `merged_branches` (#3880).
 #[derive(Default)]
@@ -92,7 +95,7 @@ struct HostLookup {
     merged_branches: RefCell<HashSet<String>>,
     fail: Cell<bool>,
     /// `(pr, branch, base)` of each `merged_pr_of` call.
-    asked: RefCell<Vec<(Option<i64>, Option<String>, String)>>,
+    asked: RefCell<Vec<AskedMerge>>,
     forgets: Cell<u32>,
 }
 
