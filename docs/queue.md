@@ -8,7 +8,8 @@ the retry (#3497) of what fails.
 **Words and stored values.** An item that stopped is shown as *failed* (something broke or didn't
 pass: retry it), *sign-off* (its PR needs a person's approval, in a repo whose `verify-and-merge`
 can't ask at its gate: see [Sign-off](#sign-off)), *waiting* (it only waits behind
-another item) or *already-fixed* (its run found the ticket already fixed on the base: a person
+another item, or it failed and a person marked it as being fixed: see
+[Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)) or *already-fixed* (its run found the ticket already fixed on the base: a person
 confirms and closes it, see [Already fixed](#already-fixed)). The database and the JSON store all
 four as the state `parked`, and the notification is `queue.item_parked` (#3848). An item closed as
 already fixed is `closed`: finished, with no PR merged.
@@ -39,14 +40,23 @@ already fixed is `closed`: finished, with no PR merged.
   base (see [Merging](#merging)), WAITS ON says `waiting for #298 to merge`, and the JSON has a
   `waiting_for_merge` object (`repo`, `ticket`, `base_branch`, `state`, `pr_number`; `null`
   otherwise). A `merging` item whose gate was answered while another PR merges has the same
-  object, and WAITS ON says `answered at gate <step>; waiting for #298 to merge`.
+  object, and WAITS ON says `answered at gate <step>; waiting for #298 to merge`. A `pending`
+  item retried with `--after` says `waiting on alpha#362 to merge, then <start over | resume
+  from step <step> | merge again>`, and the JSON has a `waiting_after` object (`item_id`, `repo`,
+  `ticket`, `state`, `action`, `from_step`; `state` is `null` once that item left the queue). A
+  failed item marked as being fixed shows as `waiting` and says `being fixed: <note> (until
+  HH:MM)`, and the JSON has a `being_fixed` object (`note`, `since`, `until`) while the mark
+  counts; both are `null` otherwise.
   - **`needs_person`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has
     a `needs_person` boolean. It is true when the item's run or merge waits at a gate a person
     has to answer (`waiting_gate` is set), when it failed, when it needs a sign-off, and when its
     run found it already fixed (`already_fixed` is set). It is
     false for everything else: a gate that was answered (the item waits for a slot or a merge),
-    a gate conductor decides itself (`pr_checks`, `quality_gate`), and an item that only waits
-    behind another one. One function in conductor-core decides it, and `queue wait` and the
+    a gate conductor decides itself (`pr_checks`, `quality_gate`), an item that only waits
+    behind another one, a `pending` item that waits for another to merge before it retries
+    (`waiting_after` is set) and a failed item marked as being fixed (`being_fixed` is set; see
+    [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
+    One function in conductor-core decides it, and `queue wait` and the
     colors below use the same one. The runner's `queue.item_parked` and `queue.empty`
     notifications don't call it: they report only failed, sign-off and already-fixed items, which
     always need a person, so they never report an answered gate. `state` doesn't change when a
@@ -80,13 +90,18 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
   Only a repo on a pipeline base before 0.31.0 needs it; otherwise the merge asks at its gate, and
   the answer to that gate is the sign-off (see [Sign-off](#sign-off)).
-- `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over]`
-  re-queues a failed item, or closes one whose run found it already fixed (see
+- `conductor queue retry <ticket> [--from-step <step> | --close-as-fixed | --start-over]
+  [--after <ticket>]` re-queues a failed item, or closes one whose run found it already fixed (see
   [Failures and retry](#failures-and-retry)). For a failed or already-fixed item, WAITS ON in
-  `queue status` shows the reason and the recommended retry command.
+  `queue status` shows the reason and the recommended retry command. With `--after` the retry
+  waits for another queued ticket to merge first (see
+  [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
+- `conductor queue fixing <ticket> --note <text> [--for <hours>]` marks a failed item as being
+  fixed, and `conductor queue fixing <ticket> --clear` removes the mark (same section).
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
-  `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_approve` and
-  `conductor_queue_retry`. The plugin's `/conductor-queue-reset` skill walks through stopping,
+  `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_approve`,
+  `conductor_queue_retry` (with `after`) and `conductor_queue_fixing` (`ticket`, `note`,
+  `hours`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
   clearing and unpausing the queue with them.
 
 ## Waiting for the queue
@@ -123,7 +138,12 @@ such as an unknown repo.
   lists it with cause `dependency`. `--repo` only filters who is told: it doesn't stop a session
   from answering another repo's gate.
 - **An item left failed or unsigned makes the next wait return at once**, and so does an unanswered gate.
-  Retry, approve or remove the item, or answer the gate, before waiting again.
+  Retry, approve or remove the item, or answer the gate, before waiting again. Retrying it with
+  `--after`, or marking it as being fixed, also stops it from making the wait return.
+- **An item being fixed counts as left to run**, so the wait doesn't return `nothing_to_run`
+  while the fix is under way; when its mark runs out it is failed and the wait returns `parked`.
+  It doesn't count for `runner_gone`: the runner has nothing to do for it. Each item in `--json`
+  also has `waiting_after` and `being_fixed`, as in `queue status`.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 
@@ -164,6 +184,10 @@ poll_secs = 10       # seconds between polls
    fixed, and makes them
    wait behind it (see [Failures and retry](#failures-and-retry)). It reads only the database, so it also covers a
    retry, an approval or a removal done from the CLI while the runner sleeps, and a restart.
+   Then, unless a stop is pending, it retries each item whose `queue retry --after` wait is
+   over, or fails it again when the item it waited for can't merge, and ends the being-fixed
+   marks that ran out, with a notification each (see
+   [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
 4. Gives free slots to the answered runs that wait for one, first answered first (see
    [Gates and slots](#gates-and-slots)).
 5. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
@@ -430,7 +454,8 @@ gate fires `gate.waiting` instead (see [Sign-off](#sign-off)). An already-fixed 
 `queue.empty` fires once when no item is left to run (every item merged, closed, failed, waiting,
 already fixed or cancelled). Its text counts the failed, sign-off, already-fixed and waiting items
 apart, and the items closed as already fixed; the fields `parked` and `parked_tickets` hold the
-parked ones together, and `closed` counts the closed ones.
+parked ones together, and `closed` counts the closed ones. An item being fixed counts as left to
+run, so `queue.empty` doesn't fire while its mark counts (#3877).
 
 **Retry.** `conductor queue retry <ticket>` (or `conductor_queue_retry`):
 
@@ -448,6 +473,8 @@ parked ones together, and `closed` counts the closed ones.
 - An item that only waits is refused (retry the item it waits on, which the message names), and
   so is one waiting for a sign-off (`queue approve`) and one that didn't fail. A refusal changes
   nothing, and of two retries at once only the first takes effect.
+- A retry of an item marked as being fixed ends the mark. `--after <ticket>` makes any of these
+  retries but `--close-as-fixed` wait for another item to merge first (next section).
 
 The retried item's dependents go back to `pending` and become `ready` once it merges.
 
@@ -473,6 +500,61 @@ localhost only, like a gate answer. Without a body it does what `queue retry` do
 ([body and codes](user-guides/getting-started-web.md#retrying-a-failed-item)). It only records the
 retry: the runner, which has to be running on the Mac, starts it. `close_as_fixed` is the
 exception: it closes the issue and the item at once.
+
+### Retry after another item, and being fixed
+
+Often a person has already decided what to do about a failed item, in a Claude session say, and
+the item only has to wait: for another ticket's fix to merge, or for a fix being made on its own
+PR. Two commands record that, so the item stops needing a person (#3877). Neither adds a state:
+the items stay `pending` and `parked`, and `needs_person` is false for both while they wait.
+
+**`conductor queue retry <ticket> --after <other>`** (MCP: `conductor_queue_retry` with `after`)
+records the retry (start over, `--from-step`, or the merge again for an item that failed in
+`verify-and-merge`) and makes the item `pending` until `<other>` merges. It keeps its runs until
+then. WAITS ON says `waiting on <other> to merge, then <what>`, and the JSON has `waiting_after`.
+The items behind it go back to `pending` and wait for its merge, like after any retry. The
+runner, at each poll:
+
+| `<other>` | The waiting item |
+|---|---|
+| merged, or closed as already fixed | is retried as asked. A ticket run first gets the new base: the runner fetches `origin/<base>` and merges it into the item's worktree (and pushes it when the item has a PR). A merge that conflicts, or a worktree with uncommitted changes, fails the item with `couldn't merge <base> into its worktree after <other> merged: <error>` |
+| failed | is failed again: `<other>, which it waited on, failed: <its reason>` |
+| needs a sign-off, or was found already fixed | is failed again: `<other>, which it waited on, needs a sign-off` (or `was found already fixed`) |
+| removed from the queue, or cancelled | is failed again: `<other> left the queue before it merged; retry <ticket> again` |
+| anything else, being fixed included | keeps waiting |
+
+A failed-again item fires `queue.item_parked` and offers the retries it had before. A merge retry
+gets no base merge from the runner: `verify-and-merge` fetches `origin/<base>`, merges it into the
+PR when the branch lacks it, pushes and has the new head reviewed (`check-pr-ready.sh`), and the
+runner starts it only once `<other>` merged, so the base has that change.
+
+`--after` is refused, changing nothing, for a ticket that isn't queued (or was cancelled), the
+item itself, a ticket that can't merge before the item (a cycle: it waits on the item through
+other `--after` waits or `blocks` edges, which the message lists), a ticket that needs a person
+now (retry it, approve it or mark it as being fixed first) and together with `--close-as-fixed`.
+A ticket that already merged is accepted: the runner retries at its next poll. A waiting item
+can't be retried again; remove it from the queue to drop the retry.
+
+**`conductor queue fixing <ticket> --note <text> [--for <hours>]`** (MCP: `conductor_queue_fixing`)
+marks a failed item as being fixed, for 4 hours unless `--for` says otherwise (1 to 24). The note
+is required, at most 200 characters. The item shows as `waiting`, WAITS ON says `being fixed:
+<note> (until HH:MM)`, and the JSON has `being_fixed` (`note`, `since`, `until`). It stays
+`parked` with its reason and retry options. The runner never starts it, and the items behind it
+keep waiting on it; a refused retry of one of them says it is being fixed. Running the command
+again replaces the note and restarts the clock. Only a failed item can be marked: a sign-off,
+an already-fixed item and one that waits each say what to do instead.
+
+The mark ends when:
+
+- the item is retried (with or without `--after`);
+- `conductor queue fixing <ticket> --clear` removes it, with no notification;
+- its time runs out. The item needs a person again from that moment. At its next poll the
+  runner clears the mark and fires `queue.item_parked` once more, with the reason `marked as
+  being fixed ("<note>") <N>h ago, and the mark ran out: <the failure>`, so a forgotten fix
+  doesn't disappear.
+
+While the mark counts, the item counts as left to run: `queue wait` doesn't return
+`nothing_to_run` and `queue.empty` doesn't fire.
 
 ### Already fixed
 

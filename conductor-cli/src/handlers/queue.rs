@@ -119,6 +119,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             from_step,
             close_as_fixed,
             start_over,
+            after,
         } => {
             let action = if close_as_fixed {
                 Some(queue::RetryAction::CloseAsFixed)
@@ -131,9 +132,18 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 queue::RetryRequest::new(action, from_step).map_err(anyhow::Error::msg)?;
             println!(
                 "{}",
-                crate::queue_host::retry(conn, config, &ticket, &request)?
+                crate::queue_host::retry(conn, config, &ticket, &request, after.as_deref())?
             )
         }
+        QueueCommands::Fixing {
+            ticket,
+            note,
+            hours,
+            clear,
+        } => println!(
+            "{}",
+            crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear)?
+        ),
         QueueCommands::Run { foreground: true } => run_foreground(conn, config)?,
         QueueCommands::Run { foreground: false } => {
             let exe = std::env::current_exe().context("failed to locate the conductor binary")?;
@@ -269,8 +279,9 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 }
 
 /// The STATE column: the state, or for a stored `parked` what it means: `failed`, `sign-off`
-/// (`queue approve` gives it), `waiting` behind an item it depends on or `already-fixed` (a
-/// person confirms it with `queue retry --close-as-fixed`). The style goes with it.
+/// (`queue approve` gives it), `waiting` behind an item it depends on or while it is being
+/// fixed, or `already-fixed` (a person confirms it with `queue retry --close-as-fixed`). The
+/// style goes with it.
 fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     let shown = e.shown_state();
     // The color follows `needs_person` first (#3867): an open person gate or an already-fixed
@@ -368,6 +379,15 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
                 "{answered}waiting for {repo}#{} to merge{resume}",
                 m.source_id
             )
+        } else if let Some(a) = &e.waiting_after {
+            let gone = if a.state.is_none() {
+                " (it left the queue)"
+            } else {
+                ""
+            };
+            format!("waiting on {} to merge{gone}, then {}", a.label(), a.then())
+        } else if let Some(b) = i.being_fixed_now() {
+            format!("being fixed: {} (until {})", b.note, b.until_local())
         } else if e.waiting_on.is_empty() {
             match (
                 i.state,
@@ -442,8 +462,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 mod tests {
     use super::*;
     use conductor_core::queue::{
-        ParkedFrom, QueueItem, RetryAction, RetryOption, RetryPlan, SignOff, WaitingForMerge,
-        WaitingForSlot,
+        BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
+        SignOff, WaitingForMerge, WaitingForSlot,
     };
     use conductor_core::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
     use conductor_core::tickets::TicketSyncer;
@@ -587,13 +607,96 @@ mod tests {
                 parked_on: None,
                 resume_from_step: None,
                 already_fixed: None,
+                after: None,
+                being_fixed: None,
             },
             waiting_on: vec![],
             waiting_gate: None,
             waiting_for_merge: None,
             waiting_for_slot: None,
             retry: None,
+            waiting_after: None,
         }
+    }
+
+    /// A failed item marked as being fixed until well after now (#3877).
+    fn being_fixed() -> StatusEntry {
+        let mut fixing = entry(QueueState::Parked, None);
+        fixing.item.parked_from = Some(ParkedFrom::Run);
+        fixing.item.being_fixed = Some(BeingFixed {
+            note: "fixing the flaky test on the PR".into(),
+            since: Utc::now().to_rfc3339(),
+            until: (Utc::now() + chrono::Duration::hours(4)).to_rfc3339(),
+        });
+        fixing
+    }
+
+    /// A pending item that waits for alpha#3 to merge, then resumes (#3877).
+    fn waiting_after() -> StatusEntry {
+        let mut waiting = entry(QueueState::Pending, None);
+        waiting.item.parked_reason = None;
+        waiting.waiting_after = Some(QueueStatusAfter {
+            item_id: "other".into(),
+            repo: "alpha".into(),
+            ticket: "3".into(),
+            state: Some(QueueState::Running),
+            action: RetryAction::Resume,
+            from_step: Some("verify".into()),
+        });
+        waiting
+    }
+
+    #[test]
+    fn status_text_shows_a_wait_after_another_item_and_a_being_fixed_mark() {
+        let text = plain_text(&[waiting_after(), being_fixed()]);
+        assert!(
+            text.contains("waiting on alpha#3 to merge, then resume from step verify"),
+            "{text}"
+        );
+        assert!(
+            text.contains("being fixed: fixing the flaky test on the PR (until "),
+            "{text}"
+        );
+        // Neither needs a person, and `state` keeps its stored value.
+        assert!(!waiting_after().needs_person());
+        assert!(!being_fixed().needs_person());
+        let json = conductor_core::queue::status_json(
+            &[waiting_after(), being_fixed()],
+            &RunnerStatus::default(),
+        );
+        let (after, fixing) = (&json["items"][0], &json["items"][1]);
+        assert_eq!(after["state"], "pending");
+        assert_eq!(after["needs_person"], false);
+        assert_eq!(
+            after["waiting_after"],
+            serde_json::json!({
+                "item_id": "other",
+                "repo": "alpha",
+                "ticket": "3",
+                "state": "running",
+                "action": "resume",
+                "from_step": "verify",
+            })
+        );
+        assert!(after["being_fixed"].is_null());
+        assert_eq!(fixing["state"], "parked");
+        assert_eq!(fixing["needs_person"], false);
+        assert_eq!(
+            fixing["being_fixed"]["note"],
+            "fixing the flaky test on the PR"
+        );
+        assert!(fixing["waiting_after"].is_null());
+
+        // An expired mark is a failure again.
+        let mut expired = being_fixed();
+        expired.item.being_fixed.as_mut().unwrap().until =
+            (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        assert!(expired.needs_person());
+        let text = plain_text(&[expired]);
+        assert!(
+            text.contains("failed") && !text.contains("being fixed"),
+            "{text}"
+        );
     }
 
     /// The default rendering, without color.
@@ -668,6 +771,8 @@ mod tests {
             (entry(QueueState::Ready, None), "", "ready    "),
             (entry(QueueState::Pending, None), DIM, "pending  "),
             (parked_behind_another(), DIM, "waiting  "),
+            (being_fixed(), DIM, "waiting  "),
+            (waiting_after(), DIM, "pending  "),
             (entry(QueueState::Merged, None), DIM, "merged   "),
             (entry(QueueState::Cancelled, None), DIM, "cancelled"),
         ];

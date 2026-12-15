@@ -223,7 +223,39 @@ pub(super) fn tool_queue_retry(
         Ok(request) => request,
         Err(e) => return tool_err(e),
     };
-    match crate::queue_host::retry(&conductor.conn, &conductor.config, ticket, &request) {
+    let after = get_arg(args, "after")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match crate::queue_host::retry(&conductor.conn, &conductor.config, ticket, &request, after) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
+/// Mark a failed item as being fixed, or with `clear` remove the mark. Same path as
+/// `conductor queue fixing`.
+pub(super) fn tool_queue_fixing(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    let clear = get_bool_arg(args, "clear");
+    let note = get_arg(args, "note");
+    let hours = match args.get("hours").filter(|v| !v.is_null()) {
+        None => None,
+        Some(_) => match get_arg_usize(args, "hours").and_then(|h| u32::try_from(h).ok()) {
+            Some(h) => Some(h),
+            None => return tool_err("hours must be a whole number from 1 to 24"),
+        },
+    };
+    match (clear, note.is_some(), hours.is_some()) {
+        (true, true, _) | (true, _, true) => {
+            return tool_err("clear removes the mark: don't pass note or hours with it")
+        }
+        (false, false, _) => return tool_err("Missing required argument: note (or pass clear)"),
+        _ => {}
+    }
+    match crate::queue_host::fixing(&conductor.conn, ticket, note, hours, clear) {
         Ok(message) => tool_ok(message),
         Err(e) => tool_err(format!("{e:#}")),
     }
@@ -580,6 +612,100 @@ mod tests {
             queue::resolve_item(&c.conn, "alpha#1").unwrap().state,
             queue::QueueState::Pending
         );
+    }
+
+    #[test]
+    fn retry_after_waits_for_another_item_and_refuses_an_unqueued_one() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#9"})));
+        assert!(
+            err_text(&refused).contains("queue it first"),
+            "{}",
+            err_text(&refused)
+        );
+        let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#1"})));
+        assert!(
+            err_text(&refused).contains("itself"),
+            "{}",
+            err_text(&refused)
+        );
+
+        let msg = text(&tool_queue_retry(
+            &c,
+            &args(json!({"ticket": "alpha#1", "after": "alpha#2"})),
+        ));
+        assert!(msg.contains("waits for alpha#2 to merge"), "{msg}");
+        let status = status_json(&c, false);
+        let one = &status["items"][0];
+        assert_eq!(one["state"], "pending");
+        assert_eq!(one["needs_person"], false);
+        assert_eq!(one["waiting_after"]["ticket"], "2");
+        assert_eq!(one["waiting_after"]["action"], "start_over");
+    }
+
+    #[test]
+    fn fixing_marks_a_failed_item_and_clear_removes_the_mark() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#1", queue::ParkedFrom::Run, None);
+
+        let missing = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1"})));
+        assert!(
+            err_text(&missing).contains("note"),
+            "{}",
+            err_text(&missing)
+        );
+        let both = tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "note": "x", "clear": true})),
+        );
+        assert_eq!(both.is_error, Some(true));
+        let too_long = tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "note": "x", "hours": 25})),
+        );
+        assert!(
+            err_text(&too_long).contains("24"),
+            "{}",
+            err_text(&too_long)
+        );
+        let not_failed = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#2", "note": "x"})));
+        assert!(
+            err_text(&not_failed).contains("not failed"),
+            "{}",
+            err_text(&not_failed)
+        );
+
+        let msg = text(&tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "note": "fixing it on the PR", "hours": 2})),
+        ));
+        assert!(msg.contains("Marked alpha#1 as being fixed"), "{msg}");
+        let status = status_json(&c, false);
+        let one = &status["items"][0];
+        assert_eq!(one["state"], "parked");
+        assert_eq!(one["needs_person"], false);
+        assert_eq!(one["being_fixed"]["note"], "fixing it on the PR");
+
+        let msg = text(&tool_queue_fixing(
+            &c,
+            &args(json!({"ticket": "alpha#1", "clear": true})),
+        ));
+        assert!(msg.contains("failed again"), "{msg}");
+        let status = status_json(&c, false);
+        assert_eq!(status["items"][0]["needs_person"], true);
+        assert!(status["items"][0]["being_fixed"].is_null());
     }
 
     #[test]

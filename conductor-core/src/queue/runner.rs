@@ -58,6 +58,11 @@
 //! A run whose engine died (a reboot, a crash) is claimed and resumed ([`recover_runs`],
 //! #3855), also when it died at a gate: the resumed engine asks again at a new one.
 //!
+//! An item that `queue retry --after` made wait for another item is retried once that item is
+//! done, or failed again when it can't be ([`super::after::release_waits`], #3877). A
+//! being-fixed mark that ran out is cleared and the item announced again
+//! ([`super::after::expire_fixing_marks`]).
+//!
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
@@ -73,7 +78,7 @@ use super::lane::{claim_merge, Lane, Lanes};
 use super::parking::{park_kind, reconcile_parked, ParkKind};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
-    clear_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
+    clear_run, item_left_to_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
     set_resume_from_step, set_run, set_state, set_worktree, MergeLookup, ParkedFrom, QueueItem,
     QueueState, SignOff,
 };
@@ -251,6 +256,17 @@ pub trait QueueHost {
     fn notify_queue_empty(&self, conn: &Connection, config: &Config, summary: &QueueEmptySummary);
     /// The PR number for `branch`, when GitHub can say.
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
+    /// Merge the freshly fetched base into `item`'s worktree, before a run retry that waited
+    /// for another item to merge (#3877).
+    fn sync_worktree_base(
+        &self,
+        _conn: &Connection,
+        _config: &Config,
+        item: &QueueItem,
+        worktree: &Worktree,
+    ) -> Result<()> {
+        super::after::merge_remote_base(item, worktree)
+    }
 }
 
 /// The worktree for `item`, created from the freshly fetched `origin/<base>`, so a
@@ -682,8 +698,9 @@ pub struct TickReport {
     pub error: Option<String>,
 }
 
-/// One pass: heartbeat, watch the running, gated and merging items, give free slots to the
-/// answered runs that wait for one, resume the runs whose engine died, start the next merge, then start ready items while fewer
+/// One pass: heartbeat, watch the running, gated and merging items, retry the items whose
+/// `retry --after` wait is over and end being-fixed marks that ran out (#3877), give free slots
+/// to the answered runs that wait for one, resume the runs whose engine died, start the next merge, then start ready items while fewer
 /// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
 /// its dependents, and an approved or merging one holds the ready items for the same repo and
 /// base. `pid` is this runner's claimed PID.
@@ -743,6 +760,20 @@ pub fn tick(
         return Ok(report);
     }
 
+    // Before the merges and starts: a released retry may be one of them (#3877).
+    if let Err(e) = super::after::release_waits(conn, config, host, pid, &mut report) {
+        note_error(
+            &mut report,
+            format!("retrying the items that wait for another: {e}"),
+        );
+    }
+    if report.lost {
+        return Ok(report);
+    }
+    if let Err(e) = super::after::expire_fixing_marks(conn, config, host, &mut report) {
+        note_error(&mut report, format!("ending being-fixed marks: {e}"));
+    }
+
     // Before any start. An admission hold doesn't apply: the run was admitted when it started.
     match grant_slots(conn, config) {
         Ok(granted) => report.moved.extend(granted),
@@ -779,7 +810,7 @@ pub fn tick(
 /// worktree dependency installs for longer than the stale threshold, and a runner that looks
 /// dead lets a second one take the claim and start runs past `max_concurrent`. False (and
 /// `report.lost` set) when another runner already holds the claim.
-fn beat(
+pub(super) fn beat(
     conn: &Connection,
     host: &dyn QueueHost,
     pid: u32,
@@ -793,7 +824,7 @@ fn beat(
 }
 
 /// Fire `queue.empty` when the queue went from something to run to nothing. Busy means an
-/// item is `pending`, `ready`, `running`, `gated`, `approved` or `merging`.
+/// item is `pending`, `ready`, `running`, `gated`, `approved` or `merging`, or is being fixed.
 fn check_queue_empty(
     conn: &Connection,
     config: &Config,
@@ -801,7 +832,9 @@ fn check_queue_empty(
     state: &mut RunnerState,
 ) -> Result<()> {
     let items = list_items(conn)?;
-    let busy = items.iter().any(|i| i.state.is_left_to_run());
+    // An item being fixed counts (#3877): the queue isn't done while a fix is under way.
+    let now = host.now();
+    let busy = items.iter().any(|i| item_left_to_run(i, now));
     let was_busy = state.was_busy.replace(busy);
     if busy || was_busy != Some(true) || items.is_empty() {
         return Ok(());
@@ -840,7 +873,7 @@ fn check_queue_empty(
     Ok(())
 }
 
-fn note_error(report: &mut TickReport, message: String) {
+pub(super) fn note_error(report: &mut TickReport, message: String) {
     tracing::warn!("queue runner: {message}");
     if report.error.is_none() {
         report.error = Some(message);
@@ -1149,21 +1182,21 @@ fn attach_unrecorded_run(
 }
 
 /// How [`park`] parks an item.
-struct ParkSpec<'a> {
-    reason: &'a str,
-    from: ParkedFrom,
+pub(super) struct ParkSpec<'a> {
+    pub(super) reason: &'a str,
+    pub(super) from: ParkedFrom,
     /// The item waits for `queue approve`; any other park clears a sign-off left from an
     /// earlier approval.
-    sign_off_needed: bool,
-    run_id: Option<&'a str>,
-    failed_step: Option<&'a str>,
+    pub(super) sign_off_needed: bool,
+    pub(super) run_id: Option<&'a str>,
+    pub(super) failed_step: Option<&'a str>,
     /// The run found the ticket already fixed (#3891); any other park clears it.
-    already_fixed: Option<&'a AlreadyFixed>,
+    pub(super) already_fixed: Option<&'a AlreadyFixed>,
 }
 
 /// Park `item`, park the queued items that depend on it and tell a person. The notification
 /// is the root's: it lists the dependents, which get none of their own.
-fn park(
+pub(super) fn park(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,

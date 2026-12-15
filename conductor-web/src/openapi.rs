@@ -322,7 +322,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 8] = [
+        let expected: [(&str, &[&str]); 10] = [
             ("QueueStatus", &["runner", "items"]),
             (
                 "RunnerStatus",
@@ -337,8 +337,15 @@ mod tests {
                     "workflow_run_id",
                     "waiting_on",
                     "retry",
+                    "waiting_after",
+                    "being_fixed",
                 ],
             ),
+            (
+                "QueueStatusAfter",
+                &["item_id", "repo", "ticket", "state", "action", "from_step"],
+            ),
+            ("BeingFixed", &["note", "since", "until"]),
             ("QueueStatusBlocker", &["repo", "ticket", "reason"]),
             ("RetryPlan", &["options"]),
             ("RetryOption", &["action", "from_step", "description"]),

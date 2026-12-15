@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
@@ -44,6 +45,9 @@ pub enum ParkKind {
     /// Its run found the ticket already fixed on the base (#3891): a person confirms and closes
     /// it (`queue retry --close-as-fixed`) or starts it over.
     AlreadyFixed,
+    /// It failed, and a person marked it as being fixed (`queue fixing`, #3877). Until the mark
+    /// runs out it shows as `waiting`, needs no person and holds its dependents.
+    BeingFixed,
 }
 
 impl ParkKind {
@@ -53,12 +57,30 @@ impl ParkKind {
             ParkKind::SignOff => "sign-off",
             ParkKind::Waiting => "waiting",
             ParkKind::AlreadyFixed => "already-fixed",
+            ParkKind::BeingFixed => "waiting",
         }
     }
 }
 
 /// Why `item` is parked, or `None` when it isn't. A `failed` row is from before failures parked.
+/// Reads the clock: a being-fixed mark counts until it runs out ([`park_kind_at`]).
 pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
+    park_kind_at(item, Utc::now())
+}
+
+/// [`park_kind`] at `now`. A failed item whose being-fixed mark (#3877) runs out after `now` is
+/// [`ParkKind::BeingFixed`]; once it has run out the item is failed again, before the runner
+/// clears the mark.
+pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
+    let kind = stored_park_kind(item);
+    let marked = item.being_fixed.as_ref().is_some_and(|b| b.counts_at(now));
+    if kind == Some(ParkKind::Failed) && marked {
+        return Some(ParkKind::BeingFixed);
+    }
+    kind
+}
+
+fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
     match (item.state, item.sign_off, item.parked_from) {
         (QueueState::Failed, _, _) => Some(ParkKind::Failed),
         (QueueState::Parked, _, Some(ParkedFrom::Run)) if item.already_fixed.is_some() => {
@@ -71,13 +93,13 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
     }
 }
 
-/// A root of the dependency parks: the item failed, its PR needs a sign-off, or it waits for a
-/// person to confirm it is already fixed. Whether an item needs a person, which also counts an
+/// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
+/// sign-off, or it waits for a person to confirm it is already fixed. Whether an item needs a person, which also counts an
 /// open gate, is [`needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(
         park_kind(item),
-        Some(ParkKind::Failed | ParkKind::SignOff | ParkKind::AlreadyFixed)
+        Some(ParkKind::Failed | ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::BeingFixed)
     )
 }
 
@@ -85,7 +107,8 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
 /// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
 /// conductor decides itself or an answered gate), it failed, it needs a sign-off, or its run
 /// found it already fixed and a person confirms that (#3891). An item that
-/// only waits (for a slot after an answer, for a merge, behind another item) doesn't. `queue
+/// only waits (for a slot after an answer, for a merge, behind another item, for another item to
+/// merge after `queue retry --after`, or while it is marked as being fixed, #3877) doesn't. `queue
 /// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
 /// they cover only failed, sign-off and already-fixed items, which always need a person.
 pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
@@ -130,7 +153,9 @@ pub(crate) fn waiting_reason(root: &QueueItem) -> String {
 }
 
 /// Park every `pending` or `ready` item downstream of a root and release every dependency
-/// park no root reaches. Reads only the database and is idempotent; one transaction.
+/// park no root reaches. Reads only the database and is idempotent; one transaction. An item
+/// that waits for another to merge after `queue retry --after` (#3877) is left alone: it keeps
+/// its wait, and the runner retries or parks it ([`super::after::release_waits`]).
 ///
 /// Downstream follows `blocks` edges across repos and through tickets that aren't queued (a
 /// ticket in between still can't merge before its blocker). An item reached by several roots
@@ -163,7 +188,8 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
         let root = reached.get(&item.ticket_id).copied();
         match (item.state, root) {
             (state, Some(root))
-                if matches!(state, QueueState::Pending | QueueState::Ready)
+                if (matches!(state, QueueState::Pending | QueueState::Ready)
+                    && item.after.is_none())
                     || (state == QueueState::Parked
                         && item.parked_from == Some(ParkedFrom::Dependency)
                         && item.parked_on.as_deref() != Some(root.id.as_str())) =>
@@ -206,7 +232,7 @@ pub fn reconcile_parked(conn: &Connection) -> Result<ReconcileReport> {
 }
 
 /// Every `blocks` edge as `blocker ticket id -> the tickets it blocks`.
-fn blocks_edges(conn: &Connection) -> Result<HashMap<String, Vec<String>>> {
+pub(super) fn blocks_edges(conn: &Connection) -> Result<HashMap<String, Vec<String>>> {
     let rows: Vec<(String, String)> = query_collect(
         conn,
         "SELECT from_ticket_id, to_ticket_id FROM ticket_dependencies \

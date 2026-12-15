@@ -218,18 +218,54 @@ fn dedup_store(conn: &Connection) -> std::sync::Arc<conductor_core::notify::Sqli
     })
 }
 
-/// `queue retry`: re-queue a failed item (the checks live in [`queue::retry_item`]). The one
-/// path the CLI and `conductor_queue_retry` share. Returns the message to print.
+/// `queue retry`: re-queue a failed item, or with `after` make it wait for that queued ticket
+/// to merge first (the checks live in [`queue::retry_item_after`]). The one path the CLI and
+/// `conductor_queue_retry` share. Returns the message to print.
 pub fn retry(
     conn: &Connection,
     config: &Config,
     spec: &str,
     request: &queue::RetryRequest,
+    after: Option<&str>,
 ) -> anyhow::Result<String> {
     // Read first: once the retry is recorded, nothing may report it as failed.
     let runner = runner::runner_status(conn, config)?;
-    let outcome = queue::retry_item(conn, spec, request, &queue::GhIssueCloser)?;
+    let outcome = queue::retry_item_after(conn, spec, request, &queue::GhIssueCloser, after)?;
     Ok(outcome.message(runner.running))
+}
+
+/// `queue fixing`: mark a failed item as being fixed with `note` for `hours`, or with `clear`
+/// remove the mark (the checks live in [`queue::mark_fixing`] and [`queue::clear_fixing`]). The
+/// one path the CLI and `conductor_queue_fixing` share. Returns the message to print.
+pub fn fixing(
+    conn: &Connection,
+    spec: &str,
+    note: Option<&str>,
+    hours: Option<u32>,
+    clear: bool,
+) -> anyhow::Result<String> {
+    if clear {
+        let item = queue::clear_fixing(conn, spec)?;
+        return Ok(format!(
+            "Removed the being-fixed mark of {}: it is failed again and needs a person.",
+            item.label()
+        ));
+    }
+    let note = note.ok_or_else(|| anyhow::anyhow!("give a note, or clear the mark"))?;
+    let item = queue::mark_fixing(conn, spec, note, hours, Utc::now())?;
+    let label = item.label();
+    let until = item
+        .being_fixed
+        .as_ref()
+        .map(|b| b.until_local())
+        .unwrap_or_default();
+    Ok(format!(
+        "Marked {label} as being fixed until {until}: {note}. It doesn't need a person until \
+         then, the queue runner doesn't start it and the items behind it keep waiting. Retry it \
+         once it is fixed (which ends the mark), or remove the mark with `conductor queue fixing \
+         {label} --clear`.",
+        note = note.trim()
+    ))
 }
 
 /// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT

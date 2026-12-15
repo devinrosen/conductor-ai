@@ -6,6 +6,9 @@
 //! [`IssueCloser`] and makes the item `closed`) or starting it over.
 //!
 //! An item that can't be retried is refused with a [`RetryRefusal`], and nothing is written.
+//!
+//! A retry can also wait for another item to merge first ([`retry_item_after`], #3877): the
+//! checks and the wait are in [`super::after`]. A retry ends a being-fixed mark.
 
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
@@ -45,6 +48,22 @@ impl RetryAction {
             RetryAction::StartOver => "start_over",
             RetryAction::CloseAsFixed => "close_as_fixed",
         }
+    }
+}
+
+impl std::str::FromStr for RetryAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        [
+            RetryAction::MergeAgain,
+            RetryAction::Resume,
+            RetryAction::StartOver,
+            RetryAction::CloseAsFixed,
+        ]
+        .into_iter()
+        .find(|a| a.as_str() == s)
+        .ok_or_else(|| format!("unknown retry action: {s}"))
     }
 }
 
@@ -192,11 +211,11 @@ pub struct RetryRefusal {
     pub message: String,
 }
 
-fn refusal(reason: RetryRefusalReason, message: String) -> ConductorError {
+pub(super) fn refusal(reason: RetryRefusalReason, message: String) -> ConductorError {
     ConductorError::QueueRetryRefused(Box::new(RetryRefusal { reason, message }))
 }
 
-fn unavailable(message: String) -> ConductorError {
+pub(super) fn unavailable(message: String) -> ConductorError {
     refusal(RetryRefusalReason::Unavailable, message)
 }
 
@@ -213,6 +232,11 @@ pub struct RetryOutcome {
     /// [`RetryAction::CloseAsFixed`] closed the ticket's GitHub issue. False for a ticket of
     /// another tracker, which a person closes there.
     pub issue_closed: bool,
+    /// The label of the item the retry waits for (`queue retry --after`, #3877). The retry is
+    /// recorded, and the runner applies it once that item merges.
+    pub after: Option<String>,
+    /// That item had already merged: the runner applies the retry at its next poll.
+    pub after_done: bool,
 }
 
 impl RetryOutcome {
@@ -230,8 +254,27 @@ impl RetryOutcome {
             }
             (RetryAction::CloseAsFixed, _) => unreachable!("handled above"),
         };
+        let label = self.item.label();
         let follow_up = self.follow_up(runner_running, " once it merges", Some("it"));
-        format!("Retrying {}: {what}.{follow_up}", self.item.label())
+        let Some(after) = &self.after else {
+            return format!("Retrying {label}: {what}.{follow_up}");
+        };
+        let base_sync = if self.action == RetryAction::MergeAgain {
+            ""
+        } else {
+            " Its worktree gets the new base first."
+        };
+        if self.after_done {
+            format!(
+                "{after} already merged, so {label} is retried at the runner's next poll: \
+                 {what}.{base_sync}{follow_up}"
+            )
+        } else {
+            format!(
+                "{label} is pending and waits for {after} to merge, then {what}.{base_sync} If \
+                 {after} fails or leaves the queue, {label} is failed again.{follow_up}"
+            )
+        }
     }
 
     /// [`Self::message`] for [`RetryAction::CloseAsFixed`].
@@ -286,7 +329,8 @@ fn lane(item: &QueueItem) -> ParkedFrom {
 /// fixed. Only reads.
 pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPlan>> {
     match park_kind(item) {
-        Some(ParkKind::Failed) => {}
+        // A retry of an item being fixed ends the mark (#3877).
+        Some(ParkKind::Failed | ParkKind::BeingFixed) => {}
         Some(ParkKind::AlreadyFixed) => return already_fixed_plan(conn, item).map(Some),
         _ => return Ok(None),
     }
@@ -487,8 +531,26 @@ pub fn retry_item(
     request: &RetryRequest,
     closer: &dyn IssueCloser,
 ) -> Result<RetryOutcome> {
+    retry_item_after(conn, spec, request, closer, None)
+}
+
+/// [`retry_item`], or with `after` (`queue retry --after`, #3877) a retry that waits for the
+/// queue item `after` names to merge: the item becomes `pending`, and the runner applies the
+/// retry once that item is done ([`super::after`]).
+pub fn retry_item_after(
+    conn: &Connection,
+    spec: &str,
+    request: &RetryRequest,
+    closer: &dyn IssueCloser,
+    after: Option<&str>,
+) -> Result<RetryOutcome> {
     let item = resolve_item(conn, spec)?;
-    retry_loaded(conn, &item, request, closer)
+    check_failed(conn, &item)?;
+    let (action, step) = choose_action(conn, &item, request)?;
+    match after {
+        Some(after) => super::after::retry_after(conn, &item, action, step, after),
+        None => retry_chosen(conn, &item, action, step, closer),
+    }
 }
 
 /// [`retry_item`] for the item whose ID is exactly `item_id`. A named action is refused when it
@@ -512,7 +574,7 @@ pub fn retry_item_by_id(
 fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
     match park_kind(item) {
-        Some(ParkKind::Failed | ParkKind::AlreadyFixed) => Ok(()),
+        Some(ParkKind::Failed | ParkKind::AlreadyFixed | ParkKind::BeingFixed) => Ok(()),
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,
             format!("{label} is waiting for a sign-off; run `conductor queue approve {label}`"),
@@ -530,6 +592,14 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
                          `conductor queue approve {root}`"
                     )
                 }
+                Some(root) if park_kind(&root) == Some(ParkKind::BeingFixed) => {
+                    let note = root.being_fixed.as_ref().map_or("", |b| b.note.as_str());
+                    format!(
+                        "{label} waits on {}, which is being fixed ({note}); it is released \
+                         when that is retried",
+                        root.label()
+                    )
+                }
                 Some(root) => format!("{label} waits on {}; retry that instead", root.label()),
                 None => format!(
                     "{label} waits on another item; it is released at the runner's next poll"
@@ -537,13 +607,20 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             };
             Err(refusal(RetryRefusalReason::Waiting, message))
         }
-        None => Err(refusal(
-            RetryRefusalReason::NotFailed,
-            format!(
-                "{label} is {}, not failed; only a failed item can be retried",
-                item.state
-            ),
-        )),
+        None => {
+            let message = match super::after::waiting_after(conn, item) {
+                Some(after) => format!(
+                    "{label} already waits for {} to merge, then retries; remove it from the \
+                     queue to drop the retry",
+                    after.label()
+                ),
+                None => format!(
+                    "{label} is {}, not failed; only a failed item can be retried",
+                    item.state
+                ),
+            };
+            Err(refusal(RetryRefusalReason::NotFailed, message))
+        }
     }
 }
 
@@ -606,12 +683,12 @@ pub(super) fn retry_loaded(
 ) -> Result<RetryOutcome> {
     check_failed(conn, item)?;
     let (action, step) = choose_action(conn, item, request)?;
-    let issue_closed = if action == RetryAction::CloseAsFixed {
-        close_issue(conn, item, closer)?
-    } else {
-        false
-    };
-    let unparked: Vec<String> = query_collect(
+    retry_chosen(conn, item, action, step, closer)
+}
+
+/// The labels of the items parked behind `item`, which go back to `pending` when it is retried.
+pub(super) fn unparked_labels(conn: &Connection, item: &QueueItem) -> Result<Vec<String>> {
+    Ok(query_collect(
         conn,
         &format!("{ITEM_SELECT} WHERE q.parked_on = :id AND q.state = 'parked'"),
         named_params! { ":id": item.id },
@@ -619,9 +696,14 @@ pub(super) fn retry_loaded(
     )?
     .iter()
     .map(QueueItem::label)
-    .collect();
+    .collect())
+}
 
-    let assignments = match action {
+/// The assignments that apply `action` to an item: the state it goes to and the runs it
+/// forgets. A resume binds `:step`. Shared by a retry and by the release of a retry that waited
+/// for another item (#3877), so the two can't drift apart.
+pub(super) fn action_assignments(action: RetryAction) -> &'static str {
+    match action {
         RetryAction::MergeAgain => "state = 'approved', merge_run_id = NULL",
         RetryAction::StartOver => {
             "state = 'pending', workflow_run_id = NULL, resume_from_step = NULL, \
@@ -630,7 +712,25 @@ pub(super) fn retry_loaded(
         RetryAction::Resume => "state = 'ready', resume_from_step = :step, already_fixed = NULL",
         // `already_fixed` stays: it is the closed item's record of why.
         RetryAction::CloseAsFixed => "state = 'closed'",
+    }
+}
+
+/// Do the retry `action` (from [`choose_action`]) on `item` as it was read.
+fn retry_chosen(
+    conn: &Connection,
+    item: &QueueItem,
+    action: RetryAction,
+    step: Option<String>,
+    closer: &dyn IssueCloser,
+) -> Result<RetryOutcome> {
+    let issue_closed = if action == RetryAction::CloseAsFixed {
+        close_issue(conn, item, closer)?
+    } else {
+        false
     };
+    let unparked = unparked_labels(conn, item)?;
+
+    let assignments = action_assignments(action);
     // The UPDATE rechecks the item, so of two retries, or a retry and the runner, only the first
     // takes effect. `updated_at` also tells apart an item that was retried and failed again.
     let sql = format!(
@@ -672,6 +772,8 @@ pub(super) fn retry_loaded(
         unparked,
         resume_from_step: step,
         issue_closed,
+        after: None,
+        after_done: false,
     })
 }
 

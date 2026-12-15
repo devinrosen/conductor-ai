@@ -306,7 +306,9 @@ pub enum QueueCommands {
     /// resumes from that step; an item that failed in verify-and-merge runs it again. An item
     /// whose run found it already fixed is closed with --close-as-fixed, or started over. The
     /// items waiting behind it return to pending and become ready once it merges (at once when
-    /// it is closed as fixed). `queue status` shows the recommended command for each item
+    /// it is closed as fixed). `queue status` shows the recommended command for each item.
+    /// With --after, the item waits for another queued ticket to merge first, and the runner
+    /// then does the retry; a ticket run gets the new base in its worktree before it runs
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
@@ -322,6 +324,27 @@ pub enum QueueCommands {
         /// its run parked)
         #[arg(long)]
         start_over: bool,
+        /// Wait for this queued ticket to merge (or be closed as fixed) first: the item is
+        /// pending until then, and needs a person again if that ticket fails or leaves the queue
+        #[arg(long, value_name = "TICKET", conflicts_with = "close_as_fixed")]
+        after: Option<String>,
+    },
+    /// Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as
+    /// waiting, the runner doesn't start it and the items behind it keep waiting. A retry,
+    /// --clear or the time limit ends the mark; after the time limit the item needs a person
+    /// again. Running it again replaces the note and restarts the clock
+    Fixing {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
+        /// What is being done about it (at most 200 characters)
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        note: Option<String>,
+        /// How many hours the mark lasts, 1 to 24 [default: 4]
+        #[arg(long = "for", value_name = "HOURS", conflicts_with = "clear")]
+        hours: Option<u32>,
+        /// Remove the mark: the item is failed again and needs a person
+        #[arg(long)]
+        clear: bool,
     },
     /// Start the queue runner: one detached process per machine that starts ready items
     /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
@@ -1186,10 +1209,12 @@ mod tests {
                 from_step,
                 close_as_fixed,
                 start_over,
+                after,
             } => {
                 assert_eq!(ticket, "alpha#7");
                 assert_eq!(from_step, None);
                 assert!(!close_as_fixed && !start_over);
+                assert_eq!(after, None);
             }
             _ => panic!("expected retry"),
         }
@@ -1217,8 +1242,24 @@ mod tests {
             QueueCommands::Retry { start_over, .. } => assert!(start_over),
             _ => panic!("expected retry"),
         }
+        match queue_command(&["retry", "7", "--from-step", "verify", "--after", "alpha#3"]) {
+            QueueCommands::Retry {
+                from_step, after, ..
+            } => {
+                assert_eq!(from_step.as_deref(), Some("verify"));
+                assert_eq!(after.as_deref(), Some("alpha#3"));
+            }
+            _ => panic!("expected retry"),
+        }
+        match queue_command(&["retry", "7", "--start-over", "--after", "3"]) {
+            QueueCommands::Retry {
+                start_over, after, ..
+            } => assert!(start_over && after.as_deref() == Some("3")),
+            _ => panic!("expected retry"),
+        }
         assert!(Cli::try_parse_from(["conductor", "queue", "retry"]).is_err());
         for conflict in [
+            &["--close-as-fixed", "--after", "3"][..],
             &["--close-as-fixed", "--start-over"][..],
             &["--close-as-fixed", "--from-step", "verify"][..],
             &["--start-over", "--from-step", "verify"][..],
@@ -1226,6 +1267,40 @@ mod tests {
             let mut argv = vec!["conductor", "queue", "retry", "7"];
             argv.extend_from_slice(conflict);
             assert!(Cli::try_parse_from(argv).is_err(), "{conflict:?}");
+        }
+    }
+
+    #[test]
+    fn test_queue_fixing_parses() {
+        match queue_command(&["fixing", "alpha#7", "--note", "fix on the PR", "--for", "6"]) {
+            QueueCommands::Fixing {
+                ticket,
+                note,
+                hours,
+                clear,
+            } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(note.as_deref(), Some("fix on the PR"));
+                assert_eq!(hours, Some(6));
+                assert!(!clear);
+            }
+            _ => panic!("expected fixing"),
+        }
+        match queue_command(&["fixing", "7", "--clear"]) {
+            QueueCommands::Fixing {
+                note, hours, clear, ..
+            } => assert!(clear && note.is_none() && hours.is_none()),
+            _ => panic!("expected fixing"),
+        }
+        for bad in [
+            &["fixing", "7"][..],
+            &["fixing", "7", "--clear", "--note", "x"][..],
+            &["fixing", "7", "--clear", "--for", "2"][..],
+            &["fixing", "--note", "x"][..],
+        ] {
+            let mut argv = vec!["conductor", "queue"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
         }
     }
 }
