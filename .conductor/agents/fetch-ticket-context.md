@@ -12,7 +12,7 @@ You are a ticket context gatherer. Your job is to collect everything needed to a
 
 ## Step 1 — Get the full ticket content
 
-The ticket body is provided below. For Vantage deliverables this contains the full specification including acceptance criteria, technical notes, test data, scope boundaries, and conductor briefing. Use it as the primary specification.
+The ticket body is provided below. Use it as the primary specification.
 
 <ticket_body>
 {{ticket_body}}

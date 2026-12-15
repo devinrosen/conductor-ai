@@ -116,7 +116,7 @@ fn git_succeeds(repo_path: &str, args: &[&str]) -> bool {
 
 /// Resolve the base branch name (with prefix fallback) and ensure it's up to date.
 ///
-/// When an explicit `from_branch` is provided (e.g. from a Vantage ticket), we try:
+/// When an explicit `from_branch` is provided (e.g. `--from`), we try:
 /// 1. The exact name
 /// 2. If that fails and the name doesn't already start with `feat/` or `fix/`, try
 ///    prefixing with `feat/` then `fix/`

@@ -848,6 +848,32 @@ fn sync_sources_for_repo(
     remote_url: &str,
     token: Option<&str>,
 ) -> bool {
+    sync_sources_for_repo_with(
+        tx,
+        syncer,
+        source_mgr,
+        repo_id,
+        repo_slug,
+        remote_url,
+        token,
+        |ts, tok| ts.sync(tok),
+    )
+}
+
+/// [`sync_sources_for_repo`] with the per-source fetch injected, so tests can
+/// drive the loop without calling `gh` or `acli`. A source that can't be built
+/// (an unknown or removed type) is reported and the loop moves on.
+#[allow(clippy::too_many_arguments)]
+fn sync_sources_for_repo_with(
+    tx: &BackgroundSender,
+    syncer: &TicketSyncer,
+    source_mgr: &IssueSourceManager,
+    repo_id: &str,
+    repo_slug: &str,
+    remote_url: &str,
+    token: Option<&str>,
+    fetch: impl Fn(&TicketSource, Option<&str>) -> Result<Vec<TicketInput>, ConductorError>,
+) -> bool {
     let sources = source_mgr.list(repo_id).unwrap_or_default();
 
     if sources.is_empty() {
@@ -864,13 +890,14 @@ fn sync_sources_for_repo(
         for source in sources {
             let action = match TicketSource::from_issue_source(&source) {
                 Ok(ts) => {
-                    let ts = ts.with_repo_slug(repo_slug);
                     let source_type = ts.source_type_str();
-                    sync_repo(syncer, repo_id, repo_slug, source_type, || ts.sync(token))
+                    sync_repo(syncer, repo_id, repo_slug, source_type, || {
+                        fetch(&ts, token)
+                    })
                 }
                 Err(e) => Action::TicketSyncFailed {
                     repo_slug: repo_slug.to_string(),
-                    error: format!("unsupported source type {:?}: {e}", source.source_type),
+                    error: e.to_string(),
                 },
             };
             if !tx.send(action) {
@@ -1520,6 +1547,120 @@ mod tests {
             }
             other => panic!("expected TicketSyncFailed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sync_sources_reports_removed_vantage_source_and_syncs_the_rest() {
+        use conductor_core::test_helpers::{create_test_conn, insert_test_repo};
+
+        let conn = create_test_conn();
+        insert_test_repo(&conn, "ra", "repo-a", "/tmp/repo-a");
+        insert_test_repo(&conn, "rb", "repo-b", "/tmp/repo-b");
+        let source_mgr = IssueSourceManager::new(&conn);
+        // A source stored before support was removed (#3856).
+        source_mgr
+            .add(
+                "ra",
+                "vantage",
+                r#"{"project_id":"PROJ-001","sdlc_root":"/path/to/sdlc"}"#,
+                "repo-a",
+            )
+            .unwrap();
+        source_mgr
+            .add("ra", "github", r#"{"owner":"acme","repo":"a"}"#, "repo-a")
+            .unwrap();
+        source_mgr
+            .add(
+                "rb",
+                "jira",
+                r#"{"jql":"project = B","url":"https://acme.atlassian.net"}"#,
+                "repo-b",
+            )
+            .unwrap();
+
+        fn fake_fetch(
+            ts: &TicketSource,
+            _tok: Option<&str>,
+        ) -> Result<Vec<TicketInput>, ConductorError> {
+            Ok(vec![TicketInput {
+                source_type: ts.source_type_str().into(),
+                source_id: "1".into(),
+                title: format!("{} ticket", ts.source_type_str()),
+                body: "".into(),
+                state: "open".into(),
+                labels: vec![],
+                assignee: None,
+                priority: None,
+                url: "https://example.com".into(),
+                raw_json: None,
+                label_details: vec![],
+                blocked_by: vec![],
+                children: vec![],
+                parent: None,
+                github_deps: None,
+            }])
+        }
+
+        let (tx, rx) = BackgroundSender::channel_for_test();
+        let syncer = TicketSyncer::new(&conn);
+        for (id, slug) in [("ra", "repo-a"), ("rb", "repo-b")] {
+            assert!(sync_sources_for_repo_with(
+                &tx,
+                &syncer,
+                &source_mgr,
+                id,
+                slug,
+                "https://github.com/acme/x.git",
+                None,
+                fake_fetch,
+            ));
+        }
+        let actions: Vec<Action> = rx.try_iter().collect();
+
+        let failed: Vec<(&str, &str)> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::TicketSyncFailed { repo_slug, error } => {
+                    Some((repo_slug.as_str(), error.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "actions: {actions:?}");
+        assert_eq!(failed[0].0, "repo-a");
+        assert!(failed[0].1.contains("vantage"), "error: {}", failed[0].1);
+        assert!(failed[0].1.contains("removed"), "error: {}", failed[0].1);
+        assert!(
+            failed[0].1.contains("repo sources remove"),
+            "error: {}",
+            failed[0].1
+        );
+
+        let completed: Vec<&str> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::TicketSyncComplete { repo_slug, .. } => Some(repo_slug.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, vec!["repo-a", "repo-b"], "actions: {actions:?}");
+
+        let tickets_a = syncer.list(Some("ra")).unwrap();
+        assert_eq!(tickets_a.len(), 1);
+        assert_eq!(tickets_a[0].source_type, "github");
+        let tickets_b = syncer.list(Some("rb")).unwrap();
+        assert_eq!(tickets_b.len(), 1);
+        assert_eq!(tickets_b[0].source_type, "jira");
+
+        // The stored source can still be removed the usual way.
+        assert!(source_mgr.remove_by_type("ra", "vantage").unwrap());
+        let remaining: Vec<String> = source_mgr
+            .list("ra")
+            .unwrap()
+            .into_iter()
+            .map(|s| s.source_type)
+            .collect();
+        assert_eq!(remaining, vec!["github"]);
     }
 
     // ── TICKET_SYNC_STALE_SECS ────────────────────────────────────────

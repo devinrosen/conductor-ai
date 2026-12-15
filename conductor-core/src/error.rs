@@ -131,7 +131,7 @@ pub enum ConductorError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
-    #[error("unknown ticket source type: {0}")]
+    #[error("unknown ticket source type: {0} (supported: github, jira)")]
     UnknownSourceType(String),
 
     /// The usage admission check refused to start a run (#3491). The message is
