@@ -1,0 +1,35 @@
+workflow resolve-base-conflict {
+  meta {
+    description = "verify-and-merge: resolve a base conflict found at the start, push the merge and review the whole PR"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // check-pr-ready.sh's: the PR head before the merge, and the files that conflict.
+    head_sha       required
+    pr_number      required
+    base_branch    required
+    conflict_files required
+  }
+
+  call resolve-base-merge {
+    as = "developer"
+  }
+
+  // A refusal names the files, pushes nothing and puts the checkout back on head_sha, so a
+  // retry starts clean (#3869).
+  script push-base-merge {
+    run = ".conductor/scripts/push-base-merge.sh"
+    as  = "developer"
+    env = { HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" BASE_BRANCH = "{{base_branch}}" DRY_RUN = "{{dry_run}}" CONFLICT_FILES = "{{conflict_files}}" RESTORE_ON_REFUSE = "true" }
+  }
+
+  // "full": an agent's resolution and everything the base brought in are reviewed with the PR.
+  call workflow review-pr {
+    inputs {
+      scope = "full"
+    }
+  }
+}

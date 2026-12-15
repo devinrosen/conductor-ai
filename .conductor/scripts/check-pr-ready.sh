@@ -56,6 +56,21 @@
 # re-review, with the "a person must approve" wording, unless confirm=true or a person
 # approved on GitHub. A base merge (step 7) takes priority over needs_rereview.
 #
+# A conflict with the base (#3869): with AUTO_REREVIEW=true, outside a dry run and without
+# DEFER_BASE, neither GitHub's report of a conflict (step 6) nor a conflict in the local merge
+# (step 7) refuses. Step 6 leaves the decision to step 7's merge, which is the authority: a merge
+# that turns out clean takes the base_merged path, and one where the branch already contains the
+# base refuses as before. A real conflict aborts the trial merge, so nothing is committed or
+# pushed, and emits base_conflicts with head_sha (the PR head) and conflict_files (the unmerged
+# paths, at most 20, comma-separated). The workflow then has the resolve-base-merge agent
+# resolve it, pushes the merge, reviews the whole PR, waits for the checks and rechecks with
+# AUTO_REREVIEW=false, SIGNED_OFF=false, DEFER_BASE=true and no WORKFLOW_RUN_ID: the full review
+# must be All Clear, a sign_off or accepted findings don't cover the agent's resolution, and a base
+# that moves again is left to sync-base, so there is only one automatic round. base_conflicts
+# takes priority over a stale review, needs_rereview and checks_pending (the full review and the
+# wait after the push cover them); every earlier refusal still comes first. Accepted findings
+# refuse a conflict and point to iterate-pr: a full review would raise them again.
+#
 # A withheld review in a queued merge (#3846): with ASK_SIGN_OFF=true it doesn't refuse, and
 # neither do new commits that touch review-pipeline files, because merge-gate.sh asks a person
 # about all of them before the merge. Without a GitHub approval or a sign_off, this script's own
@@ -88,13 +103,14 @@
 # script again with WAIT_FOR_CHECKS=false (and AUTO_REREVIEW=false), so a check that is still
 # pending then refuses. A base merge takes priority over checks_pending: it replaces the head.
 #
-# On success emits pr_ready (or base_merged, needs_rereview or checks_pending) plus pr_number,
+# On success emits pr_ready (or base_merged, base_conflicts, needs_rereview or checks_pending) plus pr_number,
 # pr_title, pr_url, base_branch, head_sha, base_deferred ("true" or "false"), review_withheld
 # ("true" when neither GitHub nor sign_off approves a review that is withheld or, with
 # ask_sign_off, a PR that changes review-pipeline files), withheld_files
 # (the PR's review-pipeline files then, as a JSON array in a string; [] when the review couldn't
 # check for them), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
-# Closes/Fixes/Resolves) and required_checks (comma-separated names seen before a merge).
+# Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
+# conflict_files (empty unless base_conflicts).
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -226,14 +242,15 @@ find_acceptance() {
   NOT_ACCEPTED=""
 }
 
-# emit MARKER SHA CONTEXT [REREVIEW_SINCE]: the base_merged / needs_rereview /
-# checks_pending result (see the header).
+# emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES]: the base_merged / base_conflicts /
+# needs_rereview / checks_pending result (see the header).
 emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
-    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
+    --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
     --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
-     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req}' \
+     pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req,
+     conflict_files: $conflicts}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -518,10 +535,21 @@ else
   fi
 fi
 
-# 6. Conflicts.
+# 6. Conflicts. With AUTO_REREVIEW the local merge in step 7 decides (#3869, header).
+GH_CONFLICT=""
+GH_CONFLICT_MSG="PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
+# A full review of an agent's resolution would raise the accepted findings again.
+NOT_COVERED="; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
 if [ "$(pr '.mergeable')" = "CONFLICTING" ]; then
-  is_true "${DEFER_BASE}" || refuse "PR #${PR_NUMBER} has merge conflicts with ${BASE_BRANCH}; run rebase-and-fix"
-  BASE_DEFERRED=true
+  if is_true "${DEFER_BASE}"; then
+    BASE_DEFERRED=true
+  elif ! is_true "${AUTO_REREVIEW}" || is_true "${DRY_RUN}"; then
+    refuse "${GH_CONFLICT_MSG}"
+  elif [ -n "${ACCEPTED}" ]; then
+    refuse "${GH_CONFLICT_MSG}${NOT_COVERED}"
+  else
+    GH_CONFLICT=1
+  fi
 fi
 
 # Linked issues: the rule close-linked-issues.yml uses, same-repo only.
@@ -549,6 +577,8 @@ if is_true "${REVIEW_WITHHELD}" && is_true "${AFTER_GATE}"; then
   sign_off_covers_head
 fi
 if git merge-base --is-ancestor "origin/${BASE_BRANCH}" HEAD; then
+  # GitHub says it conflicts, yet there is nothing to merge: refuse as before.
+  [ -z "${GH_CONFLICT}" ] || refuse "${GH_CONFLICT_MSG}"
   BASE_DEFERRED=false # gh's mergeable can lag behind a push
 elif is_true "${DEFER_BASE}"; then
   echo "Note: origin/${BASE_BRANCH} moved again; sync-base merges it in before the merge." >&2
@@ -561,8 +591,17 @@ else
     # Unmerged paths mean a real conflict; anything else (no git identity, a hook,
     # unrelated histories, a dirty index) keeps git's own message.
     CONFLICTED=$(git ls-files -u | head -1)
+    CONFLICT_FILES=$(git diff --name-only --diff-filter=U | awk 'NR <= 20' | paste -sd, - | sed 's/,/, /g')
     git merge --abort >/dev/null 2>&1 || true
     if [ -n "${CONFLICTED}" ]; then
+      if is_true "${AUTO_REREVIEW}" && [ -z "${ACCEPTED}" ]; then
+        # Nothing was committed or pushed: the workflow resolves it on PR_HEAD (#3869).
+        emit base_conflicts "${PR_HEAD}" "${BASE_BRANCH} conflicts with the branch in: ${CONFLICT_FILES}; resolving it with an agent, then a full review" "" "${CONFLICT_FILES}"
+        exit 0
+      fi
+      if is_true "${AUTO_REREVIEW}"; then
+        refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix${NOT_COVERED}"
+      fi
       refuse "branch conflicts with ${BASE_BRANCH}; run rebase-and-fix"
     fi
     fail "merging origin/${BASE_BRANCH} failed: $(printf '%s' "${MERGE_OUT}" | tr '\n' ' ' | head -c 300)"
@@ -611,5 +650,6 @@ jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH
   {markers: ["pr_ready"], rereview_since: "", base_deferred: $deferred,
    pr_url: $url, review_withheld: $withheld, withheld_files: $files,
    context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).",
-   pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req}' \
+   pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req,
+   conflict_files: ""}' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

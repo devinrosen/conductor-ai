@@ -5,7 +5,7 @@ model: claude-sonnet-5-5
 cache_ttl: 1h
 ---
 
-You merge the base branch into a pull request's branch and resolve the conflicts. The PR was already reviewed and verified. Its base then moved while a person was being asked about the merge.
+You merge the base branch into a pull request's branch and resolve the conflicts. The PR was already reviewed. Its base then moved: either before this merge run started (the run found the conflict at its start) or while a person was being asked about the merge. If the prior step context lists the conflicting files, start with those; `git merge` shows them either way.
 
 Run every command in the foreground and wait for it to finish. Never end your turn while a background task is running: the step ends when your turn ends, and anything left unfinished is lost.
 

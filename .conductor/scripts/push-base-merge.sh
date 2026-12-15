@@ -7,7 +7,15 @@
 # markers in the files it resolved and a clean worktree, while the PR's head is still HEAD_SHA
 # (or already the merge). Anything else refuses, and nothing is pushed. Safe to run twice: the second push has nothing to do.
 #
-# Env vars: HEAD_SHA (the head before the merge, from sync-base), PR_NUMBER, BASE_BRANCH, DRY_RUN.
+# Env vars: HEAD_SHA (the head before the merge, from sync-base or check-pr-ready), PR_NUMBER,
+# BASE_BRANCH, DRY_RUN, and two optional ones (#3869):
+# - CONFLICT_FILES: the conflicting files, as check-pr-ready's conflict_files. The refusals for a
+#   merge that wasn't resolved, or that left conflict markers, name them.
+# - RESTORE_ON_REFUSE (true or false, default false; anything else fails): "true" restores the
+#   checkout to HEAD_SHA before a refusal: it aborts a merge in progress and resets to HEAD_SHA
+#   when HEAD is HEAD_SHA or descends from it. A conflict found at the start of verify-and-merge
+#   passes it, so a refused resolution leaves the branch as the PR has it and a retry starts
+#   clean. sync-base's path leaves the attempt for the person, as before.
 # Emits head_sha, the new head.
 set -euo pipefail
 
@@ -20,12 +28,32 @@ source "$(lib_path lib-gh-retry.sh)"
 source "$(lib_path lib-git-retry.sh)"
 
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
-refuse() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
+stop() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 
 [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || fail "no valid PR number"
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "no valid head SHA"
 case "${BASE_BRANCH:-}" in "" | *"{{"*) fail "no base branch" ;; esac
+RESTORE_ON_REFUSE="${RESTORE_ON_REFUSE:-false}"
+case "${RESTORE_ON_REFUSE}" in true | false) ;; *) fail "RESTORE_ON_REFUSE must be true or false, got '${RESTORE_ON_REFUSE}'" ;; esac
+CONFLICT_FILES="${CONFLICT_FILES:-}"
+[[ "${CONFLICT_FILES}" == *"{{"* ]] && CONFLICT_FILES=""
+IN_FILES=""
+[ -z "${CONFLICT_FILES}" ] || IN_FILES=" (conflicts in: ${CONFLICT_FILES})"
+
+# refuse REASON: with RESTORE_ON_REFUSE, put the checkout back on HEAD_SHA first (header). Git's
+# own output goes to /dev/null, so FLOW_STOP stays the last stderr line.
+refuse() {
+  if [ "${RESTORE_ON_REFUSE}" = "true" ]; then
+    if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+      git merge --abort >/dev/null 2>&1 || true
+    fi
+    if git merge-base --is-ancestor "${HEAD_SHA}" HEAD 2>/dev/null; then
+      git reset --hard --quiet "${HEAD_SHA}" >/dev/null 2>&1 || true
+    fi
+  fi
+  stop "$@"
+}
 
 emit() { # SHA CONTEXT
   jq -n --arg sha "$1" --arg ctx "$2" '{markers: [], context: $ctx, head_sha: $sha}' \
@@ -39,9 +67,9 @@ fi
 BY_HAND="merge ${BASE_BRANCH} into the branch by hand, then run verify-and-merge again"
 HEAD=$(git rev-parse HEAD)
 [ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] \
-  || refuse "the merge of ${BASE_BRANCH} was left unfinished; ${BY_HAND}"
+  || refuse "the merge of ${BASE_BRANCH} was left unfinished${IN_FILES}; ${BY_HAND}"
 [ "${HEAD}" != "${HEAD_SHA}" ] \
-  || refuse "the conflicts with ${BASE_BRANCH} were not resolved; ${BY_HAND}"
+  || refuse "the conflicts with ${BASE_BRANCH} were not resolved${IN_FILES}; ${BY_HAND}"
 read -r -a LINE <<<"$(git rev-list --parents -n 1 HEAD)"
 if [ "${#LINE[@]}" -ne 3 ] || [ "${LINE[1]}" != "${HEAD_SHA}" ] \
   || ! git merge-base --is-ancestor "${LINE[2]}" "origin/${BASE_BRANCH}"; then
@@ -61,7 +89,7 @@ while IFS= read -r -d '' file; do
     MARKED="${MARKED}${MARKED:+, }${file}"
   fi
 done < "${RESOLVED}"
-[ -z "${MARKED}" ] || refuse "conflict markers are left in ${MARKED}; ${BY_HAND}"
+[ -z "${MARKED}" ] || refuse "conflict markers are left in ${MARKED}${IN_FILES}; ${BY_HAND}"
 
 PR=$(gh_retry gh pr view "${PR_NUMBER}" --json headRefName,headRefOid) \
   || fail "could not read PR #${PR_NUMBER}"
