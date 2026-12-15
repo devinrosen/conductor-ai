@@ -14,6 +14,8 @@ struct FakeLookup {
     merged: HashSet<(String, String, String)>,
     /// (repo slug, issue number)
     closed_completed: HashSet<(String, String)>,
+    /// (repo slug, `#<pr>` or branch, base): a blocker's own PR merged into base.
+    merged_own: HashSet<(String, String, String)>,
     fail: bool,
     /// Any lookup is a test failure.
     forbidden: bool,
@@ -27,6 +29,16 @@ impl FakeLookup {
     }
     fn closed_completed(mut self, repo: &str, n: &str) -> Self {
         self.closed_completed.insert((repo.into(), n.into()));
+        self
+    }
+    fn merged_pr(mut self, repo: &str, pr: i64, base: &str) -> Self {
+        self.merged_own
+            .insert((repo.into(), format!("#{pr}"), base.into()));
+        self
+    }
+    fn merged_branch(mut self, repo: &str, branch: &str, base: &str) -> Self {
+        self.merged_own
+            .insert((repo.into(), branch.into(), base.into()));
         self
     }
 }
@@ -53,6 +65,37 @@ impl MergeLookup for FakeLookup {
         Ok(self
             .closed_completed
             .contains(&(repo.slug.clone(), n.to_string())))
+    }
+
+    fn merged_pr_of(
+        &self,
+        repo: &Repo,
+        pr: Option<i64>,
+        branch: Option<&str>,
+        base: &str,
+    ) -> Result<Option<i64>> {
+        assert!(
+            !self.forbidden,
+            "unexpected lookup for {}'s PR {pr:?} / {branch:?}",
+            repo.slug
+        );
+        self.calls.set(self.calls.get() + 1);
+        if self.fail {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        if let Some(n) = pr {
+            let key = (repo.slug.clone(), format!("#{n}"), base.to_string());
+            if self.merged_own.contains(&key) {
+                return Ok(Some(n));
+            }
+        }
+        if let Some(b) = branch {
+            let key = (repo.slug.clone(), b.to_string(), base.to_string());
+            if self.merged_own.contains(&key) {
+                return Ok(Some(pr.unwrap_or(88)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -274,6 +317,138 @@ fn non_github_blocker_is_done_when_its_ticket_is_closed() {
         )
         .unwrap();
     assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
+}
+
+/// A Jira ticket `key` in `repo`.
+fn jira_ticket(f: &Fixture, repo: &str, key: &str) -> Ticket {
+    let r = f.repo(repo);
+    let mut jira = make_ticket(key, &format!("jira {key}"));
+    jira.source_type = "jira".into();
+    let syncer = TicketSyncer::new(&f.conn);
+    syncer.upsert_tickets(&r.id, &[jira]).unwrap();
+    syncer.get_by_source_id(&r.id, key).unwrap()
+}
+
+/// A worktree on `branch` for `ticket` in `repo_id`.
+fn ticket_worktree(f: &Fixture, id: &str, repo_id: &str, ticket: &Ticket, branch: &str) {
+    f.conn
+        .execute(
+            "INSERT INTO worktrees (id, repo_id, slug, branch, path, ticket_id, status, created_at) \
+             VALUES (:id, :r, :id, :b, '/tmp/wt', :t, 'active', '2024-01-01T00:00:00Z')",
+            rusqlite::named_params! { ":id": id, ":r": repo_id, ":b": branch, ":t": ticket.id },
+        )
+        .unwrap();
+}
+
+#[test]
+fn jira_blocker_is_done_when_its_queue_items_pr_merged_into_the_base() {
+    let f = Fixture::new();
+    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let item = f.ticket("alpha", "2");
+    f.block(&dep, &item);
+    f.queue("alpha", &[&dep, &item], "feat/x");
+    let blocker = resolve_item(&f.conn, "alpha#MOB-1").unwrap();
+    set_state(&f.conn, &blocker.id, QueueState::Parked, Some("refused")).unwrap();
+    set_pr_number(&f.conn, &blocker.id, 41).unwrap();
+
+    let entries = f.refresh(&FakeLookup::default());
+    let dependent = entries.iter().find(|e| e.item.ticket_id == item.id).unwrap();
+    assert_eq!(dependent.item.state, QueueState::Pending);
+    assert_eq!(dependent.waiting_on[0].reason, "not_merged");
+
+    let entries = f.refresh(&FakeLookup::default().merged_pr("alpha", 41, "feat/x"));
+    let dependent = entries.iter().find(|e| e.item.ticket_id == item.id).unwrap();
+    assert_eq!(dependent.item.state, QueueState::Ready);
+}
+
+#[test]
+fn jira_blocker_without_an_item_is_done_when_its_worktree_branch_merged() {
+    let f = Fixture::new();
+    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let item = f.ticket("alpha", "2");
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "feat/x");
+    ticket_worktree(&f, "wt1", "r1", &dep, "feat/mob-1-x");
+
+    let wrong_base = FakeLookup::default().merged_branch("alpha", "feat/mob-1-x", "main");
+    assert_eq!(f.refresh(&wrong_base)[0].item.state, QueueState::Pending);
+    let lookup = FakeLookup::default().merged_branch("alpha", "feat/mob-1-x", "feat/x");
+    assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
+}
+
+#[test]
+fn jira_blocker_with_no_pr_or_worktree_waits_without_a_lookup() {
+    let f = Fixture::new();
+    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let item = f.ticket("alpha", "2");
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "main");
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    let entries = f.refresh(&lookup);
+    assert_eq!(entries[0].item.state, QueueState::Pending);
+    assert_eq!(entries[0].waiting_on[0].reason, "not_merged");
+}
+
+#[test]
+fn jira_blocker_whose_pr_lookup_fails_is_lookup_failed() {
+    let f = Fixture::new();
+    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let item = f.ticket("alpha", "2");
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "main");
+    ticket_worktree(&f, "wt1", "r1", &dep, "feat/mob-1-x");
+    let lookup = FakeLookup {
+        fail: true,
+        ..Default::default()
+    };
+    let entries = f.refresh(&lookup);
+    assert_eq!(entries[0].item.state, QueueState::Pending);
+    assert!(
+        entries[0].waiting_on[0]
+            .reason
+            .starts_with("lookup_failed: "),
+        "{}",
+        entries[0].waiting_on[0].reason
+    );
+}
+
+#[test]
+fn closed_jira_blocker_with_a_worktree_is_done_without_a_lookup() {
+    let f = Fixture::new();
+    let dep = jira_ticket(&f, "alpha", "MOB-1");
+    let item = f.ticket("alpha", "2");
+    f.block(&dep, &item);
+    f.queue("alpha", &[&item], "main");
+    ticket_worktree(&f, "wt1", "r1", &dep, "feat/mob-1-x");
+    f.conn
+        .execute(
+            "UPDATE tickets SET state = 'closed' WHERE id = ?1",
+            [&dep.id],
+        )
+        .unwrap();
+    let lookup = FakeLookup {
+        forbidden: true,
+        ..Default::default()
+    };
+    assert_eq!(f.refresh(&lookup)[0].item.state, QueueState::Ready);
+}
+
+#[test]
+fn github_blocker_is_done_when_its_own_pr_merged_without_closing_it() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("alpha", "2"));
+    f.block(&a, &b);
+    f.queue("alpha", &[&a, &b], "main");
+    let blocker = resolve_item(&f.conn, "alpha#1").unwrap();
+    set_state(&f.conn, &blocker.id, QueueState::Parked, Some("refused")).unwrap();
+    set_pr_number(&f.conn, &blocker.id, 9).unwrap();
+
+    let entries = f.refresh(&FakeLookup::default().merged_pr("alpha", 9, "main"));
+    let dependent = entries.iter().find(|e| e.item.ticket_id == b.id).unwrap();
+    assert_eq!(dependent.item.state, QueueState::Ready);
 }
 
 #[test]
@@ -642,6 +817,62 @@ fn a_failed_merged_listing_is_fetched_once_per_repo_and_base() {
     }
     assert_eq!(calls.get(), 1);
     assert!(lookup.merged_pr_into(&gh_repo(), "1", "release/1").is_err());
+    assert_eq!(calls.get(), 2);
+}
+
+fn branch_prs() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"number": 41, "body": "", "headRefName": "feat/mob-1-x"}),
+        serde_json::json!({"number": 42, "body": "", "headRefName": "feat/mob-2-y"}),
+    ]
+}
+
+#[test]
+fn merged_pr_of_matches_by_number_or_branch() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| Ok(branch_prs())));
+    let repo = gh_repo();
+    assert_eq!(lookup.merged_pr_of(&repo, Some(42), None, "main").unwrap(), Some(42));
+    assert_eq!(
+        lookup.merged_pr_of(&repo, None, Some("feat/mob-1-x"), "main").unwrap(),
+        Some(41)
+    );
+    assert_eq!(
+        lookup.merged_pr_of(&repo, Some(7), Some("feat/other"), "main").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn merged_pr_of_with_a_full_listing_and_no_match_is_an_error() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| {
+        Ok(unrelated_prs(crate::github::MERGED_PR_LIMIT))
+    }));
+    let err = lookup
+        .merged_pr_of(&gh_repo(), None, Some("feat/mob-1-x"), "main")
+        .unwrap_err();
+    assert!(err.to_string().contains("may be missing"), "{err}");
+}
+
+#[test]
+fn merged_pr_of_without_a_pr_or_branch_does_not_fetch() {
+    let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| panic!("no fetch expected")));
+    assert_eq!(lookup.merged_pr_of(&gh_repo(), None, None, "main").unwrap(), None);
+}
+
+#[test]
+fn forget_makes_the_next_lookup_fetch_again() {
+    let calls = std::rc::Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let lookup = GhMergeLookup::with_fetch(Box::new(move |_, _, _| {
+        seen.set(seen.get() + 1);
+        Ok(branch_prs())
+    }));
+    let repo = gh_repo();
+    lookup.merged_pr_of(&repo, Some(41), None, "main").unwrap();
+    lookup.merged_pr_into(&repo, "7", "main").unwrap();
+    assert_eq!(calls.get(), 1, "one listing answers both");
+    lookup.forget();
+    lookup.merged_pr_of(&repo, Some(41), None, "main").unwrap();
     assert_eq!(calls.get(), 2);
 }
 
