@@ -278,7 +278,7 @@ ready
 assert_exit 0
 assert_context_contains "no checks reported on release/1.2.3"
 
-case_begin "check-release-ready: a busy milestone queue refuses; an unreadable one only warns"
+case_begin "check-release-ready: a busy milestone queue refuses; an unreadable one refuses"
 new_release release/1.2.3
 echo '{"items": [{"repo": "app", "ticket": "9", "state": "running"}, {"repo": "app", "ticket": "8", "state": "parked"}]}' > "$STUB/queue.json"
 ready
@@ -287,8 +287,14 @@ assert_stderr_contains "the milestone queue is running app#9 (running)"
 rm "$STUB/queue.json"
 touch "$STUB/queue_fail"
 ready
-assert_exit 0
+assert_exit 1
+assert_stderr_contains "could not read the milestone queue (conductor queue status --json: no database)"
+rm "$STUB/queue_fail"
+echo 'not json' > "$STUB/queue.json"
+ready
+assert_exit 1
 assert_stderr_contains "could not read the milestone queue"
+rm "$STUB/queue.json"
 
 case_begin "check-release-ready: a version that doesn't match the branch, or a branch that isn't a release branch, refuses"
 new_release release/1.2.3

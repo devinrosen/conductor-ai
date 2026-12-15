@@ -71,12 +71,15 @@ VERSION="${BRANCH_VERSION}"
 RELEASE="${BASE_BRANCH}"
 
 # 2. The milestone queue.
-if QUEUE=$(conductor queue status --json 2>/dev/null) \
-   && BUSY=$(jq -r '[ (.items // [])[] | select(.state == "running" or .state == "merging")
-                     | "\(.repo)#\(.ticket) (\(.state))" ] | join(", ")' <<< "${QUEUE}" 2>/dev/null); then
-  [ -z "${BUSY}" ] || reason "the milestone queue is running ${BUSY}; wait for it to finish or pause it (conductor queue stop)"
+if QUEUE=$(conductor queue status --json 2>&1); then
+  if BUSY=$(jq -r '[ (.items // [])[] | select(.state == "running" or .state == "merging")
+                     | "\(.repo)#\(.ticket) (\(.state))" ] | join(", ")' <<< "${QUEUE}" 2>&1); then
+    [ -z "${BUSY}" ] || reason "the milestone queue is running ${BUSY}; wait for it to finish or pause it (conductor queue stop)"
+  else
+    reason "could not read the milestone queue (conductor queue status --json gave output jq could not parse: ${BUSY})"
+  fi
 else
-  echo "Warning: could not read the milestone queue (conductor queue status --json); going on." >&2
+  reason "could not read the milestone queue (conductor queue status --json: ${QUEUE:-no output}); fix that, or stop the queue and rerun"
 fi
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"

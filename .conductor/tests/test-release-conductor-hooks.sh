@@ -116,6 +116,15 @@ assert_eq "--no-commit 0.32.0" "$(cat "$BUMP_LOG")" "bump.sh args"
 assert_eq "$head_before" "$(git rev-parse HEAD)" "HEAD"
 assert_eq "" "$(git status --porcelain --untracked-files=no)" "worktree"
 
+case_begin "release-bump: a dry run whose restore fails exits 1 and doesn't claim the files were restored"
+new_repo
+write_bump "$WT"
+git -C "$WT" rm -q --cached pipeline/base.toml
+git -C "$WT" commit -q -m "chore: untrack base.toml"
+run_script release-bump.sh VERSION=0.32.0 DRY_RUN=true BUMP_LOG="$BUMP_LOG"
+assert_exit 1
+assert_stderr_contains "release: could not restore the version files"
+
 case_begin "release-bump: a version that isn't X.Y.Z fails"
 run_script release-bump.sh VERSION=0.32 DRY_RUN=false BUMP_LOG="$BUMP_LOG"
 assert_exit 1

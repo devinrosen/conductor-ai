@@ -28,20 +28,28 @@ if [ "$(git log -1 --format=%s)" = "${SUBJECT}" ]; then
   exit 0
 fi
 
+# restore_files — put back the files bump.sh edits. Returns non-zero, with git's message on
+# stderr, when git can't (a lock, an unknown path), so a dry run never claims a restore it didn't do.
+restore_files() {
+  local err
+  err=$(git checkout -- Cargo.toml Cargo.lock plugin/.claude-plugin/plugin.json pipeline/base.toml 2>&1) \
+    || { printf 'release: could not restore the version files: %s\n' "${err}" >&2; return 1; }
+}
+
 ARGS=("${VERSION}")
 [ "${DRY_RUN}" != "true" ] || ARGS=(--no-commit "${VERSION}")
 OUT=$(bash scripts/release/bump.sh "${ARGS[@]}" 2>&1)
 RC=$?
 printf '%s\n' "${OUT}" >&2
 if [ "${RC}" -ne 0 ]; then
-  [ "${DRY_RUN}" != "true" ] || git checkout -- Cargo.toml Cargo.lock plugin/.claude-plugin/plugin.json pipeline/base.toml 2>/dev/null
+  [ "${DRY_RUN}" != "true" ] || restore_files || true
   WHY=$(printf '%s\n' "${OUT}" | grep -iE '^error' | head -n 3 | tr '\n' ' ')
   [ -n "${WHY}" ] || WHY=$(printf '%s\n' "${OUT}" | sed '/^[[:space:]]*$/d' | tail -n 3 | tr '\n' ' ')
   printf 'FLOW_STOP: release: scripts/release/bump.sh %s refused: %s\n' "${VERSION}" "${WHY}" >&2
   exit 1
 fi
 if [ "${DRY_RUN}" = "true" ]; then
-  git checkout -- Cargo.toml Cargo.lock plugin/.claude-plugin/plugin.json pipeline/base.toml 2>/dev/null
+  restore_files || exit 1
   emit "[dry run] bump.sh --no-commit ${VERSION} passed; the files were restored and nothing was committed."
   exit 0
 fi

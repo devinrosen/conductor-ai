@@ -34,6 +34,19 @@ struct PipelineConfig {
     release: Option<ReleaseConfig>,
 }
 
+impl PipelineConfig {
+    /// Whether the file has any settings table, which lets it omit `base`. The one list of
+    /// those tables: a new `[table]` is added here.
+    fn has_settings(&self) -> bool {
+        !self.models.is_empty()
+            || !self.cache_ttl.is_empty()
+            || self.review.is_some()
+            || self.agents.is_some()
+            || self.ci.is_some()
+            || self.release.is_some()
+    }
+}
+
 /// `[release]` in `pipeline.toml` (#3842): the plain values the pipeline base's `release`
 /// workflow reads. The scripts read the table from the release branch
 /// (`lib-release-config.sh`); conductor parses it here so that a bad value or an unknown key
@@ -158,10 +171,9 @@ pub enum ReviewDelivery {
 /// The parsed content of a `pipeline.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineToml {
-    /// The pinned base version. `None` only in a file whose content is a non-empty
-    /// `[models]` or `[cache_ttl]` table and/or a `[review]`, `[agents]`, `[ci]` or `[release]`
-    /// table (a repo not on the base may still override its own briefs' models or set its
-    /// review, agent, CI or release settings).
+    /// The pinned base version. `None` only in a file with settings tables but no `base`
+    /// (a repo not on the base may still set its own briefs' models or its review, agent, CI
+    /// or release settings).
     pub base: Option<String>,
     /// `[models]`: agent name → model.
     pub models: BTreeMap<String, String>,
@@ -206,8 +218,7 @@ pub(super) fn io_err(action: &str, path: &Path, e: std::io::Error) -> ConductorE
 }
 
 /// Parse the text of a `pipeline.toml`. `origin` names it in errors. `base` is required
-/// unless the file has a non-empty `[models]` or `[cache_ttl]` table, or a `[review]`,
-/// `[agents]`, `[ci]` or `[release]` table.
+/// unless the file has a settings table (see `PipelineConfig::has_settings`).
 pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     let config: PipelineConfig = toml::from_str(text)
         .map_err(|e| ConductorError::InvalidInput(format!("invalid {origin}: {e}")))?;
@@ -231,13 +242,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
-        None if config.models.is_empty()
-            && config.cache_ttl.is_empty()
-            && config.review.is_none()
-            && config.agents.is_none()
-            && config.ci.is_none()
-            && config.release.is_none() =>
-        {
+        None if !config.has_settings() => {
             return Err(ConductorError::InvalidInput(format!(
                 "{origin} has no `base` version"
             )))
@@ -256,8 +261,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
 }
 
 /// Parse the text of a pin file. `origin` names it in errors. `Ok(None)` for a file that
-/// has only `[models]`, `[cache_ttl]`, `[review]`, `[agents]`, `[ci]` and/or `[release]`
-/// tables.
+/// has settings tables but no `base` (see `PipelineConfig::has_settings`).
 pub(super) fn parse_pin(text: &str, origin: &str) -> Result<Option<String>> {
     parse_pipeline_toml(text, origin).map(|p| p.base)
 }
