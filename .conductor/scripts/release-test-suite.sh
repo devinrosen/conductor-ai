@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # release-test-suite.sh — conductor-ai's release-test-suite step (hook-release-test, #3842): the
 # CI gates on the release branch, in order: build, the workspace tests, clippy, the format check
-# and the pipeline script tests. Stops at the first failure with the command and the end of its
-# output; the run then stops before anything is pushed. The context is the one-line result the
-# release PR and the gate show. Not in the pipeline base: it is conductor-ai's cargo suite.
+# and the pipeline script tests. The workspace tests run with `cargo nextest`, as CI does, when it
+# is installed, and with `cargo test` otherwise (#3912). Stops at the first failure with the
+# command and the end of its output; the run then stops before anything is pushed. The context
+# is the one-line result the release PR and the gate show. Not in the pipeline base: it is conductor-ai's cargo suite.
 #
 # Env: DRY_RUN ("true" runs nothing).
 set -uo pipefail
@@ -30,12 +31,22 @@ run() { # LABEL COMMAND...
 }
 
 run build cargo build --workspace
-run tests cargo test --workspace
+# nextest runs each test in its own process, as CI does; plain cargo test runs them as threads of
+# one process, where tests sharing process-wide state (such as the test home's base cache) can
+# collide (#3912).
+if cargo nextest --version >/dev/null 2>&1; then
+  run tests cargo nextest run --workspace
+else
+  run tests cargo test --workspace
+fi
 run clippy cargo clippy --workspace --all-targets -- -D warnings
 run fmt cargo fmt --all --check
 run "pipeline script tests" .conductor/tests/run.sh
 
-TESTS=$(grep -oE '^test result: ok\. [0-9]+ passed' "${LOG}" | awk '{ n += $4 } END { print n + 0 }')
+# cargo test: "test result: ok. N passed" per binary; nextest: "Summary [...] N tests run: N passed".
+TESTS=$( { grep -oE '^test result: ok\. [0-9]+ passed' "${LOG}" | awk '{ print $4 }'
+           grep -oE 'tests? run: [0-9]+ passed' "${LOG}" | awk '{ print $3 }'; } \
+         | awk '{ n += $1 } END { print n + 0 }')
 CHECKS=$(grep -cE '^PASS  ' "${LOG}" || true)
 jq -n --arg t "${TESTS}" --arg c "${CHECKS}" \
   '{markers: [], context: "Build, \($t) workspace tests, clippy, fmt and \($c) pipeline script checks passed."}' \
