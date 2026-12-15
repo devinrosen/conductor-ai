@@ -1,0 +1,41 @@
+workflow hook-release-test {
+  meta {
+    title       = "Hook: release tests (conductor-ai)"
+    description = "conductor-ai's release tests: the workspace suite, the workflow smokes and the downstream smokes. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+  }
+
+  // Each step is named release-test-* and puts its one-line result in its context: release
+  // shows them in the PR, the notes and the gate. A failure fails the run before the version
+  // commit is pushed. The steps are long, so their timeouts are generous.
+  script release-test-suite {
+    run     = ".conductor/scripts/release-test-suite.sh"
+    env     = { DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+
+  // ticket-to-pr, iterate-pr, review-pr and verify-and-merge with the branch build, on a copy
+  // of the home when the branch adds a migration.
+  script release-test-smokes {
+    run     = ".conductor/scripts/release-test-smokes.sh"
+    env     = { DRY_RUN = "{{dry_run}}" }
+    timeout = 3600
+  }
+
+  // scripts/release/smoke-downstream.sh with the branch build.
+  script release-test-downstream {
+    run     = ".conductor/scripts/release-test-downstream.sh"
+    env     = { DRY_RUN = "{{dry_run}}" }
+    timeout = 3600
+  }
+}

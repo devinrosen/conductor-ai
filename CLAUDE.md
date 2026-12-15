@@ -120,6 +120,8 @@ Decide when the milestone is created, and again if its contents change.
 
 Read [docs/releasing.md](docs/releasing.md) before doing any of steps 3 to 6.
 
+The `release` workflow runs steps 3 to 5, with a person's approval at its gate before the merge, while the queue is idle ([docs/releasing.md](docs/releasing.md#release-workflow)). The manual steps below stay the fallback.
+
 1. **Per-issue PRs** target the release branch and are squash-merged, one issue per PR, with a written commit message. The `verify-and-merge` workflow does this for a reviewed PR.
 2. **After each merge,** merge the release branch into the next open PR, build and test it, and let CI run again. Parallel PRs can break each other without a textual conflict.
 3. **Smoke** `ticket-to-pr`, `iterate-pr` and `review-pr`, and the downstream repos (`scripts/release/smoke-downstream.sh`), with the binary built from the release branch. Try a migration against a scratch `CONDUCTOR_HOME`, with `CONDUCTOR_DB_PATH` unset.

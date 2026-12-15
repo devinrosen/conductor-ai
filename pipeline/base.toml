@@ -56,4 +56,19 @@ exclude = [
   "tests/test-prune-cargo-target.sh",
   # Tests conductor-ai's fetch-pipeline-base action, which is not in the base.
   "tests/test-fetch-pipeline-base.sh",
+  # conductor-ai's fillings of the release workflow's hook points (#3842): no migration in a
+  # patch release, the cargo suite and smokes, bump.sh and the finish.sh reminder.
+  "workflows/hook-release-check.wf",
+  "workflows/hook-release-test.wf",
+  "workflows/hook-release-version.wf",
+  "workflows/hook-release-after-merge.wf",
+  # The scripts only those hooks run.
+  "scripts/release-check-migration.sh",
+  "scripts/release-test-suite.sh",
+  "scripts/release-test-smokes.sh",
+  "scripts/release-test-downstream.sh",
+  "scripts/release-bump.sh",
+  "scripts/release-after-merge.sh",
+  # Tests those scripts.
+  "tests/test-release-conductor-hooks.sh",
 ]

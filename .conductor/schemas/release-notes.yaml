@@ -1,0 +1,16 @@
+fields:
+  notes_file:
+    type: string
+    desc: "The absolute path of the file the notes were written to: the release_notes_file path the brief gives"
+  breaking_changes:
+    type: array
+    desc: "Each change that breaks something people, scripts or other apps use (a command, route, config key, workflow input, hook, file format), or that needs an action on upgrade such as a database migration, as one short sentence. Empty when there are none."
+  summary:
+    type: string
+    desc: "The notes' headline paragraph, one to three sentences"
+  context:
+    type: string
+    desc: "One sentence: the notes were written, with how many PRs they cover"
+
+markers:
+  has_breaking_changes: "breaking_changes.length > 0"

@@ -1,0 +1,8 @@
+base = "0.32.0"
+
+[release]
+milestone = ""   # releases are Jira Fix Versions, not GitHub milestones
+check_before_merge = "The {version} build has been submitted to the App Store."
+after_merge = [
+  "Run the GitHub Release Actions workflow for {version} to publish the drafted release and release the Jira version.",
+]

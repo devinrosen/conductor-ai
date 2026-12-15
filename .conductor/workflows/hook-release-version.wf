@@ -1,0 +1,24 @@
+workflow hook-release-version {
+  meta {
+    title       = "Hook: release version commit (conductor-ai)"
+    description = "conductor-ai's version commit: scripts/release/bump.sh, skipped when the commit is already there. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+  }
+
+  // `release: X.Y.Z` in the worktree; release's push-release pushes it.
+  script release-bump {
+    run     = ".conductor/scripts/release-bump.sh"
+    env     = { VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 900
+  }
+}
