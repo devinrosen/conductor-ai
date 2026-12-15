@@ -28,7 +28,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::after::{waiting_after, WaitingAfter};
+use super::after::waiting_after;
 use super::parking::{needs_person_reason, park_kind, NeedsPerson, ParkKind};
 use super::readiness::try_waiting_gate;
 use super::retry::{retry_plan_or_none, RetryPlan};
@@ -126,7 +126,7 @@ pub struct QueueWaitItem {
     /// What a retry can do, for an item that failed.
     pub retry: Option<RetryPlan>,
     /// The item a `pending` item waits for after `queue retry --after` (#3877).
-    pub waiting_after: Option<WaitingAfter>,
+    pub waiting_after: Option<QueueStatusAfter>,
 }
 
 impl QueueWaitItem {
@@ -376,7 +376,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "merge_run_id": i.merge_run_id,
                 "waiting_gate": w.waiting_gate.as_ref().map(QueueStatusGate::from),
                 "retry": w.retry,
-                "waiting_after": w.waiting_after.as_ref().map(QueueStatusAfter::from),
+                "waiting_after": w.waiting_after,
                 "being_fixed": i.being_fixed_now(),
             })
         })

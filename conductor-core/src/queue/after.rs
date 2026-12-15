@@ -30,7 +30,7 @@ use super::retry::{action_assignments, unavailable, unparked_labels, RetryAction
 use super::runner::{beat, note_error, park, ParkNotice, ParkSpec, QueueHost, TickReport};
 use super::{
     find_item, get_item, list_items, resolve_item, ParkedFrom, QueueItem, QueueState,
-    CLEAR_PARK_SQL,
+    QueueStatusAfter, CLEAR_FIXING_SQL, CLEAR_PARK_SQL,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -81,24 +81,10 @@ impl BeingFixed {
     }
 }
 
-/// The item a `queue retry --after` waits for, as `queue status` shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WaitingAfter {
-    pub item_id: String,
-    pub repo_slug: String,
-    pub source_id: String,
-    /// The other item's state; `None` once it left the queue (removed or cancelled).
-    pub state: Option<QueueState>,
-    /// The retry applied once it is done.
-    pub action: RetryAction,
-    /// The step a `resume` resumes from.
-    pub from_step: Option<String>,
-}
-
-impl WaitingAfter {
+impl QueueStatusAfter {
     /// `<repo>#<n>` of the item waited for.
     pub fn label(&self) -> String {
-        format!("{}#{}", self.repo_slug, self.source_id)
+        format!("{}#{}", self.repo, self.ticket)
     }
 
     /// What happens once it is done, in words for a person.
@@ -166,18 +152,18 @@ fn ticket_label(conn: &Connection, ticket_id: &str) -> Result<String> {
 
 /// What `item`'s `retry --after` waits for, or `None` when it waits for nothing. A failed lookup
 /// is logged and gives `None`: `queue status` must not fail on it.
-pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<WaitingAfter> {
+pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusAfter> {
     let after = item.after.as_ref()?;
-    let looked_up = (|| -> Result<WaitingAfter> {
-        let (repo_slug, source_id) = ticket_names(conn, &after.ticket_id)?
+    let looked_up = (|| -> Result<QueueStatusAfter> {
+        let (repo, ticket) = ticket_names(conn, &after.ticket_id)?
             .unwrap_or_else(|| (String::new(), after.ticket_id.clone()));
         let state = find_item(conn, &after.item_id)?
             .map(|t| t.state)
             .filter(|s| *s != QueueState::Cancelled);
-        Ok(WaitingAfter {
+        Ok(QueueStatusAfter {
             item_id: after.item_id.clone(),
-            repo_slug,
-            source_id,
+            repo,
+            ticket,
             state,
             action: after.action,
             from_step: (after.action == RetryAction::Resume)
@@ -460,6 +446,14 @@ fn release_one(
     Ok(conn.execute(&sql, params.as_slice())? > 0)
 }
 
+/// The run a park in `lane` belongs to: the merge run for the merge lane, else the workflow run.
+fn run_id_in_lane(item: &QueueItem, lane: ParkedFrom) -> Option<&str> {
+    match lane {
+        ParkedFrom::Merge => item.merge_run_id.as_deref(),
+        _ => item.workflow_run_id.as_deref(),
+    }
+}
+
 /// Park a waiting item again (failed, in `lane`), with a notification.
 fn park_waiter(
     conn: &Connection,
@@ -470,10 +464,7 @@ fn park_waiter(
     reason: &str,
 ) -> Result<()> {
     let item = get_item(conn, &item.id)?;
-    let run_id = match lane {
-        ParkedFrom::Merge => item.merge_run_id.as_deref(),
-        _ => item.workflow_run_id.as_deref(),
-    };
+    let run_id = run_id_in_lane(&item, lane);
     park(
         conn,
         config,
@@ -508,8 +499,10 @@ pub(super) fn expire_fixing_marks(
             continue;
         }
         let n = conn.execute(
-            "UPDATE queue_items SET fixing_note = NULL, fixing_since = NULL, \
-             fixing_until = NULL, updated_at = :now WHERE id = :id AND fixing_until = :seen",
+            &format!(
+                "UPDATE queue_items SET {CLEAR_FIXING_SQL}, updated_at = :now \
+                 WHERE id = :id AND fixing_until = :seen"
+            ),
             named_params! {
                 ":now": Utc::now().to_rfc3339(), ":id": item.id, ":seen": mark.until,
             },
@@ -531,10 +524,7 @@ pub(super) fn expire_fixing_marks(
         );
         let item = get_item(conn, &item.id)?;
         let dependents = unparked_labels(conn, &item)?;
-        let run_id = match item.parked_from {
-            Some(ParkedFrom::Merge) => item.merge_run_id.as_deref(),
-            _ => item.workflow_run_id.as_deref(),
-        };
+        let run_id = run_id_in_lane(&item, item.parked_from.unwrap_or(ParkedFrom::Run));
         host.notify_parked(
             conn,
             config,
@@ -687,8 +677,10 @@ pub fn clear_fixing(conn: &Connection, spec: &str) -> Result<QueueItem> {
         )));
     };
     conn.execute(
-        "UPDATE queue_items SET fixing_note = NULL, fixing_since = NULL, fixing_until = NULL, \
-         updated_at = :now WHERE id = :id AND fixing_until = :seen",
+        &format!(
+            "UPDATE queue_items SET {CLEAR_FIXING_SQL}, updated_at = :now \
+             WHERE id = :id AND fixing_until = :seen"
+        ),
         named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id, ":seen": mark.until },
     )?;
     get_item(conn, &item.id)

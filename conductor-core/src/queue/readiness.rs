@@ -16,12 +16,12 @@ use std::collections::HashMap;
 
 use rusqlite::{named_params, Connection};
 
-use super::after::{waiting_after, WaitingAfter};
+use super::after::waiting_after;
 use super::lane::{Lane, Lanes};
 use super::parking::{needs_person, needs_person_reason, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
-use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState};
+use super::{list_items, live_item_for_ticket, set_state, QueueItem, QueueState, QueueStatusAfter};
 use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
@@ -243,7 +243,7 @@ pub struct StatusEntry {
     pub retry: Option<RetryPlan>,
     /// The item a `pending` item waits for after `queue retry --after`, and the retry applied
     /// once it merges (#3877).
-    pub waiting_after: Option<WaitingAfter>,
+    pub waiting_after: Option<QueueStatusAfter>,
 }
 
 impl StatusEntry {

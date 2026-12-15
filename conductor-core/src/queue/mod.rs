@@ -64,8 +64,8 @@ mod runner_tests;
 mod tests;
 
 pub use after::{
-    clear_fixing, mark_fixing, BeingFixed, RetryAfter, WaitingAfter, FIXING_DEFAULT_HOURS,
-    FIXING_MAX_HOURS, FIXING_NOTE_MAX_CHARS,
+    clear_fixing, mark_fixing, BeingFixed, RetryAfter, FIXING_DEFAULT_HOURS, FIXING_MAX_HOURS,
+    FIXING_NOTE_MAX_CHARS,
 };
 pub use already_fixed::AlreadyFixed;
 pub use parking::{
@@ -721,12 +721,24 @@ pub fn move_item(
     Ok(())
 }
 
+/// The one spelling of the being-fixed columns' reset, for `concat!` and for the constants.
+macro_rules! clear_fixing_sql {
+    () => {
+        "fixing_note = NULL, fixing_since = NULL, fixing_until = NULL"
+    };
+}
+
 /// The assignments that clear everything a park records, the being-fixed mark included (#3877).
 /// Interpolated into the `UPDATE`s that leave `parked`, so a new park column is added in one
 /// place. ([`set_state`] clears the lane and root conditionally, so it spells them out.) The
 /// wait of a `retry --after` isn't part of a park: only its release and a new park clear it.
-const CLEAR_PARK_SQL: &str = "parked_reason = NULL, parked_from = NULL, parked_on = NULL, \
-     fixing_note = NULL, fixing_since = NULL, fixing_until = NULL";
+const CLEAR_PARK_SQL: &str = concat!(
+    "parked_reason = NULL, parked_from = NULL, parked_on = NULL, ",
+    clear_fixing_sql!()
+);
+
+/// The assignments that end a being-fixed mark; part of [`CLEAR_PARK_SQL`].
+const CLEAR_FIXING_SQL: &str = clear_fixing_sql!();
 
 /// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
 /// also clears the park lane and root, so a stale lane never outlives the park. Parking goes
@@ -769,10 +781,14 @@ pub(crate) fn park_item(
     already_fixed: Option<&AlreadyFixed>,
 ) -> Result<()> {
     let n = conn.execute(
-        "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
+        concat!(
+            "UPDATE queue_items SET state = 'parked', parked_reason = :r, parked_from = :f, \
          parked_on = :on, sign_off = :so, already_fixed = :af, after_item_id = NULL, \
-         after_ticket_id = NULL, after_action = NULL, fixing_note = NULL, fixing_since = NULL, \
-         fixing_until = NULL, updated_at = :now WHERE id = :id",
+         after_ticket_id = NULL, after_action = NULL, ",
+            clear_fixing_sql!(),
+            ", \
+         updated_at = :now WHERE id = :id"
+        ),
         named_params! {
             ":r": reason, ":f": from, ":on": parked_on, ":so": sign_off,
             ":af": already_fixed.map(AlreadyFixed::to_json),
@@ -1440,29 +1456,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_gate: waiting_gate.as_ref().map(QueueStatusGate::from),
             waiting_for_merge: waiting_for_merge.as_ref().map(QueueStatusMerge::from),
             waiting_for_slot: waiting_for_slot.as_ref().map(QueueStatusSlot::from),
-            waiting_after: waiting_after.as_ref().map(QueueStatusAfter::from),
+            waiting_after: waiting_after.clone(),
             being_fixed,
-        }
-    }
-}
-
-impl From<&WaitingAfter> for QueueStatusAfter {
-    fn from(w: &WaitingAfter) -> Self {
-        let WaitingAfter {
-            item_id,
-            repo_slug,
-            source_id,
-            state,
-            action,
-            from_step,
-        } = w.clone();
-        QueueStatusAfter {
-            item_id,
-            repo: repo_slug,
-            ticket: source_id,
-            state,
-            action,
-            from_step,
         }
     }
 }

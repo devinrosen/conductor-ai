@@ -462,8 +462,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
 mod tests {
     use super::*;
     use conductor_core::queue::{
-        BeingFixed, ParkedFrom, QueueItem, RetryAction, RetryOption, RetryPlan, SignOff,
-        WaitingAfter, WaitingForMerge, WaitingForSlot,
+        BeingFixed, ParkedFrom, QueueItem, QueueStatusAfter, RetryAction, RetryOption, RetryPlan,
+        SignOff, WaitingForMerge, WaitingForSlot,
     };
     use conductor_core::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
     use conductor_core::tickets::TicketSyncer;
@@ -635,10 +635,10 @@ mod tests {
     fn waiting_after() -> StatusEntry {
         let mut waiting = entry(QueueState::Pending, None);
         waiting.item.parked_reason = None;
-        waiting.waiting_after = Some(WaitingAfter {
+        waiting.waiting_after = Some(QueueStatusAfter {
             item_id: "other".into(),
-            repo_slug: "alpha".into(),
-            source_id: "3".into(),
+            repo: "alpha".into(),
+            ticket: "3".into(),
             state: Some(QueueState::Running),
             action: RetryAction::Resume,
             from_step: Some("verify".into()),
