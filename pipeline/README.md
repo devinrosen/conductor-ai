@@ -1357,6 +1357,55 @@ post fails the step, and another ticket source gets no comment. The run ends `co
 last step's context, which `conductor workflow wait` and the run's step list show, reads
 "No change needed: already fixed by <commit> on <base>". Closing the issue is left to a person.
 
+## Qualifying a ticket
+
+`qualify-ticket` and `qualify-ticket-comment` (which `qualify-all-tickets` runs for each open
+ticket) ask whether a ticket can go to an agent with no person in the loop until the PR. Both run
+`fetch-ticket-context` and then `assess-ticket-readiness`. The fetch always reads the issue's
+comments and lists every link, image and file path in the body and comments verbatim. The
+assessment checks ten criteria:
+
+1. The acceptance criteria are specific and testable.
+2. The scope is bounded.
+3. No question is left open ("TBD", "ask X").
+4. The files, functions and APIs the ticket names exist as it says.
+5. Blocking tickets and dependencies are resolved.
+6. No design decision is left unmade.
+7. The work isn't already done.
+8. The ticket is valid (otherwise SHOULD CLOSE).
+9. An agent can open everything the work depends on (#3871).
+10. The pipeline can meet and check each acceptance criterion (#3871).
+
+**Criterion 9.** The assessor sorts each link, image and file into *needed for the work* and
+*background*, ignores the background ones and tries the needed ones: GitHub links with `gh`,
+images attached to the issue by downloading them with the `gh` token, other URLs with WebFetch or
+`curl`. A sign-in page, a 401, 403 or 404, a file on somebody's machine, or a design or document
+tool behind an account (Figma, Google Docs, Notion, Confluence and the like) counts as "can't
+open", and the ticket is NOT READY. A ticket that changes how a screen looks needs pictures of the
+result attached to the issue, in the body or a comment, and a line saying whether the pictures or
+the text win where they differ. A small visual change described fully in text, such as a new
+label, needs no pictures. An attached image the assessor fails to download is reported, not
+counted as missing.
+
+**Criterion 10.** The assessor gives each acceptance criterion a verdict: the pipeline can meet and
+check it, a person checks it, or the pipeline can't. The pipeline edits code, runs the build, the
+tests and the repo's `.conductor/verify-recipe.md`, commits, pushes, opens the PR and comments. It
+doesn't attach screenshots, sign in to other services, use a device or a simulator, or deploy,
+unless the recipe says it can. A criterion that
+says a person checks it before the merge ("checked by a person on a device before the merge") is
+fine: `verify-and-merge` asks about it at its gate (see
+[Criteria that need a person](../docs/workflow/verify-and-merge.md#criteria-that-need-a-person)).
+A criterion the pipeline can't meet and that isn't marked for a person makes the ticket NOT READY,
+and the assessment quotes it and offers the fixes: mark it for a person, reword it, or drop it.
+
+Each problem becomes a request a person can act on, such as "Attach pictures of the five screens
+to this issue". A ticket with no visual change, no link the work needs and checkable criteria gets
+the verdict criteria 1–8 give it. In `qualify-ticket`, a re-assessment after the gate fetches the
+issue again, so pictures or edits added in answer are seen. The markers (`ticket_ready`,
+`has_open_questions`, `should_close`) are unchanged, so the label and comment scripts are too. A
+repo can change the criteria by overriding `.conductor/agents/assess-ticket-readiness.md` (see
+[Layered resolution](#layered-resolution)).
+
 ## Replaceable workflows
 
 A base child workflow is replaced whole by shipping `.conductor/workflows/<name>.wf` in the
