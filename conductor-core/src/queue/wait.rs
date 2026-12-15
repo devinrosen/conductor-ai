@@ -9,8 +9,9 @@
 //! The loop only reads the database. It never calls [`refresh`](super::refresh), which asks
 //! `gh` and writes item states.
 //!
-//! Which items need a person is [`super::needs_person`], the rule `queue status` and the runner's
-//! notifications use too. A gate counts while it is open, whatever the item's state says: a
+//! Which items need a person is [`super::needs_person`], the rule `queue status` uses too. (The
+//! runner's park and `queue.empty` notifications don't call it: they cover only failed and
+//! sign-off items, which always need a person.) A gate counts while it is open, whatever the item's state says: a
 //! `merging` item can wait at one, and a `gated` item whose gate was just answered doesn't need
 //! a person any more.
 
