@@ -1397,3 +1397,91 @@ fn status_json_has_exactly_these_keys() {
         }])
     );
 }
+
+#[test]
+fn clear_removes_only_items_not_in_flight_or_finished() {
+    let f = Fixture::new();
+    let tickets: Vec<Ticket> = (1..=10)
+        .map(|n| f.ticket("alpha", &n.to_string()))
+        .collect();
+    let refs: Vec<&Ticket> = tickets.iter().collect();
+    f.queue("alpha", &refs, "main");
+    for (n, state) in QueueState::ALL.iter().enumerate() {
+        set_to(&f, &format!("alpha#{}", n + 1), *state);
+    }
+
+    let preview = clear_preview(&f.conn, None).unwrap();
+    let labels = |v: &[QueueItem]| v.iter().map(|i| i.state.as_str()).collect::<Vec<_>>();
+    assert_eq!(
+        labels(&preview.removed),
+        ["pending", "ready", "parked", "failed"]
+    );
+    assert_eq!(
+        list_items(&f.conn).unwrap().len(),
+        10,
+        "a preview removes nothing"
+    );
+    assert!(preview.dry_run);
+
+    let report = clear_items(&f.conn, None).unwrap();
+    assert_eq!(serde_json::to_value(&report).unwrap()["dry_run"], false);
+    assert_eq!(
+        labels(&report.removed),
+        ["pending", "ready", "parked", "failed"]
+    );
+    assert_eq!(
+        labels(&report.in_flight),
+        ["running", "gated", "approved", "merging"]
+    );
+    let left: Vec<QueueState> = list_items(&f.conn)
+        .unwrap()
+        .iter()
+        .map(|i| i.state)
+        .collect();
+    assert_eq!(
+        left,
+        [
+            QueueState::Running,
+            QueueState::Gated,
+            QueueState::Approved,
+            QueueState::Merging,
+            QueueState::Merged,
+            QueueState::Cancelled,
+        ]
+    );
+}
+
+#[test]
+fn clear_with_a_repo_leaves_other_repos_items() {
+    let f = Fixture::new();
+    let (a, b) = (f.ticket("alpha", "1"), f.ticket("beta", "2"));
+    f.queue("alpha", &[&a], "main");
+    f.queue("beta", &[&b], "main");
+    let config = Config::default();
+
+    assert!(clear(&f.conn, &config, Some("nope"), false).is_err());
+    let report = clear(&f.conn, &config, Some("alpha"), false).unwrap();
+    assert_eq!(
+        report
+            .removed
+            .iter()
+            .map(QueueItem::label)
+            .collect::<Vec<_>>(),
+        ["alpha#1"]
+    );
+    assert!(report.in_flight.is_empty());
+    let left: Vec<String> = list_items(&f.conn)
+        .unwrap()
+        .iter()
+        .map(QueueItem::label)
+        .collect();
+    assert_eq!(left, ["beta#2"]);
+}
+
+#[test]
+fn clear_of_an_empty_queue_reports_nothing() {
+    let f = Fixture::new();
+    let report = clear_items(&f.conn, None).unwrap();
+    assert!(report.removed.is_empty());
+    assert!(report.in_flight.is_empty());
+}

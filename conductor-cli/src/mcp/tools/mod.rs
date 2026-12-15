@@ -81,6 +81,7 @@ const OTHER_TOOLS: &[&str] = &[
     // Writes queue items; a milestone add lists the milestone with `gh`.
     "conductor_queue_add",
     "conductor_queue_remove",
+    "conductor_queue_clear",
     // Writes the sign-off; reads the repo's verify-and-merge definition from disk.
     "conductor_queue_approve",
     // Writes the retry; a --from-step retry reads the failed run's steps.
@@ -809,6 +810,27 @@ fn all_tools() -> Vec<Tool> {
             )]),
         ),
         Tool::new(
+            "conductor_queue_clear",
+            "Remove every pending, ready, failed or waiting item (optionally only one repo's). \
+             Items whose run, gate or merge is in flight are kept and listed in `in_flight`; \
+             finished items are kept. Returns `removed`, `in_flight` and `dry_run`. Same as \
+             `conductor queue clear --yes`.",
+            schema_typed(&[
+                (
+                    "repo",
+                    "string",
+                    "Clear only this repo's items (slug) [default: every repo]",
+                    false,
+                ),
+                (
+                    "dry_run",
+                    "boolean",
+                    "List what would be removed and remove nothing",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
             "conductor_queue_approve",
             "Sign off on a queue item whose PR's review was posted as a COMMENT \
              (state `parked`, `sign_off` `needed` in `conductor_queue_status`): the item goes \
@@ -1235,6 +1257,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
+        "conductor_queue_clear" => queue::tool_queue_clear(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),

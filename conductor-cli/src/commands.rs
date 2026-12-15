@@ -269,6 +269,20 @@ pub enum QueueCommands {
         #[arg(required = true)]
         tickets: Vec<String>,
     },
+    /// Remove every pending, ready, failed or waiting item (or only one repo's). Items whose
+    /// run, gate or merge is in flight are kept and listed; finished items are kept. Without
+    /// --yes, shows what would be removed and removes nothing
+    Clear {
+        /// Clear only this repo's items [default: every repo]
+        #[arg(long, value_name = "SLUG")]
+        repo: Option<String>,
+        /// Remove the items (without it, only show what would be removed)
+        #[arg(long)]
+        yes: bool,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Move a ticket before or after another in the queue
     Move {
         /// The ticket to move
@@ -1125,6 +1139,24 @@ mod tests {
                 assert!(!json);
             }
             _ => panic!("expected wait"),
+        }
+    }
+
+    #[test]
+    fn test_queue_clear_parses() {
+        match queue_command(&["clear"]) {
+            QueueCommands::Clear { repo, yes, json } => {
+                assert_eq!(repo, None);
+                assert!(!yes && !json);
+            }
+            _ => panic!("expected clear"),
+        }
+        match queue_command(&["clear", "--repo", "alpha", "--yes", "--json"]) {
+            QueueCommands::Clear { repo, yes, json } => {
+                assert_eq!(repo.as_deref(), Some("alpha"));
+                assert!(yes && json);
+            }
+            _ => panic!("expected clear"),
         }
     }
 

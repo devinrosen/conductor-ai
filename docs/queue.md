@@ -1,7 +1,7 @@
 # The milestone queue runner
 
 Part of the milestone queue ([#3146](https://github.com/devinrosen/conductor-ai/issues/3146)).
-`conductor queue add|status|remove|move` manage the queue (`queue_items`); this page covers the
+`conductor queue add|status|remove|move|clear` manage the queue (`queue_items`); this page covers the
 runner (#3495) that works through it, the merge lane (#3496) that merges what it approves, and
 the retry (#3497) of what fails.
 
@@ -67,6 +67,11 @@ notification is `queue.item_parked` (#3848).
   ([differences](user-guides/getting-started-web.md#the-milestone-queue)).
   `POST /api/queue/{item_id}/retry` retries a failed item (see
   [Failures and retry](#failures-and-retry)).
+- `conductor queue clear [--repo <slug>] [--yes] [--json]` removes every pending, ready, failed
+  and waiting item (only that repo's with `--repo`). Items whose run, gate or merge is in flight
+  are kept and listed (cancel the run first to remove one); finished items are kept. Without
+  `--yes` it only shows what would be removed. `--json` prints `removed`, `in_flight` and
+  `dry_run`. A removed failed item's worktree stays, as with `queue remove`.
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see
   [Waiting for the queue](#waiting-for-the-queue)).
 - `conductor queue approve <ticket>` signs off on an item that `queue status` shows as `sign-off`.
@@ -76,7 +81,9 @@ notification is `queue.item_parked` (#3848).
   [Failures and retry](#failures-and-retry)). For a failed item, WAITS ON in `queue status` shows
   the reason and the recommended retry command.
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
-  `conductor_queue_approve` and `conductor_queue_retry`.
+  `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_approve` and
+  `conductor_queue_retry`. The plugin's `/conductor-queue-reset` skill walks through stopping,
+  clearing and unpausing the queue with them.
 
 ## Waiting for the queue
 
@@ -269,6 +276,10 @@ The ticket-run hold is the runner's `admission_hold_until` and `admission_messag
 `queue status`, its JSON and `GET /api/queue`. The merge hold lives only in the runner's memory:
 status doesn't show it, and it ends when the runner restarts. Clearing a hold forces nothing; the
 next launch goes through the check as usual.
+
+After a switch of Claude account, or once a fresh `conductor usage --json` reading fits
+(`conductor usage check <workflow> --repo <slug> --json` says `admitted`), `conductor queue run`
+(or `conductor_queue_run`) is the way to clear a hold. Never edit the database.
 - **Launch.** The item is marked `merging` before `verify-and-merge` starts in the item's
   worktree; its run is recorded as `merge_run_id` (the ticket run stays in `workflow_run_id`).
   An item with no recorded merge run is matched to the run started in its worktree, or goes

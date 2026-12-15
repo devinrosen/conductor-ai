@@ -140,6 +140,11 @@ impl QueueState {
     pub fn is_finished(self) -> bool {
         matches!(self, QueueState::Merged | QueueState::Cancelled)
     }
+
+    /// `queue clear` deletes the item: nothing is in flight for it, and it isn't history.
+    pub fn is_removable(self) -> bool {
+        !self.is_active() && !self.is_finished()
+    }
 }
 
 impl fmt::Display for QueueState {
@@ -487,6 +492,106 @@ pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem
         }
     }
     Ok(removed)
+}
+
+/// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
+/// it. Finished (merged or cancelled) items are history: a clear keeps them and doesn't list
+/// them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ClearReport {
+    /// Nothing was deleted: `removed` lists what a clear would remove.
+    pub dry_run: bool,
+    /// In queue order.
+    pub removed: Vec<QueueItem>,
+    /// In queue order.
+    pub in_flight: Vec<QueueItem>,
+}
+
+/// `conductor queue clear` and `conductor_queue_clear`: clear the queue, or only the items of
+/// the repo with slug `repo`. With `dry_run`, only report what that would remove.
+pub fn clear(
+    conn: &Connection,
+    config: &Config,
+    repo: Option<&str>,
+    dry_run: bool,
+) -> Result<ClearReport> {
+    let repo_id = match repo {
+        Some(slug) => Some(find_repo(conn, config, slug)?.id),
+        None => None,
+    };
+    if dry_run {
+        clear_preview(conn, repo_id.as_deref())
+    } else {
+        clear_items(conn, repo_id.as_deref())
+    }
+}
+
+/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. A pending,
+/// ready, parked or failed item is removed; an active one is kept and listed; a finished one
+/// is in neither list.
+fn clear_plan(items: Vec<QueueItem>) -> (Vec<QueueItem>, Vec<QueueItem>) {
+    let mut to_remove = Vec::new();
+    let mut in_flight = Vec::new();
+    for item in items {
+        if item.state.is_active() {
+            in_flight.push(item);
+        } else if item.state.is_removable() {
+            to_remove.push(item);
+        }
+    }
+    (to_remove, in_flight)
+}
+
+/// The items, optionally only `repo_id`'s, in queue order.
+fn items_for_repo(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<QueueItem>> {
+    Ok(list_items(conn)?
+        .into_iter()
+        .filter(|i| repo_id.is_none_or(|r| i.repo_id == r))
+        .collect())
+}
+
+/// What [`clear_items`] would do now, without removing anything.
+fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
+    let (removed, in_flight) = clear_plan(items_for_repo(conn, repo_id)?);
+    Ok(ClearReport {
+        dry_run: true,
+        removed,
+        in_flight,
+    })
+}
+
+/// Remove every pending, ready, parked or failed item (only `repo_id`'s when given), in one
+/// transaction. Items whose run, gate or merge is in flight are kept and reported in
+/// `in_flight`; finished items are kept. The delete re-checks each item's state, so an item a
+/// live runner starts meanwhile is kept, and only rows actually deleted are reported.
+fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
+    let tx = crate::db::immediate(conn)?;
+    let (to_remove, mut in_flight) = clear_plan(items_for_repo(&tx, repo_id)?);
+    let removable = QueueState::ALL
+        .into_iter()
+        .filter(|s| s.is_removable())
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let delete = format!("DELETE FROM queue_items WHERE id = :id AND state IN ({removable})");
+    let mut removed = Vec::new();
+    for item in to_remove {
+        let n = tx.execute(&delete, named_params! { ":id": item.id })?;
+        if n > 0 {
+            removed.push(item);
+        } else if let Some(now) = find_item(&tx, &item.id)? {
+            if now.state.is_active() {
+                in_flight.push(now);
+            }
+        }
+    }
+    tx.commit()?;
+    in_flight.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    Ok(ClearReport {
+        dry_run: false,
+        removed,
+        in_flight,
+    })
 }
 
 /// Which side of the anchor [`move_item`] puts the item on.
