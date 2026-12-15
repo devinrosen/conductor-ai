@@ -24,8 +24,8 @@ use super::parking::{needs_person, needs_person_reason, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
 use super::{
-    list_items, live_item_for_ticket, set_state, worktree_branch, LiveItem, QueueItem,
-    QueueState, QueueStatusAfter,
+    list_items, live_item_for_ticket, set_state, worktree_branch, LiveItem, QueueItem, QueueState,
+    QueueStatusAfter,
 };
 use crate::config::Config;
 use crate::db::query_collect;
@@ -214,7 +214,13 @@ impl MergeLookup for StoredLookup {
         Ok(false)
     }
 
-    fn merged_pr_of(&self, _: &Repo, _: Option<i64>, _: Option<&str>, _: &str) -> Result<Option<i64>> {
+    fn merged_pr_of(
+        &self,
+        _: &Repo,
+        _: Option<i64>,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<Option<i64>> {
         Ok(None)
     }
 }

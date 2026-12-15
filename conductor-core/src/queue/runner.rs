@@ -835,10 +835,7 @@ fn adopt_outside_merges(
 ) -> Result<()> {
     let now = host.now();
     let every = chrono::Duration::seconds(READINESS_EVERY.as_secs() as i64);
-    if state
-        .last_outside_merge
-        .is_some_and(|t| now - t < every)
-    {
+    if state.last_outside_merge.is_some_and(|t| now - t < every) {
         return Ok(());
     }
     let candidates: Vec<QueueItem> = list_items(conn)?

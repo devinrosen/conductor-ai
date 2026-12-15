@@ -1786,7 +1786,10 @@ mod tests {
                        {"number":6,"body":"","headRefName":"fix/mob-2-y"}]"#;
         let prs = parse_merged_prs(json).unwrap();
         assert_eq!(merged_pr_matching(&prs, Some(6), None), Some(6));
-        assert_eq!(merged_pr_matching(&prs, None, Some("feat/mob-1-x")), Some(5));
+        assert_eq!(
+            merged_pr_matching(&prs, None, Some("feat/mob-1-x")),
+            Some(5)
+        );
         assert_eq!(
             merged_pr_matching(&prs, Some(7), Some("fix/mob-2-y")),
             Some(6),

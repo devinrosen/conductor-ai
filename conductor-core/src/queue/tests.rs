@@ -352,12 +352,18 @@ fn jira_blocker_is_done_when_its_queue_items_pr_merged_into_the_base() {
     set_pr_number(&f.conn, &blocker.id, 41).unwrap();
 
     let entries = f.refresh(&FakeLookup::default());
-    let dependent = entries.iter().find(|e| e.item.ticket_id == item.id).unwrap();
+    let dependent = entries
+        .iter()
+        .find(|e| e.item.ticket_id == item.id)
+        .unwrap();
     assert_eq!(dependent.item.state, QueueState::Pending);
     assert_eq!(dependent.waiting_on[0].reason, "not_merged");
 
     let entries = f.refresh(&FakeLookup::default().merged_pr("alpha", 41, "feat/x"));
-    let dependent = entries.iter().find(|e| e.item.ticket_id == item.id).unwrap();
+    let dependent = entries
+        .iter()
+        .find(|e| e.item.ticket_id == item.id)
+        .unwrap();
     assert_eq!(dependent.item.state, QueueState::Ready);
 }
 
@@ -831,13 +837,20 @@ fn branch_prs() -> Vec<serde_json::Value> {
 fn merged_pr_of_matches_by_number_or_branch() {
     let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| Ok(branch_prs())));
     let repo = gh_repo();
-    assert_eq!(lookup.merged_pr_of(&repo, Some(42), None, "main").unwrap(), Some(42));
     assert_eq!(
-        lookup.merged_pr_of(&repo, None, Some("feat/mob-1-x"), "main").unwrap(),
+        lookup.merged_pr_of(&repo, Some(42), None, "main").unwrap(),
+        Some(42)
+    );
+    assert_eq!(
+        lookup
+            .merged_pr_of(&repo, None, Some("feat/mob-1-x"), "main")
+            .unwrap(),
         Some(41)
     );
     assert_eq!(
-        lookup.merged_pr_of(&repo, Some(7), Some("feat/other"), "main").unwrap(),
+        lookup
+            .merged_pr_of(&repo, Some(7), Some("feat/other"), "main")
+            .unwrap(),
         None
     );
 }
@@ -856,7 +869,10 @@ fn merged_pr_of_with_a_full_listing_and_no_match_is_an_error() {
 #[test]
 fn merged_pr_of_without_a_pr_or_branch_does_not_fetch() {
     let lookup = GhMergeLookup::with_fetch(Box::new(|_, _, _| panic!("no fetch expected")));
-    assert_eq!(lookup.merged_pr_of(&gh_repo(), None, None, "main").unwrap(), None);
+    assert_eq!(
+        lookup.merged_pr_of(&gh_repo(), None, None, "main").unwrap(),
+        None
+    );
 }
 
 #[test]

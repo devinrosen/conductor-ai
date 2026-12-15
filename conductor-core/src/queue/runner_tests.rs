@@ -4991,7 +4991,11 @@ fn a_merge_parked_item_is_matched_by_its_worktree_branch() {
     f.tick();
     let item = f.item(1);
     assert_eq!(item.state, QueueState::Merged);
-    assert_eq!(item.pr_number, Some(99), "the merged PR's number is recorded");
+    assert_eq!(
+        item.pr_number,
+        Some(99),
+        "the merged PR's number is recorded"
+    );
     assert_eq!(
         f.host.lookup.asked.borrow()[0],
         (None, Some("feat/test".to_string()), "main".to_string())
@@ -5003,7 +5007,16 @@ fn a_run_parked_item_is_not_asked_about_an_outside_merge() {
     let f = Fixture::new(1);
     let one = f.item(1).id;
     set_pr_number(&f.conn, &one, 5).unwrap();
-    park_item(&f.conn, &one, "run failed", ParkedFrom::Run, None, None, None).unwrap();
+    park_item(
+        &f.conn,
+        &one,
+        "run failed",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     f.host.lookup.merged_prs.borrow_mut().insert(5);
     f.tick();
     assert_eq!(f.item(1).state, QueueState::Parked);
