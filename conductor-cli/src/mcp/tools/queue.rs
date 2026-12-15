@@ -128,6 +128,9 @@ fn queue_add(
     };
     let base = get_arg(args, "base").filter(|b| !b.trim().is_empty());
     let workflow = get_arg(args, "workflow").filter(|w| !w.trim().is_empty());
+    // On unless `check: false`, or the repo's `queue_check = false` (#3872).
+    let check = (!args.contains_key("check") || get_bool_arg(args, "check"))
+        && conductor.config.queue_check_enabled(&repo.slug);
     match queue::enqueue(
         &conductor.conn,
         &repo,
@@ -136,6 +139,7 @@ fn queue_add(
         workflow,
         get_bool_arg(args, "force"),
         lookup,
+        check,
     ) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => tool_ok(json),
@@ -214,7 +218,8 @@ pub(super) fn tool_queue_retry(
             Ok(action) => Some(action),
             Err(_) => {
                 return tool_err(format!(
-                    "unknown action '{a}': use close_as_fixed, start_over, resume or merge_again"
+                    "unknown action '{a}': use close_as_fixed, start_over, resume, merge_again or \
+                     check_again"
                 ))
             }
         },
@@ -362,11 +367,14 @@ mod tests {
         let (_f, c) = seeded();
         let added = queue_add(
             &c,
-            &args(json!({"repo": "alpha", "tickets": "1,2", "base": "release/1.0"})),
+            &args(json!({
+                "repo": "alpha", "tickets": "1,2", "base": "release/1.0", "check": false
+            })),
             &NothingMerged,
         );
         let report: Value = serde_json::from_str(&text(&added)).unwrap();
         assert_eq!(report["added"].as_array().unwrap().len(), 2);
+        assert_eq!(report["checking"], json!([]));
         assert_eq!(report["added"][0]["base_branch"], "release/1.0");
 
         let again = queue_add(
@@ -388,6 +396,47 @@ mod tests {
         let status = status_json(&c, false);
         assert_eq!(status["items"].as_array().unwrap().len(), 1);
         assert!(tool_queue_remove(&c, &args(json!({}))).is_error == Some(true));
+    }
+
+    #[test]
+    fn add_checks_the_tickets_unless_check_is_false_or_the_repo_turns_it_off() {
+        let (_f, mut c) = seeded();
+        let added = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &NothingMerged,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(report["checking"], json!(["alpha#1"]));
+        let status = status_json(&c, false);
+        assert_eq!(status["items"][0]["check"]["state"], "due");
+        // Not ready before its check passes.
+        assert_eq!(status["items"][0]["state"], "pending");
+
+        let unchecked = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["2"], "check": false})),
+            &NothingMerged,
+        );
+        let report: Value = serde_json::from_str(&text(&unchecked)).unwrap();
+        assert_eq!(report["checking"], json!([]));
+        assert!(status_json(&c, false)["items"][1]["check"].is_null());
+
+        tool_queue_remove(&c, &args(json!({"tickets": ["alpha#2"]})));
+        c.config.repos.insert(
+            "alpha".into(),
+            conductor_core::config::RepoUserSettings {
+                queue_check: Some(false),
+                ..Default::default()
+            },
+        );
+        let off = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["2"]})),
+            &NothingMerged,
+        );
+        let report: Value = serde_json::from_str(&text(&off)).unwrap();
+        assert_eq!(report["checking"], json!([]));
     }
 
     #[test]
@@ -462,7 +511,7 @@ mod tests {
         let (_f, c) = seeded();
         queue_add(
             &c,
-            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &args(json!({"repo": "alpha", "tickets": ["1"], "check": false})),
             &NothingMerged,
         );
         let refused = tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"})));

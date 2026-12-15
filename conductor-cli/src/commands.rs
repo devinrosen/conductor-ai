@@ -231,6 +231,11 @@ pub enum QueueCommands {
         /// `Part k/M of #U` header)
         #[arg(long)]
         force: bool,
+        /// Don't check that the tickets are ready before they start. By default the runner checks
+        /// each new ticket with qualify-ticket-comment first and holds one that isn't ready;
+        /// `[repos.<slug>] queue_check = false` turns it off for a repo
+        #[arg(long)]
+        no_check: bool,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
@@ -297,7 +302,9 @@ pub enum QueueCommands {
     /// Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a
     /// COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before
     /// 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR.
-    /// A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`
+    /// A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`.
+    /// On an item shown as `not-ready` (its check found the ticket not ready), it starts the item
+    /// anyway, without checking it again
     Approve {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,
@@ -308,7 +315,8 @@ pub enum QueueCommands {
     /// items waiting behind it return to pending and become ready once it merges (at once when
     /// it is closed as fixed). `queue status` shows the recommended command for each item.
     /// With --after, the item waits for another queued ticket to merge first, and the runner
-    /// then does the retry; a ticket run gets the new base in its worktree before it runs
+    /// then does the retry; a ticket run gets the new base in its worktree before it runs. On an
+    /// item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway)
     Retry {
         /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
         ticket: String,

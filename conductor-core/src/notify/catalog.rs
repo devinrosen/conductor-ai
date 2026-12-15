@@ -25,6 +25,7 @@ pub const WORKTREE_CREATED: &str = "worktree.created";
 pub const WORKTREE_REMOVED: &str = "worktree.removed";
 pub const QUEUE_ITEM_PARKED: &str = "queue.item_parked";
 pub const QUEUE_EMPTY: &str = "queue.empty";
+pub const QUEUE_ITEMS_NOT_READY: &str = "queue.items_not_ready";
 
 /// One field of an event, exposed to shell hooks as `RUNKON_NOTIFY_FIELD_<UPPER_NAME>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +370,22 @@ const QUEUE_EMPTY_FIELDS: &[EventField] = &[
     TIMESTAMP,
 ];
 
+const QUEUE_ITEMS_NOT_READY_FIELDS: &[EventField] = &[
+    f(
+        "count",
+        "How many queued tickets the check held as not ready",
+    ),
+    f(
+        "tickets",
+        "Comma-separated `<repo>#<n>` of the held tickets",
+    ),
+    f(
+        "ticket_urls",
+        "Space-separated URLs of the held tickets, in the order of `tickets`",
+    ),
+    TIMESTAMP,
+];
+
 const WORKTREE_REMOVED_FIELDS: &[EventField] = &[
     REPO_SLUG,
     f("worktree_slug", "Worktree slug"),
@@ -495,6 +512,12 @@ pub const EVENTS: &[EventSpec] = &[
         description: "The milestone queue has nothing left to run: every item merged, was closed as already fixed, failed, waits for a sign-off, a confirmation or another item, or was cancelled",
         is_workflow: false,
         fields: QUEUE_EMPTY_FIELDS,
+    },
+    EventSpec {
+        name: QUEUE_ITEMS_NOT_READY,
+        description: "The milestone queue checked its new tickets, and some aren't ready: each is held with its questions until it changes or a person starts it anyway (`conductor queue approve`); fires once per set of held tickets",
+        is_workflow: false,
+        fields: QUEUE_ITEMS_NOT_READY_FIELDS,
     },
 ];
 

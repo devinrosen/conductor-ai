@@ -1399,6 +1399,16 @@ fn every_produced_event_matches_registry() {
         }),
         "queue_empty_event",
     );
+    check(
+        crate::notify::queue::queue_not_ready_event(&crate::notify::QueueNotReadyArgs {
+            tickets: &[crate::notify::NotReadyTicket {
+                label: "repo#1".to_string(),
+                url: "u".to_string(),
+                questions: "q".to_string(),
+            }],
+        }),
+        "queue_not_ready_event",
+    );
 
     for spec in EVENTS {
         assert!(
@@ -2077,4 +2087,32 @@ fn queue_empty_event_lists_closed_and_already_fixed_items() {
          1 already fixed, to confirm (alpha#7)"
     );
     assert_eq!(ev.fields["closed"], "1");
+}
+
+#[test]
+fn queue_not_ready_event_lists_every_held_ticket_with_its_first_question() {
+    let ev = crate::notify::queue::queue_not_ready_event(&crate::notify::QueueNotReadyArgs {
+        tickets: &[
+            crate::notify::NotReadyTicket {
+                label: "alpha#1".to_string(),
+                url: "https://github.com/o/alpha/issues/1".to_string(),
+                questions: "\nWhich API?\nAnd which version?".to_string(),
+            },
+            crate::notify::NotReadyTicket {
+                label: "alpha#2".to_string(),
+                url: "https://github.com/o/alpha/issues/2".to_string(),
+                questions: "Is this still wanted?".to_string(),
+            },
+        ],
+    });
+    assert_eq!(ev.kind, "queue.items_not_ready");
+    assert_eq!(ev.fields["count"], "2");
+    assert_eq!(ev.fields["tickets"], "alpha#1,alpha#2");
+    assert!(ev.body.contains("alpha#1: Which API?"), "{}", ev.body);
+    assert!(!ev.body.contains("which version"), "{}", ev.body);
+    assert!(
+        ev.body.contains("alpha#2: Is this still wanted?"),
+        "{}",
+        ev.body
+    );
 }
