@@ -195,15 +195,17 @@ fn test_ensure_base_up_to_date_diverged_branch() {
     git(&["commit", "-m", "local diverge"], &local);
 
     // Now ensure_base_up_to_date should warn about divergence
-    let warnings =
+    let update =
         git_helpers::ensure_base_up_to_date(local.to_str().unwrap(), "main", false, false)
-            .unwrap()
-            .warnings;
+            .unwrap();
+    let warnings = update.warnings;
     assert!(
         warnings.iter().any(|w| w.contains("diverged")),
         "expected divergence warning, got: {:?}",
         warnings
     );
+    // A local base with commits not on origin is still branched from as-is.
+    assert_eq!(update.start_point, "refs/heads/main");
 }
 
 #[test]
@@ -2619,6 +2621,7 @@ fn test_resolve_and_update_base_prefix_fallback() {
         "main",
         false,
         false,
+        false,
     );
     assert!(
         result.is_ok(),
@@ -2642,6 +2645,7 @@ fn test_resolve_and_update_base_no_prefix_fallback_when_already_prefixed() {
         local.to_str().unwrap(),
         Some("feat/nonexistent"),
         "main",
+        false,
         false,
         false,
     );
@@ -3071,6 +3075,7 @@ fn test_resolve_and_update_base_force_dirty_explicit_branch_uses_remote_ref() {
         "main",
         true,
         false,
+        false,
     )
     .unwrap();
 
@@ -3091,6 +3096,7 @@ fn test_resolve_and_update_base_force_dirty_prefix_fallback_uses_remote_ref() {
         "main",
         true,
         false,
+        false,
     )
     .unwrap();
 
@@ -3104,9 +3110,15 @@ fn test_resolve_and_update_base_force_dirty_default_branch_uses_remote_ref() {
     let _other = push_remote_commit(&remote);
     fs::write(local.join("README.md"), "modified").unwrap();
 
-    let (_, update) =
-        git_helpers::resolve_and_update_base(local.to_str().unwrap(), None, "main", true, false)
-            .unwrap();
+    let (_, update) = git_helpers::resolve_and_update_base(
+        local.to_str().unwrap(),
+        None,
+        "main",
+        true,
+        false,
+        false,
+    )
+    .unwrap();
 
     assert_eq!(update.start_point, "refs/remotes/origin/main");
 }
@@ -3165,6 +3177,174 @@ fn test_create_force_dirty_branches_from_origin_and_leaves_checkout_alone() {
         fs::read_to_string(local.join("README.md")).unwrap(),
         "modified"
     );
+}
+
+// ---- #3886: branching from the fetched remote base ----
+
+fn rev_parse(dir: &Path, rev: &str) -> String {
+    let out = Command::new("git")
+        .args(["rev-parse", rev])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rev-parse {rev} failed");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Push `feat/base`, check it out in a separate worktree (so `git fetch .` can't
+/// update it from the main checkout), then move `origin/feat/base` ahead from a
+/// second clone. Returns the second clone's TempDir, which must be kept alive.
+fn setup_base_checked_out_elsewhere_and_origin_moved(local: &Path, remote: &Path) -> TempDir {
+    git(&["checkout", "-b", "feat/base"], local);
+    git(&["push", "-u", "origin", "feat/base"], local);
+    git(&["checkout", "main"], local);
+    let basewt = local.parent().unwrap().join("basewt");
+    git(
+        &["worktree", "add", basewt.to_str().unwrap(), "feat/base"],
+        local,
+    );
+
+    let (tmp2, other) = setup_second_clone(remote);
+    git(&["checkout", "feat/base"], &other);
+    fs::write(other.join("blocker.txt"), "merged blocker").unwrap();
+    git(&["add", "blocker.txt"], &other);
+    git(&["commit", "-m", "blocker merge"], &other);
+    git(&["push", "origin", "feat/base"], &other);
+    tmp2
+}
+
+#[test]
+fn test_resolve_and_update_base_base_checked_out_elsewhere_uses_origin() {
+    let (_tmp, remote, local) = setup_repo_with_remote();
+    let _other = setup_base_checked_out_elsewhere_and_origin_moved(&local, &remote);
+
+    let (base, update) = git_helpers::resolve_and_update_base(
+        local.to_str().unwrap(),
+        Some("feat/base"),
+        "main",
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(base, "feat/base");
+    assert_eq!(update.start_point, "refs/remotes/origin/feat/base");
+    assert!(
+        !update.warnings.iter().any(|w| w.contains("diverged")),
+        "a base that is only behind must not be reported as diverged: {:?}",
+        update.warnings
+    );
+}
+
+#[test]
+fn test_resolve_and_update_base_from_remote_ignores_diverged_local_base() {
+    let (_tmp, remote, local) = setup_repo_with_remote();
+    let _other = push_remote_commit(&remote);
+    fs::write(local.join("local.txt"), "from local").unwrap();
+    git(&["add", "local.txt"], &local);
+    git(&["commit", "-m", "local diverge"], &local);
+
+    let (_, update) = git_helpers::resolve_and_update_base(
+        local.to_str().unwrap(),
+        Some("main"),
+        "main",
+        false,
+        false,
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(update.start_point, "refs/remotes/origin/main");
+}
+
+#[test]
+fn test_resolve_and_update_base_fetch_failure_is_an_error_only_from_remote() {
+    let (tmp, _remote, local) = setup_repo_with_remote();
+    let missing = tmp.path().join("no-such-remote.git");
+    git(
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        &local,
+    );
+
+    let result = git_helpers::resolve_and_update_base(
+        local.to_str().unwrap(),
+        Some("main"),
+        "main",
+        false,
+        false,
+        true,
+    );
+    let err = result.expect_err("a failed fetch must be an error").to_string();
+    assert!(err.contains("could not fetch origin"), "{err}");
+
+    let (_, update) = git_helpers::resolve_and_update_base(
+        local.to_str().unwrap(),
+        Some("main"),
+        "main",
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(
+        update.warnings.iter().any(|w| w.contains("could not fetch")),
+        "expected a fetch warning: {:?}",
+        update.warnings
+    );
+}
+
+#[test]
+fn test_resolve_and_update_base_from_remote_local_only_base_is_an_error() {
+    let (_tmp, _remote, local) = setup_repo_with_remote();
+    git(&["branch", "feat/local-only"], &local);
+
+    let err = git_helpers::resolve_and_update_base(
+        local.to_str().unwrap(),
+        Some("feat/local-only"),
+        "main",
+        false,
+        false,
+        true,
+    )
+    .expect_err("a base missing on origin must be an error")
+    .to_string();
+    assert!(err.contains("not on origin"), "{err}");
+}
+
+#[test]
+fn test_create_from_remote_base_uses_origin_tip_when_base_checked_out_elsewhere() {
+    let (tmp, remote, local) = setup_repo_with_remote();
+    let _other = setup_base_checked_out_elsewhere_and_origin_moved(&local, &remote);
+    let conn = crate::test_helpers::setup_db();
+    let mut config = Config::default();
+    config.general.workspace_root = tmp.path().to_path_buf();
+    crate::repo::RepoManager::new(&conn, &config)
+        .register(
+            "myrepo",
+            local.to_str().unwrap(),
+            remote.to_str().unwrap(),
+            Some(tmp.path().join("workspaces/myrepo").to_str().unwrap()),
+        )
+        .unwrap();
+    let stale_local = rev_parse(&local, "refs/heads/feat/base");
+
+    let (wt, _warnings) = WorktreeManager::new(&conn, &config)
+        .create(
+            "myrepo",
+            "feat-dependent",
+            WorktreeCreateOptions {
+                from_branch: Some("feat/base".to_string()),
+                from_remote_base: true,
+                ..Default::default()
+            },
+        )
+        .expect("create from the remote base should succeed");
+
+    let origin_tip = rev_parse(&local, "refs/remotes/origin/feat/base");
+    assert_ne!(origin_tip, stale_local);
+    assert_eq!(head_sha(Path::new(&wt.path)), origin_tip);
+    assert!(Path::new(&wt.path).join("blocker.txt").exists());
 }
 
 // ---------------------------------------------------------------------------

@@ -71,8 +71,11 @@ pub fn check_main_health(repo_path: &str, base_branch: &str) -> MainHealthStatus
 pub(super) struct BaseUpdate {
     /// Non-fatal warnings (fetch failure, diverged branch, skipped fast-forward, etc.).
     pub warnings: Vec<String>,
-    /// Ref to branch the new worktree from: `refs/heads/<base>` normally,
-    /// `refs/remotes/origin/<base>` when a dirty checkout was left untouched.
+    /// Ref to branch the new worktree from: `refs/heads/<base>` normally, and
+    /// `refs/remotes/origin/<base>` when a dirty checkout was left untouched, when the
+    /// local base is only behind origin but couldn't be fast-forwarded (for example,
+    /// because it is checked out in another worktree), or always when the caller
+    /// required the remote base.
     pub start_point: String,
 }
 
@@ -97,16 +100,29 @@ impl BaseUpdate {
 /// The `force_dirty` and `pre_verified_clean` flags are forwarded to
 /// `ensure_base_up_to_date`. The returned `BaseUpdate::start_point` is the ref the
 /// worktree should branch from (see `ensure_base_up_to_date`).
+///
+/// When `require_remote_base` is `true` (the queue sets it), fetching `origin` is
+/// mandatory and a failed fetch is an error, the base must exist on `origin`, and the
+/// start point is always `refs/remotes/origin/<base>`, so the worktree contains
+/// everything merged into the base on origin, whatever the state of the local branch.
 pub(super) fn resolve_and_update_base(
     repo_path: &str,
     from_branch: Option<&str>,
     configured_default: &str,
     force_dirty: bool,
     pre_verified_clean: bool,
+    require_remote_base: bool,
 ) -> Result<(String, BaseUpdate)> {
     let Some(requested) = from_branch else {
         let base = resolve_base_branch(repo_path, configured_default);
-        let update = ensure_base_up_to_date(repo_path, &base, force_dirty, pre_verified_clean)?;
+        let update = ensure_base_up_to_date_with_fetch_control(
+            repo_path,
+            &base,
+            force_dirty,
+            pre_verified_clean,
+            true,
+            require_remote_base,
+        )?;
         return Ok((base, update));
     };
 
@@ -114,13 +130,12 @@ pub(super) fn resolve_and_update_base(
     // during prefix fallback attempts
     let mut fetch_warnings = Vec::new();
     let fetch = git_in(repo_path).args(["fetch", "origin"]).output();
-    match fetch {
-        Ok(o) if o.status.success() => {}
-        _ => {
-            fetch_warnings.push(
-                "could not fetch from origin; creating worktree from local state".to_string(),
-            );
+    if let Some(reason) = fetch_failure(fetch) {
+        if require_remote_base {
+            return Err(remote_fetch_error(requested, &reason));
         }
+        fetch_warnings
+            .push("could not fetch from origin; creating worktree from local state".to_string());
     }
 
     // Try exact name first (skip fetch since we already did it)
@@ -150,6 +165,7 @@ pub(super) fn resolve_and_update_base(
                     force_dirty,
                     pre_verified_clean,
                     false,
+                    require_remote_base,
                 ) {
                     update.warnings.extend(fetch_warnings);
                     return Ok((candidate, update));
@@ -266,6 +282,11 @@ pub(super) fn detect_remote_head(repo_path: &str) -> Option<String> {
 /// When `pre_verified_clean` is `true`, the dirty-state check is also skipped because
 /// the caller has already confirmed the working tree is clean via `check_main_health`.
 /// Use this to avoid running `git status --porcelain` twice on the happy path.
+///
+/// When the local base can't be fast-forwarded (it is checked out in another worktree,
+/// or the checkout blocks the merge) but is only behind origin, the returned
+/// `start_point` is `refs/remotes/origin/<base>`, with a warning. Only a local base that
+/// has really diverged from origin is branched from as-is.
 pub(super) fn ensure_base_up_to_date(
     repo_path: &str,
     base_branch: &str,
@@ -278,7 +299,35 @@ pub(super) fn ensure_base_up_to_date(
         force_dirty,
         pre_verified_clean,
         true,
+        false,
     )
+}
+
+/// Why `git fetch origin` failed, or `None` when it succeeded.
+fn fetch_failure(fetch: std::io::Result<std::process::Output>) -> Option<String> {
+    match fetch {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// The error for a fetch that failed when the caller required the remote base.
+fn remote_fetch_error(base_branch: &str, reason: &str) -> ConductorError {
+    ConductorError::Git(SubprocessFailure::from_message(
+        "git",
+        format!("could not fetch origin before branching from '{base_branch}': {reason}"),
+    ))
+}
+
+/// Whether `ancestor` is an ancestor of (or equal to) `descendant`, by
+/// `git merge-base --is-ancestor`. A git that can't be run counts as `false`.
+fn is_ancestor(repo_path: &str, ancestor: &str, descendant: &str) -> bool {
+    git_in(repo_path)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// Returns whether the tracked files of the checkout at `repo_path` have uncommitted
@@ -327,6 +376,7 @@ fn ensure_base_up_to_date_with_fetch_control(
     force_dirty: bool,
     pre_verified_clean: bool,
     should_fetch: bool,
+    require_remote_base: bool,
 ) -> Result<BaseUpdate> {
     let mut warnings = Vec::new();
 
@@ -344,14 +394,13 @@ fn ensure_base_up_to_date_with_fetch_control(
     // 2. Fetch from remote (soft failure — warn and allow local-only creation).
     if should_fetch {
         let fetch = git_in(repo_path).args(["fetch", "origin"]).output();
-        match fetch {
-            Ok(o) if o.status.success() => {}
-            _ => {
-                warnings.push(
-                    "could not fetch from origin; creating worktree from local state".to_string(),
-                );
-                return Ok(BaseUpdate::local(base_branch, warnings));
+        if let Some(reason) = fetch_failure(fetch) {
+            if require_remote_base {
+                return Err(remote_fetch_error(base_branch, &reason));
             }
+            warnings
+                .push("could not fetch from origin; creating worktree from local state".to_string());
+            return Ok(BaseUpdate::local(base_branch, warnings));
         }
     }
 
@@ -412,10 +461,24 @@ fn ensure_base_up_to_date_with_fetch_control(
             }
         }
         // Local branch is now set to the remote tip — no need to fast-forward.
+        if require_remote_base {
+            return Ok(BaseUpdate {
+                warnings,
+                start_point: remote_ref,
+            });
+        }
         return Ok(BaseUpdate::local(base_branch, warnings));
     }
 
     if !has_remote {
+        if require_remote_base {
+            return Err(ConductorError::Git(SubprocessFailure::from_message(
+                "git",
+                format!(
+                    "base branch '{base_branch}' is not on origin; push it before branching from it"
+                ),
+            )));
+        }
         // Local branch exists but no remote tracking — use local state as-is.
         return Ok(BaseUpdate::local(base_branch, warnings));
     }
@@ -458,32 +521,53 @@ fn ensure_base_up_to_date_with_fetch_control(
         warnings.push(format!(
             "base branch '{base_branch}' has uncommitted changes in {repo_path}; local branch was not updated — worktree branched from origin/{base_branch} (local commits not on origin are not included)"
         ));
-    } else if current_branch == base_branch {
-        // Base is already checked out — merge directly
-        let merge = git_in(repo_path)
-            .args(["merge", "--ff-only", &origin_ref])
-            .output();
-        if !merge.map(|o| o.status.success()).unwrap_or(false) {
-            warnings.push(format!(
-                "base branch '{}' has diverged from origin; consider `git pull --rebase`",
-                base_branch
-            ));
-        }
     } else {
-        // Base exists locally but is not checked out — update it without checkout
-        // by using `git fetch . origin/{base}:refs/heads/{base}` (local fast-forward).
-        let ff = git_in(repo_path)
-            .args([
-                "fetch",
-                ".",
-                &format!("refs/remotes/origin/{base_branch}:refs/heads/{base_branch}"),
-            ])
-            .output();
-        if !ff.map(|o| o.status.success()).unwrap_or(false) {
-            warnings.push(format!(
-                "base branch '{}' has diverged from origin; consider `git pull --rebase`",
-                base_branch
-            ));
+        let fast_forwarded = if current_branch == base_branch {
+            // Base is already checked out — merge directly
+            git_in(repo_path)
+                .args(["merge", "--ff-only", &origin_ref])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        } else {
+            // Base exists locally but is not checked out here — update it without
+            // checkout by using `git fetch . origin/{base}:refs/heads/{base}` (local
+            // fast-forward). Git refuses this when the base is checked out in another
+            // worktree.
+            git_in(repo_path)
+                .args([
+                    "fetch",
+                    ".",
+                    &format!("refs/remotes/origin/{base_branch}:refs/heads/{base_branch}"),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !fast_forwarded {
+            let local_ref = format!("refs/heads/{base_branch}");
+            if is_ancestor(repo_path, &local_ref, &remote_ref) {
+                // Only behind origin: branch from origin so the worktree isn't stale.
+                // (Equal refs need no warning: git may refuse even a no-op update of a
+                // branch checked out in another worktree.)
+                start_point = remote_ref.clone();
+                if !is_ancestor(repo_path, &remote_ref, &local_ref) {
+                    warnings.push(format!(
+                        "could not fast-forward local '{base_branch}' (it may be checked out in another worktree); worktree branched from origin/{base_branch}"
+                    ));
+                }
+            } else if require_remote_base {
+                start_point = remote_ref.clone();
+                warnings.push(format!(
+                    "local '{base_branch}' has diverged from origin; worktree branched from origin/{base_branch}"
+                ));
+            } else {
+                warnings.push(format!(
+                    "base branch '{base_branch}' has diverged from origin; consider `git pull --rebase`"
+                ));
+            }
+        } else if require_remote_base {
+            start_point = remote_ref.clone();
         }
     }
 
