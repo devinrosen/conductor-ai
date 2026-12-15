@@ -288,6 +288,7 @@ pub(super) fn detect_remote_head(repo_path: &str) -> Option<String> {
 /// or the checkout blocks the merge) but is only behind origin, the returned
 /// `start_point` is `refs/remotes/origin/<base>`, with a warning. Only a local base that
 /// has really diverged from origin is branched from as-is.
+#[cfg(test)]
 pub(super) fn ensure_base_up_to_date(
     repo_path: &str,
     base_branch: &str,
