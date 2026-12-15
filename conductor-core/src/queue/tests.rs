@@ -1401,7 +1401,9 @@ fn status_json_has_exactly_these_keys() {
 #[test]
 fn clear_removes_only_items_not_in_flight_or_finished() {
     let f = Fixture::new();
-    let tickets: Vec<Ticket> = (1..=10).map(|n| f.ticket("alpha", &n.to_string())).collect();
+    let tickets: Vec<Ticket> = (1..=10)
+        .map(|n| f.ticket("alpha", &n.to_string()))
+        .collect();
     let refs: Vec<&Ticket> = tickets.iter().collect();
     f.queue("alpha", &refs, "main");
     for (n, state) in QueueState::ALL.iter().enumerate() {
@@ -1414,7 +1416,11 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
         labels(&preview.removed),
         ["pending", "ready", "parked", "failed"]
     );
-    assert_eq!(list_items(&f.conn).unwrap().len(), 10, "a preview removes nothing");
+    assert_eq!(
+        list_items(&f.conn).unwrap().len(),
+        10,
+        "a preview removes nothing"
+    );
 
     let report = clear_items(&f.conn, None).unwrap();
     assert_eq!(
@@ -1425,7 +1431,11 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
         labels(&report.in_flight),
         ["running", "gated", "approved", "merging"]
     );
-    let left: Vec<QueueState> = list_items(&f.conn).unwrap().iter().map(|i| i.state).collect();
+    let left: Vec<QueueState> = list_items(&f.conn)
+        .unwrap()
+        .iter()
+        .map(|i| i.state)
+        .collect();
     assert_eq!(
         left,
         [
@@ -1449,11 +1459,19 @@ fn clear_with_a_repo_leaves_other_repos_items() {
 
     let report = clear_items(&f.conn, Some(&alpha.id)).unwrap();
     assert_eq!(
-        report.removed.iter().map(QueueItem::label).collect::<Vec<_>>(),
+        report
+            .removed
+            .iter()
+            .map(QueueItem::label)
+            .collect::<Vec<_>>(),
         ["alpha#1"]
     );
     assert!(report.in_flight.is_empty());
-    let left: Vec<String> = list_items(&f.conn).unwrap().iter().map(QueueItem::label).collect();
+    let left: Vec<String> = list_items(&f.conn)
+        .unwrap()
+        .iter()
+        .map(QueueItem::label)
+        .collect();
     assert_eq!(left, ["beta#2"]);
 }
 

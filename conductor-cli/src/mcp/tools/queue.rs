@@ -363,9 +363,11 @@ mod tests {
         assert_eq!(preview["removed"][0]["ticket_source_id"], "1");
         assert_eq!(queue::list_items(&c.conn).unwrap().len(), 2);
 
-        let cleared: Value =
-            serde_json::from_str(&text(&tool_queue_clear(&c, &args(json!({"repo": "alpha"})))))
-                .unwrap();
+        let cleared: Value = serde_json::from_str(&text(&tool_queue_clear(
+            &c,
+            &args(json!({"repo": "alpha"})),
+        )))
+        .unwrap();
         assert_eq!(cleared["dry_run"], false);
         assert_eq!(cleared["removed"].as_array().unwrap().len(), 1);
         assert_eq!(cleared["in_flight"][0]["ticket_source_id"], "2");
