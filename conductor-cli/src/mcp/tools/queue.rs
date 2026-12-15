@@ -511,7 +511,7 @@ mod tests {
         let (_f, c) = seeded();
         queue_add(
             &c,
-            &args(json!({"repo": "alpha", "tickets": ["1"]})),
+            &args(json!({"repo": "alpha", "tickets": ["1"], "check": false})),
             &NothingMerged,
         );
         let refused = tool_queue_approve(&c, &args(json!({"ticket": "alpha#1"})));
