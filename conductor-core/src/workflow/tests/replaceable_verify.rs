@@ -135,7 +135,7 @@ fn smoke_caller(e: &Env) -> (Option<crate::workflow::RecordedPipeline>, Vec<Stri
 
 #[test]
 fn the_base_verify_workflow_runs_when_the_repo_ships_none() {
-    let version = "7.1.1";
+    let version = "7.4.3";
     install_verify_base(version);
     let e = env(version);
     let (rec, steps) = smoke_caller(&e);
@@ -150,7 +150,7 @@ fn the_base_verify_workflow_runs_when_the_repo_ships_none() {
 
 #[test]
 fn a_repo_verify_workflow_replaces_the_whole_loop_and_is_recorded_as_an_override() {
-    let version = "7.1.2";
+    let version = "7.4.4";
     install_verify_base(version);
     let e = env(version);
     write_repo_file(

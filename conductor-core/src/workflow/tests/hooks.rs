@@ -114,7 +114,7 @@ fn status_of(steps: &[(String, WorkflowStepStatus)], name: &str) -> Option<Workf
 
 #[test]
 fn an_unfilled_hook_is_skipped_and_the_run_succeeds() {
-    let version = "7.1.1";
+    let version = "7.4.1";
     install_fixture_base(&base_cache_root(), version, &[]);
     let e = env(version);
 
@@ -137,7 +137,7 @@ fn an_unfilled_hook_is_skipped_and_the_run_succeeds() {
 
 #[test]
 fn a_hook_in_the_repo_runs() {
-    let version = "7.1.2";
+    let version = "7.4.2";
     install_fixture_base(&base_cache_root(), version, &[]);
     let e = env(version);
     write_repo_file(
