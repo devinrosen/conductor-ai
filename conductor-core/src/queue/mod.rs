@@ -54,7 +54,7 @@ mod runner_tests;
 #[cfg(test)]
 mod tests;
 
-pub use parking::{park_kind, ParkKind};
+pub use parking::{needs_person, needs_person_reason, park_kind, NeedsPerson, ParkKind};
 pub use readiness::{
     evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
@@ -1038,8 +1038,15 @@ pub struct QueueStatusItem {
     pub url: String,
     /// `parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is
     /// `needed`) or waits behind another one (`parked_from` is `dependency`). Show it to people as
-    /// failed, sign-off or waiting.
+    /// failed, sign-off or waiting. A `gated` item whose gate was answered and whose run waits for
+    /// a free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready.
     pub state: QueueState,
+    /// Whether the item needs a person now: its run or merge waits at a gate a person has to
+    /// answer, it failed, or it needs a sign-off. False for everything else, including a gate that
+    /// was answered (the item then waits for a slot or a merge), a gate conductor decides itself
+    /// (`pr_checks`, `quality_gate`) and an item that waits behind another one. `state` doesn't
+    /// change when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.
+    pub needs_person: bool,
     pub base_branch: String,
     pub workflow: String,
     pub workflow_run_id: Option<String>,
@@ -1137,6 +1144,7 @@ impl QueueStatus {
 
 impl From<&StatusEntry> for QueueStatusItem {
     fn from(e: &StatusEntry) -> Self {
+        let needs_person = e.needs_person();
         let StatusEntry {
             item,
             waiting_on,
@@ -1178,6 +1186,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             title: ticket_title,
             url: ticket_url,
             state,
+            needs_person,
             base_branch,
             workflow,
             workflow_run_id,

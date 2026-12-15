@@ -1340,6 +1340,7 @@ fn status_json_has_exactly_these_keys() {
             "created_at",
             "id",
             "merge_run_id",
+            "needs_person",
             "parked_from",
             "parked_on",
             "parked_reason",
@@ -1381,6 +1382,8 @@ fn status_json_has_exactly_these_keys() {
     ] {
         assert!(item[absent].is_null(), "{absent}");
     }
+    // A pending item waits for its blocker, not for a person.
+    assert_eq!(item["needs_person"], false);
     assert_eq!(
         item["waiting_on"],
         json!([{

@@ -14,6 +14,7 @@ use rusqlite::Connection;
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
+use crate::workflow::WaitGateSummary;
 
 /// What a [`reconcile_parked`] pass changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,9 +64,48 @@ pub fn park_kind(item: &QueueItem) -> Option<ParkKind> {
     }
 }
 
-/// An item that needs a person: it failed, or its PR needs a sign-off.
+/// A root of the dependency parks: the item failed, or its PR needs a sign-off. Whether an item
+/// needs a person, which also counts an open gate, is [`needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(park_kind(item), Some(ParkKind::Failed | ParkKind::SignOff))
+}
+
+/// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
+/// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
+/// conductor decides itself or an answered gate), it failed, or it needs a sign-off. An item that
+/// only waits (for a slot after an answer, for a merge, behind another item) doesn't. `queue
+/// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
+/// they cover only failed and sign-off items, which always need a person.
+pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
+    needs_person_reason(item, waiting_gate).is_some()
+}
+
+/// Why an item needs a person (#3867). [`needs_person`] is `needs_person_reason(..).is_some()`,
+/// so callers that need the cause (`queue wait`, the colors of `queue status`) map from this one
+/// result instead of re-deriving it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsPerson {
+    /// A gate a person has to answer is open.
+    Gate,
+    /// The item failed.
+    Failure,
+    /// The item's PR needs a sign-off.
+    SignOff,
+}
+
+/// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first.
+pub fn needs_person_reason(
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+) -> Option<NeedsPerson> {
+    if waiting_gate.is_some() {
+        return Some(NeedsPerson::Gate);
+    }
+    match park_kind(item) {
+        Some(ParkKind::Failed) => Some(NeedsPerson::Failure),
+        Some(ParkKind::SignOff) => Some(NeedsPerson::SignOff),
+        _ => None,
+    }
 }
 
 /// The reason a dependency park shows. It names only the root, which may have failed or need a
