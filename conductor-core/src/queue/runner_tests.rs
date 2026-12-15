@@ -2030,7 +2030,11 @@ fn a_merge_that_does_not_fit_is_refused_and_waits_for_the_reset() {
         f.host.advance(100);
         f.tick();
     }
-    assert_eq!(f.host.admit_calls.get(), calls, "nothing is checked before the reset");
+    assert_eq!(
+        f.host.admit_calls.get(),
+        calls,
+        "nothing is checked before the reset"
+    );
     assert_eq!(f.item(1).state, QueueState::Approved);
 
     f.host.refuse_workflows.borrow_mut().clear();
@@ -2062,10 +2066,7 @@ fn a_merge_refusal_keeps_a_later_ticket_hold() {
     );
 
     // The merge's reset ends the merge hold only; the ticket run still waits for its own.
-    f.host
-        .refuse_workflows
-        .borrow_mut()
-        .remove(MERGE_WORKFLOW);
+    f.host.refuse_workflows.borrow_mut().remove(MERGE_WORKFLOW);
     f.host.advance(601);
     assert_eq!(f.tick().merges_started, vec![f.item(1).id]);
     assert_eq!(
@@ -2083,7 +2084,10 @@ fn clearing_the_holds_makes_the_next_launch_checked_again() {
 
     // Cleared, the next tick checks again; still refused, it holds again.
     assert!(runner::clear_holds(&f.conn).unwrap());
-    assert!(!runner::clear_holds(&f.conn).unwrap(), "nothing left to clear");
+    assert!(
+        !runner::clear_holds(&f.conn).unwrap(),
+        "nothing left to clear"
+    );
     assert_eq!(f.runner().admission_hold_until, None);
     assert!(f.tick().started.is_empty());
     assert_eq!(f.admits_of(DEFAULT_WORKFLOW), 3);

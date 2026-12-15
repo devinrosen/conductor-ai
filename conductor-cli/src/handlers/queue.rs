@@ -408,7 +408,10 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("`conductor queue run` checks again now"), "{text}");
+        assert!(
+            text.contains("`conductor queue run` checks again now"),
+            "{text}"
+        );
         assert!(text.contains("last error: boom"));
     }
 
