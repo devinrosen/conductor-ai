@@ -853,20 +853,9 @@ fn adopt_outside_merges(
         }
         let label = item.label();
         let adopted = (|| -> Result<Option<i64>> {
-            let branch = match item.worktree_id.as_deref() {
-                Some(wt) => worktree_branch(conn, wt)?,
-                None => None,
-            };
-            if item.pr_number.is_none() && branch.is_none() {
-                return Ok(None);
-            }
+            let own = readiness::own_pr_of(conn, item.pr_number, item.worktree_id.as_deref())?;
             let repo = repos.get_by_id(&item.repo_id)?;
-            let Some(n) = host.lookup().merged_pr_of(
-                &repo,
-                item.pr_number,
-                branch.as_deref(),
-                &item.base_branch,
-            )?
+            let Some(n) = readiness::merged_own_pr(host.lookup(), &repo, &own, &item.base_branch)?
             else {
                 return Ok(None);
             };

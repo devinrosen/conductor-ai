@@ -445,43 +445,62 @@ pub fn evaluate(
 
 /// The blocker's own PR as far as conductor knows it: the PR number of its live queue item, and
 /// the branch of that item's worktree, else of the blocker's newest worktree in its repo.
-struct OwnPr {
-    pr: Option<i64>,
-    branch: Option<String>,
+pub(super) struct OwnPr {
+    pub(super) pr: Option<i64>,
+    pub(super) branch: Option<String>,
 }
 
-fn blocker_pr(conn: &Connection, blocker: &Blocker, own: Option<&LiveItem>) -> Result<OwnPr> {
-    let pr = own.and_then(|o| o.pr_number);
-    let branch = match own.and_then(|o| o.worktree_id.as_deref()) {
+/// A queue item's PR number and the branch of its worktree, when it has one.
+pub(super) fn own_pr_of(
+    conn: &Connection,
+    pr: Option<i64>,
+    worktree_id: Option<&str>,
+) -> Result<OwnPr> {
+    let branch = match worktree_id {
         Some(wt) => worktree_branch(conn, wt)?,
         None => None,
     };
-    let branch = match branch {
-        Some(b) => Some(b),
-        None => conn
+    Ok(OwnPr { pr, branch })
+}
+
+fn blocker_pr(conn: &Connection, blocker: &Blocker, own: Option<&LiveItem>) -> Result<OwnPr> {
+    let mut found = own_pr_of(
+        conn,
+        own.and_then(|o| o.pr_number),
+        own.and_then(|o| o.worktree_id.as_deref()),
+    )?;
+    if found.branch.is_none() {
+        found.branch = conn
             .query_row(
                 "SELECT branch FROM worktrees WHERE ticket_id = :t AND repo_id = :r \
                  ORDER BY created_at DESC LIMIT 1",
                 named_params! { ":t": blocker.id, ":r": blocker.repo_id },
                 |r| r.get(0),
             )
-            .optional()?,
-    };
-    Ok(OwnPr { pr, branch })
+            .optional()?;
+    }
+    Ok(found)
 }
 
-/// Did the blocker's own PR merge into `base`? False without asking when conductor knows no PR
-/// or branch for it, or its repo has no GitHub remote.
-fn own_pr_merged(lookup: &dyn MergeLookup, repo: &Repo, own: &OwnPr, base: &str) -> Result<bool> {
+/// The number of the PR that merged into `base` for this item, if one did. None without asking
+/// when conductor knows no PR or branch for it, or its repo has no GitHub remote.
+pub(super) fn merged_own_pr(
+    lookup: &dyn MergeLookup,
+    repo: &Repo,
+    own: &OwnPr,
+    base: &str,
+) -> Result<Option<i64>> {
     if own.pr.is_none() && own.branch.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     if crate::github::parse_github_remote(&repo.remote_url).is_none() {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(lookup
-        .merged_pr_of(repo, own.pr, own.branch.as_deref(), base)?
-        .is_some())
+    lookup.merged_pr_of(repo, own.pr, own.branch.as_deref(), base)
+}
+
+fn own_pr_merged(lookup: &dyn MergeLookup, repo: &Repo, own: &OwnPr, base: &str) -> Result<bool> {
+    Ok(merged_own_pr(lookup, repo, own, base)?.is_some())
 }
 
 fn github_done(

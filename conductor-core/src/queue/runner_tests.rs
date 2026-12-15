@@ -5027,6 +5027,21 @@ fn a_run_parked_item_is_not_asked_about_an_outside_merge() {
 }
 
 #[test]
+fn a_merge_parked_item_in_a_repo_without_a_github_remote_is_not_asked() {
+    let f = Fixture::new(2);
+    f.merge_parked_blocker(false);
+    f.conn
+        .execute("UPDATE repos SET remote_url = '/tmp/not-github'", [])
+        .unwrap();
+    f.host.lookup.merged_prs.borrow_mut().insert(5);
+    f.host.lookup.fail.set(true);
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Parked);
+    assert!(f.host.lookup.asked.borrow().is_empty());
+    assert!(report.error.is_none(), "{:?}", report.error);
+}
+
+#[test]
 fn a_failed_outside_merge_lookup_keeps_the_item_parked() {
     let f = Fixture::new(2);
     f.merge_parked_blocker(false);
