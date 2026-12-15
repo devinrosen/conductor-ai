@@ -34,8 +34,8 @@ use super::readiness::try_waiting_gate;
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
-    find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState,
-    QueueStatusAfter, QueueStatusGate, RunnerStatus,
+    find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusAfter,
+    QueueStatusGate, RunnerStatus,
 };
 use crate::config::Config;
 use crate::error::Result;

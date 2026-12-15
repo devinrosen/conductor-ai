@@ -693,7 +693,10 @@ mod tests {
             (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
         assert!(expired.needs_person());
         let text = plain_text(&[expired]);
-        assert!(text.contains("failed") && !text.contains("being fixed"), "{text}");
+        assert!(
+            text.contains("failed") && !text.contains("being fixed"),
+            "{text}"
+        );
     }
 
     /// The default rendering, without color.

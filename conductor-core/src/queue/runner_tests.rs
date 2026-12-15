@@ -4342,12 +4342,7 @@ impl Fixture {
     }
 
     /// `queue retry <label> [--from-step] --after <after>`.
-    fn retry_after(
-        &self,
-        label: &str,
-        request: RetryRequest,
-        after: &str,
-    ) -> Result<RetryOutcome> {
+    fn retry_after(&self, label: &str, request: RetryRequest, after: &str) -> Result<RetryOutcome> {
         retry_item_after(&self.conn, label, &request, &NoClose, Some(after))
     }
 
@@ -4623,7 +4618,10 @@ fn retry_after_refuses_what_it_cannot_wait_for() {
     // A target that needs a person: retry or mark it first.
     f.fail("alpha#2");
     let message = refused("alpha#2", RetryRequest::Default);
-    assert!(message.contains("conductor queue fixing alpha#2"), "{message}");
+    assert!(
+        message.contains("conductor queue fixing alpha#2"),
+        "{message}"
+    );
     // ... but one being fixed is fine.
     f.mark("alpha#2", "fixing CI", Utc::now()).unwrap();
     f.retry_after("alpha#1", RetryRequest::Default, "alpha#2")
@@ -4704,7 +4702,9 @@ fn a_waiting_retry_stays_pending_and_lets_its_dependents_wait_on_its_merge() {
         assert!(!three.needs_person());
     }
     // A retry of the waiting item is refused and names what it waits for.
-    let err = retry_spec(&f.conn, "alpha#1", None).unwrap_err().to_string();
+    let err = retry_spec(&f.conn, "alpha#1", None)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("already waits for alpha#2"), "{err}");
 }
 
@@ -4713,7 +4713,9 @@ fn an_item_being_fixed_waits_needs_no_person_and_holds_its_dependents() {
     let f = Fixture::new(2);
     f.block("alpha#1", "alpha#2");
     f.fail("alpha#1");
-    let marked = f.mark("alpha#1", "  fixing the test on the PR ", Utc::now()).unwrap();
+    let marked = f
+        .mark("alpha#1", "  fixing the test on the PR ", Utc::now())
+        .unwrap();
     let mark = marked.being_fixed.clone().unwrap();
     assert_eq!(mark.note, "fixing the test on the PR");
     assert_eq!(park_kind(&marked), Some(ParkKind::BeingFixed));
@@ -4728,7 +4730,9 @@ fn an_item_being_fixed_waits_needs_no_person_and_holds_its_dependents() {
     assert_eq!(f.launches(), 0);
     assert!(f.host.parked.borrow().is_empty());
     // A retry of the dependent names the root as being fixed, not as failed.
-    let err = retry_spec(&f.conn, "alpha#2", None).unwrap_err().to_string();
+    let err = retry_spec(&f.conn, "alpha#2", None)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("waits on alpha#1, which is being fixed (fixing the test on the PR)"),
         "{err}"
@@ -4776,8 +4780,9 @@ fn a_being_fixed_mark_that_runs_out_needs_a_person_again_and_is_announced_once()
         assert_eq!(parked.len(), 2);
         let reason = &parked[1].1;
         assert!(
-            reason.starts_with("marked as being fixed (\"fixing it\") 4h ago, and the mark ran out: ")
-                && reason.contains("boom"),
+            reason.starts_with(
+                "marked as being fixed (\"fixing it\") 4h ago, and the mark ran out: "
+            ) && reason.contains("boom"),
             "{reason}"
         );
     }
@@ -4811,7 +4816,10 @@ fn a_mark_is_cleared_by_hand_and_refused_for_items_that_are_not_failed() {
     assert!(err(mark_fixing(&f.conn, "alpha#1", "x", Some(0), now)).contains("1 to 24"));
     assert!(err(mark_fixing(&f.conn, "alpha#1", "x", Some(25), now)).contains("1 to 24"));
     let marked = mark_fixing(&f.conn, "alpha#1", "x", Some(24), now).unwrap();
-    assert!(marked.being_fixed.unwrap().counts_at(now + chrono::Duration::hours(23)));
+    assert!(marked
+        .being_fixed
+        .unwrap()
+        .counts_at(now + chrono::Duration::hours(23)));
 
     // A sign-off, an already-fixed item, one waiting behind another and a pending one.
     let two = f.item(2).id;

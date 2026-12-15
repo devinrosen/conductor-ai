@@ -631,7 +631,11 @@ mod tests {
             err_text(&refused)
         );
         let refused = tool_queue_retry(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#1"})));
-        assert!(err_text(&refused).contains("itself"), "{}", err_text(&refused));
+        assert!(
+            err_text(&refused).contains("itself"),
+            "{}",
+            err_text(&refused)
+        );
 
         let msg = text(&tool_queue_retry(
             &c,
@@ -657,7 +661,11 @@ mod tests {
         park(&c, "alpha#1", queue::ParkedFrom::Run, None);
 
         let missing = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#1"})));
-        assert!(err_text(&missing).contains("note"), "{}", err_text(&missing));
+        assert!(
+            err_text(&missing).contains("note"),
+            "{}",
+            err_text(&missing)
+        );
         let both = tool_queue_fixing(
             &c,
             &args(json!({"ticket": "alpha#1", "note": "x", "clear": true})),
@@ -667,7 +675,11 @@ mod tests {
             &c,
             &args(json!({"ticket": "alpha#1", "note": "x", "hours": 25})),
         );
-        assert!(err_text(&too_long).contains("24"), "{}", err_text(&too_long));
+        assert!(
+            err_text(&too_long).contains("24"),
+            "{}",
+            err_text(&too_long)
+        );
         let not_failed = tool_queue_fixing(&c, &args(json!({"ticket": "alpha#2", "note": "x"})));
         assert!(
             err_text(&not_failed).contains("not failed"),

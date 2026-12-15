@@ -99,9 +99,7 @@ fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(
         park_kind(item),
-        Some(
-            ParkKind::Failed | ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::BeingFixed
-        )
+        Some(ParkKind::Failed | ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::BeingFixed)
     )
 }
 

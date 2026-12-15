@@ -4348,7 +4348,10 @@ mod tests {
         run(&conn).unwrap();
         const { assert!(LATEST_SCHEMA_VERSION >= 101) };
         for column in COLUMNS {
-            assert!(column_exists(&conn, "queue_items", column).unwrap(), "{column}");
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
         }
 
         // A run that stopped half way adds only what is missing.
@@ -4360,7 +4363,10 @@ mod tests {
         .unwrap();
         run(&conn).expect("101 must add the missing columns");
         for column in COLUMNS {
-            assert!(column_exists(&conn, "queue_items", column).unwrap(), "{column}");
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
         }
 
         // A second run is a no-op.

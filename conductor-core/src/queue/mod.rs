@@ -76,8 +76,9 @@ pub use readiness::{
     WaitingForMerge, WaitingOn,
 };
 pub use retry::{
-    retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser, RetryAction, RetryOption,
-    RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason, RetryRequest,
+    retry_item, retry_item_after, retry_item_by_id, retry_plan, GhIssueCloser, IssueCloser,
+    RetryAction, RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason,
+    RetryRequest,
 };
 pub use runner::RunnerStatus;
 pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};

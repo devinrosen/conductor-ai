@@ -26,9 +26,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::parking::{self, park_kind, park_kind_at, ParkKind};
-use super::retry::{
-    action_assignments, unavailable, unparked_labels, RetryAction, RetryOutcome,
-};
+use super::retry::{action_assignments, unavailable, unparked_labels, RetryAction, RetryOutcome};
 use super::runner::{beat, note_error, park, ParkNotice, ParkSpec, QueueHost, TickReport};
 use super::{
     find_item, get_item, list_items, resolve_item, ParkedFrom, QueueItem, QueueState,
