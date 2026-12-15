@@ -61,6 +61,8 @@ While `verify-acceptance` runs, it echoes one `[PROGRESS] n/m <criterion>: <stat
 
 The agent tries to verify a criterion first. A status the scripts don't know counts as `needs_person`, so it asks instead of merging. That includes `not_verifiable`, which briefs older than template 1.8.0 write for both cases: a repo that overrides `verify-acceptance.md` gets a gate for its after-merge criteria until it updates the override. The rule is in `lib-criteria.sh`, shared by `post-verification.sh` and `merge-gate.sh`.
 
+A criterion that only a person can check should say so in the issue, for example "checked by a person on a device before the merge". `qualify-ticket` accepts such a criterion, and flags one the pipeline can't meet before the work starts (#3871; see [Qualifying a ticket](../../pipeline/README.md#qualifying-a-ticket)).
+
 **The gate.** When a criterion needs a person, when a withheld review has to be signed off (see [Sign-off](#sign-off)), or with `confirm=true`, the run stops once at `human_review`, after the report is posted and the Summary refreshed. Its prompt has everything that applies: the changed pipeline files, and each `needs_person` criterion with what to check, so it can be answered from a phone. With none of these, the run merges without a gate.
 
 - **Approve** (`conductor workflow gate-approve <run_id> --step-id <step_id>`, or `gate-feedback` to add a note): the run squash-merges, after it merged in a base that moved meanwhile. In the queue it first waits until no other merge is running.

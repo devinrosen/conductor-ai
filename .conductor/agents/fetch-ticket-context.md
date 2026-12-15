@@ -18,7 +18,7 @@ The ticket body is provided below. For Vantage deliverables this contains the fu
 {{ticket_body}}
 </ticket_body>
 
-If the ticket body above is empty or missing critical detail and the source type is `github`, fetch the ticket from GitHub for the complete content:
+If the source type is `github`, always fetch the ticket from GitHub, comments included. Pictures, links and answers are often added in a comment, and the body above may be out of date:
 ```
 gh issue view {{ticket_source_id}} --json title,body,labels,milestone,assignees,comments,closingIssuesReferences,state
 ```
@@ -65,3 +65,4 @@ Emit `<<<FLOW_OUTPUT>>>` with a `context` string containing:
 - List of codebase symbols/paths referenced in the ticket and whether each was found
 - Any recent commits that appear related
 - Any comments from the ticket thread that add requirements or constraints
+- **Links and attachments:** every URL, image (markdown `![…](…)` and HTML `<img src=…>`) and file path in the body and the comments, copied **verbatim** (never shortened or paraphrased), each with the sentence around it and whether it is in the body or a comment. Write "none" when there are none. The next step decides which ones the work needs and tries to open them, so it must see every one
