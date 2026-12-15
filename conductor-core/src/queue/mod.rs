@@ -578,56 +578,76 @@ pub fn add_items_checked(
 }
 
 /// Delete a queue item. Refused while a run, gate or merge is in flight for it: cancel the
-/// run first. Returns the removed item.
+/// run first. The delete re-checks the state in the same transaction, so an item a live runner
+/// starts meanwhile is kept and the call fails. Returns the removed item.
 pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
-    let item = get_item(conn, item_id)?;
-    if item.state.is_active() {
-        return Err(ConductorError::InvalidInput(format!(
-            "{} is {}; cancel its run before removing it from the queue",
-            item.label(),
-            item.state
-        )));
-    }
-    conn.execute(
-        "DELETE FROM queue_items WHERE id = :id",
-        named_params! { ":id": item_id },
-    )?;
-    Ok(item)
+    let tx = crate::db::immediate(conn)?;
+    let item = get_item(&tx, item_id)?;
+    let removed = delete_unless_active(&tx, &item)?;
+    tx.commit()?;
+    Ok(removed)
 }
 
-/// Remove the items `specs` name (see [`resolve_item`]). Every spec is resolved, and checked
-/// for being removable, before anything is deleted, so a typo removes nothing. A failure
-/// while deleting reports what was already removed.
+/// Remove the items `specs` name (see [`resolve_item`]). Every spec is resolved and checked,
+/// and the items are deleted, in one transaction, so a typo, an in-flight item or an item a
+/// runner starts meanwhile fails the call and removes nothing. A spec naming an item another
+/// spec already named is ignored.
 pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem>> {
-    let items = specs
-        .iter()
-        .map(|s| resolve_item(conn, s))
-        .collect::<Result<Vec<_>>>()?;
-    if let Some(busy) = items.iter().find(|i| i.state.is_active()) {
-        return Err(ConductorError::InvalidInput(format!(
-            "{} is {}; cancel its run before removing it from the queue",
-            busy.label(),
-            busy.state
-        )));
-    }
-    let mut removed = Vec::new();
-    for item in items {
-        match remove_item(conn, &item.id) {
-            Ok(i) => removed.push(i),
-            Err(e) => {
-                let done: Vec<String> = removed.iter().map(QueueItem::label).collect();
-                return Err(ConductorError::InvalidInput(format!(
-                    "{e}; removed before the failure: {}",
-                    if done.is_empty() {
-                        "none".to_string()
-                    } else {
-                        done.join(", ")
-                    }
-                )));
-            }
+    let tx = crate::db::immediate(conn)?;
+    let mut items: Vec<QueueItem> = Vec::new();
+    for spec in specs {
+        let item = resolve_item(&tx, spec)?;
+        if !items.iter().any(|i| i.id == item.id) {
+            items.push(item);
         }
     }
+    let mut removed = Vec::new();
+    for item in &items {
+        removed.push(delete_unless_active(&tx, item)?);
+    }
+    tx.commit()?;
     Ok(removed)
+}
+
+/// The error for removing `item` while a run, gate or merge is in flight for it.
+fn in_flight_error(item: &QueueItem) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "{} is {}; cancel its run before removing it from the queue",
+        item.label(),
+        item.state
+    ))
+}
+
+/// The states `keep` accepts, quoted and comma-separated for a SQL `IN (...)` list.
+fn state_list(keep: impl Fn(QueueState) -> bool) -> String {
+    QueueState::ALL
+        .into_iter()
+        .filter(|s| keep(*s))
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Delete `item`'s row unless its state is now active, and return `item`. When nothing is
+/// deleted, the row is read again: an item a runner started since `item` was read gives the
+/// in-flight error, and a row deleted meanwhile gives not-found. Opens no transaction, so it
+/// runs inside the caller's.
+fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem> {
+    let active = state_list(QueueState::is_active);
+    let n = conn.execute(
+        &format!("DELETE FROM queue_items WHERE id = :id AND state NOT IN ({active})"),
+        named_params! { ":id": item.id },
+    )?;
+    if n > 0 {
+        return Ok(item.clone());
+    }
+    match find_item(conn, &item.id)? {
+        Some(now) => Err(in_flight_error(&now)),
+        None => Err(ConductorError::InvalidInput(format!(
+            "queue item {} not found",
+            item.id
+        ))),
+    }
 }
 
 /// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
@@ -703,12 +723,7 @@ fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport
 fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
     let tx = crate::db::immediate(conn)?;
     let (to_remove, mut in_flight) = clear_plan(items_for_repo(&tx, repo_id)?);
-    let removable = QueueState::ALL
-        .into_iter()
-        .filter(|s| s.is_removable())
-        .map(|s| format!("'{s}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let removable = state_list(QueueState::is_removable);
     let delete = format!("DELETE FROM queue_items WHERE id = :id AND state IN ({removable})");
     let mut removed = Vec::new();
     for item in to_remove {
