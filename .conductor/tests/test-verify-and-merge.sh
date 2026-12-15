@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh and squash-merge.sh end to end against a stub gh (#3407).
+# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh and squash-merge.sh end to end against a stub gh (#3407), and the env of verify-and-merge's block for a conflict at the start (#3869).
 #
 # Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
 # (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
@@ -1118,6 +1118,177 @@ assert_stderr_contains "merging origin/release/0.22.2 failed"
 assert_stderr_contains "pre-merge hook said no"
 assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
 
+# --- check-pr-ready.sh: a conflict with the base at the start (#3869) ---
+
+# start_conflict_case — new_case pushed as the PR head, then the base conflicts with it in the
+# recipe and in shared.txt.
+start_conflict_case() {
+  new_case
+  commit_file "$repo" shared.txt ours "feature: shared"
+  review_head
+  base_commit .conductor/verify-recipe.md
+  base_commit shared.txt
+}
+START_FILES=".conductor/verify-recipe.md, shared.txt"
+# resolve_start — what resolve-base-conflict does: merge the base keeping both sides, push it
+# and make it the PR head; sets $resolved. The review stays on $head.
+resolve_start() {
+  git fetch -q origin
+  git merge -q --no-commit "origin/release/0.22.2" >/dev/null 2>&1
+  printf 'both\n' > .conductor/verify-recipe.md
+  printf 'both\n' > shared.txt
+  git add -A && git commit -q --no-edit
+  resolved=$(git rev-parse HEAD)
+  git push -q origin feature
+  set_pr ".headRefOid = \"$resolved\""
+}
+# run_start_recheck — check-pr-ready as recheck-after-start-conflicts runs it.
+run_start_recheck() {
+  run_ready SIGNED_OFF=false AUTO_REREVIEW=false WAIT_FOR_CHECKS=false DEFER_BASE=true EMPTY_CHECKS_POLLS=0 "$@"
+}
+assert_last_stderr() { # LINE
+  assert_eq "$1" "$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')" "last stderr line"
+}
+
+case_begin "a conflict at the start, AUTO_REREVIEW=true: base_conflicts with the files, nothing merged or pushed (#3869)"
+start_conflict_case
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"]'
+assert_jq ".head_sha == \"$head\" and .conflict_files == \"$START_FILES\" and .base_branch == \"release/0.22.2\""
+assert_jq '.pr_number == "7" and .base_deferred == "false" and .rereview_since == ""'
+assert_context_contains "shared.txt"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+
+case_begin "a conflict GitHub reports, AUTO_REREVIEW=true: the local merge decides, base_conflicts (#3869)"
+start_conflict_case
+set_pr '.mergeable = "CONFLICTING"'
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"]'
+assert_jq ".head_sha == \"$head\" and .conflict_files == \"$START_FILES\""
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+
+case_begin "GitHub reports a conflict, but the branch contains its base: refused as before (#3869)"
+new_case
+review_head
+set_pr '.mergeable = "CONFLICTING"'
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stop_marker
+assert_last_stderr "FLOW_STOP: not merged: PR #7 has merge conflicts with release/0.22.2; run rebase-and-fix"
+assert_nothing_merged
+
+case_begin "GitHub reports a conflict, but the local merge is clean: merged, pushed, base_merged (#3869)"
+new_case
+review_head
+base_commit base.txt
+set_pr '.mergeable = "CONFLICTING"'
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["base_merged"] and .conflict_files == ""'
+assert_eq "$(git rev-parse HEAD)" "$(git -C "$origin" rev-parse feature)" "pushed head"
+git merge-base --is-ancestor "origin/release/0.22.2" HEAD || fail "the base isn't merged"
+
+case_begin "a conflict at the start with AUTO_REREVIEW=false or in a dry run: refused as before (#3869)"
+start_conflict_case
+run_ready AUTO_REREVIEW=false
+assert_exit 1
+assert_last_stderr "FLOW_STOP: not merged: branch conflicts with release/0.22.2; run rebase-and-fix"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+set_pr '.mergeable = "CONFLICTING"'
+for e in AUTO_REREVIEW=false "AUTO_REREVIEW=true DRY_RUN=true"; do
+  # shellcheck disable=SC2086
+  run_ready $e
+  assert_exit 1
+  assert_last_stderr "FLOW_STOP: not merged: PR #7 has merge conflicts with release/0.22.2; run rebase-and-fix"
+  assert_nothing_merged
+done
+set_pr '.mergeable = "MERGEABLE"'
+run_ready AUTO_REREVIEW=true DRY_RUN=true
+assert_exit 1
+assert_stderr_contains "does not contain origin/release/0.22.2 (dry run: not merging it in)"
+assert_nothing_merged
+
+case_begin "a conflict at the start: a failing check still refuses first (#3869)"
+start_conflict_case
+echo '[{"name":"Clippy","bucket":"fail"}]' > "$stub/checks.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "required check failing: Clippy"
+assert_nothing_merged
+
+case_begin "a conflict at the start: a stale review or pending checks don't refuse, base_conflicts wins (#3869)"
+start_conflict_case
+echo '[{"name":"Clippy","bucket":"pending"}]' > "$stub/checks.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"]'
+echo '[{"name":"Clippy","bucket":"pass"}]' > "$stub/checks.json"
+reviewed=$head
+commit_file "$repo" more.txt more "a follow-up fix"
+review_head
+echo "[$(review 1 MEMBER COMMENTED "$reviewed" "$(review_body true)")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 0
+assert_jq ".markers == [\"base_conflicts\"] and .head_sha == \"$head\""
+assert_nothing_merged
+
+case_begin "a conflict at the start, then the recheck: the full review on the resolved head must be All Clear (#3869)"
+start_conflict_case
+run_ready AUTO_REREVIEW=true
+assert_jq '.markers == ["base_conflicts"]'
+resolve_start
+# Only the review of the head before the merge: stale.
+run_start_recheck
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "predates head ${resolved:0:7}"
+echo "[$(review 1 MEMBER COMMENTED "$head" "$(review_body true)"),$(review 2 MEMBER CHANGES_REQUESTED "$resolved" "$(review_body false)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "is not All Clear"
+echo "[$(review 2 MEMBER COMMENTED "$resolved" "$(review_body true)" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+run_start_recheck
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$resolved\" and .conflict_files == \"\" and .base_deferred == \"false\""
+# A base that moved again during the review is left to sync-base.
+base_commit base.txt
+run_start_recheck
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".head_sha == \"$resolved\" and .base_deferred == \"true\""
+assert_eq "$resolved" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "a conflict at the start with a withheld review: the sign-off doesn't cover the resolution (#3869)"
+start_conflict_case
+echo "[$(review 1 MEMBER COMMENTED "$head" "$WITHHELD")]" > "$stub/reviews.json"
+run_ready AUTO_REREVIEW=true
+assert_exit 1
+assert_stderr_contains "a person must approve"
+run_ready AUTO_REREVIEW=true SIGNED_OFF=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"]'
+run_ready AUTO_REREVIEW=true ASK_SIGN_OFF=true
+assert_exit 0
+assert_jq '.markers == ["base_conflicts"] and .review_withheld == "true"'
+resolve_start
+echo "[$(review 2 MEMBER COMMENTED "$resolved" "$WITHHELD" 2026-01-03T00:00:00Z)]" > "$stub/reviews.json"
+# The queue's sign-off was given before the agent's merge: the recheck runs without it.
+run_start_recheck
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a person must approve"
+run_start_recheck ASK_SIGN_OFF=true
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".review_withheld == \"true\" and .head_sha == \"$resolved\""
+
 # --- check-pr-ready.sh: findings a person accepted at the review stop (#3853) ---
 
 F1='{"reviewer":"Performance","file":"src/a.rs","line":10,"severity":"warning","message":"allocates per call","title":"t","labels":["performance"]}'
@@ -1284,6 +1455,23 @@ set_pr '.mergeable = "CONFLICTING"'
 run_accepted
 assert_exit 1
 assert_stderr_contains "merge conflicts"
+
+case_begin "accepted findings: a conflict with AUTO_REREVIEW=true refuses and points to iterate-pr (#3869)"
+accepted_case
+git push -q origin feature
+base_commit .conductor/verify-recipe.md
+run_accepted AUTO_REREVIEW=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "branch conflicts with release/0.22.2; run rebase-and-fix; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
+assert_eq "" "$(flow_output 2>/dev/null)" "flow output"
+assert_eq "$head" "$(git rev-parse HEAD)" "local head unchanged"
+assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
+set_pr '.mergeable = "CONFLICTING"'
+run_accepted AUTO_REREVIEW=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "PR #7 has merge conflicts with release/0.22.2; run rebase-and-fix; the accepted findings don't cover a conflict resolved by an agent, run iterate-pr"
 
 case_begin "accepted findings: a review with no payload is covered only when it is the accepted one"
 accepted_case
@@ -2983,6 +3171,80 @@ assert_stderr_contains "could not list the files"
 assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
 rm "$stub/bin/git"
 
+case_begin "push-base-merge at the start: a refusal names the files, pushes nothing and restores the head (#3869)"
+conflict_case
+git fetch -q origin
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the conflicts with $BASE were not resolved (conflicts in: shared.txt)"
+assert_nothing_merged
+git merge -q "origin/$BASE" >/dev/null 2>&1
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the merge of $BASE was left unfinished (conflicts in: shared.txt)"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree"
+[ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "conflict markers are left in shared.txt (conflicts in: shared.txt)"
+assert_nothing_merged
+assert_eq "" "$(git status --porcelain)" "clean tree"
+merge_base "both"
+commit_file "$repo" extra.txt extra "extra"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "is not one merge"
+assert_nothing_merged
+
+case_begin "push-base-merge: without RESTORE_ON_REFUSE the attempt stays; a bad value is an error (#3869)"
+conflict_case
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+attempt=$(git rev-parse HEAD)
+run_push_merge CONFLICT_FILES="{{conflict_files}}"
+assert_refused
+last=$(printf '%s\n' "$STDERR" | awk 'NF { l = $0 } END { print l }')
+case "$last" in *"conflicts in:"*) fail "an unresolved placeholder was named: $STDERR" ;; esac
+assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+run_push_merge RESTORE_ON_REFUSE=maybe
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "RESTORE_ON_REFUSE must be true or false"
+assert_eq "$attempt" "$(git rev-parse HEAD)" "the attempt is kept"
+
+case_begin "push-base-merge at the start: a failed restore is named in the refusal (#3869)"
+conflict_case
+merge_base "<<<<<<< HEAD
+ours
+=======
+theirs
+>>>>>>> base"
+real_git=$(command -v git)
+printf '#!/bin/sh\n[ "$1" != reset ] || { echo "reset boom" >&2; exit 128; }\nexec "%s" "$@"\n' "$real_git" > "$stub/bin/git"
+chmod +x "$stub/bin/git"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_refused
+assert_stderr_contains "the checkout could not be restored to ${head:0:7} (reset failed: reset boom)"
+rm "$stub/bin/git"
+
+case_begin "push-base-merge at the start: a resolved merge is pushed (#3869)"
+conflict_case
+merge_base "both"
+run_push_merge CONFLICT_FILES=shared.txt RESTORE_ON_REFUSE=true
+assert_exit 0
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
+assert_pushed
+
 # --- squash-merge.sh ---
 
 run_merge() {
@@ -3345,5 +3607,36 @@ run_merge
 assert_exit 0
 assert_eq "yes" "$(grep -q '^Does a different thing, in a new place\.$' "$stub/merge.body" && echo yes || echo no)" "rewrite in the commit"
 assert_eq "no" "$(grep -q 'conductor-summary-head' "$stub/merge.body" && echo yes || echo no)" "marker in the commit"
+
+case_begin "verify-and-merge: a conflict at the start has its own block, rechecked without a sign-off (#3869)"
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  # The template is not in the pipeline base.
+  [ -f "$wf" ] || continue
+  block=$(awk '/^  if check-pr-ready\.base_conflicts \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  if [ -z "$block" ]; then
+    fail "$wf has no if check-pr-ready.base_conflicts block"
+    continue
+  fi
+  grep -q 'call workflow resolve-base-conflict' <<< "$block" \
+    || fail "$wf: the block doesn't call resolve-base-conflict"
+  grep -q 'conflict_files *= *"{{conflict_files}}"' <<< "$block" \
+    || fail "$wf: the block doesn't pass conflict_files"
+  grep -q 'script wait-for-start-conflict-checks' <<< "$block" \
+    || fail "$wf: the block doesn't wait for the checks"
+  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-start-conflicts/ { p = 1 } p && /env *=/ { print; exit }')
+  [ -n "$recheck" ] || { fail "$wf: the block has no recheck-after-start-conflicts env"; continue; }
+  for want in 'SIGNED_OFF = "false"' 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'DEFER_BASE = "true"' 'EMPTY_CHECKS_POLLS = "0"' 'ASK_SIGN_OFF = "{{ask_sign_off}}"'; do
+    case "$recheck" in *"$want"*) ;; *) fail "$wf: the recheck env lacks $want" ;; esac
+  done
+  for unwanted in WORKFLOW_RUN_ID AFTER_GATE SIGNED_OFF_SHA; do
+    case "$recheck" in *"$unwanted"*) fail "$wf: the recheck env passes $unwanted" ;; esac
+  done
+done
+child="$REPO_ROOT/.conductor/workflows/resolve-base-conflict.wf"
+[ -f "$child" ] || fail "no resolve-base-conflict.wf"
+grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doesn't call resolve-base-merge"
+grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf doesn't pass RESTORE_ON_REFUSE"
+grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
+grep -q 'scope = "full"' "$child" || fail "resolve-base-conflict.wf doesn't review the whole PR"
 
 finish
