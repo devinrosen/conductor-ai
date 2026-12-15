@@ -3602,11 +3602,11 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
     fail "$wf has no if check-pr-ready.base_conflicts block"
     continue
   fi
-  printf '%s\n' "$block" | grep -q 'call workflow resolve-base-conflict' \
+  grep -q 'call workflow resolve-base-conflict' <<< "$block" \
     || fail "$wf: the block doesn't call resolve-base-conflict"
-  printf '%s\n' "$block" | grep -q 'conflict_files *= *"{{conflict_files}}"' \
+  grep -q 'conflict_files *= *"{{conflict_files}}"' <<< "$block" \
     || fail "$wf: the block doesn't pass conflict_files"
-  printf '%s\n' "$block" | grep -q 'script wait-for-start-conflict-checks' \
+  grep -q 'script wait-for-start-conflict-checks' <<< "$block" \
     || fail "$wf: the block doesn't wait for the checks"
   recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-start-conflicts/ { p = 1 } p && /env *=/ { print; exit }')
   [ -n "$recheck" ] || { fail "$wf: the block has no recheck-after-start-conflicts env"; continue; }
