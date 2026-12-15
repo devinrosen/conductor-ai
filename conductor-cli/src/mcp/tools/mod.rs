@@ -704,7 +704,15 @@ fn all_tools() -> Vec<Tool> {
              one waits for, because both have the same repo and base, or the merge that a `merging` \
              item whose gate is answered lets go first (`repo`, `ticket`, \
              `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers four \
-             things, with the reason in `parked_reason`. Its ticket run found the ticket already \
+             things, with the reason in `parked_reason`, and a fifth: its check found the ticket \
+             not ready (`check.state` `held`, the questions in `check.questions`): it needs a \
+             person, who answers on the ticket (it is checked again once it changes), calls \
+             conductor_queue_approve to start it anyway or conductor_queue_retry to check it \
+             again. `check` is the ticket's ready check (`state`: due, checking, passed, held, \
+             failed, skipped or overridden; `note` says why a failed check didn't check it, and \
+             the item then goes on unchecked); null when the item isn't checked. An item whose \
+             check is due or checking stays `pending`, and no new item starts until every check \
+             is done. Its ticket run found the ticket already \
              fixed on the base (`already_fixed` set, with `run_id`, `base`, `fixed_by` and the \
              evidence `comment_url`): nothing failed, a person confirms it, and `retry.options` \
              offers `close_as_fixed` (recommended: closes the issue and finishes the item as \
@@ -734,8 +742,9 @@ fn all_tools() -> Vec<Tool> {
             "conductor_queue_wait",
             "Block until the milestone queue needs a person or has nothing left to run. Reads \
              only the database. Returns JSON with `outcome`: gate_waiting (an item's run or merge \
-             waits at a gate for a person), parked (an item failed or needs a sign-off; one that \
-             only waits on another doesn't count), nothing_to_run, runner_gone (items are left but no runner is \
+             waits at a gate for a person), parked (an item failed, needs a sign-off or isn't \
+             ready, with `cause` `not_ready` for a ticket its check held; one that only waits on \
+             another doesn't count), nothing_to_run, runner_gone (items are left but no runner is \
              running: conductor_queue_run) or timeout (call again). `items` names every item \
              behind the outcome with its `cause`, `parked_reason`, `parked_from`, `sign_off`, \
              `run_id` (the run to look at or answer), `waiting_gate` and `retry` (what a retry of \
@@ -780,8 +789,12 @@ fn all_tools() -> Vec<Tool> {
              (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue. Skips a \
              ticket already queued or with a PR already merged into the base, and (on a milestone \
              add) umbrella issues that other issues name in a `Part k/M of #U` header; a named \
-             umbrella is refused unless `force` is true. Returns the items added and the \
-             tickets skipped with reasons.",
+             umbrella is refused unless `force` is true. By default the queue runner then checks \
+             that each new ticket is ready (qualify-ticket-comment, one at a time, through the \
+             usage check) before it starts any of them; `checking` lists those tickets. A ticket \
+             that isn't ready is held as not ready with its questions. `check: false`, or \
+             `[repos.<slug>] queue_check = false` in the user config, turns the check off. \
+             Returns the items added and the tickets skipped with reasons.",
             schema_typed(&[
                 ("repo", "string", "Repo slug (e.g. my-repo)", true),
                 (
@@ -812,6 +825,12 @@ fn all_tools() -> Vec<Tool> {
                     "force",
                     "boolean",
                     "Queue an explicitly named umbrella issue instead of refusing it",
+                    false,
+                ),
+                (
+                    "check",
+                    "boolean",
+                    "Check that each ticket is ready before it starts (default true)",
                     false,
                 ),
             ]),
@@ -858,7 +877,9 @@ fn all_tools() -> Vec<Tool> {
              gate, shown in `waiting_gate`, and conductor_approve_gate answers it. Refused for \
              any other item, and when the \
              repo's verify-and-merge workflow has no `sign_off` input (update it from the \
-             template). Same as `conductor queue approve`.",
+             template). On an item its check held as not ready (`check.state` `held`), it \
+             starts the item anyway instead, without checking it again: the item goes back to \
+             `pending` and its check becomes `overridden`. Same as `conductor queue approve`.",
             schema_typed(&[(
                 "ticket",
                 "string",
@@ -887,8 +908,9 @@ fn all_tools() -> Vec<Tool> {
              ticket fails, needs a sign-off, is found already fixed or leaves the queue, the item \
              is failed again with a reason naming it. `after` is refused for a ticket that isn't \
              queued, the item itself, one that can't merge before it (a cycle), one that needs a \
-             person now (retry or mark it first) and with `close_as_fixed`. Same as `conductor \
-             queue retry`.",
+             person now (retry or mark it first) and with `close_as_fixed`. An item its check held \
+             as not ready (`check.state` `held`) is checked again (`check_again`, the only action \
+             it takes; `after` and `from_step` are refused). Same as `conductor queue retry`.",
             schema_typed(&[
                 (
                     "ticket",
@@ -906,7 +928,8 @@ fn all_tools() -> Vec<Tool> {
                     "action",
                     "string",
                     "What to do, from the item's `retry.options`: `close_as_fixed`, `start_over`, \
-                     `resume` (with `from_step`, or the recommended step) or `merge_again`. \
+                     `resume` (with `from_step`, or the recommended step), `merge_again` or \
+                     `check_again`. \
                      Without it: run the merge checks again for an item the merge lane parked, \
                      resume with `from_step` when given, else start over",
                     false,

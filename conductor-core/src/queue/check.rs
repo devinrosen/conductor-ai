@@ -1,0 +1,1045 @@
+//! Checking that queued tickets are ready before the queue starts them (#3872).
+//!
+//! When tickets are added to the queue, the runner checks each new one with
+//! [`CHECK_WORKFLOW`] before it starts any work on them: one check at a time, only while no queue
+//! run or merge is in flight, and through usage admission like any run. A ready ticket goes on.
+//! A ticket that isn't ready is parked as not ready ([`super::ParkKind::NotReady`]) with its
+//! questions as the reason: it needs a person, its dependents wait behind it and other tickets go
+//! on. Once every new ticket is checked, one `queue.items_not_ready` notification lists all the
+//! held tickets.
+//!
+//! The verdict is stored per ticket (`ticket_checks`) with a [`fingerprint`] of the ticket's
+//! title, body and comments, leaving out the check's own assessment comment. A verdict whose
+//! fingerprint still matches is reused, also after a runner restart or a remove and re-add. A
+//! held ticket whose fingerprint changes (an edit or a comment) is checked again.
+//!
+//! A check that fails (an error, not a verdict) doesn't hold the ticket: it starts, with a note
+//! that it wasn't checked. A ticket that already has a worktree or a PR isn't checked.
+//!
+//! An item's check is in `queue_items.check_*` ([`ItemCheck`]): `NULL` when the item isn't
+//! checked at all (the check was turned off, or the item predates it).
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use chrono::Utc;
+use rusqlite::{named_params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use super::runner::{
+    admit_or_hold, beat, note_error, run_held, HoldKind, QueueHost, RunnerState, StartError,
+    TickReport,
+};
+use super::{
+    list_items, park_item, parking, ParkKind, ParkedFrom, QueueItem, QueueState, CLEAR_PARK_SQL,
+};
+use crate::config::Config;
+use crate::error::Result;
+use crate::repo::RepoManager;
+
+/// The workflow that checks a ticket: it assesses the ticket and posts (or updates) one marked
+/// comment with the verdict.
+pub const CHECK_WORKFLOW: &str = "qualify-ticket-comment";
+/// The step of [`CHECK_WORKFLOW`] whose markers carry the verdict and whose context carries the
+/// questions.
+pub const ASSESS_STEP: &str = "assess-ticket-readiness";
+/// What the check's own comment starts with. A comment that contains it is left out of the
+/// fingerprint, so posting the verdict doesn't count as a change to the ticket.
+pub const ASSESSMENT_MARKER: &str = "<!-- conductor:assessment -->";
+/// How often a held ticket is re-read for a change when no sync showed one. The sync doesn't
+/// fetch comments, so this is what catches an answer given in a comment.
+pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The longest park reason a held ticket gets; its full questions are in `check.questions`.
+const REASON_MAX_CHARS: usize = 200;
+
+/// Where an item's check stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum CheckState {
+    /// To be checked before any new work starts.
+    Due,
+    /// Its check run is in flight (`run_id`).
+    Checking,
+    /// Checked and ready.
+    Passed,
+    /// Checked and not ready: the item is parked with the questions.
+    Held,
+    /// The check failed (an error, not a verdict); the item goes on unchecked, `note` says why.
+    Failed,
+    /// Not checked: the ticket already had a worktree or a PR.
+    Skipped,
+    /// A person started it anyway (`queue approve`) after it was held.
+    Overridden,
+}
+
+impl CheckState {
+    pub const ALL: [CheckState; 7] = [
+        CheckState::Due,
+        CheckState::Checking,
+        CheckState::Passed,
+        CheckState::Held,
+        CheckState::Failed,
+        CheckState::Skipped,
+        CheckState::Overridden,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckState::Due => "due",
+            CheckState::Checking => "checking",
+            CheckState::Passed => "passed",
+            CheckState::Held => "held",
+            CheckState::Failed => "failed",
+            CheckState::Skipped => "skipped",
+            CheckState::Overridden => "overridden",
+        }
+    }
+}
+
+impl fmt::Display for CheckState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CheckState {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        CheckState::ALL
+            .into_iter()
+            .find(|c| c.as_str() == s)
+            .ok_or_else(|| format!("unknown check state: {s}"))
+    }
+}
+
+crate::impl_sql_enum!(CheckState);
+
+/// A stored verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Ready,
+    NotReady,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Ready => "ready",
+            Verdict::NotReady => "not_ready",
+        }
+    }
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Verdict {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s {
+            "ready" => Ok(Verdict::Ready),
+            "not_ready" => Ok(Verdict::NotReady),
+            other => Err(format!("unknown check verdict: {other}")),
+        }
+    }
+}
+
+crate::impl_sql_enum!(Verdict);
+
+/// An item's check, as `queue status --json`, `conductor_queue_status` and `GET /api/queue`
+/// show it. `null` on an item that isn't checked (the check was off when it was added).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ItemCheck {
+    pub state: CheckState,
+    /// Why a `failed` check didn't check the ticket, or why a held ticket couldn't be re-read.
+    pub note: Option<String>,
+    /// The check's `qualify-ticket-comment` run.
+    pub run_id: Option<String>,
+    /// The fingerprint of the ticket's title, body and comments when it was checked.
+    pub fingerprint: Option<String>,
+    /// The ticket's stored verdict, when it has one.
+    pub verdict: Option<Verdict>,
+    /// The questions of a `not_ready` verdict.
+    pub questions: Option<String>,
+    /// When the stored verdict was reached (RFC 3339).
+    pub checked_at: Option<String>,
+}
+
+/// The check's columns of `ITEM_SELECT`, read into an [`ItemCheck`]. `None` when the item isn't
+/// checked.
+pub(super) fn item_check(row: &rusqlite::Row) -> rusqlite::Result<Option<ItemCheck>> {
+    let Some(state) = row.get::<_, Option<CheckState>>("check_state")? else {
+        return Ok(None);
+    };
+    Ok(Some(ItemCheck {
+        state,
+        note: row.get("check_note")?,
+        run_id: row.get("check_run_id")?,
+        fingerprint: row.get("check_fingerprint")?,
+        verdict: row.get("check_verdict")?,
+        questions: row.get("check_questions")?,
+        checked_at: row.get("check_checked_at")?,
+    }))
+}
+
+impl QueueItem {
+    /// The state of the item's check; `None` when it isn't checked.
+    pub fn check_state(&self) -> Option<CheckState> {
+        self.check.as_ref().map(|c| c.state)
+    }
+}
+
+/// One comment of a ticket, for [`fingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketComment {
+    pub author: String,
+    pub body: String,
+}
+
+/// The sha256 (hex) of a ticket's title, body and comments in order. A comment that contains
+/// [`ASSESSMENT_MARKER`] is the check's own and is left out. Each part is length-prefixed, so
+/// text moved from one part to the next still changes it.
+pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut part = |s: &str| {
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    };
+    part(title);
+    part(body);
+    for c in comments.iter().filter(|c| !c.body.contains(ASSESSMENT_MARKER)) {
+        part(&c.author);
+        part(&c.body);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The fingerprint of GitHub issue `issue_number` of `repo` as GitHub has it now: its title,
+/// body and comments, read with `gh` ([`crate::github::fetch_issue_text`]).
+pub fn github_fingerprint(repo: &crate::repo::Repo, issue_number: &str) -> Result<String> {
+    let (owner, name) = crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
+        crate::error::ConductorError::InvalidInput(format!(
+            "{} has no GitHub remote, so its tickets can't be checked",
+            repo.slug
+        ))
+    })?;
+    let issue = crate::github::fetch_issue_text(&owner, &name, issue_number)?;
+    let comments: Vec<TicketComment> = issue
+        .comments
+        .into_iter()
+        .map(|c| TicketComment {
+            author: c.author,
+            body: c.body,
+        })
+        .collect();
+    Ok(fingerprint(&issue.title, &issue.body, &comments))
+}
+
+/// A ticket's stored verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredVerdict {
+    pub fingerprint: String,
+    pub verdict: Verdict,
+    pub questions: Option<String>,
+    pub run_id: Option<String>,
+    pub checked_at: String,
+}
+
+/// The verdict stored for `ticket_id`, if any.
+pub fn get_verdict(conn: &Connection, ticket_id: &str) -> Result<Option<StoredVerdict>> {
+    Ok(conn
+        .query_row(
+            "SELECT fingerprint, verdict, questions, run_id, checked_at FROM ticket_checks \
+             WHERE ticket_id = :t",
+            named_params! { ":t": ticket_id },
+            |r| {
+                Ok(StoredVerdict {
+                    fingerprint: r.get(0)?,
+                    verdict: r.get(1)?,
+                    questions: r.get(2)?,
+                    run_id: r.get(3)?,
+                    checked_at: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Store `verdict` as `ticket_id`'s, replacing any earlier one.
+pub fn upsert_verdict(conn: &Connection, ticket_id: &str, verdict: &StoredVerdict) -> Result<()> {
+    conn.execute(
+        "INSERT INTO ticket_checks (ticket_id, fingerprint, verdict, questions, run_id, checked_at) \
+         VALUES (:t, :f, :v, :q, :r, :at) \
+         ON CONFLICT(ticket_id) DO UPDATE SET fingerprint = excluded.fingerprint, \
+         verdict = excluded.verdict, questions = excluded.questions, run_id = excluded.run_id, \
+         checked_at = excluded.checked_at",
+        named_params! {
+            ":t": ticket_id, ":f": verdict.fingerprint, ":v": verdict.verdict,
+            ":q": verdict.questions, ":r": verdict.run_id, ":at": verdict.checked_at,
+        },
+    )?;
+    Ok(())
+}
+
+/// Forget `ticket_id`'s verdict, so its next check runs (`queue retry` on a held ticket).
+pub fn delete_verdict(conn: &Connection, ticket_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM ticket_checks WHERE ticket_id = :t",
+        named_params! { ":t": ticket_id },
+    )?;
+    Ok(())
+}
+
+/// The check state a new item gets when it is added: `due` when `check` is on, `skipped` when the
+/// ticket already has an active worktree or a known PR, `None` when the check is off.
+pub(super) fn initial_state(
+    conn: &Connection,
+    ticket_id: &str,
+    check: bool,
+) -> Result<Option<CheckState>> {
+    if !check {
+        return Ok(None);
+    }
+    let started: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM worktrees WHERE ticket_id = :t AND status = 'active') \
+         OR EXISTS (SELECT 1 FROM queue_items WHERE ticket_id = :t AND pr_number IS NOT NULL)",
+        named_params! { ":t": ticket_id },
+        |r| r.get(0),
+    )?;
+    Ok(Some(if started {
+        CheckState::Skipped
+    } else {
+        CheckState::Due
+    }))
+}
+
+/// Set every check column of an item.
+fn set_check(
+    conn: &Connection,
+    item_id: &str,
+    state: CheckState,
+    run_id: Option<&str>,
+    note: Option<&str>,
+    fingerprint: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE queue_items SET check_state = :s, check_run_id = :r, check_note = :n, \
+         check_fingerprint = :f, updated_at = :now WHERE id = :id",
+        named_params! {
+            ":s": state, ":r": run_id, ":n": note, ":f": fingerprint,
+            ":now": Utc::now().to_rfc3339(), ":id": item_id,
+        },
+    )?;
+    Ok(())
+}
+
+/// The item's check is due and it may be checked now: it is `pending` or `ready`, or waits behind
+/// another item (its check doesn't depend on that one).
+pub fn is_due(item: &QueueItem) -> bool {
+    item.check_state() == Some(CheckState::Due)
+        && match item.state {
+            QueueState::Pending | QueueState::Ready => true,
+            QueueState::Parked => item.parked_from == Some(ParkedFrom::Dependency),
+            _ => false,
+        }
+}
+
+/// The item's check run is in flight.
+pub fn is_checking(item: &QueueItem) -> bool {
+    item.check_state() == Some(CheckState::Checking) && !item.state.is_finished()
+}
+
+/// The item isn't started before its check passes: its check is due or in flight.
+pub fn awaits_check(item: &QueueItem) -> bool {
+    matches!(
+        item.check_state(),
+        Some(CheckState::Due | CheckState::Checking)
+    )
+}
+
+/// Some item's check is due or in flight: the runner starts no new work until every check ends,
+/// so the checks come first and the held tickets are reported together.
+pub(super) fn checks_pending(items: &[QueueItem]) -> bool {
+    items.iter().any(|i| is_due(i) || is_checking(i))
+}
+
+/// Some item's check run is in flight: no other launch goes next to it.
+pub(super) fn check_in_flight(items: &[QueueItem]) -> bool {
+    items.iter().any(is_checking)
+}
+
+/// The first non-blank line of `questions`, shortened for a park reason.
+fn first_line(questions: &str) -> String {
+    let line = questions
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '#']).trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("no questions given");
+    if line.chars().count() > REASON_MAX_CHARS {
+        let cut: String = line.chars().take(REASON_MAX_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        line.to_string()
+    }
+}
+
+/// The reason a held ticket's park shows.
+pub fn not_ready_reason(questions: &str) -> String {
+    format!("not ready: {}", first_line(questions))
+}
+
+/// Hold `item` as not ready with `questions`, in one transaction: its check becomes `held` and it
+/// is parked from the run lane. Its dependents are parked behind it afterwards. No notification:
+/// held tickets are announced together ([`notify_held`]).
+fn hold(
+    conn: &Connection,
+    item: &QueueItem,
+    questions: &str,
+    run_id: Option<&str>,
+    fingerprint: &str,
+) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    set_check(
+        &tx,
+        &item.id,
+        CheckState::Held,
+        run_id,
+        None,
+        Some(fingerprint),
+    )?;
+    park_item(
+        &tx,
+        &item.id,
+        &not_ready_reason(questions),
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )?;
+    tx.commit()?;
+    parking::reconcile_parked(conn)?;
+    Ok(())
+}
+
+/// Apply a verdict to `item`: `passed`, or `held` and parked.
+fn apply_verdict(conn: &Connection, item: &QueueItem, verdict: &StoredVerdict) -> Result<()> {
+    match verdict.verdict {
+        Verdict::Ready => set_check(
+            conn,
+            &item.id,
+            CheckState::Passed,
+            verdict.run_id.as_deref(),
+            None,
+            Some(&verdict.fingerprint),
+        ),
+        Verdict::NotReady => hold(
+            conn,
+            item,
+            verdict.questions.as_deref().unwrap_or(""),
+            verdict.run_id.as_deref(),
+            &verdict.fingerprint,
+        ),
+    }
+}
+
+/// Record a failed check: the item goes on unchecked, with `note`.
+fn fail(conn: &Connection, item: &QueueItem, note: &str) -> Result<()> {
+    tracing::warn!("queue: {}: {note}", item.label());
+    set_check(
+        conn,
+        &item.id,
+        CheckState::Failed,
+        item.check.as_ref().and_then(|c| c.run_id.as_deref()),
+        Some(note),
+        item.check.as_ref().and_then(|c| c.fingerprint.as_deref()),
+    )
+}
+
+/// What the completed check run `run_id` decided, from the markers of its last completed
+/// [`ASSESS_STEP`], with the precedence of `apply-qualification-label.sh`: `should_close`, then
+/// `has_open_questions`, then `ticket_ready`. `None` when no step says.
+pub(super) fn run_verdict(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<(Verdict, Option<String>)>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT markers_out, context_out FROM workflow_run_steps \
+             WHERE workflow_run_id = :run AND step_name = :step AND status = 'completed' \
+             ORDER BY position DESC, datetime(started_at) DESC, id DESC LIMIT 1",
+            named_params! { ":run": run_id, ":step": ASSESS_STEP },
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((markers, context)) = row else {
+        return Ok(None);
+    };
+    let markers: Vec<String> = markers
+        .and_then(|m| serde_json::from_str(&m).ok())
+        .unwrap_or_default();
+    let has = |m: &str| markers.iter().any(|x| x == m);
+    let questions = context.filter(|c| !c.trim().is_empty());
+    Ok(if has("should_close") || has("has_open_questions") {
+        Some((Verdict::NotReady, questions))
+    } else if has("ticket_ready") {
+        Some((Verdict::Ready, questions))
+    } else {
+        None
+    })
+}
+
+/// Bring every item whose check is in flight up to date with its check run. An item marked
+/// `checking` with no run (the runner died between marking it and launching) goes back to `due`.
+pub(super) fn watch_checks(
+    conn: &Connection,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    report: &mut TickReport,
+) -> Result<()> {
+    for item in list_items(conn)?.iter().filter(|i| is_checking(i)) {
+        match watch_check(conn, host, state, item) {
+            Ok(true) => report.moved.push(item.id.clone()),
+            Ok(false) => {}
+            Err(e) => note_error(report, format!("watching {}'s check: {e}", item.label())),
+        }
+    }
+    Ok(())
+}
+
+/// [`watch_checks`] for one item. True when its check ended.
+fn watch_check(
+    conn: &Connection,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    item: &QueueItem,
+) -> Result<bool> {
+    use crate::workflow::{classify_run, failed_step_message, RunClass};
+
+    let check = item.check.as_ref().expect("a checking item has a check");
+    let fingerprint = check.fingerprint.clone().unwrap_or_default();
+    let Some(run_id) = check.run_id.as_deref() else {
+        set_check(
+            conn,
+            &item.id,
+            CheckState::Due,
+            None,
+            None,
+            check.fingerprint.as_deref(),
+        )?;
+        return Ok(true);
+    };
+    match classify_run(conn, run_id)? {
+        // A usage-limit resume is coming: the check isn't over.
+        RunClass::Live { .. }
+        | RunClass::Failed {
+            pending_resume: true,
+            ..
+        } => Ok(false),
+        RunClass::Completed => {
+            let Some((verdict, questions)) = run_verdict(conn, run_id)? else {
+                fail(
+                    conn,
+                    item,
+                    &format!(
+                        "not checked: the check run {run_id} ended without a verdict; it \
+                         starts unchecked"
+                    ),
+                )?;
+                return Ok(true);
+            };
+            let stored = StoredVerdict {
+                fingerprint,
+                verdict,
+                questions,
+                run_id: Some(run_id.to_string()),
+                checked_at: host.now().to_rfc3339(),
+            };
+            upsert_verdict(conn, &item.ticket_id, &stored)?;
+            apply_verdict(conn, item, &stored)?;
+            Ok(true)
+        }
+        RunClass::Failed { reason, .. } => {
+            let message = failed_step_message(conn, run_id).unwrap_or(reason);
+            // A usage limit is no verdict and no failure of the check: check it again once the
+            // window resets.
+            if let Some(reset) = crate::usage::limit::is_usage_limit_text(&message) {
+                let now = host.now();
+                let until = reset.unwrap_or_else(|| {
+                    now + chrono::Duration::seconds(super::runner::DEFAULT_HOLD_SECS)
+                });
+                state.hold(conn, HoldKind::Run, until, &message)?;
+                set_check(
+                    conn,
+                    &item.id,
+                    CheckState::Due,
+                    None,
+                    None,
+                    check.fingerprint.as_deref(),
+                )?;
+                return Ok(true);
+            }
+            fail(
+                conn,
+                item,
+                &format!("not checked: the check run failed: {}", one_line(&message)),
+            )?;
+            Ok(true)
+        }
+        RunClass::Stopped { reason } => {
+            fail(
+                conn,
+                item,
+                &format!("not checked: the check run stopped: {}", one_line(&reason)),
+            )?;
+            Ok(true)
+        }
+        RunClass::Cancelled => {
+            fail(conn, item, "not checked: the check run was cancelled")?;
+            Ok(true)
+        }
+        RunClass::Missing => {
+            fail(conn, item, "not checked: the check run no longer exists")?;
+            Ok(true)
+        }
+    }
+}
+
+fn one_line(s: &str) -> &str {
+    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+}
+
+/// Re-read each held ticket and check it again once it changed: when a sync saw the ticket since
+/// its last re-read (its [`crate::tickets::Ticket::synced_at`] moved), and otherwise every
+/// [`CHECK_REFRESH_EVERY`] (comments aren't synced). A runner that starts re-reads each at once. A changed ticket goes back to `pending` with
+/// its check `due`, and its dependents are released. A failed re-read leaves it held, with a note.
+pub(super) fn refresh_held(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    pid: u32,
+    state: &mut RunnerState,
+    report: &mut TickReport,
+) -> Result<()> {
+    let items = list_items(conn)?;
+    let held: Vec<&QueueItem> = items
+        .iter()
+        .filter(|i| super::park_kind(i) == Some(ParkKind::NotReady))
+        .collect();
+    state
+        .held_refreshed
+        .retain(|id, _| held.iter().any(|i| i.id == *id));
+    if held.is_empty() {
+        return Ok(());
+    }
+    let now = host.now();
+    let every = chrono::Duration::seconds(CHECK_REFRESH_EVERY.as_secs() as i64);
+    let repos = RepoManager::new(conn, config);
+    for item in held {
+        let synced = ticket_synced_at(conn, &item.ticket_id)?;
+        let due = match state.held_refreshed.get(&item.id) {
+            Some((read_at, synced_then)) => *synced_then != synced || now - *read_at >= every,
+            None => true,
+        };
+        if !due {
+            continue;
+        }
+        if !beat(conn, host, pid, report)? {
+            return Ok(());
+        }
+        state
+            .held_refreshed
+            .insert(item.id.clone(), (now, synced.clone()));
+        let current = repos
+            .get_by_id(&item.repo_id)
+            .and_then(|repo| host.ticket_fingerprint(conn, &repo, item));
+        let check = item.check.as_ref().expect("a held item has a check");
+        let fingerprint = match current {
+            Ok(f) => f,
+            Err(e) => {
+                let note = format!("couldn't re-read the ticket for a change: {e}");
+                if check.note.as_deref() != Some(note.as_str()) {
+                    set_check(
+                        conn,
+                        &item.id,
+                        CheckState::Held,
+                        check.run_id.as_deref(),
+                        Some(&note),
+                        check.fingerprint.as_deref(),
+                    )?;
+                }
+                note_error(report, format!("{}: {note}", item.label()));
+                continue;
+            }
+        };
+        if check.fingerprint.as_deref() == Some(fingerprint.as_str()) {
+            if check.note.is_some() {
+                set_check(
+                    conn,
+                    &item.id,
+                    CheckState::Held,
+                    check.run_id.as_deref(),
+                    None,
+                    check.fingerprint.as_deref(),
+                )?;
+            }
+            continue;
+        }
+        // Changed: check it again. The guard keeps a person's approve or retry meanwhile.
+        let n = conn.execute(
+            &format!(
+                "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, \
+                 check_state = 'due', check_run_id = NULL, check_note = NULL, \
+                 updated_at = :now WHERE id = :id AND state = 'parked' AND check_state = 'held'"
+            ),
+            named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id },
+        )?;
+        if n > 0 {
+            tracing::info!(
+                "queue runner: {} changed since its check; checking it again",
+                item.label()
+            );
+            report.moved.push(item.id.clone());
+        }
+    }
+    parking::reconcile_parked(conn)?;
+    Ok(())
+}
+
+/// When the ticket was last synced, as stored.
+fn ticket_synced_at(conn: &Connection, ticket_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT synced_at FROM tickets WHERE id = :t",
+            named_params! { ":t": ticket_id },
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Start the next check: the first item in queue order whose check is due, when no queue run or
+/// merge is in flight (a merge waiting at a gate for a person doesn't count), no other check is, and usage admission lets it. A ticket with a current
+/// verdict gets it without a run. One check per tick.
+pub(super) fn start_check(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    pid: u32,
+    state: &mut RunnerState,
+    report: &mut TickReport,
+) -> Result<()> {
+    let items = list_items(conn)?;
+    if check_in_flight(&items) {
+        return Ok(());
+    }
+    for item in &items {
+        if is_busy(conn, item)? {
+            return Ok(());
+        }
+    }
+    let Some(item) = items.iter().find(|i| is_due(i)) else {
+        return Ok(());
+    };
+    if !beat(conn, host, pid, report)? {
+        return Ok(());
+    }
+    match check_item(conn, config, host, state, item) {
+        Ok(true) => report.moved.push(item.id.clone()),
+        Ok(false) => {}
+        Err(e) => note_error(report, format!("checking {}: {e}", item.label())),
+    }
+    Ok(())
+}
+
+/// An agent run of the queue is in flight for `item`: it is `running`, or `merging` and its merge
+/// run isn't waiting at a gate for a person (that wait can take days, and lets other merges
+/// pass too).
+fn is_busy(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    match item.state {
+        QueueState::Running => Ok(true),
+        QueueState::Merging => match item.merge_run_id.as_deref() {
+            Some(run_id) => Ok(!matches!(
+                crate::workflow::classify_run(conn, run_id)?,
+                crate::workflow::RunClass::Live { gated: true }
+            )),
+            None => Ok(true),
+        },
+        _ => Ok(false),
+    }
+}
+
+/// [`start_check`] for `item`. True when its check moved on (launched, applied, skipped or
+/// failed); false when usage holds it.
+fn check_item(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    item: &QueueItem,
+) -> Result<bool> {
+    if item.worktree_id.is_some() || item.pr_number.is_some() {
+        set_check(conn, &item.id, CheckState::Skipped, None, None, None)?;
+        return Ok(true);
+    }
+    let source_type: Option<String> = conn
+        .query_row(
+            "SELECT source_type FROM tickets WHERE id = :t",
+            named_params! { ":t": item.ticket_id },
+            |r| r.get(0),
+        )
+        .optional()?;
+    if source_type.as_deref() != Some("github") {
+        fail(
+            conn,
+            item,
+            "not checked: only GitHub tickets are checked; it starts unchecked",
+        )?;
+        return Ok(true);
+    }
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    let fingerprint = match host.ticket_fingerprint(conn, &repo, item) {
+        Ok(f) => f,
+        Err(e) => {
+            fail(
+                conn,
+                item,
+                &format!("not checked: couldn't read the ticket: {e}; it starts unchecked"),
+            )?;
+            return Ok(true);
+        }
+    };
+    if let Some(stored) = get_verdict(conn, &item.ticket_id)? {
+        if stored.fingerprint == fingerprint {
+            apply_verdict(conn, item, &stored)?;
+            return Ok(true);
+        }
+    }
+    // A held run lets no check start either: it is an agent run like any other.
+    if run_held(conn, host.now())? {
+        return Ok(false);
+    }
+    let admitted = match admit_or_hold(
+        conn,
+        config,
+        host,
+        state,
+        HoldKind::Run,
+        item,
+        CHECK_WORKFLOW,
+        &repo,
+    ) {
+        Ok(d) => d,
+        Err(StartError::Held | StartError::NoSlot) => return Ok(false),
+        Err(StartError::Failed { message, .. }) => {
+            fail(
+                conn,
+                item,
+                &format!("not checked: {message}; it starts unchecked"),
+            )?;
+            return Ok(true);
+        }
+    };
+    // Marked before the launch, so a runner that dies mid-launch finds it again.
+    set_check(
+        conn,
+        &item.id,
+        CheckState::Checking,
+        None,
+        None,
+        Some(&fingerprint),
+    )?;
+    match host.launch_check(conn, config, item, &repo, &admitted) {
+        Ok(run_id) => {
+            set_check(
+                conn,
+                &item.id,
+                CheckState::Checking,
+                Some(&run_id),
+                None,
+                Some(&fingerprint),
+            )?;
+        }
+        Err(e) => {
+            let item = super::get_item(conn, &item.id)?;
+            fail(
+                conn,
+                &item,
+                &format!(
+                    "not checked: the {CHECK_WORKFLOW} run couldn't start: {e}; it starts \
+                     unchecked"
+                ),
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+/// Tell a person about every held ticket at once, when no check is due or in flight. Deduped on
+/// the held items and the fingerprint each was checked at: the same set isn't announced twice,
+/// and a ticket held again after a change is.
+pub(super) fn notify_held(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+) -> Result<()> {
+    let items = list_items(conn)?;
+    if checks_pending(&items) {
+        return Ok(());
+    }
+    let held: Vec<QueueItem> = items
+        .into_iter()
+        .filter(|i| super::park_kind(i) == Some(ParkKind::NotReady))
+        .collect();
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut keys: Vec<String> = held
+        .iter()
+        .map(|i| {
+            format!(
+                "{}:{}",
+                i.id,
+                i.check
+                    .as_ref()
+                    .and_then(|c| c.fingerprint.as_deref())
+                    .unwrap_or("")
+            )
+        })
+        .collect();
+    keys.sort();
+    let key = keys.join(",");
+    if state.not_ready_announced.as_deref() == Some(key.as_str()) {
+        return Ok(());
+    }
+    host.notify_not_ready(conn, config, &held, &key);
+    state.not_ready_announced = Some(key);
+    Ok(())
+}
+
+/// Start `item_id` anyway after its check held it (`queue approve`): its check becomes
+/// `overridden`, it goes back to `pending` and its dependents are released. False when it isn't
+/// held (any more).
+pub(super) fn override_hold(conn: &Connection, item_id: &str) -> Result<bool> {
+    let n = conn.execute(
+        &format!(
+            "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, \
+             check_state = 'overridden', check_note = NULL, updated_at = :now \
+             WHERE id = :id AND state = 'parked' AND check_state = 'held'"
+        ),
+        named_params! { ":now": Utc::now().to_rfc3339(), ":id": item_id },
+    )?;
+    if n > 0 {
+        parking::reconcile_parked(conn)?;
+    }
+    Ok(n > 0)
+}
+
+/// The held items' questions, for a notification: `(label, url, questions)` per item.
+pub fn held_questions(items: &[QueueItem]) -> Vec<(String, String, String)> {
+    items
+        .iter()
+        .map(|i| {
+            let questions = i
+                .check
+                .as_ref()
+                .and_then(|c| c.questions.clone())
+                .or_else(|| i.parked_reason.clone())
+                .unwrap_or_default();
+            (i.label(), i.ticket_url.clone(), questions)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comment(author: &str, body: &str) -> TicketComment {
+        TicketComment {
+            author: author.into(),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_the_checks_own_comment() {
+        let base = fingerprint("Title", "Body", &[comment("a", "question?")]);
+        let with_assessment = fingerprint(
+            "Title",
+            "Body",
+            &[
+                comment("a", "question?"),
+                comment(
+                    "conductor-ai-reviewer[bot]",
+                    "<!-- conductor:assessment -->\n## ❓ Open Questions\n\n- which?",
+                ),
+            ],
+        );
+        assert_eq!(base, with_assessment);
+        assert_eq!(base.len(), 64);
+    }
+
+    #[test]
+    fn the_fingerprint_changes_with_the_title_the_body_or_another_comment() {
+        let base = fingerprint("Title", "Body", &[comment("a", "question?")]);
+        assert_ne!(
+            base,
+            fingerprint("Title 2", "Body", &[comment("a", "question?")])
+        );
+        assert_ne!(
+            base,
+            fingerprint("Title", "Body 2", &[comment("a", "question?")])
+        );
+        assert_ne!(
+            base,
+            fingerprint(
+                "Title",
+                "Body",
+                &[comment("a", "question?"), comment("b", "answer")]
+            )
+        );
+        assert_ne!(base, fingerprint("Title", "Body", &[comment("b", "question?")]));
+        // Text moved from the title into the body is a change too.
+        assert_ne!(fingerprint("ab", "", &[]), fingerprint("a", "b", &[]));
+        assert_eq!(base, fingerprint("Title", "Body", &[comment("a", "question?")]));
+    }
+
+    #[test]
+    fn the_reason_is_the_first_question_shortened() {
+        assert_eq!(
+            not_ready_reason("\n## Questions\n- Which API?\n- Which version?"),
+            "not ready: Questions"
+        );
+        assert_eq!(not_ready_reason("  * Which API?"), "not ready: Which API?");
+        assert_eq!(not_ready_reason(""), "not ready: no questions given");
+        let long = "x".repeat(500);
+        let reason = not_ready_reason(&long);
+        assert!(reason.ends_with('…'));
+        assert_eq!(reason.chars().count(), "not ready: ".len() + REASON_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn check_states_round_trip() {
+        for state in CheckState::ALL {
+            assert_eq!(state.as_str().parse::<CheckState>(), Ok(state));
+        }
+        assert!("nope".parse::<CheckState>().is_err());
+        assert_eq!("not_ready".parse::<Verdict>(), Ok(Verdict::NotReady));
+    }
+}

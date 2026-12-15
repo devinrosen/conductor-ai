@@ -1015,6 +1015,73 @@ pub fn close_github_issue(owner: &str, repo: &str, issue_number: &str) -> Result
 }
 
 /// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
+/// One comment of an issue, as [`fetch_issue_text`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueComment {
+    /// The author's login; empty when GitHub doesn't say (a deleted account).
+    pub author: String,
+    pub body: String,
+}
+
+/// An issue's title, body and comments, oldest comment first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueText {
+    pub title: String,
+    pub body: String,
+    pub comments: Vec<IssueComment>,
+}
+
+/// Read issue `issue_number`'s title, body and comments with `gh issue view` (#3872).
+pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<IssueText> {
+    #[derive(Deserialize)]
+    struct Author {
+        #[serde(default)]
+        login: String,
+    }
+    #[derive(Deserialize)]
+    struct Comment {
+        author: Option<Author>,
+        #[serde(default)]
+        body: String,
+    }
+    #[derive(Deserialize)]
+    struct Issue {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        comments: Vec<Comment>,
+    }
+    let repo_slug = repo_slug(owner, repo);
+    let output = run_gh(&[
+        "issue",
+        "view",
+        issue_number,
+        "--repo",
+        &repo_slug,
+        "--json",
+        "title,body,comments",
+    ])?;
+    let issue: Issue = serde_json::from_slice(&output.stdout).map_err(|e| {
+        ConductorError::TicketSync(format!(
+            "unreadable `gh issue view {issue_number}` output: {e}"
+        ))
+    })?;
+    Ok(IssueText {
+        title: issue.title,
+        body: issue.body,
+        comments: issue
+            .comments
+            .into_iter()
+            .map(|c| IssueComment {
+                author: c.author.map(|a| a.login).unwrap_or_default(),
+                body: c.body,
+            })
+            .collect(),
+    })
+}
+
 pub fn close_issue_with_comment(
     owner: &str,
     repo: &str,

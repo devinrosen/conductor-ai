@@ -10,8 +10,11 @@ pass: retry it), *sign-off* (its PR needs a person's approval, in a repo whose `
 can't ask at its gate: see [Sign-off](#sign-off)), *waiting* (it only waits behind
 another item, or it failed and a person marked it as being fixed: see
 [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)) or *already-fixed* (its run found the ticket already fixed on the base: a person
-confirms and closes it, see [Already fixed](#already-fixed)). The database and the JSON store all
-four as the state `parked`, and the notification is `queue.item_parked` (#3848). An item closed as
+confirms and closes it, see [Already fixed](#already-fixed)) or *not-ready* (its check found the
+ticket not ready before it started: see
+[Checking tickets before they start](#checking-tickets-before-they-start)). The database and the
+JSON store all five as the state `parked`, and the notification is `queue.item_parked` (#3848), or
+`queue.items_not_ready` for the not-ready ones. An item closed as
 already fixed is `closed`: finished, with no PR merged.
 
 ## Commands
@@ -157,6 +160,9 @@ default and caps are those of `conductor_wait_run`; a `note` says when a cap app
 max_concurrent = 1   # items running at once; a run waiting at a human gate doesn't count,
                      # and waits for a free slot once the gate is answered
 poll_secs = 10       # seconds between polls
+
+[repos.my-repo]
+queue_check = false  # don't check this repo's tickets before they start (default: checked)
 ```
 
 ## What the runner does each poll
@@ -194,12 +200,17 @@ poll_secs = 10       # seconds between polls
    over, or fails it again when the item it waited for can't merge, and ends the being-fixed
    marks that ran out, with a notification each (see
    [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
-5. Gives free slots to the answered runs that wait for one, first answered first (see
-   [Gates and slots](#gates-and-slots)).
+5. Watches the ticket checks in flight, and re-reads the tickets held as not ready for a change
+   (see [Checking tickets before they start](#checking-tickets-before-they-start)).
+   Then gives free slots to the answered runs that wait for one, first answered first (see
+   [Gates and slots](#gates-and-slots)), unless a check is in flight.
 6. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
 7. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
-   unblocks its dependents.
-8. Starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
+   unblocks its dependents. Not while a check is in flight.
+8. Starts the next ticket check, when one is due and no item is `running` or `merging`. Once no
+   check is due or in flight and some tickets are held, announces them all in one
+   `queue.items_not_ready`.
+9. Unless a check is due or in flight, starts `ready` items in queue order while fewer than `max_concurrent` are `running`: the
    usage admission check (#3491), a worktree cut from the freshly fetched `origin/<base>`, then the item's
    workflow through `workflow launch-detached`. An item is skipped while another one with the
    same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A refusal leaves the item `ready` and holds
@@ -212,7 +223,7 @@ poll_secs = 10       # seconds between polls
    launch error) leaves it `ready` and fails it after 5 consecutive failures. Either way the
    runner moves on to the next ready item. The count is kept in memory and restarts with the
    runner.
-9. When the queue goes from something to run to nothing, fires `queue.empty`.
+10. When the queue goes from something to run to nothing, fires `queue.empty`.
 
 The item is marked `running` with its worktree before the run is launched. After a crash the
 new runner matches an item that has no recorded run to the run started in its worktree, so
@@ -266,6 +277,10 @@ old then.
 - **A run that died at a step** continues there, at most `[general] auto_resume_limit` times. After
   that its item is parked. Restarts while a run waits for a person don't count.
 - **A resume that doesn't start** is tried again after a minute, and parks the item after 5 tries.
+- **A ticket check** in flight is watched as before. One marked as checking whose run was never
+  recorded (the runner died while launching it) is due again, so at worst it runs twice. A
+  ticket's verdict is in the database, so a restart never checks a ticket again that didn't
+  change.
 - **Not taken over:** a run that failed, stopped or was cancelled, one that waits for a usage-limit
   reset (its waiter resumes it), one that `queue retry --from-step` is resuming, and any run that
   isn't a queue item's.
@@ -447,7 +462,12 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 |---|---|
 | `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
 | `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880) |
-| `dependency` | an item it waits on failed, needs a sign-off or is already fixed (`waiting on <repo>#<n>`) |
+| `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
+
+An item its check found not ready is parked from the `run` lane with `check.state` `held` and
+the reason `not ready: <its first question>`; it shows as *not-ready*. `queue retry` checks it
+again, and `queue approve` starts it anyway (see
+[Checking tickets before they start](#checking-tickets-before-they-start)).
 
 **Dependents.** Every queued item downstream of such an item (a `blocks` edge, transitively,
 across repos, through tickets that aren't queued too) shows as `waiting` (the lane `dependency`),
@@ -600,6 +620,71 @@ A person decides:
   for the items that wait on it, as `merged` does, so they go back to `pending` and become `ready`.
 - **`--start-over`** (or `queue retry` without options) starts the ticket over, for a person who
   disagrees with the plan.
+
+## Checking tickets before they start
+
+When tickets are added to the queue, the runner checks that each new one is ready before it starts
+any work on them (#3872). It runs `qualify-ticket-comment` on the ticket: the same assessment as
+`ticket-to-pr`'s `qualify=true`, which posts (or updates) one marked comment on the issue with the
+verdict.
+
+- **When.** Every item a `queue add` creates gets a check that is *due*. The runner starts no
+  `ready` item while any check is due or in flight, so a milestone's checks all come first and
+  its questions come together, before any work starts and not one by one in the middle of the
+  night. Items added before this existed aren't checked.
+- **One at a time,** and never next to another agent workflow of the queue: a check starts only
+  when no item is `running` or `merging`, and no merge launches and no answered run gets a slot
+  while one is in flight. A run started by hand outside the queue is seen only by the usage
+  check.
+- **Usage.** A check goes through the usage admission check like any ticket run, and a refusal
+  holds it, and ticket runs, until the window resets (see [Admission holds](#admission-holds)). A
+  check run that hits the usage limit isn't a failure: its waiter resumes it, or, when no resume
+  is coming, the check is due again after the reset.
+- **The verdict** is *ready*, or *not ready* with the assessment's questions (`has_open_questions`
+  or `should_close`, as `apply-qualification-label.sh` reads them). It is stored per ticket with
+  a fingerprint of the ticket's title, body and comments, leaving out the check's own comment
+  (the one with `<!-- conductor:assessment -->`), so posting the verdict doesn't count as a
+  change. Labels aren't used: they don't say which version of the ticket was checked. A ticket
+  whose fingerprint still matches its verdict isn't checked again: not after a runner restart,
+  and not when it is removed from the queue and added again.
+- **Not ready.** The item is held: parked as *not-ready*, with the reason
+  `not ready: <its first question>` and every question in `check.questions`. It needs a person
+  (`needs_person` true, `queue wait` returns `parked` with the cause `not_ready`). The items
+  that depend on it wait behind it; the others go on. `queue status` shows a few lines of the
+  questions under the item.
+- **All together.** Once no check is due or in flight, one `queue.items_not_ready` notification
+  lists every held ticket with its first question ([notification hooks](notification-hooks.md)).
+  Held tickets get no `queue.item_parked`. The same set isn't announced twice; a ticket held
+  again after it changed is.
+- **Answering.** Edit the ticket or comment on it. The runner re-reads each held ticket with
+  `gh` when a ticket sync saw it, and otherwise every 5 minutes (the sync doesn't fetch
+  comments). Once its fingerprint changed, the item goes back to `pending`, its check is due
+  again, and it starts once it passes. Its dependents are released meanwhile.
+- **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
+  goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
+- **Check it again** without a change: `conductor queue retry <ticket>` (`action`
+  `check_again` in MCP and `POST /api/queue/{item_id}/retry`). It forgets the verdict and checks
+  the ticket once more. `--from-step`, `--start-over`, `--close-as-fixed` and `--after` are
+  refused for a held ticket.
+- **A check that fails** (an error, not a verdict: the run failed, was cancelled, couldn't start
+  or gave no verdict; the ticket couldn't be read; a ticket outside GitHub) doesn't hold the
+  ticket. Its check shows as `failed` with a note that says why, and it starts unchecked. A repo
+  on a pipeline base without `qualify-ticket-comment` gets that note on every ticket.
+- **Skipped.** A ticket that already has an active worktree or a PR isn't checked: its check
+  shows as `skipped`.
+- **Turning it off.** `conductor queue add --no-check` (MCP `check: false`) adds tickets without
+  the check, and `[repos.<slug>] queue_check = false` in `~/.conductor/config.toml` turns it off
+  for a repo. Without a check the queue behaves as before.
+- **What it costs.** Measured on 545 agent steps of past `qualify-ticket-comment` runs: about
+  $0.18 and 66 seconds a step, and a check has two (fetching the ticket's context and assessing
+  it). So a check costs about **$0.36 and 2 minutes**, roughly 1 point of the 5-hour window, and
+  a ten-ticket milestone about 10 points before its first ticket starts.
+
+`queue status --json`, `conductor_queue_status` and `GET /api/queue` show each item's `check`
+(`null` when it isn't checked): `state` (`due`, `checking`, `passed`, `held`, `failed`,
+`skipped` or `overridden`), `note`, `run_id`, `fingerprint`, and the ticket's stored `verdict`,
+`questions` and `checked_at`. `queue status` shows a due or running check in WAITS ON, and a
+failed one's note. `queue add` says how many tickets will be checked.
 
 ## Usage limits
 

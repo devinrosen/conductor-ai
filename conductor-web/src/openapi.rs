@@ -322,7 +322,7 @@ mod tests {
             ["application/json"]["schema"];
         assert_eq!(body["$ref"], "#/components/schemas/QueueStatus");
         let schemas = &doc["components"]["schemas"];
-        let expected: [(&str, &[&str]); 10] = [
+        let expected: [(&str, &[&str]); 11] = [
             ("QueueStatus", &["runner", "items"]),
             (
                 "RunnerStatus",
@@ -339,7 +339,12 @@ mod tests {
                     "retry",
                     "waiting_after",
                     "being_fixed",
+                    "check",
                 ],
+            ),
+            (
+                "ItemCheck",
+                &["state", "note", "run_id", "verdict", "questions", "checked_at"],
             ),
             (
                 "QueueStatusAfter",

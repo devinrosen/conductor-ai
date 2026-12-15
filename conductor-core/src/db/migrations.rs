@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 101;
+pub const LATEST_SCHEMA_VERSION: u32 = 102;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1617,6 +1617,32 @@ pub fn run(conn: &Connection) -> Result<()> {
             }
         }
         bump_version(conn, 101)?;
+    }
+
+    // 102: ticket_checks holds the queue's ready check verdict per ticket, and
+    // queue_items.check_* each item's check (#3872). Each column is added only when it is
+    // missing, so a half-applied run finishes.
+    if version < 102 {
+        let sql = include_str!("migrations/102_queue_ticket_check.sql");
+        if table_exists(conn, "tickets")? {
+            let create = sql
+                .split(';')
+                .find(|s| s.contains("CREATE TABLE"))
+                .expect("102 creates ticket_checks");
+            conn.execute_batch(&format!("{create};"))?;
+        }
+        if table_exists(conn, "queue_items")? {
+            for statement in sql.lines().filter(|l| l.starts_with("ALTER TABLE")) {
+                let column = statement
+                    .split_whitespace()
+                    .nth(5)
+                    .expect("102 adds columns as `ALTER TABLE t ADD COLUMN c TYPE`");
+                if !column_exists(conn, "queue_items", column)? {
+                    conn.execute_batch(statement)?;
+                }
+            }
+        }
+        bump_version(conn, 102)?;
     }
 
     Ok(())
@@ -4377,6 +4403,56 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("101 must tolerate the existing columns");
+        assert_eq!(table_sql(&conn, "queue_items"), sql_before);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_102_adds_ticket_checks_and_the_check_columns_idempotently() {
+        const COLUMNS: [&str; 4] = [
+            "check_state",
+            "check_run_id",
+            "check_note",
+            "check_fingerprint",
+        ];
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        const { assert!(LATEST_SCHEMA_VERSION >= 102) };
+        assert!(table_exists(&conn, "ticket_checks").unwrap());
+        for column in COLUMNS {
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        // A run that stopped half way adds only what is missing.
+        conn.execute_batch(
+            "ALTER TABLE queue_items DROP COLUMN check_note;
+             DROP TABLE ticket_checks;
+             UPDATE _conductor_meta SET value = '101' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        run(&conn).expect("102 must add what is missing");
+        assert!(table_exists(&conn, "ticket_checks").unwrap());
+        for column in COLUMNS {
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        // A second run is a no-op.
+        let sql_before = table_sql(&conn, "queue_items");
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '101' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("102 must tolerate the existing table and columns");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
         assert_eq!(
             read_schema_version(&conn).unwrap(),

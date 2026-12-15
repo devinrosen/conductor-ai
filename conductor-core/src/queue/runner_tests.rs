@@ -185,6 +185,18 @@ struct FakeHost {
     base_syncs: RefCell<Vec<String>>,
     /// `sync_worktree_base` fails with this message.
     base_sync_fails: RefCell<Option<String>>,
+    /// Ticket fingerprints by source id; a ticket not here is `fp-<source id>` (#3872).
+    fingerprints: RefCell<HashMap<String, String>>,
+    /// `ticket_fingerprint` fails.
+    fingerprint_fails: Cell<bool>,
+    /// How many times `ticket_fingerprint` was asked.
+    fingerprint_calls: Cell<u32>,
+    /// Each check launch: the item's id and the run's id.
+    check_launches: RefCell<Vec<(String, String)>>,
+    /// `launch_check` fails.
+    check_launch_fails: Cell<bool>,
+    /// Each `queue.items_not_ready` announcement: the labels and the dedup key.
+    not_ready: RefCell<Vec<(Vec<String>, String)>>,
     lookup: HostLookup,
 }
 
@@ -215,6 +227,12 @@ impl FakeHost {
             already_fixed_notices: RefCell::default(),
             base_syncs: RefCell::default(),
             base_sync_fails: RefCell::default(),
+            fingerprints: RefCell::default(),
+            fingerprint_fails: Cell::new(false),
+            fingerprint_calls: Cell::new(0),
+            check_launches: RefCell::default(),
+            check_launch_fails: Cell::new(false),
+            not_ready: RefCell::default(),
             lookup: HostLookup::default(),
         }
     }
@@ -432,6 +450,67 @@ impl QueueHost for FakeHost {
 
     fn notify_queue_empty(&self, _: &Connection, _: &Config, summary: &QueueEmptySummary) {
         self.empties.borrow_mut().push(summary.clone());
+    }
+
+    fn ticket_fingerprint(&self, _: &Connection, _: &Repo, item: &QueueItem) -> Result<String> {
+        self.fingerprint_calls.set(self.fingerprint_calls.get() + 1);
+        if self.fingerprint_fails.get() {
+            return Err(ConductorError::TicketSync("gh unavailable".into()));
+        }
+        Ok(self
+            .fingerprints
+            .borrow()
+            .get(&item.ticket_source_id)
+            .cloned()
+            .unwrap_or_else(|| format!("fp-{}", item.ticket_source_id)))
+    }
+
+    fn launch_check(
+        &self,
+        conn: &Connection,
+        _: &Config,
+        item: &QueueItem,
+        repo: &Repo,
+        _: &AdmissionDecision,
+    ) -> Result<String> {
+        if self.check_launch_fails.get() {
+            return Err(ConductorError::Workflow(
+                "Workflow 'qualify-ticket-comment' not found".into(),
+            ));
+        }
+        let agent = crate::agent::AgentManager::new(conn)
+            .create_run(None, "workflow", None)
+            .unwrap();
+        let run = crate::workflow::create_workflow_run_with_targets(
+            conn,
+            CHECK_WORKFLOW,
+            None,
+            Some(&item.ticket_id),
+            Some(&repo.id),
+            &agent.id,
+            false,
+            "manual",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'running' WHERE id = ?1",
+            [&run.id],
+        )
+        .unwrap();
+        self.check_launches
+            .borrow_mut()
+            .push((item.id.clone(), run.id.clone()));
+        Ok(run.id)
+    }
+
+    fn notify_not_ready(&self, _: &Connection, _: &Config, held: &[QueueItem], dedup_key: &str) {
+        self.not_ready.borrow_mut().push((
+            held.iter().map(QueueItem::label).collect(),
+            dedup_key.to_string(),
+        ));
     }
 
     fn sync_worktree_base(
@@ -5054,4 +5133,457 @@ fn a_failed_outside_merge_lookup_keeps_the_item_parked() {
         error.contains("checking whether alpha#1's PR merged"),
         "{error}"
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Checking tickets before they start (#3872)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// Queue tickets `sources` of `alpha` with the check on, after the items already queued.
+    fn add_checked(&self, sources: &[&str]) -> AddReport {
+        let repo = find_repo(&self.conn, &self.config, "alpha").unwrap();
+        let syncer = TicketSyncer::new(&self.conn);
+        let tickets: Vec<_> = sources
+            .iter()
+            .map(|src| {
+                syncer
+                    .upsert_tickets(&repo.id, &[make_ticket(src, &format!("ticket {src}"))])
+                    .unwrap();
+                syncer.get_by_source_id(&repo.id, src).unwrap()
+            })
+            .collect();
+        add_items_checked(&self.conn, &repo, &tickets, "main", DEFAULT_WORKFLOW, true).unwrap()
+    }
+
+    fn check_launches(&self) -> usize {
+        self.host.check_launches.borrow().len()
+    }
+
+    /// The run of the newest check launch.
+    fn last_check_run(&self) -> String {
+        self.host.check_launches.borrow().last().unwrap().1.clone()
+    }
+
+    /// End check run `run_id` as completed, its assess step with `markers` and `context`.
+    fn finish_check(&self, run_id: &str, markers: &[&str], context: &str) {
+        self.conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, iteration, markers_out, context_out) \
+                 VALUES (?1, ?2, ?3, 'actor', 'completed', 1, '2026-01-01T00:00:00Z', 0, ?4, ?5)",
+                rusqlite::params![
+                    format!("{run_id}-assess"),
+                    run_id,
+                    check::ASSESS_STEP,
+                    serde_json::to_string(markers).unwrap(),
+                    context
+                ],
+            )
+            .unwrap();
+        self.set_run_status(run_id, "completed");
+    }
+
+    fn check_state(&self, n: usize) -> Option<CheckState> {
+        self.item(n).check_state()
+    }
+}
+
+#[test]
+fn checks_run_one_at_a_time_before_any_new_ticket_starts() {
+    let f = Fixture::new(0);
+    let report = f.add_checked(&["1", "2"]);
+    assert_eq!(report.checking, ["alpha#1", "alpha#2"]);
+
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(f.check_state(1), Some(CheckState::Checking));
+    assert_eq!(f.check_state(2), Some(CheckState::Due));
+    assert_eq!(f.launches(), 0);
+    assert_eq!(f.item(1).state, QueueState::Pending);
+    assert_eq!(
+        f.host.admitted_workflows.borrow().as_slice(),
+        [CHECK_WORKFLOW]
+    );
+
+    // The check is in flight: no second check, and nothing starts.
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(f.launches(), 0);
+
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.check_launches(), 2);
+    assert_eq!(f.launches(), 0, "ticket 2 is still being checked");
+
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_state(2), Some(CheckState::Passed));
+    assert_eq!(f.launches(), 1);
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert!(f.host.not_ready.borrow().is_empty());
+}
+
+#[test]
+fn a_check_waits_while_a_queue_run_is_in_flight() {
+    let f = Fixture::new(1);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    f.add_checked(&["2"]);
+    f.tick();
+    assert_eq!(f.check_launches(), 0);
+    assert_eq!(f.check_state(2), Some(CheckState::Due));
+}
+
+#[test]
+fn a_ticket_that_isnt_ready_is_held_and_the_others_go_on() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1", "2", "3"]);
+    let t1 = f.item(1).ticket_id;
+    let t2 = f.item(2).ticket_id;
+    crate::test_helpers::insert_blocks_edge(&f.conn, &t1, &t2);
+
+    f.tick();
+    f.finish_check(
+        &f.last_check_run(),
+        &["has_open_questions"],
+        "- Which endpoint should the export call?\n- Is CSV enough?",
+    );
+    f.tick();
+    let held = f.item(1);
+    assert_eq!(held.state, QueueState::Parked);
+    assert_eq!(held.shown_state(), "not-ready");
+    assert_eq!(
+        held.parked_reason.as_deref(),
+        Some("not ready: Which endpoint should the export call?")
+    );
+    assert_eq!(
+        needs_person_reason(&held, None),
+        Some(NeedsPerson::NotReady)
+    );
+    assert_eq!(f.item(2).shown_state(), "waiting");
+    assert!(
+        f.host.parked.borrow().is_empty(),
+        "a held ticket is announced with the others, not alone"
+    );
+    // The dependent is checked even while it waits.
+    assert_eq!(f.check_state(2), Some(CheckState::Checking));
+    assert!(f.host.not_ready.borrow().is_empty());
+
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.item(3).state, QueueState::Running);
+    assert_eq!(f.item(2).shown_state(), "waiting");
+    let announced = f.host.not_ready.borrow().clone();
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].0, ["alpha#1"]);
+
+    // Announced once.
+    f.tick();
+    assert_eq!(f.host.not_ready.borrow().len(), 1);
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    let json = status_json(&entries, &RunnerStatus::default());
+    let one = &json["items"][0];
+    assert_eq!(one["check"]["state"], "held");
+    assert_eq!(one["check"]["verdict"], "not_ready");
+    assert!(one["check"]["questions"]
+        .as_str()
+        .unwrap()
+        .contains("Is CSV enough?"));
+    assert_eq!(one["needs_person"], true);
+    assert_eq!(one["retry"]["options"][0]["action"], "check_again");
+}
+
+#[test]
+fn should_close_holds_the_ticket_too() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(
+        &f.last_check_run(),
+        &["should_close", "ticket_ready"],
+        "Already done.",
+    );
+    f.tick();
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+}
+
+#[test]
+fn a_held_ticket_that_changes_is_checked_again_and_starts_when_ready() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    f.tick();
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+    assert_eq!(f.host.not_ready.borrow().len(), 1);
+
+    // Unchanged: still held, and not re-read again before the next pass.
+    f.tick();
+    let calls = f.host.fingerprint_calls.get();
+    f.host.advance(30);
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), calls);
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+
+    // A comment answers it: the 5-minute pass sees the change.
+    f.host
+        .fingerprints
+        .borrow_mut()
+        .insert("1".into(), "fp-1-answered".into());
+    f.host.advance(301);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Pending);
+    assert_eq!(f.check_launches(), 2, "checked again in the same poll");
+
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready now.");
+    f.tick();
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+    assert_eq!(f.item(1).state, QueueState::Running);
+}
+
+#[test]
+fn a_sync_that_saw_the_held_ticket_rereads_it_before_the_five_minute_pass() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    f.tick();
+    f.tick();
+    let calls = f.host.fingerprint_calls.get();
+
+    f.host
+        .fingerprints
+        .borrow_mut()
+        .insert("1".into(), "fp-1-edited".into());
+    f.host.advance(20);
+    f.conn
+        .execute(
+            "UPDATE tickets SET synced_at = ?1 WHERE id = ?2",
+            rusqlite::params![f.host.now().to_rfc3339(), f.item(1).ticket_id],
+        )
+        .unwrap();
+    f.host.advance(10);
+    f.tick();
+    assert!(f.host.fingerprint_calls.get() > calls);
+    assert_eq!(f.check_launches(), 2);
+}
+
+#[test]
+fn approve_starts_a_held_ticket_anyway() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    f.tick();
+
+    let approved = approve_item(&f.conn, &f.config, "alpha#1").unwrap();
+    assert_eq!(approved.state, QueueState::Pending);
+    assert_eq!(approved.check_state(), Some(CheckState::Overridden));
+    // The next readiness pass makes it ready.
+    f.host.advance(61);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert_eq!(f.check_launches(), 1, "not checked again");
+}
+
+#[test]
+fn retry_checks_a_held_ticket_again_and_refuses_the_other_actions() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    f.tick();
+
+    let refused = retry_spec(&f.conn, "alpha#1", Some("plan")).unwrap_err();
+    assert!(refused.to_string().contains("queue approve"), "{refused}");
+    let outcome = retry_spec(&f.conn, "alpha#1", None).unwrap();
+    assert_eq!(outcome.action, RetryAction::CheckAgain);
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+    assert!(check::get_verdict(&f.conn, &f.item(1).ticket_id)
+        .unwrap()
+        .is_none());
+
+    f.tick();
+    assert_eq!(f.check_launches(), 2);
+}
+
+#[test]
+fn a_current_verdict_is_reused_after_a_readd_and_a_restart() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    // Stop it, remove it and add it again, then restart the runner.
+    f.conn
+        .execute(
+            "UPDATE queue_items SET state = 'pending' WHERE id = ?1",
+            [f.item(1).id],
+        )
+        .unwrap();
+    remove_items(&f.conn, &["alpha#1".to_string()]).unwrap();
+    f.add_checked(&["1"]);
+    *f.state.borrow_mut() = RunnerState::default();
+    f.tick();
+    assert_eq!(f.check_launches(), 1, "the verdict still matches");
+    assert_eq!(f.check_state(1), Some(CheckState::Passed));
+
+    // A held verdict is reused too, and holds the ticket without a run.
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    f.tick();
+    remove_items(&f.conn, &["alpha#1".to_string()]).unwrap();
+    f.add_checked(&["1"]);
+    *f.state.borrow_mut() = RunnerState::default();
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+}
+
+#[test]
+fn a_checking_item_whose_run_was_never_recorded_is_due_again() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.conn
+        .execute(
+            "UPDATE queue_items SET check_state = 'checking', check_fingerprint = 'fp-1'",
+            [],
+        )
+        .unwrap();
+    *f.state.borrow_mut() = RunnerState::default();
+    f.tick();
+    // Back to due, and checked again in the same poll.
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(f.check_state(1), Some(CheckState::Checking));
+}
+
+#[test]
+fn a_failed_check_doesnt_hold_the_ticket() {
+    // The check run fails.
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    let run = f.last_check_run();
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed', error = 'boom', \
+             ended_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+            [&run],
+        )
+        .unwrap();
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.check_state(), Some(CheckState::Failed));
+    let note = item.check.unwrap().note.unwrap();
+    assert!(note.starts_with("not checked:") && note.contains("boom"), "{note}");
+    assert_eq!(item.state, QueueState::Running);
+
+    // The run ends with no verdict.
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &[], "Hmm.");
+    f.tick();
+    assert_eq!(f.check_state(1), Some(CheckState::Failed));
+    assert_eq!(f.item(1).state, QueueState::Running);
+
+    // The check can't start.
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.host.check_launch_fails.set(true);
+    f.tick();
+    let item = f.item(1);
+    assert_eq!(item.check_state(), Some(CheckState::Failed));
+    assert!(item.check.unwrap().note.unwrap().contains("couldn't start"));
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+
+    // The ticket can't be read.
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.host.fingerprint_fails.set(true);
+    f.tick();
+    assert_eq!(f.check_state(1), Some(CheckState::Failed));
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    assert!(f.host.parked.borrow().is_empty());
+    assert!(f.host.not_ready.borrow().is_empty());
+}
+
+#[test]
+fn a_usage_refusal_holds_the_check_without_failing_it() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    let reset = f.host.now() + chrono::Duration::hours(1);
+    f.host
+        .refuse_workflows
+        .borrow_mut()
+        .insert(CHECK_WORKFLOW.into(), Some(reset));
+    f.tick();
+    assert_eq!(f.check_launches(), 0);
+    assert_eq!(f.check_state(1), Some(CheckState::Due));
+    assert!(read_row_hold(&f).is_some());
+    assert_eq!(f.launches(), 0);
+
+    // Held: not even asked again until the reset.
+    let asked = f.host.admit_calls.get();
+    f.tick();
+    assert_eq!(f.host.admit_calls.get(), asked);
+
+    f.host.refuse_workflows.borrow_mut().clear();
+    f.host.advance(3601);
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+}
+
+/// The ticket-run hold in the runner row.
+fn read_row_hold(f: &Fixture) -> Option<String> {
+    runner_status_with(&f.conn, f.host.now(), 60, &|_| true)
+        .unwrap()
+        .admission_hold_until
+}
+
+#[test]
+fn a_ticket_with_a_worktree_or_a_pr_isnt_checked() {
+    let f = Fixture::new(0);
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    let syncer = TicketSyncer::new(&f.conn);
+    syncer
+        .upsert_tickets(&repo.id, &[make_ticket("1", "ticket 1")])
+        .unwrap();
+    let ticket = syncer.get_by_source_id(&repo.id, "1").unwrap();
+    insert_test_worktree(&f.conn, "w-old", &repo.id, "feat-1-old", "/tmp/w-old");
+    f.conn
+        .execute(
+            "UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w-old'",
+            [&ticket.id],
+        )
+        .unwrap();
+    let report = f.add_checked(&["1", "2"]);
+    assert_eq!(report.checking, ["alpha#2"]);
+    assert_eq!(f.check_state(1), Some(CheckState::Skipped));
+
+    // An item that got a PR before its check ran is skipped then.
+    set_pr_number(&f.conn, &f.item(2).id, 7).unwrap();
+    f.tick();
+    assert_eq!(f.check_state(2), Some(CheckState::Skipped));
+    assert_eq!(f.check_launches(), 0);
+}
+
+#[test]
+fn with_the_check_off_the_queue_behaves_as_before() {
+    let f = Fixture::new(2);
+    assert!(f.item(1).check.is_none());
+    f.tick();
+    assert_eq!(f.check_launches(), 0);
+    assert_eq!(f.host.fingerprint_calls.get(), 0);
+    assert_eq!(f.item(1).state, QueueState::Running);
 }

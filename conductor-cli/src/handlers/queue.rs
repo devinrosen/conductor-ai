@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, GhMergeLookup, NeedsPerson, Placement, QueueState, RunnerStatus,
-    StatusEntry,
+    self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, Placement,
+    QueueState, RunnerStatus, StatusEntry,
 };
 
 use crate::color::{self, Painter};
@@ -24,8 +24,10 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             base,
             workflow,
             force,
+            no_check,
         } => {
             let repo = queue::find_repo(conn, config, &repo)?;
+            let check = !no_check && config.queue_check_enabled(&repo.slug);
             let source = match milestone.as_deref() {
                 Some(title) => AddSource::Milestone(title),
                 None => AddSource::Tickets(&tickets),
@@ -38,6 +40,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 workflow.as_deref(),
                 force,
                 &GhMergeLookup::new(),
+                check,
             )?;
             println!("{}", render_add_report(&report));
         }
@@ -272,6 +275,18 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
     for s in &report.lookup_failed {
         lines.push(format!("Warning: {}: {}", s.ticket, s.reason));
     }
+    match report.checking.len() {
+        0 => {}
+        1 => lines.push(
+            "The queue runner checks that the ticket is ready before it starts it (see `conductor \
+             queue status`)."
+                .to_string(),
+        ),
+        n => lines.push(format!(
+            "The queue runner checks that the {n} tickets are ready, one at a time, before it \
+             starts any of them (see `conductor queue status`)."
+        )),
+    }
     if lines.is_empty() {
         lines.push("Nothing to queue.".to_string());
     }
@@ -289,7 +304,9 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     // progress.
     let style = if let Some(reason) = e.needs_person_reason() {
         match reason {
-            NeedsPerson::Gate | NeedsPerson::AlreadyFixed => color::WAITING_FOR_PERSON,
+            NeedsPerson::Gate | NeedsPerson::AlreadyFixed | NeedsPerson::NotReady => {
+                color::WAITING_FOR_PERSON
+            }
             NeedsPerson::Failure | NeedsPerson::SignOff => color::ATTENTION,
         }
     } else if shown == QueueState::Ready.as_str() {
@@ -318,6 +335,9 @@ fn hidden_line(hidden: usize) -> String {
         n => format!("{n} finished items hidden (use --all to show them)"),
     }
 }
+
+/// How many lines of a held ticket's questions `queue status` shows under its row.
+const QUESTION_LINES: usize = 4;
 
 /// The status table. Without `all`, finished items are left out and counted in the last line.
 pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Painter) -> String {
@@ -388,6 +408,21 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             format!("waiting on {} to merge{gone}, then {}", a.label(), a.then())
         } else if let Some(b) = i.being_fixed_now() {
             format!("being fixed: {} (until {})", b.note, b.until_local())
+        } else if e.shown_state() == ParkKind::NotReady.as_str() {
+            let label = i.label();
+            format!(
+                "{}; answer on the ticket, or `conductor queue approve {label}` to start it anyway",
+                i.parked_reason.as_deref().unwrap_or("not ready")
+            )
+        } else if let Some(check) = i.check.as_ref().filter(|_| queue::check::awaits_check(i)) {
+            match (check.state, check.run_id.as_deref()) {
+                (CheckState::Checking, Some(run)) => format!(
+                    "checking that the ticket is ready (run {})",
+                    run.chars().take(8).collect::<String>()
+                ),
+                (CheckState::Checking, None) => "checking that the ticket is ready".to_string(),
+                _ => "its check that the ticket is ready".to_string(),
+            }
         } else if e.waiting_on.is_empty() {
             match (
                 i.state,
@@ -412,7 +447,13 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
                 (QueueState::Ready | QueueState::Running, _, Some(step)) => {
                     format!("resume from step {step}")
                 }
-                _ => "-".to_string(),
+                // A check that failed: the item goes on unchecked (#3872).
+                _ => match i.check.as_ref() {
+                    Some(c) if c.state == CheckState::Failed => {
+                        c.note.clone().unwrap_or_else(|| "not checked".to_string())
+                    }
+                    _ => "-".to_string(),
+                },
             }
         } else {
             e.waiting_on
@@ -449,6 +490,25 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             pr,
             waits
         ));
+        // A held ticket's questions, a few lines under its row.
+        if label == ParkKind::NotReady.as_str() {
+            if let Some(questions) = i.check.as_ref().and_then(|c| c.questions.as_deref()) {
+                let lines: Vec<&str> = questions
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                for line in lines.iter().take(QUESTION_LINES) {
+                    out.push_str(&format!("     {}\n", truncate_str(line, 110)));
+                }
+                if lines.len() > QUESTION_LINES {
+                    out.push_str(&format!(
+                        "     ... {} more lines (`conductor queue status --json` has them all)\n",
+                        lines.len() - QUESTION_LINES
+                    ));
+                }
+            }
+        }
     }
     let mut out = out.trim_end().to_string();
     if hidden > 0 {
@@ -609,6 +669,7 @@ mod tests {
                 already_fixed: None,
                 after: None,
                 being_fixed: None,
+                check: None,
             },
             waiting_on: vec![],
             waiting_gate: None,

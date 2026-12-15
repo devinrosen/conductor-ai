@@ -63,6 +63,12 @@
 //! being-fixed mark that ran out is cleared and the item announced again
 //! ([`super::after::expire_fixing_marks`]).
 //!
+//! Before it starts new tickets, the runner checks that each is ready ([`super::check`], #3872):
+//! one `qualify-ticket-comment` run at a time, only while no queue run or merge is in flight and
+//! through usage admission. No ready item starts, no merge launches and no answered run gets a
+//! slot while a check is due or in flight; a ticket that isn't ready is parked as not ready, and
+//! the held tickets are announced together once every check is done.
+//!
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
@@ -104,7 +110,7 @@ pub(crate) const SILENT_RUNNER_GRACE: Duration = Duration::from_secs(60);
 /// asks GitHub), unless a run just ended.
 pub const READINESS_EVERY: Duration = Duration::from_secs(60);
 /// How long starts are held after an admission refusal that names no reset time.
-const DEFAULT_HOLD_SECS: i64 = 15 * 60;
+pub(super) const DEFAULT_HOLD_SECS: i64 = 15 * 60;
 /// How long an item marked `running` may have no run before the runner decides its launch
 /// never happened: the launched process reports its run only after it started.
 pub(super) const UNRECORDED_RUN_GRACE_SECS: i64 = 60;
@@ -256,6 +262,33 @@ pub trait QueueHost {
     fn notify_queue_empty(&self, conn: &Connection, config: &Config, summary: &QueueEmptySummary);
     /// The PR number for `branch`, when GitHub can say.
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64>;
+    /// The fingerprint ([`super::check::fingerprint`]) of `item`'s ticket as its tracker has it
+    /// now: its title, body and comments, without the check's own comment (#3872).
+    fn ticket_fingerprint(
+        &self,
+        conn: &Connection,
+        repo: &Repo,
+        item: &QueueItem,
+    ) -> Result<String>;
+    /// Start [`super::check::CHECK_WORKFLOW`] on `item`'s ticket in its own process, from the
+    /// repo's checkout and with no worktree, and return the run's id (#3872).
+    fn launch_check(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        item: &QueueItem,
+        repo: &Repo,
+        admitted: &AdmissionDecision,
+    ) -> Result<String>;
+    /// Tell a person about every ticket the check holds as not ready, in one message
+    /// (`queue.items_not_ready`), deduped on `dedup_key`. Best effort.
+    fn notify_not_ready(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        held: &[QueueItem],
+        dedup_key: &str,
+    );
     /// Merge the freshly fetched base into `item`'s worktree, before a run retry that waited
     /// for another item to merge (#3877).
     fn sync_worktree_base(
@@ -508,7 +541,7 @@ fn set_hold(conn: &Connection, until: Option<&str>, message: Option<&str>) -> Re
 /// What a usage refusal holds (#3875). A refused ticket run holds only ticket runs; a refused
 /// merge holds merges and ticket runs, since a ticket run is bigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HoldKind {
+pub(super) enum HoldKind {
     /// A ticket run's start, or a `queue retry --from-step` resume.
     Run,
     /// A `verify-and-merge` launch.
@@ -556,6 +589,11 @@ pub struct RunnerState {
     reopening: HashMap<String, DateTime<Utc>>,
     /// A refused merge's hold (#3875). In memory: it ends when the runner restarts.
     merge_hold: Option<MergeHold>,
+    /// When each held (not ready) item's ticket was last re-read for a change, and its
+    /// `synced_at` then (#3872).
+    pub(super) held_refreshed: HashMap<String, (DateTime<Utc>, Option<String>)>,
+    /// The dedup key of the held tickets last announced, so a tick doesn't announce them again.
+    pub(super) not_ready_announced: Option<String>,
 }
 
 /// Consecutive transient start failures after which an item is parked: about 50 s at the
@@ -644,7 +682,7 @@ impl RunnerState {
     /// Hold `kind` until `until` after a refusal. A ticket refusal sets the row's run hold. A
     /// merge refusal holds merges in memory, and ticket runs in the row until the later of
     /// their current hold and `until`.
-    fn hold(
+    pub(super) fn hold(
         &mut self,
         conn: &Connection,
         kind: HoldKind,
@@ -703,8 +741,10 @@ pub struct TickReport {
 
 /// One pass: heartbeat, watch the running, gated and merging items, mark `merged` an item
 /// parked at merge whose PR a person merged outside the queue (#3880), retry the items whose
-/// `retry --after` wait is over and end being-fixed marks that ran out (#3877), give free slots
-/// to the answered runs that wait for one, resume the runs whose engine died, start the next merge, then start ready items while fewer
+/// `retry --after` wait is over and end being-fixed marks that ran out (#3877), watch the ticket
+/// checks and re-read the held tickets (#3872), give free slots to the answered runs that wait
+/// for one, resume the runs whose engine died, start the next merge, start the next ticket
+/// check, then (once no check is due or in flight) start ready items while fewer
 /// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
 /// its dependents, and an approved or merging one holds the ready items for the same repo and
 /// base. `pid` is this runner's claimed PID.
@@ -788,10 +828,29 @@ pub fn tick(
         note_error(&mut report, format!("ending being-fixed marks: {e}"));
     }
 
+    // Before the slots, merges and starts: a check that ended lets them go on (#3872), and a
+    // held ticket that changed goes back to its check.
+    if let Err(e) = super::check::watch_checks(conn, host, state, &mut report) {
+        note_error(&mut report, format!("watching the ticket checks: {e}"));
+    }
+    if let Err(e) = super::check::refresh_held(conn, config, host, pid, state, &mut report) {
+        note_error(
+            &mut report,
+            format!("re-reading the tickets held as not ready: {e}"),
+        );
+    }
+    if report.lost {
+        return Ok(report);
+    }
+    let checking = super::check::check_in_flight(&list_items(conn)?);
+
     // Before any start. An admission hold doesn't apply: the run was admitted when it started.
-    match grant_slots(conn, config) {
-        Ok(granted) => report.moved.extend(granted),
-        Err(e) => note_error(&mut report, format!("giving answered runs a slot: {e}")),
+    // Not next to a ticket check (#3872): the answered run waits until it ends.
+    if !checking {
+        match grant_slots(conn, config) {
+            Ok(granted) => report.moved.extend(granted),
+            Err(e) => note_error(&mut report, format!("giving answered runs a slot: {e}")),
+        }
     }
 
     // After the slots (an answered run needs one first), and before a merge can take the lane.
@@ -807,6 +866,19 @@ pub fn tick(
     start_merge(conn, config, host, pid, state, &mut report)?;
     if report.lost {
         return Ok(report);
+    }
+
+    // After the merges (a merge unblocks more than a check does) and before the starts, which
+    // wait for every check (#3872).
+    super::check::start_check(conn, config, host, pid, state, &mut report)?;
+    if report.lost {
+        return Ok(report);
+    }
+    if let Err(e) = super::check::notify_held(conn, config, host, state) {
+        note_error(
+            &mut report,
+            format!("announcing the tickets that aren't ready: {e}"),
+        );
     }
 
     start_ready(conn, config, host, pid, state, &mut report)?;
@@ -1469,7 +1541,7 @@ fn watch_merging(
 }
 
 /// True while a usage refusal holds ticket runs (the row's `admission_hold_until`).
-fn run_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
+pub(super) fn run_held(conn: &Connection, now: DateTime<Utc>) -> Result<bool> {
     Ok(read_row(conn)?
         .admission_hold_until
         .as_deref()
@@ -1603,6 +1675,10 @@ fn start_merge(
     let Some(item) = items.iter().find(|i| i.state == QueueState::Approved) else {
         return Ok(());
     };
+    // Never next to a ticket check (#3872).
+    if super::check::check_in_flight(&items) {
+        return Ok(());
+    }
     if Lanes::read(conn, &items, false)?
         .blocker(&item.id)
         .is_some()
@@ -1776,6 +1852,10 @@ fn start_ready(
             .iter()
             .any(|i| i.id == *id && matches!(i.state, QueueState::Ready | QueueState::Approved))
     });
+    // New tickets are all checked before any work starts (#3872).
+    if super::check::checks_pending(&items) {
+        return Ok(());
+    }
     let lanes = Lanes::read(conn, &items, false)?;
     let mut running_now = running(&items);
     for item in items.iter().filter(|i| i.state == QueueState::Ready) {
@@ -1823,7 +1903,7 @@ fn start_ready(
     Ok(())
 }
 
-enum StartError {
+pub(super) enum StartError {
     /// Admission refused: launches of its kind are held, the item stays `ready` (`approved`).
     Held,
     /// An answered run took the last slot, or waits for one, since the start began (#3801); for
@@ -1875,7 +1955,7 @@ pub(super) fn start_failure_is_transient(e: &ConductorError) -> bool {
 /// holds launches of that kind and bigger until the window resets (`Held`); success ends the
 /// holds it shows are over ([`RunnerState::release_hold`]).
 #[allow(clippy::too_many_arguments)]
-fn admit_or_hold(
+pub(super) fn admit_or_hold(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,

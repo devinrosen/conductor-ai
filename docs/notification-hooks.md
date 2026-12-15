@@ -50,6 +50,7 @@ flowchart TD
     subgraph QU["queue domain"]
         QIP["queue.item_parked"]
         QE["queue.empty"]
+        QNR["queue.items_not_ready"]
     end
 ```
 
@@ -571,6 +572,17 @@ The milestone queue has nothing left to run: every item merged, was closed as al
 | `RUNKON_NOTIFY_FIELD_PARKED_TICKETS` | yes | Comma-separated `<repo>#<n>` of the items `parked` counts; empty when none |
 | `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
 
+#### `queue.items_not_ready`
+
+The milestone queue checked its new tickets, and some aren't ready: each is held with its questions until it changes or a person starts it anyway (`conductor queue approve`); fires once per set of held tickets.
+
+| Variable | Always set | Description |
+|---|---|---|
+| `RUNKON_NOTIFY_FIELD_COUNT` | yes | How many queued tickets the check held as not ready |
+| `RUNKON_NOTIFY_FIELD_TICKETS` | yes | Comma-separated `<repo>#<n>` of the held tickets |
+| `RUNKON_NOTIFY_FIELD_TICKET_URLS` | yes | Space-separated URLs of the held tickets, in the order of `tickets` |
+| `RUNKON_NOTIFY_FIELD_TIMESTAMP` | yes | RFC 3339 time the event was built |
+
 <!-- END GENERATED: notify-events -->
 
 ### Queue events
@@ -578,6 +590,8 @@ The milestone queue has nothing left to run: every item merged, was closed as al
 `queue.item_parked` fires from the queue runner (`conductor queue run`) when an item fails or needs a sign-off: the ticket run failed, was cancelled or ended without an approved review (`failed_step` and `run_id` name where, `reason` carries the error), or it couldn't start (`run_id` and `failed_step` are empty, `reason` carries the error); the PR's review was posted as a COMMENT (`sign_off_needed` is `true`; `conductor queue approve <ticket>` resumes it); or `verify-and-merge` refused (`reason` carries its one-line refusal). A run that found the ticket already fixed on the base (#3891) fires it with `already_fixed` `true`, the title "Already fixed, confirm" and the reason `already fixed on <base> by <commit>: confirm and close the issue (evidence: <comment url>)`; nothing failed, and `conductor queue retry <ticket> --close-as-fixed` closes the issue. The items that wait on it because they depend on it are listed in `dependents` and get no event of their own. The body and `pr_number` name the PR when there is one. It is deduped on the item, the run and the time it stopped, so a restarted runner doesn't announce it twice. The title and body say "failed" (or "already fixed, confirm"); the event keeps its name, because hooks filter on it. It also fires again for an item that needs a person again without a new failure (#3877): one retried with `conductor queue retry --after <other>` whose `<other>` failed, needs a sign-off, was found already fixed or left the queue (the reason names it, such as `<repo>#<n>, which it waited on, failed: <its reason>`), and one marked as being fixed (`conductor queue fixing`) whose mark ran out, with the reason `marked as being fixed ("<note>") <N>h ago, and the mark ran out: <the failure>`. Clearing a mark with `--clear` fires nothing.
 
 `queue.empty` fires once from the queue runner when the queue goes from something to run to nothing (every item merged, closed as already fixed, failed, waiting or cancelled). The body counts the failed items, the sign-offs, the already-fixed items to confirm and the items waiting on another apart; `parked` and `parked_tickets` hold them together, and `closed` counts the items closed as already fixed. A runner started on an idle queue says nothing. An item marked as being fixed counts as left to run, so the event waits until its mark ends. See [queue.md](queue.md).
+
+`queue.items_not_ready` fires from the queue runner once it has checked every new ticket and some are held as not ready (#3872). One event lists all the held tickets: the body gives each one's first question, `tickets` and `ticket_urls` list them. Held tickets get no `queue.item_parked` of their own. It is deduped on the held items and the version of each ticket that was checked, so a restart says nothing new, and a ticket that changed and is held again is announced again. See [Checking tickets before they start](queue.md#checking-tickets-before-they-start).
 
 ### Worktree events
 

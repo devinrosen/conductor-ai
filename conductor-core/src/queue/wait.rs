@@ -111,6 +111,9 @@ impl Default for QueueWaitOptions {
 pub enum QueueWaitCause {
     Gate,
     Parked,
+    /// Its check found the ticket not ready (#3872): a person answers on the ticket, or starts it
+    /// anyway with `queue approve`.
+    NotReady,
     /// Parked behind an item it depends on.
     Dependency,
     /// Left to run, with no runner to run it.
@@ -201,6 +204,7 @@ fn evaluate(
                 NeedsPerson::Failure | NeedsPerson::SignOff | NeedsPerson::AlreadyFixed => {
                     QueueWaitCause::Parked
                 }
+                NeedsPerson::NotReady => QueueWaitCause::NotReady,
             }
         } else if item.state == QueueState::Parked {
             QueueWaitCause::Dependency
@@ -210,7 +214,9 @@ fn evaluate(
             continue;
         };
         let list = match cause {
-            QueueWaitCause::Gate | QueueWaitCause::Parked => &mut need_person,
+            QueueWaitCause::Gate | QueueWaitCause::Parked | QueueWaitCause::NotReady => {
+                &mut need_person
+            }
             QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
         };
         let retry = retry_plan_or_none(conn, &item);
@@ -378,6 +384,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "retry": w.retry,
                 "waiting_after": w.waiting_after,
                 "being_fixed": i.being_fixed_now(),
+                "check": i.check,
             })
         })
         .collect();
@@ -434,6 +441,20 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
             }
             (QueueWaitCause::LeftToRun, _) => {
                 out.push_str(&format!("left to run: {label} ({})\n", w.item.state));
+            }
+            (QueueWaitCause::NotReady, _) => {
+                out.push_str(&format!("not ready: {label}: {reason}\n"));
+                if let Some(questions) = w.item.check.as_ref().and_then(|c| c.questions.as_deref())
+                {
+                    for line in questions.lines().filter(|l| !l.trim().is_empty()).take(5) {
+                        out.push_str(&format!("  {}\n", line.trim()));
+                    }
+                }
+                out.push_str(&format!(
+                    "  next: answer on the ticket ({}), or conductor queue approve {label} to \
+                     start it anyway\n",
+                    w.item.ticket_url
+                ));
             }
             (QueueWaitCause::Parked | QueueWaitCause::Gate, _) => {
                 if park_kind(&w.item) == Some(ParkKind::SignOff) {

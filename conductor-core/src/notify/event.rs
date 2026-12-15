@@ -240,6 +240,15 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             waiting: &[],
             already_fixed: &[],
         }),
+        catalog::QUEUE_ITEMS_NOT_READY => {
+            super::queue::queue_not_ready_event(&super::queue::QueueNotReadyArgs {
+                tickets: &[super::queue::NotReadyTicket {
+                    label: "test-repo#42".to_string(),
+                    url: ticket_url.clone(),
+                    questions: "Which endpoint should the export call?".to_string(),
+                }],
+            })
+        }
         other => {
             return Err(ConductorError::InvalidInput(format!(
                 "unknown event name: '{other}'. Valid events: {}",

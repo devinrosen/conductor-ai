@@ -7,6 +7,10 @@
 //!
 //! An item that can't be retried is refused with a [`RetryRefusal`], and nothing is written.
 //!
+//! An item its check held as not ready (#3872) is retried by checking it again
+//! ([`RetryAction::CheckAgain`]): its stored verdict is forgotten and the runner runs the check
+//! once more. (`queue approve` starts it anyway instead.)
+//!
 //! A retry can also wait for another item to merge first ([`retry_item_after`], #3877): the
 //! checks and the wait are in [`super::after`]. A retry ends a being-fixed mark.
 
@@ -38,6 +42,8 @@ pub enum RetryAction {
     /// Close the ticket as already fixed (#3891): closes the GitHub issue with a link to the
     /// evidence and finishes the item (`closed`).
     CloseAsFixed,
+    /// Check a ticket held as not ready again (#3872), even if it didn't change.
+    CheckAgain,
 }
 
 impl RetryAction {
@@ -47,6 +53,7 @@ impl RetryAction {
             RetryAction::Resume => "resume",
             RetryAction::StartOver => "start_over",
             RetryAction::CloseAsFixed => "close_as_fixed",
+            RetryAction::CheckAgain => "check_again",
         }
     }
 }
@@ -60,6 +67,7 @@ impl std::str::FromStr for RetryAction {
             RetryAction::Resume,
             RetryAction::StartOver,
             RetryAction::CloseAsFixed,
+            RetryAction::CheckAgain,
         ]
         .into_iter()
         .find(|a| a.as_str() == s)
@@ -120,6 +128,8 @@ pub enum RetryRequest {
     Resume(Option<String>),
     /// Close an item whose run found its ticket already fixed (#3891).
     CloseAsFixed,
+    /// Check an item held as not ready again (#3872).
+    CheckAgain,
 }
 
 impl RetryRequest {
@@ -138,6 +148,7 @@ impl RetryRequest {
             (Some(RetryAction::MergeAgain), None) => Ok(RetryRequest::MergeAgain),
             (Some(RetryAction::StartOver), None) => Ok(RetryRequest::StartOver),
             (Some(RetryAction::CloseAsFixed), None) => Ok(RetryRequest::CloseAsFixed),
+            (Some(RetryAction::CheckAgain), None) => Ok(RetryRequest::CheckAgain),
             (Some(other), Some(_)) => Err(format!(
                 "from_step applies only to the action resume, not to {}",
                 other.as_str()
@@ -253,6 +264,9 @@ impl RetryOutcome {
                 "it starts a new run once its blockers are done".to_string()
             }
             (RetryAction::CloseAsFixed, _) => unreachable!("handled above"),
+            (RetryAction::CheckAgain, _) => {
+                "its ticket is checked again before it starts".to_string()
+            }
         };
         let label = self.item.label();
         let follow_up = self.follow_up(runner_running, " once it merges", Some("it"));
@@ -332,6 +346,18 @@ pub fn retry_plan(conn: &Connection, item: &QueueItem) -> Result<Option<RetryPla
         // A retry of an item being fixed ends the mark (#3877).
         Some(ParkKind::Failed | ParkKind::BeingFixed) => {}
         Some(ParkKind::AlreadyFixed) => return already_fixed_plan(conn, item).map(Some),
+        Some(ParkKind::NotReady) => {
+            return Ok(Some(RetryPlan {
+                options: vec![RetryOption {
+                    action: RetryAction::CheckAgain,
+                    from_step: None,
+                    description: "Checks the ticket again, even if it didn't change. Editing or \
+                                  commenting on the ticket checks it again too, and `conductor \
+                                  queue approve` starts it anyway."
+                        .to_string(),
+                }],
+            }))
+        }
         _ => return Ok(None),
     }
     if lane(item) == ParkedFrom::Merge {
@@ -574,7 +600,12 @@ pub fn retry_item_by_id(
 fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
     match park_kind(item) {
-        Some(ParkKind::Failed | ParkKind::AlreadyFixed | ParkKind::BeingFixed) => Ok(()),
+        Some(
+            ParkKind::Failed
+            | ParkKind::AlreadyFixed
+            | ParkKind::BeingFixed
+            | ParkKind::NotReady,
+        ) => Ok(()),
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,
             format!("{label} is waiting for a sign-off; run `conductor queue approve {label}`"),
@@ -634,10 +665,24 @@ fn choose_action(
     let label = item.label();
     let in_merge = lane(item) == ParkedFrom::Merge;
     let already_fixed = park_kind(item) == Some(ParkKind::AlreadyFixed);
+    if park_kind(item) == Some(ParkKind::NotReady) {
+        return match request {
+            RetryRequest::Default | RetryRequest::CheckAgain => Ok((RetryAction::CheckAgain, None)),
+            _ => Err(unavailable(format!(
+                "{label} wasn't started: its check found the ticket not ready. Retrying it only \
+                 checks it again (`conductor queue retry {label}`); edit or comment on the ticket \
+                 to answer its questions, or run `conductor queue approve {label}` to start it \
+                 anyway"
+            ))),
+        };
+    }
     match request {
         RetryRequest::CloseAsFixed if already_fixed => Ok((RetryAction::CloseAsFixed, None)),
         RetryRequest::CloseAsFixed => Err(unavailable(format!(
             "{label}'s run didn't find it already fixed, so there is nothing to close it as"
+        ))),
+        RetryRequest::CheckAgain => Err(unavailable(format!(
+            "{label} wasn't held by its check, so there is nothing to check again"
         ))),
         RetryRequest::Default if in_merge => Ok((RetryAction::MergeAgain, None)),
         RetryRequest::Default => Ok((RetryAction::StartOver, None)),
@@ -712,6 +757,9 @@ pub(super) fn action_assignments(action: RetryAction) -> &'static str {
         RetryAction::Resume => "state = 'ready', resume_from_step = :step, already_fixed = NULL",
         // `already_fixed` stays: it is the closed item's record of why.
         RetryAction::CloseAsFixed => "state = 'closed'",
+        RetryAction::CheckAgain => {
+            "state = 'pending', check_state = 'due', check_run_id = NULL, check_note = NULL"
+        }
     }
 }
 
@@ -729,6 +777,10 @@ fn retry_chosen(
         false
     };
     let unparked = unparked_labels(conn, item)?;
+    // Forgotten first: a verdict that still matched would only hold the ticket again.
+    if action == RetryAction::CheckAgain {
+        super::check::delete_verdict(conn, &item.ticket_id)?;
+    }
 
     let assignments = action_assignments(action);
     // The UPDATE rechecks the item, so of two retries, or a retry and the runner, only the first

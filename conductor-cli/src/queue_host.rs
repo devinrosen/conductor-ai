@@ -103,6 +103,69 @@ impl QueueHost for CliQueueHost {
             .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
     }
 
+    fn ticket_fingerprint(
+        &self,
+        _conn: &Connection,
+        repo: &Repo,
+        item: &QueueItem,
+    ) -> CoreResult<String> {
+        queue::check::github_fingerprint(repo, &item.ticket_source_id)
+    }
+
+    fn launch_check(
+        &self,
+        conn: &Connection,
+        _config: &Config,
+        item: &QueueItem,
+        repo: &Repo,
+        admitted: &AdmissionDecision,
+    ) -> CoreResult<String> {
+        // The check targets the ticket: it runs from the repo's checkout, with no worktree.
+        let spec = LaunchSpec::Run {
+            workflow_name: queue::CHECK_WORKFLOW.to_string(),
+            worktree_id: None,
+            working_dir: repo.local_path.clone(),
+            repo_path: repo.local_path.clone(),
+            ticket_id: Some(item.ticket_id.clone()),
+            repo_id: Some(repo.id.clone()),
+            inputs: HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]),
+            dry_run: false,
+            target_label: Some(repo.slug.clone()),
+            db_path: conductor_core::db::connection_db_path(conn),
+            usage_admission: Some(admitted.clone()),
+        };
+        crate::background::launch::launch(&spec)
+            .map(|launched| launched.run_id)
+            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
+    }
+
+    fn notify_not_ready(
+        &self,
+        conn: &Connection,
+        config: &Config,
+        held: &[QueueItem],
+        dedup_key: &str,
+    ) {
+        use conductor_core::notify::{fire_queue_items_not_ready, NotReadyTicket, QueueNotReadyArgs};
+
+        let tickets: Vec<NotReadyTicket> = queue::check::held_questions(held)
+            .into_iter()
+            .map(|(label, url, questions)| NotReadyTicket {
+                label,
+                url,
+                questions,
+            })
+            .collect();
+        fire_queue_items_not_ready(
+            conn,
+            &config.notifications,
+            config.notify_hooks(),
+            dedup_store(conn),
+            dedup_key,
+            &QueueNotReadyArgs { tickets: &tickets },
+        );
+    }
+
     fn pr_number(&self, repo: &Repo, branch: &str) -> Option<i64> {
         conductor_core::github::detect_pr_number(&repo.remote_url, branch)
     }
@@ -268,12 +331,27 @@ pub fn fixing(
     ))
 }
 
-/// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT
-/// (the checks live in [`queue::approve_item`]). The one path the CLI and
-/// `conductor_queue_approve` share. Returns the message to print.
+/// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT, or
+/// start an item its check held as not ready anyway (the checks live in
+/// [`queue::approve_item`]). The one path the CLI and `conductor_queue_approve` share. Returns
+/// the message to print.
 pub fn approve(conn: &Connection, config: &Config, spec: &str) -> anyhow::Result<String> {
     let approved = queue::approve_item(conn, config, spec)?;
     let runner = runner::runner_status(conn, config)?;
+    if approved.check_state() == Some(queue::CheckState::Overridden)
+        && approved.state != queue::QueueState::Approved
+    {
+        let next = if runner.running {
+            "The queue runner starts it once its blockers are done."
+        } else {
+            "The queue runner isn't running; start it with `conductor queue run`."
+        };
+        return Ok(format!(
+            "Starting {} anyway: its check found it not ready, and it won't be checked again. \
+             {next}",
+            approved.label()
+        ));
+    }
     let next = if runner.running {
         "The queue runner will verify and merge it at its next poll."
     } else {
