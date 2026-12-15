@@ -5587,7 +5587,11 @@ fn a_hold_rereads_a_stored_verdict_at_most_once_per_refresh_interval() {
     assert_eq!(f.host.fingerprint_calls.get(), reads + 1);
     assert_eq!(f.check_state(1), Some(CheckState::Due));
     assert_eq!(f.check_launches(), 1);
-    assert!(f.state.borrow().check_read_during_hold.contains_key(&f.item(1).id));
+    assert!(f
+        .state
+        .borrow()
+        .check_read_during_hold
+        .contains_key(&f.item(1).id));
 
     // Not read again within the interval, but again after it.
     f.host.advance(30);
