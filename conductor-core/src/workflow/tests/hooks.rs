@@ -413,3 +413,169 @@ fn a_hook_called_without_inputs_runs_on_its_defaults() {
         Some("/")
     );
 }
+
+/// hook-at-start (#3879): a hook called with `optional = true  on_fail = continue` whose
+/// workflow fails is recorded failed (`optional` only skips a missing workflow), and the run
+/// goes on and succeeds.
+#[test]
+fn a_failing_hook_with_on_fail_continue_is_recorded_failed_and_the_run_succeeds() {
+    let version = "7.1.11";
+    install_fixture_base(&base_cache_root(), version, &[]);
+    let e = env(version);
+    write_repo_file(
+        &e,
+        "workflows/hook-at-start.wf",
+        &hook("hook-at-start", "broken"),
+    );
+    write_repo_file(
+        &e,
+        "scripts/broken.sh",
+        "#!/bin/sh\necho 'tracker down' >&2\nexit 1\n",
+    );
+    let def = parent(
+        " call workflow hook-at-start {\n   optional = true\n   on_fail  = continue\n }\n \
+         script after { run = \"true\" }",
+    );
+
+    let result =
+        crate::workflow::execute_workflow_standalone(&params(&e, def)).expect("the run completes");
+    assert!(result.all_succeeded, "a failing hook must not fail the run");
+    let steps = steps_of(&e, "parent");
+    assert_eq!(
+        status_of(&steps, "workflow:hook-at-start"),
+        Some(WorkflowStepStatus::Failed),
+        "{steps:?}"
+    );
+    assert_eq!(
+        status_of(&steps, "after"),
+        Some(WorkflowStepStatus::Completed),
+        "{steps:?}"
+    );
+}
+
+/// A repo opts into a blocking hook-at-start by ending it with FLOW_STOP: the stop reaches the
+/// parent even under `on_fail = continue`, and nothing after the hook runs.
+#[test]
+fn a_hook_that_stops_stops_the_run_despite_on_fail_continue() {
+    let version = "7.1.12";
+    install_fixture_base(&base_cache_root(), version, &[]);
+    let e = env(version);
+    write_repo_file(
+        &e,
+        "workflows/hook-at-start.wf",
+        &hook("hook-at-start", "refuse"),
+    );
+    write_repo_file(
+        &e,
+        "scripts/refuse.sh",
+        "#!/bin/sh\necho 'FLOW_STOP: not ready' >&2\nexit 1\n",
+    );
+    let def = parent(
+        " call workflow hook-at-start {\n   optional = true\n   on_fail  = continue\n }\n \
+         script after { run = \"true\" }",
+    );
+
+    // A stopped run may come back as Ok with all_succeeded = false or as an error; the
+    // assertions read the stored rows either way.
+    if let Ok(result) = crate::workflow::execute_workflow_standalone(&params(&e, def)) {
+        assert!(!result.all_succeeded, "a stopped hook must stop the run");
+    }
+    let conn = crate::db::open_database(&e.db_path).unwrap();
+    let id: String = conn
+        .query_row(
+            "SELECT id FROM workflow_runs WHERE workflow_name = 'parent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let run = crate::workflow::get_workflow_run(&conn, &id)
+        .unwrap()
+        .expect("run row");
+    assert_eq!(run.status, WorkflowRunStatus::Stopped);
+    let steps = steps_of(&e, "parent");
+    assert_eq!(
+        status_of(&steps, "workflow:hook-at-start"),
+        Some(WorkflowStepStatus::Stopped),
+        "{steps:?}"
+    );
+    assert_ne!(
+        status_of(&steps, "after"),
+        Some(WorkflowStepStatus::Completed),
+        "{steps:?}"
+    );
+}
+
+/// The parsed base workflow `.conductor/workflows/<name>.wf`.
+fn base_workflow(name: &str) -> runkon_flow::dsl::WorkflowDef {
+    let path = format!(
+        "{}/../.conductor/workflows/{name}.wf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let src = std::fs::read_to_string(&path).unwrap();
+    runkon_flow::dsl::parse_workflow_str(&src, &path).unwrap()
+}
+
+/// The `call workflow hook-at-start` node among `nodes`, if any.
+fn hook_at_start_in(
+    nodes: &[runkon_flow::dsl::WorkflowNode],
+) -> Option<&runkon_flow::dsl::CallWorkflowNode> {
+    nodes.iter().find_map(|n| match n {
+        runkon_flow::dsl::WorkflowNode::CallWorkflow(c) if c.workflow == "hook-at-start" => Some(c),
+        _ => None,
+    })
+}
+
+fn assert_optional_continue(call: &runkon_flow::dsl::CallWorkflowNode) {
+    assert!(call.optional, "hook-at-start must be optional");
+    assert!(
+        matches!(call.on_fail, Some(runkon_flow::dsl::OnFail::Continue)),
+        "hook-at-start must be on_fail = continue: {:?}",
+        call.on_fail
+    );
+}
+
+/// ticket-to-pr calls hook-at-start at the top level before `plan`; iterate-pr calls it under
+/// `unless skip_start_hook` before the review loop (#3879).
+#[test]
+fn the_base_workflows_call_hook_at_start_before_the_work() {
+    use runkon_flow::dsl::{Condition, WorkflowNode};
+
+    let t2p = base_workflow("ticket-to-pr");
+    let hook_at = t2p
+        .body
+        .iter()
+        .position(|n| matches!(n, WorkflowNode::CallWorkflow(c) if c.workflow == "hook-at-start"))
+        .expect("ticket-to-pr calls hook-at-start at the top level");
+    let plan_at = t2p
+        .body
+        .iter()
+        .position(|n| matches!(n, WorkflowNode::Call(c) if c.agent.label() == "plan"))
+        .expect("ticket-to-pr calls plan at the top level");
+    assert!(hook_at < plan_at, "hook-at-start must come before plan");
+    assert_optional_continue(hook_at_start_in(&t2p.body).unwrap());
+
+    let ipr = base_workflow("iterate-pr");
+    let (unless_at, call) = ipr
+        .body
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| match n {
+            WorkflowNode::Unless(u)
+                if matches!(&u.condition, Condition::BoolInput { input } if input == "skip_start_hook") =>
+            {
+                hook_at_start_in(&u.body).map(|c| (i, c))
+            }
+            _ => None,
+        })
+        .expect("iterate-pr calls hook-at-start under `unless skip_start_hook`");
+    let loop_at = ipr
+        .body
+        .iter()
+        .position(|n| matches!(n, WorkflowNode::DoWhile(_)))
+        .expect("iterate-pr has its review loop");
+    assert!(
+        unless_at < loop_at,
+        "hook-at-start must come before the loop"
+    );
+    assert_optional_continue(call);
+}

@@ -1,7 +1,7 @@
 ---
 name: ticket-to-pr
 description: Full development cycle — plan from ticket, implement, push PR, run review swarm, iterate until clean
-version: "1.1.0"
+version: "1.2.0"
 target_types:
   - worktree
 hints:
@@ -38,6 +38,14 @@ workflow ticket-to-pr {
         ticket_id = "{{ticket_id}}"
       }
     }
+  }
+
+  // Extension point (#3879): a repo's hook-at-start workflow runs once, before the plan (move
+  // the ticket to In Progress). Skipped when absent; a failing hook is recorded failed and the run goes
+  // on. A hook that must block ends with a FLOW_STOP: <reason> script, which stops the run.
+  call workflow hook-at-start {
+    optional = true
+    on_fail  = continue
   }
 
   call plan {
@@ -110,7 +118,9 @@ workflow ticket-to-pr {
 
       call workflow iterate-pr {
         inputs {
-          plan_decisions = "{{plan_decisions}}"
+          plan_decisions  = "{{plan_decisions}}"
+          // hook-at-start already ran before the plan.
+          skip_start_hook = "true"
         }
       }
 
@@ -132,7 +142,8 @@ workflow ticket-to-pr {
         if rebase-worktree.pulled_new_commits {
           call workflow iterate-pr {
             inputs {
-              plan_decisions = "{{plan_decisions}}"
+              plan_decisions  = "{{plan_decisions}}"
+              skip_start_hook = "true"
             }
           }
         }

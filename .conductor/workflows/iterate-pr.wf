@@ -16,6 +16,53 @@ workflow iterate-pr {
     // Review rounds before the loop stops at the human_approval gate while blocking findings
     // remain, counting the first review (#3721). See review-stop below.
     max_review_rounds default = "3"
+    // "true" skips hook-at-start (#3879). ticket-to-pr, which ran it before its plan, and
+    // verify-and-merge, whose call is a merge and not a restart, set it. A hand run (a ticket
+    // back from QA) leaves it "false" and runs the hook.
+    skip_start_hook boolean
+  }
+
+  // Extension point (#3879): a repo's hook-at-start workflow runs once, before the review loop,
+  // on a hand-run iterate-pr (move the ticket back to In Progress). Skipped when no layer has
+  // one or when skip_start_hook is set. on_fail = continue: a failing hook is recorded failed
+  // and the run goes on; a hook that must block ends with a script that writes
+  // FLOW_STOP: <reason>. A completed hook isn't re-run on resume. The context step is named
+  // hook-context-start so it doesn't shift resume's occurrence matching of the hook-context
+  // steps below (pipeline/README.md, Hooks).
+  unless skip_start_hook {
+    script hook-context-start {
+      run = ".conductor/scripts/hook-context.sh"
+      env = {
+        PRIOR_CONTEXTS = "{{prior_contexts}}"
+        PR_NUMBER      = "{{pr_number}}"
+        PR_URL         = "{{pr_url}}"
+      }
+    }
+    call workflow hook-at-start {
+      optional = true
+      on_fail  = continue
+      inputs {
+        pr_number          = "{{hook_pr_number}}"
+        pr_url             = "{{hook_pr_url}}"
+        head_sha           = "{{hook_head_sha}}"
+        verify_result      = "{{hook_verify_result}}"
+        verify_failures    = "{{hook_verify_failures}}"
+        verify_runs        = "{{hook_verify_runs}}"
+        review_verdict     = "{{hook_review_verdict}}"
+        review_rounds      = "{{hook_review_rounds}}"
+        review_blocking    = "{{hook_review_blocking}}"
+        review_summary     = "{{hook_review_summary}}"
+        pr_created         = "{{hook_pr_created}}"
+        ticket_id          = "{{#if ticket_id}}{{ticket_id}}{{/if}}"
+        ticket_source_type = "{{#if ticket_source_type}}{{ticket_source_type}}{{/if}}"
+        ticket_source_id   = "{{#if ticket_source_id}}{{ticket_source_id}}{{/if}}"
+        base_branch        = "{{#if feature_base_branch}}{{feature_base_branch}}{{/if}}"
+        caller             = "iterate-pr"
+        force_review       = "{{force_review}}"
+        plan_decisions     = "{{plan_decisions}}"
+        max_review_rounds  = "{{max_review_rounds}}"
+      }
+    }
   }
 
   do {

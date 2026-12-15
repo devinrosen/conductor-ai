@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.9.0
+// Generated from template: verify-and-merge v1.10.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -32,7 +32,12 @@ workflow verify-and-merge {
   // DEFER_BASE a base that moved again is left to sync-base: other PRs can merge while one of
   // iterate-pr's gates waits for a person (#3855).
   if check-pr-ready.base_merged {
-    call workflow iterate-pr
+    // A merge, not a restart: don't run the repo's hook-at-start (#3879).
+    call workflow iterate-pr {
+      inputs {
+        skip_start_hook = "true"
+      }
+    }
 
     script wait-for-pr-checks {
       run     = ".conductor/scripts/wait-for-pr-checks.sh"
