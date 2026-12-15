@@ -1421,8 +1421,10 @@ fn clear_removes_only_items_not_in_flight_or_finished() {
         10,
         "a preview removes nothing"
     );
+    assert!(preview.dry_run);
 
     let report = clear_items(&f.conn, None).unwrap();
+    assert_eq!(serde_json::to_value(&report).unwrap()["dry_run"], false);
     assert_eq!(
         labels(&report.removed),
         ["pending", "ready", "parked", "failed"]
@@ -1455,9 +1457,10 @@ fn clear_with_a_repo_leaves_other_repos_items() {
     let (a, b) = (f.ticket("alpha", "1"), f.ticket("beta", "2"));
     f.queue("alpha", &[&a], "main");
     f.queue("beta", &[&b], "main");
-    let alpha = f.repo("alpha");
+    let config = Config::default();
 
-    let report = clear_items(&f.conn, Some(&alpha.id)).unwrap();
+    assert!(clear(&f.conn, &config, Some("nope"), false).is_err());
+    let report = clear(&f.conn, &config, Some("alpha"), false).unwrap();
     assert_eq!(
         report
             .removed

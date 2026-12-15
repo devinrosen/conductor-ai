@@ -89,21 +89,11 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             }
         }
         QueueCommands::Clear { repo, yes, json } => {
-            let repo_id = match repo.as_deref() {
-                Some(slug) => Some(queue::find_repo(conn, config, slug)?.id),
-                None => None,
-            };
-            let report = if yes {
-                queue::clear_items(conn, repo_id.as_deref())?
-            } else {
-                queue::clear_preview(conn, repo_id.as_deref())?
-            };
+            let report = queue::clear(conn, config, repo.as_deref(), !yes)?;
             if json {
-                let mut value = serde_json::to_value(&report)?;
-                value["dry_run"] = serde_json::Value::Bool(!yes);
-                println!("{}", serde_json::to_string_pretty(&value)?);
+                println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("{}", render_clear_report(&report, !yes, repo.as_deref()));
+                println!("{}", render_clear_report(&report, repo.as_deref()));
             }
         }
         QueueCommands::Move {
@@ -143,10 +133,10 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
 
 /// The text `queue clear` prints: a line per removed (or, in a dry run, removable) item and per
 /// item kept because it is in flight, then what is left.
-fn render_clear_report(report: &queue::ClearReport, dry_run: bool, repo: Option<&str>) -> String {
+fn render_clear_report(report: &queue::ClearReport, repo: Option<&str>) -> String {
     let mut lines = Vec::new();
     for item in &report.removed {
-        lines.push(if dry_run {
+        lines.push(if report.dry_run {
             format!("Would remove {} ({})", item.label(), item.shown_state())
         } else {
             format!("Removed {} from the queue", item.label())
@@ -159,7 +149,7 @@ fn render_clear_report(report: &queue::ClearReport, dry_run: bool, repo: Option<
             item.state
         ));
     }
-    if dry_run {
+    if report.dry_run {
         lines.push(if report.removed.is_empty() {
             "Nothing to remove.".to_string()
         } else {
@@ -429,7 +419,86 @@ mod tests {
         ParkedFrom, QueueItem, RetryAction, RetryOption, RetryPlan, SignOff, WaitingForMerge,
         WaitingForSlot,
     };
+    use conductor_core::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
+    use conductor_core::tickets::TicketSyncer;
     use conductor_core::workflow::WaitGateSummary;
+
+    #[test]
+    fn clear_removes_only_with_yes() {
+        let conn = create_test_conn();
+        let config = Config::default();
+        insert_test_repo(&conn, "r1", "alpha", "/tmp/cli-queue-alpha");
+        TicketSyncer::new(&conn)
+            .upsert_tickets("r1", &[make_ticket("1", "one")])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, workflow, position, \
+             state, created_at, updated_at) \
+             SELECT 'q1', repo_id, id, 'main', 'ticket-to-pr', 0, 'pending', '', '' FROM tickets",
+            [],
+        )
+        .unwrap();
+        let clear = |yes, json| {
+            let command = QueueCommands::Clear {
+                repo: Some("alpha".into()),
+                yes,
+                json,
+            };
+            handle_queue(command, &conn, &config).unwrap();
+            queue::list_items(&conn).unwrap().len()
+        };
+
+        assert_eq!(clear(false, false), 1);
+        assert_eq!(clear(false, true), 1);
+        assert_eq!(clear(true, false), 0);
+    }
+
+    fn report(
+        dry_run: bool,
+        removed: Vec<QueueItem>,
+        in_flight: Vec<QueueItem>,
+    ) -> queue::ClearReport {
+        queue::ClearReport {
+            dry_run,
+            removed,
+            in_flight,
+        }
+    }
+
+    #[test]
+    fn clear_report_text_for_a_dry_run() {
+        let pending = entry(QueueState::Pending, None).item;
+        let running = entry(QueueState::Running, None).item;
+        assert_eq!(
+            render_clear_report(&report(true, vec![pending], vec![running]), None),
+            "Would remove alpha#7 (pending)\n\
+             Kept alpha#7: running; cancel its run before removing it\n\
+             Nothing removed; pass --yes to remove them."
+        );
+        assert_eq!(
+            render_clear_report(&report(true, vec![], vec![]), None),
+            "Nothing to remove."
+        );
+    }
+
+    #[test]
+    fn clear_report_text_for_a_clear() {
+        let pending = entry(QueueState::Pending, None).item;
+        let running = entry(QueueState::Running, None).item;
+        assert_eq!(
+            render_clear_report(&report(false, vec![pending.clone()], vec![running]), None),
+            "Removed alpha#7 from the queue\n\
+             Kept alpha#7: running; cancel its run before removing it"
+        );
+        assert_eq!(
+            render_clear_report(&report(false, vec![pending], vec![]), None),
+            "Removed alpha#7 from the queue\nThe queue is empty"
+        );
+        assert_eq!(
+            render_clear_report(&report(false, vec![], vec![]), Some("alpha")),
+            "Nothing of alpha's is left in the queue"
+        );
+    }
 
     #[test]
     fn runner_lines_show_pid_heartbeat_hold_and_error() {

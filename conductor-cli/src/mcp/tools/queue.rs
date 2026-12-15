@@ -165,32 +165,19 @@ pub(super) fn tool_queue_remove(
 }
 
 /// Remove every pending, ready, parked or failed item (optionally one repo's), or with
-/// `dry_run` only list them. Returns the `ClearReport` JSON with `dry_run`. Same as
+/// `dry_run` only list them. Returns the `ClearReport` JSON. Same as
 /// `conductor queue clear --yes`.
 pub(super) fn tool_queue_clear(
     conductor: &Conductor,
     args: &serde_json::Map<String, Value>,
 ) -> CallToolResult {
-    let repo_id = match get_arg(args, "repo").filter(|r| !r.trim().is_empty()) {
-        Some(slug) => match queue::find_repo(&conductor.conn, &conductor.config, slug) {
-            Ok(r) => Some(r.id),
-            Err(e) => return tool_err(e),
-        },
-        None => None,
-    };
+    let repo = get_arg(args, "repo").filter(|r| !r.trim().is_empty());
     let dry_run = get_bool_arg(args, "dry_run");
-    let report = if dry_run {
-        queue::clear_preview(&conductor.conn, repo_id.as_deref())
-    } else {
-        queue::clear_items(&conductor.conn, repo_id.as_deref())
-    };
-    let mut json = match report.map(|r| serde_json::to_value(&r)) {
-        Ok(Ok(json)) => json,
-        Ok(Err(e)) => return tool_err(e),
+    let report = match queue::clear(&conductor.conn, &conductor.config, repo, dry_run) {
+        Ok(report) => report,
         Err(e) => return tool_err(e),
     };
-    json["dry_run"] = dry_run.into();
-    match serde_json::to_string_pretty(&json) {
+    match serde_json::to_string_pretty(&report) {
         Ok(json) => tool_ok(json),
         Err(e) => tool_err(e),
     }
