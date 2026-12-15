@@ -14,14 +14,17 @@ notification is `queue.item_parked` (#3848).
 ## Commands
 
 - `conductor queue run` starts the runner: one detached process per machine. If one is already
-  running it says so and cancels a pending stop. `--foreground` runs the loop in the current
+  running it says so, cancels a pending stop and clears a usage hold (see
+  [Admission holds](#admission-holds)), so the next launch is checked again; a new runner clears
+  the hold when it starts. `--foreground` runs the loop in the current
   process (what the detached process execs; handy for debugging). Output goes to
   `~/.conductor/logs/queue-runner.log`.
 - `conductor queue stop` asks the runner to stop starting items and exit at its next poll.
   Runs already started live in their own processes and keep going. `queue run` starts a new
   runner, which picks them up again.
-- `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, an admission
-  hold, the last error) above the items. `--json` and `conductor_queue_status` carry the same in
+- `conductor queue status` shows the runner (PID, heartbeat age, a pending stop, a ticket-run
+  admission hold, the last error) above the items. A refused merge's hold isn't shown: it lives
+  in the runner's memory (see [Admission holds](#admission-holds)). `--json` and `conductor_queue_status` carry the same in
   a `runner` object. For a `gated` or `merging` item whose run waits for a person, WAITS ON names
   the gate and the command that approves it, and the JSON has a `waiting_gate` object (`run_id`,
   `step_id`, `step_name`, `gate_type`, `prompt`, `waiting_since`; `null` otherwise). `run_id` is
@@ -156,8 +159,9 @@ poll_secs = 10       # seconds between polls
    usage admission check (#3491), a worktree cut from the freshly fetched `origin/<base>`, then the item's
    workflow through `workflow launch-detached`. An item is skipped while another one with the
    same repo and base is `approved`, or `merging` and not waiting at a gate (see [Merging](#merging)). A refusal leaves the item `ready` and holds
-   starts until the window resets (15 minutes when the refusal names no reset time); the hold
-   shows in `queue status`. An item readied by `queue retry --from-step` resumes its run
+   ticket runs (starts and resumes), not merges, until the window resets (15 minutes when the
+   refusal names no reset time); the hold shows in `queue status`. See
+   [Admission holds](#admission-holds). An item readied by `queue retry --from-step` resumes its run
    instead (see below), through the same checks. A start that fails before its run exists
    fails the item when the failure is permanent (a missing workflow or checkout, an invalid
    input, a deleted repo). A transient one (database busy, a `git`, `gh` or I/O error, a
@@ -244,8 +248,27 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   holding. A `queue retry --from-step` resume
   waits like any start. Items already running are left alone.
 - **Admission.** The merge launch goes through the same usage admission check as a start (the
-  workflow runs agents). A refusal holds launches until the window resets, and the item stays
-  `approved`.
+  workflow runs agents), with the same limits. It is checked even while a refused ticket run
+  holds starts: a merge is much smaller and often still fits (#3875). A refused merge holds
+  merges and ticket runs until the window resets, and the item stays `approved`.
+
+### Admission holds
+
+A usage refusal holds only launches at least as big as the refused one, until the window resets.
+A held kind isn't checked again before then.
+
+| Event | Ticket runs (starts, resumes) | Merges |
+|---|---|---|
+| A ticket start or resume is refused | held until the reset | still checked |
+| A merge is refused | held until the later of their hold and the reset | held until the reset |
+| A ticket start or resume is admitted | hold ends | hold ends |
+| A merge is admitted | hold stays until its reset | hold ends |
+| `conductor queue run` (live runner or a new one) | hold ends | hold ends |
+
+The ticket-run hold is the runner's `admission_hold_until` and `admission_message` in
+`queue status`, its JSON and `GET /api/queue`. The merge hold lives only in the runner's memory:
+status doesn't show it, and it ends when the runner restarts. Clearing a hold forces nothing; the
+next launch goes through the check as usual.
 - **Launch.** The item is marked `merging` before `verify-and-merge` starts in the item's
   worktree; its run is recorded as `merge_run_id` (the ticket run stays in `workflow_run_id`).
   An item with no recorded merge run is matched to the run started in its worktree, or goes

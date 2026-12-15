@@ -73,7 +73,8 @@ pub(super) fn tool_queue_wait(
     }
 }
 
-/// Start the detached queue runner, or report the live one (and cancel its pending stop).
+/// Start the detached queue runner, or report the live one (and cancel its pending stop and
+/// clear a usage hold).
 pub(super) fn tool_queue_run(conductor: &Conductor) -> CallToolResult {
     use crate::queue_host::start_runner;
 
