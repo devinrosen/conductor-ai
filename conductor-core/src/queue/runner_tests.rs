@@ -503,7 +503,7 @@ impl QueueHost for FakeHost {
         self.check_launches
             .borrow_mut()
             .push((item.id.clone(), run.id.clone()));
-        Ok(run.id)
+        Ok(run.id.clone())
     }
 
     fn notify_not_ready(&self, _: &Connection, _: &Config, held: &[QueueItem], dedup_key: &str) {
