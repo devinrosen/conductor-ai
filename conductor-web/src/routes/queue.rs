@@ -50,7 +50,9 @@ pub struct QueueRetryRequest {
     /// item that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an
     /// item whose run found it already fixed, closes its GitHub issue as completed with a link to
     /// the evidence and finishes the item (state `closed`); the items waiting on it become
-    /// ready.
+    /// ready. `check_again`, for an item its check held as not ready (`check.state` `held`),
+    /// checks the ticket again; it is the only action such an item takes, and also what it does
+    /// without one.
     pub action: Option<RetryAction>,
     /// The step to resume the run from, only with the action `resume` (or alone, which means
     /// `resume`). Without it, `resume` takes the recommended step.

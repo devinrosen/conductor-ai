@@ -1014,6 +1014,90 @@ pub fn close_github_issue(owner: &str, repo: &str, issue_number: &str) -> Result
     close_issue_as_completed(owner, repo, issue_number, None)
 }
 
+/// One comment of an issue, as [`fetch_issue_text`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueComment {
+    /// The author's login; empty when GitHub doesn't say (a deleted account).
+    pub author: String,
+    pub body: String,
+}
+
+/// The login `gh` is authenticated as: the author of the comments this install posts (#3872).
+/// Read once per process.
+pub fn current_user_login() -> Result<String> {
+    static LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(login) = LOGIN.get() {
+        return Ok(login.clone());
+    }
+    let output = run_gh(&["api", "user", "--jq", ".login"])?;
+    let login = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if login.is_empty() {
+        return Err(ConductorError::TicketSync(
+            "`gh api user` returned no login".into(),
+        ));
+    }
+    Ok(LOGIN.get_or_init(|| login).clone())
+}
+
+/// An issue's title, body and comments, oldest comment first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueText {
+    pub title: String,
+    pub body: String,
+    pub comments: Vec<IssueComment>,
+}
+
+/// Read issue `issue_number`'s title, body and comments with `gh issue view` (#3872).
+pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<IssueText> {
+    #[derive(Deserialize)]
+    struct Author {
+        #[serde(default)]
+        login: String,
+    }
+    #[derive(Deserialize)]
+    struct Comment {
+        author: Option<Author>,
+        #[serde(default)]
+        body: String,
+    }
+    #[derive(Deserialize)]
+    struct Issue {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        comments: Vec<Comment>,
+    }
+    let repo_slug = repo_slug(owner, repo);
+    let output = run_gh(&[
+        "issue",
+        "view",
+        issue_number,
+        "--repo",
+        &repo_slug,
+        "--json",
+        "title,body,comments",
+    ])?;
+    let issue: Issue = serde_json::from_slice(&output.stdout).map_err(|e| {
+        ConductorError::TicketSync(format!(
+            "unreadable `gh issue view {issue_number}` output: {e}"
+        ))
+    })?;
+    Ok(IssueText {
+        title: issue.title,
+        body: issue.body,
+        comments: issue
+            .comments
+            .into_iter()
+            .map(|c| IssueComment {
+                author: c.author.map(|a| a.login).unwrap_or_default(),
+                body: c.body,
+            })
+            .collect(),
+    })
+}
+
 /// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
 pub fn close_issue_with_comment(
     owner: &str,

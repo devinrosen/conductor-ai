@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
+use super::check::CheckState;
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
@@ -48,6 +49,9 @@ pub enum ParkKind {
     /// It failed, and a person marked it as being fixed (`queue fixing`, #3877). Until the mark
     /// runs out it shows as `waiting`, needs no person and holds its dependents.
     BeingFixed,
+    /// Its check found the ticket not ready (#3872): a person answers on the ticket, which checks
+    /// it again, or starts it anyway (`queue approve`).
+    NotReady,
 }
 
 impl ParkKind {
@@ -58,6 +62,7 @@ impl ParkKind {
             ParkKind::Waiting => "waiting",
             ParkKind::AlreadyFixed => "already-fixed",
             ParkKind::BeingFixed => "waiting",
+            ParkKind::NotReady => "not-ready",
         }
     }
 }
@@ -81,8 +86,10 @@ pub fn park_kind_at(item: &QueueItem, now: DateTime<Utc>) -> Option<ParkKind> {
 }
 
 fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
+    let held = item.check_state() == Some(CheckState::Held);
     match (item.state, item.sign_off, item.parked_from) {
         (QueueState::Failed, _, _) => Some(ParkKind::Failed),
+        (QueueState::Parked, _, Some(ParkedFrom::Run)) if held => Some(ParkKind::NotReady),
         (QueueState::Parked, _, Some(ParkedFrom::Run)) if item.already_fixed.is_some() => {
             Some(ParkKind::AlreadyFixed)
         }
@@ -94,19 +101,27 @@ fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
 }
 
 /// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
-/// sign-off, or it waits for a person to confirm it is already fixed. Whether an item needs a person, which also counts an
+/// sign-off, it waits for a person to confirm it is already fixed, or its check held it as not
+/// ready. Whether an item needs a person, which also counts an
 /// open gate, is [`needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(
         park_kind(item),
-        Some(ParkKind::Failed | ParkKind::SignOff | ParkKind::AlreadyFixed | ParkKind::BeingFixed)
+        Some(
+            ParkKind::Failed
+                | ParkKind::SignOff
+                | ParkKind::AlreadyFixed
+                | ParkKind::BeingFixed
+                | ParkKind::NotReady
+        )
     )
 }
 
 /// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
 /// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
 /// conductor decides itself or an answered gate), it failed, it needs a sign-off, or its run
-/// found it already fixed and a person confirms that (#3891). An item that
+/// found it already fixed and a person confirms that (#3891), or its check held it as not ready
+/// (#3872). An item that
 /// only waits (for a slot after an answer, for a merge, behind another item, for another item to
 /// merge after `queue retry --after`, or while it is marked as being fixed, #3877) doesn't. `queue
 /// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
@@ -128,6 +143,8 @@ pub enum NeedsPerson {
     SignOff,
     /// The item's run found its ticket already fixed; a person confirms and closes it.
     AlreadyFixed,
+    /// The item's check found its ticket not ready (#3872); a person answers or starts it anyway.
+    NotReady,
 }
 
 /// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first.
@@ -142,6 +159,7 @@ pub fn needs_person_reason(
         Some(ParkKind::Failed) => Some(NeedsPerson::Failure),
         Some(ParkKind::SignOff) => Some(NeedsPerson::SignOff),
         Some(ParkKind::AlreadyFixed) => Some(NeedsPerson::AlreadyFixed),
+        Some(ParkKind::NotReady) => Some(NeedsPerson::NotReady),
         _ => None,
     }
 }

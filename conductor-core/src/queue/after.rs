@@ -95,6 +95,7 @@ impl QueueStatusAfter {
             (RetryAction::Resume, None) => "resume".to_string(),
             (RetryAction::MergeAgain, _) => "merge again".to_string(),
             (RetryAction::CloseAsFixed, _) => "close as fixed".to_string(),
+            (RetryAction::CheckAgain, _) => "check again".to_string(),
         }
     }
 }
@@ -201,6 +202,13 @@ pub(super) fn retry_after(
             "--after doesn't go with closing {label} as fixed: that finishes it now"
         )));
     }
+    if action == RetryAction::CheckAgain {
+        return Err(unavailable(format!(
+            "--after doesn't go with {label}, which its check found not ready: retry it without \
+             --after to check it again, edit or comment on the ticket, or run `conductor queue \
+             approve {label}` to start it anyway"
+        )));
+    }
     let target = match resolve_item(conn, spec) {
         Ok(t) if t.state != QueueState::Cancelled => t,
         Ok(t) => {
@@ -240,6 +248,10 @@ pub(super) fn retry_after(
         Some(ParkKind::AlreadyFixed) => Some(format!(
             "{target_label}'s run found it already fixed; close it with `conductor queue retry \
              {target_label} --close-as-fixed`, or start it over, first"
+        )),
+        Some(ParkKind::NotReady) => Some(format!(
+            "{target_label} isn't ready; answer its questions on the ticket, or run `conductor \
+             queue approve {target_label}` to start it anyway, first"
         )),
         _ => None,
     };
@@ -409,6 +421,9 @@ fn release_one(
             return repark(format!(
                 "{target_label}, which it waited on, was found already fixed"
             ))
+        }
+        Some(ParkKind::NotReady) => {
+            return repark(format!("{target_label}, which it waited on, isn't ready"))
         }
         _ => {}
     }
@@ -636,6 +651,10 @@ pub fn mark_fixing(
         )),
         Some(ParkKind::Waiting) => Some(format!(
             "{label} only waits on another item; mark that one instead"
+        )),
+        Some(ParkKind::NotReady) => Some(format!(
+            "{label} wasn't started: its check found it not ready. Answer on the ticket, or run \
+             `conductor queue approve {label}` to start it anyway"
         )),
         None => Some(match waiting_after(conn, &item) {
             Some(after) => format!("{label} already waits for {} to merge", after.label()),

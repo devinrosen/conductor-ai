@@ -618,6 +618,19 @@
           }
         ]
       },
+      "CheckState": {
+        "description": "Where an item's check stands.",
+        "enum": [
+          "due",
+          "checking",
+          "passed",
+          "held",
+          "failed",
+          "skipped",
+          "overridden"
+        ],
+        "type": "string"
+      },
       "ConductorWorkflowRun": {
         "allOf": [
           {
@@ -1000,6 +1013,64 @@
         ],
         "type": "object"
       },
+      "ItemCheck": {
+        "description": "An item's check, as `queue status --json`, `conductor_queue_status` and `GET /api/queue`\nshow it. `null` on an item that isn't checked (the check was off when it was added).",
+        "properties": {
+          "checked_at": {
+            "description": "When the stored verdict was reached (RFC 3339).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "description": "The fingerprint of the ticket's title, body and comments when it was checked.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "description": "Why a `failed` check didn't check the ticket, or why a held ticket couldn't be re-read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "questions": {
+            "description": "The questions of a `not_ready` verdict.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The check's `qualify-ticket-comment` run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/CheckState"
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Verdict",
+                "description": "The ticket's stored verdict, when it has one."
+              }
+            ]
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "OpenGate": {
         "description": "A gate that can be answered now.",
         "properties": {
@@ -1124,7 +1195,7 @@
               },
               {
                 "$ref": "#/components/schemas/RetryAction",
-                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an\nitem whose run found it already fixed, closes its GitHub issue as completed with a link to\nthe evidence and finishes the item (state `closed`); the items waiting on it become\nready."
+                "description": "Refused when it doesn't apply to the item any more. Without it, and without `from_step`,\nthe retry does what `conductor queue retry` does: it runs the merge checks again for an\nitem that failed in the merge, and starts any other ticket over. `close_as_fixed`, for an\nitem whose run found it already fixed, closes its GitHub issue as completed with a link to\nthe evidence and finishes the item (state `closed`); the items waiting on it become\nready. `check_again`, for an item its check held as not ready (`check.state` `held`),\nchecks the ticket again; it is the only action such an item takes, and also what it does\nwithout one."
               }
             ]
           },
@@ -1375,6 +1446,17 @@
               }
             ]
           },
+          "check": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ItemCheck",
+                "description": "The check that the ticket is ready before it starts (#3872); `null` when the item isn't\nchecked. A `parked` item whose `check.state` is `held` isn't ready: `check.questions`\nsays why, and it needs a person (edit or comment on the ticket, or `queue approve` to\nstart it anyway). A `pending` item whose check is `due` or `checking` doesn't start\nuntil it passes."
+              }
+            ]
+          },
           "created_at": {
             "type": "string"
           },
@@ -1389,7 +1471,7 @@
             ]
           },
           "needs_person": {
-            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, it needs a sign-off, or its run found it already fixed and a person\nconfirms that. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for\nanother to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
+            "description": "Whether the item needs a person now: its run or merge waits at a gate a person has to\nanswer, it failed, it needs a sign-off, its run found it already fixed and a person\nconfirms that, or its check found it not ready. False for everything else, including a gate that\nwas answered (the item then waits for a slot or a merge), a gate conductor decides itself\n(`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for\nanother to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't\nchange when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.",
             "type": "boolean"
           },
           "parked_from": {
@@ -1460,7 +1542,7 @@
           },
           "state": {
             "$ref": "#/components/schemas/QueueState",
-            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it\nalready fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or\nalready fixed; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
+            "description": "`parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is\n`needed`), waits behind another one (`parked_from` is `dependency`), whose run found it\nalready fixed (`already_fixed` is set) or whose check found it not ready (`check.state` is\n`held`). Show it to people as failed, sign-off, waiting, already fixed or not ready; a failed item that is being fixed (`being_fixed` is set) shows as waiting.\nA `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for\na free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready."
           },
           "ticket": {
             "description": "The ticket's number or key in its tracker.",
@@ -1707,7 +1789,8 @@
           "merge_again",
           "resume",
           "start_over",
-          "close_as_fixed"
+          "close_as_fixed",
+          "check_again"
         ],
         "type": "string"
       },
@@ -1954,6 +2037,14 @@
           "auto_resumes"
         ],
         "type": "object"
+      },
+      "Verdict": {
+        "description": "A stored verdict.",
+        "enum": [
+          "ready",
+          "not_ready"
+        ],
+        "type": "string"
       },
       "WindowCheck": {
         "properties": {

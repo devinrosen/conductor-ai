@@ -574,7 +574,8 @@ fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlo
 /// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
 /// `merging` item also gets the gate its run waits at (a `gated` one, instead, the answered
 /// gate whose run waits for a slot), and a `ready` or answered `merging` one the merge that
-/// holds it ([`merge_ahead`], [`super::lane`]).
+/// holds it ([`merge_ahead`], [`super::lane`]). An item whose check is due or in flight stays
+/// `pending` until it passes ([`super::check`], #3872).
 pub fn refresh(
     conn: &Connection,
     config: &Config,
@@ -586,7 +587,8 @@ pub fn refresh(
         let mut waiting_on = Vec::new();
         if matches!(item.state, QueueState::Pending | QueueState::Ready) && item.after.is_none() {
             let readiness = evaluate(conn, config, item, lookup)?;
-            let want = if readiness.ready {
+            // An item isn't ready before its check passes (#3872).
+            let want = if readiness.ready && !super::check::awaits_check(item) {
                 QueueState::Ready
             } else {
                 QueueState::Pending
@@ -620,7 +622,7 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
         let mut waiting_on = Vec::new();
         if item.state == QueueState::Pending && item.after.is_none() {
             let readiness = evaluate(conn, config, item, &StoredLookup)?;
-            if readiness.ready {
+            if readiness.ready && !super::check::awaits_check(item) {
                 item.state = QueueState::Ready;
             }
             waiting_on = readiness.waiting_on;

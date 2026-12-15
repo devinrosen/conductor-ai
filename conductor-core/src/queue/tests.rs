@@ -520,6 +520,7 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
         None,
         UmbrellaRule::Skip,
         &lookup,
+        false,
     )
     .unwrap();
     assert_eq!(report.added.len(), 1);
@@ -536,6 +537,7 @@ fn add_resolved_skips_tickets_merged_into_the_base_and_defaults_base() {
         Some("quick-fix"),
         UmbrellaRule::Skip,
         &lookup,
+        false,
     )
     .unwrap();
     assert_eq!(report.added[0].workflow, "quick-fix");
@@ -556,6 +558,7 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
         None,
         false,
         &lookup,
+        false,
     )
     .unwrap();
     assert_eq!(report.added.len(), 1);
@@ -567,6 +570,7 @@ fn enqueue_tickets_reports_an_unknown_ticket() {
         None,
         false,
         &lookup,
+        false,
     )
     .unwrap_err()
     .to_string();
@@ -714,6 +718,7 @@ fn add_resolved_reports_a_failed_merged_pr_lookup_and_still_queues() {
         None,
         UmbrellaRule::Skip,
         &lookup,
+        false,
     )
     .unwrap();
     assert_eq!(report.added.len(), 1);
@@ -916,6 +921,7 @@ fn add_resolved_skips_an_umbrella_and_queues_its_parts() {
         None,
         UmbrellaRule::Skip,
         &lookup,
+        false,
     )
     .unwrap();
     let added: Vec<_> = report.added.iter().map(|i| i.label()).collect();
@@ -947,6 +953,7 @@ fn a_part_outside_the_input_still_marks_the_umbrella() {
             forbidden: true,
             ..Default::default()
         },
+        false,
     )
     .unwrap();
     assert!(report.added.is_empty());
@@ -979,6 +986,7 @@ fn cross_repo_part_names_its_umbrella() {
         None,
         UmbrellaRule::Skip,
         &FakeLookup::default(),
+        false,
     )
     .unwrap();
     assert_eq!(report.skipped[0].reason, "umbrella of beta#5");
@@ -1011,6 +1019,7 @@ fn two_cross_repo_parts_naming_one_remote_both_mark_the_umbrella() {
         None,
         UmbrellaRule::Skip,
         &FakeLookup::default(),
+        false,
     )
     .unwrap();
     assert_eq!(report.skipped[0].reason, "umbrella of beta#5, beta#6");
@@ -1032,6 +1041,7 @@ fn named_umbrella_is_refused_without_force() {
         None,
         UmbrellaRule::Refuse,
         &lookup,
+        false,
     )
     .unwrap_err()
     .to_string();
@@ -1048,6 +1058,7 @@ fn named_umbrella_is_refused_without_force() {
         None,
         UmbrellaRule::Allow,
         &lookup,
+        false,
     )
     .unwrap();
     assert_eq!(report.added.len(), 2);
@@ -1069,6 +1080,7 @@ fn enqueue_tickets_refuses_an_umbrella_unless_forced() {
         None,
         false,
         &lookup,
+        false,
     )
     .unwrap_err();
     assert!(matches!(err, ConductorError::InvalidInput(_)));
@@ -1080,6 +1092,7 @@ fn enqueue_tickets_refuses_an_umbrella_unless_forced() {
         None,
         true,
         &lookup,
+        false,
     )
     .unwrap();
     assert_eq!(report.added.len(), 1);
@@ -1600,6 +1613,7 @@ fn status_json_has_exactly_these_keys() {
             "already_fixed",
             "base_branch",
             "being_fixed",
+            "check",
             "created_at",
             "id",
             "merge_run_id",
@@ -1640,6 +1654,7 @@ fn status_json_has_exactly_these_keys() {
         "retry",
         "sign_off",
         "being_fixed",
+        "check",
         "waiting_after",
         "waiting_for_merge",
         "waiting_for_slot",

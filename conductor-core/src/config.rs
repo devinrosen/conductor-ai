@@ -425,6 +425,7 @@ pub struct Config {
 /// trust_hooks = true
 /// isolate_agents = false
 /// short_agent_cache = false
+/// queue_check = false
 ///
 /// [repos.conductor-ai.models]
 /// implement = "claude-opus-5-5"
@@ -453,6 +454,21 @@ pub struct RepoUserSettings {
     /// decides, and the per-agent choice applies when that is unset too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_agent_cache: Option<bool>,
+    /// Whether the queue checks this repo's tickets are ready before it starts them (#3872,
+    /// `docs/queue.md`). Unset or `true`: checked, unless `queue add --no-check`; `false`: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_check: Option<bool>,
+}
+
+impl Config {
+    /// Whether the queue checks the tickets of the repo with slug `slug` before it starts them:
+    /// on unless `[repos.<slug>] queue_check = false` (#3872).
+    pub fn queue_check_enabled(&self, slug: &str) -> bool {
+        self.repos
+            .get(slug)
+            .and_then(|r| r.queue_check)
+            .unwrap_or(true)
+    }
 }
 
 /// `[queue]`: the milestone queue runner (#3495).

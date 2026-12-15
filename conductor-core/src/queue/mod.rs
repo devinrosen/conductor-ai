@@ -16,7 +16,7 @@
 //! from a step, or starting over) and lets the dependents go back to `pending`.
 //!
 //! `parked` is the stored state and the JSON value. People read "failed", "sign-off",
-//! "waiting" or "already-fixed" instead ([`parking::park_kind`], #3848, #3891).
+//! "waiting", "already-fixed" or "not-ready" instead ([`parking::park_kind`], #3848, #3891).
 //!
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
 //! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
@@ -25,6 +25,10 @@
 //! A person who already decided what to do about a failed item records it (#3877): `queue retry
 //! --after` makes it wait for another item to merge and then retries it, and `queue fixing`
 //! marks it as being fixed for a few hours ([`after`]). Neither needs a person while it waits.
+//!
+//! Before the runner starts new tickets it checks that each one is ready ([`check`], #3872): a
+//! ticket that isn't is parked as not ready with its questions, until it changes or a person
+//! starts it anyway ([`approve_item`]).
 //!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
@@ -50,6 +54,7 @@ use crate::workflow::WaitGateSummary;
 
 pub mod after;
 pub mod already_fixed;
+pub mod check;
 pub(crate) mod lane;
 pub mod parking;
 pub mod readiness;
@@ -68,6 +73,7 @@ pub use after::{
     FIXING_NOTE_MAX_CHARS,
 };
 pub use already_fixed::AlreadyFixed;
+pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use parking::{
     needs_person, needs_person_reason, park_kind, park_kind_at, NeedsPerson, ParkKind,
 };
@@ -320,6 +326,9 @@ pub struct QueueItem {
     /// Set by `queue fixing` (#3877): a person is fixing the failed item. It counts only until
     /// `until`; see [`QueueItem::being_fixed_now`].
     pub being_fixed: Option<BeingFixed>,
+    /// The check that the ticket is ready before it starts (#3872); `None` when it isn't
+    /// checked.
+    pub check: Option<ItemCheck>,
 }
 
 impl QueueItem {
@@ -350,10 +359,14 @@ const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket
      q.base_branch, q.workflow, q.position, q.state, q.workflow_run_id, q.worktree_id, \
      q.pr_number, q.parked_reason, q.created_at, q.updated_at, q.merge_run_id, q.sign_off, \
      q.parked_from, q.parked_on, q.resume_from_step, q.already_fixed, q.after_item_id, \
-     q.after_ticket_id, q.after_action, q.fixing_note, q.fixing_since, q.fixing_until \
+     q.after_ticket_id, q.after_action, q.fixing_note, q.fixing_since, q.fixing_until, \
+     q.check_state, q.check_run_id, q.check_note, q.check_fingerprint, \
+     tc.verdict AS check_verdict, tc.questions AS check_questions, \
+     tc.checked_at AS check_checked_at \
      FROM queue_items q \
      JOIN repos r ON r.id = q.repo_id \
-     JOIN tickets t ON t.id = q.ticket_id";
+     JOIN tickets t ON t.id = q.ticket_id \
+     LEFT JOIN ticket_checks tc ON tc.ticket_id = q.ticket_id";
 
 fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
     Ok(QueueItem {
@@ -391,6 +404,7 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
             row.get("fixing_since")?,
             row.get("fixing_until")?,
         ),
+        check: check::item_check(row)?,
     })
 }
 
@@ -491,19 +505,35 @@ pub struct AddReport {
     pub skipped: Vec<Skipped>,
     /// Tickets queued without the merged-PR check, because `gh` couldn't answer.
     pub lookup_failed: Vec<Skipped>,
+    /// `<repo>#<n>` of the added items whose ticket is checked before it starts (#3872).
+    pub checking: Vec<String>,
 }
 
 /// Append `tickets` (all in `repo`) to the queue as `pending` items.
 ///
 /// A ticket that already has a non-cancelled item is skipped as `already queued`. Everything
 /// else is inserted at the end, in the order given, in one transaction. Deciding that a
-/// ticket's PR already merged needs GitHub, so [`enqueue`] filters those out first.
+/// ticket's PR already merged needs GitHub, so [`enqueue`] filters those out first. The items
+/// aren't checked before they start; [`add_items_checked`] checks them.
 pub fn add_items(
     conn: &Connection,
     repo: &Repo,
     tickets: &[Ticket],
     base_branch: &str,
     workflow: &str,
+) -> Result<AddReport> {
+    add_items_checked(conn, repo, tickets, base_branch, workflow, false)
+}
+
+/// [`add_items`], with `check`: the runner checks each new item's ticket is ready before it
+/// starts it (#3872), unless the ticket already has a worktree or a PR.
+pub fn add_items_checked(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+    check: bool,
 ) -> Result<AddReport> {
     let tx = conn.unchecked_transaction()?;
     let mut report = AddReport::default();
@@ -523,13 +553,14 @@ pub fn add_items(
             continue;
         }
         let id = crate::new_id();
+        let check_state = check::initial_state(&tx, &ticket.id, check)?;
         tx.execute(
             "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, workflow, position, \
-             state, created_at, updated_at) \
-             VALUES (:id, :repo, :ticket, :base, :wf, :pos, 'pending', :now, :now)",
+             state, check_state, created_at, updated_at) \
+             VALUES (:id, :repo, :ticket, :base, :wf, :pos, 'pending', :check, :now, :now)",
             named_params! {
                 ":id": id, ":repo": repo.id, ":ticket": ticket.id, ":base": base_branch,
-                ":wf": workflow, ":pos": next, ":now": now,
+                ":wf": workflow, ":pos": next, ":check": check_state, ":now": now,
             },
         )?;
         next += 1;
@@ -537,7 +568,11 @@ pub fn add_items(
     }
     tx.commit()?;
     for id in new_ids {
-        report.added.push(get_item(conn, &id)?);
+        let item = get_item(conn, &id)?;
+        if item.check_state() == Some(CheckState::Due) {
+            report.checking.push(item.label());
+        }
+        report.added.push(item);
     }
     Ok(report)
 }
@@ -951,8 +986,21 @@ fn merge_def(
 ///
 /// Only for a `verify-and-merge` older than the `ask_sign_off` input (#3846); a newer one asks at
 /// its own gate. `docs/queue.md` says when this can be removed.
+///
+/// An item its check held as not ready (#3872) is started anyway instead: its check becomes
+/// `overridden`, it goes back to `pending` and its dependents are released. The returned item is
+/// then `pending`, not `approved`.
 pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<QueueItem> {
     let item = resolve_item(conn, spec)?;
+    if park_kind(&item) == Some(ParkKind::NotReady) {
+        if !check::override_hold(conn, &item.id)? {
+            return Err(ConductorError::InvalidInput(format!(
+                "{} changed while it was being approved; check `conductor queue status`",
+                item.label()
+            )));
+        }
+        return get_item(conn, &item.id);
+    }
     if item.state != QueueState::Parked || item.sign_off != Some(SignOff::Needed) {
         let reason = item.parked_reason.as_deref().unwrap_or("no reason given");
         let why = match park_kind(&item) {
@@ -966,6 +1014,9 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
                  to close it",
                 item.label()
             ),
+            _ if check::awaits_check(&item) => {
+                "it is waiting for its check that the ticket is ready".to_string()
+            }
             _ => format!("it is {}, not waiting for a sign-off", item.state),
         };
         return Err(ConductorError::InvalidInput(format!(
@@ -1085,7 +1136,11 @@ pub enum AddSource<'a> {
 /// MCP tool both call it.
 ///
 /// `base` defaults to the repo's default branch and `workflow` to [`DEFAULT_WORKFLOW`]. A
-/// ticket already queued, or whose PR already merged into `base`, is skipped with a reason.
+/// ticket already queued, or whose PR already merged into `base`, is skipped with a reason. With
+/// `check`, the runner checks each new ticket is ready before it starts it (#3872); callers pass
+/// `queue add`'s choice combined with the repo's `queue_check` setting
+/// ([`Config::queue_check_enabled`]).
+#[allow(clippy::too_many_arguments)]
 pub fn enqueue(
     conn: &Connection,
     repo: &Repo,
@@ -1094,6 +1149,7 @@ pub fn enqueue(
     workflow: Option<&str>,
     force: bool,
     lookup: &dyn MergeLookup,
+    check: bool,
 ) -> Result<AddReport> {
     let syncer = TicketSyncer::new(conn);
     let tickets: Vec<Ticket> = match source {
@@ -1125,7 +1181,9 @@ pub fn enqueue(
         AddSource::Tickets(_) if force => UmbrellaRule::Allow,
         AddSource::Tickets(_) => UmbrellaRule::Refuse,
     };
-    add_resolved(conn, repo, &tickets, base, workflow, umbrellas, lookup)
+    add_resolved(
+        conn, repo, &tickets, base, workflow, umbrellas, lookup, check,
+    )
 }
 
 /// What an add does with a ticket that other tickets name as their umbrella.
@@ -1145,6 +1203,7 @@ fn umbrella_reason(parts: &[String]) -> String {
 }
 
 /// The part of [`enqueue`] after the tickets are known: no GitHub listing, only `lookup`.
+#[allow(clippy::too_many_arguments)]
 pub fn add_resolved(
     conn: &Connection,
     repo: &Repo,
@@ -1153,6 +1212,7 @@ pub fn add_resolved(
     workflow: Option<&str>,
     umbrellas: UmbrellaRule,
     lookup: &dyn MergeLookup,
+    check: bool,
 ) -> Result<AddReport> {
     let umbrella_map = if umbrellas == UmbrellaRule::Allow {
         HashMap::new()
@@ -1216,7 +1276,7 @@ pub fn add_resolved(
         }
         to_add.push(ticket.clone());
     }
-    let mut report = add_items(conn, repo, &to_add, base, workflow)?;
+    let mut report = add_items_checked(conn, repo, &to_add, base, workflow, check)?;
     skipped.extend(report.skipped);
     report.skipped = skipped;
     report.lookup_failed = lookup_failed;
@@ -1275,15 +1335,15 @@ pub struct QueueStatusItem {
     pub title: String,
     pub url: String,
     /// `parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is
-    /// `needed`), waits behind another one (`parked_from` is `dependency`) or whose run found it
-    /// already fixed (`already_fixed` is set). Show it to people as failed, sign-off, waiting or
-    /// already fixed; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
+    /// `needed`), waits behind another one (`parked_from` is `dependency`), whose run found it
+    /// already fixed (`already_fixed` is set) or whose check found it not ready (`check.state` is
+    /// `held`). Show it to people as failed, sign-off, waiting, already fixed or not ready; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
     /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for
     /// a free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready.
     pub state: QueueState,
     /// Whether the item needs a person now: its run or merge waits at a gate a person has to
-    /// answer, it failed, it needs a sign-off, or its run found it already fixed and a person
-    /// confirms that. False for everything else, including a gate that
+    /// answer, it failed, it needs a sign-off, its run found it already fixed and a person
+    /// confirms that, or its check found it not ready. False for everything else, including a gate that
     /// was answered (the item then waits for a slot or a merge), a gate conductor decides itself
     /// (`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for
     /// another to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't
@@ -1326,6 +1386,12 @@ pub struct QueueStatusItem {
     /// The mark of a failed item that a person is fixing (`conductor queue fixing`). Set only
     /// while it counts: once `until` passes the item is failed again.
     pub being_fixed: Option<BeingFixed>,
+    /// The check that the ticket is ready before it starts (#3872); `null` when the item isn't
+    /// checked. A `parked` item whose `check.state` is `held` isn't ready: `check.questions`
+    /// says why, and it needs a person (edit or comment on the ticket, or `queue approve` to
+    /// start it anyway). A `pending` item whose check is `due` or `checking` doesn't start
+    /// until it passes.
+    pub check: Option<ItemCheck>,
 }
 
 /// The item a `retry --after` waits for.
@@ -1450,6 +1516,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             // Shown as `waiting_after`, which names the item, and `being_fixed`, while it counts.
             after: _,
             being_fixed: _,
+            check,
         } = item.clone();
         QueueStatusItem {
             id,
@@ -1482,6 +1549,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_for_slot: waiting_for_slot.as_ref().map(QueueStatusSlot::from),
             waiting_after: waiting_after.clone(),
             being_fixed,
+            check,
         }
     }
 }

@@ -1,5 +1,6 @@
 //! `queue.item_parked` and `queue.empty`: the milestone queue stopped on an item and needs a
-//! person (#3496, #3497, #3891), or has nothing left to run (#3497).
+//! person (#3496, #3497, #3891), or has nothing left to run (#3497). `queue.items_not_ready`:
+//! the queue's check held new tickets as not ready, all announced together (#3872).
 
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use runkon_notify::{DedupStore, Event, Severity};
 
 use crate::config::NotificationConfig;
 
-use super::catalog::{QUEUE_EMPTY, QUEUE_ITEM_PARKED};
+use super::catalog::{QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED};
 use super::{notification_sink_configured, NotifyHooks};
 
 /// What a `queue.item_parked` event describes.
@@ -154,6 +155,68 @@ pub(crate) fn queue_empty_event(args: &QueueEmptyArgs<'_>) -> Event {
     }
 }
 
+/// One ticket a `queue.items_not_ready` event lists.
+#[derive(Debug, Clone)]
+pub struct NotReadyTicket {
+    /// `<repo>#<n>`
+    pub label: String,
+    pub url: String,
+    /// The check's questions; the body shows their first line.
+    pub questions: String,
+}
+
+/// What a `queue.items_not_ready` event describes: every ticket the check holds now.
+#[derive(Debug, Clone, Copy)]
+pub struct QueueNotReadyArgs<'a> {
+    pub tickets: &'a [NotReadyTicket],
+}
+
+/// Build the `queue.items_not_ready` event: one message for all the held tickets.
+pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
+    let lines: Vec<String> = args
+        .tickets
+        .iter()
+        .map(|t| {
+            let first = crate::queue::check::first_question(&t.questions);
+            format!("{}: {first}", t.label)
+        })
+        .collect();
+    let n = args.tickets.len();
+    Event {
+        kind: QUEUE_ITEMS_NOT_READY.into(),
+        title: "Conductor \u{2014} Queue tickets not ready".into(),
+        body: format!(
+            "{n} queued ticket{} not ready; answer on the ticket, or run `conductor queue approve` \
+             to start one anyway. {}",
+            if n == 1 { " is" } else { "s are" },
+            lines.join("; ")
+        ),
+        severity: Severity::Warning,
+        fields: [
+            ("count".to_string(), n.to_string()),
+            (
+                "tickets".into(),
+                args.tickets
+                    .iter()
+                    .map(|t| t.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+            (
+                "ticket_urls".into(),
+                args.tickets
+                    .iter()
+                    .map(|t| t.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            ("timestamp".into(), chrono::Utc::now().to_rfc3339()),
+        ]
+        .into_iter()
+        .collect(),
+    }
+}
+
 /// Fire `event` of `kind` through the configured sinks, deduped on `(dedup_key, kind)`. Does
 /// nothing when no notification sink is configured.
 fn fire_queue_event(
@@ -217,5 +280,28 @@ pub fn fire_queue_empty(
         dedup_key,
         &event,
         QUEUE_EMPTY,
+    );
+}
+
+/// Fire `queue.items_not_ready` for `args`, deduped on `(dedup_key, "queue.items_not_ready")` so
+/// a restart or a later tick doesn't announce the same held tickets twice. Does nothing when no
+/// notification sink is configured.
+pub fn fire_queue_items_not_ready(
+    conn: &rusqlite::Connection,
+    config: &NotificationConfig,
+    notify_hooks: NotifyHooks<'_>,
+    dedup_store: Arc<dyn DedupStore>,
+    dedup_key: &str,
+    args: &QueueNotReadyArgs<'_>,
+) {
+    let event = queue_not_ready_event(args);
+    fire_queue_event(
+        conn,
+        config,
+        notify_hooks,
+        dedup_store,
+        dedup_key,
+        &event,
+        QUEUE_ITEMS_NOT_READY,
     );
 }
