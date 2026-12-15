@@ -601,10 +601,7 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
     let label = item.label();
     match park_kind(item) {
         Some(
-            ParkKind::Failed
-            | ParkKind::AlreadyFixed
-            | ParkKind::BeingFixed
-            | ParkKind::NotReady,
+            ParkKind::Failed | ParkKind::AlreadyFixed | ParkKind::BeingFixed | ParkKind::NotReady,
         ) => Ok(()),
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,

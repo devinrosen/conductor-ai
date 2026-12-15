@@ -146,7 +146,9 @@ impl QueueHost for CliQueueHost {
         held: &[QueueItem],
         dedup_key: &str,
     ) {
-        use conductor_core::notify::{fire_queue_items_not_ready, NotReadyTicket, QueueNotReadyArgs};
+        use conductor_core::notify::{
+            fire_queue_items_not_ready, NotReadyTicket, QueueNotReadyArgs,
+        };
 
         let tickets: Vec<NotReadyTicket> = queue::check::held_questions(held)
             .into_iter()

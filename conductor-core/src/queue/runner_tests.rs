@@ -5483,7 +5483,10 @@ fn a_failed_check_doesnt_hold_the_ticket() {
     let item = f.item(1);
     assert_eq!(item.check_state(), Some(CheckState::Failed));
     let note = item.check.unwrap().note.unwrap();
-    assert!(note.starts_with("not checked:") && note.contains("boom"), "{note}");
+    assert!(
+        note.starts_with("not checked:") && note.contains("boom"),
+        "{note}"
+    );
     assert_eq!(item.state, QueueState::Running);
 
     // The run ends with no verdict.

@@ -2110,5 +2110,9 @@ fn queue_not_ready_event_lists_every_held_ticket_with_its_first_question() {
     assert_eq!(ev.fields["tickets"], "alpha#1,alpha#2");
     assert!(ev.body.contains("alpha#1: Which API?"), "{}", ev.body);
     assert!(!ev.body.contains("which version"), "{}", ev.body);
-    assert!(ev.body.contains("alpha#2: Is this still wanted?"), "{}", ev.body);
+    assert!(
+        ev.body.contains("alpha#2: Is this still wanted?"),
+        "{}",
+        ev.body
+    );
 }

@@ -344,7 +344,14 @@ mod tests {
             ),
             (
                 "ItemCheck",
-                &["state", "note", "run_id", "verdict", "questions", "checked_at"],
+                &[
+                    "state",
+                    "note",
+                    "run_id",
+                    "verdict",
+                    "questions",
+                    "checked_at",
+                ],
             ),
             (
                 "QueueStatusAfter",

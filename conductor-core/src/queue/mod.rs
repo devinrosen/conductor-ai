@@ -1181,7 +1181,9 @@ pub fn enqueue(
         AddSource::Tickets(_) if force => UmbrellaRule::Allow,
         AddSource::Tickets(_) => UmbrellaRule::Refuse,
     };
-    add_resolved(conn, repo, &tickets, base, workflow, umbrellas, lookup, check)
+    add_resolved(
+        conn, repo, &tickets, base, workflow, umbrellas, lookup, check,
+    )
 }
 
 /// What an add does with a ticket that other tickets name as their umbrella.

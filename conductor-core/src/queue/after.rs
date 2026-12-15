@@ -423,9 +423,7 @@ fn release_one(
             ))
         }
         Some(ParkKind::NotReady) => {
-            return repark(format!(
-                "{target_label}, which it waited on, isn't ready"
-            ))
+            return repark(format!("{target_label}, which it waited on, isn't ready"))
         }
         _ => {}
     }

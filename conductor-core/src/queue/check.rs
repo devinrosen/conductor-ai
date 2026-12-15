@@ -219,7 +219,10 @@ pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment]) -> Strin
     };
     part(title);
     part(body);
-    for c in comments.iter().filter(|c| !c.body.contains(ASSESSMENT_MARKER)) {
+    for c in comments
+        .iter()
+        .filter(|c| !c.body.contains(ASSESSMENT_MARKER))
+    {
         part(&c.author);
         part(&c.body);
     }
@@ -621,7 +624,10 @@ fn watch_check(
 }
 
 fn one_line(s: &str) -> &str {
-    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 /// Re-read each held ticket and check it again once it changed: when a sync saw the ticket since
@@ -1014,10 +1020,16 @@ mod tests {
                 &[comment("a", "question?"), comment("b", "answer")]
             )
         );
-        assert_ne!(base, fingerprint("Title", "Body", &[comment("b", "question?")]));
+        assert_ne!(
+            base,
+            fingerprint("Title", "Body", &[comment("b", "question?")])
+        );
         // Text moved from the title into the body is a change too.
         assert_ne!(fingerprint("ab", "", &[]), fingerprint("a", "b", &[]));
-        assert_eq!(base, fingerprint("Title", "Body", &[comment("a", "question?")]));
+        assert_eq!(
+            base,
+            fingerprint("Title", "Body", &[comment("a", "question?")])
+        );
     }
 
     #[test]
@@ -1031,7 +1043,10 @@ mod tests {
         let long = "x".repeat(500);
         let reason = not_ready_reason(&long);
         assert!(reason.ends_with('…'));
-        assert_eq!(reason.chars().count(), "not ready: ".len() + REASON_MAX_CHARS + 1);
+        assert_eq!(
+            reason.chars().count(),
+            "not ready: ".len() + REASON_MAX_CHARS + 1
+        );
     }
 
     #[test]

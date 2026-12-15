@@ -371,9 +371,18 @@ const QUEUE_EMPTY_FIELDS: &[EventField] = &[
 ];
 
 const QUEUE_ITEMS_NOT_READY_FIELDS: &[EventField] = &[
-    f("count", "How many queued tickets the check held as not ready"),
-    f("tickets", "Comma-separated `<repo>#<n>` of the held tickets"),
-    f("ticket_urls", "Space-separated URLs of the held tickets, in the order of `tickets`"),
+    f(
+        "count",
+        "How many queued tickets the check held as not ready",
+    ),
+    f(
+        "tickets",
+        "Comma-separated `<repo>#<n>` of the held tickets",
+    ),
+    f(
+        "ticket_urls",
+        "Space-separated URLs of the held tickets, in the order of `tickets`",
+    ),
     TIMESTAMP,
 ];
 
