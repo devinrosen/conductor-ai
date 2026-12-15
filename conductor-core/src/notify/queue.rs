@@ -177,12 +177,7 @@ pub(crate) fn queue_not_ready_event(args: &QueueNotReadyArgs<'_>) -> Event {
         .tickets
         .iter()
         .map(|t| {
-            let first = t
-                .questions
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("no questions given");
+            let first = crate::queue::check::first_question(&t.questions);
             format!("{}: {first}", t.label)
         })
         .collect();

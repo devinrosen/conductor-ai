@@ -85,22 +85,16 @@ impl QueueHost for CliQueueHost {
         let item = request.item;
         let mut inputs = HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]);
         inputs.extend(request.inputs.clone());
-        let spec = LaunchSpec::Run {
-            workflow_name: request.workflow.to_string(),
-            worktree_id: Some(worktree.id.clone()),
-            working_dir: worktree.path.clone(),
-            repo_path: repo.local_path.clone(),
-            ticket_id: Some(item.ticket_id.clone()),
-            repo_id: Some(repo.id.clone()),
+        launch_run(
+            conn,
+            request.workflow,
+            Some(worktree),
+            &worktree.path,
+            repo,
+            item,
             inputs,
-            dry_run: false,
-            target_label: Some(repo.slug.clone()),
-            db_path: conductor_core::db::connection_db_path(conn),
-            usage_admission: Some(admitted.clone()),
-        };
-        crate::background::launch::launch(&spec)
-            .map(|launched| launched.run_id)
-            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
+            admitted,
+        )
     }
 
     fn ticket_fingerprint(
@@ -121,22 +115,16 @@ impl QueueHost for CliQueueHost {
         admitted: &AdmissionDecision,
     ) -> CoreResult<String> {
         // The check targets the ticket: it runs from the repo's checkout, with no worktree.
-        let spec = LaunchSpec::Run {
-            workflow_name: queue::CHECK_WORKFLOW.to_string(),
-            worktree_id: None,
-            working_dir: repo.local_path.clone(),
-            repo_path: repo.local_path.clone(),
-            ticket_id: Some(item.ticket_id.clone()),
-            repo_id: Some(repo.id.clone()),
-            inputs: HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]),
-            dry_run: false,
-            target_label: Some(repo.slug.clone()),
-            db_path: conductor_core::db::connection_db_path(conn),
-            usage_admission: Some(admitted.clone()),
-        };
-        crate::background::launch::launch(&spec)
-            .map(|launched| launched.run_id)
-            .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
+        launch_run(
+            conn,
+            queue::CHECK_WORKFLOW,
+            None,
+            &repo.local_path,
+            repo,
+            item,
+            HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]),
+            admitted,
+        )
     }
 
     fn notify_not_ready(
@@ -594,4 +582,35 @@ mod tests {
         }
         assert_eq!(got, want);
     }
+}
+
+/// Launch `workflow` for `item`'s ticket as a background run: the one place the queue's run
+/// spec and the mapping of a launch error live.
+#[allow(clippy::too_many_arguments)]
+fn launch_run(
+    conn: &Connection,
+    workflow: &str,
+    worktree: Option<&Worktree>,
+    working_dir: &str,
+    repo: &Repo,
+    item: &QueueItem,
+    inputs: HashMap<String, String>,
+    admitted: &AdmissionDecision,
+) -> CoreResult<String> {
+    let spec = LaunchSpec::Run {
+        workflow_name: workflow.to_string(),
+        worktree_id: worktree.map(|w| w.id.clone()),
+        working_dir: working_dir.to_string(),
+        repo_path: repo.local_path.clone(),
+        ticket_id: Some(item.ticket_id.clone()),
+        repo_id: Some(repo.id.clone()),
+        inputs,
+        dry_run: false,
+        target_label: Some(repo.slug.clone()),
+        db_path: conductor_core::db::connection_db_path(conn),
+        usage_admission: Some(admitted.clone()),
+    };
+    crate::background::launch::launch(&spec)
+        .map(|launched| launched.run_id)
+        .map_err(|e| ConductorError::Workflow(format!("{e:#}")))
 }

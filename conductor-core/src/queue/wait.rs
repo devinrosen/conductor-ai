@@ -446,8 +446,8 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 out.push_str(&format!("not ready: {label}: {reason}\n"));
                 if let Some(questions) = w.item.check.as_ref().and_then(|c| c.questions.as_deref())
                 {
-                    for line in questions.lines().filter(|l| !l.trim().is_empty()).take(5) {
-                        out.push_str(&format!("  {}\n", line.trim()));
+                    for line in crate::queue::check::question_lines(questions).take(5) {
+                        out.push_str(&format!("  {line}\n"));
                     }
                 }
                 out.push_str(&format!(

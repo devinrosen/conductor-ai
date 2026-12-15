@@ -5538,8 +5538,11 @@ fn a_usage_refusal_holds_the_check_without_failing_it() {
 
     // Held: not even asked again until the reset.
     let asked = f.host.admit_calls.get();
+    let reads = f.host.fingerprint_calls.get();
     f.tick();
     assert_eq!(f.host.admit_calls.get(), asked);
+    // And the ticket isn't re-read from GitHub on every tick of the hold.
+    assert_eq!(f.host.fingerprint_calls.get(), reads);
 
     f.host.refuse_workflows.borrow_mut().clear();
     f.host.advance(3601);

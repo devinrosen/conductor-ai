@@ -1603,18 +1603,11 @@ pub fn run(conn: &Connection) -> Result<()> {
     // only when it is missing, so a half-applied run finishes.
     if version < 101 {
         if table_exists(conn, "queue_items")? {
-            for statement in include_str!("migrations/101_queue_retry_after.sql")
-                .lines()
-                .filter(|l| l.starts_with("ALTER TABLE"))
-            {
-                let column = statement
-                    .split_whitespace()
-                    .nth(5)
-                    .expect("101 adds columns as `ALTER TABLE t ADD COLUMN c TYPE`");
-                if !column_exists(conn, "queue_items", column)? {
-                    conn.execute_batch(statement)?;
-                }
-            }
+            add_missing_columns(
+                conn,
+                "queue_items",
+                include_str!("migrations/101_queue_retry_after.sql"),
+            )?;
         }
         bump_version(conn, 101)?;
     }
@@ -1632,19 +1625,26 @@ pub fn run(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("{create};"))?;
         }
         if table_exists(conn, "queue_items")? {
-            for statement in sql.lines().filter(|l| l.starts_with("ALTER TABLE")) {
-                let column = statement
-                    .split_whitespace()
-                    .nth(5)
-                    .expect("102 adds columns as `ALTER TABLE t ADD COLUMN c TYPE`");
-                if !column_exists(conn, "queue_items", column)? {
-                    conn.execute_batch(statement)?;
-                }
-            }
+            add_missing_columns(conn, "queue_items", sql)?;
         }
         bump_version(conn, 102)?;
     }
 
+    Ok(())
+}
+
+/// Run each `ALTER TABLE <table> ADD COLUMN <column> ...` line of a migration's `sql` whose
+/// column `table` doesn't have yet, so a half-applied migration finishes.
+fn add_missing_columns(conn: &Connection, table: &str, sql: &str) -> Result<()> {
+    for statement in sql.lines().filter(|l| l.starts_with("ALTER TABLE")) {
+        let column = statement
+            .split_whitespace()
+            .nth(5)
+            .expect("a migration adds columns as `ALTER TABLE t ADD COLUMN c TYPE`");
+        if !column_exists(conn, table, column)? {
+            conn.execute_batch(statement)?;
+        }
+    }
     Ok(())
 }
 

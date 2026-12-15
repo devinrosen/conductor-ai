@@ -592,6 +592,9 @@ pub struct RunnerState {
     /// When each held (not ready) item's ticket was last re-read for a change, and its
     /// `synced_at` then (#3872).
     pub(super) held_refreshed: HashMap<String, (DateTime<Utc>, Option<String>)>,
+    /// When a due check's ticket was last re-read while usage held its run, per item id, so a
+    /// hold doesn't spawn `gh` on every tick (#3872).
+    pub(super) check_read_during_hold: HashMap<String, DateTime<Utc>>,
     /// The dedup key of the held tickets last announced, so a tick doesn't announce them again.
     pub(super) not_ready_announced: Option<String>,
 }

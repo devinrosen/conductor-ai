@@ -493,11 +493,8 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
         // A held ticket's questions, a few lines under its row.
         if label == ParkKind::NotReady.as_str() {
             if let Some(questions) = i.check.as_ref().and_then(|c| c.questions.as_deref()) {
-                let lines: Vec<&str> = questions
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect();
+                let lines: Vec<&str> =
+                    conductor_core::queue::check::question_lines(questions).collect();
                 for line in lines.iter().take(QUESTION_LINES) {
                     out.push_str(&format!("     {}\n", truncate_str(line, 110)));
                 }

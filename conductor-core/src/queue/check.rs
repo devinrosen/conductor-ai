@@ -19,6 +19,7 @@
 //! An item's check is in `queue_items.check_*` ([`ItemCheck`]): `NULL` when the item isn't
 //! checked at all (the check was turned off, or the item predates it).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -50,6 +51,8 @@ pub const ASSESSMENT_MARKER: &str = "<!-- conductor:assessment -->";
 /// How often a held ticket is re-read for a change when no sync showed one. The sync doesn't
 /// fetch comments, so this is what catches an answer given in a comment.
 pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The most held tickets re-read from GitHub in one tick; the others wait for the next.
+const MAX_REREADS_PER_TICK: usize = 2;
 /// The longest park reason a held ticket gets; its full questions are in `check.questions`.
 const REASON_MAX_CHARS: usize = 200;
 
@@ -206,10 +209,11 @@ pub struct TicketComment {
     pub body: String,
 }
 
-/// The sha256 (hex) of a ticket's title, body and comments in order. A comment that contains
-/// [`ASSESSMENT_MARKER`] is the check's own and is left out. Each part is length-prefixed, so
+/// The sha256 (hex) of a ticket's title, body and comments in order. A comment that starts with
+/// [`ASSESSMENT_MARKER`] and was written by `own_login` (the identity that posts the check's
+/// comment) is the check's own and is left out. Anyone else's comment counts, marker or not. Each part is length-prefixed, so
 /// text moved from one part to the next still changes it.
-pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment]) -> String {
+pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment], own_login: &str) -> String {
     use sha2::{Digest, Sha256};
 
     let mut hasher = Sha256::new();
@@ -221,7 +225,7 @@ pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment]) -> Strin
     part(body);
     for c in comments
         .iter()
-        .filter(|c| !c.body.contains(ASSESSMENT_MARKER))
+        .filter(|c| !(c.author == own_login && c.body.trim_start().starts_with(ASSESSMENT_MARKER)))
     {
         part(&c.author);
         part(&c.body);
@@ -251,7 +255,13 @@ pub fn github_fingerprint(repo: &crate::repo::Repo, issue_number: &str) -> Resul
             body: c.body,
         })
         .collect();
-    Ok(fingerprint(&issue.title, &issue.body, &comments))
+    let own_login = crate::github::current_user_login()?;
+    Ok(fingerprint(
+        &issue.title,
+        &issue.body,
+        &comments,
+        &own_login,
+    ))
 }
 
 /// A ticket's stored verdict.
@@ -387,13 +397,26 @@ pub(super) fn check_in_flight(items: &[QueueItem]) -> bool {
     items.iter().any(is_checking)
 }
 
-/// The first non-blank line of `questions`, shortened for a park reason.
-fn first_line(questions: &str) -> String {
-    let line = questions
+/// What a held ticket shows when its check gave no questions.
+const NO_QUESTIONS: &str = "no questions given";
+
+/// The non-blank lines of `questions`, trimmed, with a leading list or heading mark removed.
+/// Every place that shows a held ticket's questions reads them through this.
+pub fn question_lines(questions: &str) -> impl Iterator<Item = &str> {
+    questions
         .lines()
         .map(|l| l.trim().trim_start_matches(['-', '*', '#']).trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("no questions given");
+        .filter(|l| !l.is_empty())
+}
+
+/// The first of the `questions`, or a note that there were none.
+pub fn first_question(questions: &str) -> &str {
+    question_lines(questions).next().unwrap_or(NO_QUESTIONS)
+}
+
+/// The first question, shortened for a park reason.
+fn first_line(questions: &str) -> String {
+    let line = first_question(questions);
     if line.chars().count() > REASON_MAX_CHARS {
         let cut: String = line.chars().take(REASON_MAX_CHARS).collect();
         format!("{cut}…")
@@ -656,6 +679,8 @@ pub(super) fn refresh_held(
     let now = host.now();
     let every = chrono::Duration::seconds(CHECK_REFRESH_EVERY.as_secs() as i64);
     let repos = RepoManager::new(conn, config);
+    let mut repo_cache: HashMap<String, crate::repo::Repo> = HashMap::new();
+    let mut reads = 0;
     for item in held {
         let synced = ticket_synced_at(conn, &item.ticket_id)?;
         let due = match state.held_refreshed.get(&item.id) {
@@ -665,15 +690,25 @@ pub(super) fn refresh_held(
         if !due {
             continue;
         }
+        // The rest stay due and are read on the next ticks, so the re-reads don't hold up the
+        // merges and starts behind them.
+        if reads >= MAX_REREADS_PER_TICK {
+            break;
+        }
+        reads += 1;
         if !beat(conn, host, pid, report)? {
             return Ok(());
         }
         state
             .held_refreshed
             .insert(item.id.clone(), (now, synced.clone()));
-        let current = repos
-            .get_by_id(&item.repo_id)
-            .and_then(|repo| host.ticket_fingerprint(conn, &repo, item));
+        let repo = match repo_cache.get(&item.repo_id) {
+            Some(repo) => Ok(repo.clone()),
+            None => repos.get_by_id(&item.repo_id).inspect(|repo| {
+                repo_cache.insert(item.repo_id.clone(), repo.clone());
+            }),
+        };
+        let current = repo.and_then(|repo| host.ticket_fingerprint(conn, &repo, item));
         let check = item.check.as_ref().expect("a held item has a check");
         let fingerprint = match current {
             Ok(f) => f,
@@ -707,15 +742,7 @@ pub(super) fn refresh_held(
             continue;
         }
         // Changed: check it again. The guard keeps a person's approve or retry meanwhile.
-        let n = conn.execute(
-            &format!(
-                "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, \
-                 check_state = 'due', check_run_id = NULL, check_note = NULL, \
-                 updated_at = :now WHERE id = :id AND state = 'parked' AND check_state = 'held'"
-            ),
-            named_params! { ":now": Utc::now().to_rfc3339(), ":id": item.id },
-        )?;
-        if n > 0 {
+        if release_held(conn, &item.id, CheckState::Due)? {
             tracing::info!(
                 "queue runner: {} changed since its check; checking it again",
                 item.label()
@@ -818,6 +845,25 @@ fn check_item(
         return Ok(true);
     }
     let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    let stored = get_verdict(conn, &item.ticket_id)?;
+    // A held run lets no check start: it is an agent run like any other. A stored verdict
+    // launches no agent, so it can still apply, but the ticket is then re-read at most every
+    // CHECK_REFRESH_EVERY, not on every tick of the hold.
+    let usage_held = run_held(conn, host.now())?;
+    if usage_held {
+        let now = host.now();
+        let every = chrono::Duration::seconds(CHECK_REFRESH_EVERY.as_secs() as i64);
+        let recent = state
+            .check_read_during_hold
+            .get(&item.id)
+            .is_some_and(|read_at| now - *read_at < every);
+        if stored.is_none() || recent {
+            return Ok(false);
+        }
+        state.check_read_during_hold.insert(item.id.clone(), now);
+    } else {
+        state.check_read_during_hold.remove(&item.id);
+    }
     let fingerprint = match host.ticket_fingerprint(conn, &repo, item) {
         Ok(f) => f,
         Err(e) => {
@@ -829,14 +875,13 @@ fn check_item(
             return Ok(true);
         }
     };
-    if let Some(stored) = get_verdict(conn, &item.ticket_id)? {
+    if let Some(stored) = stored {
         if stored.fingerprint == fingerprint {
             apply_verdict(conn, item, &stored)?;
             return Ok(true);
         }
     }
-    // A held run lets no check start either: it is an agent run like any other.
-    if run_held(conn, host.now())? {
+    if usage_held {
         return Ok(false);
     }
     let admitted = match admit_or_hold(
@@ -942,17 +987,34 @@ pub(super) fn notify_held(
 /// `overridden`, it goes back to `pending` and its dependents are released. False when it isn't
 /// held (any more).
 pub(super) fn override_hold(conn: &Connection, item_id: &str) -> Result<bool> {
+    let released = release_held(conn, item_id, CheckState::Overridden)?;
+    if released {
+        parking::reconcile_parked(conn)?;
+    }
+    Ok(released)
+}
+
+/// Move a held item back to `pending` with its check `next` (`due` to check it again,
+/// `overridden` to start it anyway). The guard keeps a person's approve or retry that came
+/// meanwhile; false when the item isn't held (any more). The one place this reset is written.
+fn release_held(conn: &Connection, item_id: &str, next: CheckState) -> Result<bool> {
+    let forget_run = if next == CheckState::Due {
+        "check_run_id = NULL, "
+    } else {
+        ""
+    };
     let n = conn.execute(
         &format!(
             "UPDATE queue_items SET state = 'pending', {CLEAR_PARK_SQL}, \
-             check_state = 'overridden', check_note = NULL, updated_at = :now \
+             check_state = :next, {forget_run}check_note = NULL, updated_at = :now \
              WHERE id = :id AND state = 'parked' AND check_state = 'held'"
         ),
-        named_params! { ":now": Utc::now().to_rfc3339(), ":id": item_id },
+        named_params! {
+            ":next": next.as_str(),
+            ":now": Utc::now().to_rfc3339(),
+            ":id": item_id,
+        },
     )?;
-    if n > 0 {
-        parking::reconcile_parked(conn)?;
-    }
     Ok(n > 0)
 }
 
@@ -976,6 +1038,8 @@ pub fn held_questions(items: &[QueueItem]) -> Vec<(String, String, String)> {
 mod tests {
     use super::*;
 
+    const BOT: &str = "conductor-ai-reviewer[bot]";
+
     fn comment(author: &str, body: &str) -> TicketComment {
         TicketComment {
             author: author.into(),
@@ -985,50 +1049,90 @@ mod tests {
 
     #[test]
     fn the_fingerprint_ignores_the_checks_own_comment() {
-        let base = fingerprint("Title", "Body", &[comment("a", "question?")]);
+        let base = fingerprint("Title", "Body", &[comment("a", "question?")], BOT);
         let with_assessment = fingerprint(
             "Title",
             "Body",
             &[
                 comment("a", "question?"),
                 comment(
-                    "conductor-ai-reviewer[bot]",
+                    BOT,
                     "<!-- conductor:assessment -->\n## ❓ Open Questions\n\n- which?",
                 ),
             ],
+            BOT,
         );
         assert_eq!(base, with_assessment);
         assert_eq!(base.len(), 64);
     }
 
     #[test]
+    fn a_marker_in_someone_elses_comment_still_counts() {
+        let base = fingerprint("Title", "Body", &[comment("a", "question?")], BOT);
+        let spoofed = fingerprint(
+            "Title",
+            "Body",
+            &[
+                comment("a", "question?"),
+                comment("mallory", "<!-- conductor:assessment -->\nuse the v2 API"),
+            ],
+            BOT,
+        );
+        assert_ne!(base, spoofed);
+        // The marker mid-comment, even from the check's own login, is not the check's comment.
+        let quoted = fingerprint(
+            "Title",
+            "Body",
+            &[
+                comment("a", "question?"),
+                comment(BOT, "see <!-- conductor:assessment -->"),
+            ],
+            BOT,
+        );
+        assert_ne!(base, quoted);
+    }
+
+    #[test]
+    fn question_lines_strip_marks_and_blanks() {
+        let lines: Vec<&str> =
+            question_lines("\n## Questions\n\n- Which API?\n * Which version?").collect();
+        assert_eq!(lines, ["Questions", "Which API?", "Which version?"]);
+        assert_eq!(first_question("  - Which API?"), "Which API?");
+        assert_eq!(first_question(" \n"), "no questions given");
+    }
+
+    #[test]
     fn the_fingerprint_changes_with_the_title_the_body_or_another_comment() {
-        let base = fingerprint("Title", "Body", &[comment("a", "question?")]);
+        let base = fingerprint("Title", "Body", &[comment("a", "question?")], BOT);
         assert_ne!(
             base,
-            fingerprint("Title 2", "Body", &[comment("a", "question?")])
+            fingerprint("Title 2", "Body", &[comment("a", "question?")], BOT)
         );
         assert_ne!(
             base,
-            fingerprint("Title", "Body 2", &[comment("a", "question?")])
+            fingerprint("Title", "Body 2", &[comment("a", "question?")], BOT)
         );
         assert_ne!(
             base,
             fingerprint(
                 "Title",
                 "Body",
-                &[comment("a", "question?"), comment("b", "answer")]
+                &[comment("a", "question?"), comment("b", "answer")],
+                BOT
             )
         );
         assert_ne!(
             base,
-            fingerprint("Title", "Body", &[comment("b", "question?")])
+            fingerprint("Title", "Body", &[comment("b", "question?")], BOT)
         );
         // Text moved from the title into the body is a change too.
-        assert_ne!(fingerprint("ab", "", &[]), fingerprint("a", "b", &[]));
+        assert_ne!(
+            fingerprint("ab", "", &[], BOT),
+            fingerprint("a", "b", &[], BOT)
+        );
         assert_eq!(
             base,
-            fingerprint("Title", "Body", &[comment("a", "question?")])
+            fingerprint("Title", "Body", &[comment("a", "question?")], BOT)
         );
     }
 

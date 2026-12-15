@@ -744,18 +744,24 @@ pub(super) fn unparked_labels(conn: &Connection, item: &QueueItem) -> Result<Vec
 /// The assignments that apply `action` to an item: the state it goes to and the runs it
 /// forgets. A resume binds `:step`. Shared by a retry and by the release of a retry that waited
 /// for another item (#3877), so the two can't drift apart.
-pub(super) fn action_assignments(action: RetryAction) -> &'static str {
+pub(super) fn action_assignments(action: RetryAction) -> String {
     match action {
-        RetryAction::MergeAgain => "state = 'approved', merge_run_id = NULL",
+        RetryAction::MergeAgain => "state = 'approved', merge_run_id = NULL".into(),
         RetryAction::StartOver => {
             "state = 'pending', workflow_run_id = NULL, resume_from_step = NULL, \
              already_fixed = NULL"
+                .into()
         }
-        RetryAction::Resume => "state = 'ready', resume_from_step = :step, already_fixed = NULL",
+        RetryAction::Resume => {
+            "state = 'ready', resume_from_step = :step, already_fixed = NULL".into()
+        }
         // `already_fixed` stays: it is the closed item's record of why.
-        RetryAction::CloseAsFixed => "state = 'closed'",
+        RetryAction::CloseAsFixed => "state = 'closed'".into(),
         RetryAction::CheckAgain => {
-            "state = 'pending', check_state = 'due', check_run_id = NULL, check_note = NULL"
+            format!(
+                "state = 'pending', check_state = '{}', check_run_id = NULL, check_note = NULL",
+                super::check::CheckState::Due.as_str()
+            )
         }
     }
 }

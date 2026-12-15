@@ -1014,13 +1014,29 @@ pub fn close_github_issue(owner: &str, repo: &str, issue_number: &str) -> Result
     close_issue_as_completed(owner, repo, issue_number, None)
 }
 
-/// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
 /// One comment of an issue, as [`fetch_issue_text`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssueComment {
     /// The author's login; empty when GitHub doesn't say (a deleted account).
     pub author: String,
     pub body: String,
+}
+
+/// The login `gh` is authenticated as: the author of the comments this install posts (#3872).
+/// Read once per process.
+pub fn current_user_login() -> Result<String> {
+    static LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(login) = LOGIN.get() {
+        return Ok(login.clone());
+    }
+    let output = run_gh(&["api", "user", "--jq", ".login"])?;
+    let login = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if login.is_empty() {
+        return Err(ConductorError::TicketSync(
+            "`gh api user` returned no login".into(),
+        ));
+    }
+    Ok(LOGIN.get_or_init(|| login).clone())
 }
 
 /// An issue's title, body and comments, oldest comment first.
@@ -1082,6 +1098,7 @@ pub fn fetch_issue_text(owner: &str, repo: &str, issue_number: &str) -> Result<I
     })
 }
 
+/// Close a GitHub issue as completed with a comment, via the `gh` CLI (#3891).
 pub fn close_issue_with_comment(
     owner: &str,
     repo: &str,
