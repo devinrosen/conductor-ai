@@ -35,7 +35,7 @@ impl TicketSource {
             }
             "vantage" => Err(ConductorError::TicketSync(
                 "ticket source \"vantage\" is no longer supported: support was removed in \
-                 conductor 0.32.1. Remove it with `conductor repo sources remove <repo> vantage`, \
+                 conductor 0.32.1. Remove it with `conductor repo sources remove --type vantage <repo>`, \
                  or sync these tickets with `conductor tickets upsert`."
                     .to_string(),
             )),
@@ -308,7 +308,10 @@ mod tests {
             ConductorError::TicketSync(msg) => {
                 assert!(msg.contains("vantage"), "unexpected msg: {msg}");
                 assert!(msg.contains("removed"), "unexpected msg: {msg}");
-                assert!(msg.contains("repo sources remove"), "unexpected msg: {msg}");
+                assert!(
+                    msg.contains("conductor repo sources remove --type vantage <repo>"),
+                    "unexpected msg: {msg}"
+                );
             }
             _ => panic!("expected TicketSync error, got {err:?}"),
         }
