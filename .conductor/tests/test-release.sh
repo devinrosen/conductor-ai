@@ -55,7 +55,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 set -- ${args[@]+"${args[@]}"}
-[ -n "$has_repo" ] || [ "$1 $2" = "repo view" ] || echo "$*" >> "$d/norepo"
+# `gh api repos/o/r/...` names the repo in its path (after any --paginate).
+api_path="${2:-}"; [ "${api_path#--}" != "$api_path" ] && api_path="${3:-}"
+[ -n "$has_repo" ] || [ "$1 $2" = "repo view" ] || { [ "$1" = "api" ] && [ "${api_path#repos/}" != "$api_path" ]; } || echo "$*" >> "$d/norepo"
 or() { if [ -f "$d/$1" ]; then cat "$d/$1"; else echo "$2"; fi; }
 out() { if [ -n "$q" ]; then jq -r "$q"; else cat; fi; }
 case "$1 $2" in

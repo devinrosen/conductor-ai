@@ -17,7 +17,7 @@ new_repo() {
   git -C "$seed" remote add origin "$ORIGIN"
   git -C "$seed" push -q origin main 2>/dev/null || die "push failed"
   WT=$(scratch_dir)
-  git clone -q "$ORIGIN" "$WT" 2>/dev/null || die "clone failed"
+  git clone -q -b main "$ORIGIN" "$WT" 2>/dev/null || die "clone failed"
   git -C "$WT" config commit.gpgsign false
   git -C "$WT" checkout -q -b release/0.32.0
   commit_file "$WT" src.txt "x" "feat: something"
