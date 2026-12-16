@@ -730,7 +730,12 @@ fn all_tools() -> Vec<Tool> {
              `action`, `from_step`) waits for that item to merge after conductor_queue_retry with \
              `after`, then the runner retries it; `state` is null once that item left the queue. \
              `needs_person` is false for both. `retry` is null for any item that didn't \
-             fail or wasn't found already fixed. Refreshes pending/ready first, asking `gh` whether each blocker's PR \
+             fail or wasn't found already fixed. `run_status` is the status of a `running`, \
+             `merging` or `gated` item's own run (its verify-and-merge run while merging), null \
+             for other states. Only the queue runner changes `state`: a terminal `run_status` \
+             (completed, failed, cancelled, stopped), or `running` on a `gated` item whose gate \
+             was answered, means the runner hasn't recorded it yet (check `runner.running`). \
+             Refreshes pending/ready first, asking `gh` whether each blocker's PR \
              merged into its base. Same JSON as `conductor queue status --json`, which always has \
              every item and no `finished_hidden`.",
             schema_typed(&[(
@@ -758,8 +763,10 @@ fn all_tools() -> Vec<Tool> {
              being fixed (conductor_queue_fixing) or waiting for another to merge \
              (conductor_queue_retry with `after`) needs no person: the wait doesn't return \
              `parked` for it until the mark runs out or the other item fails, and an item being \
-             fixed keeps `nothing_to_run` from returning. Each item has `waiting_after` and \
-             `being_fixed` as in conductor_queue_status. Pass `repo` to count only those \
+             fixed keeps `nothing_to_run` from returning. Each item has `waiting_after`, \
+             `being_fixed` and `run_status` as in conductor_queue_status. With the runner \
+             stopped, an item whose run ended is still left to run and the wait returns \
+             runner_gone: its terminal `run_status` shows the run ended. Pass `repo` to count only those \
              repos' items. Prefer this over polling conductor_queue_status. Same JSON as \
              `conductor queue wait --json`.",
             schema_typed(&[

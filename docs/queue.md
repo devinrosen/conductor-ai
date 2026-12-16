@@ -50,6 +50,18 @@ already fixed is `closed`: finished, with no PR merged.
   failed item marked as being fixed shows as `waiting` and says `being fixed: <note> (until
   HH:MM)`, and the JSON has a `being_fixed` object (`note`, `since`, `until`) while the mark
   counts; both are `null` otherwise.
+  - **`run_status`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has a
+    `run_status`: the status of a `running`, `merging` or `gated` item's own run (its
+    `verify-and-merge` run while `merging`), read from the run each time; `null` for any other
+    state. Only the runner changes an item's state, so while it is stopped (or until its next
+    poll) an item can stay `running` or `merging` after its run ended (#3951). Then
+    `run_status` is terminal (`completed`, `failed`, `cancelled` or `stopped`) and WAITS ON
+    says `run completed; the runner will update it`, with STATE in muted grey. A `gated` item
+    whose gate was answered and whose run went on (`run_status` `running`) says `gate answered
+    and the run went on; the runner will update it`. Nothing is written: the runner moves the
+    item when it next runs. With no runner, the runner line says `Queue runner: not running
+    (start it with `conductor queue run`); states shown may lag behind their runs until it
+    runs`.
   - **`needs_person`.** Each item in `--json`, `conductor_queue_status` and `GET /api/queue` has
     a `needs_person` boolean. It is true when the item's run or merge waits at a gate a person
     has to answer (`waiting_gate` is set), when it failed, when it needs a sign-off, and when its
@@ -136,8 +148,8 @@ such as an unknown repo.
   run), the `runner` object of `queue status`, and `items`. Each item has `cause` (`gate`,
   `parked`, `dependency` or `left_to_run`), `state`, `parked_reason`, `parked_from`, `sign_off`,
   `waiting_gate` (with the `step_id` an answer has to name), `retry` (see
-  [Failures and retry](#failures-and-retry)) and `run_id`, the run to look at or answer. The
-  cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
+  [Failures and retry](#failures-and-retry)), `run_id`, the run to look at or answer, and
+  `run_status`, as in `queue status`. The cause `parked` covers a failure, a sign-off and an already-fixed item. The text says
   `already fixed:` instead of `failed:` for the last.
 - **`--repo`** counts only that repo's items, for every condition, and can be given more than
   once. The runner is machine-wide, so it is reported as gone only when one of those repos has
@@ -151,6 +163,12 @@ such as an unknown repo.
   while the fix is under way; when its mark runs out it is failed and the wait returns `parked`.
   It doesn't count for `runner_gone`: the runner has nothing to do for it. Each item in `--json`
   also has `waiting_after` and `being_fixed`, as in `queue status`.
+- **Only the runner records what a run did.** The outcomes follow the stored states, so with the
+  runner stopped an item whose run ended is still left to run, and the wait returns
+  `runner_gone` (6). Its `run_status` in `--json` shows the run ended, and the text lists those
+  items under `runs ended, waiting for the runner to record them:` before `next: conductor queue
+  run`. A `left to run:` line adds the same note, for example `left to run: alpha#7 (running;
+  run completed; the runner will update it)`.
 - **A runner whose process is alive but whose heartbeat is old** is reported after another minute
   of awake time, because every heartbeat looks old right after the machine wakes from sleep.
 

@@ -256,6 +256,7 @@ mod tests {
             waiting_after: None,
             person_request: None,
             wait: None,
+            run_status: None,
         }
     }
 

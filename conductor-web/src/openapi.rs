@@ -350,6 +350,7 @@ mod tests {
                     "waiting_after",
                     "being_fixed",
                     "check",
+                    "run_status",
                 ],
             ),
             (
