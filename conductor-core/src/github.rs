@@ -817,6 +817,37 @@ pub fn parse_github_remote(remote_url: &str) -> Option<(String, String)> {
     None
 }
 
+/// The repo's current `(owner, repo)` on GitHub, from `gh api repos/<owner>/<repo>`.
+/// GitHub redirects a renamed or transferred repo, so `full_name` is the new name.
+pub fn fetch_repo_full_name(owner: &str, repo: &str, token: Option<&str>) -> Result<(String, String)> {
+    let path = format!("repos/{owner}/{repo}");
+    let output = run_gh_with_token(&["api", &path, "--jq", ".full_name"], token)?;
+    let full = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    match full.split_once('/') {
+        Some((o, r)) if !o.is_empty() && !r.is_empty() => Ok((o.to_string(), r.to_string())),
+        _ => Err(ConductorError::TicketSync(format!(
+            "unexpected full_name for {owner}/{repo}: {full:?}"
+        ))),
+    }
+}
+
+/// `url` with its `owner/repo` replaced, keeping the URL's form: the prefix up to
+/// `git@github.com:` or `github.com/` (scheme, credentials, `ssh://`) and a `.git` suffix
+/// only if it had one. `None` when [`parse_github_remote`] wouldn't parse `url`.
+pub fn rewrite_github_remote(url: &str, new_owner: &str, new_repo: &str) -> Option<String> {
+    parse_github_remote(url)?;
+    let suffix = if url.ends_with(".git") { ".git" } else { "" };
+    let prefix_len = if url.starts_with("git@github.com:") {
+        "git@github.com:".len()
+    } else {
+        url.find("github.com/")? + "github.com/".len()
+    };
+    Some(format!(
+        "{}{new_owner}/{new_repo}{suffix}",
+        &url[..prefix_len]
+    ))
+}
+
 /// Rich PR detail returned by [`get_pr_detail`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrDetail {
@@ -1428,6 +1459,35 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn rewrite_github_remote_keeps_form() {
+        let cases = [
+            ("https://github.com/old/app.git", "https://github.com/new/apple.git"),
+            ("https://github.com/old/app", "https://github.com/new/apple"),
+            ("git@github.com:old/app.git", "git@github.com:new/apple.git"),
+            ("git@github.com:old/app", "git@github.com:new/apple"),
+            ("ssh://git@github.com/old/app.git", "ssh://git@github.com/new/apple.git"),
+            ("https://tok@github.com/old/app", "https://tok@github.com/new/apple"),
+        ];
+        for (old, want) in cases {
+            let got = rewrite_github_remote(old, "new", "apple").unwrap();
+            assert_eq!(got, want, "{old}");
+            assert_eq!(
+                parse_github_remote(&got),
+                Some(("new".to_string(), "apple".to_string())),
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrite_github_remote_rejects_non_github() {
+        assert_eq!(
+            rewrite_github_remote("https://gitlab.com/old/app.git", "new", "apple"),
+            None
+        );
+    }
 
     #[test]
     fn test_normalize_milestone() {

@@ -3553,3 +3553,241 @@ fn test_resolve_any_repo_two_source_types_in_one_repo_lists_ulids() {
         assert!(err.contains(&t.source_type), "{err}");
     }
 }
+
+mod rename_heal {
+    use super::*;
+    use crate::error::ConductorError;
+    use crate::github_deps::{DepRef, GithubDeps};
+
+    /// `r1` with `remote` as its remote URL and, when given, one issue source.
+    fn setup(remote: &str, source: Option<(&str, &str)>) -> Connection {
+        let conn = setup_db();
+        conn.execute(
+            "UPDATE repos SET remote_url = ?1 WHERE id = 'r1'",
+            [remote],
+        )
+        .unwrap();
+        if let Some((ty, cfg)) = source {
+            conn.execute(
+                "INSERT INTO repo_issue_sources (id, repo_id, source_type, config_json) \
+                 VALUES ('s1', 'r1', ?1, ?2)",
+                [ty, cfg],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn remote_of(conn: &Connection, id: &str) -> String {
+        conn.query_row("SELECT remote_url FROM repos WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    fn source_cfg(conn: &Connection) -> String {
+        conn.query_row(
+            "SELECT config_json FROM repo_issue_sources WHERE id = 's1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn heal(conn: &Connection, new: (&str, &str)) -> RenameCheck {
+        let remote = remote_of(conn, "r1");
+        heal_github_rename_with(conn, "r1", "test-repo", &remote, |_, _| {
+            Ok((new.0.to_string(), new.1.to_string()))
+        })
+        .unwrap()
+    }
+
+    /// Ticket 2 is blocked by `new/apple#1` through its GitHub relation.
+    fn upsert_dep_batch(conn: &Connection) {
+        let blocked = TicketInput {
+            github_deps: Some(GithubDeps {
+                header: None,
+                body: vec![],
+                relation: Some(vec![DepRef::Issue {
+                    repo: Some(("new".to_string(), "apple".to_string())),
+                    number: 1,
+                }]),
+            }),
+            ..make_ticket("2", "two")
+        };
+        TicketSyncer::new(conn)
+            .upsert_tickets("r1", &[make_ticket("1", "one"), blocked])
+            .unwrap();
+    }
+
+    fn blocker_ids(conn: &Connection) -> Vec<String> {
+        let syncer = TicketSyncer::new(conn);
+        let t = syncer.get_by_source_id("r1", "2").unwrap();
+        syncer
+            .get_blocker_origins(&t.id)
+            .unwrap()
+            .into_iter()
+            .map(|(b, _)| b.source_id)
+            .collect()
+    }
+
+    #[test]
+    fn rename_updates_remote_and_source_and_keeps_dependency() {
+        // Without the heal, the link under the new name is dropped.
+        let conn = setup(
+            "https://github.com/old/app.git",
+            Some(("github", r#"{"owner":"old","repo":"app"}"#)),
+        );
+        upsert_dep_batch(&conn);
+        assert!(blocker_ids(&conn).is_empty());
+
+        let conn = setup(
+            "https://github.com/old/app.git",
+            Some(("github", r#"{"owner":"old","repo":"app","extra":1}"#)),
+        );
+        let got = heal(&conn, ("new", "apple"));
+        assert_eq!(
+            got,
+            RenameCheck::Renamed {
+                old: ("old".to_string(), "app".to_string()),
+                new: ("new".to_string(), "apple".to_string()),
+                remote_url: "https://github.com/new/apple.git".to_string(),
+                sources_updated: 1,
+            }
+        );
+        assert_eq!(remote_of(&conn, "r1"), "https://github.com/new/apple.git");
+        let cfg: serde_json::Value = serde_json::from_str(&source_cfg(&conn)).unwrap();
+        assert_eq!(cfg["owner"], "new");
+        assert_eq!(cfg["repo"], "apple");
+        assert_eq!(cfg["extra"], 1);
+
+        upsert_dep_batch(&conn);
+        assert_eq!(blocker_ids(&conn), vec!["1".to_string()]);
+    }
+
+    #[test]
+    fn ssh_form_without_git_suffix_is_kept() {
+        let conn = setup("git@github.com:old/app", None);
+        heal(&conn, ("new", "apple"));
+        assert_eq!(remote_of(&conn, "r1"), "git@github.com:new/apple");
+    }
+
+    #[test]
+    fn source_pointing_at_another_repo_is_left_alone() {
+        let cfg = r#"{"owner":"acme","repo":"issues"}"#;
+        let conn = setup("https://github.com/old/app", Some(("github", cfg)));
+        let got = heal(&conn, ("new", "apple"));
+        assert!(matches!(
+            got,
+            RenameCheck::Renamed {
+                sources_updated: 0,
+                ..
+            }
+        ));
+        assert_eq!(remote_of(&conn, "r1"), "https://github.com/new/apple");
+        assert_eq!(source_cfg(&conn), cfg);
+    }
+
+    #[test]
+    fn lookup_failure_changes_nothing() {
+        let cfg = r#"{"owner":"old","repo":"app"}"#;
+        let conn = setup("https://github.com/old/app.git", Some(("github", cfg)));
+        let got = heal_github_rename_with(
+            &conn,
+            "r1",
+            "test-repo",
+            "https://github.com/old/app.git",
+            |_, _| Err(ConductorError::TicketSync("offline".to_string())),
+        )
+        .unwrap();
+        assert!(matches!(got, RenameCheck::LookupFailed(_)));
+        assert_eq!(remote_of(&conn, "r1"), "https://github.com/old/app.git");
+        assert_eq!(source_cfg(&conn), cfg);
+    }
+
+    #[test]
+    fn name_held_by_another_repo_changes_nothing() {
+        let cfg = r#"{"owner":"old","repo":"app"}"#;
+        let conn = setup("https://github.com/old/app.git", Some(("github", cfg)));
+        crate::test_helpers::insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        conn.execute(
+            "UPDATE repos SET remote_url = 'https://github.com/new/apple' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+        let got = heal(&conn, ("New", "Apple"));
+        assert_eq!(
+            got,
+            RenameCheck::Conflict {
+                other_slug: "other".to_string(),
+                new_name: "New/Apple".to_string(),
+            }
+        );
+        assert_eq!(remote_of(&conn, "r1"), "https://github.com/old/app.git");
+        assert_eq!(remote_of(&conn, "r2"), "https://github.com/new/apple");
+        assert_eq!(source_cfg(&conn), cfg);
+    }
+
+    #[test]
+    fn case_only_difference_is_unchanged() {
+        let conn = setup("https://github.com/old/app.git", None);
+        assert_eq!(heal(&conn, ("Old", "App")), RenameCheck::Unchanged);
+        assert_eq!(remote_of(&conn, "r1"), "https://github.com/old/app.git");
+    }
+
+    #[test]
+    fn rename_leaves_identity_tickets_and_worktrees_alone() {
+        let conn = setup("https://github.com/old/app.git", None);
+        TicketSyncer::new(&conn)
+            .upsert_tickets("r1", &[make_ticket("1", "one")])
+            .unwrap();
+        let repo_row = |conn: &Connection| -> (String, String, String, String) {
+            conn.query_row(
+                "SELECT id, slug, local_path, workspace_dir FROM repos WHERE id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let ticket_row = |conn: &Connection| -> (String, String, String, String) {
+            conn.query_row(
+                "SELECT id, repo_id, title, synced_at FROM tickets WHERE source_id = '1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let worktree_row = |conn: &Connection| -> (String, String, String, String) {
+            conn.query_row(
+                "SELECT id, repo_id, slug, path FROM worktrees WHERE id = 'w1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        let before = (repo_row(&conn), ticket_row(&conn), worktree_row(&conn));
+        assert!(matches!(
+            heal(&conn, ("new", "apple")),
+            RenameCheck::Renamed { .. }
+        ));
+        let after = (repo_row(&conn), ticket_row(&conn), worktree_row(&conn));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn jira_only_repo_skips_the_lookup() {
+        let conn = setup(
+            "https://github.com/old/app.git",
+            Some(("jira", r#"{"jql":"project = X","url":"https://x"}"#)),
+        );
+        let got = heal_github_rename_with(
+            &conn,
+            "r1",
+            "test-repo",
+            "https://github.com/old/app.git",
+            |_, _| panic!("lookup must not run for a Jira-only repo"),
+        )
+        .unwrap();
+        assert_eq!(got, RenameCheck::NotGitHub);
+    }
+}

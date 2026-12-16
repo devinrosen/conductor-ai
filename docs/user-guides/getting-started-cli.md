@@ -44,6 +44,23 @@ conductor repo register https://github.com/your-org/your-repo
 
 Conductor stores all state in `~/.conductor/conductor.db`. Nothing is written into your repo except the `.conductor/` directory (workflows, agents, prompts) which you manage yourself.
 
+### Ticket sync
+
+```bash
+conductor tickets sync               # every registered repo
+conductor tickets sync your-repo     # one repo
+```
+
+This pulls the repo's issues (and their dependency links) into conductor. The MCP tool `conductor_sync_tickets` and the TUI's background sync do the same.
+
+**A repo renamed on GitHub.** At the start of a full sync, conductor asks GitHub for the repo's current name (`gh api repos/<owner>/<repo>`, which follows a rename or transfer). If the name changed, ignoring case, it:
+
+- updates the repo's saved remote URL to the new `owner/repo`, keeping its form: an https URL stays https, a `git@github.com:` URL stays SSH, and a `.git` suffix stays only if it was there;
+- updates the repo's GitHub issue source, but only when it pointed at the old name (a source that points at another repo is left alone);
+- logs one info line, for example `repo your-repo was renamed on GitHub: your-org/old-name → your-org/new-name; updated its remote URL and issue source`.
+
+The sync then runs as usual, so dependency links GitHub reports under the new name resolve on that same sync. If the lookup fails (offline, a `gh` error, a deleted repo), or another registered repo already has the new name, nothing changes and the sync goes on; in the second case conductor warns that both repos claim the name. The repo's slug, local path and workspace directory stay as they were (see #3962). A Jira-only repo skips the lookup, and a single-ticket refresh doesn't check for a rename.
+
 ## Running workflows
 
 ### Against a PR (no worktree needed)
