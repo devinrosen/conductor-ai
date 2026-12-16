@@ -705,8 +705,8 @@ fn all_tools() -> Vec<Tool> {
              `answered_at`); null otherwise. `waiting_for_merge` names the approved or merging item a `ready` \
              one waits for, because both have the same repo and base, or the merge that a `merging` \
              item whose gate is answered lets go first (`repo`, `ticket`, \
-             `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers four \
-             things, with the reason in `parked_reason`, and a fifth: its check found the ticket \
+             `base_branch`, `state`, `pr_number`); null otherwise. State `parked` covers five \
+             things, with the reason in `parked_reason`, and a sixth: its check found the ticket \
              not ready (`check.state` `held`, the questions in `check.questions`): it needs a \
              person, who answers on the ticket (it is checked again once it changes), calls \
              conductor_queue_approve to start it anyway or conductor_queue_retry to check it \
@@ -718,8 +718,14 @@ fn all_tools() -> Vec<Tool> {
              fixed on the base (`already_fixed` set, with `run_id`, `base`, `fixed_by` and the \
              evidence `comment_url`): nothing failed, a person confirms it, and `retry.options` \
              offers `close_as_fixed` (recommended: closes the issue and finishes the item as \
-             state `closed`, which counts as done for the items waiting on it) and `start_over`. The item failed (`parked_from` `run` or \
-             `merge`): call it failed, and `retry.options` lists what conductor_queue_retry can \
+             state `closed`, which counts as done for the items waiting on it) and `start_over`. Its PR is held for a person to merge (`parked_from` `merge` and \
+             `parked_reason` starting `held for a person to merge: `, then the matching \
+             `[[queue.hold_merge]]` rule's reason): nothing failed, so don't call it failed; show \
+             it as held. It needs no action (`needs_person` false, `retry` null, `wait` names its \
+             own PR's merge): it leaves the queue when its PR merges or closes, and the items \
+             waiting on it wait for that merge. conductor_queue_retry and conductor_queue_approve \
+             refuse it. The item failed (`parked_from` `run`, or `merge` without the hold \
+             prefix): call it failed, and `retry.options` lists what conductor_queue_retry can \
              do, the recommended one first, each with `action` (`merge_again`, `resume`, \
              `start_over` or `close_as_fixed`), `from_step` to pass on and `description`. It needs a sign-off \
              (`sign_off` `needed`). Or it only waits on another item (`parked_from` \
@@ -729,7 +735,7 @@ fn all_tools() -> Vec<Tool> {
              `pending` item with `waiting_after` set (`item_id`, `repo`, `ticket`, `state`, \
              `action`, `from_step`) waits for that item to merge after conductor_queue_retry with \
              `after`, then the runner retries it; `state` is null once that item left the queue. \
-             `needs_person` is false for both. `retry` is null for any item that didn't \
+             `needs_person` is false for both, and for a held item. `retry` is null for any item that didn't \
              fail or wasn't found already fixed. `run_status` is the status of a `running`, \
              `merging` or `gated` item's own run (its verify-and-merge run while merging), null \
              for other states. Only the queue runner changes `state`: a terminal `run_status` \
@@ -887,7 +893,8 @@ fn all_tools() -> Vec<Tool> {
              the sign-off and squash-merges it. Only for a repo whose verify-and-merge is older \
              than pipeline base 0.31.0: a newer one asks for the sign-off at its `human_review` \
              gate, shown in `waiting_gate`, and conductor_approve_gate answers it. Refused for \
-             any other item, and when the \
+             any other item, including one held for a person to merge (its `parked_reason` \
+             starts `held for a person to merge: `), and when the \
              repo's verify-and-merge workflow has no `sign_off` input (update it from the \
              template). On an item its check held as not ready (`check.state` `held`), it \
              starts the item anyway instead, without checking it again: the item goes back to \
@@ -912,7 +919,8 @@ fn all_tools() -> Vec<Tool> {
              closed as completed with a link to the evidence, the item becomes `closed` and the \
              items waiting on it become ready; without an action it starts over. Refused for an \
              item that only waits on another (retry that one), for an item waiting for a sign-off \
-             (`conductor_queue_approve`) and for one that didn't fail. A retry of an item being \
+             (`conductor_queue_approve`), for one held for a person to merge (its `parked_reason` \
+             starts `held for a person to merge: `) and for one that didn't fail. A retry of an item being \
              fixed ends the mark. With `after` the retry waits for that queued ticket to merge \
              (or be closed as fixed): the item becomes `pending` with `waiting_after` set and \
              needs no person, and the runner then does the retry (a ticket run gets the new base \
@@ -1438,6 +1446,31 @@ mod tests {
     use super::test_helpers::make_test_conductor;
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn queue_descriptions_name_the_merge_hold_prefix() {
+        let tools = conductor_tools();
+        let description_of = |name: &str| {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            tool.description.as_deref().unwrap_or_default().to_string()
+        };
+        for name in [
+            "conductor_queue_status",
+            "conductor_queue_approve",
+            "conductor_queue_retry",
+        ] {
+            let description = description_of(name);
+            assert!(
+                description.contains(conductor_core::queue::MERGE_HOLD_PREFIX.trim_end()),
+                "{name}: {description}"
+            );
+        }
+        let status = description_of("conductor_queue_status");
+        assert!(
+            status.contains("`merge` without the hold prefix"),
+            "{status}"
+        );
+    }
 
     #[test]
     fn create_gh_issue_labels_schema_accepts_string_or_array() {
