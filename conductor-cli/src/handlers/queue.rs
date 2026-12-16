@@ -459,14 +459,14 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             e.waiting_on
                 .iter()
                 .map(|w| {
-                    let note = if w.reason == "not_merged" {
+                    let note = if w.is_not_merged() {
                         String::new()
                     } else {
                         format!(" [{}]", w.reason)
                     };
                     let origin = match w.origin.as_str() {
-                        "github_body" => " (body)",
-                        "github_relation" => " (gh)",
+                        conductor_core::queue::readiness::ORIGIN_GITHUB_BODY => " (body)",
+                        conductor_core::queue::readiness::ORIGIN_GITHUB_RELATION => " (gh)",
                         _ => "",
                     };
                     format!(

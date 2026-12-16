@@ -456,8 +456,11 @@ impl<'a> TicketSyncer<'a> {
                 .relation
                 .iter()
                 .flatten()
-                .map(|r| (r, "github_relation"));
-            let body = deps.body.iter().map(|r| (r, "github_body"));
+                .map(|r| (r, crate::queue::readiness::ORIGIN_GITHUB_RELATION));
+            let body = deps
+                .body
+                .iter()
+                .map(|r| (r, crate::queue::readiness::ORIGIN_GITHUB_BODY));
             for (dep, origin) in relation.chain(body) {
                 let Some(blocker_id) = resolve_github_ref(
                     &tx,
