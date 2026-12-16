@@ -1,0 +1,399 @@
+# conductor pipeline
+
+<!-- Generated from the clap definitions: don't edit. Run `cargo run --bin gen-cli-docs` instead. -->
+
+```text
+Shared pipeline tooling: compare a repo's .conductor/ with conductor's own
+
+Usage: conductor pipeline <COMMAND>
+
+Commands:
+  drift              Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests) with conductor-ai's pipeline base, listing unchanged copies, overrides, missing and repo-only files
+  fetch              Download a released pipeline base into ~/.conductor/pipeline-base/<version>/, verifying its SHA-256. A version already cached is used without the network
+  bump               Move a registered repo to a newer pipeline base and open the PR
+  smoke              Validate and smoke every registered repo that pins a pipeline base against an unreleased base, before releasing it (#3594)
+  verify-config      Parse and validate a repo's .conductor/verify.toml, the settings of the pipeline's verify, lint, smoke and detect scripts, and print them (#3705)
+  verify-plan        Decide which checks the pipeline's verify.sh runs for the current change and print the plan as JSON (#3706)
+  review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
+  hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
+  commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
+  pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` section into an existing PR body
+  review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON
+  help               Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor pipeline drift
+
+```text
+Compare a repo's .conductor/ (workflows, scripts, agents, prompts, schemas, tests) with conductor-ai's pipeline base, listing unchanged copies, overrides, missing and repo-only files.
+
+The reference is the git ref given with --base, else the base pinned in the repo's .conductor/pipeline.toml (fetched on first use), else the installed version's tag.
+
+Exit status: 0 with no drift, 2 when there are overrides or missing files, 1 on an error. Without --repo it compares the git repo of the current directory and needs no database.
+
+Usage: conductor pipeline drift [OPTIONS]
+
+Options:
+      --repo <REPO>
+          Registered repo slug (default: the git repo of the current directory)
+
+      --base <BASE>
+          conductor-ai git ref to compare with (default: the repo's pinned base, else the installed version's tag, vX.Y.Z)
+
+      --since <SINCE>
+          Released base version X.Y.Z to compare the base's own copies with: overrides whose base copy changed since then are marked and listed first, with the base's diff (fetched like a pin)
+
+      --json
+          Print JSON instead of text
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline fetch
+
+```text
+Download a released pipeline base into ~/.conductor/pipeline-base/<version>/, verifying its SHA-256. A version already cached is used without the network.
+
+The version defaults to the base pinned in .conductor/pipeline.toml of --repo or of the git repo of the current directory. Needs no database unless --repo is given.
+
+Usage: conductor pipeline fetch [OPTIONS] [VERSION]
+
+Arguments:
+  [VERSION]
+          Base version, X.Y.Z (default: the repo's pin)
+
+Options:
+      --repo <REPO>
+          Registered repo slug whose pin to use (default: the git repo of the current directory)
+
+      --force
+          Download again even when the version is cached
+
+      --json
+          Print JSON instead of text
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline bump
+
+```text
+Move a registered repo to a newer pipeline base and open the PR.
+
+In a conductor worktree (chore-pipeline-base-X-Y-Z, from --from or the repo's default branch) it rewrites the pin in .conductor/pipeline.toml, fetches the base and deletes every repo file identical to it, and every unchanged copy of the old base (listed separately; --keep-stale keeps those as overrides marked stale). A deleted path named under .github/ is reported as a warning. Overrides that remain are listed with their line counts and never deleted; those whose base copy changed between the old pin and the new one are marked "base changed since your pin" and listed first, with the base's diff. It then runs `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr, review-pr, quick-fix-pr and verify-and-merge. Any failure stops before the commit, push and PR, leaving the changes in the worktree. Otherwise it commits .conductor/, pushes and opens a PR listing the deleted files, the overrides kept, the checks and `## Smokes`, and the release notes of every version skipped.
+
+Without --ticket, the smokes of ticket-to-pr and quick-fix-pr use the repo's most recent known ticket (open first), without linking or closing it; a repo with no known tickets skips them. A smoke whose required input has no value is skipped, not failed. --dry-run only prints what would be deleted and kept, without a worktree or any check.
+
+Exit status: 0 when the PR was opened (or --dry-run), 1 on an error or a failed check.
+
+Usage: conductor pipeline bump [OPTIONS] <VERSION>
+
+Arguments:
+  <VERSION>
+          Base version to move to, X.Y.Z (must be newer than the repo's pin)
+
+Options:
+      --repo <REPO>
+          Registered repo slug (default: the registered repo of the current directory)
+
+      --ticket <TICKET>
+          Conductor ticket ID: links the worktree, so the smokes find their ticket, and adds its number to the PR title and a Closes line (GitHub issues of the repo). Without it the smokes use the repo's most recent known ticket
+
+      --from <FROM>
+          Branch the worktree starts from and the PR targets (default: the repo's default)
+
+      --dry-run
+          Print what would be deleted and kept; no worktree, checks or PR
+
+      --keep-stale
+          Keep repo files identical to the old base (but not the new one) as overrides instead of deleting them
+
+      --json
+          Print JSON instead of text
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline smoke
+
+```text
+Validate and smoke every registered repo that pins a pipeline base against an unreleased base, before releasing it (#3594).
+
+--base-dir is an unpacked scripts/release/package-base.sh output (scripts/release/smoke-downstream.sh builds one from a branch and calls this). For each registered repo whose default branch pins a base (conductor-ai itself excluded), it creates a throwaway conductor worktree (chore-base-smoke-<commit>) from the default branch and runs `workflow validate --all` and the dry-run smokes of ticket-to-pr, iterate-pr, review-pr, quick-fix-pr and verify-and-merge there with CONDUCTOR_PIPELINE_BASE_DIR set, so the base layer is the unreleased one whatever version the repo pins. The worktree is deleted afterwards and never pushed.
+
+Without --ticket, the ticket smokes use each repo's most recent known ticket; a repo with none skips them. A repo without a pin is skipped.
+
+Exit status: 0 when every check passed or was skipped, 1 when any failed.
+
+Usage: conductor pipeline smoke [OPTIONS] --base-dir <DIR>
+
+Options:
+      --base-dir <DIR>
+          Unpacked pipeline base to test (holds .conductor/pipeline-base.toml)
+
+      --repo <SLUG>
+          Registered repo slug to smoke (repeatable; default: every repo that pins a base)
+
+      --ticket <TICKET>
+          Conductor ticket ID for the ticket smokes (needs exactly one --repo)
+
+      --keep-worktrees
+          Keep each throwaway worktree instead of deleting it
+
+      --json
+          Print JSON instead of text
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline verify-config
+
+```text
+Parse and validate a repo's .conductor/verify.toml, the settings of the pipeline's verify, lint, smoke and detect scripts, and print them (#3705).
+
+`--format sh` prints the `VC_*` shell assignments that `vc_load` in lib-verify-config.sh evals; `--format json` prints the same settings as JSON. A missing file prints the defaults. Reads no database and no conductor config.
+
+Exit status: 0, or 1 on a config error, printed on stderr as `<file>:<line>: <message>` (`<file>: <message>` for a rule about the whole file).
+
+Usage: conductor pipeline verify-config [OPTIONS]
+
+Options:
+      --repo <DIR>
+          Directory whose .conductor/verify.toml to read (default: the current directory)
+
+      --file <PATH>
+          The config file to read instead, named as given in the output and errors
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - sh:   `VC_*` shell assignments, single-quoted, for `eval`
+          - json: The settings as JSON
+
+          [default: sh]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline verify-plan
+
+```text
+Decide which checks the pipeline's verify.sh runs for the current change and print the plan as JSON (#3706).
+
+The changed files are the diff against the merge base with the base branch plus the untracked files (or `--paths`). The plan names the crates to test and lint, whether `cargo build`, `workflow validate`, the dry-run smokes (with the workflows and their callers), the pipeline script tests and the `[commands]` run, or the message when nothing needs checking. A failed diff is not an error: the plan has `"unknown_diff": true` and checks everything. Warnings go to stderr. Reads no database and no conductor config.
+
+Exit status: 0, or 1 on a verify.toml error or when the crates can't be resolved, printed on stderr.
+
+Usage: conductor pipeline verify-plan [OPTIONS]
+
+Options:
+      --repo <DIR>
+          The repo or worktree root (default: the current directory)
+
+      --file <PATH>
+          The verify.toml to read instead of <repo>/.conductor/verify.toml, named as given
+
+      --base <REF>
+          The base branch (default: $FEATURE_BASE_BRANCH, else main)
+
+      --paths <FILE>
+          Read the changed paths, one per line, from FILE (`-`: stdin) instead of git
+
+      --smokes-only
+          Print only the smoke targets ({smokes, smoke_skips}); resolves no crates
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - json: The plan as one line of JSON
+
+          [default: json]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline review-state
+
+```text
+Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT.
+
+Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable. The rules are conductor-core's `pipeline::review_state`. Reads no database and no conductor config. Reads files at git HEAD in the current directory, to check the line review-reply-check quotes for a finding it says is still open (#3866).
+
+Exit status: 0, or 1 with the fail-closed aggregate (never an approval) when the prior contexts aren't a JSON array or hold no reviewer output; the reason goes to stderr.
+
+Usage: conductor pipeline review-state [OPTIONS]
+
+Options:
+      --input <FILE>
+          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+
+      --warnings-block <BOOL>
+          Whether warning findings block (`[review] warnings_block`, which the script reads)
+
+          [default: true]
+          [possible values: true, false]
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - json: One line of JSON, the step's FLOW_OUTPUT
+
+          [default: json]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline hook-context
+
+```text
+Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT.
+
+Reads the engine's prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable; anything but a JSON array counts as `[]`. The PR number, URL and head SHA are passed in (the script resolves them with gh and git). Reads no database and no conductor config.
+
+Exit status: 0. When a value can't be read, every hook_* value is empty and the reason goes to stderr.
+
+Usage: conductor pipeline hook-context [OPTIONS]
+
+Options:
+      --input <FILE>
+          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+
+      --pr-number <N>
+          The PR number ("" when unknown)
+
+          [default: ""]
+
+      --pr-url <URL>
+          The PR URL ("" when unknown)
+
+          [default: ""]
+
+      --head-sha <SHA>
+          The head commit SHA ("" when unknown)
+
+          [default: ""]
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - json: One line of JSON, the step's FLOW_OUTPUT
+
+          [default: json]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline commit-message
+
+```text
+Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh.
+
+Reads the PR as `gh pr view --json title,body,commits` prints it. The subject is `<title> (#N)`; the body is the PR's Summary (or first paragraph) without HTML comments or sentences naming a local path, a `Closes #N` line per linked issue, and the commits' Co-Authored-By and Claude-Session trailers, deduplicated. The rules are conductor-core's `pipeline::commit_message`. Reads no database and no conductor config.
+
+Exit status: 0, or 1 when the PR JSON can't be read or the PR number isn't a number, printed on stderr.
+
+Usage: conductor pipeline commit-message [OPTIONS] --pr-json <FILE>
+
+Options:
+      --pr-json <FILE>
+          The PR JSON file (`-`: stdin)
+
+      --pr-number <N>
+          The PR number (default: $PR_NUMBER)
+
+      --issues <NUMBERS>
+          The linked issue numbers, separated by spaces (default: $LINKED_ISSUES; a `{{...}}` placeholder counts as none)
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - json: One line of JSON: `{"subject": …, "body": …}`
+          - text: `Subject: …`, `Body:` and the body, as squash-merge.sh's dry run prints it
+
+          [default: json]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline pr-body
+
+```text
+Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` section into an existing PR body.
+
+Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable, and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database and no conductor config.
+
+With `--replace-in FILE` (only with `--section smokes`), prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks and open questions`, else before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a push. The section is `--section-file`'s text when given, else built from the prior contexts; without one the body is printed unchanged.
+
+Exit status: 0 (with no output when there is nothing to write), or 1: with nothing on stderr when the prior contexts are empty or a bare `{{...}}` template, with the reason on stderr when they can't be read.
+
+Usage: conductor pipeline pr-body [OPTIONS]
+
+Options:
+      --input <FILE>
+          Read the prior_contexts JSON from FILE (`-`: stdin) instead of $PRIOR_CONTEXTS
+
+      --section <SECTION>
+          The text to print (default: $PR_BODY_SECTION, else the whole body)
+
+          Possible values:
+          - full:      The whole description
+          - smokes:    Only the `## Smokes` section
+          - decisions: Only the Decisions text, without its heading
+
+      --replace-in <FILE>
+          The PR body file to put the `## Smokes` section in
+
+      --section-file <FILE>
+          The rendered `## Smokes` section to put in `--replace-in`'s body
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline review-acceptance
+
+```text
+Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON.
+
+The answer comes from the gate's own row in conductor's database, never from a review, a comment or an agent's output. "Review stop" below and in `reason` means either gate. `--gate-run` reads the newest review stop of one iterate-pr run, for record-review-acceptance.sh. `--for-run` with `--pr` and `--head` finds the newest one about that PR and commit in the calling run's repo, for check-pr-ready.sh. The rules are conductor-core's `workflow::review_acceptance`. Opens the database read-only and never migrates it.
+
+Prints `accepted` and `reason` (why not, "" when accepted), and for an acceptance also `run_id`, `gate_step_id`, `pr_number`, `head_sha`, `review_id`, `accepted_by`, `accepted_at`, `note`, `findings` and `recorded` (posted on the PR).
+
+Exit status: 0 for either answer, 1 on an error.
+
+Usage: conductor pipeline review-acceptance [OPTIONS]
+
+Options:
+      --gate-run <RUN_ID>
+          The iterate-pr run whose review stop to read
+
+      --for-run <RUN_ID>
+          The run that asks; its repo is searched for the review stop
+
+      --pr <N>
+          The PR number
+
+      --head <SHA>
+          The reviewed commit, the full SHA
+
+  -h, --help
+          Print help (see a summary with '-h')
+```

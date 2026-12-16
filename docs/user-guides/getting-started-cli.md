@@ -2,6 +2,8 @@
 
 This guide is for teams that want to use `conductor` as a standalone command-line tool — running workflows, managing worktrees, and interacting with agents — without the TUI or API server running.
 
+For every command, argument and option, see the [CLI reference](../cli/README.md), generated from the `--help` text.
+
 ## Prerequisites
 
 - **macOS or Linux**
