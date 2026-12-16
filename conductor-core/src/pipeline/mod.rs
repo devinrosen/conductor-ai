@@ -13,6 +13,7 @@ pub mod isolation;
 pub mod models;
 pub mod pin;
 pub mod pr_body;
+pub mod queue_config;
 pub mod resolve;
 pub mod review_state;
 pub mod smoke;
@@ -52,6 +53,7 @@ pub use pin::{
     ReviewConfig, ReviewDelivery,
 };
 pub use pr_body::{pr_body, replace_smokes_section, PrBodyError, Section as PrBodySection};
+pub use queue_config::{read_hold_merge_rules, HoldMergeRule, QueueConfig};
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,

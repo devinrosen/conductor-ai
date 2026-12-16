@@ -51,7 +51,16 @@ pub enum ParkKind {
     /// Its check found the ticket not ready (#3872): a person answers on the ticket, which checks
     /// it again, or starts it anyway (`queue approve`).
     NotReady,
+    /// Its ticket run finished and its PR matches a `[[queue.hold_merge]]` rule (#3920): a person
+    /// merges it, not the queue. It needs no action and isn't a root: it leaves the queue when the
+    /// PR merges, and its dependents wait on that merge.
+    Held,
 }
+
+/// The reason prefix of a held item (#3920). The hold is stored as a merge-lane park
+/// (`parked_from = 'merge'`) whose reason starts with this, followed by the matching rule's
+/// reason, so no migration is needed. Only [`super::runner`] writes it.
+pub const MERGE_HOLD_PREFIX: &str = "held for a person to merge: ";
 
 impl ParkKind {
     pub fn as_str(self) -> &'static str {
@@ -62,6 +71,7 @@ impl ParkKind {
             ParkKind::AlreadyFixed => "already-fixed",
             ParkKind::BeingFixed => "waiting",
             ParkKind::NotReady => "not-ready",
+            ParkKind::Held => "held",
         }
     }
 }
@@ -94,14 +104,32 @@ fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
         }
         (QueueState::Parked, Some(SignOff::Needed), _) => Some(ParkKind::SignOff),
         (QueueState::Parked, _, Some(ParkedFrom::Dependency)) => Some(ParkKind::Waiting),
+        (QueueState::Parked, _, Some(ParkedFrom::Merge)) if is_merge_hold(item) => {
+            Some(ParkKind::Held)
+        }
         (QueueState::Parked, _, _) => Some(ParkKind::Failed),
         _ => None,
     }
 }
 
+/// Whether a parked item's reason is a merge hold's ([`MERGE_HOLD_PREFIX`]).
+fn is_merge_hold(item: &QueueItem) -> bool {
+    item.parked_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(MERGE_HOLD_PREFIX))
+}
+
+/// The rule's reason of a held item: its parked reason without [`MERGE_HOLD_PREFIX`].
+pub fn hold_reason(item: &QueueItem) -> Option<&str> {
+    item.parked_reason
+        .as_deref()
+        .and_then(|r| r.strip_prefix(MERGE_HOLD_PREFIX))
+}
+
 /// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
 /// sign-off, it waits for a person to confirm it is already fixed, or its check held it as not
-/// ready. Whether an item needs a person, which also counts an
+/// ready. A held item (#3920) is not a root: its dependents wait on its PR's merge as pending
+/// items. Whether an item needs a person, which also counts an
 /// open gate, is [`super::person::needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(

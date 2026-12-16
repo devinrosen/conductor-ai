@@ -16,7 +16,8 @@
 //! from a step, or starting over) and lets the dependents go back to `pending`.
 //!
 //! `parked` is the stored state and the JSON value. People read "failed", "sign-off",
-//! "waiting", "already-fixed" or "not-ready" instead ([`parking::park_kind`], #3848, #3891).
+//! "waiting", "already-fixed", "not-ready" or "held" instead ([`parking::park_kind`], #3848,
+//! #3891, #3920).
 //!
 //! An item takes a `max_concurrent` slot by becoming `running` ([`slots`], #3801). A run that
 //! waits at a gate gives its slot up, and once a person answers it waits for a free one. A merge
@@ -82,7 +83,7 @@ pub use after::{
 pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use item_wait::QueueItemSource;
-pub use parking::{park_kind, park_kind_at, ParkKind};
+pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
 pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };
@@ -355,7 +356,8 @@ impl QueueItem {
         format!("{}#{}", self.repo_slug, self.ticket_source_id)
     }
 
-    /// The state in the word people read: `parked` shows as `failed`, `sign-off` or `waiting`.
+    /// The state in the word people read: `parked` shows as `failed`, `sign-off`, `waiting`,
+    /// `held`, ...
     pub fn shown_state(&self) -> &'static str {
         match park_kind(self) {
             Some(kind) => kind.as_str(),
@@ -1052,6 +1054,11 @@ pub fn approve_item(conn: &Connection, config: &Config, spec: &str) -> Result<Qu
                 "its run found it already fixed; run `conductor queue retry {} --close-as-fixed` \
                  to close it",
                 item.label()
+            ),
+            Some(ParkKind::Held) => format!(
+                "it is held for a person to merge its PR ({}); it leaves the queue when the PR \
+                 merges or closes",
+                hold_reason(&item).unwrap_or("no reason given")
             ),
             _ if check::awaits_check(&item) => {
                 "it is waiting for its check that the ticket is ready".to_string()

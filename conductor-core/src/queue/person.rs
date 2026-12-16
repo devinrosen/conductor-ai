@@ -112,7 +112,8 @@ pub fn person_request(
             ],
             None,
         ),
-        ParkKind::Waiting => return None,
+        // A person merges its PR (#3920), which needs nothing from the queue: no request.
+        ParkKind::Waiting | ParkKind::Held => return None,
     };
     Some(PersonRequest {
         asks: kind.asks(),

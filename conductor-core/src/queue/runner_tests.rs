@@ -97,6 +97,8 @@ struct HostLookup {
     /// `(pr, branch, base)` of each `merged_pr_of` call.
     asked: RefCell<Vec<AskedMerge>>,
     forgets: Cell<u32>,
+    /// PRs closed without merging (#3920).
+    closed_prs: RefCell<HashSet<i64>>,
 }
 
 impl MergeLookup for HostLookup {
@@ -126,6 +128,9 @@ impl MergeLookup for HostLookup {
             return Ok(Some(pr.unwrap_or(99)));
         }
         Ok(None)
+    }
+    fn closed_unmerged_pr(&self, _: &Repo, pr: i64) -> Result<bool> {
+        Ok(self.closed_prs.borrow().contains(&pr))
     }
     fn forget(&self) {
         self.forgets.set(self.forgets.get() + 1);
@@ -6017,4 +6022,210 @@ fn a_kind_the_queue_has_no_command_for_and_a_missing_item_give_none() {
     assert_eq!(recommended_command(&f.conn, &id, &gate).unwrap(), None);
     let failed = crate::waits::PersonRequestKind::Failed;
     assert_eq!(recommended_command(&f.conn, "nope", &failed).unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------------------
+// PRs a person merges: `[[queue.hold_merge]]` (#3920)
+// ---------------------------------------------------------------------------------------
+
+/// A `pipeline.toml` with one rule that holds every GitHub ticket's PR into `main`.
+const HOLD_MAIN: &str = "[[queue.hold_merge]]\nsource_type = \"github\"\nbase = \"ma*\"\n\
+                         reason = \"QA merges this PR\"\n";
+
+impl Fixture {
+    /// Write alpha's `.conductor/pipeline.toml` in its registered checkout.
+    fn pipeline_toml(&self, text: &str) {
+        let dir = self.alpha_dir.path().join(".conductor");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pipeline.toml"), text).unwrap();
+    }
+
+    /// Complete `alpha#n`'s running ticket run with an approved review.
+    fn finish_approved(&self, n: usize) {
+        let run = self.item(n).workflow_run_id.unwrap();
+        self.set_run_status(&run, "completed");
+        self.review(&run, true);
+    }
+
+    fn assert_held(&self, n: usize) {
+        let item = self.item(n);
+        assert_eq!(item.state, QueueState::Parked);
+        assert_eq!(item.shown_state(), "held");
+        assert_eq!(park_kind(&item), Some(ParkKind::Held));
+        assert_eq!(hold_reason(&item), Some("QA merges this PR"));
+        assert_eq!(item.parked_from, Some(ParkedFrom::Merge));
+        assert_eq!(item.merge_run_id, None);
+        assert_eq!(
+            super::person::person_request(&item, None, None, None, self.host.now()),
+            None,
+            "a held item needs no person"
+        );
+    }
+}
+
+#[test]
+fn a_finished_item_whose_pr_a_person_merges_is_held_and_never_merged() {
+    let f = Fixture::new(2);
+    f.pipeline_toml(HOLD_MAIN);
+    assert_eq!(f.tick().started, vec![f.item(1).id]);
+    f.finish_approved(1);
+    let report = f.tick();
+
+    f.assert_held(1);
+    assert_eq!(f.item(1).pr_number, Some(42));
+    assert!(report.merges_started.is_empty());
+    assert!(f.host.merge_launches.borrow().is_empty());
+    assert!(f.host.parked.borrow().is_empty(), "a hold notifies nobody");
+    // A held item doesn't hold the next same-base item: it starts in the same tick.
+    assert_eq!(report.started, vec![f.item(2).id]);
+
+    // It stays held tick after tick.
+    f.host.advance(runner::READINESS_EVERY.as_secs() as i64);
+    f.tick();
+    f.assert_held(1);
+    assert!(f.host.merge_launches.borrow().is_empty());
+
+    // Nothing to retry or approve; it can still be removed.
+    let msg = retry_spec(&f.conn, "alpha#1", None).unwrap_err();
+    let msg = msg.to_string();
+    assert!(msg.contains("held for a person to merge its PR"), "{msg}");
+    assert!(msg.contains("QA merges this PR"), "{msg}");
+    let msg = approve_item(&f.conn, &f.config, "alpha#1").unwrap_err();
+    let msg = msg.to_string();
+    assert!(msg.contains("held for a person to merge"), "{msg}");
+    remove_item(&f.conn, &f.item(1).id).unwrap();
+}
+
+#[test]
+fn an_approved_item_whose_pr_a_person_merges_is_held_before_its_merge() {
+    // Approved by an older runner, before the rule was read: the merge lane holds it.
+    let f = Fixture::new(1);
+    f.pipeline_toml(HOLD_MAIN);
+    set_state(&f.conn, &f.item(1).id, QueueState::Approved, None).unwrap();
+    let report = f.tick();
+    f.assert_held(1);
+    assert!(report.moved.contains(&f.item(1).id));
+    assert!(report.merges_started.is_empty());
+    assert!(f.host.merge_launches.borrow().is_empty());
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn an_item_no_hold_rule_matches_merges_as_before() {
+    for rules in [
+        // Another base.
+        "[[queue.hold_merge]]\nbase = \"release/*\"\nreason = \"QA merges this PR\"\n",
+        // Another tracker.
+        "[[queue.hold_merge]]\nsource_type = \"jira\"\nbase = \"*\"\nreason = \"QA\"\n",
+        // No rules at all.
+        "[queue]\n",
+    ] {
+        let f = Fixture::new(1);
+        f.pipeline_toml(rules);
+        f.tick();
+        f.finish_approved(1);
+        let report = f.tick();
+        assert_eq!(f.item(1).state, QueueState::Merging, "{rules}");
+        assert_eq!(report.merges_started, vec![f.item(1).id], "{rules}");
+        assert_eq!(f.host.merge_launches.borrow().len(), 1, "{rules}");
+    }
+}
+
+#[test]
+fn an_unreadable_hold_rule_parks_the_item_as_failed_without_a_merge() {
+    for text in [
+        "[[queue.hold_merge]]\nbase = \"main\"\nreason = \"\"\n",
+        "[[queue.hold_merge]]\nbase = \"main\"\nreason = \"QA\"\nmerge = \"never\"\n",
+        "not toml [",
+    ] {
+        let f = Fixture::new(1);
+        f.tick();
+        f.pipeline_toml(text);
+        f.finish_approved(1);
+        f.tick();
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{text}");
+        assert_eq!(park_kind(&item), Some(ParkKind::Failed), "{text}");
+        assert_eq!(item.parked_from, Some(ParkedFrom::Merge), "{text}");
+        let reason = item.parked_reason.unwrap();
+        assert!(reason.contains("merge holds"), "{reason}");
+        assert!(f.host.merge_launches.borrow().is_empty(), "{text}");
+        let parked = f.host.parked.borrow();
+        assert_eq!(parked.len(), 1, "{text}");
+        assert_eq!(parked[0].0, "alpha#1");
+    }
+}
+
+#[test]
+fn the_dependent_of_a_held_item_waits_on_its_merge_and_is_released_by_it() {
+    use crate::waits::{ResourceWait, Wait};
+
+    let f = Fixture::new(3);
+    f.pipeline_toml(HOLD_MAIN);
+    f.block("alpha#1", "alpha#2");
+    assert_eq!(f.tick().started, vec![f.item(1).id]);
+    f.finish_approved(1);
+    let report = f.tick();
+    f.assert_held(1);
+    // The unrelated same-base item starts; the dependent waits, not parked.
+    assert_eq!(report.started, vec![f.item(3).id]);
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Pending);
+    assert_eq!(two.parked_from, None);
+    let entries = super::readiness::snapshot(&f.conn, &f.config).unwrap();
+    let wait_of = |id: &str| {
+        entries
+            .iter()
+            .find(|e| e.item.id == id)
+            .and_then(|e| e.wait.clone())
+    };
+    let merge = Some(Wait::Resource(ResourceWait::Merge {
+        ticket: "alpha#1".into(),
+        pr: Some(42),
+    }));
+    assert_eq!(wait_of(&two.id), merge);
+    assert_eq!(wait_of(&f.item(1).id), merge);
+
+    // QA merges the PR: the item is merged and its dependent goes on.
+    f.host.lookup.merged_prs.borrow_mut().insert(42);
+    f.host.advance(runner::READINESS_EVERY.as_secs() as i64);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    f.host.advance(runner::READINESS_EVERY.as_secs() as i64);
+    f.tick();
+    let two = f.item(2);
+    assert!(
+        matches!(two.state, QueueState::Ready | QueueState::Running),
+        "{}",
+        two.state
+    );
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_held_pr_closed_without_merging_fails_the_item_and_parks_its_dependent() {
+    let f = Fixture::new(2);
+    f.pipeline_toml(HOLD_MAIN);
+    f.block("alpha#1", "alpha#2");
+    f.tick();
+    f.finish_approved(1);
+    f.tick();
+    f.assert_held(1);
+
+    f.host.lookup.closed_prs.borrow_mut().insert(42);
+    f.host.advance(runner::READINESS_EVERY.as_secs() as i64);
+    let report = f.tick();
+    let one = f.item(1);
+    assert!(report.moved.contains(&one.id));
+    assert_eq!(park_kind(&one), Some(ParkKind::Failed));
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(one.parked_reason.as_deref(), Some("PR #42 was closed without merging"));
+    let parked = f.host.parked.borrow();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].0, "alpha#1");
+    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#2".to_string()]);
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Parked);
+    assert_eq!(two.parked_from, Some(ParkedFrom::Dependency));
+    assert!(f.host.merge_launches.borrow().is_empty());
 }

@@ -653,6 +653,10 @@ pub fn mark_fixing(
         Some(ParkKind::Waiting) => Some(format!(
             "{label} only waits on another item; mark that one instead"
         )),
+        Some(ParkKind::Held) => Some(format!(
+            "{label} is held for a person to merge its PR; nothing failed, so there is nothing \
+             to fix"
+        )),
         Some(ParkKind::NotReady) => Some(format!(
             "{label} wasn't started: its check found it not ready. Answer on the ticket, or run \
              `conductor queue approve {label}` to start it anyway"
