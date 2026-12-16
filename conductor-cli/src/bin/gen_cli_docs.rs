@@ -20,13 +20,9 @@ fn main() -> std::io::Result<()> {
     let dir = cli_docs::docs_dir();
     std::fs::create_dir_all(&dir)?;
     // A page whose command is gone must not stay behind.
-    for entry in std::fs::read_dir(&dir)? {
-        let path = entry?.path();
-        let is_md = path.extension().is_some_and(|ext| ext == "md");
-        if is_md && !files.iter().any(|(p, _)| p.file_name() == path.file_name()) {
-            std::fs::remove_file(&path)?;
-            println!("removed {}", path.display());
-        }
+    for path in cli_docs::stale_pages(&dir, &files)? {
+        std::fs::remove_file(&path)?;
+        println!("removed {}", path.display());
     }
     for (path, content) in files {
         std::fs::write(&path, content)?;

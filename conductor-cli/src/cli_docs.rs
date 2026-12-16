@@ -36,6 +36,21 @@ pub fn generated_files() -> Vec<(PathBuf, String)> {
     files
 }
 
+/// The `.md` files in `dir` that no entry of `files` generates, sorted: pages whose command is
+/// gone.
+pub fn stale_pages(dir: &Path, files: &[(PathBuf, String)]) -> std::io::Result<Vec<PathBuf>> {
+    let mut stale = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_md = path.extension().is_some_and(|ext| ext == "md");
+        if is_md && !files.iter().any(|(p, _)| p.file_name() == path.file_name()) {
+            stale.push(path);
+        }
+    }
+    stale.sort();
+    Ok(stale)
+}
+
 /// The clap tree, built so that every subcommand's usage line names its full path.
 fn root_command() -> Command {
     // `term_width` and `max_term_width` keep the wrapping fixed, so the pages don't depend on
@@ -176,20 +191,27 @@ mod tests {
                 Err(_) => problems.push(format!("{} is missing", path.display())),
             }
         }
-        if let Ok(entries) = std::fs::read_dir(docs_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_md = path.extension().is_some_and(|ext| ext == "md");
-                if is_md && !files.iter().any(|(p, _)| p.file_name() == path.file_name()) {
-                    problems.push(format!("{} is no longer generated", path.display()));
-                }
-            }
+        // A missing directory is already reported above, file by file.
+        for path in stale_pages(&docs_dir(), &files).unwrap_or_default() {
+            problems.push(format!("{} is no longer generated", path.display()));
         }
         assert!(
             problems.is_empty(),
             "docs/cli/ is out of date: run `{REGENERATE}` and commit docs/cli/.\n{}",
             problems.join("\n")
         );
+    }
+
+    #[test]
+    fn stale_pages_lists_only_ungenerated_markdown() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in ["README.md", "gone.md", "notes.txt"] {
+            std::fs::write(dir.path().join(name), "").expect("write");
+        }
+        // Matching is by file name, whatever directory the generated path names.
+        let files = [(PathBuf::from("elsewhere/README.md"), String::new())];
+        let stale = stale_pages(dir.path(), &files).expect("read dir");
+        assert_eq!(stale, [dir.path().join("gone.md")]);
     }
 
     #[test]
