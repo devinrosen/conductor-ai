@@ -3,10 +3,10 @@
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
-use crate::workflow::person_gates_in_tree;
+use crate::workflow::{person_gates_in_tree, ANCESTORS_CTE};
 
 use super::agent_question::pending_questions;
-use super::run_gate::{gate_request, root_run_id, FINISHED_QUEUE_STATES_SQL};
+use super::run_gate::{gate_request, live_queue_item_sql, root_run_id};
 use super::types::{PersonRequest, Subject};
 
 /// The person request for `run_id`, found from the root of its run tree:
@@ -52,19 +52,13 @@ fn oldest_gate_request(
 /// that run. The nearest ancestor wins.
 fn live_queue_item_of(conn: &Connection, run_id: &str) -> Result<Option<(String, String)>> {
     let sql = format!(
-        "WITH RECURSIVE up(id, parent, depth) AS (
-           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = :id
-           UNION ALL
-           SELECT r.id, r.parent_workflow_run_id, u.depth + 1
-           FROM workflow_runs r JOIN up u ON r.id = u.parent
-           WHERE u.depth < 64
-         )
+        "{ANCESTORS_CTE}
          SELECT q.id, up.id FROM queue_items q
          JOIN up ON q.workflow_run_id = up.id OR q.merge_run_id = up.id
-         WHERE q.state NOT IN ({finished})
+         WHERE {live}
          ORDER BY up.depth, q.position, q.id
          LIMIT 1",
-        finished = FINISHED_QUEUE_STATES_SQL.as_str(),
+        live = live_queue_item_sql("q"),
     );
     Ok(conn
         .query_row(&sql, named_params! { ":id": run_id }, |r| {

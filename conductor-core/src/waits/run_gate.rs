@@ -12,7 +12,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::error::Result;
 use crate::queue::QueueState;
-use crate::workflow::{person_gates_outside, WorkflowRunStep};
+use crate::workflow::{person_gates_outside, WorkflowRunStep, ANCESTORS_CTE};
 
 use super::gate_kind::{classify_waiting_gate, GateWait};
 use super::source::WaitSource;
@@ -38,7 +38,7 @@ impl WaitSource for GateSource {
 }
 
 /// SQL list of the queue states of a finished item. Interpolate inside `IN ( … )`.
-pub(super) static FINISHED_QUEUE_STATES_SQL: LazyLock<String> = LazyLock::new(|| {
+static FINISHED_QUEUE_STATES_SQL: LazyLock<String> = LazyLock::new(|| {
     QueueState::ALL
         .iter()
         .filter(|s| s.is_finished())
@@ -47,16 +47,25 @@ pub(super) static FINISHED_QUEUE_STATES_SQL: LazyLock<String> = LazyLock::new(||
         .join(", ")
 });
 
+/// The condition that a `queue_items` row (aliased `alias`) is live: not finished. The one
+/// definition of a live queue item; [`LIVE_QUEUE_RUNS_SQL`] and the run-to-item lookup both use it.
+pub(super) fn live_queue_item_sql(alias: &str) -> String {
+    format!(
+        "{alias}.state NOT IN ({})",
+        FINISHED_QUEUE_STATES_SQL.as_str()
+    )
+}
+
 /// A `SELECT` of the runs of live (not finished) queue items: each item's ticket run and its
 /// merge run.
 pub(super) static LIVE_QUEUE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
-    let finished = FINISHED_QUEUE_STATES_SQL.as_str();
+    let live = live_queue_item_sql("q");
     format!(
-        "SELECT workflow_run_id FROM queue_items \
-           WHERE workflow_run_id IS NOT NULL AND state NOT IN ({finished}) \
+        "SELECT q.workflow_run_id FROM queue_items q \
+           WHERE q.workflow_run_id IS NOT NULL AND {live} \
          UNION \
-         SELECT merge_run_id FROM queue_items \
-           WHERE merge_run_id IS NOT NULL AND state NOT IN ({finished})"
+         SELECT q.merge_run_id FROM queue_items q \
+           WHERE q.merge_run_id IS NOT NULL AND {live}"
     )
 });
 
@@ -65,14 +74,7 @@ pub(super) static LIVE_QUEUE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
 pub(super) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
     let root: Option<String> = conn
         .query_row(
-            "WITH RECURSIVE up(id, parent, depth) AS (
-               SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = :id
-               UNION ALL
-               SELECT r.id, r.parent_workflow_run_id, u.depth + 1
-               FROM workflow_runs r JOIN up u ON r.id = u.parent
-               WHERE u.depth < 64
-             )
-             SELECT id FROM up ORDER BY depth DESC LIMIT 1",
+            &format!("{ANCESTORS_CTE} SELECT id FROM up ORDER BY depth DESC LIMIT 1"),
             named_params! { ":id": run_id },
             |r| r.get(0),
         )

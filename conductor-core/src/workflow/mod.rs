@@ -147,8 +147,8 @@ pub use manager::wait::{
     WaitOptions, WaitOutcome, WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
-    person_gates_in_tree, person_gates_outside, waiting_gates_in_tree, DEFAULT_POLL_INTERVAL,
-    DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
+    person_gates_in_tree, person_gates_outside, waiting_gates_in_tree, ANCESTORS_CTE,
+    DEFAULT_POLL_INTERVAL, DEFAULT_PROGRESS_INTERVAL, RUN_TREE_CTE,
 };
 pub use output::{parse_flow_output, FlowOutput};
 pub use output_excerpt::{

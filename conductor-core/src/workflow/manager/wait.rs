@@ -263,6 +263,16 @@ pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
            SELECT r.id FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
          )";
 
+/// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
+/// (depth 0 is `:id` itself). Depth-guarded against a cyclic parent chain.
+pub(crate) const ANCESTORS_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS (
+           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = :id
+           UNION ALL
+           SELECT r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM workflow_runs r JOIN up u ON r.id = u.parent
+           WHERE u.depth < 64
+         )";
+
 /// Signs of life in a run tree, from one query so every age shares one `now`.
 #[derive(Debug, Clone, Default)]
 struct Liveness {
@@ -546,17 +556,7 @@ pub(crate) fn person_gates_in_tree(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
-    let sql = format!(
-        "{RUN_TREE_CTE}
-         SELECT {cols}, r.workflow_name, r.target_label
-         FROM workflow_run_steps s
-         JOIN workflow_runs r ON r.id = s.workflow_run_id
-         WHERE s.workflow_run_id IN (SELECT id FROM tree)
-           AND {waits}
-         ORDER BY datetime(s.started_at), s.position",
-        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
-        waits = waits_for_person_sql("s", "r"),
-    );
+    let sql = person_gates_query(RUN_TREE_CTE, "s.workflow_run_id IN (SELECT id FROM tree)");
     query_person_gates(conn, &sql, named_params![":root": run_id])
 }
 
@@ -568,24 +568,34 @@ pub(crate) fn person_gates_outside(
     conn: &Connection,
     skip_roots_sql: &str,
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
-    let sql = format!(
+    let cte = format!(
         "WITH RECURSIVE
            seed(id) AS ({skip_roots_sql}),
            skipped(id) AS (
              SELECT id FROM seed WHERE id IS NOT NULL
              UNION
              SELECT c.id FROM workflow_runs c JOIN skipped k ON c.parent_workflow_run_id = k.id
-           )
+           )"
+    );
+    let sql = person_gates_query(&cte, "s.workflow_run_id NOT IN (SELECT id FROM skipped)");
+    query_person_gates(conn, &sql, rusqlite::params![])
+}
+
+/// The one query for gates that wait for a person ([`waits_for_person_sql`]): `cte` is the
+/// `WITH` clause and `scope_where` the condition that picks the runs. Oldest first. Columns
+/// are those `waiting_gate_step_row_mapper` reads.
+fn person_gates_query(cte: &str, scope_where: &str) -> String {
+    format!(
+        "{cte}
          SELECT {cols}, r.workflow_name, r.target_label
          FROM workflow_run_steps s
          JOIN workflow_runs r ON r.id = s.workflow_run_id
-         WHERE {waits}
-           AND s.workflow_run_id NOT IN (SELECT id FROM skipped)
+         WHERE {scope_where}
+           AND {waits}
          ORDER BY datetime(s.started_at), s.position",
         cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
         waits = waits_for_person_sql("s", "r"),
-    );
-    query_person_gates(conn, &sql, rusqlite::params![])
+    )
 }
 
 fn query_person_gates(
