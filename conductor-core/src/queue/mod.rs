@@ -55,7 +55,7 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
-use crate::workflow::WaitGateSummary;
+use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
 pub mod after;
 pub mod already_fixed;
@@ -88,7 +88,7 @@ pub use person::{
     needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
 };
 pub use readiness::{
-    evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
+    evaluate, refresh, run_lag, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,
 };
 pub use retry::{
@@ -1412,6 +1412,14 @@ pub struct QueueStatusItem {
     pub parked_reason: Option<String>,
     /// The `verify-and-merge` run for the item's PR.
     pub merge_run_id: Option<String>,
+    /// The status of the item's own run (#3951): its `verify-and-merge` run (`merge_run_id`)
+    /// while `merging`, else `workflow_run_id`'s, for a `running`, `merging` or `gated` item;
+    /// `null` for any other state. Read from the run each time. Only the queue runner changes
+    /// `state`, so the two can disagree until it runs again: a terminal `run_status`
+    /// (`completed`, `failed`, `cancelled`, `stopped`) on a `running`, `merging` or `gated`
+    /// item, or `running` on a `gated` item whose gate was answered, means the runner hasn't
+    /// recorded what the run did yet.
+    pub run_status: Option<WorkflowRunStatus>,
     pub sign_off: Option<SignOff>,
     pub parked_from: Option<ParkedFrom>,
     /// The parked item a `dependency` park waits on.
@@ -1544,6 +1552,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_after,
             person_request,
             wait,
+            run_status,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let QueueItem {
@@ -1594,6 +1603,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             pr_number,
             parked_reason,
             merge_run_id,
+            run_status: run_status.clone(),
             sign_off,
             parked_from,
             parked_on,

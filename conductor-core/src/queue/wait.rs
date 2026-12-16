@@ -19,6 +19,11 @@
 //! wait doesn't end while the fix is under way; once the mark runs out it is failed and the wait
 //! returns `parked`. It doesn't keep a wait from returning `runner_gone`: the runner has nothing
 //! to do for it.
+//!
+//! Each item carries `run_status`, the status of its own run (#3951), read the same way as for
+//! `queue status`. The outcomes don't use it: only the runner writes item states, so with the
+//! runner stopped an item whose run ended still counts as left to run and the wait returns
+//! `runner_gone`, whose text then lists the items whose runs ended.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -31,17 +36,17 @@ use serde_json::{json, Value};
 use super::after::waiting_after;
 use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
-use super::readiness::{item_facts, GateLookup, ItemFacts};
+use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusAfter,
-    QueueStatusGate, RunnerStatus,
+    QueueStatusGate, RunnerStatus, WaitingForSlot,
 };
 use crate::config::Config;
 use crate::error::Result;
 use crate::waits::PersonRequest;
-use crate::workflow::WaitGateSummary;
+use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
 /// How a wait ended. Maps to the `conductor queue wait` exit code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,9 +168,24 @@ pub struct QueueWaitItem {
     pub retry: Option<RetryPlan>,
     /// The item a `pending` item waits for after `queue retry --after` (#3877).
     pub waiting_after: Option<QueueStatusAfter>,
+    /// The status of the item's own run, as `queue status` reports it (#3951).
+    pub run_status: Option<WorkflowRunStatus>,
+    /// The answered gate of a `gated` item whose run waits for a free slot (#3801).
+    pub waiting_for_slot: Option<WaitingForSlot>,
 }
 
 impl QueueWaitItem {
+    /// What the item's run did that its stored state doesn't show yet
+    /// ([`super::run_lag`], #3951).
+    pub fn run_lag(&self) -> Option<String> {
+        item_run_lag(
+            self.item.state,
+            self.run_status.as_ref(),
+            self.waiting_gate.as_ref(),
+            self.waiting_for_slot.as_ref(),
+        )
+    }
+
     /// The run to look at or act on: the gate's own (a child's, maybe), the `verify-and-merge`
     /// run of an item that is merging or was parked by its merge, else the ticket run.
     pub fn run_id(&self) -> Option<&str> {
@@ -232,8 +252,10 @@ fn evaluate(
     for item in items {
         let ItemFacts {
             waiting_gate,
+            waiting_for_slot,
             retry,
             person_request: request,
+            run_status,
         } = item_facts(conn, &item, GateLookup::Strict, now)?;
         let Some(cause) = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now)
         else {
@@ -252,6 +274,8 @@ fn evaluate(
             waiting_gate,
             retry,
             waiting_after,
+            run_status,
+            waiting_for_slot,
         });
     }
 
@@ -405,6 +429,7 @@ pub fn wait_json(s: &QueueWaitSummary) -> Value {
                 "run_id": w.run_id(),
                 "workflow_run_id": i.workflow_run_id,
                 "merge_run_id": i.merge_run_id,
+                "run_status": w.run_status,
                 "waiting_gate": w.waiting_gate.as_ref().map(QueueStatusGate::from),
                 "retry": w.retry,
                 "waiting_after": w.waiting_after,
@@ -465,7 +490,8 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
                 out.push_str(&format!("waiting: {label}: {reason}\n"));
             }
             (QueueWaitCause::LeftToRun, _) => {
-                out.push_str(&format!("left to run: {label} ({})\n", w.item.state));
+                let lag = w.run_lag().map(|l| format!("; {l}")).unwrap_or_default();
+                out.push_str(&format!("left to run: {label} ({}{lag})\n", w.item.state));
             }
             (QueueWaitCause::NotReady, _) => {
                 out.push_str(&format!("not ready: {label}: {reason}\n"));
@@ -505,6 +531,18 @@ pub fn format_queue_wait(s: &QueueWaitSummary) -> String {
         }
     }
     if s.outcome == QueueWaitOutcome::RunnerGone {
+        let ended: Vec<String> = s
+            .items
+            .iter()
+            .filter_map(|w| {
+                w.run_lag()
+                    .map(|lag| format!("  {} ({}): {lag}\n", w.item.label(), w.item.state))
+            })
+            .collect();
+        if !ended.is_empty() {
+            out.push_str("runs ended, waiting for the runner to record them:\n");
+            out.extend(ended);
+        }
         out.push_str("next: conductor queue run\n");
     }
     out
@@ -1104,6 +1142,142 @@ mod tests {
             json["items"][1]["retry"]["options"][0]["action"],
             "start_over"
         );
+    }
+
+    /// Give `spec` a ticket run `run` with `status` and make it `running` (#3951).
+    fn run_item(f: &Fixture, spec: &str, run: &str, status: &str) {
+        insert_test_wf_run(&f.conn, run, "ticket-to-pr", status, None);
+        set_run(&f.conn, &f.id(spec), run).unwrap();
+        f.set(QueueState::Running, &[spec]);
+    }
+
+    #[test]
+    fn a_gone_runner_lists_the_items_whose_runs_ended() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        run_item(&f, "alpha#1", "run1", "completed");
+        f.no_runner();
+
+        let s = f.wait(&[]);
+        // The outcome and exit code don't change: only the runner moves the item (#3951).
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(s.outcome.exit_code(), 6);
+        assert_eq!(s.remaining, 1);
+        assert_eq!(
+            causes(&s),
+            [("alpha#1".to_string(), QueueWaitCause::LeftToRun)]
+        );
+        assert_eq!(s.items[0].run_status, Some(WorkflowRunStatus::Completed));
+        assert_eq!(wait_json(&s)["items"][0]["run_status"], "completed");
+
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "left to run: alpha#1 (running; run completed; the runner will update it)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "runs ended, waiting for the runner to record them:\n  alpha#1 (running): run \
+                 completed; the runner will update it\nnext: conductor queue run\n"
+            ),
+            "{text}"
+        );
+        let stored = resolve_item(&f.conn, "alpha#1").unwrap();
+        assert_eq!(stored.state, QueueState::Running);
+    }
+
+    #[test]
+    fn a_gone_runner_with_a_live_run_lists_no_ended_run() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        run_item(&f, "alpha#1", "run1", "running");
+        f.no_runner();
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(s.items[0].run_status, Some(WorkflowRunStatus::Running));
+        assert_eq!(s.items[0].run_lag(), None);
+        let text = format_queue_wait(&s);
+        assert!(text.contains("left to run: alpha#1 (running)\n"), "{text}");
+        assert!(!text.contains("runs ended"), "{text}");
+    }
+
+    /// The `run_lag` of `spec` as `queue status` works it out.
+    fn status_lag(f: &Fixture, spec: &str) -> Option<String> {
+        crate::queue::snapshot(&f.conn, &f.config)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.item.label() == spec)
+            .unwrap()
+            .run_lag()
+    }
+
+    #[test]
+    fn a_gone_runner_lists_a_gated_item_whose_run_went_on() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        f.gate("alpha#1", "run1", "human_approval", false);
+        answer(&f, "run1");
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running' WHERE id = 'run1'",
+                [],
+            )
+            .unwrap();
+        f.no_runner();
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert!(s.items[0].waiting_for_slot.is_none());
+        assert_eq!(s.items[0].run_lag(), status_lag(&f, "alpha#1"));
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "left to run: alpha#1 (gated; gate answered and the run went on; the runner \
+                 will update it)\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_gone_runner_reports_no_lag_for_an_answer_held_for_a_slot() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        // A child run's answered gate, held while the item's own run is `running`.
+        f.gate("alpha#1", "child1", "human_approval", false);
+        answer(&f, "child1");
+        insert_test_wf_run(&f.conn, "run1", "ticket-to-pr", "running", None);
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child1'",
+                [],
+            )
+            .unwrap();
+        set_run(&f.conn, &f.id("alpha#1"), "run1").unwrap();
+        f.no_runner();
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(s.items[0].run_status, Some(WorkflowRunStatus::Running));
+        assert!(s.items[0].waiting_for_slot.is_some());
+        assert_eq!(s.items[0].run_lag(), None);
+        assert_eq!(status_lag(&f, "alpha#1"), None);
+        let text = format_queue_wait(&s);
+        assert!(text.contains("left to run: alpha#1 (gated)\n"), "{text}");
+        assert!(!text.contains("runs ended"), "{text}");
+    }
+
+    #[test]
+    fn a_pending_item_has_no_run_status() {
+        let f = Fixture::new();
+        f.no_runner();
+        let s = f.wait(&["beta"]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(s.items[0].run_status, None);
+        assert!(wait_json(&s)["items"][0]["run_status"].is_null());
     }
 
     #[test]

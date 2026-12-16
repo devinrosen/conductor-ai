@@ -78,6 +78,8 @@ An item with the state `parked` failed, needs a sign-off (`sign_off` is `needed`
 
 To decide whether an item needs a person, read its `needs_person` boolean rather than working it out from `state` and the other fields. It is true for a gate a person has to answer, a failed item and a sign-off, and false otherwise. A `gated` item whose gate was answered and which waits for a free slot keeps the state `gated` with `needs_person` false: show it as ready, as `conductor queue status` does. A failed item that a person marked as being fixed (`conductor queue fixing`) keeps the state `parked` with `needs_person` false and a `being_fixed` object (`note`, `since`, `until`): show it as waiting, with the note. A `pending` item with a `waiting_after` object (`repo`, `ticket`, `state`, `action`, `from_step`) waits for that item to merge, then the runner retries it (`conductor queue retry --after`). The API can't set either; both are `null` otherwise.
 
+Each `running`, `merging` and `gated` item also has a `run_status`, the status of its own run (its `verify-and-merge` run while `merging`); it is `null` for other states. Only the queue runner changes `state`, so with the runner stopped an item can stay `running` or `merging` after its run ended. A terminal `run_status` (`completed`, `failed`, `cancelled`, `stopped`) on such an item, or `running` on a `gated` one, means the runner hasn't recorded it yet: show that, and check `runner.running`.
+
 #### Retrying a failed item
 
 Each failed item has a `retry` object whose `options` say what a retry can do, the recommended one first. `description` is the sentence to show before a person presses Retry:
