@@ -87,6 +87,20 @@ pub fn apply_workflow_input_defaults(
     Ok(())
 }
 
+/// Fill an absent `ticket_id` input from the run's bound ticket (its ULID): the
+/// caller's, `--ticket` or a queue item's, else the worktree's link. Call it
+/// before the required-input check, so a workflow declaring `ticket_id required`
+/// starts on a linked worktree without `--input ticket_id`, as smokes do (#3971).
+/// An explicit input, even an empty one, wins; one naming another ticket is
+/// refused later by `refuse_mismatched_ticket_input`.
+pub fn fill_ticket_id_input(inputs: &mut HashMap<String, String>, ticket_id: Option<&str>) {
+    if let Some(tid) = ticket_id {
+        inputs
+            .entry("ticket_id".to_string())
+            .or_insert_with(|| tid.to_string());
+    }
+}
+
 /// Fail when a declared input that must always have a value (it has a
 /// `default =`, or it is `boolean`) is missing from `inputs`.
 ///
@@ -1400,9 +1414,27 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             &pipeline.fallback,
         )?;
 
-        // Fill declared defaults and check required inputs before any DB row
-        // exists, so every launcher (MCP, CLI, web, TUI) gets the same inputs.
+        // The worktree the run targets, fetched once and reused for the ticket
+        // fill, the ticket resolution and the variable injection below.
+        let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
+            Some(wt_id) => {
+                Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?)
+            }
+            None => None,
+        };
+
+        // Fill the run's ticket, declared defaults and check required inputs
+        // before any DB row exists, so every launcher (MCP, CLI, web, TUI) gets
+        // the same inputs. The bound ticket's precedence matches `resolve_run_ticket`.
         let mut defaulted_inputs = params.inputs.clone();
+        fill_ticket_id_input(
+            &mut defaulted_inputs,
+            params.ticket_id.as_deref().or_else(|| {
+                fetched_worktree
+                    .as_ref()
+                    .and_then(|wt| wt.ticket_id.as_deref())
+            }),
+        );
         apply_workflow_input_defaults(workflow, &mut defaulted_inputs)?;
         check_declared_inputs_resolved(workflow, &defaulted_inputs)?;
 
@@ -1421,15 +1453,8 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             }
         }
 
-        // The worktree and repo the run targets, fetched once and reused for the
-        // ticket resolution and variable injection below. repo_id is derived from
-        // the worktree when not explicitly provided.
-        let fetched_worktree: Option<crate::worktree::Worktree> = match &params.worktree_id {
-            Some(wt_id) => {
-                Some(crate::worktree::WorktreeManager::new(conn, config).get_by_id(wt_id)?)
-            }
-            None => None,
-        };
+        // The repo the run targets: derived from the worktree when not
+        // explicitly provided.
         let effective_repo_id: Option<String> = params
             .repo_id
             .clone()
@@ -3680,6 +3705,68 @@ mod tests {
         assert_eq!(inputs["ticket_id"], T3711_ULID);
         assert_eq!(inputs["ticket_source_id"], "42");
         assert_eq!(inputs["ticket_title"], "Fix the thing");
+    }
+
+    /// A workflow that declares `ticket_id required` (#3971).
+    fn required_ticket_id_wf() -> WorkflowDef {
+        make_wf(vec![input_decl("ticket_id", true, InputType::String, None)])
+    }
+
+    #[test]
+    fn fill_ticket_id_input_fills_only_an_absent_input() {
+        let mut inputs = HashMap::new();
+        fill_ticket_id_input(&mut inputs, None);
+        assert!(inputs.is_empty(), "no ticket fills nothing");
+
+        fill_ticket_id_input(&mut inputs, Some(T3711_ULID));
+        assert_eq!(inputs["ticket_id"], T3711_ULID);
+
+        let mut explicit = HashMap::from([("ticket_id".to_string(), "42".to_string())]);
+        fill_ticket_id_input(&mut explicit, Some(T3711_ULID));
+        assert_eq!(explicit["ticket_id"], "42", "an explicit input wins");
+
+        let mut empty = HashMap::from([("ticket_id".to_string(), String::new())]);
+        fill_ticket_id_input(&mut empty, Some(T3711_ULID));
+        assert_eq!(empty["ticket_id"], "", "an explicit empty input wins");
+    }
+
+    #[test]
+    fn execute_standalone_linked_worktree_fills_required_ticket_id_input() {
+        let db = seed_ticket_db(true);
+        let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
+        params.worktree_id = Some("w1".into());
+        params.workflow = required_ticket_id_wf();
+        execute_workflow_standalone(&params).expect("a linked worktree fills ticket_id");
+        let inputs = stored_inputs(db.path()).expect("run row");
+        assert_eq!(inputs["ticket_id"], T3711_ULID);
+        assert_eq!(run_ticket_column(db.path()).as_deref(), Some(T3711_ULID));
+    }
+
+    #[test]
+    fn execute_standalone_caller_ticket_fills_required_ticket_id_input() {
+        // The MCP path: the launcher passes the run's ticket, not the input.
+        let db = seed_ticket_db(false);
+        let mut params =
+            make_standalone_params(db.path().to_path_buf(), Some(T3711_ULID.into()), None);
+        params.workflow = required_ticket_id_wf();
+        execute_workflow_standalone(&params).expect("the caller's ticket fills ticket_id");
+        let inputs = stored_inputs(db.path()).expect("run row");
+        assert_eq!(inputs["ticket_id"], T3711_ULID);
+    }
+
+    #[test]
+    fn execute_standalone_unlinked_worktree_still_requires_ticket_id_input() {
+        let db = seed_ticket_db(false);
+        let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
+        params.worktree_id = Some("w1".into());
+        params.workflow = required_ticket_id_wf();
+        let err = execute_workflow_standalone(&params).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Missing required input: 'ticket_id'"),
+            "got: {err}"
+        );
+        assert_eq!(row_count(db.path(), "workflow_runs"), 0);
     }
 
     fn row_count(db: &std::path::Path, table: &str) -> i64 {
