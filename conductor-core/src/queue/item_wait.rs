@@ -40,6 +40,9 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
 /// depend on it (`RunnerStopped`, the admission hold, `InLine`) are left out rather than
 /// guessed. `run_limit` is the usage limit of the run a `running` or `merging` item is on.
 ///
+/// A held item (#3920) waits on its own PR's merge, and so does a `pending` item whose first
+/// blocker is held.
+///
 /// In order: a blocker, a merge, a slot, the runner stopped, the runner's usage hold (a `ready`
 /// item), a usage limit on the item's own run, then its place in line. `None` when it waits on
 /// nothing: it is running, at a gate conductor decides itself, finished, or a `pending` item
@@ -70,7 +73,23 @@ pub(crate) fn resource_wait(
         };
         return Some(ResourceWait::Blocker { tickets });
     }
+    // A person merges its PR (#3920): it waits on that merge.
+    if park_kind_at(item, now) == Some(ParkKind::Held) {
+        return Some(ResourceWait::merge_of(item.label(), item.pr_number));
+    }
     if item.state == QueueState::Pending && !entry.waiting_on.is_empty() {
+        // Its first blocker is held for a person to merge (#3920): it waits on that PR's merge.
+        let first = &entry.waiting_on[0];
+        let held = entries.iter().find(|e| {
+            e.item.ticket_id == first.ticket_id
+                && park_kind_at(&e.item, now) == Some(ParkKind::Held)
+        });
+        if let Some(held) = held {
+            return Some(ResourceWait::merge_of(
+                held.item.label(),
+                held.item.pr_number,
+            ));
+        }
         return Some(ResourceWait::Blocker {
             tickets: entry
                 .waiting_on
@@ -544,6 +563,53 @@ mod tests {
                 tickets: vec!["beta#5".into()]
             })
         );
+    }
+
+    #[test]
+    fn a_held_item_waits_on_its_own_merge_and_so_do_its_dependents() {
+        let held = QueueItem {
+            parked_reason: Some(format!(
+                "{}QA merges this PR",
+                crate::queue::MERGE_HOLD_PREFIX
+            )),
+            pr_number: Some(42),
+            ..parked("h", "1", ParkedFrom::Merge)
+        };
+        assert_eq!(park_kind_at(&held, now()), Some(ParkKind::Held));
+        assert_eq!(held.shown_state(), "held");
+        assert_eq!(crate::queue::hold_reason(&held), Some("QA merges this PR"));
+        assert_eq!(request(&held), None, "a held item needs no person");
+        assert!(!crate::queue::parking::is_root(&held));
+        // Any other merge park is still a failure.
+        let refused = QueueItem {
+            parked_reason: Some("not merged: checks failed".into()),
+            ..parked("x", "9", ParkedFrom::Merge)
+        };
+        assert_eq!(park_kind_at(&refused, now()), Some(ParkKind::Failed));
+        // The prefix only counts on a merge park.
+        let run = QueueItem {
+            parked_reason: held.parked_reason.clone(),
+            ..parked("y", "8", ParkedFrom::Run)
+        };
+        assert_eq!(park_kind_at(&run, now()), Some(ParkKind::Failed));
+
+        let mut dependent = entry(item("d", "2", QueueState::Pending));
+        dependent.waiting_on = vec![WaitingOn {
+            ticket_id: "t1".into(),
+            repo_slug: "alpha".into(),
+            source_id: "1".into(),
+            title: "blocker".into(),
+            base_branch: "main".into(),
+            reason: REASON_NOT_MERGED.into(),
+            origin: ORIGIN_DECLARED.into(),
+        }];
+        let entries = [entry(held), dependent];
+        let merge = Some(ResourceWait::Merge {
+            ticket: "alpha#1".into(),
+            pr: Some(42),
+        });
+        assert_eq!(resource(&entries, &running(), "h"), merge);
+        assert_eq!(resource(&entries, &running(), "d"), merge);
     }
 
     #[test]

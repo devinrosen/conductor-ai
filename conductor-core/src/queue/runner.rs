@@ -47,6 +47,16 @@
 //! sign-off, which [`super::approve_item`] records and the next merge launch passes on as
 //! `sign_off=true`.
 //!
+//! A repo can say which PRs a person merges, not the queue (`[[queue.hold_merge]]` in its
+//! `.conductor/pipeline.toml`, read from the registered checkout, #3920). An item whose run
+//! completes with an approved review and matches a rule is parked as held
+//! ([`super::ParkKind::Held`]) instead of going to `approved`, and an `approved` item that
+//! matches is held before its merge launches: no `verify-and-merge` run starts and nothing is
+//! pushed. A held item needs no person and sends no notification; its dependents stay
+//! `pending` until its PR merges. [`adopt_outside_merges`] then marks it `merged`, or, when
+//! the PR was closed without merging, parks it as a failed merge, which notifies and parks
+//! its dependents. A rule that can't be read parks the item as a failed merge.
+//!
 //! The runner's identity is the single `queue_runner` row: its PID and heartbeat (one runner
 //! at a time, [`claim`]), a stop request (`conductor queue stop`), the admission hold that a
 //! usage-window refusal sets, and the last tick's error. Everything about the items lives in
@@ -86,8 +96,8 @@ use super::person::{park_notice_kind, person_request};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, item_left_to_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
-    set_resume_from_step, set_run, set_state, set_worktree, worktree_branch, MergeLookup,
-    ParkedFrom, QueueItem, QueueState, SignOff,
+    set_resume_from_step, set_run, set_state, set_worktree, worktree_branch, MergeLookup, ParkKind,
+    ParkedFrom, QueueItem, QueueState, SignOff, MERGE_HOLD_PREFIX,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
@@ -894,9 +904,11 @@ pub fn tick(
     Ok(report)
 }
 
-/// Mark `merged` each item parked at merge (refused, or waiting for a sign-off) whose PR a
-/// person merged into its base outside the queue (#3880): its dependents are then released by
-/// [`reconcile_parked`] and count it done. A run park isn't asked about: its PR was never
+/// Mark `merged` each item parked at merge (refused, waiting for a sign-off, or held for a
+/// person to merge, #3920) whose PR a person merged into its base outside the queue (#3880):
+/// its dependents are then released by [`reconcile_parked`] and count it done. A held item
+/// whose PR was closed without merging is parked as a failed merge instead, which notifies
+/// and parks its dependents. A run park isn't asked about: its PR was never
 /// reviewed, so a merge of it isn't a queue success. Asks GitHub, so at most once every
 /// [`READINESS_EVERY`].
 fn adopt_outside_merges(
@@ -926,32 +938,67 @@ fn adopt_outside_merges(
             return Ok(());
         }
         let label = item.label();
-        let adopted = (|| -> Result<Option<i64>> {
+        let adopted = (|| -> Result<Outside> {
             let own = readiness::own_pr_of(conn, item.pr_number, item.worktree_id.as_deref())?;
             let repo = repos.get_by_id(&item.repo_id)?;
             let Some(n) = readiness::merged_own_pr(host.lookup(), &repo, &own, &item.base_branch)?
             else {
-                return Ok(None);
+                // A held PR that was closed unmerged leaves the hold (#3920).
+                if super::park_kind(item) != Some(ParkKind::Held) {
+                    return Ok(Outside::Nothing);
+                }
+                if item.pr_number.is_none() {
+                    record_pr_number(conn, config, host, item)?;
+                }
+                let item = super::get_item(conn, &item.id)?;
+                let Some(pr) = item.pr_number else {
+                    return Ok(Outside::Nothing);
+                };
+                if !host.lookup().closed_unmerged_pr(&repo, pr)? {
+                    return Ok(Outside::Nothing);
+                }
+                park_merge(
+                    conn,
+                    config,
+                    host,
+                    &item,
+                    &format!("PR #{pr} was closed without merging"),
+                    false,
+                )?;
+                return Ok(Outside::Closed(pr));
             };
             if item.pr_number.is_none() {
                 set_pr_number(conn, &item.id, n)?;
             }
             set_state(conn, &item.id, QueueState::Merged, None)?;
-            Ok(Some(n))
+            Ok(Outside::Merged(n))
         })();
         match adopted {
-            Ok(Some(n)) => {
+            Ok(Outside::Merged(n)) => {
                 tracing::info!(
                     "queue runner: {label}: PR #{n} merged into {} outside the queue",
                     item.base_branch
                 );
                 report.moved.push(item.id.clone());
             }
-            Ok(None) => {}
+            Ok(Outside::Closed(n)) => {
+                tracing::info!("queue runner: {label}: held PR #{n} was closed without merging");
+                report.moved.push(item.id.clone());
+            }
+            Ok(Outside::Nothing) => {}
             Err(e) => note_error(report, format!("checking whether {label}'s PR merged: {e}")),
         }
     }
     Ok(())
+}
+
+/// What [`adopt_outside_merges`] found about one merge-parked item's PR.
+enum Outside {
+    Nothing,
+    /// Merged into its base outside the queue: the item is `merged`.
+    Merged(i64),
+    /// A held item's PR closed without merging (#3920): the item is a failed merge park.
+    Closed(i64),
 }
 
 /// Refresh the heartbeat in the middle of a tick. A tick can block on `gh` lookups and
@@ -1137,7 +1184,11 @@ fn watch_item(
         RunClass::Completed => match review_verdict(conn, run_id)? {
             ReviewVerdict::Approved | ReviewVerdict::Accepted => {
                 record_pr_number(conn, config, host, item)?;
-                set_state(conn, &item.id, QueueState::Approved, None)?;
+                // A PR a person merges is held, never `approved` (#3920): as `approved` it
+                // would hold the ready items for its base.
+                if !hold_if_person_merges(conn, config, host, item)? {
+                    set_state(conn, &item.id, QueueState::Approved, None)?;
+                }
                 Ok(true)
             }
             ReviewVerdict::NotApproved(cause) => {
@@ -1486,6 +1537,75 @@ fn park_merge(
     )
 }
 
+/// The reason of the first `[[queue.hold_merge]]` rule (#3920) that `item` matches, read from
+/// the `.conductor/pipeline.toml` of its repo's registered checkout. `None` when no rule
+/// matches or the repo has none. An error when the file can't be read or a rule is invalid.
+pub(super) fn merge_hold(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+) -> Result<Option<String>> {
+    let repo = RepoManager::new(conn, config).get_by_id(&item.repo_id)?;
+    let rules = crate::pipeline::read_hold_merge_rules(std::path::Path::new(&repo.local_path))?;
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    // A ticket row that is gone matches only the rules for any tracker.
+    let source_type = super::retry::ticket_source_type(conn, item)?.unwrap_or_default();
+    Ok(rules
+        .into_iter()
+        .find(|r| r.matches(&source_type, &item.base_branch))
+        .map(|r| r.reason))
+}
+
+/// Hold `item` when a person merges its PR (#3920): park it as held, with no notification
+/// (it needs no person, and isn't a root: its dependents stay pending until its PR merges).
+/// When the rules can't be read, park it as a failed merge, which notifies: a person fixes
+/// `pipeline.toml`, then retries it. True when the item was parked either way.
+fn hold_if_person_merges(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+) -> Result<bool> {
+    match merge_hold(conn, config, item) {
+        Ok(None) => Ok(false),
+        Ok(Some(reason)) => {
+            park_item(
+                conn,
+                &item.id,
+                &format!("{MERGE_HOLD_PREFIX}{reason}"),
+                ParkedFrom::Merge,
+                None,
+                None,
+                None,
+            )?;
+            // Keeps the pass consistent; a held item is no root, so it parks nobody.
+            reconcile_parked(conn)?;
+            tracing::info!(
+                "queue runner: {}: held for a person to merge ({reason})",
+                item.label()
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            let item = super::get_item(conn, &item.id)?;
+            park_merge(
+                conn,
+                config,
+                host,
+                &item,
+                &format!(
+                    "couldn't read the merge holds in .conductor/pipeline.toml: {e}; fix them, \
+                     then `conductor queue retry`"
+                ),
+                false,
+            )?;
+            Ok(true)
+        }
+    }
+}
+
 /// Bring one `merging` item up to date with its `verify-and-merge` run. True when its state
 /// changed.
 fn watch_merging(
@@ -1700,8 +1820,30 @@ fn start_merge(
     state: &mut RunnerState,
     report: &mut TickReport,
 ) -> Result<()> {
+    // An `approved` item whose PR a person merges (#3920) is held before anything else looks
+    // at it: approved by an older runner, or again by `queue retry` or `queue approve`.
+    let approved: Vec<QueueItem> = list_items(conn)?
+        .into_iter()
+        .filter(|i| i.state == QueueState::Approved)
+        .collect();
+    // Only an item this check cleared can merge: not one whose check failed, nor one that
+    // became `approved` since.
+    let mut cleared = Vec::new();
+    for item in &approved {
+        match hold_if_person_merges(conn, config, host, item) {
+            Ok(true) => report.moved.push(item.id.clone()),
+            Ok(false) => cleared.push(item.id.as_str()),
+            Err(e) => note_error(
+                report,
+                format!("checking whether a person merges {}: {e}", item.label()),
+            ),
+        }
+    }
     let items = list_items(conn)?;
-    let Some(item) = items.iter().find(|i| i.state == QueueState::Approved) else {
+    let Some(item) = items
+        .iter()
+        .find(|i| i.state == QueueState::Approved && cleared.contains(&i.id.as_str()))
+    else {
         return Ok(());
     };
     // Never next to a ticket check (#3872).

@@ -464,6 +464,46 @@ pr_checks = false   # true (the default): wait for checks to register
 - It needs base 0.30.0 or later and the binary from the same release: older binaries refuse a
   `pipeline.toml` with a `[ci]` table, so upgrade every installed binary before committing one.
 
+## PRs a person merges: `[queue] hold_merge`
+
+Some PRs only a person merges: a release branch's user-facing PRs, say, that QA merges after testing
+a build made from the PR's head. A repo lists them, and the milestone queue holds them instead of
+running `verify-and-merge` on them (#3920):
+
+```toml
+# .conductor/pipeline.toml
+[[queue.hold_merge]]
+source_type = "jira"      # optional: the ticket tracker (github, jira, ...); unset means any
+base = "release/*"        # a glob over the PR's base branch
+reason = "QA merges this PR after TestFlight testing"
+```
+
+- **Matching.** An item matches a rule when its ticket's tracker is `source_type` (any tracker when
+  unset) and its base branch matches `base`. In `base`, `*` is any run of characters, `/` included,
+  `?` is one character, and everything else is literal. The first matching rule's `reason` is
+  shown. Here a Jira PR into `release/2.9` is held, and one into `feat/mob-796`, or a GitHub issue's
+  PR into `release/2.9`, still merges.
+- **Read from the registered checkout** (the repo's `local_path`) each time the queue decides, not
+  from the PR or its base branch, so a PR can't lift its own hold. Commit the rules to the branch
+  that checkout is on.
+- **What the queue does.** When a matching item's ticket run finishes with an approved review, the
+  item is parked as `held`, with the reason, instead of going to `approved`. It never goes to
+  `merging`: no `verify-and-merge` run starts, and the queue pushes nothing to the PR's branch. An
+  item already `approved` (by an older runner, a retry or `queue approve`) is held the same way
+  before its merge launches. A held item needs no person: it sends no notification, isn't on the
+  needs-you list and doesn't hold the next items for its base.
+- **Leaving the queue.** When the PR merges, the item becomes `merged` and its dependents go on.
+  Until then they stay `pending`, waiting on its PR. When the PR is closed without merging, the item
+  is parked as failed ("PR #n was closed without merging"), which notifies and parks its
+  dependents. `queue remove` takes a held item out at any time; `queue retry` and `queue approve`
+  refuse one.
+- **An invalid rule** (an empty `base` or `reason`, an unknown key) or an unreadable
+  `pipeline.toml` parks the item as a failed merge, without merging it. Fix the file, then run
+  `conductor queue retry`.
+- A `pipeline.toml` with only a `[queue]` table (no `base`) is allowed.
+- It needs conductor 0.33.1 or later: older binaries refuse a `pipeline.toml` with a `[queue]`
+  table, so upgrade every installed binary before committing one. No base script reads it.
+
 ## Review delivery
 
 `submit-review.sh` posts the review swarm's verdict as a formal PR review by default: APPROVE,

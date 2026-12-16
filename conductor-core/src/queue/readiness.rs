@@ -63,6 +63,12 @@ pub trait MergeLookup {
         base: &str,
     ) -> Result<Option<i64>>;
 
+    /// Was PR `pr` of `repo` closed without merging (#3920)? A held item whose PR closed leaves
+    /// the hold as a failed merge. `false` when the lookup can't tell (no GitHub remote).
+    fn closed_unmerged_pr(&self, _repo: &Repo, _pr: i64) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Drop any remembered answers, so the next question asks GitHub again. The runner calls
     /// it once per tick: a merge made outside the queue must show up (#3880).
     fn forget(&self) {}
@@ -190,6 +196,14 @@ impl MergeLookup for GhMergeLookup {
     fn forget(&self) {
         self.merged.borrow_mut().clear();
         self.closed.borrow_mut().clear();
+    }
+
+    fn closed_unmerged_pr(&self, repo: &Repo, pr: i64) -> Result<bool> {
+        // Asked only about held items, and spaced like the other lookups: no cache.
+        match crate::github::parse_github_remote(&repo.remote_url) {
+            Some((owner, name)) => crate::github::pr_closed_unmerged(&owner, &name, pr),
+            None => Ok(false),
+        }
     }
 
     fn closed_as_completed(&self, repo: &Repo, ticket_source_id: &str) -> Result<bool> {

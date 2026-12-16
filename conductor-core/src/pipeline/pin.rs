@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use super::cache_ttl::CacheTtl;
+use super::queue_config::QueueConfig;
 use crate::error::{ConductorError, Result};
 
 /// Path of the pin file relative to a repo root.
@@ -32,6 +33,8 @@ struct PipelineConfig {
     ci: Option<CiConfig>,
     /// `[release]`: the `release` workflow's settings (#3842).
     release: Option<ReleaseConfig>,
+    /// `[queue]`: the milestone queue's settings, such as merges a person makes (#3920).
+    queue: Option<QueueConfig>,
 }
 
 impl PipelineConfig {
@@ -44,6 +47,7 @@ impl PipelineConfig {
             || self.agents.is_some()
             || self.ci.is_some()
             || self.release.is_some()
+            || self.queue.is_some()
     }
 }
 
@@ -187,6 +191,8 @@ pub struct PipelineToml {
     pub ci: Option<CiConfig>,
     /// `[release]`, when the file has one.
     pub release: Option<ReleaseConfig>,
+    /// `[queue]`, when the file has one.
+    pub queue: Option<QueueConfig>,
 }
 
 /// Where a repo's pin file lives.
@@ -239,6 +245,11 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
             "{origin}: `[cache_ttl]` has an empty agent name"
         )));
     }
+    if let Some(queue) = &config.queue {
+        queue
+            .validate()
+            .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?;
+    }
     match &config.base {
         Some(base) => validate_version(base)
             .map_err(|e| ConductorError::InvalidInput(format!("{origin}: {e}")))?,
@@ -257,6 +268,7 @@ pub fn parse_pipeline_toml(text: &str, origin: &str) -> Result<PipelineToml> {
         cache_ttl: config.cache_ttl,
         ci: config.ci,
         release: config.release,
+        queue: config.queue,
     })
 }
 
@@ -806,6 +818,49 @@ mod tests {
         // An empty `[cache_ttl]` table doesn't excuse a missing `base`.
         let msg = err_of("[cache_ttl]\n");
         assert!(msg.contains("no `base` version"), "{msg}");
+    }
+
+    #[test]
+    fn queue_hold_merge_table_parses() {
+        let dir = repo_with(Some(
+            "[[queue.hold_merge]]\nsource_type = \"jira\"\nbase = \"release/*\"\n\
+             reason = \"QA merges this PR\"\n\n[[queue.hold_merge]]\nbase = \"hotfix\"\n\
+             reason = \"Ops merges hotfixes\"\n",
+        ));
+        // A `[queue]`-only file needs no `base`.
+        assert_eq!(read_pin(dir.path()).unwrap(), None);
+        let rules = crate::pipeline::read_hold_merge_rules(dir.path()).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].source_type.as_deref(), Some("jira"));
+        assert_eq!(rules[0].base, "release/*");
+        assert_eq!(rules[0].reason, "QA merges this PR");
+        assert_eq!(rules[1].source_type, None);
+        let none = crate::pipeline::read_hold_merge_rules(repo_with(None).path()).unwrap();
+        assert!(none.is_empty());
+        let empty = parse_pipeline_toml("base = \"0.33.0\"\n[queue]\n", "t").unwrap();
+        assert_eq!(empty.queue.map(|q| q.hold_merge.len()), Some(0));
+    }
+
+    #[test]
+    fn bad_queue_entries_are_refused_and_named() {
+        let msg = err_of(
+            "[[queue.hold_merge]]\nbase = \"release/*\"\nreason = \"QA\"\nmerge = \"never\"\n",
+        );
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("unknown field `merge`"), "{msg}");
+        let msg = err_of("[queue]\nhold = []\n");
+        assert!(msg.contains("unknown field `hold`"), "{msg}");
+        let msg = err_of("[[queue.hold_merge]]\nreason = \"QA\"\n");
+        assert!(msg.contains("base"), "{msg}");
+        let msg = err_of("[[queue.hold_merge]]\nbase = \" \"\nreason = \"QA\"\n");
+        assert!(msg.contains("pipeline.toml"), "{msg}");
+        assert!(msg.contains("`base`"), "{msg}");
+        let msg = err_of("[[queue.hold_merge]]\nbase = \"release/*\"\nreason = \"\"\n");
+        assert!(msg.contains("`reason`"), "{msg}");
+        let msg = err_of(
+            "[[queue.hold_merge]]\nsource_type = \"a b\"\nbase = \"release/*\"\nreason = \"QA\"\n",
+        );
+        assert!(msg.contains("`source_type`"), "{msg}");
     }
 
     #[test]
