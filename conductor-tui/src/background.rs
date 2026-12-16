@@ -852,7 +852,7 @@ pub const TICKET_SYNC_STALE_SECS: i64 = 300; // 5 minutes
 /// Sync sources for a single repo, sending per-source actions to `tx`.
 /// Returns `false` if the channel is closed (caller should stop).
 ///
-/// First heals a GitHub rename (`heal_github_rename`), so the sources and the
+/// First heals a GitHub rename (`heal_github_rename_or_keep`), so the sources and the
 /// no-sources fallback sync under the repo's current name. A failed check is
 /// logged and the sync goes on.
 #[allow(clippy::too_many_arguments)]
@@ -866,15 +866,9 @@ fn sync_sources_for_repo(
     remote_url: &str,
     token: Option<&str>,
 ) -> bool {
-    let remote_url = match conductor_core::tickets::heal_github_rename(
+    let remote_url = conductor_core::tickets::heal_github_rename_or_keep(
         conn, repo_id, repo_slug, remote_url, token,
-    ) {
-        Ok(check) => check.remote_url(remote_url),
-        Err(e) => {
-            tracing::warn!("rename check failed for {repo_slug}: {e}");
-            remote_url.to_string()
-        }
-    };
+    );
     sync_sources_for_repo_with(
         tx,
         syncer,

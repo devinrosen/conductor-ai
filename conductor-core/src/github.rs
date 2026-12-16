@@ -792,29 +792,49 @@ pub fn list_issues_by_search(
     Ok(issues)
 }
 
+/// The parts of a GitHub remote URL, as split by [`split_github_remote`].
+struct GitHubRemote<'a> {
+    /// Everything up to and including `git@github.com:` or `github.com/`.
+    prefix: &'a str,
+    owner: &'a str,
+    repo: &'a str,
+    /// `.git` when the URL ends with it, else empty.
+    suffix: &'a str,
+}
+
+/// The one reading of a GitHub remote URL's form, SSH (git@github.com:owner/repo.git) or
+/// HTTPS (https://github.com/owner/repo.git).
+fn split_github_remote(url: &str) -> Option<GitHubRemote<'_>> {
+    let parts = |marker_end: usize, path: &'_ str| {
+        let (path, suffix) = match path.strip_suffix(".git") {
+            Some(stripped) => (stripped, ".git"),
+            None => (path, ""),
+        };
+        let (owner, repo) = path.split_once('/')?;
+        Some((marker_end, owner.len(), repo.len(), suffix.len()))
+    };
+    let ssh = url
+        .strip_prefix("git@github.com:")
+        .and_then(|rest| parts(url.len() - rest.len(), rest));
+    let (start, owner_len, repo_len, suffix_len) = ssh.or_else(|| {
+        let start = url.find("github.com/")? + "github.com/".len();
+        parts(start, url[start..].split("github.com/").next()?)
+    })?;
+    let repo_start = start + owner_len + 1;
+    let repo_end = repo_start + repo_len;
+    Some(GitHubRemote {
+        prefix: &url[..start],
+        owner: &url[start..start + owner_len],
+        repo: &url[repo_start..repo_end],
+        suffix: &url[repo_end..repo_end + suffix_len],
+    })
+}
+
 /// Parse a GitHub remote URL to extract owner and repo name.
 /// Handles both SSH (git@github.com:owner/repo.git) and HTTPS (https://github.com/owner/repo.git).
 pub fn parse_github_remote(remote_url: &str) -> Option<(String, String)> {
-    // SSH format: git@github.com:owner/repo.git
-    if let Some(rest) = remote_url.strip_prefix("git@github.com:") {
-        let rest = rest.strip_suffix(".git").unwrap_or(rest);
-        let parts: Vec<&str> = rest.splitn(2, '/').collect();
-        if parts.len() == 2 {
-            return Some((parts[0].to_string(), parts[1].to_string()));
-        }
-    }
-
-    // HTTPS format: https://github.com/owner/repo.git
-    if remote_url.contains("github.com/") {
-        let after = remote_url.split("github.com/").nth(1)?;
-        let after = after.strip_suffix(".git").unwrap_or(after);
-        let parts: Vec<&str> = after.splitn(2, '/').collect();
-        if parts.len() == 2 {
-            return Some((parts[0].to_string(), parts[1].to_string()));
-        }
-    }
-
-    None
+    let remote = split_github_remote(remote_url)?;
+    Some((remote.owner.to_string(), remote.repo.to_string()))
 }
 
 /// The repo's current `(owner, repo)` on GitHub, from `gh api repos/<owner>/<repo>`.
@@ -839,17 +859,8 @@ pub fn fetch_repo_full_name(
 /// `git@github.com:` or `github.com/` (scheme, credentials, `ssh://`) and a `.git` suffix
 /// only if it had one. `None` when [`parse_github_remote`] wouldn't parse `url`.
 pub fn rewrite_github_remote(url: &str, new_owner: &str, new_repo: &str) -> Option<String> {
-    parse_github_remote(url)?;
-    let suffix = if url.ends_with(".git") { ".git" } else { "" };
-    let prefix_len = if url.starts_with("git@github.com:") {
-        "git@github.com:".len()
-    } else {
-        url.find("github.com/")? + "github.com/".len()
-    };
-    Some(format!(
-        "{}{new_owner}/{new_repo}{suffix}",
-        &url[..prefix_len]
-    ))
+    let GitHubRemote { prefix, suffix, .. } = split_github_remote(url)?;
+    Some(format!("{prefix}{new_owner}/{new_repo}{suffix}"))
 }
 
 /// Rich PR detail returned by [`get_pr_detail`].

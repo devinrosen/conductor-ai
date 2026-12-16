@@ -3788,3 +3788,15 @@ mod rename_heal {
         assert_eq!(got, RenameCheck::NotGitHub);
     }
 }
+
+#[test]
+fn test_heal_github_rename_or_keep_keeps_url_when_check_fails() {
+    let conn = setup_db();
+    // The check fails on its first query, before any `gh` lookup.
+    conn.execute_batch("DROP TABLE repo_issue_sources").unwrap();
+    let url = "https://github.com/old/app.git";
+
+    let got = heal_github_rename_or_keep(&conn, "r1", "test-repo", url, None);
+
+    assert_eq!(got, url);
+}

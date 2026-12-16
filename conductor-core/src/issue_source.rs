@@ -91,6 +91,15 @@ impl<'a> IssueSourceManager<'a> {
         )
     }
 
+    /// Replace the config of the issue source with this ID.
+    pub fn update_config(&self, id: &str, config_json: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE repo_issue_sources SET config_json = :config_json WHERE id = :id",
+            named_params! { ":config_json": config_json, ":id": id },
+        )?;
+        Ok(())
+    }
+
     /// Remove an issue source by ID.
     pub fn remove(&self, id: &str) -> Result<()> {
         self.conn.execute(
@@ -136,6 +145,25 @@ mod tests {
 
     fn setup_db() -> Connection {
         crate::test_helpers::setup_db()
+    }
+
+    #[test]
+    fn test_update_config_changes_only_that_source() {
+        let conn = setup_db();
+        let mgr = IssueSourceManager::new(&conn);
+        let github = mgr.add("r1", "github", "{}", "test-repo").unwrap();
+        mgr.add("r1", "jira", "{}", "test-repo").unwrap();
+
+        mgr.update_config(&github.id, r#"{"owner":"new"}"#).unwrap();
+
+        for source in mgr.list("r1").unwrap() {
+            let want = if source.id == github.id {
+                r#"{"owner":"new"}"#
+            } else {
+                "{}"
+            };
+            assert_eq!(source.config_json, want);
+        }
     }
 
     #[test]

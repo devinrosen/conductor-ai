@@ -8,7 +8,7 @@ use conductor_core::github_app;
 use conductor_core::issue_source::IssueSourceManager;
 use conductor_core::repo::RepoManager;
 use conductor_core::ticket_source::TicketSource;
-use conductor_core::tickets::{heal_github_rename, split_ticket_spec, TicketSyncer};
+use conductor_core::tickets::{heal_github_rename_or_keep, split_ticket_spec, TicketSyncer};
 use conductor_core::worktree::WorktreeManager;
 
 use crate::commands::TicketCommands;
@@ -40,13 +40,7 @@ pub fn handle_tickets(command: TicketCommands, conn: &Connection, config: &Confi
                 let token = token_res.token();
                 // Heal a GitHub rename before the sources are read, so they carry the new name.
                 let remote_url =
-                    match heal_github_rename(conn, &r.id, &r.slug, &r.remote_url, token) {
-                        Ok(check) => check.remote_url(&r.remote_url),
-                        Err(e) => {
-                            eprintln!("  {} — rename check failed: {e}", r.slug);
-                            r.remote_url.clone()
-                        }
-                    };
+                    heal_github_rename_or_keep(conn, &r.id, &r.slug, &r.remote_url, token);
                 let sources = source_mgr.list(&r.id)?;
 
                 if sources.is_empty() {
