@@ -2171,12 +2171,21 @@ fn ready_count_with_runs(statuses: &[&str]) -> usize {
         insert_workflow_run_for_ticket(&conn, &format!("wr{i}"), &tid, status);
     }
 
-    syncer.get_ready_tickets("r1", None, None, 50).unwrap().len()
+    syncer
+        .get_ready_tickets("r1", None, None, 50)
+        .unwrap()
+        .len()
 }
 
 #[test]
 fn test_get_ready_tickets_unfinished_run_excluded() {
-    for status in ["running", "pending", "waiting", "needs_resume", "cancelling"] {
+    for status in [
+        "running",
+        "pending",
+        "waiting",
+        "needs_resume",
+        "cancelling",
+    ] {
         assert_eq!(
             ready_count_with_runs(&[status]),
             0,
