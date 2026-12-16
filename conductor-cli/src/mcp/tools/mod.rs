@@ -1448,19 +1448,27 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn queue_status_description_names_the_merge_hold_prefix() {
-        let tool = conductor_tools()
-            .into_iter()
-            .find(|t| t.name == "conductor_queue_status")
-            .unwrap();
-        let description = tool.description.as_deref().unwrap_or_default();
+    fn queue_descriptions_name_the_merge_hold_prefix() {
+        let tools = conductor_tools();
+        let description_of = |name: &str| {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            tool.description.as_deref().unwrap_or_default().to_string()
+        };
+        for name in [
+            "conductor_queue_status",
+            "conductor_queue_approve",
+            "conductor_queue_retry",
+        ] {
+            let description = description_of(name);
+            assert!(
+                description.contains(conductor_core::queue::MERGE_HOLD_PREFIX.trim_end()),
+                "{name}: {description}"
+            );
+        }
+        let status = description_of("conductor_queue_status");
         assert!(
-            description.contains(conductor_core::queue::MERGE_HOLD_PREFIX.trim_end()),
-            "{description}"
-        );
-        assert!(
-            description.contains("`merge` without the hold prefix"),
-            "{description}"
+            status.contains("`merge` without the hold prefix"),
+            "{status}"
         );
     }
 
