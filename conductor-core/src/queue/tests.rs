@@ -709,6 +709,41 @@ fn remove_refuses_an_item_whose_run_is_in_flight() {
 }
 
 #[test]
+fn remove_refuses_an_item_whose_failed_run_has_a_pending_resume() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "failed");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    crate::workflow::manager::usage_resume::record_usage_limit(
+        &f.conn,
+        "run1",
+        "2099-01-01T00:00:00Z",
+    )
+    .unwrap();
+    let err = remove_item(&f.conn, &id).unwrap_err().to_string();
+    assert!(err.contains("cancel its run"), "{err}");
+    assert!(find_item(&f.conn, &id).unwrap().is_some());
+}
+
+#[test]
+fn remove_refuses_an_item_whose_run_failed_because_its_engine_died() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "failed");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET error = ?1 WHERE id = 'run1'",
+            [crate::workflow::manager::takeover::DEAD_PARENT_MSG],
+        )
+        .unwrap();
+    let err = remove_item(&f.conn, &id).unwrap_err().to_string();
+    assert!(
+        err.contains("engine died") && err.contains("start the queue runner"),
+        "{err}"
+    );
+    assert!(find_item(&f.conn, &id).unwrap().is_some());
+}
+
+#[test]
 fn remove_checks_a_merging_items_merge_run() {
     let f = Fixture::new();
     // The ticket run completed; only the merge run counts while merging.

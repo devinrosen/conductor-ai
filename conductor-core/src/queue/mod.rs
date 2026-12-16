@@ -55,6 +55,7 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{PersonRequest, Wait};
+use crate::workflow::manager::takeover::failed_by_dead_engine;
 use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
 pub mod after;
@@ -605,7 +606,7 @@ pub fn add_items_checked(
 
 /// Delete a queue item. Refused while a run, gate or merge is in flight for it: cancel the
 /// run first. An item whose own run has ended (cancelled, completed, stopped, or failed with
-/// no resume coming) is removed whatever its stored state, even with the runner stopped and
+/// no resume coming; a run whose engine died is resumed by the runner, so it hasn't) is removed whatever its stored state, even with the runner stopped and
 /// before it notices (#3952). The delete re-checks the item in the same transaction, so an
 /// item a live runner starts meanwhile is kept and the call fails. Returns the removed item.
 pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
@@ -648,6 +649,17 @@ fn in_flight_error(item: &QueueItem) -> ConductorError {
     ))
 }
 
+/// The error for removing `item` while its run waits to be resumed after its engine died. Such
+/// a run is `failed`, so it can't be cancelled until the runner has resumed it.
+fn dead_engine_error(item: &QueueItem) -> ConductorError {
+    ConductorError::InvalidInput(format!(
+        "{} is {} and its run's engine died; start the queue runner to resume the run, then \
+         cancel it before removing the item from the queue",
+        item.label(),
+        item.state
+    ))
+}
+
 /// The states `keep` accepts, quoted and comma-separated for a SQL `IN (...)` list.
 fn state_list(keep: impl Fn(QueueState) -> bool) -> String {
     QueueState::ALL
@@ -660,8 +672,9 @@ fn state_list(keep: impl Fn(QueueState) -> bool) -> String {
 
 /// Whether `item`'s own run (see [`readiness::own_run_id`]) has ended: cancelled, completed,
 /// stopped, failed with no usage-limit resume or engine takeover coming, or its row deleted.
-/// False when the run is live or waiting at a gate, when a resume is pending, and when the item
-/// has no run recorded (the runner may be about to start it).
+/// False when the run is live or waiting at a gate, when a resume is pending, when it failed
+/// only because its engine died (the runner resumes it), and when the item has no run recorded
+/// (the runner may be about to start it).
 fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
     use crate::workflow::{classify_run, RunClass};
     let Some(run_id) = readiness::own_run_id(item) else {
@@ -673,6 +686,8 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
             pending_resume: true,
             ..
         } => false,
+        // Its engine died: the run comes back, as the runner and the lane see it.
+        RunClass::Failed { .. } if failed_by_dead_engine(conn, run_id)? => false,
         RunClass::Completed
         | RunClass::Cancelled
         | RunClass::Stopped { .. }
@@ -704,7 +719,10 @@ fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem
         return Ok(item.clone());
     }
     match find_item(conn, &item.id)? {
-        Some(now) => Err(in_flight_error(&now)),
+        Some(now) => Err(match readiness::own_run_id(&now) {
+            Some(run_id) if failed_by_dead_engine(conn, run_id)? => dead_engine_error(&now),
+            _ => in_flight_error(&now),
+        }),
         None => Err(ConductorError::InvalidInput(format!(
             "queue item {} not found",
             item.id

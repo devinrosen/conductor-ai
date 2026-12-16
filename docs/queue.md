@@ -98,7 +98,8 @@ already fixed is `closed`: finished, with no PR merged.
 - `conductor queue remove <ticket>...` removes items, all or none. It is refused while an item's
   run, gate or merge is in flight (cancel the run first). An item whose own run has ended
   (cancelled, failed with no resume coming, completed, stopped) can be removed at once, even with
-  the runner stopped and before it moves the item.
+  the runner stopped and before it moves the item. A run whose engine died hasn't ended: start
+  the runner to resume it (see [After a restart](#after-a-restart)), then cancel it.
 - `conductor queue clear [--repo <slug>] [--yes] [--json]` removes every pending, ready, failed
   and waiting item (only that repo's with `--repo`). Items whose run, gate or merge is in flight
   are kept and listed (cancel the run first to remove one); finished items are kept. Without
