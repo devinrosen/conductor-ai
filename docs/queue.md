@@ -647,6 +647,17 @@ verdict.
   change. Labels aren't used: they don't say which version of the ticket was checked. A ticket
   whose fingerprint still matches its verdict isn't checked again: not after a runner restart,
   and not when it is removed from the queue and added again.
+- **Blockers.** The check is told the queue's view of the ticket's blockers, in the
+  `queue_blockers` input (#3921): each blocker that hasn't merged (what `queue status` shows as
+  `waiting_on`), its state, whether it is queued and whether the queue waits for it. A blocker
+  the queue waits for, one that is queued and open, doesn't hold the ticket: the assessment
+  names it and judges the rest of the ticket as if it had merged. These still hold it: a
+  dependency written only in the ticket's text, a blocker that isn't queued, one closed as not
+  planned, and questions that can't be answered until the blocker's code exists (each names the
+  blocker). Other open questions hold the ticket for themselves, not for its blocker. A repo
+  whose `qualify-ticket-comment` predates the input isn't given it and gets the old rule: any
+  open blocker holds the ticket. A held ticket isn't checked again by itself when its blocker
+  merges; edit or comment on it, or approve it.
 - **Not ready.** The item is held: parked as *not-ready*, with the reason
   `not ready: <its first question>` and every question in `check.questions`. It needs a person
   (`needs_person` true, `queue wait` returns `parked` with the cause `not_ready`). The items

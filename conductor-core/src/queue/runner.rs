@@ -271,7 +271,9 @@ pub trait QueueHost {
         item: &QueueItem,
     ) -> Result<String>;
     /// Start [`super::check::CHECK_WORKFLOW`] on `item`'s ticket in its own process, from the
-    /// repo's checkout and with no worktree, and return the run's id (#3872).
+    /// repo's checkout and with no worktree, and return the run's id (#3872). `inputs` are the
+    /// check's inputs besides `ticket_id`: [`super::check::BLOCKERS_INPUT`] when the workflow
+    /// declares it (#3921).
     fn launch_check(
         &self,
         conn: &Connection,
@@ -279,6 +281,7 @@ pub trait QueueHost {
         item: &QueueItem,
         repo: &Repo,
         admitted: &AdmissionDecision,
+        inputs: &HashMap<String, String>,
     ) -> Result<String>;
     /// Tell a person about every ticket the check holds as not ready, in one message
     /// (`queue.items_not_ready`), deduped on `dedup_key`. Best effort.

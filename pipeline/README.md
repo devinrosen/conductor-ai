@@ -1369,12 +1369,22 @@ assessment checks ten criteria:
 2. The scope is bounded.
 3. No question is left open ("TBD", "ask X").
 4. The files, functions and APIs the ticket names exist as it says.
-5. Blocking tickets and dependencies are resolved.
+5. Blocking tickets and dependencies are resolved, or the milestone queue waits for them (#3921).
 6. No design decision is left unmade.
 7. The work isn't already done.
 8. The ticket is valid (otherwise SHOULD CLOSE).
 9. An agent can open everything the work depends on (#3871).
 10. The pipeline can meet and check each acceptance criterion (#3871).
+
+**Criterion 5.** When the milestone queue runs `qualify-ticket-comment` as its ready check, it
+passes the `queue_blockers` input: the queue's view of each unmerged blocker, its state, whether it
+is queued and whether the queue waits for it. A blocker the queue waits for isn't a reason to
+hold the ticket: the assessment names it and judges the rest as if it had merged. A dependency
+written only in the text, a blocker that isn't queued or was closed as not planned, and questions
+that need the blocker's code still hold it. Without the input (`qualify-ticket`, a manual run),
+any open blocker holds the ticket. The queue passes the input only to a `qualify-ticket-comment`
+that declares it. A repo that overrides `assess-ticket-readiness.md` should add the
+`{{#if queue_blockers}}` block and the rule to its copy.
 
 **Criterion 9.** The assessor sorts each link, image and file into *needed for the work* and
 *background*, ignores the background ones and tries the needed ones: GitHub links with `gh`,

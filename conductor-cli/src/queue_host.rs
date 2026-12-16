@@ -113,7 +113,10 @@ impl QueueHost for CliQueueHost {
         item: &QueueItem,
         repo: &Repo,
         admitted: &AdmissionDecision,
+        inputs: &HashMap<String, String>,
     ) -> CoreResult<String> {
+        let mut inputs = inputs.clone();
+        inputs.insert("ticket_id".to_string(), item.ticket_id.clone());
         // The check targets the ticket: it runs from the repo's checkout, with no worktree.
         launch_run(
             conn,
@@ -122,7 +125,7 @@ impl QueueHost for CliQueueHost {
             &repo.local_path,
             repo,
             item,
-            HashMap::from([("ticket_id".to_string(), item.ticket_id.clone())]),
+            inputs,
             admitted,
         )
     }
