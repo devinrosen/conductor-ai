@@ -232,15 +232,11 @@ pub(super) fn tool_run_workflow(
     // (#3711): a ticket ULID, an issue number, `#N` or another source ID of this repo.
     // Failing here gives the tool caller the error before anything is launched.
     // Lenient on a dry run, as the run itself is.
-    let resolved_ticket = match conductor_core::workflow::resolve_ticket_input(
-        conn,
-        Some(&repo),
-        &inputs,
-        dry_run,
-    ) {
-        Ok(t) => t,
-        Err(e) => return tool_err(e),
-    };
+    let resolved_ticket =
+        match conductor_core::workflow::resolve_ticket_input(conn, Some(&repo), &inputs, dry_run) {
+            Ok(t) => t,
+            Err(e) => return tool_err(e),
+        };
 
     // Resolve worktree: either from `worktree` slug or from `pr` number/URL
     let (worktree, working_dir, target_label) = if let Some(pr_number) = pr_number {

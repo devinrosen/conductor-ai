@@ -460,7 +460,10 @@ fn refuse_foreign_ticket(
 /// A ticket as an error message names it: `<slug>#N ("title")`.
 fn describe_ticket(conn: &Connection, ticket: &crate::tickets::Ticket) -> Result<String> {
     let slug = crate::tickets::TicketSyncer::new(conn).repo_slug(ticket)?;
-    Ok(format!("{slug}#{} (\"{}\")", ticket.source_id, ticket.title))
+    Ok(format!(
+        "{slug}#{} (\"{}\")",
+        ticket.source_id, ticket.title
+    ))
 }
 
 /// Refuse a run bound to `ticket` (by the caller, `--ticket`, a queue item or the
@@ -476,25 +479,21 @@ pub fn refuse_mismatched_ticket_input(
     wt: Option<&crate::worktree::Worktree>,
     inputs: &HashMap<String, String>,
 ) -> Result<()> {
-    let nonempty = |name: &str| {
-        inputs
-            .get(name)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-    };
-    let mismatch = if let Some(v) = nonempty("ticket_id").filter(|v| !input_names_ticket(v, ticket, repo)) {
-        Some(("ticket_id", v))
-    } else {
-        nonempty("ticket_source_id")
-            .filter(|v| {
-                let id = match repo.filter(|r| r.id == ticket.repo_id) {
-                    Some(r) => crate::tickets::spec_in_repo(v, &r.slug),
-                    None => v.trim_start_matches('#').trim(),
-                };
-                id != ticket.source_id
-            })
-            .map(|v| ("ticket_source_id", v))
-    };
+    let nonempty = |name: &str| inputs.get(name).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let mismatch =
+        if let Some(v) = nonempty("ticket_id").filter(|v| !input_names_ticket(v, ticket, repo)) {
+            Some(("ticket_id", v))
+        } else {
+            nonempty("ticket_source_id")
+                .filter(|v| {
+                    let id = match repo.filter(|r| r.id == ticket.repo_id) {
+                        Some(r) => crate::tickets::spec_in_repo(v, &r.slug),
+                        None => v.trim_start_matches('#').trim(),
+                    };
+                    id != ticket.source_id
+                })
+                .map(|v| ("ticket_source_id", v))
+        };
     let Some((name, spec)) = mismatch else {
         return Ok(());
     };
@@ -3843,7 +3842,10 @@ mod tests {
             .to_string();
         assert!(msg.contains("names test-repo#43"), "got: {msg}");
         assert!(msg.contains("test-repo#42"), "got: {msg}");
-        assert!(msg.contains("the ticket the run was started for"), "got: {msg}");
+        assert!(
+            msg.contains("the ticket the run was started for"),
+            "got: {msg}"
+        );
         assert_no_rows(db.path(), "caller ticket");
         assert_eq!(worktree_link(db.path()), None);
     }
@@ -3854,7 +3856,10 @@ mod tests {
         let msg = run_on_w1(db.path(), Some("999"), false)
             .unwrap_err()
             .to_string();
-        assert!(msg.contains("ticket_id '999' names no known ticket"), "got: {msg}");
+        assert!(
+            msg.contains("ticket_id '999' names no known ticket"),
+            "got: {msg}"
+        );
         assert!(msg.contains("test-repo#42"), "got: {msg}");
         assert_no_rows(db.path(), "unknown spec");
     }
