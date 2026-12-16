@@ -567,7 +567,10 @@ mod tests {
             waited_for("2026-12-15 11:30:00", now),
             Some(chrono::Duration::minutes(30))
         );
-        assert_eq!(waited_for("2026-12-15T12:00:00Z", now), Some(chrono::Duration::zero()));
+        assert_eq!(
+            waited_for("2026-12-15T12:00:00Z", now),
+            Some(chrono::Duration::zero())
+        );
     }
 
     #[test]

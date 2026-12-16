@@ -4546,14 +4546,32 @@ fn the_queue_empty_buckets_come_from_each_items_person_request() {
         None,
     )
     .unwrap();
-    park_item(&f.conn, &id(5), "not ready", ParkedFrom::Run, None, None, None).unwrap();
+    park_item(
+        &f.conn,
+        &id(5),
+        "not ready",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     f.conn
         .execute(
             "UPDATE queue_items SET check_state = 'held' WHERE id = ?1",
             [id(5)],
         )
         .unwrap();
-    park_item(&f.conn, &id(6), "failed too", ParkedFrom::Run, None, None, None).unwrap();
+    park_item(
+        &f.conn,
+        &id(6),
+        "failed too",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let now = Utc::now();
     f.mark("alpha#6", "on it", now).unwrap();
 

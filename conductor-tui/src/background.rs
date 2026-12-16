@@ -386,7 +386,11 @@ fn load_notification_queries(
             vec![]
         })
     });
-    (pending_feedback_requests, waiting_gate_steps, person_gate_steps)
+    (
+        pending_feedback_requests,
+        waiting_gate_steps,
+        person_gate_steps,
+    )
 }
 
 /// Build fallback `AgentRunEvent`s by parsing log files for runs that lack DB event records.

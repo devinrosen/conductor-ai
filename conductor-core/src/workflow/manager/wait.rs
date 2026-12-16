@@ -589,7 +589,12 @@ pub fn list_person_waiting_gates(
     conn: &Connection,
 ) -> Result<Vec<(crate::workflow::WorkflowRunStep, String, Option<String>)>> {
     let sql = person_gates_query("", "1 = 1");
-    crate::db::query_collect(conn, &sql, rusqlite::params![], waiting_gate_step_row_mapper)
+    crate::db::query_collect(
+        conn,
+        &sql,
+        rusqlite::params![],
+        waiting_gate_step_row_mapper,
+    )
 }
 
 /// The one query for gates that wait for a person ([`waits_for_person_sql`]): `cte` is the

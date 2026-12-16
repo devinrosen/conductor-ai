@@ -441,7 +441,10 @@ mod tests {
             ticket_url: None,
             kind: &kind,
         });
-        assert_eq!(event.title, "Conductor \u{2014} Gate Waiting: Review stopped");
+        assert_eq!(
+            event.title,
+            "Conductor \u{2014} Gate Waiting: Review stopped"
+        );
         assert_eq!(event.fields["kind"], "review_stopped");
         assert_eq!(event.fields["asks"], kind.asks());
 
@@ -454,7 +457,10 @@ mod tests {
             count: 2,
             kind: &kind,
         });
-        assert_eq!(grouped.title, "Conductor \u{2014} Gate Waiting: Review stopped");
+        assert_eq!(
+            grouped.title,
+            "Conductor \u{2014} Gate Waiting: Review stopped"
+        );
         assert_eq!(grouped.fields["kind"], "review_stopped");
         assert_eq!(grouped.fields["asks"], kind.asks());
     }
