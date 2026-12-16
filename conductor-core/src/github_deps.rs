@@ -456,9 +456,11 @@ mod tests {
         let root = "- **Where the queue collapses blockers to the one at the root** (\"Blocked by #412, which needs you\"), the link opens that root item.";
         assert!(parse_body(several).1.is_empty());
         assert!(parse_body(root).1.is_empty());
-        assert!(parse_body("Several blockers: \u{201C}Blocked by #90 and #88\u{201D}.")
-            .1
-            .is_empty());
+        assert!(
+            parse_body("Several blockers: \u{201C}Blocked by #90 and #88\u{201D}.")
+                .1
+                .is_empty()
+        );
         assert!(parse_body("See the note (Blocked by #5).").1.is_empty());
         assert!(parse_body(&format!("{several}\n{root}\n")).1.is_empty());
 
