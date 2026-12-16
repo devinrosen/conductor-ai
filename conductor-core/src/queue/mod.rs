@@ -604,8 +604,10 @@ pub fn add_items_checked(
 }
 
 /// Delete a queue item. Refused while a run, gate or merge is in flight for it: cancel the
-/// run first. The delete re-checks the state in the same transaction, so an item a live runner
-/// starts meanwhile is kept and the call fails. Returns the removed item.
+/// run first. An item whose own run has ended (cancelled, completed, stopped, or failed with
+/// no resume coming) is removed whatever its stored state, even with the runner stopped and
+/// before it notices (#3952). The delete re-checks the item in the same transaction, so an
+/// item a live runner starts meanwhile is kept and the call fails. Returns the removed item.
 pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
     let tx = crate::db::immediate(conn)?;
     let item = get_item(&tx, item_id)?;
@@ -616,8 +618,9 @@ pub fn remove_item(conn: &Connection, item_id: &str) -> Result<QueueItem> {
 
 /// Remove the items `specs` name (see [`resolve_item`]). Every spec is resolved and checked,
 /// and the items are deleted, in one transaction, so a typo, an in-flight item or an item a
-/// runner starts meanwhile fails the call and removes nothing. A spec naming an item another
-/// spec already named is ignored.
+/// runner starts meanwhile fails the call and removes nothing. An item whose own run has
+/// ended is removed whatever its stored state (see [`remove_item`]). A spec naming an item
+/// another spec already named is ignored.
 pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem>> {
     let tx = crate::db::immediate(conn)?;
     let mut items: Vec<QueueItem> = Vec::new();
@@ -635,7 +638,8 @@ pub fn remove_items(conn: &Connection, specs: &[String]) -> Result<Vec<QueueItem
     Ok(removed)
 }
 
-/// The error for removing `item` while a run, gate or merge is in flight for it.
+/// The error for removing `item` while a run, gate or merge is in flight for it, or while it
+/// is active with no run recorded yet.
 fn in_flight_error(item: &QueueItem) -> ConductorError {
     ConductorError::InvalidInput(format!(
         "{} is {}; cancel its run before removing it from the queue",
@@ -654,15 +658,49 @@ fn state_list(keep: impl Fn(QueueState) -> bool) -> String {
         .join(", ")
 }
 
-/// Delete `item`'s row unless its state is now active, and return `item`. When nothing is
-/// deleted, the row is read again: an item a runner started since `item` was read gives the
-/// in-flight error, and a row deleted meanwhile gives not-found. Opens no transaction, so it
-/// runs inside the caller's.
+/// Whether `item`'s own run (see [`readiness::own_run_id`]) has ended: cancelled, completed,
+/// stopped, failed with no usage-limit resume or engine takeover coming, or its row deleted.
+/// False when the run is live or waiting at a gate, when a resume is pending, and when the item
+/// has no run recorded (the runner may be about to start it).
+fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    use crate::workflow::{classify_run, RunClass};
+    let Some(run_id) = readiness::own_run_id(item) else {
+        return Ok(false);
+    };
+    Ok(match classify_run(conn, run_id)? {
+        RunClass::Live { .. }
+        | RunClass::Failed {
+            pending_resume: true,
+            ..
+        } => false,
+        RunClass::Completed
+        | RunClass::Cancelled
+        | RunClass::Stopped { .. }
+        | RunClass::Failed {
+            pending_resume: false,
+            ..
+        }
+        | RunClass::Missing => true,
+    })
+}
+
+/// Delete `item`'s row unless it is now active with its own run still in flight (or not
+/// recorded yet), and return `item`. The row is read again first, so the state and run checked
+/// are the ones in the caller's transaction; an item whose run has ended is deleted whatever
+/// its stored state (#3952). When nothing is deleted: an item a runner started since `item`
+/// was read, or whose run is in flight, gives the in-flight error, and a row deleted meanwhile
+/// gives not-found. Opens no transaction, so it runs inside the caller's.
 fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem> {
+    let ended = match find_item(conn, &item.id)? {
+        Some(now) if now.state.is_active() => own_run_ended(conn, &now)?,
+        _ => false,
+    };
     let active = state_list(QueueState::is_active);
     let n = conn.execute(
-        &format!("DELETE FROM queue_items WHERE id = :id AND state NOT IN ({active})"),
-        named_params! { ":id": item.id },
+        &format!(
+            "DELETE FROM queue_items WHERE id = :id AND (state NOT IN ({active}) OR :ended)"
+        ),
+        named_params! { ":id": item.id, ":ended": ended },
     )?;
     if n > 0 {
         return Ok(item.clone());

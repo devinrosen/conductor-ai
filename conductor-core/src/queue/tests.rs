@@ -638,6 +638,117 @@ fn remove_still_deletes_finished_items() {
     assert!(list_items(&f.conn).unwrap().is_empty());
 }
 
+/// Set workflow run `run_id`'s status.
+fn set_run_status(f: &Fixture, run_id: &str, status: &str) {
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = ?1 WHERE id = ?2",
+            rusqlite::params![status, run_id],
+        )
+        .unwrap();
+}
+
+#[test]
+fn remove_takes_a_gated_item_whose_run_was_cancelled() {
+    // No runner row: the runner is stopped, so the item stays `gated` (#3952).
+    let f = Fixture::new();
+    running_item_with_run(&f, "cancelled");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_state(&f.conn, &id, QueueState::Gated, None).unwrap();
+    assert_eq!(remove_item(&f.conn, &id).unwrap().id, id);
+    assert!(find_item(&f.conn, &id).unwrap().is_none());
+}
+
+#[test]
+fn remove_takes_a_running_item_whose_run_ended() {
+    for status in ["failed", "completed", "stopped"] {
+        let f = Fixture::new();
+        running_item_with_run(&f, status);
+        let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+        assert_eq!(remove_item(&f.conn, &id).unwrap().id, id, "{status}");
+        assert!(find_item(&f.conn, &id).unwrap().is_none(), "{status}");
+    }
+}
+
+#[test]
+fn remove_takes_a_running_item_whose_run_row_is_gone() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "running");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    f.conn
+        .execute("DELETE FROM workflow_runs WHERE id = 'run1'", [])
+        .unwrap();
+    assert_eq!(remove_item(&f.conn, &id).unwrap().id, id);
+}
+
+#[test]
+fn remove_refuses_an_item_whose_run_is_in_flight() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "running");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    let err = remove_item(&f.conn, &id).unwrap_err().to_string();
+    assert!(err.contains("cancel its run") && err.contains("running"), "{err}");
+
+    // Waiting at a gate.
+    set_run_status(&f, "run1", "waiting");
+    insert_waiting_gate(&f.conn, "run1", "human_approval");
+    set_state(&f.conn, &id, QueueState::Gated, None).unwrap();
+    let err = remove_item(&f.conn, &id).unwrap_err().to_string();
+    assert!(err.contains("cancel its run") && err.contains("gated"), "{err}");
+    assert!(find_item(&f.conn, &id).unwrap().is_some());
+
+    // Cancelled: removable at once.
+    set_run_status(&f, "run1", "cancelled");
+    assert_eq!(remove_item(&f.conn, &id).unwrap().id, id);
+}
+
+#[test]
+fn remove_checks_a_merging_items_merge_run() {
+    let f = Fixture::new();
+    // The ticket run completed; only the merge run counts while merging.
+    running_item_with_run(&f, "completed");
+    crate::test_helpers::insert_test_wf_run(&f.conn, "merge1", "verify-and-merge", "running", None);
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_merge_run(&f.conn, &id, Some("merge1")).unwrap();
+    set_state(&f.conn, &id, QueueState::Merging, None).unwrap();
+    let err = remove_item(&f.conn, &id).unwrap_err().to_string();
+    assert!(err.contains("cancel its run") && err.contains("merging"), "{err}");
+
+    set_run_status(&f, "merge1", "cancelled");
+    assert_eq!(remove_item(&f.conn, &id).unwrap().id, id);
+}
+
+#[test]
+fn remove_refuses_an_active_item_with_no_run_recorded() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "cancelled");
+    // alpha#2 is `running` before the runner recorded its run; alpha#3 is approved.
+    let two = resolve_item(&f.conn, "alpha#2").unwrap().id;
+    set_state(&f.conn, &two, QueueState::Running, None).unwrap();
+    let three = resolve_item(&f.conn, "alpha#3").unwrap().id;
+    set_state(&f.conn, &three, QueueState::Approved, None).unwrap();
+    for id in [&two, &three] {
+        let err = remove_item(&f.conn, id).unwrap_err().to_string();
+        assert!(err.contains("cancel its run"), "{err}");
+    }
+}
+
+#[test]
+fn remove_items_with_an_in_flight_run_removes_nothing() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "cancelled");
+    crate::test_helpers::insert_test_wf_run(&f.conn, "run2", "ticket-to-pr", "running", None);
+    let two = resolve_item(&f.conn, "alpha#2").unwrap().id;
+    set_run(&f.conn, &two, "run2").unwrap();
+    set_state(&f.conn, &two, QueueState::Running, None).unwrap();
+
+    let err = remove_items(&f.conn, &["alpha#1".to_string(), "alpha#2".to_string()])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("alpha#2") || err.contains("cancel its run"), "{err}");
+    assert_eq!(list_items(&f.conn).unwrap().len(), 4);
+}
+
 #[test]
 fn delete_unless_active_keeps_an_item_started_meanwhile() {
     let f = Fixture::new();

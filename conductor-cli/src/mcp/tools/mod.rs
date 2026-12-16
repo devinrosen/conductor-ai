@@ -847,7 +847,9 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_remove",
             "Remove tickets from the queue. Each is `<repo>#<n>`, a bare number, a ticket ULID \
-             or a queue item id. Refused while the item's run, gate or merge is in flight.",
+             or a queue item id. Refused while the item's run, gate or merge is in flight; an \
+             item whose run has ended (cancelled, failed, completed, stopped) can be removed \
+             even before the runner notices.",
             schema_typed(&[(
                 "tickets",
                 "string_list",
