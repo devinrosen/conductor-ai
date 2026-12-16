@@ -1,0 +1,402 @@
+//! The one mapping from a waiting gate to what it waits on.
+//!
+//! The mapping reads the workflow name, the gate type, the gate step's name and the step
+//! before it, and for `verify-and-merge` the `merge-gate` step's structured output. It never
+//! reads the prompt text.
+
+use rusqlite::Connection;
+
+use crate::error::Result;
+use crate::workflow::helpers::gate_type_or_name;
+use crate::workflow::manager::wait::{preceding_step_output, PrecedingOutput};
+use crate::workflow::{GateType, WorkflowRunStep};
+
+use super::types::{PersonRequestKind, ResourceWait};
+
+/// `.conductor/workflows/ticket-to-pr.wf`: its plan gate follows `show-plan-decisions`.
+const TICKET_TO_PR: &str = "ticket-to-pr";
+/// `.conductor/workflows/iterate-pr.wf`: `human_approval` is the review stop,
+/// `human_review` the pushback gate.
+const ITERATE_PR: &str = "iterate-pr";
+/// `.conductor/workflows/quick-fix-pr.wf`: `human_review` is the pushback gate.
+const QUICK_FIX_PR: &str = "quick-fix-pr";
+/// `.conductor/workflows/release.wf`.
+const RELEASE: &str = "release";
+/// `.conductor/workflows/verify-and-merge.wf`: its gate follows `merge-gate`.
+const VERIFY_AND_MERGE: &str = "verify-and-merge";
+/// The script step before ticket workflows' plan gate (`.conductor/scripts/show-plan-decisions.sh`).
+const SHOW_PLAN_DECISIONS_STEP: &str = "show-plan-decisions";
+/// The script step before verify-and-merge's gate (`.conductor/scripts/merge-gate.sh`), which
+/// writes `asked_sign_off` and `shown_criteria`.
+const MERGE_GATE_STEP: &str = "merge-gate";
+
+/// What the mapping reads about a waiting gate. Plain values, so tests can build them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateFacts<'a> {
+    pub workflow_name: &'a str,
+    /// The gate type, e.g. `human_review` or `pr_checks`.
+    pub gate_type: &'a str,
+    /// The gate step's name.
+    pub step_name: &'a str,
+    /// The name of the step just before the gate.
+    pub preceding_step: Option<&'a str>,
+    /// merge-gate's `asked_sign_off`.
+    pub asked_sign_off: Option<bool>,
+    /// How many criteria merge-gate's prompt lists.
+    pub shown_criteria: Option<usize>,
+}
+
+/// What a waiting gate waits on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateWait {
+    Person(PersonRequestKind),
+    Resource(ResourceWait),
+}
+
+/// Map a waiting gate to what it waits on. Anything the mapping doesn't know is
+/// [`PersonRequestKind::Gate`]; it never fails.
+pub fn classify_gate(f: &GateFacts) -> GateWait {
+    let gate_type = GateType::from(f.gate_type);
+    if matches!(
+        gate_type,
+        GateType::PrChecks | GateType::PrApproval | GateType::QualityGate
+    ) {
+        return GateWait::Resource(ResourceWait::PrChecks);
+    }
+    let person = GateWait::Person;
+    if f.preceding_step == Some(SHOW_PLAN_DECISIONS_STEP)
+        || (f.workflow_name == TICKET_TO_PR && gate_type == GateType::HumanReview)
+    {
+        return person(PersonRequestKind::PlanDecisions);
+    }
+    match (f.workflow_name, &gate_type) {
+        (ITERATE_PR, GateType::HumanApproval) => person(PersonRequestKind::ReviewStopped),
+        (ITERATE_PR | QUICK_FIX_PR, GateType::HumanReview) => {
+            person(PersonRequestKind::ReviewPushback)
+        }
+        (RELEASE, _) => person(PersonRequestKind::Release),
+        (VERIFY_AND_MERGE, _) => person(merge_kind(f)),
+        _ => person(PersonRequestKind::Gate),
+    }
+}
+
+/// verify-and-merge's gate, from merge-gate's output. Unclear facts give `Gate`.
+fn merge_kind(f: &GateFacts) -> PersonRequestKind {
+    if f.preceding_step != Some(MERGE_GATE_STEP) {
+        return PersonRequestKind::Gate;
+    }
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    match (f.asked_sign_off, f.shown_criteria) {
+        (Some(true), n) => PersonRequestKind::MergeSignOff {
+            criteria_count: count(n.unwrap_or(0)),
+        },
+        (Some(false), Some(0)) => PersonRequestKind::MergeConfirm,
+        (Some(false), Some(n)) => PersonRequestKind::MergeCheck {
+            criteria_count: count(n),
+        },
+        _ => PersonRequestKind::Gate,
+    }
+}
+
+/// Map the waiting gate `step` of a run of `workflow_name`, reading the step before it.
+pub fn classify_waiting_gate(
+    conn: &Connection,
+    step: &WorkflowRunStep,
+    workflow_name: &str,
+) -> Result<GateWait> {
+    let preceding = preceding_step_output(conn, step)?;
+    Ok(classify_with_preceding(step, workflow_name, &preceding))
+}
+
+/// Map a waiting gate `step` given the output of the step before it, which the caller has
+/// already read with `preceding_step_output`.
+pub(crate) fn classify_with_preceding(
+    step: &WorkflowRunStep,
+    workflow_name: &str,
+    preceding: &PrecedingOutput,
+) -> GateWait {
+    classify_gate(&GateFacts {
+        workflow_name,
+        gate_type: gate_type_or_name(step),
+        step_name: &step.step_name,
+        preceding_step: preceding.step_name.as_deref(),
+        asked_sign_off: preceding.asked_sign_off,
+        shown_criteria: preceding.shown_criteria,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::named_params;
+
+    fn facts<'a>(workflow_name: &'a str, gate_type: &'a str) -> GateFacts<'a> {
+        GateFacts {
+            workflow_name,
+            gate_type,
+            step_name: gate_type,
+            ..GateFacts::default()
+        }
+    }
+
+    fn merge(asked_sign_off: Option<bool>, shown_criteria: Option<usize>) -> GateFacts<'static> {
+        GateFacts {
+            preceding_step: Some(MERGE_GATE_STEP),
+            asked_sign_off,
+            shown_criteria,
+            ..facts(VERIFY_AND_MERGE, "human_review")
+        }
+    }
+
+    fn person(kind: PersonRequestKind) -> GateWait {
+        GateWait::Person(kind)
+    }
+
+    #[test]
+    fn pr_gates_are_resource_waits() {
+        for wf in [
+            TICKET_TO_PR,
+            "merge-when-ready",
+            VERIFY_AND_MERGE,
+            "unknown",
+        ] {
+            for gate in ["pr_checks", "pr_approval", "quality_gate"] {
+                assert_eq!(
+                    classify_gate(&facts(wf, gate)),
+                    GateWait::Resource(ResourceWait::PrChecks),
+                    "{wf} {gate}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan_gates_are_plan_decisions() {
+        assert_eq!(
+            classify_gate(&facts(TICKET_TO_PR, "human_review")),
+            person(PersonRequestKind::PlanDecisions)
+        );
+        let f = GateFacts {
+            preceding_step: Some(SHOW_PLAN_DECISIONS_STEP),
+            ..facts("my-ticket-flow", "human_review")
+        };
+        assert_eq!(classify_gate(&f), person(PersonRequestKind::PlanDecisions));
+    }
+
+    #[test]
+    fn iterate_pr_review_stop_and_pushback() {
+        assert_eq!(
+            classify_gate(&facts(ITERATE_PR, "human_approval")),
+            person(PersonRequestKind::ReviewStopped)
+        );
+        assert_eq!(
+            classify_gate(&facts(ITERATE_PR, "human_review")),
+            person(PersonRequestKind::ReviewPushback)
+        );
+        assert_eq!(
+            classify_gate(&facts(QUICK_FIX_PR, "human_review")),
+            person(PersonRequestKind::ReviewPushback)
+        );
+    }
+
+    #[test]
+    fn release_gate() {
+        assert_eq!(
+            classify_gate(&facts(RELEASE, "human_approval")),
+            person(PersonRequestKind::Release)
+        );
+    }
+
+    #[test]
+    fn verify_and_merge_gates() {
+        assert_eq!(
+            classify_gate(&merge(Some(true), Some(0))),
+            person(PersonRequestKind::MergeSignOff { criteria_count: 0 })
+        );
+        assert_eq!(
+            classify_gate(&merge(Some(true), Some(2))),
+            person(PersonRequestKind::MergeSignOff { criteria_count: 2 })
+        );
+        assert_eq!(
+            classify_gate(&merge(Some(true), None)),
+            person(PersonRequestKind::MergeSignOff { criteria_count: 0 })
+        );
+        assert_eq!(
+            classify_gate(&merge(Some(false), Some(2))),
+            person(PersonRequestKind::MergeCheck { criteria_count: 2 })
+        );
+        assert_eq!(
+            classify_gate(&merge(Some(false), Some(0))),
+            person(PersonRequestKind::MergeConfirm)
+        );
+    }
+
+    #[test]
+    fn unclear_verify_and_merge_gates_are_plain_gates() {
+        let gate = person(PersonRequestKind::Gate);
+        assert_eq!(
+            classify_gate(&merge(None, Some(2))),
+            gate,
+            "no asked_sign_off"
+        );
+        assert_eq!(
+            classify_gate(&merge(Some(false), None)),
+            gate,
+            "no criteria"
+        );
+        let f = GateFacts {
+            preceding_step: Some("verify"),
+            ..merge(Some(true), Some(1))
+        };
+        assert_eq!(classify_gate(&f), gate, "not after merge-gate");
+        assert_eq!(
+            classify_gate(&facts(VERIFY_AND_MERGE, "human_review")),
+            gate,
+            "no preceding step"
+        );
+    }
+
+    #[test]
+    fn unknown_gates_are_plain_gates() {
+        let gate = person(PersonRequestKind::Gate);
+        assert_eq!(classify_gate(&facts("unknown", "human_review")), gate);
+        assert_eq!(classify_gate(&facts("unknown", "human_approval")), gate);
+        assert_eq!(classify_gate(&facts(ITERATE_PR, "some_new_gate")), gate);
+        assert_eq!(classify_gate(&facts(QUICK_FIX_PR, "human_approval")), gate);
+        assert_eq!(classify_gate(&facts("", "")), gate);
+    }
+
+    /// A run with a completed `before` step whose structured output is `output`, followed by a
+    /// waiting `human_review` gate. Returns the gate step.
+    fn gate_after(
+        conn: &Connection,
+        workflow: &str,
+        before: &str,
+        output: Option<&str>,
+    ) -> WorkflowRunStep {
+        crate::test_helpers::insert_test_wf_run(conn, "r", workflow, "waiting", None);
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, started_at, ended_at, \
+              structured_output) \
+             VALUES ('p', 'r', :name, 'actor', 4, 'completed', \
+                     '2026-12-15T10:00:00Z', '2026-12-15T10:01:00Z', :out)",
+            named_params![":name": before, ":out": output],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, started_at, gate_type, \
+              gate_prompt) \
+             VALUES ('g', 'r', 'human_review', 'gate', 5, 'waiting', \
+                     '2026-12-15T10:01:00Z', 'human_review', 'Sign off the pipeline change')",
+            [],
+        )
+        .unwrap();
+        crate::workflow::get_step_by_id(conn, "g").unwrap().unwrap()
+    }
+
+    #[test]
+    fn classify_with_preceding_uses_the_given_output() {
+        let conn = crate::test_helpers::create_test_conn();
+        let step = gate_after(&conn, VERIFY_AND_MERGE, MERGE_GATE_STEP, None);
+        let preceding = PrecedingOutput {
+            step_name: Some(MERGE_GATE_STEP.into()),
+            asked_sign_off: Some(true),
+            shown_criteria: Some(2),
+            ..PrecedingOutput::default()
+        };
+        assert_eq!(
+            classify_with_preceding(&step, VERIFY_AND_MERGE, &preceding),
+            person(PersonRequestKind::MergeSignOff { criteria_count: 2 })
+        );
+    }
+
+    fn classify_after_merge_gate(output: Option<&str>) -> GateWait {
+        let conn = crate::test_helpers::create_test_conn();
+        let step = gate_after(&conn, VERIFY_AND_MERGE, MERGE_GATE_STEP, output);
+        classify_waiting_gate(&conn, &step, VERIFY_AND_MERGE).unwrap()
+    }
+
+    #[test]
+    fn waiting_gate_reads_merge_gate_output() {
+        let cases = [
+            (
+                r#"{"asked_sign_off":"true","shown_criteria":"[\"a\",\"b\"]"}"#,
+                PersonRequestKind::MergeSignOff { criteria_count: 2 },
+            ),
+            (
+                r#"{"asked_sign_off":true,"shown_criteria":["a"]}"#,
+                PersonRequestKind::MergeSignOff { criteria_count: 1 },
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[\"a\",\"b\"]"}"#,
+                PersonRequestKind::MergeCheck { criteria_count: 2 },
+            ),
+            (
+                r#"{"asked_sign_off":false,"shown_criteria":["a","b","c"]}"#,
+                PersonRequestKind::MergeCheck { criteria_count: 3 },
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"[]"}"#,
+                PersonRequestKind::MergeConfirm,
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":[]}"#,
+                PersonRequestKind::MergeConfirm,
+            ),
+            (r#"{"shown_criteria":"[\"a\"]"}"#, PersonRequestKind::Gate),
+            (
+                r#"{"asked_sign_off":"maybe","shown_criteria":"[]"}"#,
+                PersonRequestKind::Gate,
+            ),
+            (
+                r#"{"asked_sign_off":"false","shown_criteria":"not a list"}"#,
+                PersonRequestKind::Gate,
+            ),
+            ("not json", PersonRequestKind::Gate),
+        ];
+        for (output, want) in cases {
+            assert_eq!(
+                classify_after_merge_gate(Some(output)),
+                person(want),
+                "{output}"
+            );
+        }
+        assert_eq!(
+            classify_after_merge_gate(None),
+            person(PersonRequestKind::Gate)
+        );
+    }
+
+    #[test]
+    fn waiting_gate_reads_the_preceding_step_name() {
+        let conn = crate::test_helpers::create_test_conn();
+        let step = gate_after(&conn, "my-ticket-flow", SHOW_PLAN_DECISIONS_STEP, None);
+        assert_eq!(
+            classify_waiting_gate(&conn, &step, "my-ticket-flow").unwrap(),
+            person(PersonRequestKind::PlanDecisions)
+        );
+    }
+
+    #[test]
+    fn waiting_gate_with_no_preceding_step() {
+        let conn = crate::test_helpers::create_test_conn();
+        crate::test_helpers::insert_test_wf_run(&conn, "r", "unknown", "waiting", None);
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, started_at, gate_type) \
+             VALUES ('g', 'r', 'pr_checks', 'gate', 0, 'waiting', \
+                     '2026-12-15T10:01:00Z', 'pr_checks')",
+            [],
+        )
+        .unwrap();
+        let step = crate::workflow::get_step_by_id(&conn, "g")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            classify_waiting_gate(&conn, &step, "unknown").unwrap(),
+            GateWait::Resource(ResourceWait::PrChecks)
+        );
+    }
+}
