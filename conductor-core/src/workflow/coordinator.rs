@@ -457,6 +457,79 @@ fn refuse_foreign_ticket(
     }
 }
 
+/// A ticket as an error message names it: `<slug>#N ("title")`.
+fn describe_ticket(conn: &Connection, ticket: &crate::tickets::Ticket) -> Result<String> {
+    let slug = crate::tickets::TicketSyncer::new(conn).repo_slug(ticket)?;
+    Ok(format!(
+        "{slug}#{} (\"{}\")",
+        ticket.source_id, ticket.title
+    ))
+}
+
+/// Refuse a run bound to `ticket` (by the caller, `--ticket`, a queue item or the
+/// worktree's link) whose `ticket_id` or `ticket_source_id` input names another ticket
+/// (#3953). Without this the input stays a stale value while every other `ticket_*`
+/// variable describes the bound ticket. Empty and absent inputs, and inputs naming the
+/// bound ticket, pass. The caller skips a run whose ticket came from the input itself.
+/// Shared by the run itself and the MCP launcher, so the message lives in one place.
+pub fn refuse_mismatched_ticket_input(
+    conn: &Connection,
+    repo: Option<&crate::repo::Repo>,
+    ticket: &crate::tickets::Ticket,
+    wt: Option<&crate::worktree::Worktree>,
+    inputs: &HashMap<String, String>,
+) -> Result<()> {
+    let nonempty = |name: &str| inputs.get(name).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let mismatch =
+        if let Some(v) = nonempty("ticket_id").filter(|v| !input_names_ticket(v, ticket, repo)) {
+            Some(("ticket_id", v))
+        } else {
+            nonempty("ticket_source_id")
+                .filter(|v| {
+                    let id = match repo.filter(|r| r.id == ticket.repo_id) {
+                        Some(r) => crate::tickets::spec_in_repo(v, &r.slug),
+                        None => v.trim_start_matches('#').trim(),
+                    };
+                    id != ticket.source_id
+                })
+                .map(|v| ("ticket_source_id", v))
+        };
+    let Some((name, spec)) = mismatch else {
+        return Ok(());
+    };
+    let syncer = crate::tickets::TicketSyncer::new(conn);
+    let named = match repo {
+        Some(r) => syncer.resolve_in_repo(r, spec),
+        None => syncer.get_by_id(spec),
+    };
+    let named = match named {
+        Ok(t) => Some(t),
+        Err(ConductorError::InvalidInput(_) | ConductorError::TicketNotFound { .. }) => None,
+        Err(e) => return Err(e),
+    };
+    let bound = describe_ticket(conn, ticket)?;
+    let source = match wt.filter(|w| w.ticket_id.as_deref() == Some(ticket.id.as_str())) {
+        Some(w) => format!("the ticket linked to worktree '{}'", w.slug),
+        None => "the ticket the run was started for".to_string(),
+    };
+    let (what, fix) = match named {
+        Some(t) => {
+            let b = describe_ticket(conn, &t)?;
+            (
+                format!("names {b}"),
+                format!("drop the input, or run on a worktree for {b}"),
+            )
+        }
+        None => (
+            "names no known ticket".to_string(),
+            "drop the input".to_string(),
+        ),
+    };
+    Err(ConductorError::InvalidInput(format!(
+        "{name} '{spec}' {what}, but this run's ticket is {bound}, {source}; {fix}"
+    )))
+}
+
 /// Work out the ticket a run is about (#3711): the launcher's `caller` ticket ID, else
 /// the worktree's linked ticket, else a non-empty `ticket_id` input resolved in `repo`
 /// (a ticket ULID, an issue number, `#N` or another source ID such as a Jira key).
@@ -1394,6 +1467,16 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
                     &defaulted_inputs,
                 )?;
             }
+            // An input naming another ticket than the one the run is bound to (#3953).
+            if let Some(rt) = run_ticket.as_ref().filter(|rt| !rt.from_input) {
+                refuse_mismatched_ticket_input(
+                    conn,
+                    fetched_repo.as_ref(),
+                    &rt.ticket,
+                    fetched_worktree.as_ref(),
+                    &defaulted_inputs,
+                )?;
+            }
         }
 
         // Usage admission (#3491): before any row exists, so a refusal leaves
@@ -1516,8 +1599,8 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
             // A `ticket_id` input that names the run's ticket by issue number or `#N`
             // becomes its ULID, as on a linked worktree, so `{{ticket_id}}` (and the
             // child runs it is passed to) see the same value either way. An input
-            // naming a different ticket than the caller's or the link is left as is; on a
-            // top-level real run that is always one of the same repo (#3781).
+            // naming a different ticket than the caller's or the link refuses a top-level
+            // real run (#3953); a child run, dry run or smoke leaves it as is.
             if let Some(v) = merged_inputs.get_mut("ticket_id") {
                 if rt.from_input || input_names_ticket(v, &rt.ticket, fetched_repo.as_ref()) {
                     *v = rt.ticket.id.clone();
@@ -3675,22 +3758,127 @@ mod tests {
         assert_eq!(run_ticket_column(db.path()).as_deref(), Some(FOREIGN_ULID));
     }
 
-    #[test]
-    fn execute_standalone_different_ticket_of_the_same_repo_still_runs() {
-        let db = seed_ticket_db(true);
-        let other = "01TESTTICKET0000000000000C";
+    const NEXT_ULID: &str = "01TESTTICKET0000000000000C";
+
+    /// [`seed_ticket_db`] plus a second ticket of `test-repo`, #43 ([`NEXT_ULID`]).
+    fn seed_two_ticket_db(linked: bool) -> tempfile::NamedTempFile {
+        let db = seed_ticket_db(linked);
         crate::db::open_database(db.path())
             .unwrap()
             .execute(
                 "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
                  VALUES (?1, 'r1', 'github', '43', 'Next thing', '', 'open', '[]', '', \
                  '2024-01-01T00:00:00Z', '{}')",
-                [other],
+                [NEXT_ULID],
             )
             .unwrap();
-        run_on_w1(db.path(), Some(other), false).expect("run");
+        db
+    }
+
+    fn assert_no_rows(db: &std::path::Path, ctx: &str) {
+        assert_eq!(row_count(db, "workflow_runs"), 0, "{ctx}");
+        assert_eq!(row_count(db, "agent_runs"), 0, "{ctx}");
+    }
+
+    #[test]
+    fn execute_standalone_refuses_another_ticket_id_on_a_linked_worktree() {
+        for spec in [NEXT_ULID, "43", "#43", "test-repo#43"] {
+            let db = seed_two_ticket_db(true);
+            let msg = run_on_w1(db.path(), Some(spec), false)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "ticket_id '{spec}' names test-repo#43 (\"Next thing\")"
+                )),
+                "spec {spec}: {msg}"
+            );
+            assert!(
+                msg.contains("this run's ticket is test-repo#42 (\"Fix the thing\")"),
+                "spec {spec}: {msg}"
+            );
+            assert!(msg.contains("worktree 'feat-test'"), "spec {spec}: {msg}");
+            assert_no_rows(db.path(), spec);
+            assert_eq!(worktree_link(db.path()).as_deref(), Some(T3711_ULID));
+        }
+    }
+
+    #[test]
+    fn execute_standalone_checks_ticket_source_id_input_against_the_run_ticket() {
+        let run = |v: &str| {
+            let db = seed_two_ticket_db(true);
+            let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
+            params.worktree_id = Some("w1".into());
+            params.inputs.insert("ticket_source_id".into(), v.into());
+            (execute_workflow_standalone(&params).map(|_| ()), db)
+        };
+
+        let (result, db) = run("43");
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("ticket_source_id '43' names test-repo#43"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("test-repo#42"), "got: {msg}");
+        assert_no_rows(db.path(), "ticket_source_id 43");
+
+        for v in ["42", "#42", "test-repo#42"] {
+            let (result, db) = run(v);
+            result.unwrap_or_else(|e| panic!("ticket_source_id {v}: {e}"));
+            assert_eq!(row_count(db.path(), "workflow_runs"), 1, "{v}");
+        }
+    }
+
+    #[test]
+    fn execute_standalone_refuses_another_ticket_id_than_the_callers() {
+        // `--ticket` or a queue item: the caller's ticket, on an unlinked worktree.
+        let db = seed_two_ticket_db(false);
+        let mut params =
+            make_standalone_params(db.path().to_path_buf(), Some(T3711_ULID.into()), None);
+        params.inputs.insert("ticket_id".into(), "43".into());
+        let msg = execute_workflow_standalone(&params)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("names test-repo#43"), "got: {msg}");
+        assert!(msg.contains("test-repo#42"), "got: {msg}");
+        assert!(
+            msg.contains("the ticket the run was started for"),
+            "got: {msg}"
+        );
+        assert_no_rows(db.path(), "caller ticket");
+        assert_eq!(worktree_link(db.path()), None);
+    }
+
+    #[test]
+    fn execute_standalone_refuses_an_unknown_ticket_id_on_a_linked_worktree() {
+        let db = seed_two_ticket_db(true);
+        let msg = run_on_w1(db.path(), Some("999"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("ticket_id '999' names no known ticket"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("test-repo#42"), "got: {msg}");
+        assert_no_rows(db.path(), "unknown spec");
+    }
+
+    #[test]
+    fn execute_standalone_dry_run_and_child_run_keep_another_ticket_id() {
+        let db = seed_two_ticket_db(true);
+        run_on_w1(db.path(), Some("43"), true).expect("dry run");
+        assert_eq!(row_count(db.path(), "workflow_runs"), 1);
+
+        let db = seed_two_ticket_db(true);
+        let mut params = make_standalone_params(db.path().to_path_buf(), None, None);
+        params.worktree_id = Some("w1".into());
+        params.depth = 1;
+        params.inputs.insert("ticket_id".into(), NEXT_ULID.into());
+        execute_workflow_standalone(&params).expect("child run");
         let inputs = stored_inputs(db.path()).expect("run row");
-        assert_eq!(inputs["ticket_id"], other);
+        assert_eq!(inputs["ticket_id"], NEXT_ULID);
+        assert_eq!(run_ticket_column(db.path()).as_deref(), Some(T3711_ULID));
     }
 
     #[test]
