@@ -3635,7 +3635,9 @@ fn test_delete_unmerged_worktree_fires_removed_with_reason_abandoned() {
     let config = recording_hook("worktree.removed", &out);
     let mgr = WorktreeManager::new(&conn, &config);
 
-    let wt = mgr.delete("test-repo", "feat-test").unwrap();
+    let wt = mgr
+        .delete_with_merge_check("test-repo", "feat-test", |_, _| None)
+        .unwrap();
     assert_eq!(wt.status, WorktreeStatus::Abandoned);
 
     let text = fs::read_to_string(&out).unwrap();
@@ -3648,6 +3650,117 @@ fn test_delete_unmerged_worktree_fires_removed_with_reason_abandoned() {
         text.contains("RUNKON_NOTIFY_FIELD_REPO_SLUG=test-repo"),
         "{text}"
     );
+}
+
+/// A ticketless worktree whose branch has a merged PR (a squash merge git can't see)
+/// is marked merged, and the event carries the PR number (#3917).
+#[test]
+fn test_delete_ticketless_worktree_with_merged_pr_is_merged() {
+    let conn = crate::test_helpers::setup_db();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().join("out.txt");
+    let config = recording_hook("worktree.removed", &out);
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    let wt = mgr
+        .delete_with_merge_check("test-repo", "feat-test", |remote_url, branch| {
+            assert_eq!(remote_url, "https://github.com/test/repo.git");
+            assert_eq!(branch, "feat/test");
+            Some(crate::github::MergedPr {
+                merged_at: "2024-06-01T00:00:00Z".into(),
+                number: Some(7),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(wt.status, WorktreeStatus::Merged);
+
+    let text = fs::read_to_string(&out).unwrap();
+    assert_eq!(text.matches("--\n").count(), 1, "fired once: {text}");
+    assert!(text.contains("RUNKON_NOTIFY_FIELD_REASON=merged"), "{text}");
+    assert!(text.contains("RUNKON_NOTIFY_FIELD_PR_NUMBER=7"), "{text}");
+}
+
+/// A PR merged before the worktree was created belongs to an earlier use of the
+/// branch name, so it doesn't make this worktree merged (#3917).
+#[test]
+fn test_delete_ignores_pr_merged_before_worktree_was_created() {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    let wt = mgr
+        .delete_with_merge_check("test-repo", "feat-test", |_, _| {
+            Some(crate::github::MergedPr {
+                merged_at: "2023-06-01T00:00:00Z".into(),
+                number: Some(7),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert_eq!(wt.status, WorktreeStatus::Abandoned);
+}
+
+/// Without a merged PR, a branch merged into the worktree's base branch (a release
+/// branch, not the default branch) still counts as merged (#3917).
+#[test]
+fn test_delete_branch_merged_into_base_branch_is_merged() {
+    assert_eq!(
+        delete_release_based_worktree_merged_into("release/1.0"),
+        WorktreeStatus::Merged
+    );
+}
+
+/// The default branch still counts when the worktree has a base branch the work
+/// never reached (#3917).
+#[test]
+fn test_delete_branch_merged_into_default_branch_only_is_merged() {
+    assert_eq!(
+        delete_release_based_worktree_merged_into("main"),
+        WorktreeStatus::Merged
+    );
+}
+
+/// Delete a worktree whose base branch is `release/1.0` and whose work was merged
+/// into `target` only, with no merged PR, and return the recorded status.
+fn delete_release_based_worktree_merged_into(target: &str) -> WorktreeStatus {
+    let conn = crate::test_helpers::setup_db();
+    let config = Config::default();
+    let (tmp, _remote, local) = setup_repo_and_register(&conn, &config, "base-merged");
+    let repo = crate::repo::RepoManager::new(&conn, &config)
+        .get_by_slug("base-merged")
+        .unwrap();
+
+    git(&["branch", "release/1.0", "main"], &local);
+    let branch = "feat/rel-fix";
+    let wt_path = tmp.path().join("workspaces/base-merged/feat-rel-fix");
+    let wt_str = wt_path.to_str().unwrap();
+    git(
+        &["worktree", "add", wt_str, "-b", branch, "release/1.0"],
+        &local,
+    );
+    git(&["config", "user.email", "test@test.com"], &wt_path);
+    git(&["config", "user.name", "Test"], &wt_path);
+    fs::write(wt_path.join("fix.txt"), "fix").unwrap();
+    git(&["add", "fix.txt"], &wt_path);
+    git(&["commit", "-m", "fix"], &wt_path);
+
+    // Merge into `target` only; the other branch never sees the commit.
+    git(&["checkout", target], &local);
+    git(&["merge", "--no-ff", "-m", "merge fix", branch], &local);
+    git(&["checkout", "main"], &local);
+
+    insert_worktree_row(&conn, "wt-rel", &repo.id, "feat-rel-fix", branch, wt_str);
+    conn.execute(
+        "UPDATE worktrees SET base_branch = 'release/1.0' WHERE id = 'wt-rel'",
+        [],
+    )
+    .unwrap();
+    let mgr = WorktreeManager::new(&conn, &config);
+
+    mgr.delete_with_merge_check("base-merged", "feat-rel-fix", |_, _| None)
+        .unwrap()
+        .status
 }
 
 // ---- ticket resolution and rollback in create() / adopt() (#3712) ----
