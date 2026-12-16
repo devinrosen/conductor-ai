@@ -173,14 +173,8 @@ pub struct QueueEmptySummary {
     pub cancelled: usize,
     /// `<repo>#<n>` of the parked items.
     pub parked_tickets: Vec<String>,
-    /// The parked items again, by what they mean to a person: the ones that failed, ...
-    pub failed: Vec<String>,
-    /// ... the ones that need a sign-off, ...
-    pub needs_sign_off: Vec<String>,
-    /// ... the ones that wait behind another, ...
-    pub waiting: Vec<String>,
-    /// ... and the ones whose run found them already fixed, for a person to confirm (#3891).
-    pub already_fixed: Vec<String>,
+    /// The parked items again, by what they mean to a person.
+    pub buckets: ParkedBuckets,
     /// Identifies this emptying (the newest item change), so two runners or a restart
     /// mid-tick announce it once.
     pub dedup_key: String,
@@ -981,11 +975,15 @@ pub(super) fn beat(
 /// item is `pending`, `ready`, `running`, `gated`, `approved` or `merging`, or is being fixed.
 /// `queue.empty`'s parked items by what they mean to a person: `<repo>#<n>` of each.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct ParkedBuckets {
-    pub(super) failed: Vec<String>,
-    pub(super) needs_sign_off: Vec<String>,
-    pub(super) waiting: Vec<String>,
-    pub(super) already_fixed: Vec<String>,
+pub struct ParkedBuckets {
+    /// The ones that failed, ...
+    pub failed: Vec<String>,
+    /// ... the ones that need a sign-off, ...
+    pub needs_sign_off: Vec<String>,
+    /// ... the ones that wait behind another, ...
+    pub waiting: Vec<String>,
+    /// ... and the ones whose run found them already fixed, for a person to confirm (#3891).
+    pub already_fixed: Vec<String>,
 }
 
 impl ParkedBuckets {
@@ -993,7 +991,7 @@ impl ParkedBuckets {
     /// an already-fixed item is listed because it needs a person; a failure being fixed (a
     /// claimed request) and a dependency park (no request) only wait. A ticket held as not
     /// ready has its own `queue.items_not_ready` and no bucket.
-    pub(super) fn of(parked: &[&QueueItem], now: DateTime<Utc>) -> Self {
+    pub fn of(parked: &[&QueueItem], now: DateTime<Utc>) -> Self {
         let mut b = Self::default();
         for item in parked {
             let bucket = match person_request(item, None, None, None, now) {
@@ -1044,10 +1042,7 @@ fn check_queue_empty(
         parked: parked.len(),
         cancelled: count(QueueState::Cancelled),
         parked_tickets: parked.iter().map(|i| i.label()).collect(),
-        failed: buckets.failed,
-        needs_sign_off: buckets.needs_sign_off,
-        waiting: buckets.waiting,
-        already_fixed: buckets.already_fixed,
+        buckets,
         dedup_key: format!("{}:{}", newest.id, newest.updated_at),
     };
     host.notify_queue_empty(conn, config, &summary);

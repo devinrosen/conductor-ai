@@ -3187,8 +3187,8 @@ fn queue_empty_fires_once_when_the_last_item_is_done() {
         assert_eq!(empties[0].merged, 1);
         assert_eq!(empties[0].parked, 1);
         assert_eq!(empties[0].parked_tickets, vec!["alpha#2".to_string()]);
-        assert_eq!(empties[0].failed, vec!["alpha#2".to_string()]);
-        assert!(empties[0].needs_sign_off.is_empty() && empties[0].waiting.is_empty());
+        assert_eq!(empties[0].buckets.failed, vec!["alpha#2".to_string()]);
+        assert!(empties[0].buckets.needs_sign_off.is_empty() && empties[0].buckets.waiting.is_empty());
         // The failure needs a person, so its park was announced too.
         let parked = f.host.parked.borrow();
         assert_eq!(parked.len(), 1, "{parked:?}");
@@ -4496,9 +4496,9 @@ fn the_queue_empty_summary_counts_closed_and_lists_already_fixed_items() {
     f.tick();
     let empties = f.host.empties.borrow();
     assert_eq!(empties.len(), 1);
-    assert_eq!(empties[0].already_fixed, vec!["alpha#1", "alpha#2"]);
+    assert_eq!(empties[0].buckets.already_fixed, vec!["alpha#1", "alpha#2"]);
     assert_eq!(empties[0].closed, 0);
-    assert!(empties[0].failed.is_empty());
+    assert!(empties[0].buckets.failed.is_empty());
 }
 
 /// `queue.empty`'s buckets come from each parked item's person request and say what they
@@ -5072,7 +5072,7 @@ fn a_being_fixed_mark_that_runs_out_needs_a_person_again_and_is_announced_once()
     // The queue was busy while the fix was under way, and is empty again now.
     let empties = f.host.empties.borrow().clone();
     assert_eq!(empties.len(), 2);
-    assert_eq!(empties[1].failed, vec!["alpha#1".to_string()]);
+    assert_eq!(empties[1].buckets.failed, vec!["alpha#1".to_string()]);
 
     f.tick();
     assert_eq!(f.host.parked.borrow().len(), 2, "announced once");

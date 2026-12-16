@@ -254,10 +254,10 @@ impl QueueHost for CliQueueHost {
                 parked: summary.parked,
                 cancelled: summary.cancelled,
                 parked_tickets: &summary.parked_tickets,
-                failed: &summary.failed,
-                needs_sign_off: &summary.needs_sign_off,
-                waiting: &summary.waiting,
-                already_fixed: &summary.already_fixed,
+                failed: &summary.buckets.failed,
+                needs_sign_off: &summary.buckets.needs_sign_off,
+                waiting: &summary.buckets.waiting,
+                already_fixed: &summary.buckets.already_fixed,
             },
         );
     }
