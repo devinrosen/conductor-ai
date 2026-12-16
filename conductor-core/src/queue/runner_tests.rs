@@ -5393,7 +5393,10 @@ fn the_check_is_told_a_blocker_that_isnt_queued_cant_be_resolved() {
     let blockers = f.last_check_blockers().unwrap();
     assert!(blockers.contains("alpha#9 \"ticket 9\""), "{blockers}");
     assert!(blockers.contains("not queued"), "{blockers}");
-    assert!(blockers.contains("the queue can't resolve it"), "{blockers}");
+    assert!(
+        blockers.contains("the queue can't resolve it"),
+        "{blockers}"
+    );
 }
 
 #[test]

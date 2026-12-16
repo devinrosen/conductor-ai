@@ -994,9 +994,11 @@ pub(super) fn blockers_input(
 ) -> Result<String> {
     let readiness = super::readiness::evaluate(conn, config, item, lookup)?;
     if readiness.waiting_on.is_empty() {
-        return Ok("The queue knows of no unmerged blocker for this ticket, so a dependency \
+        return Ok(
+            "The queue knows of no unmerged blocker for this ticket, so a dependency \
                    written in the ticket's text is one the queue can't see."
-            .to_string());
+                .to_string(),
+        );
     }
     let mut out = String::from(
         "The milestone queue's view of this ticket's unmerged blockers. The queue doesn't start \
