@@ -420,7 +420,12 @@ mod tests {
                 assert!(properties.get(field).is_some(), "{schema}.{field}");
             }
         }
-        for schema in ["PersonRequest", "PersonRequestKind", "Subject", "ActionKind"] {
+        for schema in [
+            "PersonRequest",
+            "PersonRequestKind",
+            "Subject",
+            "ActionKind",
+        ] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
         }
     }

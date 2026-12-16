@@ -261,14 +261,8 @@ mod tests {
     fn add_gate_step_of(conn: &Connection, run_id: &str, name: &str, gate: GateType) -> String {
         let step_id =
             conductor_core::workflow::insert_step(conn, run_id, name, "gate", false, 0, 0).unwrap();
-        conductor_core::workflow::set_step_gate_info(
-            conn,
-            &step_id,
-            &gate,
-            Some("approve?"),
-            "1h",
-        )
-        .unwrap();
+        conductor_core::workflow::set_step_gate_info(conn, &step_id, &gate, Some("approve?"), "1h")
+            .unwrap();
         conductor_core::workflow::update_step_status(
             conn,
             &step_id,

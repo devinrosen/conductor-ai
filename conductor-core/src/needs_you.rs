@@ -16,9 +16,7 @@ use crate::error::{ConductorError, Result};
 use crate::queue::{self, QueueItemSource};
 use crate::repo::RepoManager;
 use crate::tickets::{Ticket, TicketSyncer};
-use crate::waits::{
-    collect_waits, AgentQuestionSource, GateSource, PersonRequest, Subject, Wait,
-};
+use crate::waits::{collect_waits, AgentQuestionSource, GateSource, PersonRequest, Subject, Wait};
 use crate::worktree::{Worktree, WorktreeManager};
 
 /// Every open person request, oldest first.
@@ -334,8 +332,11 @@ mod tests {
         // The gate's run is on worktree w1, which has ticket 7; the run itself has no ticket
         // or repo.
         run(&conn, "g1", "my-flow", "waiting", None);
-        conn.execute("UPDATE workflow_runs SET worktree_id = 'w1' WHERE id = 'g1'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET worktree_id = 'w1' WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
         crate::workflow::set_workflow_run_inputs(
             &conn,
             "g1",
@@ -378,8 +379,7 @@ mod tests {
                 Wait::Resource(_) => None,
             })
             .collect();
-        let requests: Vec<PersonRequest> =
-            got.requests.iter().map(|e| e.request.clone()).collect();
+        let requests: Vec<PersonRequest> = got.requests.iter().map(|e| e.request.clone()).collect();
         assert_eq!(requests, people);
         let kinds: Vec<_> = requests.iter().map(|r| r.kind.as_str()).collect();
         assert_eq!(kinds, ["gate", "failed", "question"]);
@@ -434,7 +434,15 @@ mod tests {
         keys.sort();
         assert_eq!(
             keys,
-            ["pr_number", "repo", "run_id", "ticket", "title", "url", "workflow"]
+            [
+                "pr_number",
+                "repo",
+                "run_id",
+                "ticket",
+                "title",
+                "url",
+                "workflow"
+            ]
         );
         assert_eq!(about["run_id"], serde_json::Value::Null);
         assert_eq!(v["requests"][0]["request"]["kind"], "gate");
@@ -525,7 +533,12 @@ mod tests {
         let got = about(
             &conn,
             &config,
-            &request(Subject::Run { id: "r-gone".into() }, None),
+            &request(
+                Subject::Run {
+                    id: "r-gone".into(),
+                },
+                None,
+            ),
         );
         assert_eq!(
             got,
@@ -541,7 +554,12 @@ mod tests {
         let got = about(
             &conn,
             &config,
-            &request(Subject::AgentRun { id: "a-bare".into() }, None),
+            &request(
+                Subject::AgentRun {
+                    id: "a-bare".into(),
+                },
+                None,
+            ),
         );
         assert_eq!(
             got,
