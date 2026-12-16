@@ -23,14 +23,15 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::after::waiting_after;
-use super::parking::{needs_person_reason, park_kind, NeedsPerson, ParkKind};
-use super::readiness::try_waiting_gate;
+use super::parking::{park_kind, ParkKind};
+use super::person::NeedsPerson;
+use super::readiness::{entry_person_request, try_waiting_gate};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
@@ -39,6 +40,7 @@ use super::{
 };
 use crate::config::Config;
 use crate::error::Result;
+use crate::waits::PersonRequest;
 use crate::workflow::WaitGateSummary;
 
 /// How a wait ended. Maps to the `conductor queue wait` exit code.
@@ -120,6 +122,37 @@ pub enum QueueWaitCause {
     LeftToRun,
 }
 
+impl QueueWaitCause {
+    /// Why `item` belongs in a summary at `now`, from its person `request` (#3924), or `None`
+    /// when it doesn't. A request that needs a person gives [`Self::Gate`] (from an open gate,
+    /// `from_gate`), [`Self::NotReady`] or [`Self::Parked`]. Otherwise a parked item (behind
+    /// another, or a failure being fixed) is [`Self::Dependency`], and an item left to run is
+    /// [`Self::LeftToRun`].
+    pub fn of(
+        request: Option<&PersonRequest>,
+        from_gate: bool,
+        item: &QueueItem,
+        now: DateTime<Utc>,
+    ) -> Option<Self> {
+        if let Some(req) = request.filter(|r| r.needs_person_at(now)) {
+            return Some(match NeedsPerson::from_request(req, from_gate) {
+                NeedsPerson::Gate => Self::Gate,
+                NeedsPerson::Failure | NeedsPerson::SignOff | NeedsPerson::AlreadyFixed => {
+                    Self::Parked
+                }
+                NeedsPerson::NotReady => Self::NotReady,
+            });
+        }
+        if item.state == QueueState::Parked {
+            Some(Self::Dependency)
+        } else if item.state.is_left_to_run() {
+            Some(Self::LeftToRun)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct QueueWaitItem {
     pub item: QueueItem,
@@ -198,19 +231,10 @@ fn evaluate(
     let mut others = Vec::new();
     for item in items {
         let waiting_gate = try_waiting_gate(conn, &item)?;
-        let cause = if let Some(reason) = needs_person_reason(&item, waiting_gate.as_ref()) {
-            match reason {
-                NeedsPerson::Gate => QueueWaitCause::Gate,
-                NeedsPerson::Failure | NeedsPerson::SignOff | NeedsPerson::AlreadyFixed => {
-                    QueueWaitCause::Parked
-                }
-                NeedsPerson::NotReady => QueueWaitCause::NotReady,
-            }
-        } else if item.state == QueueState::Parked {
-            QueueWaitCause::Dependency
-        } else if item.state.is_left_to_run() {
-            QueueWaitCause::LeftToRun
-        } else {
+        let retry = retry_plan_or_none(conn, &item);
+        let request = entry_person_request(conn, &item, waiting_gate.as_ref(), retry.as_ref(), now);
+        let Some(cause) = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now)
+        else {
             continue;
         };
         let list = match cause {
@@ -219,7 +243,6 @@ fn evaluate(
             }
             QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
         };
-        let retry = retry_plan_or_none(conn, &item);
         let waiting_after = waiting_after(conn, &item);
         list.push(QueueWaitItem {
             item,
@@ -748,11 +771,32 @@ mod tests {
             .unwrap();
     }
 
-    /// `needs_person` for the item, with its gate read from the database.
+    /// `needs_person` for the item, with its gate read from the database. Checks that it agrees
+    /// with the item's person request in a snapshot (#3924), which is set exactly when a person
+    /// is needed unless a claim holds it.
     fn needs(f: &Fixture, spec: &str) -> bool {
         let item = resolve_item(&f.conn, spec).unwrap();
         let gate = try_waiting_gate(&f.conn, &item).unwrap();
-        crate::queue::needs_person(&item, gate.as_ref())
+        let needs = crate::queue::needs_person(&item, gate.as_ref());
+        let request = person_request_of(f, spec);
+        if request.as_ref().is_none_or(|r| r.claim.is_none()) {
+            assert_eq!(request.is_some(), needs, "{spec}: {request:?}");
+        }
+        assert_eq!(
+            request.as_ref().is_some_and(PersonRequest::needs_person),
+            needs,
+            "{spec}: {request:?}"
+        );
+        needs
+    }
+
+    /// The person request of the item in a snapshot; `None` when it isn't listed (finished).
+    fn person_request_of(f: &Fixture, spec: &str) -> Option<PersonRequest> {
+        crate::queue::snapshot(&f.conn, &f.config)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.item.label() == spec)
+            .and_then(|e| e.person_request)
     }
 
     #[test]
@@ -789,6 +833,24 @@ mod tests {
         // Only waiting behind another item.
         f.park("beta#9", ParkedFrom::Dependency, None);
         assert!(!needs(&f, "beta#9"));
+
+        // A failure marked as being fixed: a failed request with a claim, which needs no person
+        // until the mark runs out.
+        crate::queue::mark_fixing(&f.conn, "alpha#1", "fixing it", None, Utc::now()).unwrap();
+        assert!(!needs(&f, "alpha#1"));
+        let request = person_request_of(&f, "alpha#1").unwrap();
+        assert_eq!(request.kind, crate::waits::PersonRequestKind::Failed);
+        let claim = request.claim.clone().unwrap();
+        assert_eq!(claim.note.as_deref(), Some("fixing it"));
+        assert_eq!(claim.by, crate::waits::Claimant::Person { name: None });
+        f.conn
+            .execute(
+                "UPDATE queue_items SET fixing_until = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                [f.id("alpha#1")],
+            )
+            .unwrap();
+        assert!(needs(&f, "alpha#1"));
+        assert_eq!(person_request_of(&f, "alpha#1").unwrap().claim, None);
 
         for state in [
             QueueState::Pending,

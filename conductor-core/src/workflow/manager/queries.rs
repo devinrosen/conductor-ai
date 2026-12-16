@@ -434,7 +434,6 @@ fn fetch_steps_for_runs_filtered(
     Ok(map)
 }
 
-#[cfg(test)]
 pub fn get_step_by_id(conn: &Connection, step_id: &str) -> Result<Option<WorkflowRunStep>> {
     let mut stmt = conn.prepare_cached(&format!(
         "{} \
