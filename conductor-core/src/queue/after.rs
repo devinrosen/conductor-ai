@@ -26,6 +26,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::parking::{self, park_kind, park_kind_at, ParkKind};
+use super::person::park_notice_kind;
 use super::retry::{action_assignments, unavailable, unparked_labels, RetryAction, RetryOutcome};
 use super::runner::{beat, note_error, park, ParkNotice, ParkSpec, QueueHost, TickReport};
 use super::{
@@ -546,11 +547,11 @@ pub(super) fn expire_fixing_marks(
             &item,
             &ParkNotice {
                 reason: &reason,
-                sign_off_needed: false,
+                // The mark has run out, so the item is failed again with no claim.
+                kind: park_notice_kind(&item, now),
                 run_id,
                 failed_step: None,
                 dependents: &dependents,
-                already_fixed: false,
             },
         );
     }

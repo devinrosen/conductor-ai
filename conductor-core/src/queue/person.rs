@@ -125,6 +125,23 @@ pub fn person_request(
     })
 }
 
+/// The kind of the request a just-parked `item` puts to a person at `now`, for its
+/// `queue.item_parked` notification (#3928): `Failed`, `MergeSignOff` or `AlreadyFixed`. A
+/// park that notifies always asks a person, so anything else (a dependency park, a check
+/// hold, which has its own `queue.items_not_ready`) is logged and reported as `Failed`.
+pub(super) fn park_notice_kind(item: &QueueItem, now: DateTime<Utc>) -> PersonRequestKind {
+    match person_request(item, None, None, None, now).map(|r| r.kind) {
+        Some(PersonRequestKind::NotReady) | None => {
+            tracing::warn!(
+                item = %item.id,
+                "a parked item that notifies asks no decision of a person; reporting it as failed"
+            );
+            PersonRequestKind::Failed
+        }
+        Some(kind) => kind,
+    }
+}
+
 /// Approve or reject an open gate.
 fn gate_actions(gate: &WaitGateSummary) -> Vec<RequestAction> {
     vec![

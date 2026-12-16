@@ -230,12 +230,11 @@ impl QueueHost for CliQueueHost {
                 pr_number: item.pr_number,
                 pr_url: pr_url.as_deref(),
                 reason: notice.reason,
-                sign_off_needed: notice.sign_off_needed,
+                kind: &notice.kind,
                 merge_run_id: item.merge_run_id.as_deref(),
                 run_id: notice.run_id,
                 failed_step: notice.failed_step,
                 dependents: notice.dependents,
-                already_fixed: notice.already_fixed,
             },
         );
     }
@@ -255,10 +254,10 @@ impl QueueHost for CliQueueHost {
                 parked: summary.parked,
                 cancelled: summary.cancelled,
                 parked_tickets: &summary.parked_tickets,
-                failed: &summary.failed,
-                needs_sign_off: &summary.needs_sign_off,
-                waiting: &summary.waiting,
-                already_fixed: &summary.already_fixed,
+                failed: &summary.buckets.failed,
+                needs_sign_off: &summary.buckets.needs_sign_off,
+                waiting: &summary.buckets.waiting,
+                already_fixed: &summary.buckets.already_fixed,
             },
         );
     }

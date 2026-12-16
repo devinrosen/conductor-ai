@@ -373,18 +373,11 @@ async fn serve() -> Result<()> {
                 {
                     let waiting_steps =
                         conductor_core::workflow::list_all_waiting_gate_steps(&conn)?;
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
+                    let now = chrono::Utc::now();
                     for (step, workflow_name, target_label) in &waiting_steps {
                         if let Some(ref started_at_str) = step.started_at {
-                            let pending_ms = chrono::DateTime::parse_from_rfc3339(started_at_str)
-                                .ok()
-                                .map(|dt| {
-                                    now_ms.saturating_sub(dt.timestamp_millis().max(0) as u64)
-                                })
-                                .unwrap_or(0);
+                            let pending_ms =
+                                conductor_core::notify::gate_pending_ms(started_at_str, now);
                             let (rs, br) =
                                 conductor_core::notify::parse_target_label(target_label.as_deref());
                             conductor_web::notify::fire_gate_pending_too_long_notification(

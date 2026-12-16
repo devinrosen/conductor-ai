@@ -150,6 +150,7 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
             repo_slug: "test-repo",
             branch: "main",
             ticket_url: Some(ticket_url),
+            kind: &crate::waits::PersonRequestKind::PlanDecisions,
         }),
         catalog::GATE_PENDING_TOO_LONG => anomalies::gate_pending_too_long_event(
             None,
@@ -221,12 +222,11 @@ pub fn build_synthetic_event(name: &str, now: impl Into<String>) -> Result<Event
                 pr_number: Some(43),
                 pr_url: Some("https://github.com/example-org/example-repo/pull/43"),
                 reason: "needs sign-off: the review was posted as a COMMENT",
-                sign_off_needed: true,
+                kind: &crate::waits::PersonRequestKind::MergeSignOff { criteria_count: 0 },
                 merge_run_id: Some(&run_id),
                 run_id: Some(&run_id),
                 failed_step: Some("verify"),
                 dependents: &["test-repo#44".to_string()],
-                already_fixed: false,
             })
         }
         catalog::QUEUE_EMPTY => super::queue::queue_empty_event(&super::queue::QueueEmptyArgs {
