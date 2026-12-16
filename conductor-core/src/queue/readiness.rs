@@ -686,7 +686,8 @@ pub(super) fn item_facts(
         GateLookup::Lenient => waiting_gate(conn, item),
     };
     let retry = retry_plan_or_none(conn, item);
-    let person_request = entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
+    let person_request =
+        entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
     Ok(ItemFacts {
         waiting_gate,
         retry,

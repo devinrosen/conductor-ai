@@ -75,17 +75,17 @@ impl RunWaits {
             return Ok(None);
         };
         match item.state {
-            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => {
-                Ok(held_answer(conn, &item_run)?.map(|answer| ResourceWait::Slot {
+            QueueState::Gated if item.workflow_run_id.as_deref() == Some(item_run.as_str()) => Ok(
+                held_answer(conn, &item_run)?.map(|answer| ResourceWait::Slot {
                     after_step: answer.step_name,
-                }))
-            }
-            QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => {
-                Ok(held_merge(&self.lanes, &item.id).map(|(_, ahead)| ResourceWait::Merge {
+                }),
+            ),
+            QueueState::Merging if item.merge_run_id.as_deref() == Some(item_run.as_str()) => Ok(
+                held_merge(&self.lanes, &item.id).map(|(_, ahead)| ResourceWait::Merge {
                     ticket: ahead.label(),
                     pr: ahead.pr_number.and_then(|n| u64::try_from(n).ok()),
-                }))
-            }
+                }),
+            ),
             _ => Ok(None),
         }
     }
@@ -141,7 +141,9 @@ mod tests {
     }
 
     fn get(conn: &Connection, id: &str) -> ConductorWorkflowRun {
-        crate::workflow::get_workflow_run(conn, id).unwrap().unwrap()
+        crate::workflow::get_workflow_run(conn, id)
+            .unwrap()
+            .unwrap()
     }
 
     fn wait_of(conn: &Connection, id: &str) -> Option<Wait> {
@@ -163,7 +165,15 @@ mod tests {
     fn a_merge_held_behind_another_merge_waits_for_it_like_its_item() {
         let conn = setup_db();
         // A merge that uses the lane: no run recorded yet.
-        item(&conn, "ahead", "9", "merging", Some("old-9"), None, Some(77));
+        item(
+            &conn,
+            "ahead",
+            "9",
+            "merging",
+            Some("old-9"),
+            None,
+            Some(77),
+        );
         // A merge whose gate was answered: its workflow can give the lane up.
         run(&conn, "m1", "verify-and-merge", "waiting", None);
         conn.execute(
@@ -174,7 +184,15 @@ mod tests {
         .unwrap();
         gate(&conn, "g1", "m1", "human_review", "waiting");
         answer(&conn, "g1");
-        item(&conn, "held", "5", "merging", Some("old-5"), Some("m1"), Some(55));
+        item(
+            &conn,
+            "held",
+            "5",
+            "merging",
+            Some("old-5"),
+            Some("m1"),
+            Some(55),
+        );
 
         let want = Wait::Resource(ResourceWait::Merge {
             ticket: "test-repo#9".into(),

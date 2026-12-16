@@ -440,7 +440,11 @@ mod tests {
         for schema in ["Wait", "ResourceWait"] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
         }
-        for schema in ["QueueStatusItem", "WorkflowRunDetail", "WorkflowRunResponse"] {
+        for schema in [
+            "QueueStatusItem",
+            "WorkflowRunDetail",
+            "WorkflowRunResponse",
+        ] {
             let text = schemas[schema].to_string();
             assert!(text.contains("\"wait\""), "{schema} has no wait: {text}");
         }

@@ -715,10 +715,9 @@ mod tests {
             entry(item("b", "2", QueueState::Ready)),
         ];
         let got = waits(&entries, &held_runner("2026-12-16T13:00:00Z"));
-        assert!(got.iter().all(|(_, w)| matches!(
-            w,
-            Wait::Resource(ResourceWait::Usage { .. })
-        )));
+        assert!(got
+            .iter()
+            .all(|(_, w)| matches!(w, Wait::Resource(ResourceWait::Usage { .. }))));
         assert_eq!(got.len(), 2);
     }
 
@@ -732,7 +731,11 @@ mod tests {
             entry(item("merge", "2", QueueState::Merging)),
             entry(item("gated", "3", QueueState::Gated)),
         ];
-        let limits = [Some(limit.clone()), Some(limit.clone()), Some(limit.clone())];
+        let limits = [
+            Some(limit.clone()),
+            Some(limit.clone()),
+            Some(limit.clone()),
+        ];
         let got = waits_with(&entries, Some(&running()), &limits);
         assert_eq!(
             got,
@@ -932,7 +935,12 @@ mod tests {
             )
         );
         for (entry, (subject, wait)) in entries.iter().zip(&waits) {
-            assert_eq!(*subject, Subject::QueueItem { id: entry.item.id.clone() });
+            assert_eq!(
+                *subject,
+                Subject::QueueItem {
+                    id: entry.item.id.clone()
+                }
+            );
             assert_eq!(entry.wait.as_ref(), Some(wait));
         }
     }

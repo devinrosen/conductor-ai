@@ -947,7 +947,10 @@ workflow wf {
         conductor_core::test_helpers::insert_test_repo(conn, "repo1", "alpha", "/tmp/alpha");
         let syncer = conductor_core::tickets::TicketSyncer::new(conn);
         syncer
-            .upsert_tickets("repo1", &[conductor_core::test_helpers::make_ticket("1", "t")])
+            .upsert_tickets(
+                "repo1",
+                &[conductor_core::test_helpers::make_ticket("1", "t")],
+            )
             .unwrap();
         let ticket = syncer.get_by_source_id("repo1", "1").unwrap();
         insert_test_wf_run(conn, "run1", "ticket-to-pr", "waiting", None);

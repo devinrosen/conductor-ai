@@ -113,7 +113,11 @@ mod tests {
         run(&conn, "plain", "ticket-to-pr", "running", None);
         run(&conn, "limited", "ticket-to-pr", "failed", None);
         limit(&conn, "limited", "2026-12-16T11:00:00Z");
-        let get = |id| crate::workflow::get_workflow_run(&conn, id).unwrap().unwrap();
+        let get = |id| {
+            crate::workflow::get_workflow_run(&conn, id)
+                .unwrap()
+                .unwrap()
+        };
         assert_eq!(run_usage_limit(&get("plain")), None);
         assert_eq!(
             run_usage_limit(&get("limited")),
@@ -149,8 +153,9 @@ mod tests {
         .unwrap();
         let got = UsageHoldSource.waits(&conn).unwrap();
         assert_eq!(got.len(), 2);
-        assert!(got
-            .iter()
-            .any(|(s, _)| *s == Subject::Run { id: "queued".into() }));
+        assert!(got.iter().any(|(s, _)| *s
+            == Subject::Run {
+                id: "queued".into()
+            }));
     }
 }
