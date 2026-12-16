@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 /// Externally tagged: `{"person": {...}}` or `{"resource": {...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// A person request is built once per wait; boxing it would complicate the public API.
+#[allow(clippy::large_enum_variant)]
 pub enum Wait {
     /// A person has to answer.
     Person(PersonRequest),
