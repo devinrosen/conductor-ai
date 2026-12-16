@@ -21,6 +21,7 @@ pub enum Wait {
 
 /// What a person is asked to do. Serialized as a top-level string `kind`, with any data
 /// (such as `criteria_count`) beside it.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PersonRequestKind {
@@ -116,8 +117,10 @@ impl PersonRequestKind {
 }
 
 /// A request for a person to act.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonRequest {
+    /// What the person is asked to do: `kind`, and any data beside it.
     #[serde(flatten)]
     pub kind: PersonRequestKind,
     /// The work that waits.
@@ -158,9 +161,12 @@ impl PersonRequest {
 }
 
 /// Someone has taken a request on. Every key is always serialized.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {
+    /// Who holds the claim.
     pub by: Claimant,
+    /// What the claimant said about it.
     pub note: Option<String>,
     /// When the claim was made.
     pub since: String,
@@ -169,10 +175,13 @@ pub struct Claim {
 }
 
 /// Who holds a claim.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Claimant {
+    /// A person, named when known.
     Person { name: Option<String> },
+    /// An agent session.
     Agent { session: String },
     // Machine { host }: reserved for workers on other machines (runkon/runkon#264), not built.
 }
@@ -197,18 +206,24 @@ pub enum ResourceWait {
     RunnerStopped,
 }
 
-/// The work that waits.
+/// The work that waits: its type and its id.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Subject {
+    /// A workflow run: the root of its run tree.
     Run { id: String },
+    /// A queue item.
     QueueItem { id: String },
+    /// An agent run outside a workflow.
     AgentRun { id: String },
 }
 
 /// One answer a person can give, and what it does.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestAction {
+    /// The answer: `action`, and any data beside it.
     #[serde(flatten)]
     pub action: ActionKind,
     /// One line saying what the answer does.
@@ -216,15 +231,23 @@ pub struct RequestAction {
 }
 
 /// The answers a person request can take.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ActionKind {
+    /// Approve: answer a gate yes, or sign off.
     Approve,
+    /// Reject the gate.
     Reject,
+    /// Retry the failed work, with the retry options in `options`, the recommended one first.
     Retry { options: Vec<String> },
+    /// Close the ticket as already fixed.
     CloseAsFixed,
+    /// Start the ticket anyway.
     StartAnyway,
+    /// Answer the questions on the ticket at `url`.
     AnswerOnTicket { url: String },
+    /// Reply to an agent's question.
     Reply,
 }
 

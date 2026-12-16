@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod events;
 pub mod health;
+pub mod needs_you;
 pub mod queue;
 pub mod repos;
 pub mod sessions;
@@ -63,6 +64,8 @@ pub fn api_router() -> Router<AppState> {
         // Milestone queue
         .route("/api/queue", get(queue::get_queue))
         .route("/api/queue/{item_id}/retry", post(queue::retry_queue_item))
+        // What a person is asked to answer
+        .route("/api/needs-you", get(needs_you::get_needs_you))
         // Workflows
         .route(
             "/api/workflows/runs",

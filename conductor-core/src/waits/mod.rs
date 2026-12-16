@@ -23,6 +23,8 @@ mod types;
 
 pub use agent_question::AgentQuestionSource;
 pub use gate_kind::{classify_gate, classify_waiting_gate, GateFacts, GateWait};
+#[cfg(test)]
+pub(crate) use run_gate::test_support;
 pub use run_gate::GateSource;
 pub use run_request::person_request_for_run;
 pub use source::{collect_waits, WaitSource};

@@ -47,6 +47,7 @@ pub mod issue_source;
 pub mod jira_acli;
 pub mod keep_awake;
 pub mod models;
+pub mod needs_you;
 pub mod notify;
 pub mod pipeline;
 pub mod process_registry;

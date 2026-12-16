@@ -1,0 +1,572 @@
+//! What a person is asked to answer, across conductor (#3926, part 4 of #3922).
+//!
+//! [`needs_you`] gathers every person request [`collect_waits`] gives (run gates outside the
+//! queue, queue items, agent questions), oldest first, and adds to each what a client needs
+//! to show it ([`RequestAbout`]): the repo, ticket, workflow, run and PR. `GET /api/needs-you`
+//! returns it as is, and `conductor needs-you --json` prints the same JSON (#3927).
+//!
+//! It lives outside [`crate::waits`], which stays free of conductor types.
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::agent::AgentManager;
+use crate::config::Config;
+use crate::error::{ConductorError, Result};
+use crate::queue::{self, QueueItemSource};
+use crate::repo::RepoManager;
+use crate::tickets::{Ticket, TicketSyncer};
+use crate::waits::{collect_waits, AgentQuestionSource, GateSource, PersonRequest, Subject, Wait};
+use crate::worktree::{Worktree, WorktreeManager};
+
+/// Every open person request, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NeedsYou {
+    /// Oldest `since` first; requests with the same `since` keep source order (run gates,
+    /// queue items, agent questions). Claimed requests are included, with `request.claim` set.
+    pub requests: Vec<NeedsYouEntry>,
+}
+
+/// One request, and what it is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NeedsYouEntry {
+    /// The request, as the wait model gives it.
+    pub request: PersonRequest,
+    /// What the request is about, to show it without more lookups.
+    pub about: RequestAbout,
+}
+
+/// What a request is about. `request.subject` holds only a type and an id, so this carries
+/// what a client needs to show it. Every key is always present; one the server doesn't know
+/// is `null`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RequestAbout {
+    /// The repo's slug.
+    pub repo: Option<String>,
+    /// The ticket's number or key in its tracker.
+    pub ticket: Option<String>,
+    /// The ticket's title.
+    pub title: Option<String>,
+    /// The ticket's URL.
+    pub url: Option<String>,
+    /// The workflow of the run that asks: for a queue item at its merge gate,
+    /// `verify-and-merge`.
+    pub workflow: Option<String>,
+    /// The run that asks: a queue item's gate run, else its merge run, else its ticket run; a
+    /// run's root run. `null` for an agent run outside a workflow.
+    pub run_id: Option<String>,
+    /// The PR: a queue item's, or a run's `pr_number` input.
+    pub pr_number: Option<u64>,
+}
+
+/// Every person request [`collect_waits`] gives, claimed ones included, each with what it is
+/// about. Reads the database only. A lookup for `about` that fails is logged and leaves its
+/// fields `null`, so one stale row can't fail the list.
+pub fn needs_you(conn: &Connection, config: &Config) -> Result<NeedsYou> {
+    let queue_items = QueueItemSource::new(config);
+    // This order is the tie-break order for requests with the same `since`.
+    let waits = collect_waits(conn, &[&GateSource, &queue_items, &AgentQuestionSource])?;
+    let requests = waits
+        .into_iter()
+        .filter_map(|(_, wait)| match wait {
+            Wait::Person(request) => Some(request),
+            Wait::Resource(_) => None,
+        })
+        .map(|request| NeedsYouEntry {
+            about: about(conn, config, &request),
+            request,
+        })
+        .collect();
+    Ok(NeedsYou { requests })
+}
+
+/// What `request` is about, from its subject.
+fn about(conn: &Connection, config: &Config, request: &PersonRequest) -> RequestAbout {
+    match &request.subject {
+        Subject::QueueItem { id } => queue_item_about(conn, id, request.asker.as_ref()),
+        Subject::Run { id } => run_about(conn, config, id),
+        Subject::AgentRun { id } => agent_run_about(conn, config, id),
+    }
+}
+
+/// Whether `e` says only that the row isn't there.
+fn is_not_found(e: &ConductorError) -> bool {
+    matches!(
+        e,
+        ConductorError::RepoNotFound { .. }
+            | ConductorError::WorktreeNotFound { .. }
+            | ConductorError::TicketNotFound { .. }
+            | ConductorError::AgentRunNotFound { .. }
+            | ConductorError::WorkflowRunNotFound { .. }
+    )
+}
+
+/// A lookup's row, or `None` when it isn't there or the lookup failed. A failure other than
+/// not-found is logged.
+fn found<T>(what: &str, id: &str, result: Result<Option<T>>) -> Option<T> {
+    match result {
+        Ok(row) => row,
+        Err(e) if is_not_found(&e) => None,
+        Err(e) => {
+            tracing::warn!("needs-you: looking up {what} {id} failed: {e}");
+            None
+        }
+    }
+}
+
+/// `s`, or `None` when it is empty.
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn workflow_name(conn: &Connection, run_id: &str) -> Option<String> {
+    found(
+        "workflow run",
+        run_id,
+        crate::workflow::get_workflow_run(conn, run_id),
+    )
+    .map(|run| run.workflow_name.clone())
+}
+
+/// A queue item's request is about its ticket, and the run that asks: the gate's run (the
+/// `asker`), else its merge run, else its ticket run.
+fn queue_item_about(conn: &Connection, item_id: &str, asker: Option<&Subject>) -> RequestAbout {
+    let Some(item) = found("queue item", item_id, queue::find_item(conn, item_id)) else {
+        return RequestAbout::default();
+    };
+    let run_id = match asker {
+        Some(Subject::Run { id }) => Some(id.clone()),
+        _ => item.merge_run_id.clone().or(item.workflow_run_id.clone()),
+    };
+    let workflow = run_id
+        .as_deref()
+        .and_then(|id| workflow_name(conn, id))
+        .or_else(|| non_empty(item.workflow.clone()));
+    RequestAbout {
+        repo: non_empty(item.repo_slug),
+        ticket: non_empty(item.ticket_source_id),
+        title: non_empty(item.ticket_title),
+        url: non_empty(item.ticket_url),
+        workflow,
+        run_id,
+        pr_number: item.pr_number.and_then(|n| u64::try_from(n).ok()),
+    }
+}
+
+/// A run's request is about the run, its ticket (the run's, else its worktree's) and its repo.
+fn run_about(conn: &Connection, config: &Config, run_id: &str) -> RequestAbout {
+    let run = found(
+        "workflow run",
+        run_id,
+        crate::workflow::get_workflow_run(conn, run_id),
+    );
+    let mut about = RequestAbout {
+        run_id: Some(run_id.to_string()),
+        ..RequestAbout::default()
+    };
+    let Some(run) = run else {
+        return about;
+    };
+    about.workflow = non_empty(run.workflow_name.clone());
+    about.pr_number = run
+        .inputs
+        .get("pr_number")
+        .and_then(|n| n.trim().parse::<u64>().ok());
+    fill_place(
+        conn,
+        config,
+        &mut about,
+        run.worktree_id.as_deref(),
+        run.ticket_id.as_deref(),
+        run.repo_id.as_deref(),
+    );
+    about
+}
+
+/// An agent run's request is about its worktree's ticket and its repo.
+fn agent_run_about(conn: &Connection, config: &Config, agent_run_id: &str) -> RequestAbout {
+    let mut about = RequestAbout::default();
+    let Some(run) = found(
+        "agent run",
+        agent_run_id,
+        AgentManager::new(conn).get_run(agent_run_id),
+    ) else {
+        return about;
+    };
+    fill_place(
+        conn,
+        config,
+        &mut about,
+        run.worktree_id.as_deref(),
+        None,
+        run.repo_id.as_deref(),
+    );
+    about
+}
+
+/// Fill `repo`, `ticket`, `title` and `url` from a worktree, ticket and repo, any of them
+/// unknown. The ticket is `ticket_id`, else the worktree's; the repo is `repo_id`, else the
+/// worktree's, else the ticket's.
+fn fill_place(
+    conn: &Connection,
+    config: &Config,
+    about: &mut RequestAbout,
+    worktree_id: Option<&str>,
+    ticket_id: Option<&str>,
+    repo_id: Option<&str>,
+) {
+    let worktree: Option<Worktree> = worktree_id.and_then(|id| {
+        found(
+            "worktree",
+            id,
+            WorktreeManager::new(conn, config).get_by_id(id).map(Some),
+        )
+    });
+    let ticket_id = ticket_id
+        .map(str::to_string)
+        .or_else(|| worktree.as_ref().and_then(|w| w.ticket_id.clone()));
+    let ticket: Option<Ticket> = ticket_id.as_deref().and_then(|id| {
+        found(
+            "ticket",
+            id,
+            TicketSyncer::new(conn).get_by_id(id).map(Some),
+        )
+    });
+    let repo_id = repo_id
+        .map(str::to_string)
+        .or_else(|| worktree.as_ref().map(|w| w.repo_id.clone()))
+        .or_else(|| ticket.as_ref().map(|t| t.repo_id.clone()));
+    if let Some(id) = repo_id.as_deref() {
+        about.repo = found(
+            "repo",
+            id,
+            RepoManager::new(conn, config).get_by_id(id).map(Some),
+        )
+        .map(|r| r.slug);
+    }
+    if let Some(t) = ticket {
+        about.ticket = non_empty(t.source_id);
+        about.title = non_empty(t.title);
+        about.url = non_empty(t.url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::queue::ParkedFrom;
+    use crate::test_helpers::{insert_test_agent_run, make_ticket, setup_db};
+    use crate::waits::test_support::{gate, run};
+    use crate::waits::{ActionKind, PersonRequestKind, RequestAction};
+
+    /// Ticket `n` of repo `r1`, with a URL. Returns its id.
+    fn ticket(conn: &Connection, n: &str) -> String {
+        let syncer = TicketSyncer::new(conn);
+        syncer
+            .upsert_tickets("r1", &[make_ticket(n, &format!("ticket {n}"))])
+            .unwrap();
+        let t = syncer.get_by_source_id("r1", n).unwrap();
+        conn.execute(
+            "UPDATE tickets SET url = ?2 WHERE id = ?1",
+            [&t.id, &format!("https://github.com/o/r/issues/{n}")],
+        )
+        .unwrap();
+        t.id
+    }
+
+    /// Queue ticket `n` on repo `r1`; returns the item's id.
+    fn queue(conn: &Connection, config: &Config, n: &str) -> String {
+        let t = TicketSyncer::new(conn).get_by_source_id("r1", n).unwrap();
+        let repo = queue::find_repo(conn, config, "test-repo").unwrap();
+        queue::add_items(conn, &repo, &[t], "main", "ticket-to-pr").unwrap();
+        queue::resolve_item(conn, &format!("test-repo#{n}"))
+            .unwrap()
+            .id
+    }
+
+    /// An agent run on `worktree` with a pending question asked at `at`.
+    fn question(conn: &Connection, agent_run_id: &str, worktree: &str, at: &str) {
+        insert_test_agent_run(conn, agent_run_id, worktree);
+        let id = AgentManager::new(conn)
+            .request_feedback(agent_run_id, "Which base?", None)
+            .unwrap()
+            .id;
+        conn.execute(
+            "UPDATE feedback_requests SET created_at = ?2 WHERE id = ?1",
+            [&id, at],
+        )
+        .unwrap();
+    }
+
+    fn request(subject: Subject, asker: Option<Subject>) -> PersonRequest {
+        PersonRequest {
+            asks: PersonRequestKind::Gate.asks(),
+            kind: PersonRequestKind::Gate,
+            subject,
+            asker,
+            since: "2026-12-16T10:00:00Z".into(),
+            actions: vec![RequestAction {
+                action: ActionKind::Approve,
+                does: "d".into(),
+            }],
+            claim: None,
+        }
+    }
+
+    /// A gate on a hand-started run (10:00), a failed queue item (11:00), an agent question
+    /// (12:00), and a pending item that waits on the stopped runner (a resource wait).
+    fn seeded() -> (Connection, Config) {
+        let conn = setup_db();
+        let config = Config::default();
+        let t7 = ticket(&conn, "7");
+        ticket(&conn, "8");
+        ticket(&conn, "9");
+        conn.execute("UPDATE worktrees SET ticket_id = ?1 WHERE id = 'w1'", [&t7])
+            .unwrap();
+
+        // The gate's run is on worktree w1, which has ticket 7; the run itself has no ticket
+        // or repo.
+        run(&conn, "g1", "my-flow", "waiting", None);
+        conn.execute(
+            "UPDATE workflow_runs SET worktree_id = 'w1' WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
+        crate::workflow::set_workflow_run_inputs(
+            &conn,
+            "g1",
+            &HashMap::from([("pr_number".to_string(), "42".to_string())]),
+        )
+        .unwrap();
+        gate(&conn, "g1-gate", "g1", "human_approval", "waiting");
+
+        let failed = queue(&conn, &config, "8");
+        run(&conn, "qrun", "ticket-to-pr", "failed", None);
+        queue::park_item(&conn, &failed, "boom", ParkedFrom::Run, None, None, None).unwrap();
+        conn.execute(
+            "UPDATE queue_items SET workflow_run_id = 'qrun', pr_number = 12, \
+             updated_at = '2026-12-16T11:00:00Z' WHERE id = ?1",
+            [&failed],
+        )
+        .unwrap();
+        queue(&conn, &config, "9");
+
+        question(&conn, "a1", "w1", "2026-12-16T12:00:00Z");
+        (conn, config)
+    }
+
+    #[test]
+    fn lists_the_person_requests_collect_waits_gives_in_its_order() {
+        let (conn, config) = seeded();
+        let got = needs_you(&conn, &config).unwrap();
+
+        let queue_items = QueueItemSource::new(&config);
+        let waits =
+            collect_waits(&conn, &[&GateSource, &queue_items, &AgentQuestionSource]).unwrap();
+        assert!(
+            waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
+            "the fixture has a resource wait: {waits:?}"
+        );
+        let people: Vec<PersonRequest> = waits
+            .into_iter()
+            .filter_map(|(_, w)| match w {
+                Wait::Person(r) => Some(r),
+                Wait::Resource(_) => None,
+            })
+            .collect();
+        let requests: Vec<PersonRequest> = got.requests.iter().map(|e| e.request.clone()).collect();
+        assert_eq!(requests, people);
+        let kinds: Vec<_> = requests.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["gate", "failed", "question"]);
+
+        let gate = &got.requests[0].about;
+        assert_eq!(
+            *gate,
+            RequestAbout {
+                repo: Some("test-repo".into()),
+                ticket: Some("7".into()),
+                title: Some("ticket 7".into()),
+                url: Some("https://github.com/o/r/issues/7".into()),
+                workflow: Some("my-flow".into()),
+                run_id: Some("g1".into()),
+                pr_number: Some(42),
+            }
+        );
+        let failed = &got.requests[1].about;
+        assert_eq!(
+            *failed,
+            RequestAbout {
+                repo: Some("test-repo".into()),
+                ticket: Some("8".into()),
+                title: Some("ticket 8".into()),
+                url: Some("https://github.com/o/r/issues/8".into()),
+                workflow: Some("ticket-to-pr".into()),
+                run_id: Some("qrun".into()),
+                pr_number: Some(12),
+            }
+        );
+        let asked = &got.requests[2].about;
+        assert_eq!(
+            *asked,
+            RequestAbout {
+                repo: Some("test-repo".into()),
+                ticket: Some("7".into()),
+                title: Some("ticket 7".into()),
+                url: Some("https://github.com/o/r/issues/7".into()),
+                workflow: None,
+                run_id: None,
+                pr_number: None,
+            }
+        );
+    }
+
+    #[test]
+    fn every_about_key_is_serialized() {
+        let (conn, config) = seeded();
+        let v = serde_json::to_value(needs_you(&conn, &config).unwrap()).unwrap();
+        let about = v["requests"][2]["about"].as_object().unwrap();
+        let mut keys: Vec<_> = about.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "pr_number",
+                "repo",
+                "run_id",
+                "ticket",
+                "title",
+                "url",
+                "workflow"
+            ]
+        );
+        assert_eq!(about["run_id"], serde_json::Value::Null);
+        assert_eq!(v["requests"][0]["request"]["kind"], "gate");
+    }
+
+    #[test]
+    fn an_empty_database_needs_nobody() {
+        let conn = setup_db();
+        let got = needs_you(&conn, &Config::default()).unwrap();
+        assert!(got.requests.is_empty());
+        assert_eq!(
+            serde_json::to_value(got).unwrap(),
+            serde_json::json!({"requests": []})
+        );
+    }
+
+    #[test]
+    fn a_queue_items_request_is_about_the_run_that_asks() {
+        let (conn, config) = seeded();
+        let item = queue::resolve_item(&conn, "test-repo#8").unwrap().id;
+        run(&conn, "m1", "verify-and-merge", "waiting", None);
+        conn.execute(
+            "UPDATE queue_items SET merge_run_id = 'm1' WHERE id = ?1",
+            [&item],
+        )
+        .unwrap();
+        let subject = || Subject::QueueItem { id: item.clone() };
+
+        // The gate's run asks.
+        let got = about(
+            &conn,
+            &config,
+            &request(subject(), Some(Subject::Run { id: "qrun".into() })),
+        );
+        assert_eq!(got.run_id.as_deref(), Some("qrun"));
+        assert_eq!(got.workflow.as_deref(), Some("ticket-to-pr"));
+
+        // No gate: the merge run, before the ticket run.
+        let got = about(&conn, &config, &request(subject(), None));
+        assert_eq!(got.run_id.as_deref(), Some("m1"));
+        assert_eq!(got.workflow.as_deref(), Some("verify-and-merge"));
+        assert_eq!(got.ticket.as_deref(), Some("8"));
+
+        // A run that isn't there falls back to the item's workflow.
+        conn.execute(
+            "UPDATE queue_items SET merge_run_id = 'gone' WHERE id = ?1",
+            [&item],
+        )
+        .unwrap();
+        let got = about(&conn, &config, &request(subject(), None));
+        assert_eq!(got.run_id.as_deref(), Some("gone"));
+        assert_eq!(got.workflow.as_deref(), Some("ticket-to-pr"));
+    }
+
+    #[test]
+    fn missing_rows_leave_their_fields_null() {
+        let conn = setup_db();
+        let config = Config::default();
+        // An unknown queue item, run and agent run.
+        let item = Subject::QueueItem { id: "nope".into() };
+        assert_eq!(
+            about(&conn, &config, &request(item, None)),
+            RequestAbout::default()
+        );
+        let run_subject = Subject::Run { id: "nope".into() };
+        assert_eq!(
+            about(&conn, &config, &request(run_subject, None)),
+            RequestAbout {
+                run_id: Some("nope".into()),
+                ..RequestAbout::default()
+            }
+        );
+        let agent = Subject::AgentRun { id: "nope".into() };
+        assert_eq!(
+            about(&conn, &config, &request(agent, None)),
+            RequestAbout::default()
+        );
+
+        // A run whose worktree is gone and that has no ticket: only the run is known.
+        run(&conn, "r-gone", "my-flow", "waiting", None);
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET worktree_id = 'missing-wt', \
+             inputs = '{\"pr_number\": \"not a number\"}' WHERE id = 'r-gone'",
+            [],
+        )
+        .unwrap();
+        let got = about(
+            &conn,
+            &config,
+            &request(
+                Subject::Run {
+                    id: "r-gone".into(),
+                },
+                None,
+            ),
+        );
+        assert_eq!(
+            got,
+            RequestAbout {
+                workflow: Some("my-flow".into()),
+                run_id: Some("r-gone".into()),
+                ..RequestAbout::default()
+            }
+        );
+
+        // An agent run on a worktree with no ticket: the worktree's repo only.
+        insert_test_agent_run(&conn, "a-bare", "w1");
+        let got = about(
+            &conn,
+            &config,
+            &request(
+                Subject::AgentRun {
+                    id: "a-bare".into(),
+                },
+                None,
+            ),
+        );
+        assert_eq!(
+            got,
+            RequestAbout {
+                repo: Some("test-repo".into()),
+                ..RequestAbout::default()
+            }
+        );
+    }
+}
