@@ -8,6 +8,7 @@ use crate::state::{
 
 use super::helpers::{clamp_increment, max_scroll, wrap_decrement, wrap_increment};
 use super::App;
+use conductor_core::needs_you::AnswerTarget;
 
 /// Return the nearest selectable index in `items` when navigating in a given
 /// direction, wrapping at the boundaries.  Iterates at most `items.len()`
@@ -364,12 +365,12 @@ impl App {
             return;
         };
         match row.target.clone() {
-            crate::state::NeedsYouTarget::Gate {
+            crate::state::NeedsYouTarget::Answer(AnswerTarget::Gate {
                 run_id,
                 step_id,
                 gate_prompt,
                 options,
-            } => {
+            }) => {
                 self.state.modal = super::workflow_management::gate_action_modal(
                     run_id,
                     step_id,
@@ -377,17 +378,17 @@ impl App {
                     options,
                 );
             }
-            crate::state::NeedsYouTarget::Question(fb) => {
+            crate::state::NeedsYouTarget::Answer(AnswerTarget::Question(fb)) => {
                 self.open_feedback_modal(&fb, "Agent Feedback");
             }
-            crate::state::NeedsYouTarget::Queue { command } => {
+            crate::state::NeedsYouTarget::Answer(AnswerTarget::Queue { command }) => {
                 self.state.status_message =
                     Some(command.unwrap_or_else(|| "See conductor queue status".to_string()));
             }
             crate::state::NeedsYouTarget::Failed(why) => {
                 self.state.status_message = Some(why);
             }
-            crate::state::NeedsYouTarget::Gone => {
+            crate::state::NeedsYouTarget::Answer(AnswerTarget::Gone) => {
                 self.state.status_message = Some("Already answered — refreshing".to_string());
                 self.reload_needs_you();
             }
@@ -399,7 +400,7 @@ impl App {
     pub(super) fn answer_needs_you_question(&mut self) {
         let question = match self.state.needs_you.rows.get(self.state.needs_you_index) {
             Some(crate::state::NeedsYouRow {
-                target: crate::state::NeedsYouTarget::Question(fb),
+                target: crate::state::NeedsYouTarget::Answer(AnswerTarget::Question(fb)),
                 ..
             }) => Some(fb.clone()),
             _ => None,
@@ -1163,27 +1164,29 @@ mod tests {
     }
 
     fn gate_target(run_id: &str, step_id: &str) -> crate::state::NeedsYouTarget {
-        crate::state::NeedsYouTarget::Gate {
+        crate::state::NeedsYouTarget::Answer(AnswerTarget::Gate {
             run_id: run_id.into(),
             step_id: step_id.into(),
             gate_prompt: "Ship it?".into(),
             options: vec!["a".into(), "b".into()],
-        }
+        })
     }
 
     fn question_target() -> crate::state::NeedsYouTarget {
-        crate::state::NeedsYouTarget::Question(Box::new(conductor_core::agent::FeedbackRequest {
-            id: "fb1".into(),
-            run_id: "a1".into(),
-            prompt: "Which base?".into(),
-            response: None,
-            status: conductor_core::agent::FeedbackStatus::Pending,
-            created_at: "2026-12-16T10:00:00Z".into(),
-            responded_at: None,
-            feedback_type: conductor_core::agent::FeedbackType::Confirm,
-            options: None,
-            timeout_secs: None,
-        }))
+        crate::state::NeedsYouTarget::Answer(AnswerTarget::Question(Box::new(
+            conductor_core::agent::FeedbackRequest {
+                id: "fb1".into(),
+                run_id: "a1".into(),
+                prompt: "Which base?".into(),
+                response: None,
+                status: conductor_core::agent::FeedbackStatus::Pending,
+                created_at: "2026-12-16T10:00:00Z".into(),
+                responded_at: None,
+                feedback_type: conductor_core::agent::FeedbackType::Confirm,
+                options: None,
+                timeout_secs: None,
+            },
+        )))
     }
 
     /// An app with the Needs you pane focused, holding `rows`.
@@ -2055,9 +2058,11 @@ mod tests {
     #[test]
     fn enter_on_a_needs_you_queue_row_shows_the_command() {
         let command = "conductor queue retry conductor-ai#3924 --from-step workflow:verify";
-        let mut app = app_on_needs_you(vec![needs_you_row(crate::state::NeedsYouTarget::Queue {
-            command: Some(command.into()),
-        })]);
+        let mut app = app_on_needs_you(vec![needs_you_row(crate::state::NeedsYouTarget::Answer(
+            AnswerTarget::Queue {
+                command: Some(command.into()),
+            },
+        ))]);
         app.workflow_column_select();
         assert!(matches!(app.state.modal, Modal::None));
         assert_eq!(app.state.status_message.as_deref(), Some(command));

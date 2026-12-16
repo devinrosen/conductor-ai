@@ -6,7 +6,6 @@
 use chrono::{DateTime, Local, Utc};
 use rusqlite::Connection;
 
-use conductor_core::agent::FeedbackRequest;
 use conductor_core::config::Config;
 use conductor_core::needs_you::{
     answer_target, needs_you_and_resources, AnswerTarget, NeedsYou, NeedsYouEntry,
@@ -53,22 +52,11 @@ pub struct NeedsYouRow {
 }
 
 /// What a row's request is answered with, loaded with the row so a key press doesn't read
-/// the database on the main thread.
+/// the database on the main thread: core's answer, or why looking it up failed.
 #[derive(Debug, Clone)]
 pub enum NeedsYouTarget {
-    /// A gate: Enter opens the approve/reject modal.
-    Gate {
-        run_id: String,
-        step_id: String,
-        gate_prompt: String,
-        options: Vec<String>,
-    },
-    /// An agent's question: Enter or `f` opens the feedback answer.
-    Question(Box<FeedbackRequest>),
-    /// A queue item: Enter shows the queue's recommended command.
-    Queue { command: Option<String> },
-    /// The gate or question was answered between the list and the lookup.
-    Gone,
+    /// The lookup's result.
+    Answer(AnswerTarget),
     /// The lookup failed; Enter shows why.
     Failed(String),
 }
@@ -77,10 +65,10 @@ impl NeedsYouTarget {
     /// The pane title's hint for a selected row of this target.
     pub fn hint(&self) -> &'static str {
         match self {
-            Self::Gate { .. } => "Enter:approve/reject",
-            Self::Question(_) => "Enter/f:answer",
-            Self::Queue { .. } => "Enter:show command",
-            Self::Gone => "Enter:refresh",
+            Self::Answer(AnswerTarget::Gate { .. }) => "Enter:approve/reject",
+            Self::Answer(AnswerTarget::Question(_)) => "Enter/f:answer",
+            Self::Answer(AnswerTarget::Queue { .. }) => "Enter:show command",
+            Self::Answer(AnswerTarget::Gone) => "Enter:refresh",
             Self::Failed(_) => "Enter:show error",
         }
     }
@@ -130,20 +118,7 @@ pub fn build_rows(
 /// [`NeedsYouTarget::Failed`], not `Gone`, so it isn't read as an answered request.
 fn target(conn: &Connection, entry: &NeedsYouEntry) -> NeedsYouTarget {
     match answer_target(conn, &entry.request) {
-        Ok(AnswerTarget::Gate {
-            run_id,
-            step_id,
-            gate_prompt,
-            options,
-        }) => NeedsYouTarget::Gate {
-            run_id,
-            step_id,
-            gate_prompt,
-            options,
-        },
-        Ok(AnswerTarget::Question(fb)) => NeedsYouTarget::Question(fb),
-        Ok(AnswerTarget::Queue { command }) => NeedsYouTarget::Queue { command },
-        Ok(AnswerTarget::Gone) => NeedsYouTarget::Gone,
+        Ok(answer) => NeedsYouTarget::Answer(answer),
         Err(e) => NeedsYouTarget::Failed(format!("Looking up the answer failed: {e}")),
     }
 }
@@ -328,7 +303,7 @@ mod tests {
                 ),
             ],
         };
-        let rows = build_rows(&needs, |_| NeedsYouTarget::Gone);
+        let rows = build_rows(&needs, |_| NeedsYouTarget::Answer(AnswerTarget::Gone));
         let got: Vec<_> = rows
             .iter()
             .map(|r| (r.label, r.subject.as_str(), r.claim_note.as_deref()))
@@ -372,12 +347,12 @@ mod tests {
         let gate = view
             .rows
             .iter()
-            .find(|r| matches!(r.target, NeedsYouTarget::Gate { .. }))
+            .find(|r| matches!(r.target, NeedsYouTarget::Answer(AnswerTarget::Gate { .. })))
             .expect("a gate row");
         match &gate.target {
-            NeedsYouTarget::Gate {
+            NeedsYouTarget::Answer(AnswerTarget::Gate {
                 run_id, step_id, ..
-            } => {
+            }) => {
                 assert_eq!(run_id, "g1");
                 assert_eq!(step_id, "g1-gate");
             }
@@ -386,11 +361,11 @@ mod tests {
         let question = view
             .rows
             .iter()
-            .find(|r| matches!(r.target, NeedsYouTarget::Question(_)))
+            .find(|r| matches!(r.target, NeedsYouTarget::Answer(AnswerTarget::Question(_))))
             .expect("a question row");
         assert_eq!(question.label, "Question");
         match &question.target {
-            NeedsYouTarget::Question(q) => assert_eq!(q.id, fb.id),
+            NeedsYouTarget::Answer(AnswerTarget::Question(q)) => assert_eq!(q.id, fb.id),
             other => panic!("{other:?}"),
         }
     }
