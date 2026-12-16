@@ -1068,7 +1068,11 @@ fn workflow_run_defaults_to_the_worktree_of_the_current_directory() {
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}, stderr: {stderr}");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {stdout}, stderr: {stderr}"
+    );
     assert!(
         stderr.contains("Using worktree r/wt (from the current directory)"),
         "stderr: {stderr}"
@@ -1177,10 +1181,20 @@ fn workflow_run_ticket_refuses_a_repo_mismatch() {
 
     conductor_cmd(home.path())
         .current_dir(elsewhere.path())
-        .args(["workflow", "run", "needs-ticket", "--ticket", "r#7", "--repo", "other"])
+        .args([
+            "workflow",
+            "run",
+            "needs-ticket",
+            "--ticket",
+            "r#7",
+            "--repo",
+            "other",
+        ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("names repo r, but --repo is other"));
+        .stderr(predicate::str::contains(
+            "names repo r, but --repo is other",
+        ));
     assert_eq!(workflow_run_count(home.path()), 0);
 }
 

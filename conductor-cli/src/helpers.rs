@@ -79,7 +79,8 @@ pub(crate) fn worktree_for_cwd(
     )>,
 > {
     let dir = std::env::current_dir()?;
-    let Some(wt) = conductor_core::worktree::WorktreeManager::new(conn, config).find_by_cwd(&dir)?
+    let Some(wt) =
+        conductor_core::worktree::WorktreeManager::new(conn, config).find_by_cwd(&dir)?
     else {
         return Ok(None);
     };
@@ -107,9 +108,7 @@ pub(crate) fn resolve_ticket_arg(
         }
     }
     let explicit_repo = match spec_slug.or(repo_flag) {
-        Some(slug) => {
-            Some(conductor_core::repo::RepoManager::new(conn, config).get_by_slug(slug)?)
-        }
+        Some(slug) => Some(conductor_core::repo::RepoManager::new(conn, config).get_by_slug(slug)?),
         None => None,
     };
     // Only a preference, so a failed lookup counts as "not in a repo".
