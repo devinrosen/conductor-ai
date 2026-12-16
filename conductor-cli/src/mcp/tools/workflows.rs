@@ -232,14 +232,14 @@ pub(super) fn tool_run_workflow(
     // (#3711): a ticket ULID, an issue number, `#N` or another source ID of this repo.
     // Failing here gives the tool caller the error before anything is launched.
     // Lenient on a dry run, as the run itself is.
-    let resolved_ticket_id: Option<String> =
+    let resolved_ticket =
         match conductor_core::workflow::resolve_ticket_input(conn, Some(&repo), &inputs, dry_run) {
-            Ok(t) => t.map(|t| t.id),
+            Ok(t) => t,
             Err(e) => return tool_err(e),
         };
 
     // Resolve worktree: either from `worktree` slug or from `pr` number/URL
-    let (worktree_id, working_dir, target_label) = if let Some(pr_number) = pr_number {
+    let (worktree, working_dir, target_label) = if let Some(pr_number) = pr_number {
         // The PR's head branch (from GitHub), then the local worktree for it.
         let wt = match crate::helpers::resolve_pr_worktree(
             conn,
@@ -251,16 +251,43 @@ pub(super) fn tool_run_workflow(
             Ok(wt) => wt,
             Err(e) => return tool_err(e),
         };
-        (Some(wt.id), wt.path, format!("{}#{}", repo_slug, pr_number))
+        let path = wt.path.clone();
+        (Some(wt), path, format!("{}#{}", repo_slug, pr_number))
     } else if let Some(wt_slug) = worktree_slug {
         let wt_mgr = WorktreeManager::new(conn, config);
         match wt_mgr.get_by_slug_or_branch(&repo.id, wt_slug) {
-            Ok(wt) => (Some(wt.id), wt.path, repo_slug.to_string()),
+            Ok(wt) => {
+                let path = wt.path.clone();
+                (Some(wt), path, repo_slug.to_string())
+            }
             Err(e) => return tool_err(e),
         }
     } else {
         (None, repo.local_path.clone(), repo_slug.to_string())
     };
+
+    // A worktree linked to a ticket binds the run to it, as on the CLI; an input
+    // naming another ticket is refused here, before anything is launched (#3953).
+    // The run itself checks again. A dry run is exempt, as the run itself is.
+    let linked_ticket_id = worktree.as_ref().and_then(|wt| wt.ticket_id.clone());
+    if let (Some(tid), false) = (linked_ticket_id.as_deref(), dry_run) {
+        let checked = conductor_core::tickets::TicketSyncer::new(conn)
+            .get_by_id(tid)
+            .and_then(|t| {
+                conductor_core::workflow::refuse_mismatched_ticket_input(
+                    conn,
+                    Some(&repo),
+                    &t,
+                    worktree.as_ref(),
+                    &inputs,
+                )
+            });
+        if let Err(e) = checked {
+            return tool_err(e);
+        }
+    }
+    let run_ticket_id = linked_ticket_id.or_else(|| resolved_ticket.map(|t| t.id));
+    let worktree_id = worktree.map(|wt| wt.id);
 
     // Validate the definition here so a bad workflow name fails before spawning.
     let workflow_def = match load_run_workflow_def(&working_dir, &repo.local_path, workflow_name) {
@@ -295,7 +322,7 @@ pub(super) fn tool_run_workflow(
         worktree_id,
         working_dir,
         repo_path: repo.local_path,
-        ticket_id: resolved_ticket_id,
+        ticket_id: run_ticket_id,
         repo_id: Some(repo.id),
         inputs,
         dry_run,
@@ -1723,5 +1750,71 @@ workflow agentic {
         // Reaches the launch, which fails under test.
         let text = run(true);
         assert!(text.contains("Workflow failed to start"), "got: {text}");
+    }
+
+    #[test]
+    fn test_run_workflow_refuses_another_ticket_id_on_a_linked_worktree() {
+        use conductor_core::db::open_database;
+
+        let (wf, f, conductor) = admission_fixture();
+        {
+            let conn = open_database(f.path()).expect("open db");
+            let repo_id: String = conn
+                .query_row("SELECT id FROM repos WHERE slug = 'adm-repo'", [], |r| {
+                    r.get(0)
+                })
+                .expect("repo");
+            for (id, n, title) in [
+                ("01TESTTICKET0000000000000A", "42", "Fix the thing"),
+                ("01TESTTICKET0000000000000C", "43", "Next thing"),
+            ] {
+                conn.execute(
+                    "INSERT INTO tickets (id, repo_id, source_type, source_id, title, body, state, labels, url, synced_at, raw_json) \
+                     VALUES (?1, ?2, 'github', ?3, ?4, '', 'open', '[]', '', '2024-01-01T00:00:00Z', '{}')",
+                    rusqlite::params![id, repo_id, n, title],
+                )
+                .expect("insert ticket");
+            }
+            conn.execute(
+                "INSERT INTO worktrees (id, repo_id, slug, branch, path, created_at, ticket_id) \
+                 VALUES ('wt1', ?1, 'feat-linked', 'feat/linked', ?2, '2024-01-01T00:00:00Z', \
+                 '01TESTTICKET0000000000000A')",
+                rusqlite::params![repo_id, wf.path().to_str().unwrap()],
+            )
+            .expect("insert worktree");
+        }
+        let run = |ticket: &str| {
+            let mut args = args_with("workflow", "agentic");
+            args.insert("repo".to_string(), Value::String("adm-repo".to_string()));
+            args.insert(
+                "worktree".to_string(),
+                Value::String("feat-linked".to_string()),
+            );
+            args.insert(
+                "inputs".to_string(),
+                serde_json::json!({ "ticket_id": ticket }),
+            );
+            let result = tool_run_workflow(&conductor, &args);
+            let text = result.content[0]
+                .as_text()
+                .map(|t| t.text.to_string())
+                .unwrap_or_default();
+            (result.is_error, text)
+        };
+
+        let (is_error, text) = run("43");
+        assert_eq!(is_error, Some(true));
+        assert!(
+            text.contains("ticket_id '43' names adm-repo#43 (\"Next thing\")"),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("this run's ticket is adm-repo#42 (\"Fix the thing\")"),
+            "got: {text}"
+        );
+
+        // The linked ticket itself passes the check and reaches usage admission.
+        let (_, text) = run("42");
+        assert!(text.contains("Not starting 'agentic'"), "got: {text}");
     }
 }
