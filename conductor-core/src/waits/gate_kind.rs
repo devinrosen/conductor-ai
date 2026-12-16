@@ -144,7 +144,12 @@ mod tests {
 
     #[test]
     fn pr_gates_are_resource_waits() {
-        for wf in [TICKET_TO_PR, "merge-when-ready", VERIFY_AND_MERGE, "unknown"] {
+        for wf in [
+            TICKET_TO_PR,
+            "merge-when-ready",
+            VERIFY_AND_MERGE,
+            "unknown",
+        ] {
             for gate in ["pr_checks", "pr_approval", "quality_gate"] {
                 assert_eq!(
                     classify_gate(&facts(wf, gate)),
@@ -219,8 +224,16 @@ mod tests {
     #[test]
     fn unclear_verify_and_merge_gates_are_plain_gates() {
         let gate = person(PersonRequestKind::Gate);
-        assert_eq!(classify_gate(&merge(None, Some(2))), gate, "no asked_sign_off");
-        assert_eq!(classify_gate(&merge(Some(false), None)), gate, "no criteria");
+        assert_eq!(
+            classify_gate(&merge(None, Some(2))),
+            gate,
+            "no asked_sign_off"
+        );
+        assert_eq!(
+            classify_gate(&merge(Some(false), None)),
+            gate,
+            "no criteria"
+        );
         let f = GateFacts {
             preceding_step: Some("verify"),
             ..merge(Some(true), Some(1))
@@ -306,10 +319,7 @@ mod tests {
                 r#"{"asked_sign_off":"false","shown_criteria":[]}"#,
                 PersonRequestKind::MergeConfirm,
             ),
-            (
-                r#"{"shown_criteria":"[\"a\"]"}"#,
-                PersonRequestKind::Gate,
-            ),
+            (r#"{"shown_criteria":"[\"a\"]"}"#, PersonRequestKind::Gate),
             (
                 r#"{"asked_sign_off":"maybe","shown_criteria":"[]"}"#,
                 PersonRequestKind::Gate,
@@ -355,7 +365,9 @@ mod tests {
             [],
         )
         .unwrap();
-        let step = crate::workflow::get_step_by_id(&conn, "g").unwrap().unwrap();
+        let step = crate::workflow::get_step_by_id(&conn, "g")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             classify_waiting_gate(&conn, &step, "unknown").unwrap(),
             GateWait::Resource(ResourceWait::PrChecks)

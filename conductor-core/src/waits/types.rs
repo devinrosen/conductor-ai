@@ -170,12 +170,8 @@ pub struct Claim {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Claimant {
-    Person {
-        name: Option<String>,
-    },
-    Agent {
-        session: String,
-    },
+    Person { name: Option<String> },
+    Agent { session: String },
     // Machine { host }: reserved for workers on other machines (runkon/runkon#264), not built.
 }
 
@@ -377,7 +373,10 @@ mod tests {
                 ResourceWait::InLine { position: 2 },
                 json!({"kind": "in_line", "position": 2}),
             ),
-            (ResourceWait::RunnerStopped, json!({"kind": "runner_stopped"})),
+            (
+                ResourceWait::RunnerStopped,
+                json!({"kind": "runner_stopped"}),
+            ),
         ];
         for (wait, want) in cases {
             let v = serde_json::to_value(&wait).unwrap();
@@ -457,11 +456,26 @@ mod tests {
         let now = parse_since("2026-12-15T12:00:00Z").unwrap();
         let needs = |claim| request(PersonRequestKind::Gate, claim).needs_person_at(now);
         assert!(needs(None), "unclaimed");
-        assert!(!needs(Some(claim_until(Some("2026-12-15T13:00:00Z")))), "future");
-        assert!(!needs(Some(claim_until(Some("2026-12-15 13:00:00")))), "future, sqlite");
-        assert!(needs(Some(claim_until(Some("2026-12-15T11:00:00Z")))), "run out");
-        assert!(needs(Some(claim_until(Some("2026-12-15 11:00:00")))), "run out, sqlite");
-        assert!(needs(Some(claim_until(Some("2026-12-15T12:00:00Z")))), "until == now");
+        assert!(
+            !needs(Some(claim_until(Some("2026-12-15T13:00:00Z")))),
+            "future"
+        );
+        assert!(
+            !needs(Some(claim_until(Some("2026-12-15 13:00:00")))),
+            "future, sqlite"
+        );
+        assert!(
+            needs(Some(claim_until(Some("2026-12-15T11:00:00Z")))),
+            "run out"
+        );
+        assert!(
+            needs(Some(claim_until(Some("2026-12-15 11:00:00")))),
+            "run out, sqlite"
+        );
+        assert!(
+            needs(Some(claim_until(Some("2026-12-15T12:00:00Z")))),
+            "until == now"
+        );
         assert!(!needs(Some(claim_until(None))), "held until released");
         assert!(needs(Some(claim_until(Some("soon")))), "unreadable until");
     }

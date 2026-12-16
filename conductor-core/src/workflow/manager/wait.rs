@@ -455,13 +455,7 @@ pub(crate) fn preceding_step_output(
     step: &crate::workflow::WorkflowRunStep,
 ) -> Result<PrecedingOutput> {
     use rusqlite::types::Value;
-    type Row = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Value,
-        Value,
-    );
+    type Row = (Option<String>, Option<String>, Option<String>, Value, Value);
     let row: Option<Row> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(structured_output)
@@ -575,11 +569,10 @@ pub(crate) fn waiting_gates_in_tree(
         // A broken lookup must not hide the wait result.
         let PrecedingOutput {
             plan_path, context, ..
-        } = preceding_step_output(conn, &step)
-            .unwrap_or_else(|e| {
-                tracing::warn!("preceding step lookup failed for step {}: {e}", step.id);
-                PrecedingOutput::default()
-            });
+        } = preceding_step_output(conn, &step).unwrap_or_else(|e| {
+            tracing::warn!("preceding step lookup failed for step {}: {e}", step.id);
+            PrecedingOutput::default()
+        });
         gates.push(WaitGateSummary {
             run_id: step.workflow_run_id.clone(),
             workflow_name,
@@ -2116,15 +2109,30 @@ mod tests {
     #[test]
     fn preceding_output_reads_merge_gate_keys() {
         for (output, sign_off, criteria) in [
-            (r#"{"asked_sign_off":"true","shown_criteria":"[\"a\"]"}"#, Some(true), Some(1)),
-            (r#"{"asked_sign_off":false,"shown_criteria":["a","b"]}"#, Some(false), Some(2)),
+            (
+                r#"{"asked_sign_off":"true","shown_criteria":"[\"a\"]"}"#,
+                Some(true),
+                Some(1),
+            ),
+            (
+                r#"{"asked_sign_off":false,"shown_criteria":["a","b"]}"#,
+                Some(false),
+                Some(2),
+            ),
             (r#"{"asked_sign_off":"no","shown_criteria":3}"#, None, None),
             (r#"{"plan_path":"/x/PLAN.md"}"#, None, None),
             ("not json", None, None),
         ] {
             let conn = setup();
             live_run(&conn, "r");
-            insert_step(&conn, "p", "r", "merge-gate", "-1 minutes", Some("-50 seconds"));
+            insert_step(
+                &conn,
+                "p",
+                "r",
+                "merge-gate",
+                "-1 minutes",
+                Some("-50 seconds"),
+            );
             set_step(&conn, "p", "completed", 0, None);
             conn.execute(
                 "UPDATE workflow_run_steps SET structured_output = :o WHERE id = 'p'",
@@ -2132,7 +2140,9 @@ mod tests {
             )
             .unwrap();
             insert_gate_step(&conn, "g", "r", "human_review", 1, "waiting", None, false);
-            let gate = crate::workflow::get_step_by_id(&conn, "g").unwrap().unwrap();
+            let gate = crate::workflow::get_step_by_id(&conn, "g")
+                .unwrap()
+                .unwrap();
             let out = preceding_step_output(&conn, &gate).unwrap();
             assert_eq!(out.step_name.as_deref(), Some("merge-gate"), "{output}");
             assert_eq!(out.asked_sign_off, sign_off, "{output}");
