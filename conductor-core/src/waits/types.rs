@@ -78,6 +78,24 @@ impl PersonRequestKind {
         }
     }
 
+    /// A short label for a person: the CLI's `needs-you` list and the TUI (#3930) show it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PlanDecisions => "Plan decisions",
+            Self::ReviewStopped => "Review stopped",
+            Self::ReviewPushback => "Review pushback",
+            Self::Release => "Release",
+            Self::MergeSignOff { .. } => "Merge: pipeline change",
+            Self::MergeCheck { .. } => "Merge: needs your check",
+            Self::MergeConfirm => "Merge",
+            Self::Gate => "Gate",
+            Self::NotReady => "Not ready",
+            Self::Failed => "Failed",
+            Self::AlreadyFixed => "Already fixed",
+            Self::Question => "Question",
+        }
+    }
+
     /// One line, written for a person, saying what they are asked to do.
     pub fn asks(&self) -> String {
         match self {
@@ -253,7 +271,7 @@ pub enum ActionKind {
 
 /// Parse a stored timestamp: RFC 3339, or SQLite's `YYYY-MM-DD HH:MM:SS` taken as UTC. The
 /// database holds both forms (#3076).
-pub(super) fn parse_since(s: &str) -> Option<DateTime<Utc>> {
+pub fn parse_since(s: &str) -> Option<DateTime<Utc>> {
     if let Some(t) = crate::usage::parse_time(s) {
         return Some(t);
     }
@@ -529,6 +547,21 @@ mod tests {
         assert_eq!(a, c);
         assert!(parse_since("").is_none());
         assert!(parse_since("yesterday").is_none());
+    }
+
+    #[test]
+    fn label_is_one_distinct_line_for_every_kind() {
+        let mut seen = std::collections::HashMap::new();
+        for kind in all_kinds() {
+            let label = kind.label();
+            assert!(!label.trim().is_empty(), "{kind:?}");
+            assert!(!label.contains('\n'), "{kind:?}: {label}");
+            // Kinds that differ only in their data share a label.
+            if let Some(other) = seen.insert(label, kind.as_str()) {
+                assert_eq!(other, kind.as_str(), "{label} is used twice");
+            }
+        }
+        assert_eq!(seen.len(), 12);
     }
 
     #[test]

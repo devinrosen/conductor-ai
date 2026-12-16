@@ -10,6 +10,7 @@ use crate::mcp::helpers::{check_unknown_args, schema, schema_typed, tool_err};
 mod agents;
 mod gates;
 mod issues;
+mod needs_you;
 mod pipeline;
 mod prs;
 mod queue;
@@ -31,6 +32,7 @@ pub(super) const READ_ONLY_TOOLS: &[&str] = &[
     "conductor_get_step_log",
     "conductor_run_stats",
     "conductor_usage",
+    "conductor_needs_you",
     "conductor_get_review",
     "conductor_list_worktrees",
     "conductor_list_tickets",
@@ -1021,6 +1023,19 @@ fn all_tools() -> Vec<Tool> {
             schema(&[]),
         ),
         Tool::new(
+            "conductor_needs_you",
+            "Every open request for a person to answer, across repos, oldest first: gates on \
+             runs outside the queue, queue items at a gate, failed, held for sign-off, not \
+             ready or already fixed, and agent questions. Claimed requests are included, with \
+             `request.claim` set. Each entry has the `request` (kind, subject, asker, asks, \
+             since, actions, claim) and `about` (repo, ticket, title, url, workflow, run_id, \
+             pr_number). Same JSON as `conductor needs-you --json` and `GET /api/needs-you`. \
+             Answer a request with `conductor_approve_gate` / `conductor_reject_gate`, \
+             `conductor_queue_approve`, `conductor_queue_retry` or \
+             `conductor_submit_agent_feedback`.",
+            schema(&[]),
+        ),
+        Tool::new(
             "conductor_list_repos",
             "List all registered repos and their slugs. Includes active run counts per repo \
              (running, waiting, pending) so you can triage work across repos at a glance. \
@@ -1359,6 +1374,7 @@ pub(super) fn dispatch_tool(
         "conductor_get_step_log" => runs::tool_get_step_log(conductor, args),
         "conductor_run_stats" => runs::tool_run_stats(conductor, args),
         "conductor_usage" => runs::tool_usage(conductor),
+        "conductor_needs_you" => needs_you::tool_needs_you(conductor),
         "conductor_queue_status" => queue::tool_queue_status(conductor, args),
         "conductor_queue_wait" => queue::tool_queue_wait(conductor, args, progress),
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
