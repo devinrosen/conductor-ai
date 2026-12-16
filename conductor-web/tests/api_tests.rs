@@ -962,7 +962,10 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
     assert_eq!(status, 200, "{run}");
     assert_keys(
         &run,
-        &[WORKFLOW_RUN_KEYS, &["waiting_gates", "person_request", "wait"]],
+        &[
+            WORKFLOW_RUN_KEYS,
+            &["waiting_gates", "person_request", "wait"],
+        ],
     );
     // The oldest gate is the one a person is asked about; `blocked_on` and `waiting_gates`
     // stay.
