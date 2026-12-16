@@ -437,33 +437,91 @@ fn build_summary(
 pub(crate) struct PrecedingOutput {
     pub plan_path: Option<String>,
     pub context: Option<String>,
+    /// The preceding step's name, e.g. `merge-gate` or `show-plan-decisions`.
+    pub step_name: Option<String>,
+    /// merge-gate's `asked_sign_off`: the string `"true"`/`"false"` it writes, or a JSON
+    /// boolean. Anything else is `None`.
+    pub asked_sign_off: Option<bool>,
+    /// How many entries merge-gate's `shown_criteria` lists: a JSON array inside a string, or
+    /// a real JSON array. An unparseable value is `None`.
+    pub shown_criteria: Option<usize>,
 }
 
-/// The `plan_path` (from structured output) and FLOW_OUTPUT `context` of the step just
-/// before `step` (same run). An empty value, a missing key or malformed JSON gives `None`.
+/// What the step just before `step` (same run) emitted: its name, the `plan_path`,
+/// `asked_sign_off` and `shown_criteria` keys of its structured output, and its FLOW_OUTPUT
+/// `context`. An empty value, a missing key or malformed JSON gives `None`.
 pub(crate) fn preceding_step_output(
     conn: &Connection,
     step: &crate::workflow::WorkflowRunStep,
 ) -> Result<PrecedingOutput> {
-    let row: Option<(Option<String>, Option<String>)> = conn
+    use rusqlite::types::Value;
+    type Row = (Option<String>, Option<String>, Option<String>, Value, Value);
+    let row: Option<Row> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(structured_output)
                          THEN NULLIF(json_extract(structured_output, '$.plan_path'), '')
                     END,
-                    NULLIF(context_out, '')
+                    NULLIF(context_out, ''),
+                    step_name,
+                    CASE WHEN json_valid(structured_output)
+                         THEN json_extract(structured_output, '$.asked_sign_off')
+                    END,
+                    CASE WHEN json_valid(structured_output)
+                         THEN json_extract(structured_output, '$.shown_criteria')
+                    END
              FROM workflow_run_steps
              WHERE workflow_run_id = :run AND position < :pos
              ORDER BY position DESC, datetime(started_at) DESC
              LIMIT 1",
             named_params![":run": step.workflow_run_id, ":pos": step.position],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let (plan_path, context) = row.unwrap_or_default();
+    let Some((plan_path, context, step_name, asked_sign_off, shown_criteria)) = row else {
+        return Ok(PrecedingOutput::default());
+    };
     Ok(PrecedingOutput {
         plan_path,
         context: context.map(|c| cap_context(&c)),
+        step_name,
+        asked_sign_off: parse_asked_sign_off(asked_sign_off),
+        shown_criteria: match shown_criteria {
+            Value::Text(t) => count_json_array(&t),
+            _ => None,
+        },
     })
+}
+
+/// merge-gate writes `asked_sign_off` as the string `"true"`/`"false"`; a JSON boolean comes
+/// back from `json_extract` as 1/0.
+fn parse_asked_sign_off(v: rusqlite::types::Value) -> Option<bool> {
+    use rusqlite::types::Value;
+    match v {
+        Value::Text(s) => match s.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        Value::Integer(1) => Some(true),
+        Value::Integer(0) => Some(false),
+        _ => None,
+    }
+}
+
+/// The number of entries in a JSON array given as text. `json_extract` returns a real array
+/// as its JSON text and a string as the string, so both forms land here.
+fn count_json_array(text: &str) -> Option<usize> {
+    serde_json::from_str::<Vec<serde_json::Value>>(text)
+        .ok()
+        .map(|v| v.len())
 }
 
 /// The `plan_path` the step just before `step` stored in its structured output.
@@ -509,11 +567,12 @@ pub(crate) fn waiting_gates_in_tree(
     let mut gates = Vec::with_capacity(rows.len());
     for (step, workflow_name, _target_label) in rows {
         // A broken lookup must not hide the wait result.
-        let PrecedingOutput { plan_path, context } = preceding_step_output(conn, &step)
-            .unwrap_or_else(|e| {
-                tracing::warn!("preceding step lookup failed for step {}: {e}", step.id);
-                PrecedingOutput::default()
-            });
+        let PrecedingOutput {
+            plan_path, context, ..
+        } = preceding_step_output(conn, &step).unwrap_or_else(|e| {
+            tracing::warn!("preceding step lookup failed for step {}: {e}", step.id);
+            PrecedingOutput::default()
+        });
         gates.push(WaitGateSummary {
             run_id: step.workflow_run_id.clone(),
             workflow_name,
@@ -2044,6 +2103,51 @@ mod tests {
             insert_gate_step(&conn, "g", "r", "human_review", 1, "waiting", None, false);
             let s = eval(&conn, "r").unwrap();
             assert_eq!(s.gates[0].plan_path.as_deref(), want, "output {output:?}");
+        }
+    }
+
+    #[test]
+    fn preceding_output_reads_merge_gate_keys() {
+        for (output, sign_off, criteria) in [
+            (
+                r#"{"asked_sign_off":"true","shown_criteria":"[\"a\"]"}"#,
+                Some(true),
+                Some(1),
+            ),
+            (
+                r#"{"asked_sign_off":false,"shown_criteria":["a","b"]}"#,
+                Some(false),
+                Some(2),
+            ),
+            (r#"{"asked_sign_off":"no","shown_criteria":3}"#, None, None),
+            (r#"{"plan_path":"/x/PLAN.md"}"#, None, None),
+            ("not json", None, None),
+        ] {
+            let conn = setup();
+            live_run(&conn, "r");
+            insert_step(
+                &conn,
+                "p",
+                "r",
+                "merge-gate",
+                "-1 minutes",
+                Some("-50 seconds"),
+            );
+            set_step(&conn, "p", "completed", 0, None);
+            conn.execute(
+                "UPDATE workflow_run_steps SET structured_output = :o WHERE id = 'p'",
+                named_params![":o": output],
+            )
+            .unwrap();
+            insert_gate_step(&conn, "g", "r", "human_review", 1, "waiting", None, false);
+            let gate = crate::workflow::get_step_by_id(&conn, "g")
+                .unwrap()
+                .unwrap();
+            let out = preceding_step_output(&conn, &gate).unwrap();
+            assert_eq!(out.step_name.as_deref(), Some("merge-gate"), "{output}");
+            assert_eq!(out.asked_sign_off, sign_off, "{output}");
+            assert_eq!(out.shown_criteria, criteria, "{output}");
+            assert_eq!(out.context.as_deref(), Some("ctx"), "{output}");
         }
     }
 
