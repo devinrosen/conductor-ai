@@ -20,7 +20,7 @@ use super::wait::RUN_TREE_CTE;
 use crate::db::{immediate, query_collect};
 use crate::error::Result;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
-use crate::workflow::helpers::HUMAN_GATE_TYPES_SQL;
+use crate::workflow::helpers::{person_gate_sql, takes_answer_sql};
 
 /// `error` of a run that the dead-parent reaper failed: its driver is gone, the run itself
 /// didn't fail.
@@ -292,17 +292,22 @@ fn cancel_if_gate_time_is_up(conn: &Connection, unfinished: &[String]) -> Result
     Ok(true)
 }
 
-/// Was a gate that a person decides the last thing `run_id` started?
+/// Was the last thing `run_id` started a gate that a person decides and that can still take
+/// an answer? A gate already answered doesn't hold the run, so the takeover counts it as an
+/// auto-resume. A gate an earlier takeover superseded still counts: the resume asks it again,
+/// and no person has answered it.
 fn last_step_is_human_gate(conn: &Connection, run_id: &str) -> Result<bool> {
     Ok(conn
         .query_row(
             &format!(
-                "SELECT role = 'gate' \
-                   AND COALESCE(gate_type, step_name) IN ({HUMAN_GATE_TYPES_SQL}) \
-                 FROM workflow_run_steps WHERE workflow_run_id = :id \
-                 ORDER BY datetime(started_at) DESC, position DESC, id DESC LIMIT 1"
+                "SELECT {person} AND ({open} \
+                   OR (s.status = 'skipped' AND s.step_error = :superseded)) \
+                 FROM workflow_run_steps s WHERE s.workflow_run_id = :id \
+                 ORDER BY datetime(s.started_at) DESC, s.position DESC, s.id DESC LIMIT 1",
+                open = takes_answer_sql("s"),
+                person = person_gate_sql("s"),
             ),
-            named_params! { ":id": run_id },
+            named_params! { ":id": run_id, ":superseded": super::steps::SUPERSEDED_GATE_MSG },
             |r| r.get(0),
         )
         .optional()?
@@ -536,6 +541,54 @@ mod tests {
         assert_eq!(row.status, WorkflowStepStatus::Skipped);
         // `find_resumable_child_run` continues a waiting child.
         assert_eq!(get_run_status(&conn, &child), "waiting");
+    }
+
+    /// `last_step_is_human_gate` uses the shared "can still take an answer" and person-gate
+    /// predicates (#3925).
+    #[test]
+    fn the_last_step_is_a_human_gate_only_while_it_can_take_an_answer() {
+        let check = |gate_type: Option<&str>, status: &str, update: Option<&str>| {
+            let (conn, run) = setup();
+            let id = step(&conn, &run, gate_type, status);
+            if let Some(sql) = update {
+                conn.execute(sql, [&id]).unwrap();
+            }
+            last_step_is_human_gate(&conn, &run).unwrap()
+        };
+        const APPROVE: &str =
+            "UPDATE workflow_run_steps SET gate_approved_at = '2026-12-16T10:00:00Z' WHERE id = ?1";
+        assert!(check(Some("human_review"), "waiting", None));
+        assert!(check(Some("human_approval"), "running", None));
+        // A gate an earlier takeover superseded hasn't been answered.
+        let superseded = format!(
+            "UPDATE workflow_run_steps SET step_error = '{}' WHERE id = ?1",
+            super::super::steps::SUPERSEDED_GATE_MSG
+        );
+        assert!(check(
+            Some("human_review"),
+            "skipped",
+            Some(superseded.as_str())
+        ));
+        // Answered: approved, or rejected.
+        assert!(!check(Some("human_review"), "completed", Some(APPROVE)));
+        assert!(!check(Some("human_review"), "waiting", Some(APPROVE)));
+        assert!(!check(Some("human_review"), "failed", None));
+        // Not a person gate, or not a gate.
+        assert!(!check(Some("pr_checks"), "waiting", None));
+        assert!(!check(None, "running", None));
+    }
+
+    #[test]
+    fn an_answered_human_gate_counts_as_an_auto_resume() {
+        let (conn, run) = setup();
+        let gate = step(&conn, &run, Some("human_review"), "completed");
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_approved_at = '2026-12-16T10:00:00Z' WHERE id = ?1",
+            [&gate],
+        )
+        .unwrap();
+        assert_eq!(claim(&conn, &run), Takeover::Claimed);
+        assert_eq!(iteration(&conn, &run), 1);
     }
 
     #[test]

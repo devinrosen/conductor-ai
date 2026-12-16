@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use super::helpers::execute_sql;
 use crate::error::{ConductorError, Result};
 use crate::workflow::gate_refusal::{ensure_open, refused_step};
-use crate::workflow::helpers::open_gate_sql;
+use crate::workflow::helpers::takes_answer_sql;
 use crate::workflow::{GateType, WorkflowStepStatus};
 
 pub fn insert_step(
@@ -336,7 +336,7 @@ pub fn approve_gate(
              gate_feedback = :feedback, gate_selections = :selections_json, \
              context_out = COALESCE(:context_out, context_out), \
              status = 'completed', ended_at = :now WHERE id = :id AND {open}",
-            open = open_gate_sql("workflow_run_steps"),
+            open = takes_answer_sql("workflow_run_steps"),
         ),
         named_params![
             ":now": now,
@@ -369,7 +369,7 @@ pub fn reject_gate(
             "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, \
              gate_feedback = :feedback, \
              status = 'failed', ended_at = :ended_at WHERE id = :id AND {open}",
-            open = open_gate_sql("workflow_run_steps"),
+            open = takes_answer_sql("workflow_run_steps"),
         ),
         named_params![
             ":rejected_by": rejected_by,

@@ -731,6 +731,14 @@ fn insert_open_step(conn: &rusqlite::Connection, run_id: &str, name: &str, role:
         None,
         None,
     );
+    // A gate waits for a person only when it is a person gate type.
+    if role == "gate" {
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'human_approval' WHERE id = ?1",
+            [&id],
+        )
+        .unwrap();
+    }
 }
 
 fn answer(

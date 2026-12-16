@@ -19,7 +19,7 @@ use super::{list_items, set_merge_run, set_state, QueueItem, QueueState};
 use crate::db::immediate;
 use crate::error::Result;
 use crate::usage::parse_time;
-use crate::workflow::helpers::HUMAN_GATE_TYPES_SQL;
+use crate::workflow::helpers::{person_gate_sql, takes_answer_sql};
 use crate::workflow::manager::takeover::{
     claimed_by_takeover, failed_by_dead_engine, unfinished_sql, DEAD_PARENT_MSG,
 };
@@ -142,17 +142,19 @@ fn can_yield(conn: &Connection, run_id: &str) -> Result<bool> {
         .is_some_and(|s| s.contains(&format!("\"{BASE_SYNC_STEP}\""))))
 }
 
-/// Is a gate that a person decides open in `run_id`'s tree? The other gate types are decided
-/// by a resolver inside the engine, which doesn't ask for the lane before it goes on.
+/// Is a gate that a person decides open in `run_id`'s tree: a person gate that can still take
+/// an answer, `running` or `waiting`? The other gate types are decided by a resolver inside
+/// the engine, which doesn't ask for the lane before it goes on.
 fn at_human_gate(conn: &Connection, run_id: &str) -> Result<bool> {
     let open: i64 = conn.query_row(
         &format!(
             "{RUN_TREE_CTE} SELECT COUNT(*) FROM workflow_run_steps s \
              JOIN workflow_runs r ON r.id = s.workflow_run_id \
              WHERE r.id IN (SELECT id FROM tree) AND {unfinished} \
-               AND s.role = 'gate' AND s.status = 'waiting' AND s.gate_approved_at IS NULL \
-               AND COALESCE(s.gate_type, s.step_name) IN ({HUMAN_GATE_TYPES_SQL})",
+               AND {open} AND {person}",
             unfinished = unfinished_sql(),
+            open = takes_answer_sql("s"),
+            person = person_gate_sql("s"),
         ),
         named_params! { ":root": run_id, ":dead_parent": DEAD_PARENT_MSG },
         |r| r.get(0),
@@ -211,6 +213,52 @@ mod tests {
         )
         .unwrap();
         assert!(can_yield(&conn, &run).unwrap());
+    }
+
+    /// `at_human_gate` uses the shared "can still take an answer" and person-gate predicates
+    /// (#3925): a waiting or running person gate counts, anywhere in the tree.
+    #[test]
+    fn at_human_gate_counts_open_person_gates_only() {
+        let check = |gate_type: &str, status: &str, approved: bool, in_child: bool| {
+            let conn = create_test_conn();
+            insert_test_repo(&conn, "r1", "alpha", "/tmp/lane-test");
+            insert_test_worktree(&conn, "w1", "r1", "feat-1", "/tmp/lane-test/w1");
+            let run = seed_workflow_run_on_worktree(
+                &conn,
+                "w1",
+                "verify-and-merge",
+                WorkflowRunStatus::Waiting,
+                None,
+                None,
+            );
+            let owner = if in_child {
+                seed_workflow_run_on_worktree(
+                    &conn,
+                    "w1",
+                    "child",
+                    WorkflowRunStatus::Waiting,
+                    Some(&run),
+                    None,
+                )
+            } else {
+                run.clone()
+            };
+            conn.execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 position, started_at, iteration, gate_type, gate_approved_at) \
+                 VALUES ('g1', ?1, 'gate', 'gate', ?2, 0, '2026-12-16T10:00:00Z', 0, ?3, \
+                 CASE WHEN ?4 THEN '2026-12-16T11:00:00Z' END)",
+                rusqlite::params![owner, status, gate_type, approved],
+            )
+            .unwrap();
+            at_human_gate(&conn, &run).unwrap()
+        };
+        assert!(check("human_approval", "waiting", false, false));
+        assert!(check("human_approval", "running", false, false));
+        assert!(check("human_review", "waiting", false, true));
+        assert!(!check("human_approval", "waiting", true, false));
+        assert!(!check("human_approval", "completed", false, false));
+        assert!(!check("pr_checks", "waiting", false, false));
     }
 
     /// The runner passes these inputs by name, and `ask_sign_off` only when it is declared, so a

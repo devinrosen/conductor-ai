@@ -43,7 +43,7 @@ use crate::error::{ConductorError, Result};
 use crate::workflow::{ConductorWorkflowRun, OpenGate, WorkflowRunStatus, WorkflowStepStatus};
 
 use crate::workflow::constants::{STEP_COLUMNS_WITH_PREFIX, TERMINAL_RUN_STATUSES_SQL};
-use crate::workflow::helpers::{gate_step_sql, gate_type_or_name, parse_gate_options};
+use crate::workflow::helpers::{gate_type_or_name, parse_gate_options, waits_for_person_sql};
 
 use super::failure_chain::{
     chain_or_empty, failed_call_step_chain, first_nonempty, format_failure_cause,
@@ -261,6 +261,16 @@ pub(crate) const RUN_TREE_CTE: &str = "WITH RECURSIVE tree(id) AS (
            SELECT :root
            UNION ALL
            SELECT r.id FROM workflow_runs r JOIN tree t ON r.parent_workflow_run_id = t.id
+         )";
+
+/// Recursive CTE yielding `up(id, parent, depth)` for `:id` and each of its ancestor runs
+/// (depth 0 is `:id` itself). Depth-guarded against a cyclic parent chain.
+pub(crate) const ANCESTORS_CTE: &str = "WITH RECURSIVE up(id, parent, depth) AS (
+           SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = :id
+           UNION ALL
+           SELECT r.id, r.parent_workflow_run_id, u.depth + 1
+           FROM workflow_runs r JOIN up u ON r.id = u.parent
+           WHERE u.depth < 64
          )";
 
 /// Signs of life in a run tree, from one query so every age shares one `now`.
@@ -540,32 +550,77 @@ fn cap_context(context: &str) -> String {
     crate::workflow::step_log::truncate_utf8(context, MAX_GATE_CONTEXT_BYTES)
 }
 
-/// Gates in the run tree that wait for a person: `waiting`, no approval recorded, and in
-/// a run that has not ended. Oldest first.
+/// The gate steps in `run_id`'s tree that wait for a person ([`waits_for_person_sql`]), each
+/// with its run's workflow name. Oldest first.
+pub(crate) fn person_gates_in_tree(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
+    let sql = person_gates_query(RUN_TREE_CTE, "s.workflow_run_id IN (SELECT id FROM tree)");
+    query_person_gates(conn, &sql, named_params![":root": run_id])
+}
+
+/// Every gate step that waits for a person ([`waits_for_person_sql`]), in any run outside the
+/// trees rooted at the run IDs that `skip_roots_sql` selects (a `SELECT` of one column; NULLs
+/// are ignored). Each comes with its run's workflow name. Oldest first. One statement, so the
+/// skipped runs and the gates are read together.
+pub(crate) fn person_gates_outside(
+    conn: &Connection,
+    skip_roots_sql: &str,
+) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
+    let cte = format!(
+        "WITH RECURSIVE
+           seed(id) AS ({skip_roots_sql}),
+           skipped(id) AS (
+             SELECT id FROM seed WHERE id IS NOT NULL
+             UNION
+             SELECT c.id FROM workflow_runs c JOIN skipped k ON c.parent_workflow_run_id = k.id
+           )"
+    );
+    let sql = person_gates_query(&cte, "s.workflow_run_id NOT IN (SELECT id FROM skipped)");
+    query_person_gates(conn, &sql, rusqlite::params![])
+}
+
+/// The one query for gates that wait for a person ([`waits_for_person_sql`]): `cte` is the
+/// `WITH` clause and `scope_where` the condition that picks the runs. Oldest first. Columns
+/// are those `waiting_gate_step_row_mapper` reads.
+fn person_gates_query(cte: &str, scope_where: &str) -> String {
+    format!(
+        "{cte}
+         SELECT {cols}, r.workflow_name, r.target_label
+         FROM workflow_run_steps s
+         JOIN workflow_runs r ON r.id = s.workflow_run_id
+         WHERE {scope_where}
+           AND {waits}
+         ORDER BY datetime(s.started_at), s.position",
+        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
+        waits = waits_for_person_sql("s", "r"),
+    )
+}
+
+fn query_person_gates(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<(crate::workflow::WorkflowRunStep, String)>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, waiting_gate_step_row_mapper)?
+        .map(|r| r.map(|(step, workflow_name, _target_label)| (step, workflow_name)))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Gates in the run tree that wait for a person ([`waits_for_person_sql`]): a person gate,
+/// `waiting`, no approval recorded, and in a run that has not ended. Oldest first. A
+/// `pr_checks` or `pr_approval` gate waits on a resource, not a person, so it isn't listed.
 pub(crate) fn waiting_gates_in_tree(
     conn: &Connection,
     run_id: &str,
 ) -> Result<Vec<WaitGateSummary>> {
-    let sql = format!(
-        "{RUN_TREE_CTE}
-         SELECT {cols}, r.workflow_name, r.target_label
-         FROM workflow_run_steps s
-         JOIN workflow_runs r ON r.id = s.workflow_run_id
-         WHERE s.workflow_run_id IN (SELECT id FROM tree)
-           AND {gate}
-           AND s.status = 'waiting'
-           AND s.gate_approved_at IS NULL
-           AND r.status NOT IN ({TERMINAL_RUN_STATUSES_SQL})
-         ORDER BY datetime(s.started_at), s.position",
-        cols = STEP_COLUMNS_WITH_PREFIX.as_str(),
-        gate = gate_step_sql("s"),
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(named_params![":root": run_id], waiting_gate_step_row_mapper)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = person_gates_in_tree(conn, run_id)?;
     let mut gates = Vec::with_capacity(rows.len());
-    for (step, workflow_name, _target_label) in rows {
+    for (step, workflow_name) in rows {
         // A broken lookup must not hide the wait result.
         let PrecedingOutput {
             plan_path, context, ..
@@ -1955,6 +2010,77 @@ mod tests {
 
     fn live_run(conn: &Connection, id: &str) {
         insert_run(conn, id, None, "running", Some("+20 seconds"), "-1 hours");
+    }
+
+    fn set_gate_type(conn: &Connection, step_id: &str, gate_type: &str) {
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = ?2 WHERE id = ?1",
+            [step_id, gate_type],
+        )
+        .unwrap();
+    }
+
+    fn gate_ids(gates: &[OpenGate]) -> Vec<&str> {
+        gates.iter().map(|g| g.step_id.as_str()).collect()
+    }
+
+    /// `waiting_gates_in_tree` lists only gates that wait for a person (#3925).
+    #[test]
+    fn waiting_gates_in_tree_lists_person_gates_only() {
+        let conn = setup();
+        live_run(&conn, "r");
+        insert_run(
+            &conn,
+            "c",
+            Some("r"),
+            "waiting",
+            Some("+20 seconds"),
+            "-1 hours",
+        );
+        insert_gate_step(&conn, "person", "c", "plan", 1, "waiting", None, false);
+        insert_gate_step(&conn, "opening", "r", "review", 2, "running", None, false);
+        insert_gate_step(&conn, "ci", "r", "ci", 3, "waiting", None, false);
+        set_gate_type(&conn, "ci", "pr_checks");
+        insert_gate_step(&conn, "pr", "r", "pr", 4, "waiting", None, false);
+        set_gate_type(&conn, "pr", "pr_approval");
+        insert_gate_step(&conn, "answered", "r", "old", 5, "waiting", None, true);
+        let ids: Vec<String> = waiting_gates_in_tree(&conn, "r")
+            .unwrap()
+            .into_iter()
+            .map(|g| g.step_id)
+            .collect();
+        assert_eq!(ids, ["person"]);
+    }
+
+    /// With no gate waiting for a person, `open_gates` falls back to the run's newest gate
+    /// that can still take an answer, of any type; `gates_to_report` gives none once the run
+    /// has ended (#3925).
+    #[test]
+    fn open_gates_falls_back_to_a_gate_that_takes_an_answer() {
+        let conn = setup();
+        live_run(&conn, "r");
+        insert_gate_step(&conn, "opening", "r", "review", 1, "running", None, false);
+        assert_eq!(gate_ids(&open_gates(&conn, "r").unwrap()), ["opening"]);
+
+        insert_gate_step(&conn, "ci", "r", "ci", 2, "waiting", None, false);
+        set_gate_type(&conn, "ci", "pr_checks");
+        assert_eq!(gate_ids(&open_gates(&conn, "r").unwrap()), ["ci"]);
+        let run = super::super::queries::get_workflow_run(&conn, "r")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate_ids(&gates_to_report(&conn, &run).unwrap()), ["ci"]);
+
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'failed' WHERE id = 'r'",
+            [],
+        )
+        .unwrap();
+        let run = super::super::queries::get_workflow_run(&conn, "r")
+            .unwrap()
+            .unwrap();
+        assert!(gates_to_report(&conn, &run).unwrap().is_empty());
+        // An ended run's gate can still take an answer.
+        assert_eq!(gate_ids(&open_gates(&conn, "r").unwrap()), ["ci"]);
     }
 
     #[test]
