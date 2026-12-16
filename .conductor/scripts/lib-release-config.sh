@@ -21,7 +21,9 @@
 #
 # release_test_lines PRIOR_CONTEXTS
 #   Prints one Markdown list line per `release-test-*` step (the last entry of each name), its
-#   context as the result: "- release-test-suite: 512 tests passed". Without such a step it
+#   context as the result: "- release-test-suite: 512 tests passed", flattened to one line and cut
+#   at 1500 characters with "…" (long enough for a smokes line with run IDs and skip reasons,
+#   #3966). Without such a step it
 #   prints one line saying no tests ran, and whether the repo has a hook-release-test at all.
 #
 # release_gate_notes PRIOR_CONTEXTS / release_manual_steps PRIOR_CONTEXTS
@@ -149,7 +151,7 @@ release_test_lines() {
         reduce ($tests[] | .step) as $s ([]; if index($s) then . else . + [$s] end)
         | .[] as $n
         | ([ $tests[] | select(.step == $n) ] | last | (.context // "") | tostring
-           | gsub("[\\r\\n\\t]+"; " ") | if length > 300 then .[:300] + "…" else . end) as $c
+           | gsub("[\\r\\n\\t]+"; " ") | if length > 1500 then .[:1500] + "…" else . end) as $c
         | "- `\($n)`: \(if $c == "" then "passed (no result line)" else $c end)"
       elif any($all[]; objects | .step == "hook-release-test") then
         "- The `hook-release-test` hook ran but reported no `release-test-*` step."

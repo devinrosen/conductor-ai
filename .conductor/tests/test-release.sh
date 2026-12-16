@@ -511,6 +511,21 @@ gate PRIOR_CONTEXTS='[]'
 p=$(flow_output | jq -r '.release_gate_prompt')
 case "$p" in *"Not checked in this run: the release PR was already open"*) ;; *) fail "reused PR not said: $p" ;; esac
 
+case_begin "release-gate-prompt: a long smokes line keeps its trailing skip reason; over 1500 characters ends in …"
+long="Smokes with the branch build:"
+for i in 1 2 3 4 5 6 7 8 9 10; do long="$long \`workflow-$i\` pass 01KR00ESZ5ZXM4GY2SABMQ4WK$i,"; done
+long="$long \`resolve-base-conflict\` skip (no value for required input head_sha, pr_number, base_branch, conflict_files)."
+gate PRIOR_CONTEXTS="$(jq -cn --arg c "$long" '[{"step":"release-test-smokes","context":$c}]')"
+assert_exit 0
+p=$(flow_output | jq -r '.release_gate_prompt')
+case "$p" in *"conflict_files)."*) ;; *) fail "the skip reason was cut: $p" ;; esac
+case "$p" in *"…"*) fail "a line under the cap was cut: $p" ;; esac
+huge=$(printf 'x%.0s' $(seq 1 1600))
+gate PRIOR_CONTEXTS="$(jq -cn --arg c "$huge" '[{"step":"release-test-smokes","context":$c}]')"
+p=$(flow_output | jq -r '.release_gate_prompt')
+case "$p" in *"$(printf 'x%.0s' $(seq 1 1500))…"*) ;; *) fail "over-cap text not cut at 1500 with …: $p" ;; esac
+case "$p" in *"$(printf 'x%.0s' $(seq 1 1501))"*) fail "over-cap text kept past 1500" ;; esac
+
 case_begin "release-gate-prompt: a missing head fails"
 gate HEAD_SHA= PRIOR_CONTEXTS='[]'
 assert_exit 1

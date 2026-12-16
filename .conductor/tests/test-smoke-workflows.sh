@@ -336,6 +336,34 @@ assert_eq "workflow validate child --dry-run --json --path . --input repo=x --in
 workflow validate parent --dry-run --json --path .
 workflow validate grand --dry-run --json --path ." "$(cat "$STUB_DIR/calls")" "conductor calls with inputs"
 
+case_begin "SMOKE_INPUTS reaches every smoke as --input, after the [smoke_inputs] rows"
+new_repo
+stub_reset
+commit_file "$repo" .conductor/verify.toml '[smoke_inputs]
+child = ["repo=x"]' config
+STDOUT=$(printf '%s\n' .conductor/workflows/child.wf | SMOKE_INPUTS="ticket_id=01TICKET
+mode=fast" SMOKE_CONDUCTOR="$STUB_DIR/conductor" bash "$SCRIPTS/smoke-workflows.sh" 2>/dev/null)
+EXIT=$?
+assert_exit 0
+assert_eq "workflow validate child --dry-run --json --path . --input repo=x --input ticket_id=01TICKET --input mode=fast
+workflow validate parent --dry-run --json --path . --input ticket_id=01TICKET --input mode=fast
+workflow validate grand --dry-run --json --path . --input ticket_id=01TICKET --input mode=fast" "$(cat "$STUB_DIR/calls")" "conductor calls"
+
+case_begin "SMOKE_INPUTS: a key [smoke_inputs] sets for the workflow keeps the config value; blank lines are ignored"
+new_repo
+stub_reset
+commit_file "$repo" .conductor/verify.toml '[smoke_inputs]
+child = ["ticket_id=01CONFIG"]' config
+STDOUT=$(printf '%s\n' .conductor/workflows/child.wf | SMOKE_INPUTS="
+ticket_id=01ENV
+
+" SMOKE_CONDUCTOR="$STUB_DIR/conductor" bash "$SCRIPTS/smoke-workflows.sh" 2>/dev/null)
+EXIT=$?
+assert_exit 0
+assert_eq "workflow validate child --dry-run --json --path . --input ticket_id=01CONFIG
+workflow validate parent --dry-run --json --path . --input ticket_id=01ENV
+workflow validate grand --dry-run --json --path . --input ticket_id=01ENV" "$(cat "$STUB_DIR/calls")" "conductor calls"
+
 case_begin "an orphan template is a named skip and makes no call"
 new_repo
 stub_reset
