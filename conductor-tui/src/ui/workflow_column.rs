@@ -34,7 +34,9 @@ pub fn render_workflow_column(frame: &mut Frame, area: Rect, state: &AppState) {
     // Build constraints: [optional gates, flex runs, hugging defs]
     // The Needs you pane: its rows and the resource summary line, when there is either.
     let needs_you = &state.needs_you;
-    let has_gates = !needs_you.rows.is_empty() || needs_you.resource_summary.is_some();
+    let has_gates = !needs_you.rows.is_empty()
+        || needs_you.resource_summary.is_some()
+        || needs_you.error.is_some();
     let gate_height = if has_gates {
         let lines = needs_you.rows.len() + usize::from(needs_you.resource_summary.is_some());
         (lines as u16 + 2).max(3).min(area.height / 4)

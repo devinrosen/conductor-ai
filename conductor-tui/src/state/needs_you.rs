@@ -6,10 +6,22 @@
 use chrono::{DateTime, Local, Utc};
 use rusqlite::Connection;
 
-use conductor_core::agent::{AgentManager, FeedbackRequest};
+use conductor_core::agent::FeedbackRequest;
 use conductor_core::config::Config;
-use conductor_core::needs_you::{needs_you_and_resources, NeedsYou, NeedsYouEntry};
-use conductor_core::waits::{parse_since, PersonRequestKind, ResourceWait, Subject};
+use conductor_core::needs_you::{
+    answer_target, needs_you_and_resources, AnswerTarget, NeedsYou, NeedsYouEntry,
+};
+use conductor_core::waits::{parse_since, ResourceWait};
+
+impl NeedsYouView {
+    /// A view of a failed load: no rows, the reason in `error`.
+    pub fn failed(error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+}
 
 /// What the Needs you pane shows: one row per open person request, oldest first, and the
 /// resource waits as one line.
@@ -19,6 +31,8 @@ pub struct NeedsYouView {
     /// `3 waiting: 1 merge, 1 slot, usage until 4:00 pm`; `None` when nothing waits on a
     /// resource.
     pub resource_summary: Option<String>,
+    /// Why the last load failed. The main thread then keeps the previous rows.
+    pub error: Option<String>,
 }
 
 /// One person request.
@@ -55,6 +69,8 @@ pub enum NeedsYouTarget {
     Queue { command: Option<String> },
     /// The gate or question was answered between the list and the lookup.
     Gone,
+    /// The lookup failed; Enter shows why.
+    Failed(String),
 }
 
 impl NeedsYouTarget {
@@ -65,21 +81,23 @@ impl NeedsYouTarget {
             Self::Question(_) => "Enter/f:answer",
             Self::Queue { .. } => "Enter:show command",
             Self::Gone => "Enter:refresh",
+            Self::Failed(_) => "Enter:show error",
         }
     }
 }
 
 /// The Needs you list. Reads the database: call it only on a background thread. A failure
-/// is logged and gives an empty view.
+/// is returned in `error`, not as an empty list.
 pub fn load_needs_you(conn: &Connection, config: &Config) -> NeedsYouView {
     match needs_you_and_resources(conn, config) {
         Ok((needs, resources)) => NeedsYouView {
             rows: build_rows(&needs, |entry| target(conn, entry)),
             resource_summary: resource_summary(&resources, Utc::now()),
+            error: None,
         },
         Err(e) => {
             tracing::warn!("needs-you: loading the list failed: {e}");
-            NeedsYouView::default()
+            NeedsYouView::failed(format!("Needs you: loading failed: {e}"))
         }
     }
 }
@@ -94,7 +112,7 @@ pub fn build_rows(
         .iter()
         .map(|entry| NeedsYouRow {
             label: entry.request.kind.label(),
-            subject: subject(entry),
+            subject: entry.subject_label(),
             asks: entry.request.asks.clone(),
             claim_note: entry
                 .request
@@ -108,70 +126,25 @@ pub fn build_rows(
         .collect()
 }
 
-/// `<repo>#<ticket>`, else the run id, else the subject's id (as `conductor needs-you`).
-fn subject(entry: &NeedsYouEntry) -> String {
-    let about = &entry.about;
-    if let (Some(repo), Some(ticket)) = (&about.repo, &about.ticket) {
-        return format!("{repo}#{ticket}");
-    }
-    if let Some(run_id) = &about.run_id {
-        return run_id.clone();
-    }
-    match &entry.request.subject {
-        Subject::QueueItem { id } | Subject::Run { id } | Subject::AgentRun { id } => id.clone(),
-    }
-}
-
-/// What answers `entry`'s request: the agent run's pending question, the open gate of the run
-/// that asks (else the subject run), or a queue item's recommended command.
+/// What answers `entry`'s request, from core. A failed lookup becomes
+/// [`NeedsYouTarget::Failed`], not `Gone`, so it isn't read as an answered request.
 fn target(conn: &Connection, entry: &NeedsYouEntry) -> NeedsYouTarget {
-    let request = &entry.request;
-    if request.kind == PersonRequestKind::Question {
-        let agent_run = match (&request.asker, &request.subject) {
-            (Some(Subject::AgentRun { id }), _) | (_, Subject::AgentRun { id }) => id,
-            _ => return NeedsYouTarget::Gone,
-        };
-        return match AgentManager::new(conn).pending_feedback_for_run(agent_run) {
-            Ok(Some(fb)) => NeedsYouTarget::Question(Box::new(fb)),
-            Ok(None) => NeedsYouTarget::Gone,
-            Err(e) => {
-                tracing::warn!("needs-you: looking up the question of {agent_run} failed: {e}");
-                NeedsYouTarget::Gone
-            }
-        };
-    }
-    let gate_run = match (&request.asker, &request.subject) {
-        (Some(Subject::Run { id }), _) | (None, Subject::Run { id }) => Some(id),
-        _ => None,
-    };
-    if let Some(run_id) = gate_run {
-        return match conductor_core::workflow::find_waiting_gate(conn, run_id) {
-            Ok(Some(step)) => NeedsYouTarget::Gate {
-                run_id: run_id.clone(),
-                options: step
-                    .gate_options
-                    .as_deref()
-                    .map(conductor_core::workflow::helpers::parse_gate_options)
-                    .unwrap_or_default(),
-                step_id: step.id,
-                gate_prompt: step.gate_prompt.unwrap_or_default(),
-            },
-            Ok(None) => NeedsYouTarget::Gone,
-            Err(e) => {
-                tracing::warn!("needs-you: looking up the gate of run {run_id} failed: {e}");
-                NeedsYouTarget::Gone
-            }
-        };
-    }
-    match &request.subject {
-        Subject::QueueItem { id } => NeedsYouTarget::Queue {
-            command: conductor_core::queue::recommended_command(conn, id, &request.kind)
-                .unwrap_or_else(|e| {
-                    tracing::warn!("needs-you: the command for queue item {id} failed: {e}");
-                    None
-                }),
+    match answer_target(conn, &entry.request) {
+        Ok(AnswerTarget::Gate {
+            run_id,
+            step_id,
+            gate_prompt,
+            options,
+        }) => NeedsYouTarget::Gate {
+            run_id,
+            step_id,
+            gate_prompt,
+            options,
         },
-        _ => NeedsYouTarget::Gone,
+        Ok(AnswerTarget::Question(fb)) => NeedsYouTarget::Question(fb),
+        Ok(AnswerTarget::Queue { command }) => NeedsYouTarget::Queue { command },
+        Ok(AnswerTarget::Gone) => NeedsYouTarget::Gone,
+        Err(e) => NeedsYouTarget::Failed(format!("Looking up the answer failed: {e}")),
     }
 }
 
@@ -238,7 +211,7 @@ fn local_time(at: &str, now: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use conductor_core::needs_you::RequestAbout;
-    use conductor_core::waits::{Claim, Claimant, PersonRequest};
+    use conductor_core::waits::{Claim, Claimant, PersonRequest, PersonRequestKind, Subject};
 
     fn now() -> DateTime<Utc> {
         Local::now().with_timezone(&Utc)

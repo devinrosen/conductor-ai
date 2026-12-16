@@ -1379,7 +1379,9 @@ pub fn spawn_needs_you_load(
             Ok(conn) => crate::state::load_needs_you(&conn, &config),
             Err(e) => {
                 tracing::warn!("needs-you: opening the database failed: {e}");
-                return;
+                crate::state::NeedsYouView::failed(format!(
+                    "Needs you: opening the database failed: {e}"
+                ))
             }
         };
         let _ = tx.send(Action::NeedsYouLoaded(Box::new(view)));

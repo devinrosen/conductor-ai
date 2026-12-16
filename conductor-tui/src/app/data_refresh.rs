@@ -59,7 +59,12 @@ impl App {
     }
 
     /// Keep the Needs you list the background thread loaded, and keep its selection in range.
+    /// A failed load keeps the rows already shown and records the error.
     pub(super) fn apply_needs_you(&mut self, view: crate::state::NeedsYouView) {
+        if view.error.is_some() {
+            self.state.needs_you.error = view.error;
+            return;
+        }
         self.state.needs_you = view;
         let len = self.state.needs_you.rows.len();
         if self.state.needs_you_index >= len {
@@ -71,8 +76,11 @@ impl App {
     /// app's database, so an answered request goes without waiting for the next poll.
     pub(super) fn reload_needs_you(&self) {
         let Some(ref tx) = self.bg_tx else { return };
-        let db_path = conductor_core::db::connection_db_path(&self.conn)
-            .unwrap_or_else(conductor_core::config::db_path);
+        // No path (an in-memory connection): skip, never fall back to the default home.
+        let Some(db_path) = conductor_core::db::connection_db_path(&self.conn) else {
+            tracing::debug!("needs-you: the connection has no database path; not reloading");
+            return;
+        };
         crate::background::spawn_needs_you_load(tx.clone(), db_path, self.config.clone());
     }
 

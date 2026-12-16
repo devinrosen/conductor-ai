@@ -3,8 +3,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use conductor_core::config::Config;
-use conductor_core::needs_you::{needs_you, NeedsYou, NeedsYouEntry};
-use conductor_core::waits::{parse_since, Claim, Subject};
+use conductor_core::needs_you::{needs_you, NeedsYou};
+use conductor_core::waits::{parse_since, Claim};
 use rusqlite::Connection;
 
 /// Print what needs a person. `--json` prints the body of `GET /api/needs-you`.
@@ -32,7 +32,7 @@ fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String {
             [
                 waited(&request.since, now),
                 request.kind.label().to_string(),
-                subject(entry),
+                entry.subject_label(),
                 request.asks.clone(),
                 request
                     .claim
@@ -77,20 +77,6 @@ fn waited(since: &str, now: DateTime<Utc>) -> String {
     }
 }
 
-/// `<repo>#<ticket>`, else the run that asks, else the subject's own id.
-fn subject(entry: &NeedsYouEntry) -> String {
-    let about = &entry.about;
-    if let (Some(repo), Some(ticket)) = (&about.repo, &about.ticket) {
-        return format!("{repo}#{ticket}");
-    }
-    if let Some(run_id) = &about.run_id {
-        return run_id.clone();
-    }
-    match &entry.request.subject {
-        Subject::QueueItem { id } | Subject::Run { id } | Subject::AgentRun { id } => id.clone(),
-    }
-}
-
 /// `(being fixed: <note>, until <time>)`, leaving out the note or the end time it doesn't
 /// have. The time is local, with the date when it isn't today.
 fn claim(claim: &Claim, now: DateTime<Utc>) -> String {
@@ -123,7 +109,9 @@ fn until_time(until: &str, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::needs_you::NeedsYouEntry;
     use conductor_core::needs_you::RequestAbout;
+    use conductor_core::waits::Subject;
     use conductor_core::waits::{Claimant, PersonRequest, PersonRequestKind};
 
     fn now() -> DateTime<Utc> {
@@ -229,7 +217,7 @@ mod tests {
             },
             None,
         );
-        assert_eq!(subject(&run), "run-9");
+        assert_eq!(run.subject_label(), "run-9");
         let agent = entry(
             PersonRequestKind::Question,
             "2026-12-16T11:00:00Z",
@@ -237,7 +225,7 @@ mod tests {
             RequestAbout::default(),
             None,
         );
-        assert_eq!(subject(&agent), "a1");
+        assert_eq!(agent.subject_label(), "a1");
         let out = render_needs_you(
             &NeedsYou {
                 requests: vec![run, agent],

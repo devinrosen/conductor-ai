@@ -384,6 +384,9 @@ impl App {
                 self.state.status_message =
                     Some(command.unwrap_or_else(|| "See conductor queue status".to_string()));
             }
+            crate::state::NeedsYouTarget::Failed(why) => {
+                self.state.status_message = Some(why);
+            }
             crate::state::NeedsYouTarget::Gone => {
                 self.state.status_message = Some("Already answered — refreshing".to_string());
                 self.reload_needs_you();
@@ -1589,6 +1592,29 @@ mod tests {
         app.state.workflow_run_index = 1;
         app.move_up();
         assert_eq!(app.state.workflow_run_index, 0);
+    }
+
+    #[test]
+    fn enter_on_a_failed_lookup_shows_the_error() {
+        let mut app = app_on_needs_you(vec![needs_you_row(crate::state::NeedsYouTarget::Failed(
+            "Looking up the answer failed: locked".into(),
+        ))]);
+        app.select_needs_you_row();
+        assert_eq!(
+            app.state.status_message.as_deref(),
+            Some("Looking up the answer failed: locked")
+        );
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_previous_rows_and_records_the_error() {
+        let mut app = app_on_needs_you(vec![needs_you_row(gate_target("run1", "s1"))]);
+        app.apply_needs_you(crate::state::NeedsYouView::failed("db locked".into()));
+        assert_eq!(app.state.needs_you.rows.len(), 1);
+        assert_eq!(app.state.needs_you.error.as_deref(), Some("db locked"));
+        app.apply_needs_you(crate::state::NeedsYouView::default());
+        assert!(app.state.needs_you.rows.is_empty());
+        assert_eq!(app.state.needs_you.error, None);
     }
 
     #[test]

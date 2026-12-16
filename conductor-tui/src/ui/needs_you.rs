@@ -12,7 +12,7 @@ use crate::ui::common::{format_elapsed, truncate};
 /// the resource waits as one dim last line. Renders nothing when there is neither.
 pub fn render_needs_you(frame: &mut Frame, area: Rect, state: &AppState, focused: bool) {
     let view = &state.needs_you;
-    if view.rows.is_empty() && view.resource_summary.is_none() {
+    if view.rows.is_empty() && view.resource_summary.is_none() && view.error.is_none() {
         return;
     }
 
@@ -85,10 +85,13 @@ pub fn render_needs_you(frame: &mut Frame, area: Rect, state: &AppState, focused
         .map(|last| state.needs_you_index.min(last));
 
     // Context-sensitive action hint for the selected row.
-    let title: String = match selected.filter(|_| focused) {
+    let mut title: String = match selected.filter(|_| focused) {
         Some(i) => format!(" Needs you  {} ", view.rows[i].target.hint()),
         None => " Needs you ".to_string(),
     };
+    if let Some(error) = &view.error {
+        title = format!("{}(refresh failed: {}) ", title, truncate(error, 60));
+    }
 
     let list = List::new(items)
         .block(
