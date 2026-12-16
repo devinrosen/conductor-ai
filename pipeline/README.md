@@ -1271,7 +1271,9 @@ with `--base` (default `$FEATURE_BASE_BRANCH`, else `main`) plus the untracked f
 Path rules are plain prefix and suffix tests, so a templates directory with regex
 metacharacters in its name matches only literally. `--smokes-only` prints just `smokes` and
 `smoke_skips` (smoke-workflows.sh uses it when it gets paths on stdin instead of verify's
-`SMOKE_PLAN`). A config or crate error exits 1 with the message; a failed diff exits 0 with
+`SMOKE_PLAN`). It also passes each `k=v` line of the env var `SMOKE_INPUTS` as `--input` to
+every smoke, after the `[smoke_inputs]` rows; a key those rows set for the workflow keeps their
+value. A config or crate error exits 1 with the message; a failed diff exits 0 with
 `unknown_diff`. With a conductor older than the subcommand, verify warns and checks everything.
 `VERIFY_CRATES` still replaces the crate list (the plan then reads no diff).
 

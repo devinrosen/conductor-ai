@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # conductor-ai's fillings of the `release` workflow's hooks (#3842): release-check-migration.sh (no
 # migration in a patch release, and the gate note), release-bump.sh (bump.sh once, skipped when the
-# version commit is there, its refusals as a stop, and a dry run that leaves nothing) and
+# version commit is there, its refusals as a stop, and a dry run that leaves nothing),
+# release-test-smokes.sh (the ticket the smokes use, and each skip's reason, #3966) and
 # release-after-merge.sh (the finish.sh step). Not in the pipeline base, like the scripts.
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
@@ -128,6 +129,91 @@ assert_stderr_contains "release: could not restore the version files"
 case_begin "release-bump: a version that isn't X.Y.Z fails"
 run_script release-bump.sh VERSION=0.32 DRY_RUN=false BUMP_LOG="$BUMP_LOG"
 assert_exit 1
+
+# ---------------------------------------------------------------- release-test-smokes.sh
+
+REPO_A=01KR00ESZ5ZXM4GY2SABMQ4WKV
+REPO_B=01KR00ESZ5ZXM4GY2SABMQ4WKW
+T7=01MA0000000000000000000007
+T20=01MA0000000000000000000020
+T3=01MA0000000000000000000003
+TB1=01MA00000000000000000000B1
+# A stub smoke-workflows.sh: records SMOKE_INPUTS, and answers like the real one would. ticket-to-pr
+# and quick-fix-pr pass with a ticket_id input and skip without; resolve-base-conflict always skips.
+SMOKE_STUB=$(scratch_dir)
+cat > "$SMOKE_STUB/smoke.sh" <<'EOF2'
+#!/usr/bin/env bash
+cat > /dev/null
+printf '%s' "${SMOKE_INPUTS-unset}" > "${SMOKE_STUB_LOG:?}"
+case "${SMOKE_INPUTS:-}" in
+  *ticket_id=*) t='{"workflow":"ticket-to-pr","reason":"changed","status":"pass","run_id":"01RUNTTP","detail":"stopped at agent step plan"},{"workflow":"quick-fix-pr","reason":"changed","status":"pass","run_id":"01RUNQFP","detail":"x"}' ;;
+  *) t='{"workflow":"ticket-to-pr","reason":"changed","status":"skip","run_id":"","detail":"no value for required input ticket_id"},{"workflow":"quick-fix-pr","reason":"changed","status":"skip","run_id":"","detail":"no value for required input ticket_id"}' ;;
+esac
+echo "{\"smokes\":[$t,{\"workflow\":\"review-pr\",\"reason\":\"changed\",\"status\":\"pass\",\"run_id\":\"01RUNREV\",\"detail\":\"x\"},{\"workflow\":\"resolve-base-conflict\",\"reason\":\"calls x\",\"status\":\"skip\",\"run_id\":\"\",\"detail\":\"no value for required input head_sha, pr_number, base_branch, conflict_files\"}]}"
+EOF2
+# new_db — a scratch database with repos and tickets tables; prints its path.
+new_db() {
+  local db
+  db="$(scratch_dir)/conductor.db"
+  sqlite3 "$db" "CREATE TABLE repos (id TEXT, slug TEXT); CREATE TABLE tickets (id TEXT, repo_id TEXT, source_id TEXT, state TEXT);
+    INSERT INTO repos VALUES ('$REPO_A', 'conductor-ai'), ('$REPO_B', 'other');" || die "sqlite3 failed"
+  echo "$db"
+}
+smokes() { # [ENV=VAL...]
+  SMOKE_LOG="$SMOKE_STUB/inputs"
+  rm -f "$SMOKE_LOG"
+  run_script release-test-smokes.sh DRY_RUN=false RELEASE_SMOKE_SCRIPT="$SMOKE_STUB/smoke.sh" SMOKE_STUB_LOG="$SMOKE_LOG" \
+    REPO_NAME=conductor-ai "$@"
+}
+
+case_begin "release-test-smokes: no linked ticket smokes with the oldest open synced issue"
+DB=$(new_db)
+sqlite3 "$DB" "INSERT INTO tickets VALUES ('$T20', '$REPO_A', '20', 'open'), ('$T7', '$REPO_A', '7', 'open'),
+  ('$T3', '$REPO_A', '3', 'closed'), ('$TB1', '$REPO_B', '1', 'open');"
+smokes CONDUCTOR_DB_PATH="$DB" TICKET_ID= REPO_ID="$REPO_A"
+assert_exit 0
+assert_eq "ticket_id=$T7" "$(cat "$SMOKE_LOG")" "SMOKE_INPUTS"
+assert_context_contains '`ticket-to-pr` pass 01RUNTTP'
+assert_context_contains '`quick-fix-pr` pass 01RUNQFP'
+assert_context_contains "Ticket smokes used #7, the oldest open synced issue."
+assert_context_contains '`resolve-base-conflict` skip (no value for required input head_sha, pr_number, base_branch, conflict_files)'
+
+case_begin "release-test-smokes: an unrendered REPO_ID falls back to the repo's slug"
+smokes CONDUCTOR_DB_PATH="$DB" TICKET_ID='{{ticket_id}}' REPO_ID='{{repo_id}}'
+assert_exit 0
+assert_eq "ticket_id=$T7" "$(cat "$SMOKE_LOG")" "SMOKE_INPUTS"
+
+case_begin "release-test-smokes: no open synced issue passes nothing and the skip says so"
+DB=$(new_db)
+sqlite3 "$DB" "INSERT INTO tickets VALUES ('$T3', '$REPO_A', '3', 'closed'), ('$TB1', '$REPO_B', '1', 'open');"
+smokes CONDUCTOR_DB_PATH="$DB" TICKET_ID= REPO_ID="$REPO_A"
+assert_exit 0
+assert_eq "unset" "$(cat "$SMOKE_LOG")" "SMOKE_INPUTS"
+assert_context_contains '`ticket-to-pr` skip (no value for required input ticket_id: conductor-ai has no open synced issue to smoke with)'
+assert_context_contains '`quick-fix-pr` skip (no value for required input ticket_id: conductor-ai has no open synced issue to smoke with)'
+assert_context_contains '`resolve-base-conflict` skip (no value for required input head_sha, pr_number, base_branch, conflict_files)'
+ctx=$(flow_output | jq -r '.context')
+case "$ctx" in *"Ticket smokes used"*) fail "a ticket was named: $ctx" ;; esac
+
+case_begin "release-test-smokes: a database that can't be read says so in the skip"
+smokes CONDUCTOR_DB_PATH="$(scratch_dir)/missing.db" TICKET_ID= REPO_ID="$REPO_A"
+assert_exit 0
+assert_eq "unset" "$(cat "$SMOKE_LOG")" "SMOKE_INPUTS"
+assert_context_contains '`ticket-to-pr` skip (no value for required input ticket_id: no conductor database at'
+
+case_begin "release-test-smokes: a linked ticket passes nothing and doesn't read the database"
+smokes CONDUCTOR_DB_PATH="$(scratch_dir)/missing.db" TICKET_ID="$T20" REPO_ID="$REPO_A"
+assert_exit 0
+assert_eq "unset" "$(cat "$SMOKE_LOG")" "SMOKE_INPUTS"
+ctx=$(flow_output | jq -r '.context')
+case "$ctx" in *"no conductor database"*|*"Ticket smokes used"*) fail "the database was read: $ctx" ;; esac
+assert_context_contains '`ticket-to-pr` skip (no value for required input ticket_id)'
+
+case_begin "release-test-smokes: a dry run runs nothing"
+smokes DRY_RUN=true CONDUCTOR_DB_PATH="$DB" TICKET_ID= REPO_ID="$REPO_A"
+assert_exit 0
+assert_context_contains "[dry run] the smokes did not run."
+[ ! -e "$SMOKE_LOG" ] || fail "the smokes ran in a dry run"
 
 # ---------------------------------------------------------------- release-after-merge.sh
 
