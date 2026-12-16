@@ -330,9 +330,18 @@ mod tests {
             assert!(!waits_for_person(&waiting, &ended), "{ended:?}");
         }
         let running = R::Running;
-        assert!(!waits_for_person(&gate("human_review", S::Running, false), &running));
-        assert!(!waits_for_person(&gate("human_review", S::Waiting, true), &running));
-        assert!(!waits_for_person(&gate("pr_checks", S::Waiting, false), &running));
+        assert!(!waits_for_person(
+            &gate("human_review", S::Running, false),
+            &running
+        ));
+        assert!(!waits_for_person(
+            &gate("human_review", S::Waiting, true),
+            &running
+        ));
+        assert!(!waits_for_person(
+            &gate("pr_checks", S::Waiting, false),
+            &running
+        ));
     }
 
     #[test]
@@ -360,7 +369,13 @@ mod tests {
         ];
         // (name, role, gate_type, status, approved)
         let steps = [
-            ("human_review", "gate", Some("human_review"), "waiting", false),
+            (
+                "human_review",
+                "gate",
+                Some("human_review"),
+                "waiting",
+                false,
+            ),
             ("plan", "gate", Some("human_approval"), "running", false),
             ("answered", "gate", Some("human_review"), "waiting", true),
             ("human_approval", "gate", None, "waiting", false),

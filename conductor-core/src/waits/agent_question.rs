@@ -43,9 +43,8 @@ pub(super) fn pending_questions(
          WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'"
     );
     type Row = (String, String, Option<String>);
-    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-    };
+    let map =
+        |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) };
     let rows: Vec<Row> = match tree_root {
         None => {
             let sql = format!("{base} ORDER BY datetime(f.created_at), f.id");
@@ -192,8 +191,11 @@ mod tests {
         .unwrap();
         // Still pending, but the agent run moved on.
         ask(&conn, "a3");
-        conn.execute("UPDATE agent_runs SET status = 'failed' WHERE id = 'a3'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE agent_runs SET status = 'failed' WHERE id = 'a3'",
+            [],
+        )
+        .unwrap();
         assert!(requests(&conn).is_empty());
     }
 }

@@ -2019,7 +2019,14 @@ mod tests {
     fn waiting_gates_in_tree_lists_person_gates_only() {
         let conn = setup();
         live_run(&conn, "r");
-        insert_run(&conn, "c", Some("r"), "waiting", Some("+20 seconds"), "-1 hours");
+        insert_run(
+            &conn,
+            "c",
+            Some("r"),
+            "waiting",
+            Some("+20 seconds"),
+            "-1 hours",
+        );
         insert_gate_step(&conn, "person", "c", "plan", 1, "waiting", None, false);
         insert_gate_step(&conn, "opening", "r", "review", 2, "running", None, false);
         insert_gate_step(&conn, "ci", "r", "ci", 3, "waiting", None, false);
@@ -2053,8 +2060,11 @@ mod tests {
             .unwrap();
         assert_eq!(gate_ids(&gates_to_report(&conn, &run).unwrap()), ["ci"]);
 
-        conn.execute("UPDATE workflow_runs SET status = 'failed' WHERE id = 'r'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE workflow_runs SET status = 'failed' WHERE id = 'r'",
+            [],
+        )
+        .unwrap();
         let run = super::super::queries::get_workflow_run(&conn, "r")
             .unwrap()
             .unwrap();

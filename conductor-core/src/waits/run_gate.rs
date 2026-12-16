@@ -290,7 +290,13 @@ mod tests {
         // A gated ticket run, with a gate in a child run too.
         run(&conn, "queued", "ticket-to-pr", "waiting", None);
         gate(&conn, "q-plan", "queued", "human_review", "waiting");
-        run(&conn, "queued-child", "iterate-pr", "waiting", Some("queued"));
+        run(
+            &conn,
+            "queued-child",
+            "iterate-pr",
+            "waiting",
+            Some("queued"),
+        );
         gate(&conn, "q-stop", "queued-child", "human_approval", "waiting");
         queue_item(&conn, "item1", "gated", Some("queued"), None);
         // A merging item's merge run.
@@ -303,7 +309,13 @@ mod tests {
         for (i, state) in ["merged", "cancelled", "closed"].iter().enumerate() {
             let run_id = format!("done-{i}");
             run(&conn, &run_id, "ticket-to-pr", "waiting", None);
-            gate(&conn, &format!("{run_id}-gate"), &run_id, "human_review", "waiting");
+            gate(
+                &conn,
+                &format!("{run_id}-gate"),
+                &run_id,
+                "human_review",
+                "waiting",
+            );
             queue_item(&conn, &format!("done-item-{i}"), state, Some(&run_id), None);
         }
         let mut subjects: Vec<String> = requests(&conn)

@@ -1158,19 +1158,19 @@ pub fn find_waiting_gate(
     workflow_run_id: &str,
 ) -> Result<Option<WorkflowRunStep>> {
     Ok(conn
-            .query_row(
-                &format!(
-                    "{} \
+        .query_row(
+            &format!(
+                "{} \
                      WHERE s.workflow_run_id = :workflow_run_id AND {open} \
                      ORDER BY s.position DESC LIMIT 1",
-                    *STEP_SELECT_EXPANDED,
-                    open = takes_answer_sql("s"),
-                ),
-                named_params! { ":workflow_run_id": workflow_run_id },
-                row_to_workflow_step,
-            )
-            .optional()?
-            .map(crate::workflow::helpers::backfill_gate_type))
+                *STEP_SELECT_EXPANDED,
+                open = takes_answer_sql("s"),
+            ),
+            named_params! { ":workflow_run_id": workflow_run_id },
+            row_to_workflow_step,
+        )
+        .optional()?
+        .map(crate::workflow::helpers::backfill_gate_type))
 }
 
 /// List all gate steps currently in `waiting` status across all workflow runs.

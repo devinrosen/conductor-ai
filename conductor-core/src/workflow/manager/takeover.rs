@@ -564,7 +564,11 @@ mod tests {
             "UPDATE workflow_run_steps SET step_error = '{}' WHERE id = ?1",
             super::super::steps::SUPERSEDED_GATE_MSG
         );
-        assert!(check(Some("human_review"), "skipped", Some(superseded.as_str())));
+        assert!(check(
+            Some("human_review"),
+            "skipped",
+            Some(superseded.as_str())
+        ));
         // Answered: approved, or rejected.
         assert!(!check(Some("human_review"), "completed", Some(APPROVE)));
         assert!(!check(Some("human_review"), "waiting", Some(APPROVE)));

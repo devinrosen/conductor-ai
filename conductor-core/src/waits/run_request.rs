@@ -117,7 +117,13 @@ mod tests {
     fn a_queued_runs_request_belongs_to_its_queue_item() {
         let conn = setup_db();
         run(&conn, "queued", "ticket-to-pr", "waiting", None);
-        run(&conn, "queued-child", "iterate-pr", "waiting", Some("queued"));
+        run(
+            &conn,
+            "queued-child",
+            "iterate-pr",
+            "waiting",
+            Some("queued"),
+        );
         gate(&conn, "stop", "queued-child", "human_approval", "waiting");
         queue_item(&conn, "item1", "gated", Some("queued"), None);
         for id in ["queued", "queued-child"] {
@@ -135,8 +141,11 @@ mod tests {
         assert_eq!(got.asker, Some(run_subject("merge")));
 
         // Once the item is finished, the run's gate is the run's own.
-        conn.execute("UPDATE queue_items SET state = 'merged' WHERE id = 'item2'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE queue_items SET state = 'merged' WHERE id = 'item2'",
+            [],
+        )
+        .unwrap();
         let got = person_request_for_run(&conn, "merge").unwrap().unwrap();
         assert_eq!(got.subject, run_subject("merge"));
         assert_eq!(got.asker, None);
