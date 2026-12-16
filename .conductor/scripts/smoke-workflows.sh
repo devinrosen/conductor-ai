@@ -26,7 +26,9 @@
 # Each target runs `$SMOKE_CONDUCTOR workflow validate <name> --dry-run --json --path .`
 # (default: the conductor command from .conductor/verify.toml, else `conductor`), from
 # the current directory (the worktree), plus the `--input k=v` args that file's
-# [smoke_inputs] table lists for the workflow. The result comes from the
+# [smoke_inputs] table lists for the workflow, then one `--input k=v` for each line of
+# SMOKE_INPUTS whose key that table doesn't set for the workflow (the config wins). A
+# workflow ignores an input it doesn't declare. The result comes from the
 # JSON object the CLI prints ({workflow, status, run_id, stopped_at, warnings, error,
 # missing_inputs}) and nothing else: no `SMOKE` text is read. Output with no such
 # object (a build failure, a crash) is a failure.
@@ -45,7 +47,8 @@
 #
 # A config error exits 1 with the message on stderr.
 #
-# Env: SMOKE_PLAN (a file holding the plan JSON), SMOKE_CONDUCTOR, SMOKE_DETECT_ONLY=1
+# Env: SMOKE_PLAN (a file holding the plan JSON), SMOKE_CONDUCTOR, SMOKE_INPUTS
+# (newline-separated k=v inputs for every smoke; blank lines ignored), SMOKE_DETECT_ONLY=1
 # (print the targets and stop, for tests).
 set -uo pipefail
 # shellcheck source=lib-path.sh
@@ -57,7 +60,8 @@ source "$(lib_path lib-branch-home.sh)" || exit 1
 source "$(lib_path lib-verify-config.sh)" || exit 1
 
 # ticket_id needs no [smoke_inputs] row: the CLI fills it from the worktree's linked
-# ticket, and a worktree with none is skipped and named. A repo adds a row when a
+# ticket, and a worktree with none is skipped and named unless the caller passes one in
+# SMOKE_INPUTS (a release worktree has no linked ticket). A repo adds a row when a
 # workflow gains a required input that has no default.
 if ! vc_load; then
   echo "smoke-workflows.sh: ${VC_ERROR}" >&2
@@ -122,9 +126,19 @@ smoke_cmd="${SMOKE_CONDUCTOR:-${VC_CONDUCTOR[*]}}"
 while IFS="	" read -r name reason; do
   [ -n "$name" ] || continue
   args=()
+  keys="${nl}"
   while IFS= read -r kv; do
-    [ -n "$kv" ] && args+=(--input "$kv")
+    [ -n "$kv" ] || continue
+    args+=(--input "$kv")
+    keys="${keys}${kv%%=*}${nl}"
   done < <(vc_smoke_inputs "$name")
+  while IFS= read -r kv; do
+    [ -n "$kv" ] || continue
+    case "$keys" in
+      *"${nl}${kv%%=*}${nl}"*) ;;
+      *) args+=(--input "$kv") ;;
+    esac
+  done <<< "${SMOKE_INPUTS:-}"
   errf=$(mktemp)
   out=$(${smoke_cmd} workflow validate "$name" --dry-run --json --path . ${args[@]+"${args[@]}"} 2>"$errf" < /dev/null)
   rc=$?

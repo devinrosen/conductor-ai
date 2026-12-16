@@ -25,10 +25,16 @@ workflow hook-release-test {
   }
 
   // ticket-to-pr, iterate-pr, review-pr and verify-and-merge with the branch build, on a copy
-  // of the home when the branch adds a migration.
+  // of the home when the branch adds a migration. A worktree with no linked ticket (the release
+  // worktree) smokes with the repo's oldest open synced issue; each skip shows its reason.
   script release-test-smokes {
     run     = ".conductor/scripts/release-test-smokes.sh"
-    env     = { DRY_RUN = "{{dry_run}}" }
+    env     = {
+      DRY_RUN   = "{{dry_run}}"
+      TICKET_ID = "{{#if ticket_id}}{{ticket_id}}{{/if}}"
+      REPO_ID   = "{{repo_id}}"
+      REPO_NAME = "{{repo_name}}"
+    }
     timeout = 3600
   }
 
