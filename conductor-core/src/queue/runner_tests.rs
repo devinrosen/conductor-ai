@@ -6219,11 +6219,17 @@ fn a_held_pr_closed_without_merging_fails_the_item_and_parks_its_dependent() {
     assert!(report.moved.contains(&one.id));
     assert_eq!(park_kind(&one), Some(ParkKind::Failed));
     assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
-    assert_eq!(one.parked_reason.as_deref(), Some("PR #42 was closed without merging"));
+    assert_eq!(
+        one.parked_reason.as_deref(),
+        Some("PR #42 was closed without merging")
+    );
     let parked = f.host.parked.borrow();
     assert_eq!(parked.len(), 1);
     assert_eq!(parked[0].0, "alpha#1");
-    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#2".to_string()]);
+    assert_eq!(
+        f.host.park_details.borrow()[0].2,
+        vec!["alpha#2".to_string()]
+    );
     let two = f.item(2);
     assert_eq!(two.state, QueueState::Parked);
     assert_eq!(two.parked_from, Some(ParkedFrom::Dependency));

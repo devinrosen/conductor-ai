@@ -45,7 +45,9 @@ impl QueueConfig {
                 ));
             }
             if rule.reason.trim().is_empty() {
-                return Err(format!("`[[queue.hold_merge]]` rule {n} has an empty `reason`"));
+                return Err(format!(
+                    "`[[queue.hold_merge]]` rule {n} has an empty `reason`"
+                ));
             }
             if let Some(source_type) = &rule.source_type {
                 if source_type.is_empty() || source_type.chars().any(char::is_whitespace) {

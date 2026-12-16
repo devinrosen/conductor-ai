@@ -85,7 +85,10 @@ pub(crate) fn resource_wait(
                 && park_kind_at(&e.item, now) == Some(ParkKind::Held)
         });
         if let Some(held) = held {
-            return Some(ResourceWait::merge_of(held.item.label(), held.item.pr_number));
+            return Some(ResourceWait::merge_of(
+                held.item.label(),
+                held.item.pr_number,
+            ));
         }
         return Some(ResourceWait::Blocker {
             tickets: entry
@@ -565,7 +568,10 @@ mod tests {
     #[test]
     fn a_held_item_waits_on_its_own_merge_and_so_do_its_dependents() {
         let held = QueueItem {
-            parked_reason: Some(format!("{}QA merges this PR", crate::queue::MERGE_HOLD_PREFIX)),
+            parked_reason: Some(format!(
+                "{}QA merges this PR",
+                crate::queue::MERGE_HOLD_PREFIX
+            )),
             pr_number: Some(42),
             ..parked("h", "1", ParkedFrom::Merge)
         };

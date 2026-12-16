@@ -96,8 +96,8 @@ use super::person::{park_notice_kind, person_request};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, item_left_to_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
-    set_resume_from_step, set_run, set_state, set_worktree, worktree_branch, MergeLookup,
-    ParkKind, ParkedFrom, QueueItem, QueueState, SignOff, MERGE_HOLD_PREFIX,
+    set_resume_from_step, set_run, set_state, set_worktree, worktree_branch, MergeLookup, ParkKind,
+    ParkedFrom, QueueItem, QueueState, SignOff, MERGE_HOLD_PREFIX,
 };
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
