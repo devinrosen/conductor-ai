@@ -660,16 +660,6 @@ fn dead_engine_error(item: &QueueItem) -> ConductorError {
     ))
 }
 
-/// The states `keep` accepts, quoted and comma-separated for a SQL `IN (...)` list.
-fn state_list(keep: impl Fn(QueueState) -> bool) -> String {
-    QueueState::ALL
-        .into_iter()
-        .filter(|s| keep(*s))
-        .map(|s| format!("'{s}'"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// Whether `item`'s own run (see [`readiness::own_run_id`]) has ended: cancelled, completed,
 /// stopped, failed with no usage-limit resume or engine takeover coming, or its row deleted.
 /// False when the run is live or waiting at a gate, when a resume is pending, when it failed
@@ -699,31 +689,52 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
     })
 }
 
-/// Delete `item`'s row unless it is now active with its own run still in flight (or not
-/// recorded yet), and return `item`. The row is read again first, so the state and run checked
-/// are the ones in the caller's transaction; an item whose run has ended is deleted whatever
-/// its stored state (#3952). When nothing is deleted: an item a runner started since `item`
-/// was read, or whose run is in flight, gives the in-flight error, and a row deleted meanwhile
-/// gives not-found. Opens no transaction, so it runs inside the caller's.
-fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem> {
-    let ended = match find_item(conn, &item.id)? {
-        Some(now) if now.state.is_active() => own_run_ended(conn, &now)?,
-        _ => false,
+/// A run, gate or merge is in flight for `item`: it is active and its own run hasn't ended
+/// (see [`own_run_ended`]). `queue remove` refuses such an item and `queue clear` keeps it.
+fn in_flight(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    Ok(item.state.is_active() && !own_run_ended(conn, item)?)
+}
+
+/// What [`delete_if_not_in_flight`] did with a row.
+enum Deletion {
+    Deleted,
+    /// Kept because it is in flight: the row as read now.
+    InFlight(Box<QueueItem>),
+    /// There is no such row.
+    Missing,
+}
+
+/// The one guarded delete behind `queue remove` and `queue clear`: read the row again and
+/// delete it unless it is [`in_flight`]. It deletes a finished item too, so a caller that keeps
+/// those leaves them out. Opens no transaction: the caller holds an immediate one, so nothing
+/// changes the row between the check and the delete.
+fn delete_if_not_in_flight(conn: &Connection, item_id: &str) -> Result<Deletion> {
+    let Some(now) = find_item(conn, item_id)? else {
+        return Ok(Deletion::Missing);
     };
-    let active = state_list(QueueState::is_active);
-    let n = conn.execute(
-        &format!("DELETE FROM queue_items WHERE id = :id AND (state NOT IN ({active}) OR :ended)"),
-        named_params! { ":id": item.id, ":ended": ended },
-    )?;
-    if n > 0 {
-        return Ok(item.clone());
+    if in_flight(conn, &now)? {
+        return Ok(Deletion::InFlight(Box::new(now)));
     }
-    match find_item(conn, &item.id)? {
-        Some(now) => Err(match readiness::own_run_id(&now) {
+    conn.execute(
+        "DELETE FROM queue_items WHERE id = :id",
+        named_params! { ":id": item_id },
+    )?;
+    Ok(Deletion::Deleted)
+}
+
+/// Delete `item`'s row unless it is now active with its own run still in flight (or not
+/// recorded yet), and return `item`. The state and run checked are the ones in the caller's
+/// transaction; an item whose run has ended is deleted whatever its stored state (#3952). When
+/// nothing is deleted: an item a runner started since `item` was read, or whose run is in
+/// flight, gives the in-flight error, and a row deleted meanwhile gives not-found.
+fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem> {
+    match delete_if_not_in_flight(conn, &item.id)? {
+        Deletion::Deleted => Ok(item.clone()),
+        Deletion::InFlight(now) => Err(match readiness::own_run_id(&now) {
             Some(run_id) if failed_by_dead_engine(conn, run_id)? => dead_engine_error(&now),
             _ => in_flight_error(&now),
         }),
-        None => Err(ConductorError::InvalidInput(format!(
+        Deletion::Missing => Err(ConductorError::InvalidInput(format!(
             "queue item {} not found",
             item.id
         ))),
@@ -731,8 +742,8 @@ fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem
 }
 
 /// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
-/// it. Finished (merged, closed or cancelled) items are history: a clear keeps them and doesn't list
-/// them.
+/// it: the item is active and its own run hasn't ended, as `queue remove` judges it. Finished
+/// (merged, closed or cancelled) items are history: a clear keeps them and doesn't list them.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ClearReport {
     /// Nothing was deleted: `removed` lists what a clear would remove.
@@ -762,20 +773,24 @@ pub fn clear(
     }
 }
 
-/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. A pending,
-/// ready, parked or failed item is removed; an active one is kept and listed; a finished one
-/// is in neither list.
-fn clear_plan(items: Vec<QueueItem>) -> (Vec<QueueItem>, Vec<QueueItem>) {
+/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. An item whose
+/// run, gate or merge is in flight (see [`in_flight`]) is kept and listed. A pending, ready,
+/// parked or failed item is removed, and so is an active one whose own run has ended, as with
+/// `queue remove`, even with the runner stopped. A finished one is in neither list.
+fn clear_plan(
+    conn: &Connection,
+    items: Vec<QueueItem>,
+) -> Result<(Vec<QueueItem>, Vec<QueueItem>)> {
     let mut to_remove = Vec::new();
-    let mut in_flight = Vec::new();
+    let mut kept = Vec::new();
     for item in items {
-        if item.state.is_active() {
-            in_flight.push(item);
-        } else if item.state.is_removable() {
+        if in_flight(conn, &item)? {
+            kept.push(item);
+        } else if item.state.is_removable() || item.state.is_active() {
             to_remove.push(item);
         }
     }
-    (to_remove, in_flight)
+    Ok((to_remove, kept))
 }
 
 /// The items, optionally only `repo_id`'s, in queue order.
@@ -788,7 +803,7 @@ fn items_for_repo(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<QueueI
 
 /// What [`clear_items`] would do now, without removing anything.
 fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
-    let (removed, in_flight) = clear_plan(items_for_repo(conn, repo_id)?);
+    let (removed, in_flight) = clear_plan(conn, items_for_repo(conn, repo_id)?)?;
     Ok(ClearReport {
         dry_run: true,
         removed,
@@ -796,32 +811,28 @@ fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport
     })
 }
 
-/// Remove every pending, ready, parked or failed item (only `repo_id`'s when given), in one
-/// transaction. Items whose run, gate or merge is in flight are kept and reported in
-/// `in_flight`; finished items are kept. The delete re-checks each item's state, so an item a
-/// live runner starts meanwhile is kept, and only rows actually deleted are reported.
+/// Remove every pending, ready, parked or failed item, and every active item whose own run has
+/// ended (only `repo_id`'s when given), in one transaction. Items whose run, gate or merge is in
+/// flight (see [`in_flight`]) are kept and reported in `in_flight`; finished items are kept.
+/// Each planned item is deleted through [`delete_if_not_in_flight`], as `queue remove` does, and
+/// only rows actually deleted are reported.
 fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
     let tx = crate::db::immediate(conn)?;
-    let (to_remove, mut in_flight) = clear_plan(items_for_repo(&tx, repo_id)?);
-    let removable = state_list(QueueState::is_removable);
-    let delete = format!("DELETE FROM queue_items WHERE id = :id AND state IN ({removable})");
+    let (to_remove, mut kept) = clear_plan(&tx, items_for_repo(&tx, repo_id)?)?;
     let mut removed = Vec::new();
     for item in to_remove {
-        let n = tx.execute(&delete, named_params! { ":id": item.id })?;
-        if n > 0 {
-            removed.push(item);
-        } else if let Some(now) = find_item(&tx, &item.id)? {
-            if now.state.is_active() {
-                in_flight.push(now);
-            }
+        match delete_if_not_in_flight(&tx, &item.id)? {
+            Deletion::Deleted => removed.push(item),
+            Deletion::InFlight(now) => kept.push(*now),
+            Deletion::Missing => {}
         }
     }
     tx.commit()?;
-    in_flight.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    kept.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
     Ok(ClearReport {
         dry_run: false,
         removed,
-        in_flight,
+        in_flight: kept,
     })
 }
 
