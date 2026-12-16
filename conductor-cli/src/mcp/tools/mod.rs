@@ -867,7 +867,8 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_clear",
             "Remove every pending, ready, failed or waiting item (optionally only one repo's). \
-             Items whose run, gate or merge is in flight are kept and listed in `in_flight`; \
+             Items whose run, gate or merge is in flight are kept and listed in `in_flight`; an \
+             item whose own run has ended is removed, as with `conductor_queue_remove`; \
              finished items are kept. Returns `removed`, `in_flight` and `dry_run`. Same as \
              `conductor queue clear --yes`.",
             schema_typed(&[

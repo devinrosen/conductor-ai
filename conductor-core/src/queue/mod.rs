@@ -699,6 +699,12 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
     })
 }
 
+/// A run, gate or merge is in flight for `item`: it is active and its own run hasn't ended
+/// (see [`own_run_ended`]). `queue remove` refuses such an item and `queue clear` keeps it.
+fn in_flight(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    Ok(item.state.is_active() && !own_run_ended(conn, item)?)
+}
+
 /// Delete `item`'s row unless it is now active with its own run still in flight (or not
 /// recorded yet), and return `item`. The row is read again first, so the state and run checked
 /// are the ones in the caller's transaction; an item whose run has ended is deleted whatever
@@ -707,7 +713,7 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
 /// gives not-found. Opens no transaction, so it runs inside the caller's.
 fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem> {
     let ended = match find_item(conn, &item.id)? {
-        Some(now) if now.state.is_active() => own_run_ended(conn, &now)?,
+        Some(now) if now.state.is_active() => !in_flight(conn, &now)?,
         _ => false,
     };
     let active = state_list(QueueState::is_active);
@@ -731,7 +737,7 @@ fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem
 }
 
 /// What `queue clear` removed and what it kept because a run, gate or merge is in flight for
-/// it. Finished (merged, closed or cancelled) items are history: a clear keeps them and doesn't list
+/// it: the item is active and its own run hasn't ended, as `queue remove` judges it. Finished (merged, closed or cancelled) items are history: a clear keeps them and doesn't list
 /// them.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ClearReport {
@@ -762,20 +768,24 @@ pub fn clear(
     }
 }
 
-/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. A pending,
-/// ready, parked or failed item is removed; an active one is kept and listed; a finished one
-/// is in neither list.
-fn clear_plan(items: Vec<QueueItem>) -> (Vec<QueueItem>, Vec<QueueItem>) {
+/// Split `items` the way `queue clear` treats them: `(to_remove, in_flight)`. An item whose
+/// run, gate or merge is in flight (see [`in_flight`]) is kept and listed. A pending, ready,
+/// parked or failed item is removed, and so is an active one whose own run has ended, as with
+/// `queue remove`, even with the runner stopped. A finished one is in neither list.
+fn clear_plan(
+    conn: &Connection,
+    items: Vec<QueueItem>,
+) -> Result<(Vec<QueueItem>, Vec<QueueItem>)> {
     let mut to_remove = Vec::new();
-    let mut in_flight = Vec::new();
+    let mut kept = Vec::new();
     for item in items {
-        if item.state.is_active() {
-            in_flight.push(item);
-        } else if item.state.is_removable() {
+        if in_flight(conn, &item)? {
+            kept.push(item);
+        } else if item.state.is_removable() || item.state.is_active() {
             to_remove.push(item);
         }
     }
-    (to_remove, in_flight)
+    Ok((to_remove, kept))
 }
 
 /// The items, optionally only `repo_id`'s, in queue order.
@@ -788,7 +798,7 @@ fn items_for_repo(conn: &Connection, repo_id: Option<&str>) -> Result<Vec<QueueI
 
 /// What [`clear_items`] would do now, without removing anything.
 fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
-    let (removed, in_flight) = clear_plan(items_for_repo(conn, repo_id)?);
+    let (removed, in_flight) = clear_plan(conn, items_for_repo(conn, repo_id)?)?;
     Ok(ClearReport {
         dry_run: true,
         removed,
@@ -796,32 +806,41 @@ fn clear_preview(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport
     })
 }
 
-/// Remove every pending, ready, parked or failed item (only `repo_id`'s when given), in one
-/// transaction. Items whose run, gate or merge is in flight are kept and reported in
-/// `in_flight`; finished items are kept. The delete re-checks each item's state, so an item a
-/// live runner starts meanwhile is kept, and only rows actually deleted are reported.
+/// Remove every pending, ready, parked or failed item, and every active item whose own run has
+/// ended (only `repo_id`'s when given), in one transaction. Items whose run, gate or merge is in
+/// flight (see [`in_flight`]) are kept and reported in `in_flight`; finished items are kept.
+/// Each planned item is read again inside the transaction and checked with the same predicate
+/// before it is deleted, so an item a live runner starts meanwhile is kept, and only rows
+/// actually deleted are reported.
 fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> {
     let tx = crate::db::immediate(conn)?;
-    let (to_remove, mut in_flight) = clear_plan(items_for_repo(&tx, repo_id)?);
-    let removable = state_list(QueueState::is_removable);
-    let delete = format!("DELETE FROM queue_items WHERE id = :id AND state IN ({removable})");
+    let (to_remove, mut kept) = clear_plan(&tx, items_for_repo(&tx, repo_id)?)?;
     let mut removed = Vec::new();
     for item in to_remove {
-        let n = tx.execute(&delete, named_params! { ":id": item.id })?;
+        let Some(now) = find_item(&tx, &item.id)? else {
+            continue;
+        };
+        if in_flight(&tx, &now)? {
+            kept.push(now);
+            continue;
+        }
+        if now.state.is_finished() {
+            continue;
+        }
+        let n = tx.execute(
+            "DELETE FROM queue_items WHERE id = :id",
+            named_params! { ":id": item.id },
+        )?;
         if n > 0 {
             removed.push(item);
-        } else if let Some(now) = find_item(&tx, &item.id)? {
-            if now.state.is_active() {
-                in_flight.push(now);
-            }
         }
     }
     tx.commit()?;
-    in_flight.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
+    kept.sort_by(|a, b| (a.position, &a.id).cmp(&(b.position, &b.id)));
     Ok(ClearReport {
         dry_run: false,
         removed,
-        in_flight,
+        in_flight: kept,
     })
 }
 

@@ -102,7 +102,8 @@ already fixed is `closed`: finished, with no PR merged.
   the runner to resume it (see [After a restart](#after-a-restart)), then cancel it.
 - `conductor queue clear [--repo <slug>] [--yes] [--json]` removes every pending, ready, failed
   and waiting item (only that repo's with `--repo`). Items whose run, gate or merge is in flight
-  are kept and listed (cancel the run first to remove one); finished items are kept. Without
+  are kept and listed (cancel the run first to remove one). An item whose own run has ended is
+  removed, as with `queue remove`, even with the runner stopped. Finished items are kept. Without
   `--yes` it only shows what would be removed. `--json` prints `removed`, `in_flight` and
   `dry_run`. A removed failed item's worktree stays, as with `queue remove`.
 - `conductor queue wait` blocks until an item needs a person or nothing is left to run (see

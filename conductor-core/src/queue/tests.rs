@@ -1987,6 +1987,119 @@ fn clear_of_an_empty_queue_reports_nothing() {
     assert!(report.in_flight.is_empty());
 }
 
+/// Labels of `items`, in order.
+fn item_labels(items: &[QueueItem]) -> Vec<String> {
+    items.iter().map(QueueItem::label).collect()
+}
+
+/// Assert that clear's preview and clear itself both remove alpha#1 (with the pending
+/// alpha#2..#4) and keep nothing in flight; `why` names the case.
+fn assert_clear_removes_alpha1(f: &Fixture, why: &str) {
+    let all = ["alpha#1", "alpha#2", "alpha#3", "alpha#4"];
+    let preview = clear_preview(&f.conn, None).unwrap();
+    assert_eq!(item_labels(&preview.removed), all, "{why}");
+    assert!(preview.in_flight.is_empty(), "{why}");
+    let report = clear_items(&f.conn, None).unwrap();
+    assert_eq!(item_labels(&report.removed), all, "{why}");
+    assert!(report.in_flight.is_empty(), "{why}");
+    assert!(list_items(&f.conn).unwrap().is_empty(), "{why}");
+}
+
+/// Assert that clear's preview and clear itself both keep alpha#1 as in flight and remove the
+/// pending alpha#2..#4; `why` names the case.
+fn assert_clear_keeps_alpha1(f: &Fixture, why: &str) {
+    let rest = ["alpha#2", "alpha#3", "alpha#4"];
+    let preview = clear_preview(&f.conn, None).unwrap();
+    assert_eq!(item_labels(&preview.removed), rest, "{why}");
+    assert_eq!(item_labels(&preview.in_flight), ["alpha#1"], "{why}");
+    let report = clear_items(&f.conn, None).unwrap();
+    assert_eq!(item_labels(&report.removed), rest, "{why}");
+    assert_eq!(item_labels(&report.in_flight), ["alpha#1"], "{why}");
+    assert_eq!(item_labels(&list_items(&f.conn).unwrap()), ["alpha#1"], "{why}");
+}
+
+#[test]
+fn clear_removes_a_gated_item_whose_run_was_cancelled() {
+    // No runner row: the runner is stopped, so the item stays `gated` (#3961).
+    let f = Fixture::new();
+    running_item_with_run(&f, "cancelled");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_state(&f.conn, &id, QueueState::Gated, None).unwrap();
+    assert_clear_removes_alpha1(&f, "cancelled");
+    assert!(find_item(&f.conn, &id).unwrap().is_none());
+}
+
+#[test]
+fn clear_removes_running_items_whose_run_ended() {
+    for status in ["failed", "completed", "stopped"] {
+        let f = Fixture::new();
+        running_item_with_run(&f, status);
+        assert_clear_removes_alpha1(&f, status);
+    }
+
+    let f = Fixture::new();
+    running_item_with_run(&f, "running");
+    f.conn
+        .execute("DELETE FROM workflow_runs WHERE id = 'run1'", [])
+        .unwrap();
+    assert_clear_removes_alpha1(&f, "run row deleted");
+}
+
+#[test]
+fn clear_keeps_items_whose_run_is_in_flight() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "running");
+    assert_clear_keeps_alpha1(&f, "live run");
+
+    // Waiting at a gate.
+    let f = Fixture::new();
+    running_item_with_run(&f, "waiting");
+    insert_waiting_gate(&f.conn, "run1", "human_approval");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_state(&f.conn, &id, QueueState::Gated, None).unwrap();
+    assert_clear_keeps_alpha1(&f, "waiting gate");
+
+    // Failed with a usage-limit resume pending.
+    let f = Fixture::new();
+    running_item_with_run(&f, "failed");
+    crate::workflow::manager::usage_resume::record_usage_limit(
+        &f.conn,
+        "run1",
+        "2099-01-01T00:00:00Z",
+    )
+    .unwrap();
+    assert_clear_keeps_alpha1(&f, "pending resume");
+
+    // Failed because its engine died: the runner resumes it.
+    let f = Fixture::new();
+    running_item_with_run(&f, "failed");
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET error = ?1 WHERE id = 'run1'",
+            [crate::workflow::manager::takeover::DEAD_PARENT_MSG],
+        )
+        .unwrap();
+    assert_clear_keeps_alpha1(&f, "dead engine");
+}
+
+#[test]
+fn clear_checks_a_merging_items_merge_run() {
+    let f = Fixture::new();
+    // The ticket run completed; only the merge run counts while merging.
+    running_item_with_run(&f, "completed");
+    crate::test_helpers::insert_test_wf_run(&f.conn, "merge1", "verify-and-merge", "running", None);
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_merge_run(&f.conn, &id, Some("merge1")).unwrap();
+    set_state(&f.conn, &id, QueueState::Merging, None).unwrap();
+    assert_clear_keeps_alpha1(&f, "merge run live");
+
+    set_run_status(&f, "merge1", "cancelled");
+    let report = clear_items(&f.conn, None).unwrap();
+    assert_eq!(item_labels(&report.removed), ["alpha#1"]);
+    assert!(report.in_flight.is_empty());
+    assert!(list_items(&f.conn).unwrap().is_empty());
+}
+
 /// Queue alpha#1 to alpha#4 and give alpha#1 a `running` ticket run `run1` with `status`.
 fn running_item_with_run(f: &Fixture, status: &str) {
     let tickets: Vec<Ticket> = ["1", "2", "3", "4"]
