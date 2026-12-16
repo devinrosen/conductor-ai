@@ -22,16 +22,11 @@ use super::runner::RunnerStatus;
 use super::QueueState;
 use crate::config::Config;
 use crate::error::Result;
-use crate::waits::{admission_hold, ResourceWait, Subject, Wait, WaitSource};
+use crate::waits::{admission_hold, run_wait, ResourceWait, Subject, Wait, WaitSource};
 
 /// The label of a ticket, `repo#number`.
 fn ticket_label(repo_slug: &str, source_id: &str) -> String {
     format!("{repo_slug}#{source_id}")
-}
-
-/// A stored PR number as the wait model's `u64`; a negative one gives `None`.
-fn pr_number(n: Option<i64>) -> Option<u64> {
-    n.and_then(|n| u64::try_from(n).ok())
 }
 
 /// The runner can't start the item: none is running, or it was asked to stop.
@@ -88,17 +83,14 @@ pub(crate) fn resource_wait(
         let pr = entries
             .iter()
             .find(|e| e.item.id == after.item_id)
-            .and_then(|e| pr_number(e.item.pr_number));
-        return Some(ResourceWait::Merge {
-            ticket: after.label(),
-            pr,
-        });
+            .and_then(|e| e.item.pr_number);
+        return Some(ResourceWait::merge_of(after.label(), pr));
     }
     if let Some(merge) = &entry.waiting_for_merge {
-        return Some(ResourceWait::Merge {
-            ticket: ticket_label(&merge.repo_slug, &merge.source_id),
-            pr: pr_number(merge.pr_number),
-        });
+        return Some(ResourceWait::merge_of(
+            ticket_label(&merge.repo_slug, &merge.source_id),
+            merge.pr_number,
+        ));
     }
     if item.state == QueueState::Gated {
         if let Some(slot) = &entry.waiting_for_slot {
@@ -140,15 +132,16 @@ pub(crate) fn item_waits(
         .iter()
         .enumerate()
         .map(|(i, entry)| {
-            if let Some(request) = &entry.person_request {
-                return Some(Wait::Person(request.clone()));
-            }
-            let run_limit = run_limits.get(i).and_then(Option::as_ref);
-            let wait = resource_wait(entry, entries, runner, run_limit, next, now)?;
-            if matches!(wait, ResourceWait::InLine { .. }) {
+            let resource = if entry.person_request.is_some() {
+                None
+            } else {
+                let run_limit = run_limits.get(i).and_then(Option::as_ref);
+                resource_wait(entry, entries, runner, run_limit, next, now)
+            };
+            if matches!(resource, Some(ResourceWait::InLine { .. })) {
                 next += 1;
             }
-            Some(Wait::Resource(wait))
+            run_wait(entry.person_request.clone(), resource)
         })
         .collect()
 }

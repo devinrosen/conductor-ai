@@ -464,18 +464,15 @@ fn push_waiting_gates(
 }
 
 /// The resource that holds `run`, when no person has to answer anything about it: a person
-/// request wins, as in the run's `wait` on the web API. A failed lookup is logged and gives
-/// `None`.
+/// request wins, as in the run's `wait` on the web API.
 fn resource_wait_of(
     conn: &rusqlite::Connection,
     run: &conductor_core::workflow::ConductorWorkflowRun,
 ) -> Option<ResourceWait> {
-    match conductor_core::waits::person_request_for_run(conn, &run.id) {
-        Ok(Some(_)) => return None,
-        Ok(None) => {}
-        Err(e) => tracing::warn!(run_id = %run.id, "person_request_for_run failed: {e}"),
+    match conductor_core::queue::run_wait_for(conn, run) {
+        Some(conductor_core::waits::Wait::Resource(resource)) => Some(resource),
+        _ => None,
     }
-    conductor_core::waits::RunWaits::load(conn).resource_wait(conn, run)
 }
 
 fn format_run_detail(

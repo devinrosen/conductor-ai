@@ -11,18 +11,19 @@
 //! a person, [`AgentQuestionSource`] the questions agents asked, and
 //! [`person_request_for_run`] what a person is asked about one run.
 //!
-//! Resource waits (#3929): [`UsageHoldSource`] reports the runs outside the queue that the usage
-//! limit holds, with the rules in [`admission_hold`] and [`run_usage_limit`] that queue items
-//! share, and [`RunWaits`] works out what holds one run, from the queue lanes.
+//! Resource waits (#3929): [`admission_hold`] and [`run_usage_limit`] are the usage rules that
+//! queue items and runs share, [`run_wait`] puts a person request before a resource, and
+//! `crate::queue::RunWaits` works out what holds one run, from the queue lanes.
 //!
-//! The types use plain strings for ids and times and no other conductor types, so the
-//! module can move into a runkon crate later.
+//! The types use plain strings for ids and times. The pieces that read the queue or a run
+//! (`usage_hold`'s two rules, `run_request`, the gate and question sources) depend on other
+//! conductor types, so only `types`, `gate_kind` and `source` are candidates to move into a
+//! runkon crate.
 
 mod agent_question;
 mod gate_kind;
 mod run_gate;
 mod run_request;
-mod run_wait;
 mod source;
 mod types;
 mod usage_hold;
@@ -31,14 +32,16 @@ pub use agent_question::AgentQuestionSource;
 pub use gate_kind::{
     classify_gate, classify_waiting_gate, person_kind_of_gate, GateFacts, GateWait,
 };
+pub(crate) use run_gate::live_queue_item_sql;
 #[cfg(test)]
 pub(crate) use run_gate::test_support;
 pub use run_gate::GateSource;
+#[cfg(test)]
+pub(crate) use run_request::live_queue_item_of;
 pub use run_request::person_request_for_run;
-pub use run_wait::{run_wait, RunWaits};
 pub use source::{collect_waits, WaitSource};
 pub use types::{
-    parse_since, waited_for, ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind,
-    RequestAction, ResourceWait, Subject, Wait,
+    parse_since, run_wait, waited_for, ActionKind, Claim, Claimant, PersonRequest,
+    PersonRequestKind, RequestAction, ResourceWait, Subject, Wait,
 };
-pub use usage_hold::{admission_hold, run_usage_limit, UsageHoldSource};
+pub use usage_hold::{admission_hold, run_usage_limit};

@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
+use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
-use conductor_core::waits::{person_request_for_run, run_wait, PersonRequest, RunWaits, Wait};
+use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::{
     estimation, validate_resume_preconditions, ConductorWorkflowRun, OpenGate, WorkflowDef,
     WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
@@ -497,12 +498,8 @@ pub async fn list_all_workflow_runs_handler(
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
         conductor_core::workflow::get_steps_for_runs(&db, &active_run_ids)?;
-    // The queue, read once and only when a run can be held: a finished run only waits for its
-    // usage limit, which needs no queue.
-    let run_waits = runs
-        .iter()
-        .any(|r| !r.status.is_terminal())
-        .then(|| RunWaits::load(&db));
+    // The queue is read once, on the first run that can be held.
+    let run_waits = RunWaits::new();
     let responses: Vec<WorkflowRunResponse> = runs
         .into_iter()
         .map(|run| {
@@ -580,21 +577,9 @@ pub async fn list_all_workflow_runs_handler(
             } else {
                 (None, None, None, None, None, None)
             };
-            // One run's lookup that fails is logged and gives `null`, so it can't fail the list.
-            // A finished run can't be waiting on anyone, so skip its queries.
-            let person_request = if run.status.is_terminal() {
-                None
-            } else {
-                person_request_for_run(&db, &run.id).unwrap_or_else(|e| {
-                    tracing::warn!(run_id = %run.id, "person_request_for_run failed: {e}");
-                    None
-                })
-            };
-            let resource = match &run_waits {
-                Some(waits) => waits.resource_wait(&db, &run),
-                None => conductor_core::waits::run_usage_limit(&run),
-            };
-            let wait = run_wait(person_request.clone(), resource);
+            // One run's lookup that fails is logged and gives no wait, so it can't fail the list.
+            let wait = run_waits.wait(&db, &run);
+            let person_request = person_of(&wait);
             WorkflowRunResponse {
                 run,
                 active_steps,
@@ -623,6 +608,14 @@ pub async fn list_all_workflow_runs_handler(
     ))
 }
 
+/// The person request inside `wait`, for the older `person_request` field.
+fn person_of(wait: &Option<Wait>) -> Option<PersonRequest> {
+    match wait {
+        Some(Wait::Person(request)) => Some(request.clone()),
+        _ => None,
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/workflows/runs/{id}",
@@ -645,9 +638,8 @@ pub async fn get_workflow_run(
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
     let waiting_gates = conductor_core::workflow::gates_to_report(&db, &run)?;
-    let person_request = person_request_for_run(&db, &run.id)?;
-    let resource = RunWaits::load(&db).resource_wait(&db, &run);
-    let wait = run_wait(person_request.clone(), resource);
+    let wait = run_wait_for(&db, &run);
+    let person_request = person_of(&wait);
     Ok(Json(WorkflowRunDetail {
         run,
         waiting_gates,

@@ -226,6 +226,26 @@ pub enum ResourceWait {
     RunnerStopped,
 }
 
+impl ResourceWait {
+    /// The wait for another ticket's merge: `ticket` is its label, `pr` its stored PR number (a
+    /// negative one gives `None`). The one constructor of a `Merge` from an item.
+    pub(crate) fn merge_of(ticket: String, pr: Option<i64>) -> Self {
+        Self::Merge {
+            ticket,
+            pr: pr.and_then(|n| u64::try_from(n).ok()),
+        }
+    }
+}
+
+/// A thing's one wait: the `person` request if there is one, else the `resource` that holds it.
+/// The one place that decides person before resource, for queue items and runs alike.
+pub fn run_wait(person: Option<PersonRequest>, resource: Option<ResourceWait>) -> Option<Wait> {
+    match person {
+        Some(request) => Some(Wait::Person(request)),
+        None => resource.map(Wait::Resource),
+    }
+}
+
 /// `n` with its English ordinal suffix: 1st, 2nd, 3rd, 4th, 11th, 21st.
 fn ordinal(n: u32) -> String {
     let suffix = match (n % 10, n % 100) {
@@ -682,6 +702,30 @@ mod tests {
             ResourceWait::InLine { position: 2 },
             ResourceWait::RunnerStopped,
         ]
+    }
+
+    #[test]
+    fn a_merge_wait_keeps_a_stored_pr_number_and_drops_a_negative_one() {
+        let merge = |pr| ResourceWait::merge_of("r#1".into(), pr);
+        assert_eq!(
+            merge(Some(7)),
+            ResourceWait::Merge {
+                ticket: "r#1".into(),
+                pr: Some(7)
+            }
+        );
+        assert_eq!(
+            merge(Some(-1)),
+            ResourceWait::Merge {
+                ticket: "r#1".into(),
+                pr: None
+            }
+        );
+        assert_eq!(run_wait(None, None), None);
+        assert_eq!(
+            run_wait(None, Some(ResourceWait::RunnerStopped)),
+            Some(Wait::Resource(ResourceWait::RunnerStopped))
+        );
     }
 
     #[test]

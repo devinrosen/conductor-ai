@@ -65,6 +65,7 @@ pub mod parking;
 pub mod person;
 pub mod readiness;
 pub mod retry;
+pub mod run_wait;
 pub mod runner;
 pub mod slots;
 pub mod wait;
@@ -92,6 +93,7 @@ pub use retry::{
     RetryAction, RetryOption, RetryOutcome, RetryPlan, RetryRefusal, RetryRefusalReason,
     RetryRequest,
 };
+pub use run_wait::{run_wait_for, RunWaits};
 pub use runner::RunnerStatus;
 pub use slots::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer, WaitingForSlot};
 pub use wait::{
@@ -434,6 +436,20 @@ pub fn list_items(conn: &Connection) -> Result<Vec<QueueItem>> {
     query_collect(
         conn,
         &format!("{ITEM_SELECT} ORDER BY q.position, q.id"),
+        [],
+        row_to_item,
+    )
+}
+
+/// The items that aren't finished, in queue order: the live queue, bounded by what is in flight
+/// and not by the history.
+pub(crate) fn list_live_items(conn: &Connection) -> Result<Vec<QueueItem>> {
+    query_collect(
+        conn,
+        &format!(
+            "{ITEM_SELECT} WHERE {} ORDER BY q.position, q.id",
+            crate::waits::live_queue_item_sql("q")
+        ),
         [],
         row_to_item,
     )
