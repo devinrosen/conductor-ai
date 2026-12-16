@@ -974,7 +974,7 @@ pub(super) fn beat(
 /// Fire `queue.empty` when the queue went from something to run to nothing. Busy means an
 /// item is `pending`, `ready`, `running`, `gated`, `approved` or `merging`, or is being fixed.
 /// `queue.empty`'s parked items by what they mean to a person: `<repo>#<n>` of each.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParkedBuckets {
     /// The ones that failed, ...
     pub failed: Vec<String>,
