@@ -3705,6 +3705,25 @@ fn test_delete_ignores_pr_merged_before_worktree_was_created() {
 /// branch, not the default branch) still counts as merged (#3917).
 #[test]
 fn test_delete_branch_merged_into_base_branch_is_merged() {
+    assert_eq!(
+        delete_release_based_worktree_merged_into("release/1.0"),
+        WorktreeStatus::Merged
+    );
+}
+
+/// The default branch still counts when the worktree has a base branch the work
+/// never reached (#3917).
+#[test]
+fn test_delete_branch_merged_into_default_branch_only_is_merged() {
+    assert_eq!(
+        delete_release_based_worktree_merged_into("main"),
+        WorktreeStatus::Merged
+    );
+}
+
+/// Delete a worktree whose base branch is `release/1.0` and whose work was merged
+/// into `target` only, with no merged PR, and return the recorded status.
+fn delete_release_based_worktree_merged_into(target: &str) -> WorktreeStatus {
     let conn = crate::test_helpers::setup_db();
     let config = Config::default();
     let (tmp, _remote, local) = setup_repo_and_register(&conn, &config, "base-merged");
@@ -3726,8 +3745,8 @@ fn test_delete_branch_merged_into_base_branch_is_merged() {
     git(&["add", "fix.txt"], &wt_path);
     git(&["commit", "-m", "fix"], &wt_path);
 
-    // Merge into the release branch only; main never sees the commit.
-    git(&["checkout", "release/1.0"], &local);
+    // Merge into `target` only; the other branch never sees the commit.
+    git(&["checkout", target], &local);
     git(&["merge", "--no-ff", "-m", "merge fix", branch], &local);
     git(&["checkout", "main"], &local);
 
@@ -3739,10 +3758,9 @@ fn test_delete_branch_merged_into_base_branch_is_merged() {
     .unwrap();
     let mgr = WorktreeManager::new(&conn, &config);
 
-    let wt = mgr
-        .delete_with_merge_check("base-merged", "feat-rel-fix", |_, _| None)
-        .unwrap();
-    assert_eq!(wt.status, WorktreeStatus::Merged);
+    mgr.delete_with_merge_check("base-merged", "feat-rel-fix", |_, _| None)
+        .unwrap()
+        .status
 }
 
 // ---- ticket resolution and rollback in create() / adopt() (#3712) ----
