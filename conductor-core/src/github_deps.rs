@@ -122,12 +122,34 @@ fn clause_text(rest: &str) -> &str {
     rest
 }
 
+/// Whether the clause starting at byte `at` sits inside double quotes or parentheses,
+/// judged by the text before it on its own line: an unclosed `(`, an odd number of
+/// straight `"`, or more `“` than `”`. Scoping to one line means a stray mark earlier in
+/// the body can't hide a later real clause.
+fn inside_quote_or_paren(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let (mut parens, mut straight, mut curly_open, mut curly_close) = (0usize, 0usize, 0, 0);
+    for ch in text[line_start..at].chars() {
+        match ch {
+            '(' => parens += 1,
+            ')' => parens = parens.saturating_sub(1),
+            '"' => straight += 1,
+            '\u{201C}' => curly_open += 1,
+            '\u{201D}' => curly_close += 1,
+            _ => {}
+        }
+    }
+    parens > 0 || straight % 2 == 1 || curly_open > curly_close
+}
+
 /// Parse an issue body into its `Part k/M of #U` header and the refs named by its
 /// `Depends on` / `Blocked by` clauses, in first-seen order without duplicates.
 ///
 /// Clauses must start with the capitalised phrase (the sentence-start convention the
 /// tickets use), so prose like "depends on whether…" doesn't match. A missed edge in odd
-/// prose is preferred to an invented one, because a false edge stalls the queue.
+/// prose is preferred to an invented one, because a false edge stalls the queue. For the
+/// same reason, a clause inside double quotes or parentheses is example text and is
+/// ignored (see `inside_quote_or_paren`).
 pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
     let text = strip_code_and_quotes(body);
 
@@ -148,6 +170,9 @@ pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
         }
     };
     for m in CLAUSE_START_RE.find_iter(&text) {
+        if inside_quote_or_paren(&text, m.start()) {
+            continue;
+        }
         let clause = clause_text(&text[m.end()..]);
         let clause = PAREN_RE.replace_all(clause, "");
 
@@ -422,6 +447,36 @@ mod tests {
         assert_eq!(parse_body("Depends on #1 (see #2)").1, vec![issue(1)]);
         assert_eq!(parse_body("Depends on #1; uses #3491").1, vec![issue(1)]);
         assert_eq!(parse_body("Depends on #1 and #1").1, vec![issue(1)]);
+    }
+
+    #[test]
+    fn quoted_or_parenthesized_example_clauses_are_ignored() {
+        let several =
+            "Several blockers: \"Blocked by #90 and #88\", each a link when it is queued.";
+        let root = "- **Where the queue collapses blockers to the one at the root** (\"Blocked by #412, which needs you\"), the link opens that root item.";
+        assert!(parse_body(several).1.is_empty());
+        assert!(parse_body(root).1.is_empty());
+        assert!(
+            parse_body("Several blockers: \u{201C}Blocked by #90 and #88\u{201D}.")
+                .1
+                .is_empty()
+        );
+        assert!(parse_body("See the note (Blocked by #5).").1.is_empty());
+        assert!(parse_body(&format!("{several}\n{root}\n")).1.is_empty());
+
+        // Balanced marks, or a stray mark on an earlier line, don't hide a real clause.
+        assert_eq!(
+            parse_body("Some \"quoted\" text. Blocked by #7").1,
+            vec![issue(7)]
+        );
+        assert_eq!(
+            parse_body("Line with a stray \" quote\nBlocked by #8").1,
+            vec![issue(8)]
+        );
+        assert_eq!(
+            parse_body("Part 2/4 of #1 (x). Depends on part 1").1,
+            vec![part(1)]
+        );
     }
 
     #[test]
