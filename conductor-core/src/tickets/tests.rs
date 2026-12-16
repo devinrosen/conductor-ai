@@ -2196,9 +2196,7 @@ fn test_get_ready_tickets_unfinished_run_excluded() {
 
 #[test]
 fn test_get_ready_tickets_ended_run_not_excluded() {
-    // `stopped` is in TERMINAL_RUN_STATUSES_SQL but the workflow_runs CHECK
-    // constraint doesn't allow it, so it can't be inserted here.
-    for status in ["completed", "failed", "cancelled"] {
+    for status in ["completed", "failed", "cancelled", "stopped"] {
         assert_eq!(
             ready_count_with_runs(&[status]),
             1,
