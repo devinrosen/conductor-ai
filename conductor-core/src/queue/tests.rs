@@ -2015,7 +2015,11 @@ fn assert_clear_keeps_alpha1(f: &Fixture, why: &str) {
     let report = clear_items(&f.conn, None).unwrap();
     assert_eq!(item_labels(&report.removed), rest, "{why}");
     assert_eq!(item_labels(&report.in_flight), ["alpha#1"], "{why}");
-    assert_eq!(item_labels(&list_items(&f.conn).unwrap()), ["alpha#1"], "{why}");
+    assert_eq!(
+        item_labels(&list_items(&f.conn).unwrap()),
+        ["alpha#1"],
+        "{why}"
+    );
 }
 
 #[test]
