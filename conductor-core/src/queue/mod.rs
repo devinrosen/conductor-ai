@@ -699,7 +699,7 @@ fn in_flight(conn: &Connection, item: &QueueItem) -> Result<bool> {
 enum Deletion {
     Deleted,
     /// Kept because it is in flight: the row as read now.
-    InFlight(QueueItem),
+    InFlight(Box<QueueItem>),
     /// There is no such row.
     Missing,
 }
@@ -713,7 +713,7 @@ fn delete_if_not_in_flight(conn: &Connection, item_id: &str) -> Result<Deletion>
         return Ok(Deletion::Missing);
     };
     if in_flight(conn, &now)? {
-        return Ok(Deletion::InFlight(now));
+        return Ok(Deletion::InFlight(Box::new(now)));
     }
     conn.execute(
         "DELETE FROM queue_items WHERE id = :id",
@@ -823,7 +823,7 @@ fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> 
     for item in to_remove {
         match delete_if_not_in_flight(&tx, &item.id)? {
             Deletion::Deleted => removed.push(item),
-            Deletion::InFlight(now) => kept.push(now),
+            Deletion::InFlight(now) => kept.push(*now),
             Deletion::Missing => {}
         }
     }
