@@ -248,3 +248,33 @@ pub fn needs_person_reason(
     let req = person_request(item, waiting_gate, None, None, now)?;
     NeedsPerson::of_request(&req, waiting_gate.is_some(), now)
 }
+
+/// The command a person runs to answer the queue item `item_id`'s request of `kind`, for a
+/// client that shows one line (the TUI's Needs you list, #3930). The same `next:` commands
+/// `conductor queue wait` prints: a sign-off is approved, a not-ready ticket is answered on
+/// the ticket or started anyway, and a failed or already-fixed item takes the retry its plan
+/// recommends. `None` for any other kind, or when the item is gone.
+pub fn recommended_command(
+    conn: &rusqlite::Connection,
+    item_id: &str,
+    kind: &PersonRequestKind,
+) -> crate::error::Result<Option<String>> {
+    let Some(item) = super::find_item(conn, item_id)? else {
+        return Ok(None);
+    };
+    let label = item.label();
+    Ok(match kind {
+        PersonRequestKind::MergeSignOff { .. } => Some(format!("conductor queue approve {label}")),
+        PersonRequestKind::NotReady => Some(format!(
+            "answer on the ticket ({}), or conductor queue approve {label}",
+            item.ticket_url
+        )),
+        PersonRequestKind::Failed | PersonRequestKind::AlreadyFixed => {
+            Some(match super::retry::retry_plan_or_none(conn, &item) {
+                Some(plan) => plan.command(&label),
+                None => format!("conductor queue retry {label}"),
+            })
+        }
+        _ => None,
+    })
+}

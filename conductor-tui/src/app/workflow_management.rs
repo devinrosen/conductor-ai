@@ -95,6 +95,25 @@ fn open_bg_db(db_path: &std::path::Path) -> Result<rusqlite::Connection, String>
     conductor_core::db::open_database(db_path).map_err(|e| e.to_string())
 }
 
+/// The approve/reject modal for the gate `step_id` of run `run_id`, nothing typed or checked.
+pub(super) fn gate_action_modal(
+    run_id: String,
+    step_id: String,
+    gate_prompt: String,
+    options: Vec<String>,
+) -> Modal {
+    Modal::GateAction {
+        run_id,
+        step_id,
+        gate_prompt,
+        feedback: String::new(),
+        selected: vec![false; options.len()],
+        focused_option: 0,
+        scroll_offset: 0,
+        options,
+    }
+}
+
 /// The gate modal's feedback text as stored: `None` when nothing was typed.
 fn gate_feedback(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
@@ -1645,17 +1664,12 @@ impl App {
                     .as_deref()
                     .map(conductor_core::workflow::helpers::parse_gate_options)
                     .unwrap_or_default();
-                let n = options.len();
-                self.state.modal = Modal::GateAction {
-                    run_id: run_id.clone(),
-                    step_id: step.id.clone(),
-                    gate_prompt: step.gate_prompt.unwrap_or_default(),
-                    feedback: String::new(),
-                    selected: vec![false; n],
-                    focused_option: 0,
-                    scroll_offset: 0,
+                self.state.modal = gate_action_modal(
+                    run_id.clone(),
+                    step.id.clone(),
+                    step.gate_prompt.unwrap_or_default(),
                     options,
-                };
+                );
             } else {
                 self.state.status_message = Some("No waiting gate found".to_string());
             }

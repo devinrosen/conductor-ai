@@ -10,13 +10,16 @@
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::AgentManager;
+use crate::agent::{AgentManager, FeedbackRequest};
 use crate::config::Config;
 use crate::error::{ConductorError, Result};
 use crate::queue::{self, QueueItemSource};
 use crate::repo::RepoManager;
 use crate::tickets::{Ticket, TicketSyncer};
-use crate::waits::{collect_waits, AgentQuestionSource, GateSource, PersonRequest, Subject, Wait};
+use crate::waits::{
+    collect_waits, AgentQuestionSource, GateSource, PersonRequest, PersonRequestKind, ResourceWait,
+    Subject, Wait,
+};
 use crate::worktree::{Worktree, WorktreeManager};
 
 /// Every open person request, oldest first.
@@ -36,6 +39,85 @@ pub struct NeedsYouEntry {
     pub request: PersonRequest,
     /// What the request is about, to show it without more lookups.
     pub about: RequestAbout,
+}
+
+impl NeedsYouEntry {
+    /// `<repo>#<ticket>`, else the run that asks, else the subject's own id. The label the CLI
+    /// and the TUI show for the request.
+    pub fn subject_label(&self) -> String {
+        if let (Some(repo), Some(ticket)) = (&self.about.repo, &self.about.ticket) {
+            return format!("{repo}#{ticket}");
+        }
+        if let Some(run_id) = &self.about.run_id {
+            return run_id.clone();
+        }
+        match &self.request.subject {
+            Subject::QueueItem { id } | Subject::Run { id } | Subject::AgentRun { id } => {
+                id.clone()
+            }
+        }
+    }
+}
+
+/// What answers a person request, for a client that acts on it.
+#[derive(Debug, Clone)]
+pub enum AnswerTarget {
+    /// An open gate of a run: approve or reject it.
+    Gate {
+        run_id: String,
+        step_id: String,
+        gate_prompt: String,
+        options: Vec<String>,
+    },
+    /// An agent run's pending question.
+    Question(Box<FeedbackRequest>),
+    /// A queue item: the command that answers it, when its plan recommends one.
+    Queue { command: Option<String> },
+    /// The gate or question was answered since the request was listed.
+    Gone,
+}
+
+/// What answers `request`: the agent run's pending question, the open gate of the run that
+/// asks (else the subject run), or a queue item's recommended command. A failed lookup is an
+/// `Err`, never `Gone`, so a caller can tell a database error from an answered request.
+pub fn answer_target(conn: &Connection, request: &PersonRequest) -> Result<AnswerTarget> {
+    if request.kind == PersonRequestKind::Question {
+        let agent_run = match (&request.asker, &request.subject) {
+            (Some(Subject::AgentRun { id }), _) | (_, Subject::AgentRun { id }) => id,
+            _ => return Ok(AnswerTarget::Gone),
+        };
+        return Ok(
+            match AgentManager::new(conn).pending_feedback_for_run(agent_run)? {
+                Some(fb) => AnswerTarget::Question(Box::new(fb)),
+                None => AnswerTarget::Gone,
+            },
+        );
+    }
+    let gate_run = match (&request.asker, &request.subject) {
+        (Some(Subject::Run { id }), _) | (None, Subject::Run { id }) => Some(id),
+        _ => None,
+    };
+    if let Some(run_id) = gate_run {
+        return Ok(match crate::workflow::find_waiting_gate(conn, run_id)? {
+            Some(step) => AnswerTarget::Gate {
+                run_id: run_id.clone(),
+                options: step
+                    .gate_options
+                    .as_deref()
+                    .map(crate::workflow::helpers::parse_gate_options)
+                    .unwrap_or_default(),
+                step_id: step.id,
+                gate_prompt: step.gate_prompt.unwrap_or_default(),
+            },
+            None => AnswerTarget::Gone,
+        });
+    }
+    match &request.subject {
+        Subject::QueueItem { id } => Ok(AnswerTarget::Queue {
+            command: queue::recommended_command(conn, id, &request.kind)?,
+        }),
+        _ => Ok(AnswerTarget::Gone),
+    }
 }
 
 /// What a request is about. `request.subject` holds only a type and an id, so this carries
@@ -66,21 +148,34 @@ pub struct RequestAbout {
 /// about. Reads the database only. A lookup for `about` that fails is logged and leaves its
 /// fields `null`, so one stale row can't fail the list.
 pub fn needs_you(conn: &Connection, config: &Config) -> Result<NeedsYou> {
+    needs_you_and_resources(conn, config).map(|(needs, _)| needs)
+}
+
+/// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
+/// TUI's Needs you list shows them as one summary line (#3930).
+pub fn needs_you_and_resources(
+    conn: &Connection,
+    config: &Config,
+) -> Result<(NeedsYou, Vec<ResourceWait>)> {
     let queue_items = QueueItemSource::new(config);
     // This order is the tie-break order for requests with the same `since`.
     let waits = collect_waits(conn, &[&GateSource, &queue_items, &AgentQuestionSource])?;
-    let requests = waits
+    let mut people = Vec::new();
+    let mut resources = Vec::new();
+    for (_, wait) in waits {
+        match wait {
+            Wait::Person(request) => people.push(request),
+            Wait::Resource(resource) => resources.push(resource),
+        }
+    }
+    let requests = people
         .into_iter()
-        .filter_map(|(_, wait)| match wait {
-            Wait::Person(request) => Some(request),
-            Wait::Resource(_) => None,
-        })
         .map(|request| NeedsYouEntry {
             about: about(conn, config, &request),
             request,
         })
         .collect();
-    Ok(NeedsYou { requests })
+    Ok((NeedsYou { requests }, resources))
 }
 
 /// What `request` is about, from its subject.
@@ -426,6 +521,23 @@ mod tests {
     }
 
     #[test]
+    fn resource_waits_come_beside_the_requests() {
+        let (conn, config) = seeded();
+        let (needs, resources) = needs_you_and_resources(&conn, &config).unwrap();
+        assert_eq!(needs, needs_you(&conn, &config).unwrap());
+        // Ticket 9 is pending with no runner: it waits on a resource, not a person.
+        assert!(!resources.is_empty(), "{resources:?}");
+        let item = queue::resolve_item(&conn, "test-repo#9").unwrap().id;
+        assert!(
+            !needs
+                .requests
+                .iter()
+                .any(|e| e.request.subject == Subject::QueueItem { id: item.clone() }),
+            "{needs:?}"
+        );
+    }
+
+    #[test]
     fn every_about_key_is_serialized() {
         let (conn, config) = seeded();
         let v = serde_json::to_value(needs_you(&conn, &config).unwrap()).unwrap();
@@ -495,6 +607,55 @@ mod tests {
         let got = about(&conn, &config, &request(subject(), None));
         assert_eq!(got.run_id.as_deref(), Some("gone"));
         assert_eq!(got.workflow.as_deref(), Some("ticket-to-pr"));
+    }
+
+    #[test]
+    fn subject_label_falls_back_to_the_run_then_the_subject_id() {
+        let entry = |subject: Subject, about: RequestAbout| NeedsYouEntry {
+            request: request(subject, None),
+            about,
+        };
+        let ticketed = entry(
+            Subject::Run { id: "r1".into() },
+            RequestAbout {
+                repo: Some("conductor-ai".into()),
+                ticket: Some("7".into()),
+                run_id: Some("run-9".into()),
+                ..RequestAbout::default()
+            },
+        );
+        assert_eq!(ticketed.subject_label(), "conductor-ai#7");
+        let run = entry(
+            Subject::Run { id: "r1".into() },
+            RequestAbout {
+                run_id: Some("run-9".into()),
+                ..RequestAbout::default()
+            },
+        );
+        assert_eq!(run.subject_label(), "run-9");
+        let bare = entry(
+            Subject::AgentRun { id: "a1".into() },
+            RequestAbout::default(),
+        );
+        assert_eq!(bare.subject_label(), "a1");
+    }
+
+    #[test]
+    fn answer_target_is_gone_for_an_unknown_gate_and_an_err_for_a_failed_lookup() {
+        let (conn, _config) = seeded();
+        let missing = request(Subject::Run { id: "nope".into() }, None);
+        assert!(matches!(
+            answer_target(&conn, &missing).unwrap(),
+            AnswerTarget::Gone
+        ));
+        let gate = request(Subject::Run { id: "g1".into() }, None);
+        assert!(matches!(
+            answer_target(&conn, &gate).unwrap(),
+            AnswerTarget::Gate { .. }
+        ));
+        // A broken database is an error, not an answered request.
+        conn.execute_batch("DROP TABLE workflow_run_steps").unwrap();
+        assert!(answer_target(&conn, &gate).is_err());
     }
 
     #[test]

@@ -167,6 +167,7 @@ fn data_refreshed_updates_repos() {
             repo_agent_events_id: None,
             workflow_run_estimates: std::collections::HashMap::new(),
             completed_token_totals_by_worktree: std::collections::HashMap::new(),
+            needs_you: crate::state::NeedsYouView::default(),
         },
     )));
 

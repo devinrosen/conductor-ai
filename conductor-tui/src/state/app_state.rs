@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use conductor_core::github::GithubPr;
 use conductor_core::repo::Repo;
 use conductor_core::tickets::Ticket;
-use conductor_core::workflow::{FailedOrStopped, PendingGateRow, WorkflowRunStatus};
+use conductor_core::workflow::{FailedOrStopped, WorkflowRunStatus};
 use conductor_core::worktree::Worktree;
 use ratatui::widgets::ListState;
 
@@ -51,11 +51,12 @@ pub struct AppState {
     pub detail_prs: Vec<GithubPr>,
     /// `detail_prs` narrowed by the PRs pane's search; `detail_pr_index` indexes into this.
     pub filtered_detail_prs: Vec<GithubPr>,
-    pub detail_gates: Vec<PendingGateRow>,
+    /// The Needs you list, the same in every view; loaded off the main thread.
+    pub needs_you: super::NeedsYouView,
     pub detail_wt_index: usize,
     pub detail_ticket_index: usize,
     pub detail_pr_index: usize,
-    pub detail_gate_index: usize,
+    pub needs_you_index: usize,
     /// When the PR list was last successfully fetched (None = never).
     pub pr_last_fetched_at: Option<std::time::Instant>,
 
@@ -241,11 +242,11 @@ impl AppState {
             detail_tickets: Vec::new(),
             detail_prs: Vec::new(),
             filtered_detail_prs: Vec::new(),
-            detail_gates: Vec::new(),
+            needs_you: super::NeedsYouView::default(),
             detail_wt_index: 0,
             detail_ticket_index: 0,
             detail_pr_index: 0,
-            detail_gate_index: 0,
+            needs_you_index: 0,
             pr_last_fetched_at: None,
             filtered_tickets: Vec::new(),
             filtered_detail_tickets: Vec::new(),
@@ -758,7 +759,7 @@ impl AppState {
                     self.workflow_def_index,
                     self.visible_workflow_def_indices().len(),
                 ),
-                WorkflowsFocus::Gates => (self.detail_gate_index, self.detail_gates.len()),
+                WorkflowsFocus::Gates => (self.needs_you_index, self.needs_you.rows.len()),
                 WorkflowsFocus::Runs => (
                     self.workflow_run_index,
                     self.visible_workflow_run_rows_len(),
@@ -811,7 +812,7 @@ impl AppState {
         if self.column_focus == ColumnFocus::Workflow {
             match self.workflows_focus {
                 WorkflowsFocus::Defs => self.workflow_def_index = index,
-                WorkflowsFocus::Gates => self.detail_gate_index = index,
+                WorkflowsFocus::Gates => self.needs_you_index = index,
                 WorkflowsFocus::Runs => self.workflow_run_index = index,
             }
             return;
