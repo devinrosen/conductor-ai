@@ -3188,7 +3188,9 @@ fn queue_empty_fires_once_when_the_last_item_is_done() {
         assert_eq!(empties[0].parked, 1);
         assert_eq!(empties[0].parked_tickets, vec!["alpha#2".to_string()]);
         assert_eq!(empties[0].buckets.failed, vec!["alpha#2".to_string()]);
-        assert!(empties[0].buckets.needs_sign_off.is_empty() && empties[0].buckets.waiting.is_empty());
+        assert!(
+            empties[0].buckets.needs_sign_off.is_empty() && empties[0].buckets.waiting.is_empty()
+        );
         // The failure needs a person, so its park was announced too.
         let parked = f.host.parked.borrow();
         assert_eq!(parked.len(), 1, "{parked:?}");
