@@ -973,7 +973,7 @@ mod tests {
 
     #[test]
     fn test_set_remote_url_and_slug_by_id() {
-        let conn = setup_db();
+        let conn = crate::test_helpers::setup_db();
         let config = Config::default();
 
         set_remote_url(&conn, "r1", "https://github.com/new/apple.git").unwrap();
