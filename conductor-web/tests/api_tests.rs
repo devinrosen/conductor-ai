@@ -993,7 +993,7 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
         )
         .unwrap();
     let (_, run) = get_json(format!("{runs}/{run_id}")).await;
-    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["person_request"]]);
+    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["person_request", "wait"]]);
     assert!(run["person_request"].is_null(), "{run}");
 }
 
