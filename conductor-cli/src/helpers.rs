@@ -67,6 +67,71 @@ pub(crate) fn repo_for_dir(
     }
 }
 
+/// The registered worktree holding the current directory, with its repo. `None` outside
+/// every registered worktree; a repo's main checkout doesn't count.
+pub(crate) fn worktree_for_cwd(
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+) -> anyhow::Result<
+    Option<(
+        conductor_core::repo::Repo,
+        conductor_core::worktree::Worktree,
+    )>,
+> {
+    let dir = std::env::current_dir()?;
+    let Some(wt) = conductor_core::worktree::WorktreeManager::new(conn, config).find_by_cwd(&dir)?
+    else {
+        return Ok(None);
+    };
+    let repo_mgr = conductor_core::repo::RepoManager::new(conn, config);
+    Ok(Some((repo_mgr.get_by_id(&wt.repo_id)?, wt)))
+}
+
+/// A ticket from a CLI ticket spec: a ULID, `#N`, `N` (or another source ID) or
+/// `<repo>#N`. The repo comes from the spec, then `repo_flag`, then (as a preference
+/// only) the current directory. `tickets get` and `workflow run --ticket` share this.
+/// Returns the ticket and its repo slug. When the match is outside the current
+/// directory's repo, says so on stderr, using `verb` ("showing", "using").
+pub(crate) fn resolve_ticket_arg(
+    conn: &rusqlite::Connection,
+    config: &conductor_core::config::Config,
+    spec: &str,
+    repo_flag: Option<&str>,
+    verb: &str,
+) -> anyhow::Result<(conductor_core::tickets::Ticket, String)> {
+    let syncer = conductor_core::tickets::TicketSyncer::new(conn);
+    let (spec_slug, id) = conductor_core::tickets::split_ticket_spec(spec);
+    if let (Some(a), Some(b)) = (spec_slug, repo_flag) {
+        if a != b {
+            anyhow::bail!("'{spec}' names repo {a}, but --repo is {b}");
+        }
+    }
+    let explicit_repo = match spec_slug.or(repo_flag) {
+        Some(slug) => {
+            Some(conductor_core::repo::RepoManager::new(conn, config).get_by_slug(slug)?)
+        }
+        None => None,
+    };
+    // Only a preference, so a failed lookup counts as "not in a repo".
+    let cwd_repo = std::env::current_dir()
+        .ok()
+        .and_then(|dir| repo_for_dir(conn, config, &dir).ok().flatten());
+    let ticket = syncer.resolve_any_repo(id, explicit_repo.as_ref(), cwd_repo.as_ref())?;
+    let repo_slug = syncer.repo_slug(&ticket)?;
+
+    // The current repo may just not be synced, so say the match is elsewhere. On
+    // stderr, to keep stdout parseable. A ULID is exact and needs no note.
+    if let (None, Some(cwd)) = (&explicit_repo, &cwd_repo) {
+        if ticket.repo_id != cwd.id && ticket.id != id {
+            eprintln!(
+                "note: no ticket {id} in {}; {verb} {repo_slug}#{}",
+                cwd.slug, ticket.source_id
+            );
+        }
+    }
+    Ok((ticket, repo_slug))
+}
+
 pub(crate) fn check_prerequisites() {
     let mut missing = Vec::new();
     if Command::new("gh").arg("--version").output().is_err() {

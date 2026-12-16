@@ -1025,6 +1025,57 @@ pub fn handle_workflow(
                         std::process::exit(1);
                     }
                 }
+            } else if let Some(ticket_spec) = ticket {
+                // Checked before `--repo`, which here names the ticket's repo.
+                let (ticket, repo_slug) = crate::helpers::resolve_ticket_arg(
+                    conn,
+                    config,
+                    &ticket_spec,
+                    repo_flag.as_deref(),
+                    "using",
+                )?;
+                let repo_mgr = RepoManager::new(conn, config);
+                let repo = repo_mgr.get_by_id(&ticket.repo_id)?;
+
+                let workflow = conductor_core::workflow::load_def_for_run(
+                    &repo.local_path,
+                    &repo.local_path,
+                    &name,
+                )?;
+
+                conductor_core::workflow::fill_ticket_id_input(
+                    &workflow,
+                    &mut input_map,
+                    Some(&ticket.id),
+                );
+                conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
+
+                let header = format!(
+                    "Running workflow '{}' ({} nodes) on ticket {}#{}...",
+                    workflow.name,
+                    workflow.total_nodes(),
+                    repo_slug,
+                    ticket.source_id
+                );
+                launch_run(
+                    conn,
+                    config,
+                    &mode,
+                    workflow,
+                    ExecTarget {
+                        worktree_id: None,
+                        working_dir: repo.local_path.clone(),
+                        repo_path: repo.local_path.clone(),
+                        ticket_id: Some(ticket.id.clone()),
+                        repo_id: Some(ticket.repo_id.clone()),
+                        target_label: Some(repo.slug.clone()),
+                    },
+                    ExecOptions {
+                        inputs: input_map,
+                        ..opts
+                    },
+                    &header,
+                )?;
             } else if let Some(repo_slug) = repo_flag {
                 // Repo-targeted workflow run (no worktree)
                 let repo_mgr = RepoManager::new(conn, config);
@@ -1115,62 +1166,37 @@ pub fn handle_workflow(
                     },
                     &header,
                 )?;
-            } else if let Some(ticket_id) = ticket {
-                let syncer = TicketSyncer::new(conn);
-                let ticket = syncer.get_by_id(&ticket_id)?;
-                let repo_mgr = RepoManager::new(conn, config);
-                let repo = repo_mgr.get_by_id(&ticket.repo_id)?;
-
-                let workflow = conductor_core::workflow::load_def_for_run(
-                    &repo.local_path,
-                    &repo.local_path,
-                    &name,
-                )?;
-
-                conductor_core::workflow::fill_ticket_id_input(
-                    &workflow,
-                    &mut input_map,
-                    Some(&ticket_id),
-                );
-                conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
-
-                let header = format!(
-                    "Running workflow '{}' ({} nodes) on ticket {}...",
-                    workflow.name,
-                    workflow.total_nodes(),
-                    ticket_id
-                );
-                launch_run(
-                    conn,
-                    config,
-                    &mode,
-                    workflow,
-                    ExecTarget {
-                        worktree_id: None,
-                        working_dir: repo.local_path.clone(),
-                        repo_path: repo.local_path.clone(),
-                        ticket_id: Some(ticket_id.clone()),
-                        repo_id: Some(ticket.repo_id.clone()),
-                        target_label: Some(repo.slug.clone()),
-                    },
-                    ExecOptions {
-                        inputs: input_map,
-                        ..opts
-                    },
-                    &header,
-                )?;
             } else {
                 // Registered repo plus a worktree, or plus a PR whose linked worktree
                 // the run targets (as MCP's `conductor_run_workflow` resolves it).
-                let repo_slug = repo.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "a repo is required unless --pr, --repo, --workflow-run or --ticket is used"
-                    )
-                })?;
-
-                let repo_mgr = RepoManager::new(conn, config);
-                let r = repo_mgr.get_by_slug(&repo_slug)?;
-                let (wt, wt_label) = if let Some(pr_arg) = pr {
+                // With neither positional (and, here, no --pr: it took the ephemeral
+                // branch alone), the worktree holding the current directory is the target.
+                let (r, cwd_wt) = match repo {
+                    Some(slug) => (RepoManager::new(conn, config).get_by_slug(&slug)?, None),
+                    None => match crate::helpers::worktree_for_cwd(conn, config)? {
+                        Some((r, wt)) => {
+                            // stderr, so --wait/--background keep the run ID first on stdout.
+                            // The background child re-parses the same argv; its parent said it.
+                            if !matches!(mode, LaunchMode::Child(_)) {
+                                eprintln!(
+                                    "Using worktree {}/{} (from the current directory)",
+                                    r.slug, wt.slug
+                                );
+                            }
+                            (r, Some(wt))
+                        }
+                        None => anyhow::bail!(
+                            "a repo and worktree are required unless --pr, --repo, \
+                             --workflow-run or --ticket is used; or run from inside a \
+                             conductor worktree to use it"
+                        ),
+                    },
+                };
+                let repo_slug = r.slug.clone();
+                let (wt, wt_label) = if let Some(wt) = cwd_wt {
+                    let label = format!("{repo_slug}/{}", wt.slug);
+                    (wt, label)
+                } else if let Some(pr_arg) = pr {
                     let pr_number =
                         crate::helpers::parse_pr_arg(&pr_arg).map_err(|e| anyhow::anyhow!(e))?;
                     let wt = crate::helpers::resolve_pr_worktree(

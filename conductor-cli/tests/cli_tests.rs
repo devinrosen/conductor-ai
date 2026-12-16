@@ -1025,6 +1025,165 @@ fn run_wait_json_with(mut cmd: Command, args: &[&str]) -> (Option<i32>, String, 
     (out.status.code(), run_id, summary)
 }
 
+/// The worktree a run targets (`workflow_runs.worktree_id`), and the id of the
+/// registered worktree `slug`.
+#[cfg(unix)]
+fn run_and_wt_ids(home: &std::path::Path, run_id: &str, slug: &str) -> (Option<String>, String) {
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    let run_wt: Option<String> = conn
+        .query_row(
+            "SELECT worktree_id FROM workflow_runs WHERE id = ?1",
+            [run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let wt_id: String = conn
+        .query_row("SELECT id FROM worktrees WHERE slug = ?1", [slug], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    (run_wt, wt_id)
+}
+
+#[cfg(unix)]
+fn workflow_run_count(home: &std::path::Path) -> i64 {
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// #3975: with no `<repo> <worktree>`, a run from inside a registered worktree
+/// targets it and says so on stderr, keeping the run ID line first on stdout.
+#[cfg(unix)]
+#[test]
+fn workflow_run_defaults_to_the_worktree_of_the_current_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let (dir, t7, _t8) = needs_ticket_fixture(home.path(), true);
+
+    let out = conductor_cmd(home.path())
+        .current_dir(dir.path())
+        .args(["workflow", "run", "needs-ticket"])
+        .args(["--wait", "--json", "--timeout", "120"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stdout: {stdout}, stderr: {stderr}");
+    assert!(
+        stderr.contains("Using worktree r/wt (from the current directory)"),
+        "stderr: {stderr}"
+    );
+    let first = stdout.lines().next().unwrap();
+    let id_line: serde_json::Value = serde_json::from_str(first).unwrap();
+    let run_id = id_line["run_id"].as_str().unwrap();
+
+    let (run_wt, wt_id) = run_and_wt_ids(home.path(), run_id, "wt");
+    assert_eq!(run_wt.as_deref(), Some(wt_id.as_str()));
+    let (input, column) = run_ticket_ids(home.path(), run_id);
+    assert_eq!(input.as_deref(), Some(t7.as_str()));
+    assert_eq!(column.as_deref(), Some(t7.as_str()));
+}
+
+/// #3975: outside every registered worktree, the missing target is an error that
+/// suggests running inside one, and no run is created.
+#[cfg(unix)]
+#[test]
+fn workflow_run_outside_a_worktree_suggests_running_inside_one() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    register_worktree_fixture(home.path(), wt.path());
+    let elsewhere = tempfile::tempdir().unwrap();
+
+    conductor_cmd(home.path())
+        .current_dir(elsewhere.path())
+        .args(["workflow", "run", "hello"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("inside a conductor worktree"));
+    assert_eq!(workflow_run_count(home.path()), 0);
+}
+
+/// #3975: an explicit `<repo> <worktree>` wins over the worktree holding the
+/// current directory.
+#[cfg(unix)]
+#[test]
+fn workflow_run_explicit_repo_and_worktree_win_over_the_current_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let wt = setup_valid_workflow_fixture();
+    register_worktree_fixture(home.path(), wt.path());
+    let wt2 = setup_valid_workflow_fixture();
+    {
+        let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+        let repo_id: String = conn
+            .query_row("SELECT id FROM repos WHERE slug = 'r'", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO worktrees (id, repo_id, slug, branch, path, status, created_at) \
+             VALUES (?1, ?2, 'wt2', 'feat/wt2', ?3, 'active', '2026-01-01T00:00:00Z')",
+            rusqlite::params![
+                conductor_core::new_id(),
+                repo_id,
+                wt2.path().to_str().unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    let mut cmd = conductor_cmd(home.path());
+    cmd.current_dir(wt2.path());
+    let (code, run_id, summary) = run_wait_json_with(cmd, &["hello", "r", "wt"]);
+    assert_eq!(code, Some(0), "summary: {summary}");
+    let (run_wt, wt_id) = run_and_wt_ids(home.path(), &run_id, "wt");
+    assert_eq!(run_wt.as_deref(), Some(wt_id.as_str()));
+}
+
+/// #3975: `--ticket` takes a ULID, `#N` (repo from the current directory),
+/// `N --repo <repo>` and `<repo>#N`, and runs on that ticket with no worktree.
+#[cfg(unix)]
+#[test]
+fn workflow_run_ticket_accepts_each_spec_form() {
+    let home = tempfile::tempdir().unwrap();
+    let (dir, t7, _t8) = needs_ticket_fixture(home.path(), false);
+    let elsewhere = tempfile::tempdir().unwrap();
+
+    let cases: [(&[&str], &std::path::Path); 4] = [
+        (&["--ticket", t7.as_str()], elsewhere.path()),
+        (&["--ticket", "#7"], dir.path()),
+        (&["--ticket", "7", "--repo", "r"], elsewhere.path()),
+        (&["--ticket", "r#7"], elsewhere.path()),
+    ];
+    for (flags, cwd) in cases {
+        let mut cmd = conductor_cmd(home.path());
+        cmd.current_dir(cwd);
+        let mut args = vec!["needs-ticket"];
+        args.extend_from_slice(flags);
+        let (code, run_id, summary) = run_wait_json_with(cmd, &args);
+        assert_eq!(code, Some(0), "{flags:?}: summary: {summary}");
+        let (input, column) = run_ticket_ids(home.path(), &run_id);
+        assert_eq!(input.as_deref(), Some(t7.as_str()), "{flags:?}");
+        assert_eq!(column.as_deref(), Some(t7.as_str()), "{flags:?}");
+        let (run_wt, _) = run_and_wt_ids(home.path(), &run_id, "wt");
+        assert_eq!(run_wt, None, "{flags:?}: a ticket run has no worktree");
+    }
+}
+
+/// #3975: a `<repo>#N` ticket whose repo disagrees with `--repo` is refused.
+#[cfg(unix)]
+#[test]
+fn workflow_run_ticket_refuses_a_repo_mismatch() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, _t7, _t8) = needs_ticket_fixture(home.path(), false);
+    let elsewhere = tempfile::tempdir().unwrap();
+
+    conductor_cmd(home.path())
+        .current_dir(elsewhere.path())
+        .args(["workflow", "run", "needs-ticket", "--ticket", "r#7", "--repo", "other"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("names repo r, but --repo is other"));
+    assert_eq!(workflow_run_count(home.path()), 0);
+}
+
 /// #3690: `run --wait --json` prints the run ID first, then `wait --json`'s
 /// summary, and exits 0 when the run completes.
 #[cfg(unix)]
