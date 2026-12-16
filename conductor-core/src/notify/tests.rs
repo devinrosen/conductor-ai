@@ -637,6 +637,7 @@ fn gate_event_with_prompt(gate_prompt: Option<&str>) -> runkon_notify::Event {
         repo_slug: "repo",
         branch: "main",
         ticket_url: None,
+        kind: &crate::waits::PersonRequestKind::Gate,
     })
 }
 
@@ -1248,6 +1249,7 @@ fn every_produced_event_matches_registry() {
                 repo_slug: "repo",
                 branch: "main",
                 ticket_url: None,
+                kind: &crate::waits::PersonRequestKind::Gate,
             }),
             "gate_event",
         );
@@ -1260,6 +1262,7 @@ fn every_produced_event_matches_registry() {
             gate_types: vec![],
             step_ids: vec!["s1", "s2", "s3"],
             count: 3,
+            kind: &crate::waits::PersonRequestKind::Gate,
         }),
         "grouped_gate_event",
     );
@@ -1376,12 +1379,11 @@ fn every_produced_event_matches_registry() {
             pr_number: None,
             pr_url: None,
             reason: "r",
-            sign_off_needed: false,
+            kind: &crate::waits::PersonRequestKind::Failed,
             merge_run_id: None,
             run_id: None,
             failed_step: None,
             dependents: &[],
-            already_fixed: false,
         }),
         "queue_parked_event",
     );
@@ -1938,12 +1940,11 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         pr_number: Some(9),
         pr_url: Some("https://example.com/pull/9"),
         reason: "needs sign-off",
-        sign_off_needed: true,
+        kind: &crate::waits::PersonRequestKind::MergeSignOff { criteria_count: 2 },
         merge_run_id: Some("RUN1"),
         run_id: Some("RUN1"),
         failed_step: None,
         dependents: &[],
-        already_fixed: false,
     });
     assert_eq!(ev.kind, "queue.item_parked");
     assert_eq!(ev.title, "Conductor \u{2014} PR needs sign-off");
@@ -1953,6 +1954,8 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         ev.body
     );
     assert_eq!(ev.fields["sign_off_needed"], "true");
+    assert_eq!(ev.fields["already_fixed"], "false");
+    assert_eq!(ev.fields["kind"], "merge_sign_off");
     assert_eq!(ev.fields["pr_url"], "https://example.com/pull/9");
     assert_eq!(ev.fields["merge_run_id"], "RUN1");
 
@@ -1963,12 +1966,11 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         pr_number: None,
         pr_url: None,
         reason: "checks failing",
-        sign_off_needed: false,
+        kind: &crate::waits::PersonRequestKind::Failed,
         merge_run_id: None,
         run_id: Some("RUN2"),
         failed_step: Some("verify"),
         dependents: &["alpha#8".to_string(), "beta#9".to_string()],
-        already_fixed: false,
     });
     assert_eq!(plain.fields["run_id"], "RUN2");
     assert_eq!(plain.fields["failed_step"], "verify");
@@ -1979,6 +1981,13 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
         plain.body
     );
     assert_eq!(plain.title, "Conductor \u{2014} Queue ticket failed");
+    assert_eq!(
+        plain.body,
+        "alpha#7: checks failing; waiting on it: alpha#8, beta#9"
+    );
+    assert_eq!(plain.fields["kind"], "failed");
+    assert_eq!(plain.fields["sign_off_needed"], "false");
+    assert_eq!(plain.fields["already_fixed"], "false");
     // Only the words changed (#3848): alert hooks filter on the kind and read these fields.
     assert_eq!(plain.kind, "queue.item_parked");
     let mut fields: Vec<&str> = plain.fields.keys().map(String::as_str).collect();
@@ -1989,6 +1998,7 @@ fn queue_parked_event_names_the_pr_and_flags_sign_off() {
             "already_fixed",
             "dependents",
             "failed_step",
+            "kind",
             "merge_run_id",
             "pr_number",
             "pr_url",
@@ -2054,16 +2064,17 @@ fn queue_parked_event_says_already_fixed_confirm() {
         pr_url: None,
         reason: "already fixed on main by abc123: confirm and close the issue \
                  (evidence: https://example.com/7#issuecomment-1)",
-        sign_off_needed: false,
+        kind: &crate::waits::PersonRequestKind::AlreadyFixed,
         merge_run_id: None,
         run_id: Some("RUN1"),
         failed_step: None,
         dependents: &["alpha#8".to_string()],
-        already_fixed: true,
     });
     assert_eq!(ev.kind, "queue.item_parked");
     assert_eq!(ev.title, "Conductor \u{2014} Already fixed, confirm");
     assert_eq!(ev.fields["already_fixed"], "true");
+    assert_eq!(ev.fields["sign_off_needed"], "false");
+    assert_eq!(ev.fields["kind"], "already_fixed");
     assert!(ev.body.contains("already fixed on main"), "{}", ev.body);
     assert!(ev.body.ends_with("; waiting on it: alpha#8"), "{}", ev.body);
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use runkon_notify::{DedupStore, Event, Severity};
 
 use crate::config::NotificationConfig;
+use crate::waits::PersonRequestKind;
 
 use super::catalog::{QUEUE_EMPTY, QUEUE_ITEMS_NOT_READY, QUEUE_ITEM_PARKED};
 use super::{notification_sink_configured, NotifyHooks};
@@ -22,8 +23,12 @@ pub struct QueueParkedArgs<'a> {
     /// The PR's URL when the repo is on GitHub and the PR number is known.
     pub pr_url: Option<&'a str>,
     pub reason: &'a str,
-    /// The item waits for a person's sign-off (`conductor queue approve`).
-    pub sign_off_needed: bool,
+    /// What the parked item asks of a person: its person request's kind (#3928).
+    /// `MergeSignOff` waits for a sign-off (`conductor queue approve`), `AlreadyFixed` for a
+    /// person to confirm and close the ticket (`conductor queue retry --close-as-fixed`,
+    /// #3891), and `Failed` for a decision about the failure. The title and the
+    /// `sign_off_needed` and `already_fixed` fields come from it.
+    pub kind: &'a PersonRequestKind,
     pub merge_run_id: Option<&'a str>,
     /// The failed run: the ticket run or the `verify-and-merge` run.
     pub run_id: Option<&'a str>,
@@ -31,9 +36,6 @@ pub struct QueueParkedArgs<'a> {
     pub failed_step: Option<&'a str>,
     /// `<repo>#<n>` of the items parked with this one because they depend on it.
     pub dependents: &'a [String],
-    /// The run found the ticket already fixed (#3891): a person confirms and closes it
-    /// (`conductor queue retry --close-as-fixed`); nothing failed.
-    pub already_fixed: bool,
 }
 
 /// Build the `queue.item_parked` event. The body names the repo, the ticket and the PR.
@@ -42,9 +44,11 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
         .pr_number
         .map(|n| format!(" (PR #{n})"))
         .unwrap_or_default();
-    let title = if args.sign_off_needed {
+    let sign_off_needed = matches!(args.kind, PersonRequestKind::MergeSignOff { .. });
+    let already_fixed = matches!(args.kind, PersonRequestKind::AlreadyFixed);
+    let title = if sign_off_needed {
         "Conductor \u{2014} PR needs sign-off"
-    } else if args.already_fixed {
+    } else if already_fixed {
         "Conductor \u{2014} Already fixed, confirm"
     } else {
         "Conductor \u{2014} Queue ticket failed"
@@ -74,8 +78,9 @@ pub(crate) fn queue_parked_event(args: &QueueParkedArgs<'_>) -> Event {
             ),
             ("pr_url".into(), args.pr_url.unwrap_or("").to_string()),
             ("reason".into(), args.reason.to_string()),
-            ("sign_off_needed".into(), args.sign_off_needed.to_string()),
-            ("already_fixed".into(), args.already_fixed.to_string()),
+            ("kind".into(), args.kind.as_str().to_string()),
+            ("sign_off_needed".into(), sign_off_needed.to_string()),
+            ("already_fixed".into(), already_fixed.to_string()),
             (
                 "merge_run_id".into(),
                 args.merge_run_id.unwrap_or("").to_string(),

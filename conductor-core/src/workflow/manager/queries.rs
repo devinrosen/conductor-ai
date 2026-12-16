@@ -1174,12 +1174,12 @@ pub fn find_waiting_gate(
 
 /// List all gate steps currently in `waiting` status across all workflow runs.
 ///
-/// Returns `(step, workflow_name, target_label)` tuples. Used by the TUI and
-/// conductor-web pollers to fire cross-process gate-waiting notifications.
+/// Returns `(step, workflow_name, target_label)` tuples. The TUI and conductor-web pollers
+/// use it for `gate.pending_too_long`, and the web for its `WorkflowGateWaiting` event.
 ///
 /// Unlike the shared predicates in `workflow::helpers`, this lists every `waiting` gate type,
-/// `pr_checks` included, answered or not. Notify keeps this behaviour until it moves onto the
-/// wait model (#3928).
+/// `pr_checks` included, answered or not. `gate.waiting` announces only the gates that wait
+/// for a person: [`crate::workflow::list_person_waiting_gates`] (#3928).
 pub fn list_all_waiting_gate_steps(
     conn: &Connection,
 ) -> Result<Vec<(WorkflowRunStep, String, Option<String>)>> {

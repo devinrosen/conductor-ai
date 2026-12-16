@@ -140,9 +140,10 @@ pub use manager::steps::{
     supersede_waiting_gates, update_step_child_run_id, update_step_status, update_step_status_full,
 };
 pub use manager::wait::{
-    classify_run, format_wait_progress, format_wait_summary, gates_to_report, open_gates,
-    wait_for_workflow_run, wait_for_workflow_run_with_progress, RunClass, WaitGateSummary,
-    WaitOptions, WaitOutcome, WaitProgress, WaitStepSummary, WaitSummary,
+    classify_run, format_wait_progress, format_wait_summary, gates_to_report,
+    list_person_waiting_gates, open_gates, wait_for_workflow_run,
+    wait_for_workflow_run_with_progress, RunClass, WaitGateSummary, WaitOptions, WaitOutcome,
+    WaitProgress, WaitStepSummary, WaitSummary,
 };
 pub(crate) use manager::wait::{
     person_gates_in_tree, person_gates_outside, waiting_gates_in_tree, ANCESTORS_CTE,

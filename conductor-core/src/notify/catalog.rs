@@ -256,6 +256,11 @@ const GATE_WAITING_FIELDS: &[EventField] = &[
         "count",
         "Number of gates this notification announces; grouped notifications only",
     ),
+    f(
+        "kind",
+        "What the person is asked: `plan_decisions`, `review_stopped`, `review_pushback`, `release`, `merge_sign_off`, `merge_check`, `merge_confirm` or `gate`; for a grouped notification, the oldest gate's",
+    ),
+    f("asks", "One line saying what the person is asked to do"),
     TIMESTAMP,
 ];
 
@@ -332,12 +337,16 @@ const QUEUE_ITEM_PARKED_FIELDS: &[EventField] = &[
         "Why the item failed, needs a sign-off or is already fixed, one line",
     ),
     f(
+        "kind",
+        "What the item asks of a person, from its person request: `failed`, `merge_sign_off` or `already_fixed`",
+    ),
+    f(
         "sign_off_needed",
-        "`true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false`",
+        "`true` when `conductor queue approve` resumes it (the review was a COMMENT), else `false`; `kind` is `merge_sign_off`",
     ),
     f(
         "already_fixed",
-        "`true` when the run found the ticket already fixed on the base and a person confirms it (`conductor queue retry --close-as-fixed`), else `false`",
+        "`true` when the run found the ticket already fixed on the base and a person confirms it (`conductor queue retry --close-as-fixed`), else `false`; `kind` is `already_fixed`",
     ),
     f(
         "merge_run_id",
@@ -467,7 +476,7 @@ pub const EVENTS: &[EventSpec] = &[
     },
     EventSpec {
         name: GATE_WAITING,
-        description: "A workflow gate is waiting for a person (approval, review, CI)",
+        description: "A workflow gate waits for a person (a plan, review, merge or release gate); `kind` names which. PR checks and approvals don't send it",
         is_workflow: false,
         fields: GATE_WAITING_FIELDS,
     },

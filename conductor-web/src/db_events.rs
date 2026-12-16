@@ -25,7 +25,7 @@ use conductor_core::notify::{
     NOTIFY_MAX_AGE_SECS,
 };
 use conductor_core::queue::{self, runner, QueueStatus};
-use conductor_core::waits::{classify_waiting_gate, GateWait, PersonRequestKind};
+use conductor_core::waits::{person_kind_of_gate, PersonRequestKind};
 use rusqlite::Connection;
 
 use crate::events::ConductorEvent;
@@ -78,19 +78,28 @@ fn collect_new<T>(
     seen.retain(|id| current.contains(id.as_str()));
 }
 
-/// Every pending feedback request and waiting gate.
-fn list_pending(conn: &Connection) -> Result<(Vec<FeedbackRequest>, Vec<WaitingGate>)> {
-    Ok((
-        AgentManager::new(conn).list_all_pending_feedback_requests()?,
-        conductor_core::workflow::list_all_waiting_gate_steps(conn)?,
-    ))
+/// What one tick reads: every pending feedback request, every waiting gate (for the bus's
+/// `WorkflowGateWaiting` events) and the gates that wait for a person (for `gate.waiting`).
+struct Pending {
+    feedback: Vec<FeedbackRequest>,
+    gates: Vec<WaitingGate>,
+    person_gates: Vec<WaitingGate>,
+}
+
+fn list_pending(conn: &Connection) -> Result<Pending> {
+    Ok(Pending {
+        feedback: AgentManager::new(conn).list_all_pending_feedback_requests()?,
+        gates: conductor_core::workflow::list_all_waiting_gate_steps(conn)?,
+        person_gates: conductor_core::workflow::list_person_waiting_gates(conn)?,
+    })
 }
 
 /// Run one tick for pending feedback requests and waiting gates: fire their hooks, and
 /// return the events the caller should emit on the bus.
 ///
 /// Both work from one listing but claim separate keys, so an item the TUI already announced
-/// through hooks still gets its bus event.
+/// through hooks still gets its bus event. Hooks announce only the gates that wait for a
+/// person; the bus gets every waiting gate, with no kind for one that waits on a resource.
 pub fn poll_pending(
     detector: &mut DbEventDetector,
     notifier: &mut PendingNotifier,
@@ -99,9 +108,9 @@ pub fn poll_pending(
     hooks: NotifyHooks<'_>,
     now: DateTime<Utc>,
 ) -> Result<Vec<ConductorEvent>> {
-    let (feedback, gates) = list_pending(conn)?;
-    notifier.poll(conn, config, hooks, now, &feedback, &gates);
-    Ok(detector.poll_items(conn, now, &feedback, &gates))
+    let p = list_pending(conn)?;
+    notifier.poll(conn, config, hooks, now, &p.feedback, &p.person_gates);
+    Ok(detector.poll_items(conn, now, &p.feedback, &p.gates))
 }
 
 impl DbEventDetector {
@@ -109,8 +118,8 @@ impl DbEventDetector {
     /// [`Self::poll_items`]; the web loop calls [`poll_pending`], which also fires hooks.
     #[cfg(test)]
     pub fn poll(&mut self, conn: &Connection, now: DateTime<Utc>) -> Result<Vec<ConductorEvent>> {
-        let (feedback, gates) = list_pending(conn)?;
-        Ok(self.poll_items(conn, now, &feedback, &gates))
+        let p = list_pending(conn)?;
+        Ok(self.poll_items(conn, now, &p.feedback, &p.gates))
     }
 
     /// Return the events to emit on the bus for the items not yet announced there.
@@ -178,21 +187,14 @@ impl DbEventDetector {
 }
 
 /// The person request kind of a waiting gate, as `PersonRequestKind`'s tag; `None` for a gate
-/// that waits on a resource. A classification that fails is logged and gives `gate`, as the
-/// wait model does.
+/// that waits on a resource. A classification that fails gives `gate`, as the wait model does
+/// ([`person_kind_of_gate`]).
 fn gate_kind(
     conn: &Connection,
     step: &conductor_core::workflow::WorkflowRunStep,
     workflow_name: &str,
 ) -> Option<String> {
-    match classify_waiting_gate(conn, step, workflow_name) {
-        Ok(GateWait::Person(kind)) => Some(kind.as_str().to_string()),
-        Ok(GateWait::Resource(_)) => None,
-        Err(e) => {
-            tracing::warn!(step_id = %step.id, "classifying gate failed: {e}");
-            Some(PersonRequestKind::Gate.as_str().to_string())
-        }
-    }
+    person_kind_of_gate(conn, step, workflow_name).map(|k| k.as_str().to_string())
 }
 
 /// Notices when what `GET /api/queue` returns has changed since the last poll.
@@ -509,6 +511,24 @@ mod tests {
         expected.sort();
         let cfg = conductor_core::config::Config::default();
         assert_eq!(event_ids(&tick(&conn, &cfg)), expected);
+    }
+
+    /// A `pr_checks` gate waits on a resource: the bus still gets its event, but no
+    /// `gate.waiting` hook fires (#3928).
+    #[test]
+    fn a_pr_checks_gate_gets_an_event_but_no_hook() {
+        let (_tmp, conn) = open();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fired");
+        let (run_id, _) = add_gate(&conn);
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'completed' WHERE workflow_run_id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+        let checks = add_gate_step_of(&conn, &run_id, "ci", GateType::PrChecks);
+        assert_eq!(event_ids(&tick(&conn, &cfg_with_hook(&out))), [checks]);
+        assert!(hook_lines(&out, 0).is_empty());
     }
 
     fn queue_ticket(conn: &Connection) -> String {

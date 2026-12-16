@@ -242,7 +242,7 @@ pub fn spawn_db_poller(
                             config.notify_hooks(),
                             chrono::Utc::now(),
                             &payload.pending_feedback_requests,
-                            &payload.waiting_gate_steps,
+                            &payload.person_gate_steps,
                         );
 
                         // Fire session.idle for interactive sessions idle past the delay.
@@ -257,21 +257,13 @@ pub fn spawn_db_poller(
                         // Fire gate-pending-too-long notifications for any gate step that has
                         // been waiting past the configured threshold.
                         {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
+                            let now = chrono::Utc::now();
                             for (step, workflow_name, target_label) in &payload.waiting_gate_steps {
                                 if let Some(ref started_at_str) = step.started_at {
-                                    let pending_ms =
-                                        chrono::DateTime::parse_from_rfc3339(started_at_str)
-                                            .ok()
-                                            .map(|dt| {
-                                                now_ms.saturating_sub(
-                                                    dt.timestamp_millis().max(0) as u64
-                                                )
-                                            })
-                                            .unwrap_or(0);
+                                    let pending_ms = conductor_core::notify::gate_pending_ms(
+                                        started_at_str,
+                                        now,
+                                    );
                                     let (rs, br) = conductor_core::notify::parse_target_label(
                                         target_label.as_deref(),
                                     );
@@ -355,19 +347,23 @@ fn query_if_enabled<T>(enabled: bool, f: impl FnOnce() -> Vec<T>) -> Vec<T> {
     }
 }
 
-/// Load pending feedback requests and waiting gate steps for the notification loop.
-/// Both come back empty when no notification sink is configured.
-#[allow(clippy::type_complexity)]
+/// A waiting gate step with its workflow name and target label.
+type WaitingGateRow = (
+    conductor_core::workflow::WorkflowRunStep,
+    String,
+    Option<String>,
+);
+
+/// Load pending feedback requests, every waiting gate step (for `gate.pending_too_long`) and
+/// the gate steps that wait for a person (for `gate.waiting`) for the notification loop.
+/// All come back empty when no notification sink is configured.
 fn load_notification_queries(
     conn: &rusqlite::Connection,
     config: &conductor_core::config::Config,
 ) -> (
     Vec<conductor_core::agent::FeedbackRequest>,
-    Vec<(
-        conductor_core::workflow::WorkflowRunStep,
-        String,
-        Option<String>,
-    )>,
+    Vec<WaitingGateRow>,
+    Vec<WaitingGateRow>,
 ) {
     let needed = config.notification_sink_configured();
     let pending_feedback_requests = query_if_enabled(needed, || {
@@ -384,7 +380,17 @@ fn load_notification_queries(
             vec![]
         })
     });
-    (pending_feedback_requests, waiting_gate_steps)
+    let person_gate_steps = query_if_enabled(needed, || {
+        conductor_core::workflow::list_person_waiting_gates(conn).unwrap_or_else(|e| {
+            tracing::warn!("list_person_waiting_gates failed: {e}");
+            vec![]
+        })
+    });
+    (
+        pending_feedback_requests,
+        waiting_gate_steps,
+        person_gate_steps,
+    )
 }
 
 /// Build fallback `AgentRunEvent`s by parsing log files for runs that lack DB event records.
@@ -685,7 +691,8 @@ pub fn poll_data(
 
     // Only run notification-specific queries when a notification sink is configured:
     // desktop/Slack (`[notifications] enabled`) or at least one `[[notify.hooks]]` entry.
-    let (pending_feedback_requests, waiting_gate_steps) = load_notification_queries(&conn, &config);
+    let (pending_feedback_requests, waiting_gate_steps, person_gate_steps) =
+        load_notification_queries(&conn, &config);
 
     // Live turn counts are computed incrementally by the background loop caller.
     // Return an empty map here; the loop merges in the incremental state.
@@ -706,6 +713,7 @@ pub fn poll_data(
         active_non_worktree_workflow_runs,
         pending_feedback_requests,
         waiting_gate_steps,
+        person_gate_steps,
         live_turns_by_worktree,
         latest_repo_agent_runs,
         worktree_agent_events,
@@ -1423,18 +1431,34 @@ mod tests {
     #[test]
     fn load_notification_queries_hooks_only_returns_feedback_and_gates() {
         let conn = seed_feedback_and_gate();
-        let (feedback, gates) = load_notification_queries(&conn, &hooks_only_config());
+        let (feedback, gates, person_gates) =
+            load_notification_queries(&conn, &hooks_only_config());
         assert_eq!(feedback.len(), 1);
         assert_eq!(gates.len(), 1);
+        assert_eq!(person_gates.len(), 1);
+    }
+
+    #[test]
+    fn load_notification_queries_lists_a_pr_checks_gate_for_pending_too_long_only() {
+        let conn = seed_feedback_and_gate();
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'pr_checks' WHERE id = 's1'",
+            [],
+        )
+        .unwrap();
+        let (_, gates, person_gates) = load_notification_queries(&conn, &hooks_only_config());
+        assert_eq!(gates.len(), 1);
+        assert!(person_gates.is_empty());
     }
 
     #[test]
     fn load_notification_queries_default_config_returns_nothing() {
         let conn = seed_feedback_and_gate();
-        let (feedback, gates) =
+        let (feedback, gates, person_gates) =
             load_notification_queries(&conn, &conductor_core::config::Config::default());
         assert!(feedback.is_empty());
         assert!(gates.is_empty());
+        assert!(person_gates.is_empty());
     }
 
     // ── query_if_enabled ──────────────────────────────────────────────

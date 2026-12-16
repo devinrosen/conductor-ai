@@ -69,6 +69,8 @@ pub struct DataRefreshedPayload {
     pub pending_feedback_requests: Vec<FeedbackRequest>,
     /// All waiting gate steps with their workflow name and optional target label (for cross-process notifications).
     pub waiting_gate_steps: Vec<(WorkflowRunStep, String, Option<String>)>,
+    /// The waiting gate steps that wait for a person, the ones `gate.waiting` announces.
+    pub person_gate_steps: Vec<(WorkflowRunStep, String, Option<String>)>,
     /// Live turn count for currently running agents, keyed by worktree_id.
     /// Computed in the background poller to avoid blocking the main thread.
     pub live_turns_by_worktree: HashMap<String, i64>,

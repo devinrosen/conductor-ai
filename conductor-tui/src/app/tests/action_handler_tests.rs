@@ -158,6 +158,7 @@ fn data_refreshed_updates_repos() {
             active_non_worktree_workflow_runs: vec![],
             pending_feedback_requests: vec![],
             waiting_gate_steps: vec![],
+            person_gate_steps: vec![],
             live_turns_by_worktree: std::collections::HashMap::new(),
             latest_repo_agent_runs: std::collections::HashMap::new(),
             worktree_agent_events: vec![],
