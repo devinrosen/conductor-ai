@@ -1045,13 +1045,6 @@ fn run_and_wt_ids(home: &std::path::Path, run_id: &str, slug: &str) -> (Option<S
     (run_wt, wt_id)
 }
 
-#[cfg(unix)]
-fn workflow_run_count(home: &std::path::Path) -> i64 {
-    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
-    conn.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))
-        .unwrap()
-}
-
 /// #3975: with no `<repo> <worktree>`, a run from inside a registered worktree
 /// targets it and says so on stderr, keeping the run ID line first on stdout.
 #[cfg(unix)]
