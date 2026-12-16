@@ -75,7 +75,13 @@ pub fn heal_github_rename_with(
         conn,
         "SELECT id, source_type, config_json FROM repo_issue_sources WHERE repo_id = :repo_id",
         named_params! { ":repo_id": repo_id },
-        |row| Ok((row.get("id")?, row.get("source_type")?, row.get("config_json")?)),
+        |row| {
+            Ok((
+                row.get("id")?,
+                row.get("source_type")?,
+                row.get("config_json")?,
+            ))
+        },
     )?;
     if !sources.is_empty() && !sources.iter().any(|(_, t, _)| t == "github") {
         return Ok(RenameCheck::NotGitHub);

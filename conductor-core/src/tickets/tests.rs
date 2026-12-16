@@ -3562,11 +3562,8 @@ mod rename_heal {
     /// `r1` with `remote` as its remote URL and, when given, one issue source.
     fn setup(remote: &str, source: Option<(&str, &str)>) -> Connection {
         let conn = setup_db();
-        conn.execute(
-            "UPDATE repos SET remote_url = ?1 WHERE id = 'r1'",
-            [remote],
-        )
-        .unwrap();
+        conn.execute("UPDATE repos SET remote_url = ?1 WHERE id = 'r1'", [remote])
+            .unwrap();
         if let Some((ty, cfg)) = source {
             conn.execute(
                 "INSERT INTO repo_issue_sources (id, repo_id, source_type, config_json) \

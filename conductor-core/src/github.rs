@@ -819,7 +819,11 @@ pub fn parse_github_remote(remote_url: &str) -> Option<(String, String)> {
 
 /// The repo's current `(owner, repo)` on GitHub, from `gh api repos/<owner>/<repo>`.
 /// GitHub redirects a renamed or transferred repo, so `full_name` is the new name.
-pub fn fetch_repo_full_name(owner: &str, repo: &str, token: Option<&str>) -> Result<(String, String)> {
+pub fn fetch_repo_full_name(
+    owner: &str,
+    repo: &str,
+    token: Option<&str>,
+) -> Result<(String, String)> {
     let path = format!("repos/{owner}/{repo}");
     let output = run_gh_with_token(&["api", &path, "--jq", ".full_name"], token)?;
     let full = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1463,12 +1467,21 @@ mod tests {
     #[test]
     fn rewrite_github_remote_keeps_form() {
         let cases = [
-            ("https://github.com/old/app.git", "https://github.com/new/apple.git"),
+            (
+                "https://github.com/old/app.git",
+                "https://github.com/new/apple.git",
+            ),
             ("https://github.com/old/app", "https://github.com/new/apple"),
             ("git@github.com:old/app.git", "git@github.com:new/apple.git"),
             ("git@github.com:old/app", "git@github.com:new/apple"),
-            ("ssh://git@github.com/old/app.git", "ssh://git@github.com/new/apple.git"),
-            ("https://tok@github.com/old/app", "https://tok@github.com/new/apple"),
+            (
+                "ssh://git@github.com/old/app.git",
+                "ssh://git@github.com/new/apple.git",
+            ),
+            (
+                "https://tok@github.com/old/app",
+                "https://tok@github.com/new/apple",
+            ),
         ];
         for (old, want) in cases {
             let got = rewrite_github_remote(old, "new", "apple").unwrap();
