@@ -726,9 +726,10 @@ fn needs_ticket_fixture(
         [],
     )
     .unwrap();
-    let repo = conductor_core::repo::RepoManager::new(&conn, &conductor_core::config::Config::default())
-        .get_by_slug("r")
-        .unwrap();
+    let repo =
+        conductor_core::repo::RepoManager::new(&conn, &conductor_core::config::Config::default())
+            .get_by_slug("r")
+            .unwrap();
     let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
     syncer
         .upsert_tickets(
@@ -763,10 +764,7 @@ fn run_ticket_ids(home: &std::path::Path, run_id: &str) -> (Option<String>, Opti
         )
         .unwrap();
     let inputs: serde_json::Value = serde_json::from_str(&inputs).unwrap();
-    (
-        inputs["ticket_id"].as_str().map(str::to_string),
-        column,
-    )
+    (inputs["ticket_id"].as_str().map(str::to_string), column)
 }
 
 /// #3971: a run on a worktree linked to a ticket fills a required `ticket_id`
