@@ -184,18 +184,27 @@ pub fn resource_summary(waits: &[ResourceWait], now: DateTime<Utc>) -> Option<St
     }
     let count = |f: fn(&ResourceWait) -> bool| waits.iter().filter(|w| f(w)).count();
     let counted = [
-        ("blocker", count(|w| matches!(w, ResourceWait::Blocker { .. }))),
+        (
+            "blocker",
+            count(|w| matches!(w, ResourceWait::Blocker { .. })),
+        ),
         ("merge", count(|w| matches!(w, ResourceWait::Merge { .. }))),
         ("slot", count(|w| matches!(w, ResourceWait::Slot { .. }))),
         ("PR checks", count(|w| matches!(w, ResourceWait::PrChecks))),
-        ("in line", count(|w| matches!(w, ResourceWait::InLine { .. }))),
+        (
+            "in line",
+            count(|w| matches!(w, ResourceWait::InLine { .. })),
+        ),
     ];
     let mut parts: Vec<String> = counted
         .iter()
         .filter(|(_, n)| *n > 0)
         .map(|(what, n)| format!("{n} {what}"))
         .collect();
-    if waits.iter().any(|w| matches!(w, ResourceWait::RunnerStopped)) {
+    if waits
+        .iter()
+        .any(|w| matches!(w, ResourceWait::RunnerStopped))
+    {
         parts.push("runner stopped".to_string());
     }
     let latest_reset = waits

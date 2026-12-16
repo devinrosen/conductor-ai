@@ -108,13 +108,12 @@ pub use manager::queries::{
     list_active_non_worktree_workflow_runs, list_active_workflow_runs,
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
     list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
-    list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status,
-    list_workflow_runs, list_workflow_runs_by_repo_id,
-    list_workflow_runs_by_repo_id_filtered, list_workflow_runs_filtered,
-    list_workflow_runs_filtered_paginated, list_workflow_runs_for_repo,
-    list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
-    list_workflow_runs_paginated, load_workflow_history, resolve_run_context, ticket_search_text,
-    RunListFlags, WorkflowRunListFilter,
+    list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status, list_workflow_runs,
+    list_workflow_runs_by_repo_id, list_workflow_runs_by_repo_id_filtered,
+    list_workflow_runs_filtered, list_workflow_runs_filtered_paginated,
+    list_workflow_runs_for_repo, list_workflow_runs_for_scope, list_workflow_runs_for_worktree,
+    list_workflow_runs_page, list_workflow_runs_paginated, load_workflow_history,
+    resolve_run_context, ticket_search_text, RunListFlags, WorkflowRunListFilter,
 };
 pub use manager::recovery::{
     claim_and_resume_expired_leases, claim_expired_lease_runs, claim_needs_resume_runs,
@@ -178,9 +177,8 @@ pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ConductorWorkflowRun,
-    RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
-    WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
-    WorkflowRunStepWithMetrics,
+    RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput, WorkflowExecStandalone,
+    WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
 };
 
 // Re-export DSL types and helpers that downstream crates (conductor-web,

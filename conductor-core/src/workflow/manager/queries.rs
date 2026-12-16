@@ -7,8 +7,7 @@ use crate::db::{query_collect, sql_placeholders};
 use crate::error::{ConductorError, Result};
 
 use super::helpers::{
-    row_to_conductor_run, row_to_workflow_run, row_to_workflow_step,
-    waiting_gate_step_row_mapper,
+    row_to_conductor_run, row_to_workflow_run, row_to_workflow_step, waiting_gate_step_row_mapper,
 };
 use crate::workflow::constants::{
     CONDUCTOR_METRICS_COLUMNS, CONDUCTOR_RUN_EXTRA, FAILED_OR_STOPPED_SQL, RUN_COLUMNS,
@@ -70,9 +69,7 @@ pub struct RunListFlags {
 /// SQL fragment that filters to runs whose worktree is active or which have no worktree.
 const ACTIVE_WORKTREE_GUARD: &str =
     "workflow_runs.worktree_id IS NULL OR worktrees.status = 'active'";
-use crate::workflow::types::{
-    ActiveWorkflowCounts, ConductorWorkflowRun, WorkflowRunContext,
-};
+use crate::workflow::types::{ActiveWorkflowCounts, ConductorWorkflowRun, WorkflowRunContext};
 use crate::workflow::{WorkflowRun, WorkflowRunStep, WorkflowStepSummary};
 
 /// Common SELECT clause for step queries. Token / cost / duration columns

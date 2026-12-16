@@ -381,9 +381,8 @@ impl App {
                 self.open_feedback_modal(&fb, "Agent Feedback");
             }
             crate::state::NeedsYouTarget::Queue { command } => {
-                self.state.status_message = Some(
-                    command.unwrap_or_else(|| "See conductor queue status".to_string()),
-                );
+                self.state.status_message =
+                    Some(command.unwrap_or_else(|| "See conductor queue status".to_string()));
             }
             crate::state::NeedsYouTarget::Gone => {
                 self.state.status_message = Some("Already answered — refreshing".to_string());
@@ -1170,20 +1169,18 @@ mod tests {
     }
 
     fn question_target() -> crate::state::NeedsYouTarget {
-        crate::state::NeedsYouTarget::Question(Box::new(
-            conductor_core::agent::FeedbackRequest {
-                id: "fb1".into(),
-                run_id: "a1".into(),
-                prompt: "Which base?".into(),
-                response: None,
-                status: conductor_core::agent::FeedbackStatus::Pending,
-                created_at: "2026-12-16T10:00:00Z".into(),
-                responded_at: None,
-                feedback_type: conductor_core::agent::FeedbackType::Confirm,
-                options: None,
-                timeout_secs: None,
-            },
-        ))
+        crate::state::NeedsYouTarget::Question(Box::new(conductor_core::agent::FeedbackRequest {
+            id: "fb1".into(),
+            run_id: "a1".into(),
+            prompt: "Which base?".into(),
+            response: None,
+            status: conductor_core::agent::FeedbackStatus::Pending,
+            created_at: "2026-12-16T10:00:00Z".into(),
+            responded_at: None,
+            feedback_type: conductor_core::agent::FeedbackType::Confirm,
+            options: None,
+            timeout_secs: None,
+        }))
     }
 
     /// An app with the Needs you pane focused, holding `rows`.
@@ -2032,11 +2029,9 @@ mod tests {
     #[test]
     fn enter_on_a_needs_you_queue_row_shows_the_command() {
         let command = "conductor queue retry conductor-ai#3924 --from-step workflow:verify";
-        let mut app = app_on_needs_you(vec![needs_you_row(
-            crate::state::NeedsYouTarget::Queue {
-                command: Some(command.into()),
-            },
-        )]);
+        let mut app = app_on_needs_you(vec![needs_you_row(crate::state::NeedsYouTarget::Queue {
+            command: Some(command.into()),
+        })]);
         app.workflow_column_select();
         assert!(matches!(app.state.modal, Modal::None));
         assert_eq!(app.state.status_message.as_deref(), Some(command));

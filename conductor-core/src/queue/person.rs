@@ -269,12 +269,12 @@ pub fn recommended_command(
             "answer on the ticket ({}), or conductor queue approve {label}",
             item.ticket_url
         )),
-        PersonRequestKind::Failed | PersonRequestKind::AlreadyFixed => Some(
-            match super::retry::retry_plan_or_none(conn, &item) {
+        PersonRequestKind::Failed | PersonRequestKind::AlreadyFixed => {
+            Some(match super::retry::retry_plan_or_none(conn, &item) {
                 Some(plan) => plan.command(&label),
                 None => format!("conductor queue retry {label}"),
-            },
-        ),
+            })
+        }
         _ => None,
     })
 }
