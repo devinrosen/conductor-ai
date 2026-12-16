@@ -1063,12 +1063,8 @@ pub fn handle_workflow(
                     &mode,
                     workflow,
                     ExecTarget {
-                        worktree_id: None,
-                        working_dir: repo.local_path.clone(),
-                        repo_path: repo.local_path.clone(),
                         ticket_id: Some(ticket.id.clone()),
-                        repo_id: Some(ticket.repo_id.clone()),
-                        target_label: Some(repo.slug.clone()),
+                        ..ExecTarget::for_repo(&repo)
                     },
                     ExecOptions {
                         inputs: input_map,
@@ -1241,12 +1237,8 @@ pub fn handle_workflow(
                     &mode,
                     workflow,
                     ExecTarget {
-                        worktree_id: Some(wt.id.clone()),
-                        working_dir: wt.path.clone(),
-                        repo_path: r.local_path.clone(),
-                        ticket_id: wt.ticket_id.clone(),
-                        repo_id: Some(r.id.clone()),
                         target_label: Some(wt_label),
+                        ..ExecTarget::for_worktree(&wt, &r)
                     },
                     ExecOptions {
                         inputs: input_map,
