@@ -50,7 +50,7 @@ fn oldest_gate_request(
 
 /// The live queue item whose ticket run or merge run is `run_id` or one of its ancestors, with
 /// that run. The nearest ancestor wins.
-fn live_queue_item_of(conn: &Connection, run_id: &str) -> Result<Option<(String, String)>> {
+pub(crate) fn live_queue_item_of(conn: &Connection, run_id: &str) -> Result<Option<(String, String)>> {
     let sql = format!(
         "{ANCESTORS_CTE}
          SELECT q.id, up.id FROM queue_items q

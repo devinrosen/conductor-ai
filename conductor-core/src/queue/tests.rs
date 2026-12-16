@@ -1684,6 +1684,7 @@ fn status_json_has_exactly_these_keys() {
             "title",
             "updated_at",
             "url",
+            "wait",
             "waiting_after",
             "waiting_for_merge",
             "waiting_for_slot",
@@ -1729,6 +1730,11 @@ fn status_json_has_exactly_these_keys() {
             "reason": "not_merged",
             "origin": "declared",
         }])
+    );
+    // Its one wait says the same (#3929).
+    assert_eq!(
+        item["wait"],
+        json!({"resource": {"kind": "blocker", "tickets": ["alpha#1"]}})
     );
 }
 

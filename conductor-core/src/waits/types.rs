@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 /// What a piece of work waits on, by who has to act.
 ///
 /// Externally tagged: `{"person": {...}}` or `{"resource": {...}}`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 // A person request is built once per wait; boxing it would complicate the public API.
@@ -205,6 +206,7 @@ pub enum Claimant {
 }
 
 /// Something the work waits on that frees up without a person.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ResourceWait {
@@ -222,6 +224,45 @@ pub enum ResourceWait {
     InLine { position: u32 },
     /// The runner that would start the work isn't running.
     RunnerStopped,
+}
+
+/// `n` with its English ordinal suffix: 1st, 2nd, 3rd, 4th, 11th, 21st.
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+impl ResourceWait {
+    /// One line, written for a person, saying what the work waits on. The MCP run resource
+    /// shows it (#3929).
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Usage { resets_at } => format!("Held by the usage limit until {resets_at}"),
+            Self::Slot { after_step } => {
+                format!("Waiting for a free queue slot (answered at {after_step})")
+            }
+            Self::Merge {
+                ticket,
+                pr: Some(pr),
+            } => format!("Waiting for {ticket} (PR #{pr}) to merge"),
+            Self::Merge { ticket, pr: None } => format!("Waiting for {ticket} to merge"),
+            Self::Blocker { tickets } if tickets.is_empty() => {
+                "Waiting for a blocking ticket".to_string()
+            }
+            Self::Blocker { tickets } => {
+                format!("Waiting for blocking tickets: {}", tickets.join(", "))
+            }
+            Self::PrChecks => "Waiting for the PR's checks".to_string(),
+            Self::InLine { position } => format!("In line: {} to start", ordinal(*position)),
+            Self::RunnerStopped => "Waiting for the queue runner to start".to_string(),
+        }
+    }
 }
 
 /// The work that waits: its type and its id.
@@ -615,6 +656,65 @@ mod tests {
             assert!(!asks.trim().is_empty(), "{kind:?}");
             assert!(!asks.contains('\n'), "{kind:?}: {asks}");
         }
+    }
+
+    fn all_resource_waits() -> Vec<ResourceWait> {
+        vec![
+            ResourceWait::Usage {
+                resets_at: "2026-12-15T12:00:00Z".into(),
+            },
+            ResourceWait::Slot {
+                after_step: "verify".into(),
+            },
+            ResourceWait::Merge {
+                ticket: "alpha#12".into(),
+                pr: Some(34),
+            },
+            ResourceWait::Merge {
+                ticket: "alpha#12".into(),
+                pr: None,
+            },
+            ResourceWait::Blocker {
+                tickets: vec!["alpha#5".into(), "beta#6".into()],
+            },
+            ResourceWait::Blocker { tickets: vec![] },
+            ResourceWait::PrChecks,
+            ResourceWait::InLine { position: 2 },
+            ResourceWait::RunnerStopped,
+        ]
+    }
+
+    #[test]
+    fn describe_is_one_line_for_every_resource_wait() {
+        for wait in all_resource_waits() {
+            let line = wait.describe();
+            assert!(!line.trim().is_empty(), "{wait:?}");
+            assert!(!line.contains('\n'), "{wait:?}: {line}");
+        }
+        assert_eq!(
+            ResourceWait::Merge {
+                ticket: "alpha#12".into(),
+                pr: Some(34)
+            }
+            .describe(),
+            "Waiting for alpha#12 (PR #34) to merge"
+        );
+        assert_eq!(
+            ResourceWait::InLine { position: 2 }.describe(),
+            "In line: 2nd to start"
+        );
+    }
+
+    #[test]
+    fn ordinals_have_english_suffixes() {
+        let got: Vec<_> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111]
+            .into_iter()
+            .map(ordinal)
+            .collect();
+        assert_eq!(
+            got,
+            ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "101st", "111th"]
+        );
     }
 
     #[test]

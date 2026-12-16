@@ -53,7 +53,7 @@ use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
-use crate::waits::PersonRequest;
+use crate::waits::{PersonRequest, Wait};
 use crate::workflow::WaitGateSummary;
 
 pub mod after;
@@ -1374,6 +1374,11 @@ pub struct QueueStatusItem {
     /// `GET /api/needs-you` reports it; `null` when there is none. A claimed request is still
     /// shown here while `needs_person` is false.
     pub person_request: Option<PersonRequest>,
+    /// The one answer to what the item waits on (#3929): `{"person": …}`, the same request as
+    /// `person_request`, or `{"resource": …}`, something that frees up without a person (a
+    /// blocker, a merge, a free slot, the queue runner, the usage limit, or its place in line).
+    /// `null` when it waits on nothing. The older `waiting_*` fields stay for older clients.
+    pub wait: Option<Wait>,
     pub base_branch: String,
     pub workflow: String,
     pub workflow_run_id: Option<String>,
@@ -1513,6 +1518,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             retry,
             waiting_after,
             person_request,
+            wait,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let QueueItem {
@@ -1555,6 +1561,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             state,
             needs_person,
             person_request: person_request.clone(),
+            wait: wait.clone(),
             base_branch,
             workflow,
             workflow_run_id,
