@@ -997,8 +997,15 @@ pub fn merged_pr_for_branch(remote_url: &str, branch: &str) -> Option<MergedPr> 
         "--limit",
         "20",
     ])
+    .inspect_err(|e| {
+        tracing::warn!(repo = %slug, branch, "merged PR lookup failed: {e}");
+    })
     .ok()?;
-    let json = std::str::from_utf8(&output.stdout).ok()?;
+    let json = std::str::from_utf8(&output.stdout)
+        .inspect_err(|e| {
+            tracing::warn!(repo = %slug, branch, "merged PR lookup returned non-UTF-8 output: {e}");
+        })
+        .ok()?;
     parse_merged_branches_json(json, &[branch.to_string()]).remove(branch)
 }
 
