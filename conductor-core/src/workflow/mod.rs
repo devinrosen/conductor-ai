@@ -97,14 +97,12 @@ pub use manager::lifecycle::{
     set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
     set_workflow_run_pipeline, update_workflow_status, RecordedPipeline,
 };
-#[cfg(test)]
-pub use manager::queries::get_step_by_id;
 pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
     find_waiting_gates_for_runs, get_active_chain_for_run, get_active_run_for_worktree,
     get_active_steps_for_runs, get_completed_run_timelines, get_current_step_attempts_for_runs,
     get_plan_estimates_for_runs, get_progress_steps_for_runs,
-    get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
+    get_step_by_id, get_step_summaries_and_attempts_for_runs, get_step_summaries_for_runs, get_steps_for_runs,
     get_workflow_run, get_workflow_run_ids_for_agent_runs, get_workflow_run_status,
     get_workflow_spike_baseline, get_workflow_steps, is_run_cancelled, is_workflow_cancelled,
     list_active_non_worktree_workflow_runs, list_active_workflow_runs,
