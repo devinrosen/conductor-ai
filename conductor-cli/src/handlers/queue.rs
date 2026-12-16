@@ -638,8 +638,21 @@ mod tests {
         assert!(text.contains("last error: boom"));
     }
 
+    /// Work out the entry's `person_request` from its item and gate, as `snapshot` does. Call it
+    /// again after changing the item.
+    fn settle(mut entry: StatusEntry) -> StatusEntry {
+        entry.person_request = queue::person_request(
+            &entry.item,
+            entry.waiting_gate.as_ref(),
+            None,
+            entry.retry.as_ref(),
+            Utc::now(),
+        );
+        entry
+    }
+
     fn entry(state: QueueState, sign_off: Option<SignOff>) -> StatusEntry {
-        StatusEntry {
+        settle(StatusEntry {
             item: QueueItem {
                 id: "i".into(),
                 repo_id: "r".into(),
@@ -675,7 +688,7 @@ mod tests {
             retry: None,
             waiting_after: None,
             person_request: None,
-        }
+        })
     }
 
     /// A failed item marked as being fixed until well after now (#3877).
@@ -687,7 +700,7 @@ mod tests {
             since: Utc::now().to_rfc3339(),
             until: (Utc::now() + chrono::Duration::hours(4)).to_rfc3339(),
         });
-        fixing
+        settle(fixing)
     }
 
     /// A pending item that waits for alpha#3 to merge, then resumes (#3877).
@@ -750,6 +763,7 @@ mod tests {
         let mut expired = being_fixed();
         expired.item.being_fixed.as_mut().unwrap().until =
             (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = settle(expired);
         assert!(expired.needs_person());
         let text = plain_text(&[expired]);
         assert!(
@@ -783,7 +797,7 @@ mod tests {
             context: None,
             waiting_since: None,
         });
-        waiting
+        settle(waiting)
     }
 
     /// A `gated` item whose gate was answered and whose run waits for a free slot.
@@ -801,7 +815,7 @@ mod tests {
     fn parked_behind_another() -> StatusEntry {
         let mut waiting = entry(QueueState::Parked, None);
         waiting.item.parked_from = Some(ParkedFrom::Dependency);
-        waiting
+        settle(waiting)
     }
 
     #[test]

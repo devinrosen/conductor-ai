@@ -61,6 +61,7 @@ pub mod check;
 pub mod item_wait;
 pub(crate) mod lane;
 pub mod parking;
+pub mod person;
 pub mod readiness;
 pub mod retry;
 pub mod runner;
@@ -79,9 +80,8 @@ pub use after::{
 pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use item_wait::QueueItemSource;
-pub use parking::{
-    needs_person, needs_person_reason, park_kind, park_kind_at, NeedsPerson, ParkKind,
-};
+pub use parking::{park_kind, park_kind_at, ParkKind};
+pub use person::{needs_person, needs_person_reason, person_request, NeedsPerson};
 pub use readiness::{
     evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,

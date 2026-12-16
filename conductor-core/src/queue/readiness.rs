@@ -21,7 +21,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::after::waiting_after;
 use super::lane::{Lane, Lanes};
-use super::parking::{needs_person, needs_person_reason, NeedsPerson};
+use super::person::{person_request, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
 use super::{
@@ -351,16 +351,17 @@ pub struct StatusEntry {
 }
 
 impl StatusEntry {
-    /// Whether the item needs a person now: see [`needs_person`]. Computed from the item and its
-    /// gate, so it equals `person_request.is_some_and(PersonRequest::needs_person)` for an entry
-    /// [`refresh`] or [`snapshot`] built.
+    /// Whether the item needs a person now: its `person_request` needs one
+    /// ([`PersonRequest::needs_person`]), which a claim holds off until it runs out.
     pub fn needs_person(&self) -> bool {
-        needs_person(&self.item, self.waiting_gate.as_ref())
+        self.needs_person_reason().is_some()
     }
 
-    /// Why the item needs a person, if it does: see [`needs_person_reason`].
+    /// Why the item needs a person, if it does: derived from `person_request`, the one source.
     pub fn needs_person_reason(&self) -> Option<NeedsPerson> {
-        needs_person_reason(&self.item, self.waiting_gate.as_ref())
+        self.person_request.as_ref().and_then(|request| {
+            NeedsPerson::of_request(request, self.waiting_gate.is_some(), Utc::now())
+        })
     }
 
     /// The state in the word people read (#3867): a `gated` item whose gate was answered and
@@ -632,8 +633,9 @@ fn gate_kind(conn: &Connection, gate: &WaitGateSummary) -> PersonRequestKind {
     }
 }
 
-/// The person request of `item` at `now`, given its open gate and retry plan.
-fn person_request(
+/// The person request of `item` at `now`, given its open gate and retry plan. The gate's kind is
+/// classified here, so `queue status` and `queue wait` (#3924) ask the same question.
+pub(super) fn entry_person_request(
     conn: &Connection,
     item: &QueueItem,
     waiting_gate: Option<&WaitGateSummary>,
@@ -641,7 +643,7 @@ fn person_request(
     now: DateTime<Utc>,
 ) -> Option<PersonRequest> {
     let kind = waiting_gate.map(|g| gate_kind(conn, g));
-    super::item_wait::person_request(item, waiting_gate, kind, retry, now)
+    person_request(item, waiting_gate, kind, retry, now)
 }
 
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
@@ -741,7 +743,7 @@ fn status_entries(
             let waiting_gate = waiting_gate(conn, &item);
             let retry = retry_plan_or_none(conn, &item);
             let person_request =
-                person_request(conn, &item, waiting_gate.as_ref(), retry.as_ref(), now);
+                entry_person_request(conn, &item, waiting_gate.as_ref(), retry.as_ref(), now);
             StatusEntry {
                 waiting_for_slot: waiting_for_slot(conn, &item),
                 waiting_after: waiting_after(conn, &item),

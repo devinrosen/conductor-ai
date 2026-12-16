@@ -1,9 +1,10 @@
 //! Queue items as a [`WaitSource`] (#3924, part 2 of #3922).
 //!
-//! Each unfinished queue item waits on at most one thing. [`person_request`] works out the
-//! request a person has to answer, from the open gate (which always wins) or the item's park
-//! ([`park_kind_at`]). An item with no request may wait on a resource ([`resource_wait`]): a
-//! blocker, a merge, a runner slot, the runner itself, or the items ahead of it.
+//! Each unfinished queue item waits on at most one thing. [`person_request`](super::person) works
+//! out the request a person has to answer, from the open gate (which always wins) or the item's
+//! park ([`park_kind_at`]), and each [`StatusEntry`] carries it. An item with no request may wait
+//! on a resource ([`resource_wait`]): a blocker, a merge, a runner slot, the runner itself, or the
+//! items ahead of it.
 //!
 //! [`NeedsPerson`](super::NeedsPerson), [`QueueWaitCause`](super::QueueWaitCause) and the colours
 //! of `queue status` derive from the person request, so they agree with this source.
@@ -13,165 +14,20 @@ use rusqlite::Connection;
 
 use super::parking::{park_kind_at, ParkKind};
 use super::readiness::{snapshot, StatusEntry};
-use super::retry::RetryPlan;
 use super::runner::{runner_status, RunnerStatus};
-use super::{QueueItem, QueueState};
+use super::QueueState;
 use crate::config::Config;
 use crate::error::Result;
-use crate::waits::{
-    ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind, RequestAction, ResourceWait,
-    Subject, Wait, WaitSource,
-};
-use crate::workflow::WaitGateSummary;
+use crate::waits::{ResourceWait, Subject, Wait, WaitSource};
 
-/// The request a person has to answer for `item` at `now`, or `None` when it only waits.
-///
-/// An open person gate (`waiting_gate`) comes first, with the kind `gate_kind` from
-/// [`crate::waits::classify_waiting_gate`] (plain [`PersonRequestKind::Gate`] when not given).
-/// Then the park: a sign-off, a failure (with the retry options from `retry`), a failure that is
-/// being fixed (a `Failed` request with a [`Claim`], which needs no person until the mark runs
-/// out), already fixed, or not ready. A dependency park and every other state give `None`.
-pub(crate) fn person_request(
-    item: &QueueItem,
-    waiting_gate: Option<&WaitGateSummary>,
-    gate_kind: Option<PersonRequestKind>,
-    retry: Option<&RetryPlan>,
-    now: DateTime<Utc>,
-) -> Option<PersonRequest> {
-    let subject = Subject::QueueItem {
-        id: item.id.clone(),
-    };
-    if let Some(gate) = waiting_gate {
-        let kind = gate_kind.unwrap_or(PersonRequestKind::Gate);
-        return Some(PersonRequest {
-            asks: kind.asks(),
-            kind,
-            subject,
-            asker: Some(Subject::Run {
-                id: gate.run_id.clone(),
-            }),
-            since: gate
-                .waiting_since
-                .clone()
-                .unwrap_or_else(|| item.updated_at.clone()),
-            actions: gate_actions(gate),
-            claim: None,
-        });
-    }
-    let label = item.label();
-    let (kind, actions, claim) = match park_kind_at(item, now)? {
-        ParkKind::SignOff => (
-            PersonRequestKind::MergeSignOff { criteria_count: 0 },
-            vec![RequestAction {
-                action: ActionKind::Approve,
-                does: format!(
-                    "Signs off the PR, so the queue merges it: `conductor queue approve {label}`."
-                ),
-            }],
-            None,
-        ),
-        ParkKind::Failed => (PersonRequestKind::Failed, retry_actions(retry), None),
-        ParkKind::BeingFixed => {
-            let claim = item.being_fixed.as_ref().map(|bf| Claim {
-                // `queue fixing` doesn't record who set the mark.
-                by: Claimant::Person { name: None },
-                note: Some(bf.note.clone()),
-                since: bf.since.clone(),
-                until: Some(bf.until.clone()),
-            });
-            (PersonRequestKind::Failed, retry_actions(retry), claim)
-        }
-        ParkKind::AlreadyFixed => (
-            PersonRequestKind::AlreadyFixed,
-            vec![
-                RequestAction {
-                    action: ActionKind::CloseAsFixed,
-                    does: format!(
-                        "Closes the ticket as already fixed: \
-                         `conductor queue retry {label} --close-as-fixed`."
-                    ),
-                },
-                RequestAction {
-                    action: ActionKind::Retry {
-                        options: vec![super::RetryAction::StartOver.as_str().to_string()],
-                    },
-                    does: format!("Starts the ticket over: `conductor queue retry {label}`."),
-                },
-            ],
-            None,
-        ),
-        ParkKind::NotReady => (
-            PersonRequestKind::NotReady,
-            vec![
-                RequestAction {
-                    action: ActionKind::AnswerOnTicket {
-                        url: item.ticket_url.clone(),
-                    },
-                    does: "Answer the check's questions on the ticket; an edit or comment \
-                           checks it again."
-                        .to_string(),
-                },
-                RequestAction {
-                    action: ActionKind::StartAnyway,
-                    does: format!(
-                        "Starts the ticket without the check: `conductor queue approve {label}`."
-                    ),
-                },
-            ],
-            None,
-        ),
-        ParkKind::Waiting => return None,
-    };
-    Some(PersonRequest {
-        asks: kind.asks(),
-        kind,
-        subject,
-        asker: None,
-        since: item.updated_at.clone(),
-        actions,
-        claim,
-    })
+/// The label of a ticket, `repo#number`.
+fn ticket_label(repo_slug: &str, source_id: &str) -> String {
+    format!("{repo_slug}#{source_id}")
 }
 
-/// Approve or reject an open gate.
-fn gate_actions(gate: &WaitGateSummary) -> Vec<RequestAction> {
-    vec![
-        RequestAction {
-            action: ActionKind::Approve,
-            does: format!(
-                "Approves the gate, so the run goes on: `{}`.",
-                gate.approve_command()
-            ),
-        },
-        RequestAction {
-            action: ActionKind::Reject,
-            does: format!(
-                "Rejects the gate, which fails the run unless the gate continues on a rejection: \
-                 `conductor workflow gate-reject {} --step-id {}`.",
-                gate.run_id, gate.step_id
-            ),
-        },
-    ]
-}
-
-/// A retry with the plan's options, the recommended one first. No plan, no action.
-fn retry_actions(retry: Option<&RetryPlan>) -> Vec<RequestAction> {
-    let Some(plan) = retry else {
-        return Vec::new();
-    };
-    let Some(recommended) = plan.recommended() else {
-        return Vec::new();
-    };
-    vec![RequestAction {
-        action: ActionKind::Retry {
-            options: plan
-                .options
-                .iter()
-                .map(|o| o.action.as_str().to_string())
-                .collect(),
-        },
-        does: recommended.description.clone(),
-    }]
+/// A stored PR number as the wait model's `u64`; a negative one gives `None`.
+fn pr_number(n: Option<i64>) -> Option<u64> {
+    n.and_then(|n| u64::try_from(n).ok())
 }
 
 /// The runner can't start the item: none is running, or it was asked to stop.
@@ -213,7 +69,7 @@ pub(crate) fn resource_wait(
             tickets: entry
                 .waiting_on
                 .iter()
-                .map(|w| format!("{}#{}", w.repo_slug, w.source_id))
+                .map(|w| ticket_label(&w.repo_slug, &w.source_id))
                 .collect(),
         });
     }
@@ -221,8 +77,7 @@ pub(crate) fn resource_wait(
         let pr = entries
             .iter()
             .find(|e| e.item.id == after.item_id)
-            .and_then(|e| e.item.pr_number)
-            .and_then(|n| u64::try_from(n).ok());
+            .and_then(|e| pr_number(e.item.pr_number));
         return Some(ResourceWait::Merge {
             ticket: after.label(),
             pr,
@@ -230,8 +85,8 @@ pub(crate) fn resource_wait(
     }
     if let Some(merge) = &entry.waiting_for_merge {
         return Some(ResourceWait::Merge {
-            ticket: format!("{}#{}", merge.repo_slug, merge.source_id),
-            pr: merge.pr_number.and_then(|n| u64::try_from(n).ok()),
+            ticket: ticket_label(&merge.repo_slug, &merge.source_id),
+            pr: pr_number(merge.pr_number),
         });
     }
     if item.state == QueueState::Gated {
@@ -305,11 +160,16 @@ impl WaitSource for QueueItemSource<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::person::person_request;
     use crate::queue::readiness::{WaitingForMerge, WaitingOn, ORIGIN_DECLARED, REASON_NOT_MERGED};
+    use crate::queue::QueueItem;
+    use crate::queue::RetryPlan;
     use crate::queue::{
         AlreadyFixed, BeingFixed, ItemCheck, ParkedFrom, QueueStatusAfter, RetryAction,
         RetryOption, SignOff, WaitingForSlot,
     };
+    use crate::waits::{ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind};
+    use crate::workflow::WaitGateSummary;
 
     fn now() -> DateTime<Utc> {
         "2026-12-16T12:00:00Z".parse().unwrap()
@@ -883,5 +743,31 @@ mod tests {
         assert_eq!(waits.len(), 2);
         assert!(is_plan(&waits[0].1));
         assert_eq!(waits[1].1, Wait::Resource(ResourceWait::RunnerStopped));
+    }
+
+    #[test]
+    fn a_status_entry_derives_needs_person_from_its_request() {
+        let failed = parked("i1", "1", ParkedFrom::Run);
+        let mut e = entry(failed.clone());
+        // The entry's own request is the only source: none, no person.
+        assert!(!e.needs_person());
+        assert_eq!(e.needs_person_reason(), None);
+        e.person_request = request(&failed);
+        assert!(e.needs_person());
+        assert_eq!(
+            e.needs_person_reason(),
+            Some(crate::queue::NeedsPerson::Failure)
+        );
+        // A claim holds the request off, as `PersonRequest::needs_person` says.
+        let mut fixing = parked("i2", "2", ParkedFrom::Run);
+        fixing.being_fixed = Some(BeingFixed {
+            note: "on it".into(),
+            since: "2026-12-16T11:00:00Z".into(),
+            until: "2099-01-01T00:00:00Z".into(),
+        });
+        let mut e = entry(fixing.clone());
+        e.person_request = person_request(&fixing, None, None, None, Utc::now());
+        assert!(e.person_request.is_some());
+        assert!(!e.needs_person());
     }
 }

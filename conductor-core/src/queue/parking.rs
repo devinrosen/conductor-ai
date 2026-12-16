@@ -16,8 +16,6 @@ use super::check::CheckState;
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
-use crate::waits::{PersonRequest, PersonRequestKind};
-use crate::workflow::WaitGateSummary;
 
 /// What a [`reconcile_parked`] pass changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -104,7 +102,7 @@ fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
 /// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
 /// sign-off, it waits for a person to confirm it is already fixed, or its check held it as not
 /// ready. Whether an item needs a person, which also counts an
-/// open gate, is [`needs_person`].
+/// open gate, is [`super::person::needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(
         park_kind(item),
@@ -116,67 +114,6 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
                 | ParkKind::NotReady
         )
     )
-}
-
-/// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
-/// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
-/// conductor decides itself or an answered gate), it failed, it needs a sign-off, or its run
-/// found it already fixed and a person confirms that (#3891), or its check held it as not ready
-/// (#3872). An item that
-/// only waits (for a slot after an answer, for a merge, behind another item, for another item to
-/// merge after `queue retry --after`, or while it is marked as being fixed, #3877) doesn't. `queue
-/// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
-/// they cover only failed, sign-off and already-fixed items, which always need a person.
-pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
-    needs_person_reason(item, waiting_gate).is_some()
-}
-
-/// Why an item needs a person (#3867). [`needs_person`] is `needs_person_reason(..).is_some()`,
-/// so callers that need the cause (`queue wait`, the colors of `queue status`) map from this one
-/// result instead of re-deriving it. It derives from the item's person request
-/// ([`super::item_wait`], #3924): see [`NeedsPerson::from_request`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NeedsPerson {
-    /// A gate a person has to answer is open.
-    Gate,
-    /// The item failed.
-    Failure,
-    /// The item's PR needs a sign-off.
-    SignOff,
-    /// The item's run found its ticket already fixed; a person confirms and closes it.
-    AlreadyFixed,
-    /// The item's check found its ticket not ready (#3872); a person answers or starts it anyway.
-    NotReady,
-}
-
-impl NeedsPerson {
-    /// The reason a person request gives: a request from an open gate (`from_gate`) is
-    /// [`NeedsPerson::Gate`] whatever its kind, and so is any kind a park doesn't give.
-    pub fn from_request(req: &PersonRequest, from_gate: bool) -> Self {
-        if from_gate {
-            return NeedsPerson::Gate;
-        }
-        match req.kind {
-            PersonRequestKind::Failed => NeedsPerson::Failure,
-            PersonRequestKind::MergeSignOff { .. } => NeedsPerson::SignOff,
-            PersonRequestKind::AlreadyFixed => NeedsPerson::AlreadyFixed,
-            PersonRequestKind::NotReady => NeedsPerson::NotReady,
-            _ => NeedsPerson::Gate,
-        }
-    }
-}
-
-/// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first. The
-/// item's person request (`item_wait::person_request`), unless a claim holds it (a
-/// failure marked as being fixed, until the mark runs out).
-pub fn needs_person_reason(
-    item: &QueueItem,
-    waiting_gate: Option<&WaitGateSummary>,
-) -> Option<NeedsPerson> {
-    let now = Utc::now();
-    let req = super::item_wait::person_request(item, waiting_gate, None, None, now)?;
-    req.needs_person_at(now)
-        .then(|| NeedsPerson::from_request(&req, waiting_gate.is_some()))
 }
 
 /// The reason a dependency park shows. It names only the root, which may have failed, need a
