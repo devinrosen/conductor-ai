@@ -8,7 +8,7 @@ use rusqlite::Connection;
 
 use crate::error::Result;
 use crate::workflow::helpers::gate_type_or_name;
-use crate::workflow::manager::wait::preceding_step_output;
+use crate::workflow::manager::wait::{preceding_step_output, PrecedingOutput};
 use crate::workflow::{GateType, WorkflowRunStep};
 
 use super::types::{PersonRequestKind, ResourceWait};
@@ -105,14 +105,24 @@ pub fn classify_waiting_gate(
     workflow_name: &str,
 ) -> Result<GateWait> {
     let preceding = preceding_step_output(conn, step)?;
-    Ok(classify_gate(&GateFacts {
+    Ok(classify_with_preceding(step, workflow_name, &preceding))
+}
+
+/// Map a waiting gate `step` given the output of the step before it, which the caller has
+/// already read with `preceding_step_output`.
+pub(crate) fn classify_with_preceding(
+    step: &WorkflowRunStep,
+    workflow_name: &str,
+    preceding: &PrecedingOutput,
+) -> GateWait {
+    classify_gate(&GateFacts {
         workflow_name,
         gate_type: gate_type_or_name(step),
         step_name: &step.step_name,
         preceding_step: preceding.step_name.as_deref(),
         asked_sign_off: preceding.asked_sign_off,
         shown_criteria: preceding.shown_criteria,
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -284,6 +294,22 @@ mod tests {
         )
         .unwrap();
         crate::workflow::get_step_by_id(conn, "g").unwrap().unwrap()
+    }
+
+    #[test]
+    fn classify_with_preceding_uses_the_given_output() {
+        let conn = crate::test_helpers::create_test_conn();
+        let step = gate_after(&conn, VERIFY_AND_MERGE, MERGE_GATE_STEP, None);
+        let preceding = PrecedingOutput {
+            step_name: Some(MERGE_GATE_STEP.into()),
+            asked_sign_off: Some(true),
+            shown_criteria: Some(2),
+            ..PrecedingOutput::default()
+        };
+        assert_eq!(
+            classify_with_preceding(&step, VERIFY_AND_MERGE, &preceding),
+            person(PersonRequestKind::MergeSignOff { criteria_count: 2 })
+        );
     }
 
     fn classify_after_merge_gate(output: Option<&str>) -> GateWait {

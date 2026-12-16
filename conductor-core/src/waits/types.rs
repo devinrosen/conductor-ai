@@ -231,8 +231,8 @@ pub enum ActionKind {
 /// Parse a stored timestamp: RFC 3339, or SQLite's `YYYY-MM-DD HH:MM:SS` taken as UTC. The
 /// database holds both forms (#3076).
 pub(super) fn parse_since(s: &str) -> Option<DateTime<Utc>> {
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Some(t.with_timezone(&Utc));
+    if let Some(t) = crate::usage::parse_time(s) {
+        return Some(t);
     }
     NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .ok()
