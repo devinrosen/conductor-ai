@@ -984,7 +984,7 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
     server
         .conn()
         .execute(
-            "UPDATE workflow_runs SET status = 'cancelled' WHERE id = ?1",
+            "UPDATE workflow_runs SET status = 'cancelled' WHERE id = ?1 OR id = 'child'",
             [run_id],
         )
         .unwrap();
