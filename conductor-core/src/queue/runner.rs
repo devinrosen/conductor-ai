@@ -1826,10 +1826,13 @@ fn start_merge(
         .into_iter()
         .filter(|i| i.state == QueueState::Approved)
         .collect();
+    // Only an item this check cleared can merge: not one whose check failed, nor one that
+    // became `approved` since.
+    let mut cleared = Vec::new();
     for item in &approved {
         match hold_if_person_merges(conn, config, host, item) {
             Ok(true) => report.moved.push(item.id.clone()),
-            Ok(false) => {}
+            Ok(false) => cleared.push(item.id.as_str()),
             Err(e) => note_error(
                 report,
                 format!("checking whether a person merges {}: {e}", item.label()),
@@ -1837,7 +1840,10 @@ fn start_merge(
         }
     }
     let items = list_items(conn)?;
-    let Some(item) = items.iter().find(|i| i.state == QueueState::Approved) else {
+    let Some(item) = items
+        .iter()
+        .find(|i| i.state == QueueState::Approved && cleared.contains(&i.id.as_str()))
+    else {
         return Ok(());
     };
     // Never next to a ticket check (#3872).

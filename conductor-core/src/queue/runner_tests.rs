@@ -6104,6 +6104,56 @@ fn an_approved_item_whose_pr_a_person_merges_is_held_before_its_merge() {
 }
 
 #[test]
+fn an_approved_item_whose_hold_check_fails_is_not_merged() {
+    let f = Fixture::new(1);
+    f.pipeline_toml(HOLD_MAIN);
+    set_state(&f.conn, &f.item(1).id, QueueState::Approved, None).unwrap();
+    // The rule matches, but the item can't be parked.
+    f.conn
+        .execute_batch(
+            "CREATE TRIGGER refuse_park BEFORE UPDATE ON queue_items
+             WHEN NEW.state = 'parked' BEGIN SELECT RAISE(ABORT, 'park refused'); END",
+        )
+        .unwrap();
+    let report = f.tick();
+    let error = report.error.unwrap();
+    assert!(error.contains("park refused"), "{error}");
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(report.merges_started.is_empty());
+    assert!(f.host.merge_launches.borrow().is_empty());
+
+    f.conn.execute_batch("DROP TRIGGER refuse_park").unwrap();
+    f.tick();
+    f.assert_held(1);
+    assert!(f.host.merge_launches.borrow().is_empty());
+}
+
+#[test]
+fn an_item_approved_after_the_hold_check_waits_for_the_next_one() {
+    let f = Fixture::new(2);
+    f.pipeline_toml(HOLD_MAIN);
+    let (one, two) = (f.item(1).id, f.item(2).id);
+    set_state(&f.conn, &one, QueueState::Approved, None).unwrap();
+    // Item 2 is approved while the check holds item 1, as by `queue approve`.
+    f.conn
+        .execute_batch(&format!(
+            "CREATE TRIGGER approve_late AFTER UPDATE ON queue_items
+             WHEN NEW.id = '{one}' AND NEW.state = 'parked'
+             BEGIN UPDATE queue_items SET state = 'approved' WHERE id = '{two}'; END"
+        ))
+        .unwrap();
+    let report = f.tick();
+    f.assert_held(1);
+    assert!(report.merges_started.is_empty());
+    assert!(f.host.merge_launches.borrow().is_empty());
+
+    f.conn.execute_batch("DROP TRIGGER approve_late").unwrap();
+    f.tick();
+    f.assert_held(2);
+    assert!(f.host.merge_launches.borrow().is_empty());
+}
+
+#[test]
 fn an_item_no_hold_rule_matches_merges_as_before() {
     for rules in [
         // Another base.
