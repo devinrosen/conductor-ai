@@ -3,8 +3,12 @@
 //! Each unfinished queue item waits on at most one thing. [`person_request`](super::person) works
 //! out the request a person has to answer, from the open gate (which always wins) or the item's
 //! park ([`park_kind_at`]), and each [`StatusEntry`] carries it. An item with no request may wait
-//! on a resource ([`resource_wait`]): a blocker, a merge, a runner slot, the runner itself, or the
-//! items ahead of it.
+//! on a resource ([`resource_wait`]): a blocker, a merge, a runner slot, the runner itself, the
+//! usage hold, or the items ahead of it (#3929).
+//!
+//! [`item_waits`] works out each entry's one wait when the snapshot is built, and stores it in
+//! [`StatusEntry::wait`]; [`QueueItemSource`] reads it from there, so `queue status` and
+//! [`crate::waits::collect_waits`] give the same answer.
 //!
 //! [`NeedsPerson`](super::NeedsPerson), [`QueueWaitCause`](super::QueueWaitCause) and the colours
 //! of `queue status` derive from the person request, so they agree with this source.
@@ -14,20 +18,15 @@ use rusqlite::Connection;
 
 use super::parking::{park_kind_at, ParkKind};
 use super::readiness::{snapshot, StatusEntry};
-use super::runner::{runner_status, RunnerStatus};
+use super::runner::RunnerStatus;
 use super::QueueState;
 use crate::config::Config;
 use crate::error::Result;
-use crate::waits::{ResourceWait, Subject, Wait, WaitSource};
+use crate::waits::{admission_hold, run_wait, ResourceWait, Subject, Wait, WaitSource};
 
 /// The label of a ticket, `repo#number`.
 fn ticket_label(repo_slug: &str, source_id: &str) -> String {
     format!("{repo_slug}#{source_id}")
-}
-
-/// A stored PR number as the wait model's `u64`; a negative one gives `None`.
-fn pr_number(n: Option<i64>) -> Option<u64> {
-    n.and_then(|n| u64::try_from(n).ok())
 }
 
 /// The runner can't start the item: none is running, or it was asked to stop.
@@ -37,12 +36,19 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
 
 /// What `entry`, which has no person request, waits on at `now`. `entries` is the whole
 /// snapshot (to name a dependency park's root and the PR of an item waited for) and `position`
-/// the place an `InLine` wait gets. `None` when it waits on nothing: it is running, at a gate
-/// conductor decides itself, finished, or a `pending` item waiting for its check.
+/// the place an `InLine` wait gets. `runner` is `None` when it couldn't be read: the waits that
+/// depend on it (`RunnerStopped`, the admission hold, `InLine`) are left out rather than
+/// guessed. `run_limit` is the usage limit of the run a `running` or `merging` item is on.
+///
+/// In order: a blocker, a merge, a slot, the runner stopped, the runner's usage hold (a `ready`
+/// item), a usage limit on the item's own run, then its place in line. `None` when it waits on
+/// nothing: it is running, at a gate conductor decides itself, finished, or a `pending` item
+/// waiting for its check.
 pub(crate) fn resource_wait(
     entry: &StatusEntry,
     entries: &[StatusEntry],
-    runner: &RunnerStatus,
+    runner: Option<&RunnerStatus>,
+    run_limit: Option<&ResourceWait>,
     position: u32,
     now: DateTime<Utc>,
 ) -> Option<ResourceWait> {
@@ -77,17 +83,14 @@ pub(crate) fn resource_wait(
         let pr = entries
             .iter()
             .find(|e| e.item.id == after.item_id)
-            .and_then(|e| pr_number(e.item.pr_number));
-        return Some(ResourceWait::Merge {
-            ticket: after.label(),
-            pr,
-        });
+            .and_then(|e| e.item.pr_number);
+        return Some(ResourceWait::merge_of(after.label(), pr));
     }
     if let Some(merge) = &entry.waiting_for_merge {
-        return Some(ResourceWait::Merge {
-            ticket: ticket_label(&merge.repo_slug, &merge.source_id),
-            pr: pr_number(merge.pr_number),
-        });
+        return Some(ResourceWait::merge_of(
+            ticket_label(&merge.repo_slug, &merge.source_id),
+            merge.pr_number,
+        ));
     }
     if item.state == QueueState::Gated {
         if let Some(slot) = &entry.waiting_for_slot {
@@ -97,48 +100,54 @@ pub(crate) fn resource_wait(
         }
     }
     let left_to_run = matches!(item.state, QueueState::Pending | QueueState::Ready);
-    if left_to_run && runner_stopped(runner) {
+    // A stopped runner wins over its usage hold: a new runner's claim clears the hold.
+    if left_to_run && runner.is_some_and(runner_stopped) {
         return Some(ResourceWait::RunnerStopped);
     }
+    if matches!(item.state, QueueState::Running | QueueState::Merging) {
+        return run_limit.cloned();
+    }
     if item.state == QueueState::Ready {
+        let runner = runner?;
+        if let Some(hold) = admission_hold(runner.admission_hold_until.as_deref(), now) {
+            return Some(hold);
+        }
         return Some(ResourceWait::InLine { position });
     }
     None
 }
 
-/// The wait of every entry, in queue order. An entry with a person request waits on a person;
-/// any other on the resource [`resource_wait`] gives, if any. `InLine` positions count the
-/// runnable items in run order, 1 = next.
+/// The wait of every entry, in queue order and one per entry: an entry with a person request
+/// waits on a person; any other on the resource [`resource_wait`] gives, if any. `run_limits`
+/// holds the usage limit of each entry's own run, by index (a missing one counts as none).
+/// `InLine` positions count the items that really wait in line, in run order, 1 = next.
 pub(crate) fn item_waits(
     entries: &[StatusEntry],
-    runner: &RunnerStatus,
+    runner: Option<&RunnerStatus>,
+    run_limits: &[Option<ResourceWait>],
     now: DateTime<Utc>,
-) -> Vec<(Subject, Wait)> {
+) -> Vec<Option<Wait>> {
     let mut next = 1;
-    let mut out = Vec::new();
-    for entry in entries {
-        let subject = Subject::QueueItem {
-            id: entry.item.id.clone(),
-        };
-        let wait = match &entry.person_request {
-            Some(request) => Wait::Person(request.clone()),
-            None => match resource_wait(entry, entries, runner, next, now) {
-                Some(wait) => {
-                    if matches!(wait, ResourceWait::InLine { .. }) {
-                        next += 1;
-                    }
-                    Wait::Resource(wait)
-                }
-                None => continue,
-            },
-        };
-        out.push((subject, wait));
-    }
-    out
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let resource = if entry.person_request.is_some() {
+                None
+            } else {
+                let run_limit = run_limits.get(i).and_then(Option::as_ref);
+                resource_wait(entry, entries, runner, run_limit, next, now)
+            };
+            if matches!(resource, Some(ResourceWait::InLine { .. })) {
+                next += 1;
+            }
+            run_wait(entry.person_request.clone(), resource)
+        })
+        .collect()
 }
 
-/// Queue items as a [`WaitSource`]. Reads the database only ([`snapshot`]): it never asks
-/// GitHub and writes nothing, so it is cheap to poll.
+/// Queue items as a [`WaitSource`]: each entry's [`StatusEntry::wait`]. Reads the database
+/// only ([`snapshot`]): it never asks GitHub and writes nothing, so it is cheap to poll.
 pub struct QueueItemSource<'a> {
     config: &'a Config,
 }
@@ -151,9 +160,13 @@ impl<'a> QueueItemSource<'a> {
 
 impl WaitSource for QueueItemSource<'_> {
     fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
-        let entries = snapshot(conn, self.config)?;
-        let runner = runner_status(conn, self.config)?;
-        Ok(item_waits(&entries, &runner, Utc::now()))
+        Ok(snapshot(conn, self.config)?
+            .into_iter()
+            .filter_map(|entry| {
+                let subject = Subject::QueueItem { id: entry.item.id };
+                entry.wait.map(|wait| (subject, wait))
+            })
+            .collect())
     }
 }
 
@@ -223,6 +236,7 @@ mod tests {
             retry: None,
             waiting_after: None,
             person_request: None,
+            wait: None,
         }
     }
 
@@ -459,14 +473,22 @@ mod tests {
         }
     }
 
-    fn waits(entries: &[StatusEntry], runner: &RunnerStatus) -> Vec<(String, Wait)> {
-        item_waits(entries, runner, now())
-            .into_iter()
-            .map(|(s, w)| match s {
-                Subject::QueueItem { id } => (id, w),
-                other => panic!("not a queue item: {other:?}"),
-            })
+    fn waits_with(
+        entries: &[StatusEntry],
+        runner: Option<&RunnerStatus>,
+        run_limits: &[Option<ResourceWait>],
+    ) -> Vec<(String, Wait)> {
+        let got = item_waits(entries, runner, run_limits, now());
+        assert_eq!(got.len(), entries.len(), "one wait per entry");
+        entries
+            .iter()
+            .zip(got)
+            .filter_map(|(e, w)| w.map(|w| (e.item.id.clone(), w)))
             .collect()
+    }
+
+    fn waits(entries: &[StatusEntry], runner: &RunnerStatus) -> Vec<(String, Wait)> {
+        waits_with(entries, Some(runner), &[])
     }
 
     fn resource(entries: &[StatusEntry], runner: &RunnerStatus, id: &str) -> Option<ResourceWait> {
@@ -638,6 +660,159 @@ mod tests {
         );
     }
 
+    fn held_runner(until: &str) -> RunnerStatus {
+        RunnerStatus {
+            admission_hold_until: Some(until.into()),
+            ..running()
+        }
+    }
+
+    #[test]
+    fn a_ready_item_behind_the_usage_hold_waits_for_the_reset() {
+        let entries = [
+            entry(item("r", "1", QueueState::Ready)),
+            entry(item("p", "2", QueueState::Pending)),
+        ];
+        // A hold in the future.
+        assert_eq!(
+            resource(&entries, &held_runner("2026-12-16T13:00:00Z"), "r"),
+            Some(ResourceWait::Usage {
+                resets_at: "2026-12-16T13:00:00Z".into()
+            })
+        );
+        // A pending item waiting for its check doesn't wait on the hold.
+        assert_eq!(
+            resource(&entries, &held_runner("2026-12-16T13:00:00Z"), "p"),
+            None
+        );
+        // A hold that passed: in line.
+        assert_eq!(
+            resource(&entries, &held_runner("2026-12-16T11:00:00Z"), "r"),
+            Some(ResourceWait::InLine { position: 1 })
+        );
+        // A stopped runner wins over its hold: a new runner's claim clears it.
+        let stopped = RunnerStatus {
+            running: false,
+            ..held_runner("2026-12-16T13:00:00Z")
+        };
+        assert_eq!(
+            resource(&entries, &stopped, "r"),
+            Some(ResourceWait::RunnerStopped)
+        );
+    }
+
+    #[test]
+    fn held_items_take_no_place_in_line() {
+        let entries = [
+            entry(item("a", "1", QueueState::Ready)),
+            entry(item("b", "2", QueueState::Ready)),
+        ];
+        let got = waits(&entries, &held_runner("2026-12-16T13:00:00Z"));
+        assert!(got
+            .iter()
+            .all(|(_, w)| matches!(w, Wait::Resource(ResourceWait::Usage { .. }))));
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn a_running_item_whose_run_hit_the_usage_limit_waits_for_the_reset() {
+        let limit = ResourceWait::Usage {
+            resets_at: "2026-12-16T13:00:00Z".into(),
+        };
+        let entries = [
+            entry(item("run", "1", QueueState::Running)),
+            entry(item("merge", "2", QueueState::Merging)),
+            entry(item("gated", "3", QueueState::Gated)),
+        ];
+        let limits = [
+            Some(limit.clone()),
+            Some(limit.clone()),
+            Some(limit.clone()),
+        ];
+        let got = waits_with(&entries, Some(&running()), &limits);
+        assert_eq!(
+            got,
+            [
+                ("run".to_string(), Wait::Resource(limit.clone())),
+                ("merge".to_string(), Wait::Resource(limit)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_held_merging_item_waits_for_the_merge_ahead_of_it() {
+        let ahead = item("ahead", "9", QueueState::Merging);
+        let mut held = entry(item("held", "5", QueueState::Merging));
+        held.waiting_for_merge = Some(WaitingForMerge {
+            answered_step: Some("human_review".into()),
+            pr_number: Some(77),
+            ..WaitingForMerge::from(&ahead)
+        });
+        // The merge wins over a usage limit on its own run.
+        let limits = [
+            None,
+            Some(ResourceWait::Usage {
+                resets_at: "2026-12-16T13:00:00Z".into(),
+            }),
+        ];
+        let got = waits_with(&[entry(ahead), held], Some(&running()), &limits);
+        assert_eq!(
+            got,
+            [(
+                "held".to_string(),
+                Wait::Resource(ResourceWait::Merge {
+                    ticket: "alpha#9".into(),
+                    pr: Some(77)
+                })
+            )]
+        );
+    }
+
+    #[test]
+    fn a_person_request_wins_over_any_resource_wait() {
+        let mut e = entry(item("i1", "1", QueueState::Gated));
+        e.waiting_for_slot = Some(WaitingForSlot {
+            run_id: "run1".into(),
+            step_name: "human_review".into(),
+            answered_at: "2026-12-16T11:00:00Z".into(),
+        });
+        let request = person_request(&e.item, Some(&gate()), None, None, now()).unwrap();
+        e.person_request = Some(request.clone());
+        assert_eq!(
+            waits(&[e], &RunnerStatus::default()),
+            [("i1".to_string(), Wait::Person(request))]
+        );
+    }
+
+    #[test]
+    fn a_failed_runner_lookup_gives_no_runner_wait() {
+        let mut blocked = entry(item("b", "3", QueueState::Pending));
+        blocked.waiting_on = vec![WaitingOn {
+            ticket_id: "tb".into(),
+            repo_slug: "beta".into(),
+            source_id: "5".into(),
+            title: "blocker".into(),
+            base_branch: "main".into(),
+            reason: REASON_NOT_MERGED.into(),
+            origin: ORIGIN_DECLARED.into(),
+        }];
+        let entries = [
+            entry(item("r", "1", QueueState::Ready)),
+            entry(item("p", "2", QueueState::Pending)),
+            blocked,
+        ];
+        // Only the wait that doesn't depend on the runner is left.
+        assert_eq!(
+            waits_with(&entries, None, &[]),
+            [(
+                "b".to_string(),
+                Wait::Resource(ResourceWait::Blocker {
+                    tickets: vec!["beta#5".into()]
+                })
+            )]
+        );
+    }
+
     #[test]
     fn running_and_finished_items_wait_on_nothing() {
         let entries: Vec<_> = [
@@ -720,29 +895,47 @@ mod tests {
         assert_eq!(r.asker, Some(Subject::Run { id: "run1".into() }));
         assert!(one.needs_person());
 
-        let got = item_waits(&entries, &running(), Utc::now());
+        let got = item_waits(&entries, Some(&running()), &[], Utc::now());
         let two = crate::queue::resolve_item(&conn, "alpha#2").unwrap();
         assert_eq!(got.len(), 2);
+        assert!(is_plan(got[0].as_ref().unwrap()));
         assert_eq!(
-            got[0].0,
+            got[1],
+            Some(Wait::Resource(ResourceWait::InLine { position: 1 }))
+        );
+
+        // With no runner the ready item waits for one. The snapshot's own waits say so, and the
+        // source reads them.
+        assert!(is_plan(one.wait.as_ref().unwrap()));
+        assert_eq!(
+            entries[1].wait,
+            Some(Wait::Resource(ResourceWait::RunnerStopped))
+        );
+        let waits = QueueItemSource::new(&config).waits(&conn).unwrap();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(
+            waits[0].0,
             Subject::QueueItem {
                 id: one.item.id.clone()
             }
         );
-        assert!(is_plan(&got[0].1));
+        assert!(is_plan(&waits[0].1));
         assert_eq!(
-            got[1],
+            waits[1],
             (
                 Subject::QueueItem { id: two.id },
-                Wait::Resource(ResourceWait::InLine { position: 1 })
+                Wait::Resource(ResourceWait::RunnerStopped)
             )
         );
-
-        // With no runner the ready item waits for one.
-        let waits = QueueItemSource::new(&config).waits(&conn).unwrap();
-        assert_eq!(waits.len(), 2);
-        assert!(is_plan(&waits[0].1));
-        assert_eq!(waits[1].1, Wait::Resource(ResourceWait::RunnerStopped));
+        for (entry, (subject, wait)) in entries.iter().zip(&waits) {
+            assert_eq!(
+                *subject,
+                Subject::QueueItem {
+                    id: entry.item.id.clone()
+                }
+            );
+            assert_eq!(entry.wait.as_ref(), Some(wait));
+        }
     }
 
     #[test]

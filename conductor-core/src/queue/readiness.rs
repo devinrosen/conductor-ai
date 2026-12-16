@@ -20,9 +20,11 @@ use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::after::waiting_after;
-use super::lane::{Lane, Lanes};
+use super::item_wait::item_waits;
+use super::lane::{held_merge, Lanes};
 use super::person::{person_request, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
+use super::runner::runner_status;
 use super::slots::{held_answer, WaitingForSlot};
 use super::{
     list_items, live_item_for_ticket, set_state, worktree_branch, LiveItem, QueueItem, QueueState,
@@ -32,7 +34,10 @@ use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
-use crate::waits::{classify_waiting_gate, GateWait, PersonRequest, PersonRequestKind};
+use crate::waits::{
+    classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
+    ResourceWait, Wait,
+};
 use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
@@ -348,6 +353,11 @@ pub struct StatusEntry {
     /// fixed has a request with a claim, and needs no person until the mark runs out
     /// ([`PersonRequest::needs_person`]). Worked out each time, never stored.
     pub person_request: Option<PersonRequest>,
+    /// The item's one wait (#3929): its `person_request` if any, else the resource it waits on
+    /// ([`super::item_wait::resource_wait`]): a blocker, a merge, a slot, the runner, the usage
+    /// hold or its place in line. `None` when it waits on nothing. Derived each time, never
+    /// stored.
+    pub wait: Option<Wait>,
 }
 
 impl StatusEntry {
@@ -646,6 +656,62 @@ pub(super) fn entry_person_request(
     person_request(item, waiting_gate, kind, retry, now)
 }
 
+/// How a failed gate lookup is handled by [`item_facts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GateLookup {
+    /// Return the error: `queue wait` must not pass over a gate that may need a person.
+    Strict,
+    /// Log it and go on as if there were no gate: `queue status` must still show the queue.
+    Lenient,
+}
+
+/// An item's open gate, what a retry of it can do, and the request a person has to answer.
+#[derive(Default)]
+pub(super) struct ItemFacts {
+    pub(super) waiting_gate: Option<WaitGateSummary>,
+    pub(super) retry: Option<RetryPlan>,
+    pub(super) person_request: Option<PersonRequest>,
+}
+
+/// The [`ItemFacts`] of `item` at `now`, worked out the same way for `queue status` and
+/// `queue wait` (#3924); `policy` says what a failed gate lookup does.
+pub(super) fn item_facts(
+    conn: &Connection,
+    item: &QueueItem,
+    policy: GateLookup,
+    now: DateTime<Utc>,
+) -> Result<ItemFacts> {
+    let waiting_gate = match policy {
+        GateLookup::Strict => try_waiting_gate(conn, item)?,
+        GateLookup::Lenient => waiting_gate(conn, item),
+    };
+    let retry = retry_plan_or_none(conn, item);
+    let person_request =
+        entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
+    Ok(ItemFacts {
+        waiting_gate,
+        retry,
+        person_request,
+    })
+}
+
+/// The usage limit of the run a `running` or `merging` item is on (its ticket run, or its merge
+/// run while merging), as a `Usage` wait. A failed lookup is logged and gives `None`.
+fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
+    let run_id = match item.state {
+        QueueState::Running => item.workflow_run_id.as_deref(),
+        QueueState::Merging => item.merge_run_id.as_deref(),
+        _ => None,
+    }?;
+    match crate::workflow::get_workflow_run(conn, run_id) {
+        Ok(run) => run.as_ref().and_then(run_usage_limit),
+        Err(e) => {
+            tracing::warn!(run_id, "usage limit lookup failed: {e}");
+            None
+        }
+    }
+}
+
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
 /// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
@@ -678,7 +744,7 @@ pub fn refresh(
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, items, blockers))
+    Ok(status_entries(conn, config, items, blockers))
 }
 
 /// The unfinished items in queue order, as [`refresh`] returns them but from the database alone:
@@ -706,14 +772,16 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
         }
         blockers.push(waiting_on);
     }
-    Ok(status_entries(conn, items, blockers))
+    Ok(status_entries(conn, config, items, blockers))
 }
 
 /// Join `items`, whose states are settled, with their `blockers` (one list per item) and the
-/// gate, merge or slot each waits for, what a retry of a failed one can do, and the request a
-/// person has to answer.
+/// gate, merge or slot each waits for, what a retry of a failed one can do, the request a
+/// person has to answer, and the one wait that follows from all of it (#3929). The runner is
+/// read once; a failed lookup is logged, and the waits that depend on it are left out.
 fn status_entries(
     conn: &Connection,
+    config: &Config,
     items: Vec<QueueItem>,
     blockers: Vec<Vec<WaitingOn>>,
 ) -> Vec<StatusEntry> {
@@ -721,29 +789,41 @@ fn status_entries(
         tracing::warn!("merge lane lookup failed: {e}");
         Lanes::default()
     });
+    let runner = runner_status(conn, config)
+        .map_err(|e| tracing::warn!("queue runner lookup failed: {e}"))
+        .ok();
     let merges: Vec<Option<WaitingForMerge>> = items
         .iter()
-        .map(|item| match lanes.get(&item.id) {
-            Some(Lane::Held(answer)) => lanes.blocker(&item.id).map(|ahead| WaitingForMerge {
+        .map(|item| match held_merge(&lanes, &item.id) {
+            Some((answer, ahead)) => Some(WaitingForMerge {
                 answered_step: Some(answer.step_name.clone()),
                 ..WaitingForMerge::from(ahead)
             }),
-            _ if item.state == QueueState::Ready => {
+            None if item.state == QueueState::Ready => {
                 merge_ahead(&items, item, &lanes).map(WaitingForMerge::from)
             }
-            _ => None,
+            None => None,
         })
         .collect();
     let now = Utc::now();
-    items
+    let run_limits: Vec<Option<ResourceWait>> = items
+        .iter()
+        .map(|item| own_run_usage_limit(conn, item))
+        .collect();
+    let mut entries: Vec<StatusEntry> = items
         .into_iter()
         .zip(blockers)
         .zip(merges)
         .map(|((item, waiting_on), waiting_for_merge)| {
-            let waiting_gate = waiting_gate(conn, &item);
-            let retry = retry_plan_or_none(conn, &item);
-            let person_request =
-                entry_person_request(conn, &item, waiting_gate.as_ref(), retry.as_ref(), now);
+            let ItemFacts {
+                waiting_gate,
+                retry,
+                person_request,
+            } = item_facts(conn, &item, GateLookup::Lenient, now).unwrap_or_else(|e| {
+                // Lenient lookups log their errors and don't return them; kept for safety.
+                tracing::warn!("queue item {} lookup failed: {e}", item.label());
+                ItemFacts::default()
+            });
             StatusEntry {
                 waiting_for_slot: waiting_for_slot(conn, &item),
                 waiting_after: waiting_after(conn, &item),
@@ -753,9 +833,15 @@ fn status_entries(
                 item,
                 waiting_on,
                 waiting_for_merge,
+                wait: None,
             }
         })
-        .collect()
+        .collect();
+    let waits = item_waits(&entries, runner.as_ref(), &run_limits, now);
+    for (entry, wait) in entries.iter_mut().zip(waits) {
+        entry.wait = wait;
+    }
+    entries
 }
 
 #[cfg(test)]

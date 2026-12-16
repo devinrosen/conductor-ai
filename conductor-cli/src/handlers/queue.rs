@@ -688,6 +688,7 @@ mod tests {
             retry: None,
             waiting_after: None,
             person_request: None,
+            wait: None,
         })
     }
 

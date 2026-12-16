@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use conductor_core::error::ConductorError;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
+use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
-use conductor_core::waits::{person_request_for_run, PersonRequest};
+use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::{
     estimation, validate_resume_preconditions, ConductorWorkflowRun, OpenGate, WorkflowDef,
     WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
@@ -97,6 +98,13 @@ pub struct WorkflowRunDetail {
     /// oldest gate waiting for a person (with the queue item as subject when the run is a queue
     /// item's), else the oldest pending agent question in its tree. `null` when there is none.
     person_request: Option<PersonRequest>,
+    /// The one answer to what the run waits on (#3929): `{"person": …}`, the same request as
+    /// `person_request`, or `{"resource": …}`, something that frees up without a person:
+    /// `slot` or `merge` while the queue holds a run whose gate was answered, `usage` for a run
+    /// that resumes after a usage limit. `null` when it waits on nothing. `blocked_on` and
+    /// `usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still
+    /// name the answered gate.
+    wait: Option<Wait>,
 }
 
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
@@ -151,6 +159,10 @@ pub struct WorkflowRunResponse {
     /// What a person is asked to answer about the run, as on `GET /api/workflows/runs/{id}`.
     /// Always present: `null` when there is none.
     person_request: Option<PersonRequest>,
+    /// The one answer to what the run waits on, as on `GET /api/workflows/runs/{id}`: the
+    /// person request, else a resource (`slot`, `merge` or `usage`). Always present: `null`
+    /// when it waits on nothing. `blocked_on` and `usage_limit` stay for older clients.
+    wait: Option<Wait>,
 }
 
 /// A run that was cancelled, or that is being resumed.
@@ -486,6 +498,8 @@ pub async fn list_all_workflow_runs_handler(
     // Batch-fetch all steps for active runs (for live remaining estimation)
     let mut all_active_run_steps: HashMap<String, Vec<WorkflowRunStep>> =
         conductor_core::workflow::get_steps_for_runs(&db, &active_run_ids)?;
+    // The queue is read once, on the first run that can be held.
+    let run_waits = RunWaits::new();
     let responses: Vec<WorkflowRunResponse> = runs
         .into_iter()
         .map(|run| {
@@ -563,16 +577,9 @@ pub async fn list_all_workflow_runs_handler(
             } else {
                 (None, None, None, None, None, None)
             };
-            // One run's lookup that fails is logged and gives `null`, so it can't fail the list.
-            // A finished run can't be waiting on anyone, so skip its queries.
-            let person_request = if run.status.is_terminal() {
-                None
-            } else {
-                person_request_for_run(&db, &run.id).unwrap_or_else(|e| {
-                    tracing::warn!(run_id = %run.id, "person_request_for_run failed: {e}");
-                    None
-                })
-            };
+            // One run's lookup that fails is logged and gives no wait, so it can't fail the list.
+            let wait = run_waits.wait(&db, &run);
+            let person_request = person_of(&wait);
             WorkflowRunResponse {
                 run,
                 active_steps,
@@ -590,6 +597,7 @@ pub async fn list_all_workflow_runs_handler(
                 estimated_remaining_high_ms,
                 step_estimates: step_estimates_out,
                 person_request,
+                wait,
             }
         })
         .collect();
@@ -598,6 +606,14 @@ pub async fn list_all_workflow_runs_handler(
         applied_filters_header(top_level_only, ticket.is_some()),
         Json(responses),
     ))
+}
+
+/// The person request inside `wait`, for the older `person_request` field.
+fn person_of(wait: &Option<Wait>) -> Option<PersonRequest> {
+    match wait {
+        Some(Wait::Person(request)) => Some(request.clone()),
+        _ => None,
+    }
 }
 
 #[utoipa::path(
@@ -622,11 +638,13 @@ pub async fn get_workflow_run(
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
     let waiting_gates = conductor_core::workflow::gates_to_report(&db, &run)?;
-    let person_request = person_request_for_run(&db, &run.id)?;
+    let wait = run_wait_for(&db, &run);
+    let person_request = person_of(&wait);
     Ok(Json(WorkflowRunDetail {
         run,
         waiting_gates,
         person_request,
+        wait,
     }))
 }
 

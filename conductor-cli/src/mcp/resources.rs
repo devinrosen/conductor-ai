@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::helpers::make_resource;
+use conductor_core::waits::ResourceWait;
 use conductor_core::Conductor;
 use rmcp::model::Resource;
 
@@ -462,6 +463,18 @@ fn push_waiting_gates(
     }
 }
 
+/// The resource that holds `run`, when no person has to answer anything about it: a person
+/// request wins, as in the run's `wait` on the web API.
+fn resource_wait_of(
+    conn: &rusqlite::Connection,
+    run: &conductor_core::workflow::ConductorWorkflowRun,
+) -> Option<ResourceWait> {
+    match conductor_core::queue::run_wait_for(conn, run) {
+        Some(conductor_core::waits::Wait::Resource(resource)) => Some(resource),
+        _ => None,
+    }
+}
+
 fn format_run_detail(
     conn: &rusqlite::Connection,
     run: &conductor_core::workflow::ConductorWorkflowRun,
@@ -482,7 +495,17 @@ fn format_run_detail(
         out.push_str("dry_run: true\n");
     }
     push_stop_lines(&mut out, run);
-    if run.status == conductor_core::workflow::WorkflowRunStatus::Waiting {
+    // What holds the run when nobody has to act (#3929). During a slot or merge hold the run's
+    // `blocked_on` still names the gate a person already answered, so it is left out.
+    let resource = resource_wait_of(conn, run);
+    let queue_hold = matches!(
+        resource,
+        Some(ResourceWait::Slot { .. } | ResourceWait::Merge { .. })
+    );
+    if let Some(wait) = &resource {
+        out.push_str(&format!("wait: {}\n", wait.describe()));
+    }
+    if run.status == conductor_core::workflow::WorkflowRunStatus::Waiting && !queue_hold {
         if let Some(blocked) = run.blocked_on.as_ref() {
             let (line, prompt) = conductor_core::workflow::format_blocked_on(blocked);
             out.push_str(&format!("blocked_on: {line}\n"));
@@ -910,6 +933,65 @@ workflow wf {
         );
         assert!(out.contains("blocked_prompt: Review the plan\n"), "{out}");
         assert!(!out.contains("second line"), "{out}");
+    }
+
+    /// A queued run whose gate a person answered waits for a free slot, still `waiting` with
+    /// the answered gate's `blocked_on` (#3929): the resource shows the wait instead.
+    #[test]
+    fn test_format_run_detail_shows_the_slot_wait_instead_of_a_stale_blocked_on() {
+        let (_f, conductor) = make_test_conductor();
+        let conn = &conductor.conn;
+        conductor_core::test_helpers::insert_test_repo(conn, "repo1", "alpha", "/tmp/alpha");
+        let syncer = conductor_core::tickets::TicketSyncer::new(conn);
+        syncer
+            .upsert_tickets(
+                "repo1",
+                &[conductor_core::test_helpers::make_ticket("1", "t")],
+            )
+            .unwrap();
+        let ticket = syncer.get_by_source_id("repo1", "1").unwrap();
+        insert_test_wf_run(conn, "run1", "ticket-to-pr", "waiting", None);
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = :b WHERE id = 'run1'",
+            rusqlite::named_params! { ":b": r#"{"type":"human_review","gate_name":"human_review","prompt":"Review it","options":[]}"# },
+        )
+        .unwrap();
+        insert_test_wf_step(
+            conn,
+            "g1",
+            "run1",
+            "human_review",
+            "gate",
+            "completed",
+            0,
+            "2026-01-01T00:00:00Z",
+            None,
+            None,
+        );
+        conn.execute(
+            "UPDATE workflow_run_steps SET gate_type = 'human_review', \
+             gate_approved_at = '2026-01-01T00:01:00Z', gate_approved_by = 'someone', \
+             ended_at = '2026-01-01T00:01:00Z' WHERE id = 'g1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO queue_items (id, repo_id, ticket_id, base_branch, position, state, \
+             workflow_run_id, created_at, updated_at) \
+             VALUES ('q1', 'repo1', ?1, 'main', 0, 'gated', 'run1', \
+             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [&ticket.id],
+        )
+        .unwrap();
+
+        let out = run_detail(conn, "run1");
+        assert!(out.contains("status: waiting\n"), "{out}");
+        assert!(
+            out.contains("wait: Waiting for a free queue slot (answered at human_review)\n"),
+            "{out}"
+        );
+        assert!(!out.contains("blocked_on:"), "{out}");
+        assert!(!out.contains("blocked_prompt:"), "{out}");
     }
 
     #[test]

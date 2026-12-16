@@ -1,6 +1,6 @@
 use utoipa::OpenApi;
 
-use conductor_core::waits::{ActionKind, PersonRequestKind};
+use conductor_core::waits::{ActionKind, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
     BlockedOn, ConductorWorkflowRun, UsageLimitState, WorkflowRun, WorkflowRunStatus,
     WorkflowRunStep, WorkflowStepStatus,
@@ -80,6 +80,8 @@ with an empty body.";
         WorktreeStatus,
         PersonRequestKind,
         ActionKind,
+        Wait,
+        ResourceWait,
     ))
 )]
 pub struct ApiDoc;
@@ -339,6 +341,7 @@ mod tests {
                     "state",
                     "needs_person",
                     "person_request",
+                    "wait",
                     "position",
                     "parked_reason",
                     "workflow_run_id",
@@ -427,6 +430,23 @@ mod tests {
             "ActionKind",
         ] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
+        }
+    }
+
+    #[test]
+    fn queue_items_and_runs_document_their_wait() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        for schema in ["Wait", "ResourceWait"] {
+            assert!(schemas.get(schema).is_some(), "{schema} has no schema");
+        }
+        for schema in [
+            "QueueStatusItem",
+            "WorkflowRunDetail",
+            "WorkflowRunResponse",
+        ] {
+            let text = schemas[schema].to_string();
+            assert!(text.contains("\"wait\""), "{schema} has no wait: {text}");
         }
     }
 
