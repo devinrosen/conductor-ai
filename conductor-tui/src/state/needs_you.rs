@@ -210,6 +210,7 @@ fn local_time(at: &str, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conductor_core::agent::AgentManager;
     use conductor_core::needs_you::RequestAbout;
     use conductor_core::waits::{Claim, Claimant, PersonRequest, PersonRequestKind, Subject};
 
