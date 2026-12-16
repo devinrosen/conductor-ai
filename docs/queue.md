@@ -106,6 +106,10 @@ already fixed is `closed`: finished, with no PR merged.
   `conductor_queue_retry` (with `after`) and `conductor_queue_fixing` (`ticket`, `note`,
   `hours`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
   clearing and unpausing the queue with them.
+- `conductor needs-you` (MCP: `conductor_needs_you`) lists what needs a person across repos:
+  the queue's items at a gate, failed, held for sign-off, not ready or already fixed, with gates
+  on runs outside the queue and agent questions (see
+  [What needs you](user-guides/getting-started-cli.md#what-needs-you)).
 
 ## Waiting for the queue
 

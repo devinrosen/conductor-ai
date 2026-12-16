@@ -70,6 +70,13 @@ pub enum Commands {
         #[arg(long)]
         refresh: bool,
     },
+    /// What a person is asked to answer: open gates, failed or held queue items and agent
+    /// questions, oldest first
+    NeedsYou {
+        /// Output JSON (the body of GET /api/needs-you)
+        #[arg(long)]
+        json: bool,
+    },
     /// Development utilities
     Dev {
         #[command(subcommand)]
@@ -1114,6 +1121,19 @@ mod tests {
                 command: AgentCommands::CreateIssue { milestone, .. },
             } => milestone,
             _ => panic!("expected agent create-issue"),
+        }
+    }
+
+    #[test]
+    fn test_needs_you_parses() {
+        for (argv, want) in [
+            (vec!["conductor", "needs-you"], false),
+            (vec!["conductor", "needs-you", "--json"], true),
+        ] {
+            match Cli::try_parse_from(argv).unwrap().command {
+                Commands::NeedsYou { json } => assert_eq!(json, want),
+                _ => panic!("expected needs-you"),
+            }
         }
     }
 

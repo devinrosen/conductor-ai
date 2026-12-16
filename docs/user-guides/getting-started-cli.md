@@ -212,6 +212,19 @@ If someone answered that gate before you, the command fails, says who and when, 
 
 The run continues on its own. If it belongs to a queue item and no queue slot is free, the command says that it waits for one; the answer is already recorded.
 
+## What needs you
+
+`conductor needs-you` lists every open request for a person, across repos, oldest first: gates on runs outside the queue, queue items at a gate, failed, held for sign-off, not ready or already fixed, and agent questions. Requests someone has claimed (a failed queue item marked with `conductor queue fixing`) are listed too, with the claim's note and end time. With nothing open it prints `Nothing needs you.`
+
+```bash
+conductor needs-you
+#  2h 14m  Merge: pipeline change  conductor-ai#3935  The PR changes the review pipeline: ...
+#     40m  Failed                  conductor-ai#3926  The work failed: ...  (being fixed: lint, until 5:00 pm)
+conductor needs-you --json   # the body of GET /api/needs-you
+```
+
+Each line has how long the request has waited, its kind, its subject (`<repo>#<ticket>`, or the run ID when there is no ticket) and what it asks. `--json` prints the same JSON as `GET /api/needs-you`: each request with its actions and claim, and what it is about (repo, ticket, title, URL, workflow, run and PR). The `conductor_needs_you` MCP tool returns the same JSON.
+
 ## Resuming failed runs
 
 ```bash

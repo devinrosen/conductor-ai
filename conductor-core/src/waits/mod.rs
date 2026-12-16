@@ -29,6 +29,6 @@ pub use run_gate::GateSource;
 pub use run_request::person_request_for_run;
 pub use source::{collect_waits, WaitSource};
 pub use types::{
-    ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind, RequestAction, ResourceWait,
-    Subject, Wait,
+    parse_since, ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind, RequestAction,
+    ResourceWait, Subject, Wait,
 };

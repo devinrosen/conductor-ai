@@ -193,6 +193,9 @@ fn run(cli: Cli) -> Result<()> {
             json,
             refresh,
         } => handlers::usage::handle_usage(&conductor.conn, &conductor.config, json, refresh)?,
+        Commands::NeedsYou { json } => {
+            handlers::needs_you::handle_needs_you(&conductor.conn, &conductor.config, json)?
+        }
         Commands::Dev { command } => handlers::dev::handle_dev(command)?,
         Commands::Notifications { command } => handlers::notifications::handle_notifications(
             command,
