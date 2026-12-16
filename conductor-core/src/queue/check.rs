@@ -13,6 +13,12 @@
 //! fingerprint still matches is reused, also after a runner restart or a remove and re-add. A
 //! held ticket whose fingerprint changes (an edit or a comment) is checked again.
 //!
+//! The check is told the queue's view of the ticket's blockers ([`BLOCKERS_INPUT`], #3921): each
+//! one that hasn't merged, its state, whether it is queued and whether the queue waits for it,
+//! from the same data `queue status` shows as `waiting_on`. A blocker the queue waits for is no
+//! reason to hold the ticket. The input goes only to a [`CHECK_WORKFLOW`] that declares it, so a
+//! repo on an older pipeline base gets today's check.
+//!
 //! A check that fails (an error, not a verdict) doesn't hold the ticket: it starts, with a note
 //! that it wasn't checked. A ticket that already has a worktree or a PR isn't checked.
 //!
@@ -48,6 +54,9 @@ pub const ASSESS_STEP: &str = "assess-ticket-readiness";
 /// What the check's own comment starts with. A comment that contains it is left out of the
 /// fingerprint, so posting the verdict doesn't count as a change to the ticket.
 pub const ASSESSMENT_MARKER: &str = "<!-- conductor:assessment -->";
+/// The [`CHECK_WORKFLOW`] input that carries the queue's view of the ticket's blockers (#3921).
+/// Passed only when the workflow declares it.
+pub const BLOCKERS_INPUT: &str = "queue_blockers";
 /// How often a held ticket is re-read for a change when no sync showed one. The sync doesn't
 /// fetch comments, so this is what catches an answer given in a comment.
 pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -914,7 +923,8 @@ fn check_item(
         None,
         Some(&fingerprint),
     )?;
-    match host.launch_check(conn, config, item, &repo, &admitted) {
+    let inputs = check_inputs(conn, config, host, item, &repo);
+    match host.launch_check(conn, config, item, &repo, &admitted, &inputs) {
         Ok(run_id) => {
             set_check(
                 conn,
@@ -938,6 +948,110 @@ fn check_item(
         }
     }
     Ok(true)
+}
+
+/// The extra inputs of `item`'s check: [`BLOCKERS_INPUT`] when the repo's [`CHECK_WORKFLOW`]
+/// declares it. Never fails: a definition that doesn't load, or blockers that can't be read, are
+/// logged and leave the input out, so the check runs as it did before #3921.
+fn check_inputs(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    item: &QueueItem,
+    repo: &crate::repo::Repo,
+) -> HashMap<String, String> {
+    let mut inputs = HashMap::new();
+    let label = item.label();
+    match crate::workflow::load_def_by_name(&repo.local_path, &repo.local_path, CHECK_WORKFLOW) {
+        Ok(def) if def.inputs.iter().any(|i| i.name == BLOCKERS_INPUT) => {
+            match blockers_input(conn, config, item, host.lookup()) {
+                Ok(text) => {
+                    inputs.insert(BLOCKERS_INPUT.to_string(), text);
+                }
+                Err(e) => tracing::warn!(
+                    "{label}: couldn't read the blockers for the {BLOCKERS_INPUT} input: {e}"
+                ),
+            }
+        }
+        Ok(_) => {}
+        // The launch reports a definition it can't load.
+        Err(e) => tracing::warn!(
+            "{label}: couldn't load {CHECK_WORKFLOW} to see whether it has the \
+             {BLOCKERS_INPUT} input: {e}"
+        ),
+    }
+    inputs
+}
+
+/// The queue's view of `item`'s blockers, as markdown for the check's agent (#3921): each blocker
+/// that isn't done, from [`super::readiness::evaluate`] (what `queue status` shows as
+/// `waiting_on`), with its state, whether it is queued and whether the queue waits for it.
+pub(super) fn blockers_input(
+    conn: &Connection,
+    config: &Config,
+    item: &QueueItem,
+    lookup: &dyn super::readiness::MergeLookup,
+) -> Result<String> {
+    let readiness = super::readiness::evaluate(conn, config, item, lookup)?;
+    if readiness.waiting_on.is_empty() {
+        return Ok("The queue knows of no unmerged blocker for this ticket, so a dependency \
+                   written in the ticket's text is one the queue can't see."
+            .to_string());
+    }
+    let mut out = String::from(
+        "The milestone queue's view of this ticket's unmerged blockers. The queue doesn't start \
+         the ticket until each of them is done.\n",
+    );
+    for w in &readiness.waiting_on {
+        let ticket_state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM tickets WHERE id = :t",
+                named_params! { ":t": w.ticket_id },
+                |r| r.get(0),
+            )
+            .optional()?;
+        let closed = ticket_state.as_deref() == Some("closed");
+        // A closed GitHub blocker that is still waited on wasn't closed as completed: that would
+        // have made it done. Only a failed lookup leaves that unknown.
+        let state = match (closed, w.reason.as_str()) {
+            (true, "not_merged") => "closed, not as completed (for example not planned)",
+            (true, _) => "closed",
+            (false, _) => "open",
+        };
+        let own = super::live_item_for_ticket(conn, &w.ticket_id)?;
+        let queued = match &own {
+            Some(own) => format!("queued ({})", own.state.as_str()),
+            None => "not queued".to_string(),
+        };
+        let waits = own.as_ref().is_some_and(|o| !o.state.is_finished()) && !closed;
+        let verdict = if waits {
+            format!(
+                "the queue waits for it to merge into {} before it starts this ticket",
+                w.base_branch
+            )
+        } else {
+            "the queue can't resolve it: it isn't queued, or was closed without being completed, \
+             so this ticket would wait on it indefinitely"
+                .to_string()
+        };
+        let origin = match w.origin.as_str() {
+            "declared" => "a dependency declared in conductor",
+            "github_relation" => "a GitHub blocked-by relation",
+            "github_body" => "a link in the ticket's body that the queue reads",
+            other => other,
+        };
+        out.push_str(&format!(
+            "- {}#{} \"{}\": {state}; {queued}; {verdict}. From {origin}.",
+            w.repo_slug, w.source_id, w.title
+        ));
+        if let Some(msg) = w.reason.strip_prefix("lookup_failed: ") {
+            out.push_str(&format!(
+                " GitHub couldn't be asked whether it merged ({msg}); the queue still waits for it."
+            ));
+        }
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Tell a person about every held ticket at once, when no check is due or in flight. Deduped on
@@ -1151,6 +1265,27 @@ mod tests {
             reason.chars().count(),
             "not ready: ".len() + REASON_MAX_CHARS + 1
         );
+    }
+
+    /// The runner passes [`BLOCKERS_INPUT`] only when the check declares it, and the prompt's
+    /// point 5 is what turns it into "no hold" (#3921): a rename or a lost rule would quietly
+    /// bring back the hold for a blocker the queue waits for.
+    #[test]
+    fn the_check_declares_the_blockers_input_and_the_prompt_uses_it() {
+        let wf = include_str!("../../../.conductor/workflows/qualify-ticket-comment.wf");
+        let def = crate::workflow::parse_workflow_str(wf, "<test>").unwrap();
+        assert!(def.inputs.iter().any(|i| i.name == BLOCKERS_INPUT));
+
+        let prompt = include_str!("../../../.conductor/agents/assess-ticket-readiness.md");
+        let point5 = prompt
+            .split("5. **Blockers**")
+            .nth(1)
+            .and_then(|rest| rest.split("6. **").next())
+            .expect("point 5");
+        assert!(point5.contains(BLOCKERS_INPUT), "{point5}");
+        for still_holds in ["only in the text", "not planned", "blocker's code"] {
+            assert!(point5.contains(still_holds), "{still_holds}: {point5}");
+        }
     }
 
     #[test]

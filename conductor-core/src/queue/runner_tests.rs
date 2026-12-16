@@ -193,6 +193,8 @@ struct FakeHost {
     fingerprint_calls: Cell<u32>,
     /// Each check launch: the item's id and the run's id.
     check_launches: RefCell<Vec<(String, String)>>,
+    /// The inputs of each `launch_check` call, besides `ticket_id` (#3921).
+    check_inputs: RefCell<Vec<HashMap<String, String>>>,
     /// `launch_check` fails.
     check_launch_fails: Cell<bool>,
     /// Each `queue.items_not_ready` announcement: the labels and the dedup key.
@@ -231,6 +233,7 @@ impl FakeHost {
             fingerprint_fails: Cell::new(false),
             fingerprint_calls: Cell::new(0),
             check_launches: RefCell::default(),
+            check_inputs: RefCell::default(),
             check_launch_fails: Cell::new(false),
             not_ready: RefCell::default(),
             lookup: HostLookup::default(),
@@ -472,7 +475,9 @@ impl QueueHost for FakeHost {
         item: &QueueItem,
         repo: &Repo,
         _: &AdmissionDecision,
+        inputs: &HashMap<String, String>,
     ) -> Result<String> {
+        self.check_inputs.borrow_mut().push(inputs.clone());
         if self.check_launch_fails.get() {
             return Err(ConductorError::Workflow(
                 "Workflow 'qualify-ticket-comment' not found".into(),
@@ -5310,6 +5315,102 @@ fn should_close_holds_the_ticket_too() {
     );
     f.tick();
     assert_eq!(f.item(1).shown_state(), "not-ready");
+}
+
+impl Fixture {
+    /// Write a minimal `qualify-ticket-comment` into alpha's checkout, with or without the
+    /// `queue_blockers` input (#3921).
+    fn write_check_def(&self, with_blockers: bool) {
+        let wf_dir = self.alpha_dir.path().join(".conductor").join("workflows");
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        let blockers = if with_blockers {
+            format!("\n    {} default = \"\"", check::BLOCKERS_INPUT)
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            wf_dir.join(format!("{CHECK_WORKFLOW}.wf")),
+            format!(
+                "workflow {CHECK_WORKFLOW} {{\n  meta {{\n    description = \"test\"\n    trigger = \"manual\"\n    targets = [\"ticket\"]\n  }}\n  inputs {{\n    ticket_id required{blockers}\n  }}\n  script check {{\n    run = \"true.sh\"\n  }}\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// The `queue_blockers` input of the newest check launch, if it had one.
+    fn last_check_blockers(&self) -> Option<String> {
+        self.host
+            .check_inputs
+            .borrow()
+            .last()
+            .unwrap()
+            .get(check::BLOCKERS_INPUT)
+            .cloned()
+    }
+}
+
+#[test]
+fn the_check_is_told_about_a_queued_blocker_the_queue_waits_for() {
+    let f = Fixture::new(0);
+    f.write_check_def(true);
+    f.add_checked(&["1", "2"]);
+    let t1 = f.item(1).ticket_id;
+    let t2 = f.item(2).ticket_id;
+    crate::test_helpers::insert_blocks_edge(&f.conn, &t1, &t2);
+
+    f.tick();
+    let first = f.last_check_blockers().unwrap();
+    assert!(first.contains("no unmerged blocker"), "{first}");
+
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_launches(), 2);
+    let second = f.last_check_blockers().unwrap();
+    assert!(second.contains("alpha#1 \"ticket 1\""), "{second}");
+    assert!(second.contains("open; queued"), "{second}");
+    assert!(
+        second.contains("the queue waits for it to merge into main"),
+        "{second}"
+    );
+    assert!(!second.contains("can't resolve"), "{second}");
+}
+
+#[test]
+fn the_check_is_told_a_blocker_that_isnt_queued_cant_be_resolved() {
+    let f = Fixture::new(0);
+    f.write_check_def(true);
+    f.add_checked(&["1"]);
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    let syncer = TicketSyncer::new(&f.conn);
+    syncer
+        .upsert_tickets(&repo.id, &[make_ticket("9", "ticket 9")])
+        .unwrap();
+    let t9 = syncer.get_by_source_id(&repo.id, "9").unwrap().id;
+    crate::test_helpers::insert_blocks_edge(&f.conn, &t9, &f.item(1).ticket_id);
+
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    let blockers = f.last_check_blockers().unwrap();
+    assert!(blockers.contains("alpha#9 \"ticket 9\""), "{blockers}");
+    assert!(blockers.contains("not queued"), "{blockers}");
+    assert!(blockers.contains("the queue can't resolve it"), "{blockers}");
+}
+
+#[test]
+fn a_check_without_the_blockers_input_gets_only_the_ticket() {
+    let f = Fixture::new(0);
+    f.write_check_def(false);
+    f.add_checked(&["1"]);
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert!(f.host.check_inputs.borrow()[0].is_empty());
+
+    // Nor when the definition can't be loaded: the check still launches.
+    let g = Fixture::new(0);
+    g.add_checked(&["1"]);
+    g.tick();
+    assert_eq!(g.check_launches(), 1);
+    assert!(g.host.check_inputs.borrow()[0].is_empty());
 }
 
 #[test]

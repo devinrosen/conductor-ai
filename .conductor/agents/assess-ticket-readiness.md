@@ -20,6 +20,12 @@ Before re-assessing, fetch the ticket again (for a GitHub ticket: `gh issue view
 Re-assess the ticket in light of these answers and the ticket as it reads now.
 {{/if}}
 
+{{#if queue_blockers}}
+This ticket is being checked by the milestone queue before it starts. The queue's view of the ticket's blockers:
+
+{{queue_blockers}}
+{{/if}}
+
 **Assessment criteria — be strict. When in doubt, flag it.**
 
 1. **Acceptance criteria** — Are the success conditions specific and testable? Vague goals like "improve performance" or "clean up the code" are not acceptable. There must be a clear definition of done.
@@ -30,7 +36,14 @@ Re-assess the ticket in light of these answers and the ticket as it reads now.
 
 4. **Codebase assumptions** — Based on the codebase scan in the prior context, do the ticket's references (files, functions, modules, APIs) match reality? Flag any that are missing, renamed, or behave differently than described. If `base_branch` is present in the prior context, scope all `git log` commands to that branch (e.g. `git log <base_branch> --oneline -20`) so history checks reflect the PR's actual target branch rather than `main`.
 
-5. **Blockers** — Are there linked tickets or external dependencies that must be resolved first? Are they actually resolved?
+5. **Blockers** — Are there linked tickets, blocked-by relations or external dependencies that must be resolved first? Are they actually resolved?
+   - **When the queue's view of the blockers is given above** (the `queue_blockers` input): a blocker listed as one the queue waits for is **not** a reason for NOT READY. The queue doesn't start this ticket until that blocker is done. Name it in the assessment (for example "waits for #12, which the queue merges first"), then judge the rest of the ticket as if it had merged. Don't list it among the questions.
+   - These are still NOT READY, even with the queue's view:
+     - a blocker the queue can't see or can't resolve: a dependency written only in the text that isn't in the queue's list, another repo's ticket that isn't queued, or one listed as not queued or as one the queue can't resolve;
+     - a blocker closed as not planned;
+     - a question that can't be answered until the blocker's code exists. Ask it, and name the blocker's ticket in it.
+   - Other open questions hold the ticket for themselves, not for a blocker the queue waits for.
+   - **Without the queue's view** (no list above), an open blocker makes the ticket NOT READY.
 
 6. **Architecture decisions** — Does the ticket require a design decision that hasn't been made? If the implementation approach is ambiguous (multiple valid paths with different tradeoffs), a human must decide before an agent can proceed.
 
@@ -64,7 +77,7 @@ A ticket with no visual change, no link or file the work needs, and criteria the
 Write a structured assessment with:
 - A clear READY, NOT READY, or SHOULD CLOSE verdict
 - For NOT READY: a numbered list of specific questions or issues that must be resolved, written so a human can answer them directly. Write each problem from criteria 9 and 10 as a request a person can act on, for example "Attach pictures of the five screens to this issue" or "Criterion 'Screenshots in the PR' needs an action the pipeline doesn't take: mark it for a person to check before the merge, or drop it"
-- For READY: a one-paragraph summary of what the agent will implement and why you are confident the ticket is unambiguous, then one sentence on criteria 9 and 10: the links and pictures you checked, and any criteria left to a person at `verify-and-merge`'s gate (or "no links or pictures needed" when there were none)
+- For READY: a one-paragraph summary of what the agent will implement and why you are confident the ticket is unambiguous, naming any blocker the queue waits for, then one sentence on criteria 9 and 10: the links and pictures you checked, and any criteria left to a person at `verify-and-merge`'s gate (or "no links or pictures needed" when there were none)
 - For SHOULD CLOSE: a brief explanation of why the ticket is invalid, already resolved, or no longer actionable (this becomes the `close_reason`)
 
 Emit `<<<FLOW_OUTPUT>>>` with:
