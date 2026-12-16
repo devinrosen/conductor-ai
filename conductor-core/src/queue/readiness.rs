@@ -381,10 +381,11 @@ pub struct StatusEntry {
 impl StatusEntry {
     /// What the item's run did that its stored state doesn't show yet ([`run_lag`], #3951).
     pub fn run_lag(&self) -> Option<String> {
-        run_lag(
+        item_run_lag(
             self.item.state,
             self.run_status.as_ref(),
-            self.waiting_gate.is_some() || self.waiting_for_slot.is_some(),
+            self.waiting_gate.as_ref(),
+            self.waiting_for_slot.as_ref(),
         )
     }
 
@@ -628,7 +629,7 @@ fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> 
 
 /// The answered gate of a `gated` item whose run waits for a free slot. A failed lookup is
 /// logged and gives `None`, like [`waiting_gate`].
-pub(super) fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
+fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
     if item.state != QueueState::Gated {
         return None;
     }
@@ -692,10 +693,12 @@ pub(super) enum GateLookup {
     Lenient,
 }
 
-/// An item's open gate, what a retry of it can do, and the request a person has to answer.
+/// An item's open gate or held answer, what a retry of it can do, the request a person has to
+/// answer, and its run's status.
 #[derive(Default)]
 pub(super) struct ItemFacts {
     pub(super) waiting_gate: Option<WaitGateSummary>,
+    pub(super) waiting_for_slot: Option<WaitingForSlot>,
     pub(super) retry: Option<RetryPlan>,
     pub(super) person_request: Option<PersonRequest>,
     pub(super) run_status: Option<WorkflowRunStatus>,
@@ -718,6 +721,7 @@ pub(super) fn item_facts(
         entry_person_request(conn, item, waiting_gate.as_ref(), retry.as_ref(), now);
     Ok(ItemFacts {
         waiting_gate,
+        waiting_for_slot: waiting_for_slot(conn, item),
         retry,
         person_request,
         run_status: own_run_status(conn, item),
@@ -781,6 +785,21 @@ pub fn run_lag(
         return Some("gate answered and the run went on; the runner will update it".to_string());
     }
     None
+}
+
+/// [`run_lag`] for an item with these facts: it still waits while its gate is open or its
+/// answer is held for a free slot. `queue status` and `queue wait` both ask through this.
+pub(super) fn item_run_lag(
+    state: QueueState,
+    run_status: Option<&WorkflowRunStatus>,
+    waiting_gate: Option<&WaitGateSummary>,
+    waiting_for_slot: Option<&WaitingForSlot>,
+) -> Option<String> {
+    run_lag(
+        state,
+        run_status,
+        waiting_gate.is_some() || waiting_for_slot.is_some(),
+    )
 }
 
 /// The usage limit of the run a `running` or `merging` item is on (its ticket run, or its merge
@@ -904,6 +923,7 @@ fn status_entries(
         .map(|((item, waiting_on), waiting_for_merge)| {
             let ItemFacts {
                 waiting_gate,
+                waiting_for_slot,
                 retry,
                 person_request,
                 run_status,
@@ -913,7 +933,7 @@ fn status_entries(
                 ItemFacts::default()
             });
             StatusEntry {
-                waiting_for_slot: waiting_for_slot(conn, &item),
+                waiting_for_slot,
                 waiting_after: waiting_after(conn, &item),
                 waiting_gate,
                 retry,

@@ -36,12 +36,12 @@ use serde_json::{json, Value};
 use super::after::waiting_after;
 use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
-use super::readiness::{item_facts, run_lag, waiting_for_slot, GateLookup, ItemFacts};
+use super::readiness::{item_facts, item_run_lag, GateLookup, ItemFacts};
 use super::retry::RetryPlan;
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusAfter,
-    QueueStatusGate, RunnerStatus,
+    QueueStatusGate, RunnerStatus, WaitingForSlot,
 };
 use crate::config::Config;
 use crate::error::Result;
@@ -170,19 +170,19 @@ pub struct QueueWaitItem {
     pub waiting_after: Option<QueueStatusAfter>,
     /// The status of the item's own run, as `queue status` reports it (#3951).
     pub run_status: Option<WorkflowRunStatus>,
-    /// Whether a `gated` item's answered gate is held for a free slot (#3801). Looked up only
-    /// for a `gated` item with no open gate whose run is `running` or `pending`, where [`Self::run_lag`] needs it.
-    pub held_for_slot: bool,
+    /// The answered gate of a `gated` item whose run waits for a free slot (#3801).
+    pub waiting_for_slot: Option<WaitingForSlot>,
 }
 
 impl QueueWaitItem {
     /// What the item's run did that its stored state doesn't show yet
     /// ([`super::run_lag`], #3951).
     pub fn run_lag(&self) -> Option<String> {
-        run_lag(
+        item_run_lag(
             self.item.state,
             self.run_status.as_ref(),
-            self.waiting_gate.is_some() || self.held_for_slot,
+            self.waiting_gate.as_ref(),
+            self.waiting_for_slot.as_ref(),
         )
     }
 
@@ -252,6 +252,7 @@ fn evaluate(
     for item in items {
         let ItemFacts {
             waiting_gate,
+            waiting_for_slot,
             retry,
             person_request: request,
             run_status,
@@ -267,14 +268,6 @@ fn evaluate(
             QueueWaitCause::Dependency | QueueWaitCause::LeftToRun => &mut others,
         };
         let waiting_after = waiting_after(conn, &item);
-        // Only a gated item whose run went on asks; the slot lookup is skipped otherwise.
-        let held_for_slot = item.state == QueueState::Gated
-            && waiting_gate.is_none()
-            && matches!(
-                run_status,
-                Some(WorkflowRunStatus::Running | WorkflowRunStatus::Pending)
-            )
-            && waiting_for_slot(conn, &item).is_some();
         list.push(QueueWaitItem {
             item,
             cause,
@@ -282,7 +275,7 @@ fn evaluate(
             retry,
             waiting_after,
             run_status,
-            held_for_slot,
+            waiting_for_slot,
         });
     }
 
@@ -1208,6 +1201,72 @@ mod tests {
         assert_eq!(s.items[0].run_lag(), None);
         let text = format_queue_wait(&s);
         assert!(text.contains("left to run: alpha#1 (running)\n"), "{text}");
+        assert!(!text.contains("runs ended"), "{text}");
+    }
+
+    /// The `run_lag` of `spec` as `queue status` works it out.
+    fn status_lag(f: &Fixture, spec: &str) -> Option<String> {
+        crate::queue::snapshot(&f.conn, &f.config)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.item.label() == spec)
+            .unwrap()
+            .run_lag()
+    }
+
+    #[test]
+    fn a_gone_runner_lists_a_gated_item_whose_run_went_on() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        f.gate("alpha#1", "run1", "human_approval", false);
+        answer(&f, "run1");
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'running' WHERE id = 'run1'",
+                [],
+            )
+            .unwrap();
+        f.no_runner();
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert!(s.items[0].waiting_for_slot.is_none());
+        assert_eq!(s.items[0].run_lag(), status_lag(&f, "alpha#1"));
+        let text = format_queue_wait(&s);
+        assert!(
+            text.contains(
+                "left to run: alpha#1 (gated; gate answered and the run went on; the runner \
+                 will update it)\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_gone_runner_reports_no_lag_for_an_answer_held_for_a_slot() {
+        let f = Fixture::new();
+        f.set(QueueState::Merged, &["alpha#2", "alpha#3", "beta#9"]);
+        // A child run's answered gate, held while the item's own run is `running`.
+        f.gate("alpha#1", "child1", "human_approval", false);
+        answer(&f, "child1");
+        insert_test_wf_run(&f.conn, "run1", "ticket-to-pr", "running", None);
+        f.conn
+            .execute(
+                "UPDATE workflow_runs SET parent_workflow_run_id = 'run1' WHERE id = 'child1'",
+                [],
+            )
+            .unwrap();
+        set_run(&f.conn, &f.id("alpha#1"), "run1").unwrap();
+        f.no_runner();
+
+        let s = f.wait(&[]);
+        assert_eq!(s.outcome, QueueWaitOutcome::RunnerGone);
+        assert_eq!(s.items[0].run_status, Some(WorkflowRunStatus::Running));
+        assert!(s.items[0].waiting_for_slot.is_some());
+        assert_eq!(s.items[0].run_lag(), None);
+        assert_eq!(status_lag(&f, "alpha#1"), None);
+        let text = format_queue_wait(&s);
+        assert!(text.contains("left to run: alpha#1 (gated)\n"), "{text}");
         assert!(!text.contains("runs ended"), "{text}");
     }
 
