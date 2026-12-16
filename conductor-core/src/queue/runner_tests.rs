@@ -6179,6 +6179,12 @@ fn the_dependent_of_a_held_item_waits_on_its_merge_and_is_released_by_it() {
     assert_eq!(wait_of(&two.id), merge);
     assert_eq!(wait_of(&f.item(1).id), merge);
 
+    // The unrelated item's run ends and frees the only slot: readiness is read only with a
+    // slot free. The dependent still waits.
+    f.finish_approved(3);
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Pending);
+
     // QA merges the PR: the item is merged and its dependent goes on.
     f.host.lookup.merged_prs.borrow_mut().insert(42);
     f.host.advance(runner::READINESS_EVERY.as_secs() as i64);
