@@ -33,6 +33,9 @@
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
 //!
+//! [`item_wait`] makes the items a [`crate::waits::WaitSource`] (#3924): each one waits on a
+//! person request or a resource, and whether it needs a person derives from that request.
+//!
 //! The functions are free functions over a `&Connection` rather than a manager: there is no
 //! state to hold.
 
@@ -55,6 +58,7 @@ use crate::workflow::WaitGateSummary;
 pub mod after;
 pub mod already_fixed;
 pub mod check;
+pub mod item_wait;
 pub(crate) mod lane;
 pub mod parking;
 pub mod readiness;
@@ -74,6 +78,7 @@ pub use after::{
 };
 pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
+pub use item_wait::QueueItemSource;
 pub use parking::{
     needs_person, needs_person_reason, park_kind, park_kind_at, NeedsPerson, ParkKind,
 };
@@ -1502,6 +1507,8 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_for_slot,
             retry,
             waiting_after,
+            // The API shape gets the request in #3926/#3927; `needs_person` derives from it.
+            person_request: _,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let QueueItem {

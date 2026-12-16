@@ -299,9 +299,9 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 /// style goes with it.
 fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     let shown = e.shown_state();
-    // The color follows `needs_person` first (#3867): an open person gate or an already-fixed
-    // item to confirm is yellow, a failure or a sign-off red. Anything else only waits or is in
-    // progress.
+    // The color follows `needs_person` first (#3867), which follows the item's person request
+    // (#3924): an open person gate or an already-fixed item to confirm is yellow, a failure or a
+    // sign-off red. Anything else only waits or is in progress.
     let style = if let Some(reason) = e.needs_person_reason() {
         match reason {
             NeedsPerson::Gate | NeedsPerson::AlreadyFixed | NeedsPerson::NotReady => {
@@ -674,6 +674,7 @@ mod tests {
             waiting_for_slot: None,
             retry: None,
             waiting_after: None,
+            person_request: None,
         }
     }
 

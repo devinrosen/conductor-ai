@@ -16,6 +16,7 @@ use super::check::CheckState;
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
+use crate::waits::{PersonRequest, PersonRequestKind};
 use crate::workflow::WaitGateSummary;
 
 /// What a [`reconcile_parked`] pass changed.
@@ -132,7 +133,8 @@ pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) ->
 
 /// Why an item needs a person (#3867). [`needs_person`] is `needs_person_reason(..).is_some()`,
 /// so callers that need the cause (`queue wait`, the colors of `queue status`) map from this one
-/// result instead of re-deriving it.
+/// result instead of re-deriving it. It derives from the item's person request
+/// ([`super::item_wait`], #3924): see [`NeedsPerson::from_request`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NeedsPerson {
     /// A gate a person has to answer is open.
@@ -147,21 +149,34 @@ pub enum NeedsPerson {
     NotReady,
 }
 
-/// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first.
+impl NeedsPerson {
+    /// The reason a person request gives: a request from an open gate (`from_gate`) is
+    /// [`NeedsPerson::Gate`] whatever its kind, and so is any kind a park doesn't give.
+    pub fn from_request(req: &PersonRequest, from_gate: bool) -> Self {
+        if from_gate {
+            return NeedsPerson::Gate;
+        }
+        match req.kind {
+            PersonRequestKind::Failed => NeedsPerson::Failure,
+            PersonRequestKind::MergeSignOff { .. } => NeedsPerson::SignOff,
+            PersonRequestKind::AlreadyFixed => NeedsPerson::AlreadyFixed,
+            PersonRequestKind::NotReady => NeedsPerson::NotReady,
+            _ => NeedsPerson::Gate,
+        }
+    }
+}
+
+/// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first. The
+/// item's person request (`item_wait::person_request`), unless a claim holds it (a
+/// failure marked as being fixed, until the mark runs out).
 pub fn needs_person_reason(
     item: &QueueItem,
     waiting_gate: Option<&WaitGateSummary>,
 ) -> Option<NeedsPerson> {
-    if waiting_gate.is_some() {
-        return Some(NeedsPerson::Gate);
-    }
-    match park_kind(item) {
-        Some(ParkKind::Failed) => Some(NeedsPerson::Failure),
-        Some(ParkKind::SignOff) => Some(NeedsPerson::SignOff),
-        Some(ParkKind::AlreadyFixed) => Some(NeedsPerson::AlreadyFixed),
-        Some(ParkKind::NotReady) => Some(NeedsPerson::NotReady),
-        _ => None,
-    }
+    let now = Utc::now();
+    let req = super::item_wait::person_request(item, waiting_gate, None, None, now)?;
+    req.needs_person_at(now)
+        .then(|| NeedsPerson::from_request(&req, waiting_gate.is_some()))
 }
 
 /// The reason a dependency park shows. It names only the root, which may have failed, need a
