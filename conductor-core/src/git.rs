@@ -122,7 +122,9 @@ pub(crate) fn is_branch_merged_local(repo_path: &str, branch: &str, default_bran
             let stdout = String::from_utf8_lossy(&o.stdout);
             stdout
                 .lines()
-                .any(|line| line.trim().trim_start_matches("* ") == branch)
+                // Each line has a two-column marker: `* ` for the current branch,
+                // `+ ` for a branch checked out in another worktree.
+                .any(|line| line.get(2..) == Some(branch))
         }
         _ => false,
     }
