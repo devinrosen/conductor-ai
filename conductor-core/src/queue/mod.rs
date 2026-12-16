@@ -697,9 +697,7 @@ fn delete_unless_active(conn: &Connection, item: &QueueItem) -> Result<QueueItem
     };
     let active = state_list(QueueState::is_active);
     let n = conn.execute(
-        &format!(
-            "DELETE FROM queue_items WHERE id = :id AND (state NOT IN ({active}) OR :ended)"
-        ),
+        &format!("DELETE FROM queue_items WHERE id = :id AND (state NOT IN ({active}) OR :ended)"),
         named_params! { ":id": item.id, ":ended": ended },
     )?;
     if n > 0 {

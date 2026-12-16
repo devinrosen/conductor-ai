@@ -687,14 +687,20 @@ fn remove_refuses_an_item_whose_run_is_in_flight() {
     running_item_with_run(&f, "running");
     let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
     let err = remove_item(&f.conn, &id).unwrap_err().to_string();
-    assert!(err.contains("cancel its run") && err.contains("running"), "{err}");
+    assert!(
+        err.contains("cancel its run") && err.contains("running"),
+        "{err}"
+    );
 
     // Waiting at a gate.
     set_run_status(&f, "run1", "waiting");
     insert_waiting_gate(&f.conn, "run1", "human_approval");
     set_state(&f.conn, &id, QueueState::Gated, None).unwrap();
     let err = remove_item(&f.conn, &id).unwrap_err().to_string();
-    assert!(err.contains("cancel its run") && err.contains("gated"), "{err}");
+    assert!(
+        err.contains("cancel its run") && err.contains("gated"),
+        "{err}"
+    );
     assert!(find_item(&f.conn, &id).unwrap().is_some());
 
     // Cancelled: removable at once.
@@ -712,7 +718,10 @@ fn remove_checks_a_merging_items_merge_run() {
     set_merge_run(&f.conn, &id, Some("merge1")).unwrap();
     set_state(&f.conn, &id, QueueState::Merging, None).unwrap();
     let err = remove_item(&f.conn, &id).unwrap_err().to_string();
-    assert!(err.contains("cancel its run") && err.contains("merging"), "{err}");
+    assert!(
+        err.contains("cancel its run") && err.contains("merging"),
+        "{err}"
+    );
 
     set_run_status(&f, "merge1", "cancelled");
     assert_eq!(remove_item(&f.conn, &id).unwrap().id, id);
@@ -745,7 +754,10 @@ fn remove_items_with_an_in_flight_run_removes_nothing() {
     let err = remove_items(&f.conn, &["alpha#1".to_string(), "alpha#2".to_string()])
         .unwrap_err()
         .to_string();
-    assert!(err.contains("alpha#2") || err.contains("cancel its run"), "{err}");
+    assert!(
+        err.contains("alpha#2") || err.contains("cancel its run"),
+        "{err}"
+    );
     assert_eq!(list_items(&f.conn).unwrap().len(), 4);
 }
 
