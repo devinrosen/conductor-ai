@@ -10,7 +10,7 @@ use chrono::{DateTime, Local, TimeZone};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use super::helpers::{gate_step_sql, gate_type_or_name, open_gate_sql};
+use super::helpers::{gate_step_sql, gate_type_or_name, takes_answer_sql};
 use super::manager::wait::{open_gates, WaitGateSummary};
 use super::WorkflowRunStep;
 use crate::error::{ConductorError, Result};
@@ -152,7 +152,7 @@ pub(crate) fn answer_target(conn: &Connection, step_id: &str) -> Result<Option<A
                 s.gate_approved_at, s.ended_at
          FROM workflow_run_steps s WHERE s.id = :id",
         gate = gate_step_sql("s"),
-        open = open_gate_sql("s"),
+        open = takes_answer_sql("s"),
     );
     Ok(conn
         .query_row(&sql, named_params! { ":id": step_id }, |r| {

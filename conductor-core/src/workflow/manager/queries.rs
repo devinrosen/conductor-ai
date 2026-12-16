@@ -17,7 +17,7 @@ use crate::workflow::constants::{
 use crate::workflow::estimation::{
     CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
 };
-use crate::workflow::helpers::gate_step_sql;
+use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
 use rusqlite::Connection;
 
 /// SQL for the whole milliseconds from the timestamp `from` to the timestamp `to`.
@@ -1112,8 +1112,8 @@ pub fn get_workflow_run_ids_for_agent_runs(
 
 /// Fetch the active waiting gate step for each of the given run IDs in one query.
 ///
-/// Returns a map from workflow_run_id → the single `running`/`waiting` gate step for that
-/// run.  Runs that have no waiting gate are absent from the map.
+/// Returns a map from workflow_run_id → the newest gate of that run that can still take an
+/// answer ([`takes_answer_sql`]). Runs that have no such gate are absent from the map.
 pub fn find_waiting_gates_for_runs(
     conn: &Connection,
     run_ids: &[&str],
@@ -1124,12 +1124,10 @@ pub fn find_waiting_gates_for_runs(
     let placeholders = sql_placeholders(run_ids.len());
     let sql = format!(
         "{} \
-             WHERE s.workflow_run_id IN ({placeholders}) AND {gate_pred} \
-               AND s.gate_approved_at IS NULL \
-               AND s.status IN ('running', 'waiting') \
+             WHERE s.workflow_run_id IN ({placeholders}) AND {open} \
              ORDER BY s.workflow_run_id, s.position DESC",
         *STEP_SELECT_EXPANDED,
-        gate_pred = gate_step_sql("s"),
+        open = takes_answer_sql("s"),
     );
     let steps: Vec<WorkflowRunStep> = {
         let mut stmt = conn.prepare(&sql)?;
@@ -1152,32 +1150,36 @@ pub fn find_waiting_gates_for_runs(
     Ok(map)
 }
 
-/// Find the waiting gate step for a workflow run.
+/// Find the newest gate of a workflow run that can still take an answer
+/// ([`takes_answer_sql`]): any gate type, `running` or `waiting`, not answered.
 pub fn find_waiting_gate(
     conn: &Connection,
     workflow_run_id: &str,
 ) -> Result<Option<WorkflowRunStep>> {
     Ok(conn
-            .query_row(
-                &format!(
-                    "{} \
-                     WHERE s.workflow_run_id = :workflow_run_id AND {gate_pred} AND s.gate_approved_at IS NULL \
-                       AND s.status IN ('running', 'waiting') \
+        .query_row(
+            &format!(
+                "{} \
+                     WHERE s.workflow_run_id = :workflow_run_id AND {open} \
                      ORDER BY s.position DESC LIMIT 1",
-                    *STEP_SELECT_EXPANDED,
-                    gate_pred = gate_step_sql("s"),
-                ),
-                named_params! { ":workflow_run_id": workflow_run_id },
-                row_to_workflow_step,
-            )
-            .optional()?
-            .map(crate::workflow::helpers::backfill_gate_type))
+                *STEP_SELECT_EXPANDED,
+                open = takes_answer_sql("s"),
+            ),
+            named_params! { ":workflow_run_id": workflow_run_id },
+            row_to_workflow_step,
+        )
+        .optional()?
+        .map(crate::workflow::helpers::backfill_gate_type))
 }
 
 /// List all gate steps currently in `waiting` status across all workflow runs.
 ///
 /// Returns `(step, workflow_name, target_label)` tuples. Used by the TUI and
 /// conductor-web pollers to fire cross-process gate-waiting notifications.
+///
+/// Unlike the shared predicates in `workflow::helpers`, this lists every `waiting` gate type,
+/// `pr_checks` included, answered or not. Notify keeps this behaviour until it moves onto the
+/// wait model (#3928).
 pub fn list_all_waiting_gate_steps(
     conn: &Connection,
 ) -> Result<Vec<(WorkflowRunStep, String, Option<String>)>> {

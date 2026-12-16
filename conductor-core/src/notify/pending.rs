@@ -354,6 +354,19 @@ mod tests {
             .feedback
     }
 
+    /// Notify keeps its own gate query until #3928: every `waiting` gate type is listed,
+    /// `pr_checks` included, although no person has to answer it (#3925).
+    #[test]
+    fn notify_still_lists_a_waiting_pr_checks_gate() {
+        let f = Fixture::new();
+        let ci = f.add_gate("run1", "ci", GateType::PrChecks);
+        let person = f.gate("run1", "plan");
+        let all = list_all_waiting_gate_steps(&f.tui).unwrap();
+        let ids: Vec<&str> = all.iter().map(|(s, _, _)| s.id.as_str()).collect();
+        assert!(ids.contains(&ci.as_str()), "{ids:?}");
+        assert!(ids.contains(&person.as_str()), "{ids:?}");
+    }
+
     #[test]
     fn single_alert_then_the_other_process_sees_a_group() {
         let fx = Fixture::new();

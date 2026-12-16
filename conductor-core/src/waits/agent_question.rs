@@ -1,0 +1,201 @@
+//! [`AgentQuestionSource`]: questions agents asked that wait for a reply (#3925).
+//!
+//! A question is a `feedback_requests` row with `status = 'pending'` on an agent run in
+//! `waiting_for_feedback`. The agent run is the `asker`. The subject is the root of the
+//! workflow run tree the agent run works for, when it is a workflow step's agent, else the
+//! agent run itself.
+
+use rusqlite::{named_params, Connection};
+
+use crate::error::Result;
+use crate::workflow::RUN_TREE_CTE;
+
+use super::run_gate::root_run_id;
+use super::source::WaitSource;
+use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
+
+/// Every pending agent question, as a [`PersonRequestKind::Question`] request.
+pub struct AgentQuestionSource;
+
+impl WaitSource for AgentQuestionSource {
+    fn waits(&self, conn: &Connection) -> Result<Vec<(Subject, Wait)>> {
+        pending_questions(conn, None)?
+            .into_iter()
+            .map(|r| Ok((r.subject.clone(), Wait::Person(r))))
+            .collect()
+    }
+}
+
+/// The pending questions, oldest first: all of them, or with `tree_root` only those of agent
+/// runs that work for a step in that workflow run's tree.
+pub(super) fn pending_questions(
+    conn: &Connection,
+    tree_root: Option<&str>,
+) -> Result<Vec<PersonRequest>> {
+    // The workflow run an agent run works for: the newest step that started it.
+    let owner = "(SELECT ws.workflow_run_id FROM workflow_run_steps ws \
+                  WHERE ws.child_run_id = a.id \
+                  ORDER BY datetime(ws.started_at) DESC, ws.rowid DESC LIMIT 1)";
+    let base = format!(
+        "SELECT a.id, f.created_at, {owner}
+         FROM feedback_requests f
+         JOIN agent_runs a ON a.id = f.run_id
+         WHERE f.status = 'pending' AND a.status = 'waiting_for_feedback'"
+    );
+    type Row = (String, String, Option<String>);
+    let map =
+        |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> { Ok((r.get(0)?, r.get(1)?, r.get(2)?)) };
+    let rows: Vec<Row> = match tree_root {
+        None => {
+            let sql = format!("{base} ORDER BY datetime(f.created_at), f.id");
+            crate::db::query_collect(conn, &sql, rusqlite::params![], map)?
+        }
+        Some(root) => {
+            let sql = format!(
+                "{RUN_TREE_CTE}
+                 {base}
+                   AND EXISTS (SELECT 1 FROM workflow_run_steps ws
+                               WHERE ws.child_run_id = a.id
+                                 AND ws.workflow_run_id IN (SELECT id FROM tree))
+                 ORDER BY datetime(f.created_at), f.id"
+            );
+            crate::db::query_collect(conn, &sql, named_params! { ":root": root }, map)?
+        }
+    };
+    rows.into_iter()
+        .map(|(agent_run_id, created_at, owner)| {
+            let subject = match owner {
+                Some(run_id) => Subject::Run {
+                    id: root_run_id(conn, &run_id)?,
+                },
+                None => Subject::AgentRun {
+                    id: agent_run_id.clone(),
+                },
+            };
+            Ok(question(subject, agent_run_id, created_at))
+        })
+        .collect()
+}
+
+fn question(subject: Subject, agent_run_id: String, since: String) -> PersonRequest {
+    let kind = PersonRequestKind::Question;
+    PersonRequest {
+        asks: kind.asks(),
+        kind,
+        subject,
+        actions: vec![RequestAction {
+            action: ActionKind::Reply,
+            does: format!(
+                "Replies to the agent's question, and the agent goes on: \
+                 `conductor_submit_agent_feedback` with run_id `{agent_run_id}`."
+            ),
+        }],
+        asker: Some(Subject::AgentRun { id: agent_run_id }),
+        since,
+        claim: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentManager;
+    use crate::test_helpers::{insert_test_agent_run, setup_db};
+    use crate::waits::run_gate::test_support::run;
+
+    fn ask(conn: &Connection, agent_run_id: &str) -> String {
+        insert_test_agent_run(conn, agent_run_id, "w1");
+        AgentManager::new(conn)
+            .request_feedback(agent_run_id, "Which base?", None)
+            .unwrap()
+            .id
+    }
+
+    fn requests(conn: &Connection) -> Vec<PersonRequest> {
+        AgentQuestionSource
+            .waits(conn)
+            .unwrap()
+            .into_iter()
+            .map(|(subject, wait)| match wait {
+                Wait::Person(r) => {
+                    assert_eq!(r.subject, subject);
+                    r
+                }
+                Wait::Resource(w) => panic!("a question gave a resource wait: {w:?}"),
+            })
+            .collect()
+    }
+
+    fn agent(id: &str) -> Subject {
+        Subject::AgentRun { id: id.into() }
+    }
+
+    #[test]
+    fn a_pending_question_is_a_question_asked_by_its_agent_run() {
+        let conn = setup_db();
+        ask(&conn, "a1");
+        let got = requests(&conn);
+        assert_eq!(got.len(), 1);
+        let r = &got[0];
+        assert_eq!(r.kind, PersonRequestKind::Question);
+        assert_eq!(r.asks, PersonRequestKind::Question.asks());
+        assert_eq!(r.asker, Some(agent("a1")));
+        assert_eq!(r.subject, agent("a1"));
+        assert_eq!(r.claim, None);
+        assert_eq!(r.actions.len(), 1);
+        assert_eq!(r.actions[0].action, ActionKind::Reply);
+        assert!(!r.since.is_empty());
+    }
+
+    #[test]
+    fn a_workflow_agents_question_is_the_root_runs_request() {
+        let conn = setup_db();
+        run(&conn, "root", "ticket-to-pr", "running", None);
+        run(&conn, "child", "iterate-pr", "running", Some("root"));
+        ask(&conn, "a1");
+        crate::test_helpers::insert_test_wf_step(
+            &conn,
+            "s1",
+            "child",
+            "fix",
+            "actor",
+            "running",
+            0,
+            "2026-12-16T10:00:00Z",
+            Some("a1"),
+            None,
+        );
+        let got = requests(&conn);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].subject, Subject::Run { id: "root".into() });
+        assert_eq!(got[0].asker, Some(agent("a1")));
+
+        // The same question, looked for in the tree.
+        assert_eq!(pending_questions(&conn, Some("root")).unwrap().len(), 1);
+        assert_eq!(pending_questions(&conn, Some("child")).unwrap().len(), 1);
+        run(&conn, "other", "ticket-to-pr", "running", None);
+        assert!(pending_questions(&conn, Some("other")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn answered_dismissed_and_no_longer_waiting_questions_make_no_request() {
+        let conn = setup_db();
+        let mgr = AgentManager::new(&conn);
+        let answered = ask(&conn, "a1");
+        mgr.submit_feedback(&answered, "main").unwrap();
+        let dismissed = ask(&conn, "a2");
+        conn.execute(
+            "UPDATE feedback_requests SET status = 'dismissed' WHERE id = ?1",
+            [&dismissed],
+        )
+        .unwrap();
+        // Still pending, but the agent run moved on.
+        ask(&conn, "a3");
+        conn.execute(
+            "UPDATE agent_runs SET status = 'failed' WHERE id = 'a3'",
+            [],
+        )
+        .unwrap();
+        assert!(requests(&conn).is_empty());
+    }
+}
