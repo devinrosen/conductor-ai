@@ -1078,6 +1078,16 @@ pub fn handle_workflow(
                     &name,
                 )?;
 
+                // The run targets the prior run's worktree, so its linked ticket
+                // fills `ticket_id` here too (#3971).
+                if let Some(ref wt_id) = ctx.worktree_id {
+                    let wt = WorktreeManager::new(conn, config).get_by_id(wt_id)?;
+                    conductor_core::workflow::fill_ticket_id_input(
+                        &workflow,
+                        &mut input_map,
+                        wt.ticket_id.as_deref(),
+                    );
+                }
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
                 let header = format!(

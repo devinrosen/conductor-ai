@@ -558,9 +558,17 @@ pub fn refuse_mismatched_ticket_input(
     )))
 }
 
-/// Work out the ticket a run is about (#3711): the launcher's `caller` ticket ID, else
-/// the worktree's linked ticket, else a non-empty `ticket_id` input resolved in `repo`
-/// (a ticket ULID, an issue number, `#N` or another source ID such as a Jira key).
+/// The ticket ID a run is bound to before its inputs are read: the launcher's
+/// `caller` ticket ID, else the worktree's linked ticket.
+fn bound_ticket_id<'a>(
+    caller: Option<&'a str>,
+    wt: Option<&'a crate::worktree::Worktree>,
+) -> Option<&'a str> {
+    caller.or_else(|| wt.and_then(|w| w.ticket_id.as_deref()))
+}
+
+/// Work out the ticket a run is about (#3711): the [`bound_ticket_id`], else a
+/// non-empty `ticket_id` input resolved in `repo` (a ticket ULID, an issue number, `#N` or another source ID such as a Jira key).
 /// An input that names no ticket is an error, so the run fails before it starts,
 /// unless `lenient` (a dry run or smoke), where it stays a plain input.
 fn resolve_run_ticket(
@@ -572,13 +580,7 @@ fn resolve_run_ticket(
     lenient: bool,
 ) -> Result<Option<RunTicket>> {
     let syncer = crate::tickets::TicketSyncer::new(conn);
-    if let Some(tid) = caller {
-        return Ok(Some(RunTicket {
-            ticket: syncer.get_by_id(tid)?,
-            from_input: false,
-        }));
-    }
-    if let Some(tid) = wt.and_then(|w| w.ticket_id.as_deref()) {
+    if let Some(tid) = bound_ticket_id(caller, wt) {
         return Ok(Some(RunTicket {
             ticket: syncer.get_by_id(tid)?,
             from_input: false,
@@ -1439,16 +1441,12 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
 
         // Fill the run's ticket, declared defaults and check required inputs
         // before any DB row exists, so every launcher (MCP, CLI, web, TUI) gets
-        // the same inputs. The bound ticket's precedence matches `resolve_run_ticket`.
+        // the same inputs.
         let mut defaulted_inputs = params.inputs.clone();
         fill_ticket_id_input(
             workflow,
             &mut defaulted_inputs,
-            params.ticket_id.as_deref().or_else(|| {
-                fetched_worktree
-                    .as_ref()
-                    .and_then(|wt| wt.ticket_id.as_deref())
-            }),
+            bound_ticket_id(params.ticket_id.as_deref(), fetched_worktree.as_ref()),
         );
         apply_workflow_input_defaults(workflow, &mut defaulted_inputs)?;
         check_declared_inputs_resolved(workflow, &defaulted_inputs)?;

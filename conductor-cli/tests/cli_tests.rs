@@ -783,6 +783,24 @@ fn workflow_run_fills_ticket_id_input_from_the_linked_worktree() {
     assert_eq!(column.as_deref(), Some(t7.as_str()));
 }
 
+/// #3971: a `--workflow-run` launch fills `ticket_id` from the linked ticket of the
+/// prior run's worktree.
+#[cfg(unix)]
+#[test]
+fn workflow_run_targeting_a_prior_run_fills_ticket_id_input() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, t7, _t8) = needs_ticket_fixture(home.path(), true);
+    let (_code, prior_id, _summary) = run_wait_json(home.path(), &["needs-ticket", "r", "wt"]);
+
+    let (code, run_id, summary) =
+        run_wait_json(home.path(), &["needs-ticket", "--workflow-run", &prior_id]);
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+    let (input, column) = run_ticket_ids(home.path(), &run_id);
+    assert_eq!(input.as_deref(), Some(t7.as_str()));
+    assert_eq!(column.as_deref(), Some(t7.as_str()));
+}
+
 /// #3971: an explicit `ticket_id` input naming the linked ticket still runs.
 #[cfg(unix)]
 #[test]
