@@ -113,7 +113,19 @@ pub(super) fn tool_sync_tickets(
         ));
     }
 
-    // Full-sync path (unchanged)
+    // Full-sync path. Heal a GitHub rename first, then re-read the sources so a
+    // GitHub source that pointed at the old name syncs under the new one.
+    conductor_core::tickets::heal_github_rename_or_keep(
+        conn,
+        &repo.id,
+        &repo.slug,
+        &repo.remote_url,
+        None,
+    );
+    let sources = match source_mgr.list(&repo.id) {
+        Ok(s) => s,
+        Err(e) => return tool_err(e),
+    };
     let mut total_synced = 0usize;
     let mut total_closed = 0usize;
     let mut errors = Vec::new();

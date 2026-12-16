@@ -1,7 +1,9 @@
 mod query;
+mod rename;
 mod syncer;
 mod umbrella;
 
+pub use rename::{heal_github_rename_or_keep, heal_github_rename_with, RenameCheck};
 pub(crate) use syncer::spec_in_repo;
 pub use syncer::{no_ticket_in_repo_error, split_ticket_spec, TicketSyncer};
 pub use umbrella::umbrella_parts;
