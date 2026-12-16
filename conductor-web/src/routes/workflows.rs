@@ -564,10 +564,15 @@ pub async fn list_all_workflow_runs_handler(
                 (None, None, None, None, None, None)
             };
             // One run's lookup that fails is logged and gives `null`, so it can't fail the list.
-            let person_request = person_request_for_run(&db, &run.id).unwrap_or_else(|e| {
-                tracing::warn!(run_id = %run.id, "person_request_for_run failed: {e}");
+            // A finished run can't be waiting on anyone, so skip its queries.
+            let person_request = if run.status.is_terminal() {
                 None
-            });
+            } else {
+                person_request_for_run(&db, &run.id).unwrap_or_else(|e| {
+                    tracing::warn!(run_id = %run.id, "person_request_for_run failed: {e}");
+                    None
+                })
+            };
             WorkflowRunResponse {
                 run,
                 active_steps,
