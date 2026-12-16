@@ -87,14 +87,22 @@ pub fn apply_workflow_input_defaults(
     Ok(())
 }
 
-/// Fill an absent `ticket_id` input from the run's bound ticket (its ULID): the
+/// Fill an absent `ticket_id` input, if `workflow` declares one, from the run's
+/// bound ticket (its ULID): the
 /// caller's, `--ticket` or a queue item's, else the worktree's link. Call it
 /// before the required-input check, so a workflow declaring `ticket_id required`
 /// starts on a linked worktree without `--input ticket_id`, as smokes do (#3971).
 /// An explicit input, even an empty one, wins; one naming another ticket is
 /// refused later by `refuse_mismatched_ticket_input`.
-pub fn fill_ticket_id_input(inputs: &mut HashMap<String, String>, ticket_id: Option<&str>) {
-    if let Some(tid) = ticket_id {
+/// An undeclared one is left out, so a filled value never trips
+/// `refuse_foreign_ticket` on a workflow that runs across repos (`review-pr`).
+pub fn fill_ticket_id_input(
+    workflow: &WorkflowDef,
+    inputs: &mut HashMap<String, String>,
+    ticket_id: Option<&str>,
+) {
+    let declared = workflow.inputs.iter().any(|i| i.name == "ticket_id");
+    if let Some(tid) = ticket_id.filter(|_| declared) {
         inputs
             .entry("ticket_id".to_string())
             .or_insert_with(|| tid.to_string());
@@ -450,12 +458,18 @@ fn refuse_foreign_ticket(
     run_ticket: Option<&RunTicket>,
     inputs: &HashMap<String, String>,
 ) -> Result<()> {
-    if let Some(spec) = inputs.get("ticket_id").map(|s| s.trim()) {
+    let declares_ticket = workflow.inputs.iter().any(|i| i.name == "ticket_id");
+    // An input that is the run's own ticket ID may have been filled from it (#3971), so
+    // a declared one is left to the run-ticket refusal below.
+    let spec = inputs
+        .get("ticket_id")
+        .map(|s| s.trim())
+        .filter(|s| !(declares_ticket && run_ticket.is_some_and(|rt| rt.ticket.id == *s)));
+    if let Some(spec) = spec {
         if let Some((ticket, slug)) = foreign_ticket(conn, repo, spec)? {
             return Err(foreign_ticket_input_error(spec, &ticket, &slug, repo));
         }
     }
-    let declares_ticket = workflow.inputs.iter().any(|i| i.name == "ticket_id");
     match run_ticket {
         Some(rt) if declares_ticket && rt.ticket.repo_id != repo.id => {
             let ticket_repo = crate::tickets::TicketSyncer::new(conn).repo_slug(&rt.ticket)?;
@@ -1428,6 +1442,7 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
         // the same inputs. The bound ticket's precedence matches `resolve_run_ticket`.
         let mut defaulted_inputs = params.inputs.clone();
         fill_ticket_id_input(
+            workflow,
             &mut defaulted_inputs,
             params.ticket_id.as_deref().or_else(|| {
                 fetched_worktree
@@ -3714,19 +3729,23 @@ mod tests {
 
     #[test]
     fn fill_ticket_id_input_fills_only_an_absent_input() {
+        let wf = required_ticket_id_wf();
         let mut inputs = HashMap::new();
-        fill_ticket_id_input(&mut inputs, None);
+        fill_ticket_id_input(&make_wf(vec![]), &mut inputs, Some(T3711_ULID));
+        assert!(inputs.is_empty(), "an undeclared input isn't filled");
+
+        fill_ticket_id_input(&wf, &mut inputs, None);
         assert!(inputs.is_empty(), "no ticket fills nothing");
 
-        fill_ticket_id_input(&mut inputs, Some(T3711_ULID));
+        fill_ticket_id_input(&wf, &mut inputs, Some(T3711_ULID));
         assert_eq!(inputs["ticket_id"], T3711_ULID);
 
         let mut explicit = HashMap::from([("ticket_id".to_string(), "42".to_string())]);
-        fill_ticket_id_input(&mut explicit, Some(T3711_ULID));
+        fill_ticket_id_input(&wf, &mut explicit, Some(T3711_ULID));
         assert_eq!(explicit["ticket_id"], "42", "an explicit input wins");
 
         let mut empty = HashMap::from([("ticket_id".to_string(), String::new())]);
-        fill_ticket_id_input(&mut empty, Some(T3711_ULID));
+        fill_ticket_id_input(&wf, &mut empty, Some(T3711_ULID));
         assert_eq!(empty["ticket_id"], "", "an explicit empty input wins");
     }
 
