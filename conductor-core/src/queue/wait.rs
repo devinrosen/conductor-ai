@@ -234,8 +234,7 @@ fn evaluate(
         let retry = retry_plan_or_none(conn, &item);
         // The gate's kind isn't needed here: only whether a person is.
         let request = person_request(&item, waiting_gate.as_ref(), None, retry.as_ref(), now);
-        let Some(cause) =
-            QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now)
+        let Some(cause) = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now)
         else {
             continue;
         };

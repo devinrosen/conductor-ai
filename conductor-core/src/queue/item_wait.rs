@@ -454,9 +454,14 @@ mod tests {
             ..parked("i1", "1", ParkedFrom::Merge)
         };
         let r = request(&item).unwrap();
-        assert_eq!(r.kind, PersonRequestKind::MergeSignOff { criteria_count: 0 });
+        assert_eq!(
+            r.kind,
+            PersonRequestKind::MergeSignOff { criteria_count: 0 }
+        );
         assert_eq!(action_kinds(&r), [ActionKind::Approve]);
-        assert!(r.actions[0].does.contains("conductor queue approve alpha#1"));
+        assert!(r.actions[0]
+            .does
+            .contains("conductor queue approve alpha#1"));
         assert_eq!(r.since, "2026-12-16T10:00:00Z");
         assert_eq!(r.asker, None);
     }
@@ -566,7 +571,9 @@ mod tests {
                 ActionKind::StartAnyway
             ]
         );
-        assert!(r.actions[1].does.contains("conductor queue approve alpha#2"));
+        assert!(r.actions[1]
+            .does
+            .contains("conductor queue approve alpha#2"));
     }
 
     fn held_check() -> ItemCheck {
@@ -602,11 +609,7 @@ mod tests {
             .collect()
     }
 
-    fn resource(
-        entries: &[StatusEntry],
-        runner: &RunnerStatus,
-        id: &str,
-    ) -> Option<ResourceWait> {
+    fn resource(entries: &[StatusEntry], runner: &RunnerStatus, id: &str) -> Option<ResourceWait> {
         waits(entries, runner)
             .into_iter()
             .find(|(i, _)| i == id)
