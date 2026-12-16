@@ -240,7 +240,10 @@ pub(crate) fn render_runner(r: &RunnerStatus, now: DateTime<Utc>) -> String {
             line.push(')');
             line
         }
-        _ => "Queue runner: not running (start it with `conductor queue run`)".to_string(),
+        // Only the runner moves an item after its run, so a shown state can be behind (#3951).
+        _ => "Queue runner: not running (start it with `conductor queue run`); states shown may \
+              lag behind their runs until it runs"
+            .to_string(),
     };
     if let Some(until) = &r.admission_hold_until {
         // A refused merge's hold lives in the runner's memory, so status can't show it (#3875).
@@ -313,6 +316,9 @@ fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     } else if shown == QueueState::Ready.as_str() {
         // Also a `gated` item whose answered gate waits for a free slot.
         color::DEFAULT
+    } else if e.run_lag().is_some() {
+        // Its run ended or went on: nothing is in progress until the runner catches up (#3951).
+        color::MUTED
     } else {
         match e.item.state {
             QueueState::Approved | QueueState::Ready => color::DEFAULT,
@@ -371,7 +377,10 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             .pr_number
             .map(|n| format!("#{n}"))
             .unwrap_or_else(|| "-".into());
-        let waits = if let Some(g) = &e.waiting_gate {
+        // What the run did that the stored state doesn't show yet goes first (#3951).
+        let waits = if let Some(lag) = e.run_lag() {
+            lag
+        } else if let Some(g) = &e.waiting_gate {
             format!(
                 "a person, at gate {} ({})",
                 g.step_name,
@@ -525,7 +534,7 @@ mod tests {
     };
     use conductor_core::test_helpers::{create_test_conn, insert_test_repo, make_ticket};
     use conductor_core::tickets::TicketSyncer;
-    use conductor_core::workflow::WaitGateSummary;
+    use conductor_core::workflow::{WaitGateSummary, WorkflowRunStatus};
 
     #[test]
     fn clear_removes_only_with_yes() {
@@ -609,6 +618,12 @@ mod tests {
         let now = Utc::now();
         let idle = RunnerStatus::default();
         assert!(render_runner(&idle, now).starts_with("Queue runner: not running"));
+        // Only the runner moves items, so states may be behind their runs (#3951).
+        assert!(
+            render_runner(&idle, now).contains("states shown may lag behind their runs"),
+            "{}",
+            render_runner(&idle, now)
+        );
 
         let live = RunnerStatus {
             running: true,
@@ -690,6 +705,7 @@ mod tests {
             waiting_after: None,
             person_request: None,
             wait: None,
+            run_status: None,
         })
     }
 
@@ -779,6 +795,32 @@ mod tests {
         render_status_text(entries, false, Painter::new(false))
     }
 
+    /// A `running` item whose run completed while the runner was stopped (#3951).
+    fn run_ended() -> StatusEntry {
+        let mut e = entry(QueueState::Running, None);
+        e.run_status = Some(WorkflowRunStatus::Completed);
+        e
+    }
+
+    #[test]
+    fn status_text_shows_a_run_the_runner_has_not_recorded() {
+        let ended = run_ended();
+        let text = plain_text(std::slice::from_ref(&ended));
+        assert!(text.contains(" running   main"), "{text}");
+        assert!(
+            text.ends_with("run completed; the runner will update it"),
+            "{text}"
+        );
+        let json = conductor_core::queue::status_json(&[ended], &RunnerStatus::default());
+        assert_eq!(json["items"][0]["state"], "running");
+        assert_eq!(json["items"][0]["run_status"], "completed");
+
+        // A live run shows nothing extra.
+        let mut live = entry(QueueState::Running, None);
+        live.run_status = Some(WorkflowRunStatus::Running);
+        assert!(!plain_text(&[live]).contains("the runner will update it"));
+    }
+
     fn merging_at_a_gate() -> StatusEntry {
         at_a_gate(QueueState::Merging)
     }
@@ -842,6 +884,8 @@ mod tests {
             (merging_at_a_gate(), YELLOW, "merging  "),
             (entry(QueueState::Merging, None), CYAN, "merging  "),
             (entry(QueueState::Running, None), CYAN, "running  "),
+            // Its run ended: nothing is in progress until the runner catches up (#3951).
+            (run_ended(), DIM, "running  "),
             (entry(QueueState::Approved, None), "", "approved "),
             (entry(QueueState::Ready, None), "", "ready    "),
             (entry(QueueState::Pending, None), DIM, "pending  "),

@@ -399,6 +399,38 @@ mod tests {
     }
 
     #[test]
+    fn status_reports_the_run_status_of_a_finished_run() {
+        let (_f, c) = seeded();
+        text(&queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2", "check": false})),
+            &NothingMerged,
+        ));
+        conductor_core::test_helpers::insert_test_wf_run(
+            &c.conn,
+            "run1",
+            "ticket-to-pr",
+            "completed",
+            None,
+        );
+        let item = queue::resolve_item(&c.conn, "alpha#1").unwrap();
+        c.conn
+            .execute(
+                "UPDATE queue_items SET state = 'running', workflow_run_id = 'run1' WHERE id = ?1",
+                [&item.id],
+            )
+            .unwrap();
+
+        // No runner: the item stays `running`, and its run's status shows (#3951).
+        let status = status_json(&c, false);
+        assert_eq!(status["items"][0]["state"], "running");
+        assert_eq!(status["items"][0]["run_status"], "completed");
+        let second = status["items"][1].as_object().unwrap();
+        assert!(second.contains_key("run_status"));
+        assert!(second["run_status"].is_null());
+    }
+
+    #[test]
     fn add_checks_the_tickets_unless_check_is_false_or_the_repo_turns_it_off() {
         let (_f, mut c) = seeded();
         let added = queue_add(

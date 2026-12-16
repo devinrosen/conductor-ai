@@ -2031,6 +2031,17 @@
               }
             ]
           },
+          "run_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkflowRunStatus",
+                "description": "The status of the item's own run (#3951): its `verify-and-merge` run (`merge_run_id`)\nwhile `merging`, else `workflow_run_id`'s, for a `running`, `merging` or `gated` item;\n`null` for any other state. Read from the run each time. Only the queue runner changes\n`state`, so the two can disagree until it runs again: a terminal `run_status`\n(`completed`, `failed`, `cancelled`, `stopped`) on a `running`, `merging` or `gated`\nitem, or `running` on a `gated` item whose gate was answered, means the runner hasn't\nrecorded what the run did yet."
+              }
+            ]
+          },
           "sign_off": {
             "oneOf": [
               {

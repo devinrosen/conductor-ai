@@ -1677,6 +1677,7 @@ fn status_json_has_exactly_these_keys() {
             "repo",
             "resume_from_step",
             "retry",
+            "run_status",
             "sign_off",
             "state",
             "ticket",
@@ -1704,6 +1705,7 @@ fn status_json_has_exactly_these_keys() {
         "pr_number",
         "resume_from_step",
         "retry",
+        "run_status",
         "sign_off",
         "being_fixed",
         "check",
@@ -1825,4 +1827,130 @@ fn clear_of_an_empty_queue_reports_nothing() {
     let report = clear_items(&f.conn, None).unwrap();
     assert!(report.removed.is_empty());
     assert!(report.in_flight.is_empty());
+}
+
+/// Queue alpha#1 to alpha#4 and give alpha#1 a `running` ticket run `run1` with `status`.
+fn running_item_with_run(f: &Fixture, status: &str) {
+    let tickets: Vec<Ticket> = ["1", "2", "3", "4"]
+        .iter()
+        .map(|n| f.ticket("alpha", n))
+        .collect();
+    let refs: Vec<&Ticket> = tickets.iter().collect();
+    f.queue("alpha", &refs, "main");
+    crate::test_helpers::insert_test_wf_run(&f.conn, "run1", "ticket-to-pr", status, None);
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_run(&f.conn, &id, "run1").unwrap();
+    set_state(&f.conn, &id, QueueState::Running, None).unwrap();
+}
+
+#[test]
+fn status_reads_a_finished_run_without_moving_its_item() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "completed");
+
+    // No runner row: the runner is stopped (#3951).
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    let e = &entries[0];
+    assert_eq!(e.item.state, QueueState::Running);
+    assert_eq!(e.run_status, Some(WorkflowRunStatus::Completed));
+    assert_eq!(
+        e.run_lag().as_deref(),
+        Some("run completed; the runner will update it")
+    );
+    let json = status_json(&entries, &runner::RunnerStatus::default());
+    assert_eq!(json["items"][0]["state"], "running");
+    assert_eq!(json["items"][0]["run_status"], "completed");
+    // A pending item has no run to read.
+    assert!(json["items"][1]["run_status"].is_null());
+    assert_eq!(entries[1].run_lag(), None);
+
+    // Only the runner writes item states: neither snapshot nor refresh moves it.
+    assert_eq!(f.state_of("alpha#1"), QueueState::Running);
+    let entries = f.refresh(&FakeLookup::default());
+    assert_eq!(entries[0].run_status, Some(WorkflowRunStatus::Completed));
+    assert_eq!(f.state_of("alpha#1"), QueueState::Running);
+}
+
+#[test]
+fn status_reads_a_merging_items_merge_run() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "completed");
+    crate::test_helpers::insert_test_wf_run(&f.conn, "merge1", "verify-and-merge", "running", None);
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_merge_run(&f.conn, &id, Some("merge1")).unwrap();
+    set_state(&f.conn, &id, QueueState::Merging, None).unwrap();
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries[0].run_status, Some(WorkflowRunStatus::Running));
+    assert_eq!(entries[0].run_lag(), None);
+
+    f.conn
+        .execute(
+            "UPDATE workflow_runs SET status = 'failed' WHERE id = 'merge1'",
+            [],
+        )
+        .unwrap();
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries[0].run_status, Some(WorkflowRunStatus::Failed));
+    assert_eq!(
+        entries[0].run_lag().as_deref(),
+        Some("run failed; the runner will update it")
+    );
+}
+
+#[test]
+fn status_marks_a_gated_item_whose_run_went_on() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "running");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    set_state(&f.conn, &id, QueueState::Gated, None).unwrap();
+
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries[0].item.state, QueueState::Gated);
+    assert_eq!(entries[0].run_status, Some(WorkflowRunStatus::Running));
+    assert_eq!(
+        entries[0].run_lag().as_deref(),
+        Some("gate answered and the run went on; the runner will update it")
+    );
+}
+
+#[test]
+fn parked_and_ready_items_have_no_run_status() {
+    let f = Fixture::new();
+    running_item_with_run(&f, "completed");
+    let id = resolve_item(&f.conn, "alpha#1").unwrap().id;
+    // The run is still on the item, but a parked item has no live run to read.
+    set_state(&f.conn, &id, QueueState::Parked, Some("why")).unwrap();
+    let ready = resolve_item(&f.conn, "alpha#2").unwrap().id;
+    set_state(&f.conn, &ready, QueueState::Ready, None).unwrap();
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(entries[0].run_status, None);
+    assert_eq!(entries[1].item.state, QueueState::Ready);
+    assert_eq!(entries[1].run_status, None);
+}
+
+#[test]
+fn run_lag_follows_the_state_and_the_run() {
+    use WorkflowRunStatus as S;
+    let lag = |state, status: Option<S>, waits| run_lag(state, status.as_ref(), waits);
+    for state in [QueueState::Running, QueueState::Merging, QueueState::Gated] {
+        for status in [S::Completed, S::Failed, S::Cancelled, S::Stopped] {
+            assert_eq!(
+                lag(state, Some(status.clone()), false),
+                Some(format!("run {status}; the runner will update it"))
+            );
+        }
+        assert_eq!(lag(state, Some(S::Waiting), false), None);
+        assert_eq!(lag(state, None, false), None);
+    }
+    assert_eq!(lag(QueueState::Running, Some(S::Running), false), None);
+    assert_eq!(lag(QueueState::Merging, Some(S::Running), false), None);
+    assert!(lag(QueueState::Gated, Some(S::Running), false).is_some());
+    assert!(lag(QueueState::Gated, Some(S::Pending), false).is_some());
+    // An open gate (a child's) or an answer held for a slot: the item still waits.
+    assert_eq!(lag(QueueState::Gated, Some(S::Running), true), None);
+    // States the runner doesn't watch a run for.
+    for state in [QueueState::Pending, QueueState::Ready, QueueState::Parked] {
+        assert_eq!(lag(state, Some(S::Completed), false), None);
+    }
 }

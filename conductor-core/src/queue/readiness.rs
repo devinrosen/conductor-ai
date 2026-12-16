@@ -38,7 +38,7 @@ use crate::waits::{
     classify_waiting_gate, run_usage_limit, GateWait, PersonRequest, PersonRequestKind,
     ResourceWait, Wait,
 };
-use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary};
+use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary, WorkflowRunStatus};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
 pub trait MergeLookup {
@@ -372,9 +372,22 @@ pub struct StatusEntry {
     /// hold or its place in line. `None` when it waits on nothing. Derived each time, never
     /// stored.
     pub wait: Option<Wait>,
+    /// The status of the item's own run (its `verify-and-merge` run while `merging`) for a
+    /// `running`, `merging` or `gated` item, else `None` (#3951). Read from the run each time,
+    /// never stored: it can be ahead of the item's state, which only the runner writes.
+    pub run_status: Option<WorkflowRunStatus>,
 }
 
 impl StatusEntry {
+    /// What the item's run did that its stored state doesn't show yet ([`run_lag`], #3951).
+    pub fn run_lag(&self) -> Option<String> {
+        run_lag(
+            self.item.state,
+            self.run_status.as_ref(),
+            self.waiting_gate.is_some() || self.waiting_for_slot.is_some(),
+        )
+    }
+
     /// Whether the item needs a person now: its `person_request` needs one
     /// ([`PersonRequest::needs_person`]), which a claim holds off until it runs out.
     pub fn needs_person(&self) -> bool {
@@ -615,7 +628,7 @@ fn waiting_gate(conn: &Connection, item: &QueueItem) -> Option<WaitGateSummary> 
 
 /// The answered gate of a `gated` item whose run waits for a free slot. A failed lookup is
 /// logged and gives `None`, like [`waiting_gate`].
-fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
+pub(super) fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlot> {
     if item.state != QueueState::Gated {
         return None;
     }
@@ -685,6 +698,7 @@ pub(super) struct ItemFacts {
     pub(super) waiting_gate: Option<WaitGateSummary>,
     pub(super) retry: Option<RetryPlan>,
     pub(super) person_request: Option<PersonRequest>,
+    pub(super) run_status: Option<WorkflowRunStatus>,
 }
 
 /// The [`ItemFacts`] of `item` at `now`, worked out the same way for `queue status` and
@@ -706,17 +720,76 @@ pub(super) fn item_facts(
         waiting_gate,
         retry,
         person_request,
+        run_status: own_run_status(conn, item),
     })
+}
+
+/// The run a `running`, `merging` or `gated` item is on: its merge run while `merging`, else its
+/// ticket run. The same run the runner watches. `None` for any other state.
+pub(super) fn own_run_id(item: &QueueItem) -> Option<&str> {
+    match item.state {
+        QueueState::Merging => item.merge_run_id.as_deref(),
+        QueueState::Running | QueueState::Gated => item.workflow_run_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// The status of [`own_run_id`]'s run (#3951). A failed lookup or an unknown status is logged
+/// and gives `None`: it never fails `queue status` or `queue wait`.
+fn own_run_status(conn: &Connection, item: &QueueItem) -> Option<WorkflowRunStatus> {
+    let run_id = own_run_id(item)?;
+    let status = match crate::workflow::get_workflow_run_status(conn, run_id) {
+        Ok(status) => status?,
+        Err(e) => {
+            tracing::warn!(run_id, "run status lookup failed: {e}");
+            return None;
+        }
+    };
+    status
+        .parse::<WorkflowRunStatus>()
+        .map_err(|e| tracing::warn!(run_id, "{e}"))
+        .ok()
+}
+
+/// What an item's run did that its stored `state` doesn't show yet, because only the runner
+/// moves the item (#3951). `None` when they agree.
+///
+/// - A `running`, `merging` or `gated` item whose run has ended: `run <status>; …`.
+/// - A `gated` item whose gate was answered and whose run went on (`running` or `pending`), unless
+///   the item still `waits`: at an open gate (a child run's, while its parent runs) or with its
+///   answer held for a free slot (that one shows as `ready` already).
+pub fn run_lag(
+    state: QueueState,
+    run_status: Option<&WorkflowRunStatus>,
+    waits: bool,
+) -> Option<String> {
+    let status = run_status?;
+    let live = matches!(
+        state,
+        QueueState::Running | QueueState::Merging | QueueState::Gated
+    );
+    if live && status.is_terminal() {
+        return Some(format!("run {status}; the runner will update it"));
+    }
+    if state == QueueState::Gated
+        && !waits
+        && matches!(
+            status,
+            WorkflowRunStatus::Running | WorkflowRunStatus::Pending
+        )
+    {
+        return Some("gate answered and the run went on; the runner will update it".to_string());
+    }
+    None
 }
 
 /// The usage limit of the run a `running` or `merging` item is on (its ticket run, or its merge
 /// run while merging), as a `Usage` wait. A failed lookup is logged and gives `None`.
 fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWait> {
-    let run_id = match item.state {
-        QueueState::Running => item.workflow_run_id.as_deref(),
-        QueueState::Merging => item.merge_run_id.as_deref(),
-        _ => None,
-    }?;
+    if !matches!(item.state, QueueState::Running | QueueState::Merging) {
+        return None;
+    }
+    let run_id = own_run_id(item)?;
     match crate::workflow::get_workflow_run(conn, run_id) {
         Ok(run) => run.as_ref().and_then(run_usage_limit),
         Err(e) => {
@@ -833,6 +906,7 @@ fn status_entries(
                 waiting_gate,
                 retry,
                 person_request,
+                run_status,
             } = item_facts(conn, &item, GateLookup::Lenient, now).unwrap_or_else(|e| {
                 // Lenient lookups log their errors and don't return them; kept for safety.
                 tracing::warn!("queue item {} lookup failed: {e}", item.label());
@@ -848,6 +922,7 @@ fn status_entries(
                 waiting_on,
                 waiting_for_merge,
                 wait: None,
+                run_status,
             }
         })
         .collect();
