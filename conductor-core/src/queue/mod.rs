@@ -1436,8 +1436,9 @@ pub struct QueueStatusItem {
     pub url: String,
     /// `parked` is the stored value for an item that failed, needs a sign-off (`sign_off` is
     /// `needed`), waits behind another one (`parked_from` is `dependency`), whose run found it
-    /// already fixed (`already_fixed` is set) or whose check found it not ready (`check.state` is
-    /// `held`). Show it to people as failed, sign-off, waiting, already fixed or not ready; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
+    /// already fixed (`already_fixed` is set), whose check found it not ready (`check.state` is
+    /// `held`) or whose PR is held for a person to merge (`parked_from` is `merge` and
+    /// `parked_reason` starts `held for a person to merge: `; nothing failed). Show it to people as failed, sign-off, waiting, already fixed, not ready or held; a failed item that is being fixed (`being_fixed` is set) shows as waiting.
     /// A `pending` item with `waiting_after` set waits for another item to merge, then retries. `closed` is an item closed as already fixed: finished, with no PR merged. A `gated` item whose gate was answered and whose run waits for
     /// a free slot (`waiting_for_slot` is set) keeps `gated`; `queue status` shows it as ready.
     pub state: QueueState,
@@ -1446,7 +1447,8 @@ pub struct QueueStatusItem {
     /// confirms that, or its check found it not ready. False for everything else, including a gate that
     /// was answered (the item then waits for a slot or a merge), a gate conductor decides itself
     /// (`pr_checks`, `quality_gate`), an item that waits behind another one, one that waits for
-    /// another to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't
+    /// another to merge before it retries (`waiting_after`), one being fixed (`being_fixed`) and one
+    /// whose PR is held for a person to merge (it waits for that merge). `state` doesn't
     /// change when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.
     pub needs_person: bool,
     /// The request a person is asked to answer for the item (its open gate, or its park), as
