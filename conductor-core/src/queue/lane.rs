@@ -94,6 +94,20 @@ impl Lanes {
     }
 }
 
+/// The merge that holds `item_id`, a `merging` item whose gate was answered ([`Lane::Held`]),
+/// with that answer: the one it lets go first ([`Lanes::blocker`]). `None` when it isn't held
+/// or may use the lane. The item's `waiting_for_merge` and its run's wait (#3929) both ask this,
+/// so they agree.
+pub(crate) fn held_merge<'a>(
+    lanes: &'a Lanes,
+    item_id: &str,
+) -> Option<(&'a WaitingForSlot, &'a QueueItem)> {
+    match lanes.get(item_id) {
+        Some(Lane::Held(answer)) => lanes.blocker(item_id).map(|ahead| (answer, ahead)),
+        _ => None,
+    }
+}
+
 fn lane_of(conn: &Connection, item: &QueueItem, no_runner: bool) -> Result<Lane> {
     let Some(run_id) = item.merge_run_id.as_deref() else {
         let fresh = parse_time(&item.updated_at)

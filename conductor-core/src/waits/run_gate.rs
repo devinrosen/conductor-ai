@@ -49,7 +49,7 @@ static FINISHED_QUEUE_STATES_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// The condition that a `queue_items` row (aliased `alias`) is live: not finished. The one
 /// definition of a live queue item; [`LIVE_QUEUE_RUNS_SQL`] and the run-to-item lookup both use it.
-pub(super) fn live_queue_item_sql(alias: &str) -> String {
+pub(crate) fn live_queue_item_sql(alias: &str) -> String {
     format!(
         "{alias}.state NOT IN ({})",
         FINISHED_QUEUE_STATES_SQL.as_str()

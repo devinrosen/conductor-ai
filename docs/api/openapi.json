@@ -2061,6 +2061,17 @@
           "url": {
             "type": "string"
           },
+          "wait": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Wait",
+                "description": "The one answer to what the item waits on (#3929): `{\"person\": …}`, the same request as\n`person_request`, or `{\"resource\": …}`, something that frees up without a person (a\nblocker, a merge, a free slot, the queue runner, the usage limit, or its place in line).\n`null` when it waits on nothing. The older `waiting_*` fields stay for older clients."
+              }
+            ]
+          },
           "waiting_after": {
             "oneOf": [
               {
@@ -2331,6 +2342,149 @@
           }
         ],
         "description": "One answer a person can give, and what it does."
+      },
+      "ResourceWait": {
+        "description": "Something the work waits on that frees up without a person.",
+        "oneOf": [
+          {
+            "description": "The usage window is full until it resets.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "usage"
+                ],
+                "type": "string"
+              },
+              "resets_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "resets_at",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A runner slot frees up after a step.",
+            "properties": {
+              "after_step": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "slot"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "after_step",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Another ticket's PR has to merge first.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "merge"
+                ],
+                "type": "string"
+              },
+              "pr": {
+                "format": "int64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "ticket": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ticket",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Blocking tickets have to close first.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "blocker"
+                ],
+                "type": "string"
+              },
+              "tickets": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "tickets",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A PR's checks or approvals.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "pr_checks"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Queued behind other work.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "in_line"
+                ],
+                "type": "string"
+              },
+              "position": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "position",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The runner that would start the work isn't running.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "runner_stopped"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ResumeWorkflowRequest": {
         "properties": {
@@ -2687,6 +2841,37 @@
         ],
         "type": "string"
       },
+      "Wait": {
+        "description": "What a piece of work waits on, by who has to act.\n\nExternally tagged: `{\"person\": {...}}` or `{\"resource\": {...}}`.",
+        "oneOf": [
+          {
+            "description": "A person has to answer.",
+            "properties": {
+              "person": {
+                "$ref": "#/components/schemas/PersonRequest",
+                "description": "A person has to answer."
+              }
+            },
+            "required": [
+              "person"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The work waits on something that frees up without a person.",
+            "properties": {
+              "resource": {
+                "$ref": "#/components/schemas/ResourceWait",
+                "description": "The work waits on something that frees up without a person."
+              }
+            },
+            "required": [
+              "resource"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "WindowCheck": {
         "properties": {
           "estimated_pct": {
@@ -2861,6 +3046,17 @@
                   }
                 ]
               },
+              "wait": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Wait",
+                    "description": "The one answer to what the run waits on (#3929): `{\"person\": …}`, the same request as\n`person_request`, or `{\"resource\": …}`, something that frees up without a person:\n`slot` or `merge` while the queue holds a run whose gate was answered, `usage` for a run\nthat resumes after a usage limit. `null` when it waits on nothing. `blocked_on` and\n`usage_limit` stay for older clients; during a slot or merge hold `blocked_on` can still\nname the answered gate."
+                  }
+                ]
+              },
               "waiting_gates": {
                 "description": "The gates waiting in the run or a child run, oldest first, with the run and step ID an\nanswer needs. `blocked_on` describes the same gate without its ID. Left out when no gate\nis waiting.",
                 "items": {
@@ -2997,6 +3193,17 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "wait": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Wait",
+                    "description": "The one answer to what the run waits on, as on `GET /api/workflows/runs/{id}`: the\nperson request, else a resource (`slot`, `merge` or `usage`). Always present: `null`\nwhen it waits on nothing. `blocked_on` and `usage_limit` stay for older clients."
+                  }
                 ]
               },
               "worktree_slug": {

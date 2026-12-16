@@ -31,8 +31,8 @@ use serde_json::{json, Value};
 use super::after::waiting_after;
 use super::parking::{park_kind, ParkKind};
 use super::person::NeedsPerson;
-use super::readiness::{entry_person_request, try_waiting_gate};
-use super::retry::{retry_plan_or_none, RetryPlan};
+use super::readiness::{item_facts, GateLookup, ItemFacts};
+use super::retry::RetryPlan;
 use super::runner::{runner_status_with, stale_after_secs, SILENT_RUNNER_GRACE};
 use super::{
     find_repo, item_left_to_run, list_items, ParkedFrom, QueueItem, QueueState, QueueStatusAfter,
@@ -230,9 +230,11 @@ fn evaluate(
     let mut need_person = Vec::new();
     let mut others = Vec::new();
     for item in items {
-        let waiting_gate = try_waiting_gate(conn, &item)?;
-        let retry = retry_plan_or_none(conn, &item);
-        let request = entry_person_request(conn, &item, waiting_gate.as_ref(), retry.as_ref(), now);
+        let ItemFacts {
+            waiting_gate,
+            retry,
+            person_request: request,
+        } = item_facts(conn, &item, GateLookup::Strict, now)?;
         let Some(cause) = QueueWaitCause::of(request.as_ref(), waiting_gate.is_some(), &item, now)
         else {
             continue;
@@ -776,7 +778,7 @@ mod tests {
     /// is needed unless a claim holds it.
     fn needs(f: &Fixture, spec: &str) -> bool {
         let item = resolve_item(&f.conn, spec).unwrap();
-        let gate = try_waiting_gate(&f.conn, &item).unwrap();
+        let gate = crate::queue::readiness::try_waiting_gate(&f.conn, &item).unwrap();
         let needs = crate::queue::needs_person(&item, gate.as_ref());
         let request = person_request_of(f, spec);
         if request.as_ref().is_none_or(|r| r.claim.is_none()) {
