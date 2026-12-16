@@ -1,5 +1,6 @@
 use runkon_flow::dsl::QUALITY_GATE_TYPE;
 
+use super::constants::TERMINAL_RUN_STATUSES_SQL;
 use super::BlockedOn;
 
 /// Whether a step is a gate. Rows written before runkon-flow 0.8.0 (conductor
@@ -31,13 +32,90 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
     )
 }
 
-/// SQL list of the gate types that a person decides. Interpolate inside `IN ( … )`. The other
-/// types are decided by a resolver inside the engine.
-pub(crate) const HUMAN_GATE_TYPES_SQL: &str = "'human_approval', 'human_review'";
+// ── The shared gate predicates (#3925) ──────────────────────────────────────
+//
+// Two questions about a gate, each answered in one place, as an SQL fragment and a Rust
+// helper that stay in sync (the tests run both against the same rows):
+//
+// - **Waits for a person** ([`waits_for_person_sql`], [`waits_for_person`]): a person gate
+//   that is `waiting`, has no answer and is in a run that hasn't ended. Used by
+//   `waiting_gates_in_tree` (and so `workflow wait`, `open_gates`, the queue's gated state)
+//   and the wait model's `GateSource`.
+// - **Can still take an answer** ([`takes_answer_sql`], [`takes_answer`]): a gate of any type
+//   that is `running` or `waiting` and has no answer. Gate approve/reject, `answer_target`,
+//   `find_waiting_gate(s)` use it, so a person can still approve a `pr_checks` gate by hand
+//   to override CI. The merge lane and takeover combine it with [`person_gate_sql`].
+//
+// Notify's `list_all_waiting_gate_steps` keeps its own query until #3928.
 
-/// SQL predicate matching the gates that can still be answered, for a `workflow_run_steps`
-/// table aliased as `alias`.
-pub(crate) fn open_gate_sql(alias: &str) -> String {
+/// The gate types a person decides. The other types are decided by a resolver inside the
+/// engine.
+const PERSON_GATE_TYPES: [super::GateType; 2] =
+    [super::GateType::HumanApproval, super::GateType::HumanReview];
+
+/// Whether a step is a gate that a person decides: `human_approval` or `human_review`.
+///
+/// Rust counterpart of [`person_gate_sql`]; keep the two in sync.
+pub fn is_person_gate(step: &super::WorkflowRunStep) -> bool {
+    is_gate_step(step)
+        && PERSON_GATE_TYPES.contains(&super::GateType::from(gate_type_or_name(step)))
+}
+
+/// SQL predicate matching gates that a person decides, for a `workflow_run_steps` table
+/// aliased as `alias`. SQL counterpart of [`is_person_gate`].
+pub(crate) fn person_gate_sql(alias: &str) -> String {
+    let types = PERSON_GATE_TYPES
+        .iter()
+        .map(|t| format!("'{}'", t.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "({gate} AND COALESCE({alias}.gate_type, {alias}.step_name) IN ({types}))",
+        gate = gate_step_sql(alias),
+    )
+}
+
+/// Whether `step`, in a run with status `run_status`, waits for a person: a person gate that
+/// is `waiting`, has no answer, in a run that hasn't ended.
+///
+/// Rust counterpart of [`waits_for_person_sql`]; keep the two in sync.
+pub fn waits_for_person(
+    step: &super::WorkflowRunStep,
+    run_status: &super::WorkflowRunStatus,
+) -> bool {
+    is_person_gate(step)
+        && step.status == super::WorkflowStepStatus::Waiting
+        && step.gate_approved_at.is_none()
+        && !run_status.is_terminal()
+}
+
+/// SQL predicate matching gates that wait for a person, for a `workflow_run_steps` table
+/// aliased as `step_alias` joined to its `workflow_runs` row aliased as `run_alias`. SQL
+/// counterpart of [`waits_for_person`].
+pub(crate) fn waits_for_person_sql(step_alias: &str, run_alias: &str) -> String {
+    format!(
+        "({person} AND {step_alias}.status = 'waiting' AND {step_alias}.gate_approved_at IS NULL \
+          AND {run_alias}.status NOT IN ({TERMINAL_RUN_STATUSES_SQL}))",
+        person = person_gate_sql(step_alias),
+    )
+}
+
+/// Whether `step` is a gate that can still take an answer: any gate type, `running` or
+/// `waiting`, with no answer.
+///
+/// Rust counterpart of [`takes_answer_sql`]; keep the two in sync.
+pub fn takes_answer(step: &super::WorkflowRunStep) -> bool {
+    is_gate_step(step)
+        && step.gate_approved_at.is_none()
+        && matches!(
+            step.status,
+            super::WorkflowStepStatus::Running | super::WorkflowStepStatus::Waiting
+        )
+}
+
+/// SQL predicate matching the gates that can still take an answer, for a `workflow_run_steps`
+/// table aliased as `alias`. SQL counterpart of [`takes_answer`].
+pub(crate) fn takes_answer_sql(alias: &str) -> String {
     format!(
         "({gate} AND {alias}.gate_approved_at IS NULL AND {alias}.status IN ('running', 'waiting'))",
         gate = gate_step_sql(alias),
@@ -219,6 +297,129 @@ mod tests {
         assert!(is_waiting_gate(&s));
         s.status = WorkflowStepStatus::Completed;
         assert!(!is_waiting_gate(&s));
+    }
+
+    fn gate(gate_type: &str, status: WorkflowStepStatus, approved: bool) -> WorkflowRunStep {
+        WorkflowRunStep {
+            status,
+            gate_approved_at: approved.then(|| "2026-12-16T10:00:00Z".to_string()),
+            ..step(gate_type, "gate", Some(gate_type))
+        }
+    }
+
+    #[test]
+    fn is_person_gate_cases() {
+        assert!(is_person_gate(&step("a", "gate", Some("human_approval"))));
+        assert!(is_person_gate(&step("b", "gate", Some("human_review"))));
+        // Rows from before gate_type was recorded fall back to the step name.
+        assert!(is_person_gate(&step("human_review", "gate", None)));
+        assert!(!is_person_gate(&step("ci", "gate", Some("pr_checks"))));
+        assert!(!is_person_gate(&step("pr", "gate", Some("pr_approval"))));
+        assert!(!is_person_gate(&step("quality_gate", "gate", None)));
+        assert!(!is_person_gate(&step("human_review", "actor", None)));
+    }
+
+    #[test]
+    fn waits_for_person_cases() {
+        use crate::workflow::WorkflowRunStatus as R;
+        use WorkflowStepStatus as S;
+        let waiting = gate("human_review", S::Waiting, false);
+        assert!(waits_for_person(&waiting, &R::Running));
+        assert!(waits_for_person(&waiting, &R::Waiting));
+        for ended in [R::Completed, R::Failed, R::Cancelled, R::Stopped] {
+            assert!(!waits_for_person(&waiting, &ended), "{ended:?}");
+        }
+        let running = R::Running;
+        assert!(!waits_for_person(&gate("human_review", S::Running, false), &running));
+        assert!(!waits_for_person(&gate("human_review", S::Waiting, true), &running));
+        assert!(!waits_for_person(&gate("pr_checks", S::Waiting, false), &running));
+    }
+
+    #[test]
+    fn takes_answer_cases() {
+        use WorkflowStepStatus as S;
+        assert!(takes_answer(&gate("human_review", S::Waiting, false)));
+        assert!(takes_answer(&gate("human_approval", S::Running, false)));
+        // Any gate type: a person can approve a pr_checks gate by hand to override CI.
+        assert!(takes_answer(&gate("pr_checks", S::Waiting, false)));
+        assert!(!takes_answer(&gate("human_review", S::Waiting, true)));
+        assert!(!takes_answer(&gate("human_review", S::Completed, false)));
+        assert!(!takes_answer(&step("x", "actor", None)));
+    }
+
+    /// Each SQL fragment gives the same answer as its Rust helper on the same rows.
+    #[test]
+    fn sql_predicates_match_their_rust_helpers() {
+        use crate::test_helpers::{create_test_conn, insert_test_wf_run, insert_test_wf_step};
+        let conn = create_test_conn();
+        let runs = [
+            ("run-live", "running"),
+            ("run-waiting", "waiting"),
+            ("run-done", "completed"),
+            ("run-cancelled", "cancelled"),
+        ];
+        // (name, role, gate_type, status, approved)
+        let steps = [
+            ("human_review", "gate", Some("human_review"), "waiting", false),
+            ("plan", "gate", Some("human_approval"), "running", false),
+            ("answered", "gate", Some("human_review"), "waiting", true),
+            ("human_approval", "gate", None, "waiting", false),
+            ("ci", "gate", Some("pr_checks"), "waiting", false),
+            ("pr", "gate", Some("pr_approval"), "running", false),
+            ("quality_gate", "gate", None, "waiting", false),
+            ("done", "gate", Some("human_review"), "completed", false),
+            ("work", "actor", None, "running", false),
+        ];
+        let mut ids = Vec::new();
+        for (run_id, run_status) in runs {
+            insert_test_wf_run(&conn, run_id, "wf", run_status, None);
+            for (i, (name, role, gate_type, status, approved)) in steps.iter().enumerate() {
+                let id = format!("{run_id}-{name}");
+                insert_test_wf_step(
+                    &conn,
+                    &id,
+                    run_id,
+                    name,
+                    role,
+                    status,
+                    i as i64,
+                    "2026-12-16T10:00:00Z",
+                    None,
+                    None,
+                );
+                conn.execute(
+                    "UPDATE workflow_run_steps SET gate_type = ?2, \
+                     gate_approved_at = CASE WHEN ?3 THEN '2026-12-16T11:00:00Z' END WHERE id = ?1",
+                    rusqlite::params![id, gate_type, approved],
+                )
+                .unwrap();
+                ids.push(id);
+            }
+        }
+        let sql = format!(
+            "SELECT {person}, {waits}, {takes} FROM workflow_run_steps s \
+             JOIN workflow_runs r ON r.id = s.workflow_run_id WHERE s.id = ?1",
+            person = person_gate_sql("s"),
+            waits = waits_for_person_sql("s", "r"),
+            takes = takes_answer_sql("s"),
+        );
+        let mut seen = [false; 3];
+        for id in &ids {
+            let (person, waits, takes): (bool, bool, bool) = conn
+                .query_row(&sql, [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap();
+            let step = crate::workflow::get_step_by_id(&conn, id).unwrap().unwrap();
+            let run = crate::workflow::get_workflow_run(&conn, &step.workflow_run_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(person, is_person_gate(&step), "person gate: {id}");
+            assert_eq!(waits, waits_for_person(&step, &run.status), "waits: {id}");
+            assert_eq!(takes, takes_answer(&step), "takes answer: {id}");
+            seen[0] |= person;
+            seen[1] |= waits;
+            seen[2] |= takes;
+        }
+        assert_eq!(seen, [true; 3], "every predicate matched some row");
     }
 
     #[test]
