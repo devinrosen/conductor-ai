@@ -154,7 +154,7 @@ pub(crate) fn gate_actions(run_id: &str, step_id: &str) -> Vec<RequestAction> {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use rusqlite::Connection;
 
     use crate::test_helpers::{insert_test_wf_run, insert_test_wf_step};

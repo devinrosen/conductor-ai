@@ -25,6 +25,7 @@ use conductor_core::notify::{
     NOTIFY_MAX_AGE_SECS,
 };
 use conductor_core::queue::{self, runner, QueueStatus};
+use conductor_core::waits::{classify_waiting_gate, GateWait, PersonRequestKind};
 use rusqlite::Connection;
 
 use crate::events::ConductorEvent;
@@ -149,6 +150,7 @@ impl DbEventDetector {
                     run_id: req.run_id.clone(),
                     worktree_id,
                     feedback_id: req.id.clone(),
+                    kind: PersonRequestKind::Question.as_str().to_string(),
                 }
             },
             &mut events,
@@ -163,14 +165,33 @@ impl DbEventDetector {
             max_age,
             |(s, _, _)| s.id.as_str(),
             |(s, _, _)| s.started_at.as_deref(),
-            |(step, _, _)| ConductorEvent::WorkflowGateWaiting {
+            |(step, workflow_name, _)| ConductorEvent::WorkflowGateWaiting {
                 run_id: step.workflow_run_id.clone(),
                 step_id: step.id.clone(),
+                kind: gate_kind(conn, step, workflow_name),
             },
             &mut events,
         );
 
         events
+    }
+}
+
+/// The person request kind of a waiting gate, as `PersonRequestKind`'s tag; `None` for a gate
+/// that waits on a resource. A classification that fails is logged and gives `gate`, as the
+/// wait model does.
+fn gate_kind(
+    conn: &Connection,
+    step: &conductor_core::workflow::WorkflowRunStep,
+    workflow_name: &str,
+) -> Option<String> {
+    match classify_waiting_gate(conn, step, workflow_name) {
+        Ok(GateWait::Person(kind)) => Some(kind.as_str().to_string()),
+        Ok(GateWait::Resource(_)) => None,
+        Err(e) => {
+            tracing::warn!(step_id = %step.id, "classifying gate failed: {e}");
+            Some(PersonRequestKind::Gate.as_str().to_string())
+        }
     }
 }
 
@@ -234,12 +255,16 @@ mod tests {
     }
 
     fn add_gate_step(conn: &Connection, run_id: &str, name: &str) -> String {
+        add_gate_step_of(conn, run_id, name, GateType::HumanApproval)
+    }
+
+    fn add_gate_step_of(conn: &Connection, run_id: &str, name: &str, gate: GateType) -> String {
         let step_id =
             conductor_core::workflow::insert_step(conn, run_id, name, "gate", false, 0, 0).unwrap();
         conductor_core::workflow::set_step_gate_info(
             conn,
             &step_id,
-            &GateType::HumanApproval,
+            &gate,
             Some("approve?"),
             "1h",
         )
@@ -270,10 +295,12 @@ mod tests {
                 run_id,
                 worktree_id,
                 feedback_id,
+                kind,
             } => {
                 assert_eq!(run_id, "ar1");
                 assert_eq!(worktree_id, "w1");
                 assert_eq!(feedback_id, &id);
+                assert_eq!(kind, "question");
             }
             other => panic!("unexpected event {other:?}"),
         }
@@ -291,13 +318,38 @@ mod tests {
             ConductorEvent::WorkflowGateWaiting {
                 run_id: r,
                 step_id: s,
+                kind,
             } => {
                 assert_eq!(r, &run_id);
                 assert_eq!(s, &step_id);
+                // A `human_approval` gate in a workflow the mapping doesn't know.
+                assert_eq!(kind.as_deref(), Some("gate"));
             }
             other => panic!("unexpected event {other:?}"),
         }
         assert!(d.poll(&conn, Utc::now()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_gate_that_waits_on_a_resource_has_no_kind() {
+        let (_tmp, conn) = open();
+        let (run_id, _) = add_gate(&conn);
+        conn.execute(
+            "UPDATE workflow_run_steps SET status = 'completed' WHERE workflow_run_id = ?1",
+            [&run_id],
+        )
+        .unwrap();
+        let checks = add_gate_step_of(&conn, &run_id, "ci", GateType::PrChecks);
+        let mut d = DbEventDetector::default();
+        let evs = d.poll(&conn, Utc::now()).unwrap();
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        match &evs[0] {
+            ConductorEvent::WorkflowGateWaiting { step_id, kind, .. } => {
+                assert_eq!(step_id, &checks);
+                assert_eq!(kind, &None);
+            }
+            other => panic!("unexpected event {other:?}"),
+        }
     }
 
     #[test]

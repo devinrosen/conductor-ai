@@ -1,5 +1,6 @@
 use utoipa::OpenApi;
 
+use conductor_core::waits::{ActionKind, PersonRequestKind};
 use conductor_core::workflow::{
     BlockedOn, ConductorWorkflowRun, UsageLimitState, WorkflowRun, WorkflowRunStatus,
     WorkflowRunStep, WorkflowStepStatus,
@@ -54,6 +55,8 @@ with an empty body.";
         // Milestone queue
         crate::routes::queue::get_queue,
         crate::routes::queue::retry_queue_item,
+        // What a person is asked to answer
+        crate::routes::needs_you::get_needs_you,
         // Workflows
         crate::routes::workflows::list_all_workflow_runs_handler,
         crate::routes::workflows::get_workflow_run,
@@ -75,6 +78,8 @@ with an empty body.";
         WorkflowStepStatus,
         Worktree,
         WorktreeStatus,
+        PersonRequestKind,
+        ActionKind,
     ))
 )]
 pub struct ApiDoc;
@@ -332,6 +337,8 @@ mod tests {
                 "QueueStatusItem",
                 &[
                     "state",
+                    "needs_person",
+                    "person_request",
                     "position",
                     "parked_reason",
                     "workflow_run_id",
@@ -380,6 +387,41 @@ mod tests {
             for field in fields {
                 assert!(properties.get(field).is_some(), "{schema}.{field}");
             }
+        }
+    }
+
+    #[test]
+    fn needs_you_route_documents_its_fields() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let body = &doc["paths"]["/api/needs-you"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+        assert_eq!(body["$ref"], "#/components/schemas/NeedsYou");
+        let schemas = &doc["components"]["schemas"];
+        let expected: [(&str, &[&str]); 4] = [
+            ("NeedsYou", &["requests"]),
+            ("NeedsYouEntry", &["request", "about"]),
+            (
+                "RequestAbout",
+                &[
+                    "repo",
+                    "ticket",
+                    "title",
+                    "url",
+                    "workflow",
+                    "run_id",
+                    "pr_number",
+                ],
+            ),
+            ("Claim", &["by", "note", "since", "until"]),
+        ];
+        for (schema, fields) in expected {
+            let properties = &schemas[schema]["properties"];
+            for field in fields {
+                assert!(properties.get(field).is_some(), "{schema}.{field}");
+            }
+        }
+        for schema in ["PersonRequest", "PersonRequestKind", "Subject", "ActionKind"] {
+            assert!(schemas.get(schema).is_some(), "{schema} has no schema");
         }
     }
 

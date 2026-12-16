@@ -14,6 +14,11 @@ use crate::state::AppState;
 /// names are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,
 /// `workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step` and `queue_changed`.
 ///
+/// `feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as
+/// `GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A
+/// gate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is
+/// asked. Those events and `queue_changed` say when to fetch `/api/needs-you` again.
+///
 /// A client that falls too far behind loses events and gets a `lagged` event with the data
 /// `{"missed":true}`: fetch everything again. Events aren't replayed after a reconnect either.
 #[utoipa::path(

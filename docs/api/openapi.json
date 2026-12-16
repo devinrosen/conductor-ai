@@ -1,6 +1,127 @@
 {
   "components": {
     "schemas": {
+      "ActionKind": {
+        "description": "The answers a person request can take.",
+        "oneOf": [
+          {
+            "description": "Approve: answer a gate yes, or sign off.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "approve"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Reject the gate.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "reject"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Retry the failed work, with the retry options in `options`, the recommended one first.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "retry"
+                ],
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "options",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Close the ticket as already fixed.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "close_as_fixed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Start the ticket anyway.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "start_anyway"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Answer the questions on the ticket at `url`.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "answer_on_ticket"
+                ],
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url",
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Reply to an agent's question.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "reply"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "AdmissionDecision": {
         "properties": {
           "admitted": {
@@ -631,6 +752,83 @@
         ],
         "type": "string"
       },
+      "Claim": {
+        "description": "Someone has taken a request on. Every key is always serialized.",
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/Claimant",
+            "description": "Who holds the claim."
+          },
+          "note": {
+            "description": "What the claimant said about it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "description": "When the claim was made.",
+            "type": "string"
+          },
+          "until": {
+            "description": "When the claim runs out. `None` holds it until it is released.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by",
+          "since"
+        ],
+        "type": "object"
+      },
+      "Claimant": {
+        "description": "Who holds a claim.",
+        "oneOf": [
+          {
+            "description": "A person, named when known.",
+            "properties": {
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "enum": [
+                  "person"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An agent session.",
+            "properties": {
+              "session": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "agent"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "session",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ConductorWorkflowRun": {
         "allOf": [
           {
@@ -1071,6 +1269,40 @@
         ],
         "type": "object"
       },
+      "NeedsYou": {
+        "description": "Every open person request, oldest first.",
+        "properties": {
+          "requests": {
+            "description": "Oldest `since` first; requests with the same `since` keep source order (run gates,\nqueue items, agent questions). Claimed requests are included, with `request.claim` set.",
+            "items": {
+              "$ref": "#/components/schemas/NeedsYouEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "requests"
+        ],
+        "type": "object"
+      },
+      "NeedsYouEntry": {
+        "description": "One request, and what it is about.",
+        "properties": {
+          "about": {
+            "$ref": "#/components/schemas/RequestAbout",
+            "description": "What the request is about, to show it without more lookups."
+          },
+          "request": {
+            "$ref": "#/components/schemas/PersonRequest",
+            "description": "The request, as the wait model gives it."
+          }
+        },
+        "required": [
+          "request",
+          "about"
+        ],
+        "type": "object"
+      },
       "OpenGate": {
         "description": "A gate that can be answered now.",
         "properties": {
@@ -1183,6 +1415,264 @@
           "dependency"
         ],
         "type": "string"
+      },
+      "PersonRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PersonRequestKind",
+            "description": "What the person is asked to do: `kind`, and any data beside it."
+          },
+          {
+            "properties": {
+              "actions": {
+                "description": "The answers the person can give.",
+                "items": {
+                  "$ref": "#/components/schemas/RequestAction"
+                },
+                "type": "array"
+              },
+              "asker": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Subject",
+                    "description": "Who asks, when it isn't the subject itself."
+                  }
+                ]
+              },
+              "asks": {
+                "description": "One line saying what the person is asked to do.",
+                "type": "string"
+              },
+              "claim": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/Claim",
+                    "description": "Someone has taken the request on."
+                  }
+                ]
+              },
+              "since": {
+                "description": "When the wait began, RFC 3339 or `YYYY-MM-DD HH:MM:SS` UTC.",
+                "type": "string"
+              },
+              "subject": {
+                "$ref": "#/components/schemas/Subject",
+                "description": "The work that waits."
+              }
+            },
+            "required": [
+              "subject",
+              "asks",
+              "since",
+              "actions"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "A request for a person to act."
+      },
+      "PersonRequestKind": {
+        "description": "What a person is asked to do. Serialized as a top-level string `kind`, with any data\n(such as `criteria_count`) beside it.",
+        "oneOf": [
+          {
+            "description": "A plan waits for its open decisions to be answered or approved.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "plan_decisions"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The review loop stopped without a clean review.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "review_stopped"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The agent pushed back on review findings.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "review_pushback"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A release waits for approval.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "release"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The PR changes the review pipeline, so a person signs off the merge.",
+            "properties": {
+              "criteria_count": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "merge_sign_off"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "criteria_count",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The merge waits on acceptance criteria only a person can check.",
+            "properties": {
+              "criteria_count": {
+                "format": "int32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "enum": [
+                  "merge_check"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "criteria_count",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The run was started with `confirm`, so it asks before merging.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "merge_confirm"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A gate the mapping doesn't know more about.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "gate"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A ticket isn't ready to start.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "not_ready"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The work failed and needs a decision.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "failed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The ticket looks already fixed.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "already_fixed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An agent asked a question.",
+            "properties": {
+              "kind": {
+                "enum": [
+                  "question"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "QueueRetryRequest": {
         "additionalProperties": false,
@@ -1497,6 +1987,17 @@
               "null"
             ]
           },
+          "person_request": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PersonRequest",
+                "description": "The request a person is asked to answer for the item (its open gate, or its park), as\n`GET /api/needs-you` reports it; `null` when there is none. A claimed request is still\nshown here while `needs_person` is false."
+              }
+            ]
+          },
           "position": {
             "format": "int64",
             "type": "integer"
@@ -1753,6 +2254,84 @@
         ],
         "type": "object"
       },
+      "RequestAbout": {
+        "description": "What a request is about. `request.subject` holds only a type and an id, so this carries\nwhat a client needs to show it. Every key is always present; one the server doesn't know\nis `null`.",
+        "properties": {
+          "pr_number": {
+            "description": "The PR: a queue item's, or a run's `pr_number` input.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo": {
+            "description": "The repo's slug.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "description": "The run that asks: a queue item's gate run, else its merge run, else its ticket run; a\nrun's root run. `null` for an agent run outside a workflow.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket": {
+            "description": "The ticket's number or key in its tracker.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "description": "The ticket's title.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The ticket's URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow": {
+            "description": "The workflow of the run that asks: for a queue item at its merge gate,\n`verify-and-merge`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "RequestAction": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ActionKind",
+            "description": "The answer: `action`, and any data beside it."
+          },
+          {
+            "properties": {
+              "does": {
+                "description": "One line saying what the answer does.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "does"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "One answer a person can give, and what it does."
+      },
       "ResumeWorkflowRequest": {
         "properties": {
           "force": {
@@ -1991,6 +2570,68 @@
         ],
         "type": "object"
       },
+      "Subject": {
+        "description": "The work that waits: its type and its id.",
+        "oneOf": [
+          {
+            "description": "A workflow run: the root of its run tree.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "run"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A queue item.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "queue_item"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An agent run outside a workflow.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "agent_run"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "SubmitFeedbackBody": {
         "properties": {
           "response": {
@@ -2209,6 +2850,17 @@
           },
           {
             "properties": {
+              "person_request": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PersonRequest",
+                    "description": "What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its\noldest gate waiting for a person (with the queue item as subject when the run is a queue\nitem's), else the oldest pending agent question in its tree. `null` when there is none."
+                  }
+                ]
+              },
               "waiting_gates": {
                 "description": "The gates waiting in the run or a child run, oldest first, with the run and step ID an\nanswer needs. `blocked_on` describes the same gate without its ID. Left out when no gate\nis waiting.",
                 "items": {
@@ -2307,6 +2959,17 @@
                 "type": [
                   "integer",
                   "null"
+                ]
+              },
+              "person_request": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/PersonRequest",
+                    "description": "What a person is asked to answer about the run, as on `GET /api/workflows/runs/{id}`.\nAlways present: `null` when there is none."
+                  }
                 ]
               },
               "repo_slug": {
@@ -2963,7 +3626,7 @@
     },
     "/api/events": {
       "get": {
-        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step` and `queue_changed`.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
+        "description": "Each message has an event name and a JSON `data` line, `{\"event\": <name>, \"data\": {…}}`. The\nnames are `feedback_requested`, `feedback_submitted`, `workflow_run_status_changed`,\n`workflow_step_status_changed`, `workflow_gate_waiting`, `agent_step` and `queue_changed`.\n\n`feedback_requested` and `workflow_gate_waiting` carry `kind`, the person request's kind as\n`GET /api/needs-you` gives it, such as `merge_sign_off` (always `question` for feedback). A\ngate that waits on a resource (`pr_checks`, `quality_gate`) has a `null` `kind`: nobody is\nasked. Those events and `queue_changed` say when to fetch `/api/needs-you` again.\n\nA client that falls too far behind loses events and gets a `lagged` event with the data\n`{\"missed\":true}`: fetch everything again. Events aren't replayed after a reconnect either.",
         "operationId": "event_stream",
         "responses": {
           "200": {
@@ -2980,6 +3643,38 @@
         "summary": "Stream live events, as server-sent events.",
         "tags": [
           "events"
+        ]
+      }
+    },
+    "/api/needs-you": {
+      "get": {
+        "description": "The same requests the wait model collects: gates on runs outside the queue that wait for a\nperson, queue items (an open gate, a failure, a sign-off, a ticket held as not ready or\nalready fixed) and agent questions. Requests with the same `since` keep that order.\nClaimed requests are included, with `request.claim` set. Each `about` field is `null` when\nthe server doesn't know it. The route reads the database only. The `queue_changed`,\n`workflow_gate_waiting` and `feedback_requested` events on `/api/events` say when to fetch\nit again.",
+        "operationId": "get_needs_you",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NeedsYou"
+                }
+              }
+            },
+            "description": "Every open person request, oldest `since` first, each with what it is about"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "summary": "List what a person is asked to answer, oldest first.",
+        "tags": [
+          "needs-you"
         ]
       }
     },

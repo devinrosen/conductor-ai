@@ -10,6 +10,8 @@ pub enum ConductorEvent {
         run_id: String,
         worktree_id: String,
         feedback_id: String,
+        /// The person request's kind: always `question`.
+        kind: String,
     },
     #[serde(rename = "feedback_submitted")]
     FeedbackSubmitted {
@@ -30,7 +32,13 @@ pub enum ConductorEvent {
         status: String,
     },
     #[serde(rename = "workflow_gate_waiting")]
-    WorkflowGateWaiting { run_id: String, step_id: String },
+    WorkflowGateWaiting {
+        run_id: String,
+        step_id: String,
+        /// The person request's kind, such as `merge_sign_off`; `None` for a gate that waits
+        /// on a resource (`pr_checks`, `quality_gate`), where nobody is asked.
+        kind: Option<String>,
+    },
     #[serde(rename = "agent_step")]
     AgentStep {
         #[serde(rename = "agentRunId")]
@@ -92,6 +100,7 @@ mod tests {
         ConductorEvent::WorkflowGateWaiting {
             run_id: "r1".into(),
             step_id: "s1".into(),
+            kind: Some("gate".into()),
         }
     }
 
@@ -120,8 +129,9 @@ mod tests {
                     run_id: "r".into(),
                     worktree_id: "w".into(),
                     feedback_id: "f".into(),
+                    kind: "question".into(),
                 },
-                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f"}),
+                json!({"run_id": "r", "worktree_id": "w", "feedback_id": "f", "kind": "question"}),
             ),
             (
                 ConductorEvent::FeedbackSubmitted {
@@ -151,8 +161,17 @@ mod tests {
                 ConductorEvent::WorkflowGateWaiting {
                     run_id: "r".into(),
                     step_id: "s".into(),
+                    kind: Some("merge_sign_off".into()),
                 },
-                json!({"run_id": "r", "step_id": "s"}),
+                json!({"run_id": "r", "step_id": "s", "kind": "merge_sign_off"}),
+            ),
+            (
+                ConductorEvent::WorkflowGateWaiting {
+                    run_id: "r".into(),
+                    step_id: "s".into(),
+                    kind: None,
+                },
+                json!({"run_id": "r", "step_id": "s", "kind": null}),
             ),
             (
                 ConductorEvent::AgentStep {
@@ -179,6 +198,7 @@ mod tests {
                     run_id: "".into(),
                     worktree_id: "".into(),
                     feedback_id: "".into(),
+                    kind: "".into(),
                 },
                 "feedback_requested",
             ),
@@ -210,6 +230,7 @@ mod tests {
                 ConductorEvent::WorkflowGateWaiting {
                     run_id: "".into(),
                     step_id: "".into(),
+                    kind: None,
                 },
                 "workflow_gate_waiting",
             ),

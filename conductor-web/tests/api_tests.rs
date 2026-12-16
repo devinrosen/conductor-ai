@@ -6,6 +6,7 @@ use conductor_core::agent::{AgentManager, FeedbackOption, FeedbackRequestParams,
 use conductor_core::config::Config;
 use conductor_core::queue::{self, QueueState};
 use conductor_core::tickets::TicketSyncer;
+use conductor_core::waits::{collect_waits, AgentQuestionSource, GateSource, Wait};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use utoipa::OpenApi;
@@ -817,9 +818,12 @@ async fn contract_workflow_run_list() {
                 "current_step",
                 "current_step_name",
                 "current_iteration",
+                "person_request",
             ],
         ],
     );
+    // Always there, `null` with nothing to answer.
+    assert!(run["person_request"].is_null(), "{run}");
     assert_eq!(run["workflow_name"], "check-wf");
     assert_eq!(run["status"], "running");
     assert_eq!(run["target_label"], "test-repo/feat-test");
@@ -857,7 +861,8 @@ async fn contract_workflow_run_detail_and_steps() {
 
     let (status, run) = get_json(format!("{runs}/{run_id}")).await;
     assert_eq!(status, 200);
-    assert_keys(&run, &[WORKFLOW_RUN_KEYS]);
+    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["person_request"]]);
+    assert!(run["person_request"].is_null(), "{run}");
     assert_eq!(run["id"], run_id);
     assert_eq!(run["workflow_name"], "check-wf");
     assert_eq!(run["worktree_id"], "w1");
@@ -954,7 +959,20 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
 
     let (status, run) = get_json(format!("{runs}/{run_id}")).await;
     assert_eq!(status, 200, "{run}");
-    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["waiting_gates"]]);
+    assert_keys(
+        &run,
+        &[WORKFLOW_RUN_KEYS, &["waiting_gates", "person_request"]],
+    );
+    // The oldest gate is the one a person is asked about; `blocked_on` and `waiting_gates`
+    // stay.
+    let request = &run["person_request"];
+    assert_eq!(request["kind"], "gate", "{run}");
+    assert_eq!(request["subject"], json!({"type": "run", "id": run_id}));
+    assert!(request["asker"].is_null(), "{request}");
+    assert_eq!(request["since"], "2026-01-01T00:00:01Z");
+    assert!(run.get("blocked_on").is_some(), "{run}");
+    // The list entry carries the same request.
+    assert_eq!(&list[0]["person_request"], request, "{list}");
     assert_eq!(
         run["waiting_gates"],
         json!([
@@ -971,7 +989,8 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
         )
         .unwrap();
     let (_, run) = get_json(format!("{runs}/{run_id}")).await;
-    assert_keys(&run, &[WORKFLOW_RUN_KEYS]);
+    assert_keys(&run, &[WORKFLOW_RUN_KEYS, &["person_request"]]);
+    assert!(run["person_request"].is_null(), "{run}");
 }
 
 /// Resuming answers at once and runs the workflow on the server's own database.
@@ -1282,6 +1301,14 @@ async fn contract_queue_lists_unfinished_items() {
     // Only the failed #2 needs a person; #3 runs and #4 waits behind #2.
     let needs: Vec<&Value> = items.iter().map(|i| &i["needs_person"]).collect();
     assert_eq!(needs, [&json!(true), &json!(false), &json!(false)]);
+    // The failed #2's request is there beside `needs_person`; the others have none.
+    assert_eq!(items[0]["person_request"]["kind"], "failed", "{}", items[0]);
+    assert_eq!(
+        items[0]["person_request"]["subject"],
+        json!({"type": "queue_item", "id": items[0]["id"]})
+    );
+    assert!(items[1]["person_request"].is_null(), "{}", items[1]);
+    assert!(items[2]["person_request"].is_null(), "{}", items[2]);
     // No item waits for another to merge or is being fixed (#3877): both keys are there, null.
     for item in items {
         assert!(item["waiting_after"].is_null(), "{item}");
@@ -1293,6 +1320,129 @@ async fn contract_queue_lists_unfinished_items() {
     let entries = queue::snapshot(&conn, &config).unwrap();
     let runner = queue::runner::runner_status(&conn, &config).unwrap();
     assert_eq!(body, queue::status_json(&entries, &runner));
+}
+
+#[tokio::test]
+async fn contract_needs_you_is_empty_with_nothing_to_answer() {
+    let server = TestServer::spawn(|_| {}).await;
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!((status, body), (200, json!({"requests": []})));
+}
+
+/// `GET /api/needs-you` lists the person requests `collect_waits()` gives, oldest first: a gate
+/// on a hand-started run, a failed queue item, a ticket held as not ready and an agent
+/// question. The item waiting behind the failed one waits on a resource and isn't listed.
+#[tokio::test]
+async fn contract_needs_you_lists_what_collect_waits_lists() {
+    let server = TestServer::spawn(|conn| {
+        let (failed, _waiting) = seed_failed_item(conn);
+        conn.execute(
+            "UPDATE queue_items SET updated_at = '2026-01-01T12:00:00Z' WHERE id = ?1",
+            [&failed],
+        )
+        .unwrap();
+
+        // A hand-started run on w1 (no ticket), waiting at a person gate.
+        conn.execute(
+            "INSERT INTO workflow_runs \
+             (id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, \
+              worktree_id, repo_id, inputs) \
+             SELECT 'gate-run', 'check-wf', parent_run_id, 'waiting', 0, 'manual', \
+                    '2026-01-01T00:00:00Z', 'w1', 'r1', '{\"pr_number\": \"77\"}' \
+             FROM workflow_runs LIMIT 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_run_steps \
+             (id, workflow_run_id, step_name, role, position, status, started_at, gate_type) \
+             VALUES ('g1', 'gate-run', 'human_review', 'gate', 1, 'waiting', \
+                     '2026-01-01T00:00:01Z', 'human_review')",
+            [],
+        )
+        .unwrap();
+
+        // Ticket 3, held by its check as not ready.
+        let held = queue_tickets(conn, &["3"]);
+        conn.execute(
+            "UPDATE queue_items SET state = 'parked', parked_from = 'run', \
+             parked_reason = 'not ready', check_state = 'held', \
+             updated_at = '2026-01-02T00:00:00Z' WHERE id = ?1",
+            [&held[0]],
+        )
+        .unwrap();
+
+        // An agent outside a workflow asks a question.
+        let agent = AgentManager::new(conn)
+            .create_run(Some("w1"), "ask", None)
+            .unwrap();
+        let feedback = AgentManager::new(conn)
+            .request_feedback(&agent.id, "Which base?", None)
+            .unwrap();
+        conn.execute(
+            "UPDATE feedback_requests SET created_at = '2026-01-03T00:00:00Z' WHERE id = ?1",
+            [&feedback.id],
+        )
+        .unwrap();
+    })
+    .await;
+    let (status, body) = get_json(format!("{}/api/needs-you", server.base)).await;
+    assert_eq!(status, 200, "{body}");
+    let entries = body["requests"].as_array().unwrap();
+
+    // The same requests, in the same order, as the wait model gives.
+    let conn = server.conn();
+    let config = Config::default();
+    let queue_items = queue::QueueItemSource::new(&config);
+    let waits = collect_waits(&conn, &[&GateSource, &queue_items, &AgentQuestionSource]).unwrap();
+    assert!(
+        waits.iter().any(|(_, w)| matches!(w, Wait::Resource(_))),
+        "{waits:?}"
+    );
+    let people: Vec<Value> = waits
+        .into_iter()
+        .filter_map(|(_, w)| match w {
+            Wait::Person(r) => Some(serde_json::to_value(r).unwrap()),
+            Wait::Resource(_) => None,
+        })
+        .collect();
+    let requests: Vec<Value> = entries.iter().map(|e| e["request"].clone()).collect();
+    assert_eq!(requests, people);
+    let kinds: Vec<&Value> = requests.iter().map(|r| &r["kind"]).collect();
+    assert_eq!(kinds, ["gate", "failed", "not_ready", "question"]);
+
+    for entry in entries {
+        assert_keys(entry, &[&["request", "about"]]);
+        assert_keys(
+            &entry["about"],
+            &[&[
+                "repo",
+                "ticket",
+                "title",
+                "url",
+                "workflow",
+                "run_id",
+                "pr_number",
+            ]],
+        );
+    }
+    let failed_run = queue::resolve_item(&conn, "test-repo#1")
+        .unwrap()
+        .workflow_run_id;
+    let abouts: Vec<&Value> = entries.iter().map(|e| &e["about"]).collect();
+    assert_eq!(
+        abouts,
+        [
+            &json!({"repo": "test-repo", "ticket": null, "title": null, "url": null,
+                    "workflow": "check-wf", "run_id": "gate-run", "pr_number": 77}),
+            &json!({"repo": "test-repo", "ticket": "1", "title": "ticket 1", "url": null,
+                    "workflow": "check-wf", "run_id": failed_run, "pr_number": null}),
+            &json!({"repo": "test-repo", "ticket": "3", "title": "ticket 3", "url": null,
+                    "workflow": "ticket-to-pr", "run_id": null, "pr_number": null}),
+            &json!({"repo": "test-repo", "ticket": null, "title": null, "url": null,
+                    "workflow": null, "run_id": null, "pr_number": null}),
+        ]
+    );
 }
 
 /// Ticket 1 failed at step `check` of its run, with ticket 2 waiting behind it; returns the IDs
@@ -1620,6 +1770,7 @@ const KEPT_ROUTES: &[(&str, &str)] = &[
     ("get", "/api/sessions/{handle}"),
     ("get", "/api/queue"),
     ("post", "/api/queue/{item_id}/retry"),
+    ("get", "/api/needs-you"),
     ("get", "/api/workflows/runs"),
     ("get", "/api/workflows/runs/{id}"),
     ("get", "/api/workflows/runs/{id}/steps"),
