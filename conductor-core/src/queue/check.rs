@@ -1015,9 +1015,9 @@ pub(super) fn blockers_input(
         let closed = ticket_state.as_deref() == Some("closed");
         // A closed GitHub blocker that is still waited on wasn't closed as completed: that would
         // have made it done. Only a failed lookup leaves that unknown.
-        let state = match (closed, w.reason.as_str()) {
-            (true, "not_merged") => "closed, not as completed (for example not planned)",
-            (true, _) => "closed",
+        let state = match (closed, w.is_not_merged()) {
+            (true, true) => "closed, not as completed (for example not planned)",
+            (true, false) => "closed",
             (false, _) => "open",
         };
         let own = super::live_item_for_ticket(conn, &w.ticket_id)?;
@@ -1037,16 +1037,18 @@ pub(super) fn blockers_input(
                 .to_string()
         };
         let origin = match w.origin.as_str() {
-            "declared" => "a dependency declared in conductor",
-            "github_relation" => "a GitHub blocked-by relation",
-            "github_body" => "a link in the ticket's body that the queue reads",
+            super::readiness::ORIGIN_DECLARED => "a dependency declared in conductor",
+            super::readiness::ORIGIN_GITHUB_RELATION => "a GitHub blocked-by relation",
+            super::readiness::ORIGIN_GITHUB_BODY => {
+                "a link in the ticket's body that the queue reads"
+            }
             other => other,
         };
         out.push_str(&format!(
             "- {}#{} \"{}\": {state}; {queued}; {verdict}. From {origin}.",
             w.repo_slug, w.source_id, w.title
         ));
-        if let Some(msg) = w.reason.strip_prefix("lookup_failed: ") {
+        if let Some(msg) = w.lookup_failed_message() {
             out.push_str(&format!(
                 " GitHub couldn't be asked whether it merged ({msg}); the queue still waits for it."
             ));

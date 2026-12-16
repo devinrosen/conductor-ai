@@ -225,6 +225,17 @@ impl MergeLookup for StoredLookup {
     }
 }
 
+/// `WaitingOn::reason` of a blocker whose merge hasn't happened yet.
+pub const REASON_NOT_MERGED: &str = "not_merged";
+/// Prefix of `WaitingOn::reason` when GitHub couldn't be asked; the error message follows.
+pub const REASON_LOOKUP_FAILED_PREFIX: &str = "lookup_failed: ";
+/// `WaitingOn::origin` of a dependency declared in conductor.
+pub const ORIGIN_DECLARED: &str = "declared";
+/// `WaitingOn::origin` of a GitHub blocked-by relation.
+pub const ORIGIN_GITHUB_RELATION: &str = "github_relation";
+/// `WaitingOn::origin` of a link in the ticket's body.
+pub const ORIGIN_GITHUB_BODY: &str = "github_body";
+
 /// A blocker that isn't done yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingOn {
@@ -238,6 +249,18 @@ pub struct WaitingOn {
     pub reason: String,
     /// Where the dependency edge came from: `declared`, `github_relation` or `github_body`.
     pub origin: String,
+}
+
+impl WaitingOn {
+    /// Whether the blocker is simply not merged yet (rather than a failed lookup).
+    pub fn is_not_merged(&self) -> bool {
+        self.reason == REASON_NOT_MERGED
+    }
+
+    /// The error message when GitHub couldn't be asked whether the blocker merged.
+    pub fn lookup_failed_message(&self) -> Option<&str> {
+        self.reason.strip_prefix(REASON_LOOKUP_FAILED_PREFIX)
+    }
 }
 
 /// Whether an item can start, and what it waits on if not.
@@ -413,8 +436,8 @@ pub fn evaluate(
         let reason = if blocker.source_type == "github" {
             match github_done(lookup, &blocker_repo, &blocker.source_id, &own_pr, &base) {
                 Ok(true) => continue,
-                Ok(false) => "not_merged".to_string(),
-                Err(e) => format!("lookup_failed: {e}"),
+                Ok(false) => REASON_NOT_MERGED.to_string(),
+                Err(e) => format!("{REASON_LOOKUP_FAILED_PREFIX}{e}"),
             }
         } else if blocker.state == "closed" {
             // Jira and upserted tickets: the tracker's own state, when conductor knows it.
@@ -423,8 +446,8 @@ pub fn evaluate(
             // Or its own PR merged, which a person may have done outside the queue (#3880).
             match own_pr_merged(lookup, &blocker_repo, &own_pr, &base) {
                 Ok(true) => continue,
-                Ok(false) => "not_merged".to_string(),
-                Err(e) => format!("lookup_failed: {e}"),
+                Ok(false) => REASON_NOT_MERGED.to_string(),
+                Err(e) => format!("{REASON_LOOKUP_FAILED_PREFIX}{e}"),
             }
         };
         waiting_on.push(WaitingOn {
@@ -670,4 +693,32 @@ fn status_entries(
             waiting_for_merge,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod waiting_on_reason_tests {
+    use super::*;
+
+    fn waiting(reason: &str) -> WaitingOn {
+        WaitingOn {
+            ticket_id: "t".into(),
+            repo_slug: "r".into(),
+            source_id: "1".into(),
+            title: "T".into(),
+            base_branch: "main".into(),
+            reason: reason.into(),
+            origin: ORIGIN_DECLARED.into(),
+        }
+    }
+
+    #[test]
+    fn reason_helpers_follow_the_constants() {
+        let merged = waiting(REASON_NOT_MERGED);
+        assert!(merged.is_not_merged());
+        assert_eq!(merged.lookup_failed_message(), None);
+
+        let failed = waiting(&format!("{REASON_LOOKUP_FAILED_PREFIX}boom"));
+        assert!(!failed.is_not_merged());
+        assert_eq!(failed.lookup_failed_message(), Some("boom"));
+    }
 }
