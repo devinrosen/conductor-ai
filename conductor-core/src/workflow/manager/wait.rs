@@ -581,6 +581,17 @@ pub(crate) fn person_gates_outside(
     query_person_gates(conn, &sql, rusqlite::params![])
 }
 
+/// Every gate that waits for a person ([`waits_for_person_sql`]), in any run, queue runs
+/// included, as `(step, workflow_name, target_label)`. Oldest first. What `gate.waiting`
+/// announces (#3928): a `pr_checks`, `pr_approval` or quality gate waits on a resource, and an
+/// answered gate on nobody, so neither is listed.
+pub fn list_person_waiting_gates(
+    conn: &Connection,
+) -> Result<Vec<(crate::workflow::WorkflowRunStep, String, Option<String>)>> {
+    let sql = person_gates_query("", "1 = 1");
+    crate::db::query_collect(conn, &sql, rusqlite::params![], waiting_gate_step_row_mapper)
+}
+
 /// The one query for gates that wait for a person ([`waits_for_person_sql`]): `cte` is the
 /// `WITH` clause and `scope_where` the condition that picks the runs. Oldest first. Columns
 /// are those `waiting_gate_step_row_mapper` reads.
@@ -2050,6 +2061,37 @@ mod tests {
             .map(|g| g.step_id)
             .collect();
         assert_eq!(ids, ["person"]);
+    }
+
+    /// `list_person_waiting_gates` lists only gates that wait for a person, with their
+    /// run's target label, in any run, a queue item's run included (#3928).
+    #[test]
+    fn list_person_waiting_gates_lists_person_gates_in_every_run() {
+        let conn = setup();
+        live_run(&conn, "r");
+        conn.execute(
+            "UPDATE workflow_runs SET target_label = 'repo/wt' WHERE id = 'r'",
+            [],
+        )
+        .unwrap();
+        insert_gate_step(&conn, "ci", "r", "ci", 1, "waiting", None, false);
+        set_gate_type(&conn, "ci", "pr_checks");
+        insert_gate_step(&conn, "pr", "r", "pr", 2, "waiting", None, false);
+        set_gate_type(&conn, "pr", "pr_approval");
+        insert_gate_step(&conn, "answered", "r", "old", 3, "waiting", None, true);
+        set_gate_type(&conn, "answered", "human_approval");
+        insert_gate_step(&conn, "person", "r", "plan", 4, "waiting", None, false);
+
+        live_run(&conn, "q");
+        insert_gate_step(&conn, "queued", "q", "plan", 1, "waiting", None, false);
+        crate::waits::test_support::queue_item(&conn, "item", "running", Some("q"), None);
+
+        let gates = super::list_person_waiting_gates(&conn).unwrap();
+        let mut ids: Vec<&str> = gates.iter().map(|(s, _, _)| s.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["person", "queued"]);
+        let (_, _, label) = gates.iter().find(|(s, _, _)| s.id == "person").unwrap();
+        assert_eq!(label.as_deref(), Some("repo/wt"));
     }
 
     /// With no gate waiting for a person, `open_gates` falls back to the run's newest gate

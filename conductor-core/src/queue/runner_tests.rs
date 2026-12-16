@@ -179,8 +179,8 @@ struct FakeHost {
     steal_claim: Cell<bool>,
     /// A person approves this run's gate during the next `create_worktree`.
     answer_during_worktree: RefCell<Option<String>>,
-    /// `already_fixed` of each `notify_parked` call (#3891).
-    already_fixed_notices: RefCell<Vec<bool>>,
+    /// The person request kind of each `notify_parked` call (#3891, #3928).
+    park_kinds: RefCell<Vec<crate::waits::PersonRequestKind>>,
     /// Ids of the items whose worktree got the new base before a retry after another (#3877).
     base_syncs: RefCell<Vec<String>>,
     /// `sync_worktree_base` fails with this message.
@@ -226,7 +226,7 @@ impl FakeHost {
             worktree_secs: Cell::new(0),
             steal_claim: Cell::new(false),
             answer_during_worktree: RefCell::default(),
-            already_fixed_notices: RefCell::default(),
+            park_kinds: RefCell::default(),
             base_syncs: RefCell::default(),
             base_sync_fails: RefCell::default(),
             fingerprints: RefCell::default(),
@@ -438,7 +438,10 @@ impl QueueHost for FakeHost {
         self.parked.borrow_mut().push((
             item.label(),
             notice.reason.to_string(),
-            notice.sign_off_needed,
+            matches!(
+                notice.kind,
+                crate::waits::PersonRequestKind::MergeSignOff { .. }
+            ),
             item.pr_number,
         ));
         self.park_details.borrow_mut().push((
@@ -446,9 +449,7 @@ impl QueueHost for FakeHost {
             notice.failed_step.map(str::to_string),
             notice.dependents.to_vec(),
         ));
-        self.already_fixed_notices
-            .borrow_mut()
-            .push(notice.already_fixed);
+        self.park_kinds.borrow_mut().push(notice.kind.clone());
     }
 
     fn notify_queue_empty(&self, _: &Connection, _: &Config, summary: &QueueEmptySummary) {
@@ -1828,6 +1829,10 @@ fn a_refused_merge_parks_the_item_with_the_refusal_and_notifies() {
     assert_eq!(parked[0].0, "alpha#1");
     assert!(!parked[0].2);
     assert_eq!(parked[0].3, Some(42));
+    assert_eq!(
+        *f.host.park_kinds.borrow(),
+        vec![crate::waits::PersonRequestKind::Failed]
+    );
 }
 
 #[test]
@@ -1979,6 +1984,10 @@ fn a_comment_review_parks_for_sign_off_and_approve_merges_it() {
         let parked = f.host.parked.borrow();
         assert_eq!(parked.len(), 1);
         assert!(parked[0].2, "the notification flags the sign-off");
+        assert!(matches!(
+            f.host.park_kinds.borrow()[0],
+            crate::waits::PersonRequestKind::MergeSignOff { .. }
+        ));
     }
     // Parked items are left alone.
     f.tick();
@@ -4250,7 +4259,10 @@ fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm_not_as_failed() {
         (parked[0].0.as_str(), parked[0].1.as_str()),
         ("alpha#1", reason.as_str())
     );
-    assert_eq!(*f.host.already_fixed_notices.borrow(), vec![true]);
+    assert_eq!(
+        *f.host.park_kinds.borrow(),
+        vec![crate::waits::PersonRequestKind::AlreadyFixed]
+    );
     assert_eq!(
         f.host.park_details.borrow()[0].2,
         vec!["alpha#2".to_string()]
@@ -4331,7 +4343,10 @@ fn a_completed_run_whose_plan_was_not_already_fixed_still_parks_as_failed() {
         .parked_reason
         .unwrap()
         .starts_with("the run completed without an approved review"));
-    assert_eq!(*f.host.already_fixed_notices.borrow(), vec![false]);
+    assert_eq!(
+        *f.host.park_kinds.borrow(),
+        vec![crate::waits::PersonRequestKind::Failed]
+    );
 }
 
 #[test]
@@ -4484,6 +4499,76 @@ fn the_queue_empty_summary_counts_closed_and_lists_already_fixed_items() {
     assert_eq!(empties[0].already_fixed, vec!["alpha#1", "alpha#2"]);
     assert_eq!(empties[0].closed, 0);
     assert!(empties[0].failed.is_empty());
+}
+
+/// `queue.empty`'s buckets come from each parked item's person request and say what they
+/// said when they came from its park kind (#3928): failed, sign-off, already fixed, being
+/// fixed and dependency-parked items, and a not-ready one in no bucket.
+#[test]
+fn the_queue_empty_buckets_come_from_each_items_person_request() {
+    use super::runner::ParkedBuckets;
+    let f = Fixture::new(6);
+    let id = |n: usize| f.item(n).id;
+    park_item(&f.conn, &id(1), "failed", ParkedFrom::Run, None, None, None).unwrap();
+    park_item(
+        &f.conn,
+        &id(2),
+        "needs sign-off",
+        ParkedFrom::Merge,
+        None,
+        Some(SignOff::Needed),
+        None,
+    )
+    .unwrap();
+    let found = AlreadyFixed {
+        run_id: "run3".into(),
+        base: "main".into(),
+        fixed_by: Some(FIXED_BY.into()),
+        comment_url: None,
+    };
+    park_item(
+        &f.conn,
+        &id(3),
+        "already fixed",
+        ParkedFrom::Run,
+        None,
+        None,
+        Some(&found),
+    )
+    .unwrap();
+    park_item(
+        &f.conn,
+        &id(4),
+        "waiting on alpha#1",
+        ParkedFrom::Dependency,
+        Some(&id(1)),
+        None,
+        None,
+    )
+    .unwrap();
+    park_item(&f.conn, &id(5), "not ready", ParkedFrom::Run, None, None, None).unwrap();
+    f.conn
+        .execute(
+            "UPDATE queue_items SET check_state = 'held' WHERE id = ?1",
+            [id(5)],
+        )
+        .unwrap();
+    park_item(&f.conn, &id(6), "failed too", ParkedFrom::Run, None, None, None).unwrap();
+    let now = Utc::now();
+    f.mark("alpha#6", "on it", now).unwrap();
+
+    let items: Vec<QueueItem> = (1..=6).map(|n| f.item(n)).collect();
+    let parked: Vec<&QueueItem> = items.iter().collect();
+    assert_eq!(park_kind_at(&items[4], now), Some(ParkKind::NotReady));
+    assert_eq!(
+        ParkedBuckets::of(&parked, now),
+        ParkedBuckets {
+            failed: vec!["alpha#1".into()],
+            needs_sign_off: vec!["alpha#2".into()],
+            waiting: vec!["alpha#4".into(), "alpha#6".into()],
+            already_fixed: vec!["alpha#3".into()],
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------------------

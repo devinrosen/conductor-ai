@@ -108,6 +108,25 @@ pub fn classify_waiting_gate(
     Ok(classify_with_preceding(step, workflow_name, &preceding))
 }
 
+/// The person request kind of the waiting gate `step` in a run of `workflow_name`, or `None`
+/// for one that waits on a resource. A classification that fails is logged and gives
+/// [`PersonRequestKind::Gate`], so one broken gate can't silence the rest. Notify, the web's
+/// gate events and [`super::GateSource`] all classify a gate through it.
+pub fn person_kind_of_gate(
+    conn: &Connection,
+    step: &WorkflowRunStep,
+    workflow_name: &str,
+) -> Option<PersonRequestKind> {
+    match classify_waiting_gate(conn, step, workflow_name) {
+        Ok(GateWait::Person(kind)) => Some(kind),
+        Ok(GateWait::Resource(_)) => None,
+        Err(e) => {
+            tracing::warn!("classifying gate {} failed: {e}", step.id);
+            Some(PersonRequestKind::Gate)
+        }
+    }
+}
+
 /// Map a waiting gate `step` given the output of the step before it, which the caller has
 /// already read with `preceding_step_output`.
 pub(crate) fn classify_with_preceding(

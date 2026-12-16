@@ -357,6 +357,13 @@ pub(crate) fn gate_pending_too_long_event(
     }
 }
 
+/// `gate.pending_too_long`'s `pending_ms`: how long a gate that began waiting at `since` has
+/// waited at `now`, through [`crate::waits::waited_for`]. Zero when `since` can't be read.
+pub fn gate_pending_ms(since: &str, now: chrono::DateTime<chrono::Utc>) -> u64 {
+    crate::waits::waited_for(since, now)
+        .map_or(0, |d| u64::try_from(d.num_milliseconds()).unwrap_or(0))
+}
+
 /// Fire a notification when a gate step has been waiting longer than the configured threshold.
 ///
 /// The pre-dispatch check uses the conductor-level `gate_pending_ms` field so that the

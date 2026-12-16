@@ -14,9 +14,9 @@ use crate::error::Result;
 use crate::queue::QueueState;
 use crate::workflow::{person_gates_outside, WorkflowRunStep, ANCESTORS_CTE};
 
-use super::gate_kind::{classify_waiting_gate, GateWait};
+use super::gate_kind::person_kind_of_gate;
 use super::source::WaitSource;
-use super::types::{ActionKind, PersonRequest, PersonRequestKind, RequestAction, Subject, Wait};
+use super::types::{ActionKind, PersonRequest, RequestAction, Subject, Wait};
 
 /// Every gate on a run outside the queue that waits for a person, as a person request whose
 /// subject is the root run of the gate's tree.
@@ -85,21 +85,16 @@ pub(super) fn root_run_id(conn: &Connection, run_id: &str) -> Result<String> {
 /// The person request for the gate `step`, in a run of `workflow_name`, asked of `subject`.
 /// The gate's own run is the `asker` when it isn't the subject. `None` for a gate that waits
 /// on a resource. A classification that fails is logged and gives
-/// [`PersonRequestKind::Gate`], so one broken gate can't fail the source.
+/// [`super::PersonRequestKind::Gate`], so one broken gate can't fail the source.
 pub(super) fn gate_request(
     conn: &Connection,
     step: &WorkflowRunStep,
     workflow_name: &str,
     subject: Subject,
 ) -> Result<Option<PersonRequest>> {
-    let kind = match classify_waiting_gate(conn, step, workflow_name) {
-        Ok(GateWait::Person(kind)) => kind,
-        // A person gate is never a resource wait; skip one rather than report it wrongly.
-        Ok(GateWait::Resource(_)) => return Ok(None),
-        Err(e) => {
-            tracing::warn!("classifying gate {} failed: {e}", step.id);
-            PersonRequestKind::Gate
-        }
+    // A person gate is never a resource wait; skip one rather than report it wrongly.
+    let Some(kind) = person_kind_of_gate(conn, step, workflow_name) else {
+        return Ok(None);
     };
     let asker = match &subject {
         Subject::Run { id } if *id == step.workflow_run_id => None,
@@ -231,6 +226,7 @@ mod tests {
     use super::test_support::{gate, plan_step, queue_item, run};
     use super::*;
     use crate::test_helpers::create_test_conn;
+    use crate::waits::PersonRequestKind;
 
     fn requests(conn: &Connection) -> Vec<PersonRequest> {
         GateSource

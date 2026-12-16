@@ -280,6 +280,13 @@ pub fn parse_since(s: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.and_utc())
 }
 
+/// How long a request that began at `since` has waited at `now`. `None` when `since` can't
+/// be read; a `since` after `now` gives zero. Reads both stored forms ([`parse_since`]).
+pub fn waited_for(since: &str, now: DateTime<Utc>) -> Option<chrono::Duration> {
+    let since = parse_since(since)?;
+    Some((now - since).max(chrono::Duration::zero()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +554,40 @@ mod tests {
         assert_eq!(a, c);
         assert!(parse_since("").is_none());
         assert!(parse_since("yesterday").is_none());
+    }
+
+    #[test]
+    fn waited_for_reads_both_formats() {
+        let now = parse_since("2026-12-15T12:00:00Z").unwrap();
+        assert_eq!(
+            waited_for("2026-12-15T10:00:00Z", now),
+            Some(chrono::Duration::hours(2))
+        );
+        assert_eq!(
+            waited_for("2026-12-15 11:30:00", now),
+            Some(chrono::Duration::minutes(30))
+        );
+        assert_eq!(waited_for("2026-12-15T12:00:00Z", now), Some(chrono::Duration::zero()));
+    }
+
+    #[test]
+    fn waited_for_is_none_for_an_unreadable_time() {
+        let now = parse_since("2026-12-15T12:00:00Z").unwrap();
+        assert_eq!(waited_for("", now), None);
+        assert_eq!(waited_for("yesterday", now), None);
+    }
+
+    #[test]
+    fn waited_for_is_zero_for_a_future_time() {
+        let now = parse_since("2026-12-15T12:00:00Z").unwrap();
+        assert_eq!(
+            waited_for("2026-12-15T13:00:00Z", now),
+            Some(chrono::Duration::zero())
+        );
+        assert_eq!(
+            waited_for("2026-12-16 00:00:00", now),
+            Some(chrono::Duration::zero())
+        );
     }
 
     #[test]

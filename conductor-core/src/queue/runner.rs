@@ -81,7 +81,8 @@ use serde::Serialize;
 
 use super::already_fixed::AlreadyFixed;
 use super::lane::{claim_merge, Lane, Lanes};
-use super::parking::{park_kind, reconcile_parked, ParkKind};
+use super::parking::reconcile_parked;
+use super::person::{park_notice_kind, person_request};
 use super::slots::{claim_slot, grant_slots, held_answer, mark_gated};
 use super::{
     clear_run, item_left_to_run, list_items, park_item, readiness, set_merge_run, set_pr_number,
@@ -93,6 +94,7 @@ use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::usage::admission::AdmissionDecision;
 use crate::usage::parse_time;
+use crate::waits::PersonRequestKind;
 use crate::workflow::manager::lease::ExpiredLeases;
 use crate::workflow::manager::takeover::{
     claim_dead_run, failed_by_dead_engine, looks_dead, Takeover,
@@ -146,19 +148,19 @@ pub struct LaunchRequest<'a> {
 }
 
 /// What a `queue.item_parked` notification says about one park.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ParkNotice<'a> {
     pub reason: &'a str,
-    /// The item waits for `queue approve`.
-    pub sign_off_needed: bool,
+    /// What the parked item asks of a person, from its person request (#3928): `Failed`,
+    /// `MergeSignOff` (it waits for `queue approve`) or `AlreadyFixed` (its run found the
+    /// ticket already fixed, #3891: a person confirms, nothing failed).
+    pub kind: PersonRequestKind,
     /// The run that failed: the ticket run or the `verify-and-merge` run.
     pub run_id: Option<&'a str>,
     /// The step the run failed at, when known.
     pub failed_step: Option<&'a str>,
     /// `<repo>#<n>` of the items parked with this one because they depend on it.
     pub dependents: &'a [String],
-    /// The run found the ticket already fixed (#3891): a person confirms, nothing failed.
-    pub already_fixed: bool,
 }
 
 /// Where the queue ended up when nothing was left to run.
@@ -977,6 +979,41 @@ pub(super) fn beat(
 
 /// Fire `queue.empty` when the queue went from something to run to nothing. Busy means an
 /// item is `pending`, `ready`, `running`, `gated`, `approved` or `merging`, or is being fixed.
+/// `queue.empty`'s parked items by what they mean to a person: `<repo>#<n>` of each.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ParkedBuckets {
+    pub(super) failed: Vec<String>,
+    pub(super) needs_sign_off: Vec<String>,
+    pub(super) waiting: Vec<String>,
+    pub(super) already_fixed: Vec<String>,
+}
+
+impl ParkedBuckets {
+    /// Each parked item goes by its person request at `now` (#3928): a failure, a sign-off or
+    /// an already-fixed item is listed because it needs a person; a failure being fixed (a
+    /// claimed request) and a dependency park (no request) only wait. A ticket held as not
+    /// ready has its own `queue.items_not_ready` and no bucket.
+    pub(super) fn of(parked: &[&QueueItem], now: DateTime<Utc>) -> Self {
+        let mut b = Self::default();
+        for item in parked {
+            let bucket = match person_request(item, None, None, None, now) {
+                None => Some(&mut b.waiting),
+                Some(req) => match req.kind {
+                    PersonRequestKind::Failed if req.claim.is_some() => Some(&mut b.waiting),
+                    PersonRequestKind::Failed => Some(&mut b.failed),
+                    PersonRequestKind::MergeSignOff { .. } => Some(&mut b.needs_sign_off),
+                    PersonRequestKind::AlreadyFixed => Some(&mut b.already_fixed),
+                    _ => None,
+                },
+            };
+            if let Some(bucket) = bucket {
+                bucket.push(item.label());
+            }
+        }
+        b
+    }
+}
+
 fn check_queue_empty(
     conn: &Connection,
     config: &Config,
@@ -996,15 +1033,7 @@ fn check_queue_empty(
         .iter()
         .filter(|i| matches!(i.state, QueueState::Parked | QueueState::Failed))
         .collect();
-    // A failure, a sign-off or an already-fixed item is listed because it needs a person; a
-    // dependency park only waits.
-    let of_kind = |kind: ParkKind| -> Vec<String> {
-        parked
-            .iter()
-            .filter(|i| park_kind(i) == Some(kind))
-            .map(|i| i.label())
-            .collect()
-    };
+    let buckets = ParkedBuckets::of(&parked, now);
     let newest = items
         .iter()
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)))
@@ -1015,10 +1044,10 @@ fn check_queue_empty(
         parked: parked.len(),
         cancelled: count(QueueState::Cancelled),
         parked_tickets: parked.iter().map(|i| i.label()).collect(),
-        failed: of_kind(ParkKind::Failed),
-        needs_sign_off: of_kind(ParkKind::SignOff),
-        waiting: of_kind(ParkKind::Waiting),
-        already_fixed: of_kind(ParkKind::AlreadyFixed),
+        failed: buckets.failed,
+        needs_sign_off: buckets.needs_sign_off,
+        waiting: buckets.waiting,
+        already_fixed: buckets.already_fixed,
         dedup_key: format!("{}:{}", newest.id, newest.updated_at),
     };
     host.notify_queue_empty(conn, config, &summary);
@@ -1372,11 +1401,10 @@ pub(super) fn park(
         &parked,
         &ParkNotice {
             reason: spec.reason,
-            sign_off_needed: spec.sign_off_needed,
+            kind: park_notice_kind(&parked, host.now()),
             run_id: spec.run_id,
             failed_step: spec.failed_step,
             dependents: &dependents,
-            already_fixed: spec.already_fixed.is_some(),
         },
     );
     Ok(())

@@ -1,5 +1,10 @@
 //! `feedback.requested` and `gate.waiting`: an agent or a workflow gate waits for a person.
 //!
+//! Only gates that wait for a person are announced: the pollers list them with
+//! [`list_person_waiting_gates`](crate::workflow::list_person_waiting_gates), so a `pr_checks`,
+//! `pr_approval` or quality gate, which waits on a resource, sends no `gate.waiting` (#3928).
+//! Each alert names the gate's person request kind.
+//!
 //! The TUI and web pollers each list the pending items and call [`PendingNotifier::poll`],
 //! which claims every new item in `notification_log` and fires hooks for the ones it won.
 //! With both running, each item is therefore announced once.
@@ -17,6 +22,7 @@ use crate::agent::FeedbackRequest;
 use crate::config::NotificationConfig;
 use crate::db::immediate;
 use crate::error::Result;
+use crate::waits::{person_kind_of_gate, PersonRequestKind};
 use crate::workflow::{GateType, WorkflowRunStep};
 
 use super::gates::{
@@ -37,7 +43,7 @@ pub const GATE_WAITING_EVENT_TYPE: &str = "gate_waiting";
 pub const FEEDBACK_REQUESTED_EVENT_TYPE: &str = "feedback_requested";
 
 /// `(step, workflow_name, target_label)`, as
-/// [`list_all_waiting_gate_steps`](crate::workflow::list_all_waiting_gate_steps) returns it.
+/// [`list_person_waiting_gates`](crate::workflow::list_person_waiting_gates) returns it.
 pub type WaitingGate = (WorkflowRunStep, String, Option<String>);
 
 /// What one [`PendingNotifier::poll`] handed to hook dispatch.
@@ -216,6 +222,9 @@ fn fire_gates(conn: &Connection, hooks: NotifyHooks<'_>, run_id: &str, won: &[&W
     };
     let target_label = target_label.as_deref();
     let types: Vec<Option<GateType>> = won.iter().map(|(s, _, _)| gate_type(s)).collect();
+    // The oldest won gate's kind. The list holds only gates that wait for a person, so a
+    // resource gate can't come here; should one, it is announced as a plain gate.
+    let kind = person_kind_of_gate(conn, step, workflow_name).unwrap_or(PersonRequestKind::Gate);
     let event = if won.len() == 1 {
         let (repo_slug, branch) = parse_target_label(target_label);
         gate_event(&GateNotificationParams {
@@ -229,6 +238,7 @@ fn fire_gates(conn: &Connection, hooks: NotifyHooks<'_>, run_id: &str, won: &[&W
             repo_slug,
             branch,
             ticket_url: None,
+            kind: &kind,
         })
     } else {
         grouped_gate_event(&GroupedGateNotificationParams {
@@ -238,6 +248,7 @@ fn fire_gates(conn: &Connection, hooks: NotifyHooks<'_>, run_id: &str, won: &[&W
             gate_types: types.iter().map(Option::as_ref).collect(),
             step_ids: won.iter().map(|(s, _, _)| s.id.as_str()).collect(),
             count: won.len(),
+            kind: &kind,
         })
     };
     hooks.runner_for(conn, &event).fire(&event);
@@ -253,7 +264,7 @@ mod tests {
         open_test_db_file,
     };
     use crate::workflow::{
-        insert_step, list_all_waiting_gate_steps, set_step_gate_info, update_step_status,
+        insert_step, list_person_waiting_gates, set_step_gate_info, update_step_status,
         WorkflowStepStatus,
     };
 
@@ -301,7 +312,7 @@ mod tests {
 
         /// The waiting gates with these ids, in this order: what a poller saw at one moment.
         fn view(&self, ids: &[&String]) -> Vec<WaitingGate> {
-            let all = list_all_waiting_gate_steps(&self.tui).unwrap();
+            let all = list_person_waiting_gates(&self.tui).unwrap();
             ids.iter()
                 .map(|id| all.iter().find(|(s, _, _)| s.id == **id).unwrap().clone())
                 .collect()
@@ -354,17 +365,98 @@ mod tests {
             .feedback
     }
 
-    /// Notify keeps its own gate query until #3928: every `waiting` gate type is listed,
-    /// `pr_checks` included, although no person has to answer it (#3925).
+    /// A `pr_checks` or `pr_approval` gate waits on a resource, not a person: it isn't
+    /// listed, so it sends no `gate.waiting` and takes no claim (#3928).
     #[test]
-    fn notify_still_lists_a_waiting_pr_checks_gate() {
+    fn a_pr_checks_or_pr_approval_gate_sends_no_gate_waiting() {
         let f = Fixture::new();
-        let ci = f.add_gate("run1", "ci", GateType::PrChecks);
-        let person = f.gate("run1", "plan");
-        let all = list_all_waiting_gate_steps(&f.tui).unwrap();
-        let ids: Vec<&str> = all.iter().map(|(s, _, _)| s.id.as_str()).collect();
-        assert!(ids.contains(&ci.as_str()), "{ids:?}");
-        assert!(ids.contains(&person.as_str()), "{ids:?}");
+        f.add_gate("run1", "ci", GateType::PrChecks);
+        f.add_gate("run1", "pr", GateType::PrApproval);
+        let person = f.gate("run2", "approve");
+        let gates = list_person_waiting_gates(&f.tui).unwrap();
+        let fired = poll_gates(&mut PendingNotifier::new(), &f.tui, &gates);
+        assert_eq!(fired, vec![vec![person]]);
+        assert_eq!(f.claims(), 1);
+    }
+
+    /// Reads the lines a `gate.waiting` hook wrote to `out`, waiting for `expected` of them.
+    fn hook_lines(out: &std::path::Path, expected: usize) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut lines: Vec<String> = Vec::new();
+        while lines.len() < expected && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            lines = std::fs::read_to_string(out)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+        }
+        lines
+    }
+
+    /// A ticket-to-pr plan gate's alert says it asks for plan decisions (#3928).
+    #[test]
+    fn a_person_gate_alert_names_its_kind() {
+        let fx = Fixture::new();
+        insert_test_wf_run(&fx.tui, "t2p", "ticket-to-pr", "running", None);
+        let gate = fx.add_gate("t2p", "plan", GateType::HumanReview);
+        let out = fx.dir.path().join("kind");
+        let hook = HookConfig::shell(
+            "gate.waiting",
+            format!(
+                "echo \"$RUNKON_NOTIFY_FIELD_KIND|$RUNKON_NOTIFY_FIELD_ASKS\" >> '{}'",
+                out.display()
+            ),
+        );
+        let hooks = NotifyHooks::user_only(std::slice::from_ref(&hook));
+        let gates = fx.view(&[&gate]);
+        PendingNotifier::new().poll(
+            &fx.tui,
+            &NotificationConfig::default(),
+            hooks,
+            Utc::now(),
+            &[],
+            &gates,
+        );
+        let kind = PersonRequestKind::PlanDecisions;
+        assert_eq!(
+            hook_lines(&out, 1),
+            [format!("{}|{}", kind.as_str(), kind.asks())]
+        );
+    }
+
+    #[test]
+    fn a_gate_waiting_title_names_the_kind() {
+        let kind = PersonRequestKind::ReviewStopped;
+        let event = gate_event(&GateNotificationParams {
+            workflow_run_id: "run1",
+            step_id: "s1",
+            step_name: "approve",
+            workflow_name: "iterate-pr",
+            target_label: None,
+            gate_type: Some(&GateType::HumanApproval),
+            gate_prompt: None,
+            repo_slug: "",
+            branch: "",
+            ticket_url: None,
+            kind: &kind,
+        });
+        assert_eq!(event.title, "Conductor \u{2014} Gate Waiting: Review stopped");
+        assert_eq!(event.fields["kind"], "review_stopped");
+        assert_eq!(event.fields["asks"], kind.asks());
+
+        let grouped = grouped_gate_event(&GroupedGateNotificationParams {
+            run_id: "run1",
+            workflow_name: "iterate-pr",
+            target_label: None,
+            gate_types: vec![],
+            step_ids: vec!["s1", "s2"],
+            count: 2,
+            kind: &kind,
+        });
+        assert_eq!(grouped.title, "Conductor \u{2014} Gate Waiting: Review stopped");
+        assert_eq!(grouped.fields["kind"], "review_stopped");
+        assert_eq!(grouped.fields["asks"], kind.asks());
     }
 
     #[test]
@@ -572,15 +664,16 @@ mod tests {
     #[test]
     fn a_gate_type_turned_off_is_neither_claimed_nor_announced() {
         let fx = Fixture::new();
-        let ci = fx.add_gate("run1", "ci", GateType::PrChecks);
         let human = fx.gate("run1", "approve");
         let cfg = NotificationConfig {
             enabled: true,
-            // `on_gate_ci` is off by default.
-            workflows: Some(WorkflowNotificationConfig::default()),
+            workflows: Some(WorkflowNotificationConfig {
+                on_gate_human: false,
+                ..Default::default()
+            }),
             ..Default::default()
         };
-        let gates = fx.view(&[&ci, &human]);
+        let gates = fx.view(&[&human]);
         let fired = PendingNotifier::new().poll(
             &fx.tui,
             &cfg,
@@ -589,8 +682,8 @@ mod tests {
             &[],
             &gates,
         );
-        assert_eq!(fired.gates, vec![vec![human]]);
-        assert_eq!(fx.claims(), 1);
+        assert!(fired.gates.is_empty());
+        assert_eq!(fx.claims(), 0);
     }
 
     /// verify-and-merge's gate before the merge (#3778), with the human gates on (the default).

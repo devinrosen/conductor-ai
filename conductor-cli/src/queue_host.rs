@@ -230,12 +230,11 @@ impl QueueHost for CliQueueHost {
                 pr_number: item.pr_number,
                 pr_url: pr_url.as_deref(),
                 reason: notice.reason,
-                sign_off_needed: notice.sign_off_needed,
+                kind: &notice.kind,
                 merge_run_id: item.merge_run_id.as_deref(),
                 run_id: notice.run_id,
                 failed_step: notice.failed_step,
                 dependents: notice.dependents,
-                already_fixed: notice.already_fixed,
             },
         );
     }

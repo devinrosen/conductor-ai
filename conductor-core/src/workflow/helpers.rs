@@ -39,14 +39,15 @@ pub(crate) fn gate_step_sql(alias: &str) -> String {
 //
 // - **Waits for a person** ([`waits_for_person_sql`], [`waits_for_person`]): a person gate
 //   that is `waiting`, has no answer and is in a run that hasn't ended. Used by
-//   `waiting_gates_in_tree` (and so `workflow wait`, `open_gates`, the queue's gated state)
-//   and the wait model's `GateSource`.
+//   `waiting_gates_in_tree` (and so `workflow wait`, `open_gates`, the queue's gated state),
+//   the wait model's `GateSource` and notify's `gate.waiting` (`list_person_waiting_gates`).
 // - **Can still take an answer** ([`takes_answer_sql`], [`takes_answer`]): a gate of any type
 //   that is `running` or `waiting` and has no answer. Gate approve/reject, `answer_target`,
 //   `find_waiting_gate(s)` use it, so a person can still approve a `pr_checks` gate by hand
 //   to override CI. The merge lane and takeover combine it with [`person_gate_sql`].
 //
-// Notify's `list_all_waiting_gate_steps` keeps its own query until #3928.
+// `list_all_waiting_gate_steps` lists every `waiting` gate for `gate.pending_too_long` and
+// the web's `WorkflowGateWaiting` event.
 
 /// The gate types a person decides. The other types are decided by a resolver inside the
 /// engine.

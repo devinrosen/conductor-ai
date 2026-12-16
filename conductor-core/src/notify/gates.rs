@@ -1,6 +1,7 @@
 use runkon_notify::{Event, Severity};
 
 use crate::config::NotificationConfig;
+use crate::waits::PersonRequestKind;
 
 use crate::workflow::step_log::truncate_utf8;
 use crate::workflow::GateType;
@@ -69,6 +70,8 @@ pub struct GateNotificationParams<'a> {
     pub repo_slug: &'a str,
     pub branch: &'a str,
     pub ticket_url: Option<String>,
+    /// What the person is asked: the gate's person request kind.
+    pub kind: &'a PersonRequestKind,
 }
 
 /// Returns `true` if a gate notification should fire given the config and gate type.
@@ -99,6 +102,11 @@ pub fn should_notify_gate(config: &NotificationConfig, gate_type: Option<&GateTy
 /// Longest `gate_prompt` field, in bytes: shell hooks get it as an environment variable.
 pub(crate) const MAX_GATE_PROMPT_BYTES: usize = 8 * 1024;
 
+/// The `gate.waiting` title, naming what the person is asked.
+fn gate_waiting_title(kind: &PersonRequestKind) -> String {
+    format!("Conductor \u{2014} Gate Waiting: {}", kind.label())
+}
+
 /// Build the `gate.waiting` event for one gate. `run_id` holds the workflow step id, as it
 /// always has; an answer needs `workflow_run_id` and `step_id`.
 /// `gate_prompt` is left out when the gate has no prompt.
@@ -114,7 +122,7 @@ pub(crate) fn gate_event(params: &GateNotificationParams<'_>) -> Event {
 
     Event {
         kind: GATE_WAITING.into(),
-        title: "Conductor \u{2014} Gate Waiting".into(),
+        title: gate_waiting_title(params.kind),
         body: label,
         severity: Severity::Info,
         fields: [
@@ -128,6 +136,8 @@ pub(crate) fn gate_event(params: &GateNotificationParams<'_>) -> Event {
                 "ticket_url".into(),
                 params.ticket_url.as_deref().unwrap_or("").into(),
             ),
+            ("kind".into(), params.kind.as_str().into()),
+            ("asks".into(), params.kind.asks()),
             ("timestamp".into(), now),
         ]
         .into_iter()
@@ -197,6 +207,8 @@ pub struct GroupedGateNotificationParams<'a> {
     pub step_ids: Vec<&'a str>,
     /// Gates this alert announces, which can be fewer than the run has waiting.
     pub count: usize,
+    /// What the person is asked: the oldest announced gate's person request kind.
+    pub kind: &'a PersonRequestKind,
 }
 
 /// Build the `gate.waiting` event for several gates in one run. `run_id` holds the
@@ -207,7 +219,7 @@ pub(crate) fn grouped_gate_event(params: &GroupedGateNotificationParams<'_>) -> 
 
     Event {
         kind: GATE_WAITING.into(),
-        title: "Conductor \u{2014} Gate Waiting".into(),
+        title: gate_waiting_title(params.kind),
         body: label,
         severity: Severity::Info,
         fields: [
@@ -219,6 +231,8 @@ pub(crate) fn grouped_gate_event(params: &GroupedGateNotificationParams<'_>) -> 
                 format!("{} gates pending", params.count),
             ),
             ("count".into(), params.count.to_string()),
+            ("kind".into(), params.kind.as_str().into()),
+            ("asks".into(), params.kind.asks()),
             ("timestamp".into(), now),
         ]
         .into_iter()
