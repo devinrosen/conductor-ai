@@ -5961,3 +5961,60 @@ fn with_the_check_off_the_queue_behaves_as_before() {
     assert_eq!(f.host.fingerprint_calls.get(), 0);
     assert_eq!(f.item(1).state, QueueState::Running);
 }
+
+// ---------------------------------------------------------------------------------------
+// The recommended command for a queue item's request (#3930)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_sign_off_recommends_approving_the_item() {
+    let f = Fixture::new(1);
+    let id = f.item(1).id;
+    park_item(
+        &f.conn,
+        &id,
+        "the PR changes the pipeline",
+        ParkedFrom::Merge,
+        None,
+        Some(SignOff::Needed),
+        None,
+    )
+    .unwrap();
+    let kind = crate::waits::PersonRequestKind::MergeSignOff { criteria_count: 0 };
+    assert_eq!(
+        recommended_command(&f.conn, &id, &kind).unwrap().as_deref(),
+        Some("conductor queue approve alpha#1")
+    );
+}
+
+#[test]
+fn an_already_fixed_item_recommends_closing_it_as_fixed() {
+    let (f, _run) = Fixture::already_fixed_with_a_dependent();
+    let id = f.item(1).id;
+    let kind = crate::waits::PersonRequestKind::AlreadyFixed;
+    assert_eq!(
+        recommended_command(&f.conn, &id, &kind).unwrap().as_deref(),
+        Some("conductor queue retry alpha#1 --close-as-fixed")
+    );
+}
+
+#[test]
+fn a_failed_item_recommends_resuming_at_the_failed_step() {
+    let f = parked_chain();
+    let id = f.item(1).id;
+    let kind = crate::waits::PersonRequestKind::Failed;
+    assert_eq!(
+        recommended_command(&f.conn, &id, &kind).unwrap().as_deref(),
+        Some("conductor queue retry alpha#1 --from-step verify")
+    );
+}
+
+#[test]
+fn a_kind_the_queue_has_no_command_for_and_a_missing_item_give_none() {
+    let f = Fixture::new(1);
+    let id = f.item(1).id;
+    let gate = crate::waits::PersonRequestKind::Gate;
+    assert_eq!(recommended_command(&f.conn, &id, &gate).unwrap(), None);
+    let failed = crate::waits::PersonRequestKind::Failed;
+    assert_eq!(recommended_command(&f.conn, "nope", &failed).unwrap(), None);
+}

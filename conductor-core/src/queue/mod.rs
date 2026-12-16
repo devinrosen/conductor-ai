@@ -83,7 +83,9 @@ pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
 pub use item_wait::QueueItemSource;
 pub use parking::{park_kind, park_kind_at, ParkKind};
-pub use person::{needs_person, needs_person_reason, person_request, NeedsPerson};
+pub use person::{
+    needs_person, needs_person_reason, person_request, recommended_command, NeedsPerson,
+};
 pub use readiness::{
     evaluate, refresh, snapshot, GhMergeLookup, MergeLookup, Readiness, StatusEntry,
     WaitingForMerge, WaitingOn,

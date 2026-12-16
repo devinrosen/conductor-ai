@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::workflow::types::{ConductorWorkflowRun, PendingGateRow, UsageLimitState};
+use crate::workflow::types::{ConductorWorkflowRun, UsageLimitState};
 use crate::workflow::{BlockedOn, WorkflowRun, WorkflowRunStep};
 
 /// Execute a single SQL `UPDATE` and map the rusqlite error to [`crate::error::ConductorError`].
@@ -141,23 +141,6 @@ pub(super) fn waiting_gate_step_row_mapper(
     let workflow_name: String = row.get("workflow_name")?;
     let target_label: Option<String> = row.get("target_label")?;
     Ok((step, workflow_name, target_label))
-}
-
-pub(super) fn pending_gate_row_mapper(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingGateRow> {
-    let step = crate::workflow::helpers::backfill_gate_type(row_to_workflow_step(row)?);
-    let workflow_name: String = row.get("workflow_name")?;
-    let target_label: Option<String> = row.get("target_label")?;
-    let branch: Option<String> = row.get("branch")?;
-    let ticket_ref: Option<String> = row.get("ticket_ref")?;
-    let workflow_title: Option<String> = row.get("workflow_title")?;
-    Ok(PendingGateRow {
-        step,
-        workflow_name,
-        target_label,
-        branch,
-        ticket_ref,
-        workflow_title,
-    })
 }
 
 pub(in crate::workflow) fn row_to_workflow_step(

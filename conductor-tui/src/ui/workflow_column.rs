@@ -3,7 +3,7 @@ use ratatui::Frame;
 
 use crate::state::{AppState, WorkflowsFocus};
 
-/// Render the persistent workflow column split into Gates (top), Runs (middle), and Defs (bottom).
+/// Render the persistent workflow column split into Needs you (top), Runs (middle), and Defs (bottom).
 pub fn render_workflow_column(frame: &mut Frame, area: Rect, state: &AppState) {
     if !state.workflow_column_visible || area.width < 20 {
         return;
@@ -32,11 +32,14 @@ pub fn render_workflow_column(frame: &mut Frame, area: Rect, state: &AppState) {
     };
 
     // Build constraints: [optional gates, flex runs, hugging defs]
-    let has_gates = !state.detail_gates.is_empty();
+    // The Needs you pane: its rows and the resource summary line, when there is either.
+    let needs_you = &state.needs_you;
+    let has_gates = !needs_you.rows.is_empty()
+        || needs_you.resource_summary.is_some()
+        || needs_you.error.is_some();
     let gate_height = if has_gates {
-        (state.detail_gates.len() as u16 + 2)
-            .max(3)
-            .min(area.height / 4)
+        let lines = needs_you.rows.len() + usize::from(needs_you.resource_summary.is_some());
+        (lines as u16 + 2).max(3).min(area.height / 4)
     } else {
         0
     };
@@ -58,7 +61,7 @@ pub fn render_workflow_column(frame: &mut Frame, area: Rect, state: &AppState) {
 
     if has_gates {
         let gates_focused = state.workflows_focus == WorkflowsFocus::Gates;
-        super::pending_gates::render_pending_gates(frame, chunks[0], state, gates_focused);
+        super::needs_you::render_needs_you(frame, chunks[0], state, gates_focused);
         render_middle(frame, chunks[1], state);
         super::workflows::render_defs(frame, chunks[2], state);
     } else {

@@ -88,6 +88,8 @@ pub struct DataRefreshedPayload {
     pub workflow_run_estimates: HashMap<String, LiveEstimate>,
     /// Cumulative completed token totals per worktree (worktree_id -> (input, output)).
     pub completed_token_totals_by_worktree: HashMap<String, (i64, i64)>,
+    /// The Needs you list: every open person request, and the resource waits' summary.
+    pub needs_you: crate::state::NeedsYouView,
 }
 
 /// Every user intent or background result flows through this enum.
@@ -292,6 +294,10 @@ pub enum Action {
         prs: Vec<conductor_core::github::GithubPr>,
     },
     DataRefreshed(Box<DataRefreshedPayload>),
+    /// Background result: the Needs you list, reloaded after an answer.
+    NeedsYouLoaded(Box<crate::state::NeedsYouView>),
+    /// `f` on the Needs you pane: answer the selected row's question.
+    AnswerNeedsYouQuestion,
     /// Result of the background stale-process check: how many registered conductor
     /// processes run an older build than their binary, and whether the TUI is one of them.
     StaleProcesses {

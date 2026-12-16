@@ -4,7 +4,7 @@ pub mod graph;
 mod help;
 pub(crate) mod helpers;
 pub(crate) mod modal;
-mod pending_gates;
+mod needs_you;
 mod repo_detail;
 pub(crate) mod settings;
 mod workflow_column;
