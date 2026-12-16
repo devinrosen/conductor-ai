@@ -1078,6 +1078,16 @@ pub fn handle_workflow(
                     &name,
                 )?;
 
+                // The run targets the prior run's worktree, so its linked ticket
+                // fills `ticket_id` here too (#3971).
+                if let Some(ref wt_id) = ctx.worktree_id {
+                    let wt = WorktreeManager::new(conn, config).get_by_id(wt_id)?;
+                    conductor_core::workflow::fill_ticket_id_input(
+                        &workflow,
+                        &mut input_map,
+                        wt.ticket_id.as_deref(),
+                    );
+                }
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
                 let header = format!(
@@ -1117,6 +1127,11 @@ pub fn handle_workflow(
                     &name,
                 )?;
 
+                conductor_core::workflow::fill_ticket_id_input(
+                    &workflow,
+                    &mut input_map,
+                    Some(&ticket_id),
+                );
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
                 let header = format!(
@@ -1179,7 +1194,13 @@ pub fn handle_workflow(
                 let workflow =
                     conductor_core::workflow::load_def_for_run(&wt.path, &r.local_path, &name)?;
 
-                // Validate required inputs and apply defaults
+                // Fill ticket_id from the worktree's linked ticket (#3971), then
+                // validate required inputs and apply defaults.
+                conductor_core::workflow::fill_ticket_id_input(
+                    &workflow,
+                    &mut input_map,
+                    wt.ticket_id.as_deref(),
+                );
                 conductor_core::workflow::apply_workflow_input_defaults(&workflow, &mut input_map)?;
 
                 let header = format!(
@@ -2200,8 +2221,12 @@ fn smoke_one(
     let mut inputs = base_inputs.clone();
     // The ticket the run is about: the worktree's linked ticket, else an
     // explicit `--input ticket_id=...` that names a known ticket.
-    if let Some(tid) = target.ticket_id.clone() {
-        inputs.entry("ticket_id".to_string()).or_insert(tid);
+    if target.ticket_id.is_some() {
+        conductor_core::workflow::fill_ticket_id_input(
+            workflow,
+            &mut inputs,
+            target.ticket_id.as_deref(),
+        );
     } else if let Some(tid) = inputs.get("ticket_id") {
         if TicketSyncer::new(conn).get_by_id(tid).is_ok() {
             target.ticket_id = Some(tid.clone());

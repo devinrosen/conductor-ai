@@ -703,6 +703,156 @@ fn register_worktree_fixture(home: &std::path::Path, wt_dir: &std::path::Path) {
     .unwrap();
 }
 
+/// The `hello` fixture plus workflow `needs-ticket`, which declares `ticket_id
+/// required`, registered as repo `r` with worktree `wt` (see
+/// [`register_worktree_fixture`]) and tickets #7 and #8. The repo gets a
+/// non-GitHub remote, so a run never calls `gh`. When `linked`, `wt` is linked to
+/// #7. Returns the fixture and the ULIDs of #7 and #8.
+#[cfg(unix)]
+fn needs_ticket_fixture(
+    home: &std::path::Path,
+    linked: bool,
+) -> (tempfile::TempDir, String, String) {
+    let dir = setup_valid_workflow_fixture();
+    std::fs::write(
+        dir.path().join(".conductor/workflows/needs-ticket.wf"),
+        "workflow needs-ticket {\n  meta {\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }\n  inputs {\n    ticket_id required\n  }\n  script greet {\n    run = \".conductor/scripts/greet.sh\"\n  }\n}\n",
+    )
+    .unwrap();
+    register_worktree_fixture(home, dir.path());
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    conn.execute(
+        "UPDATE repos SET remote_url = '/tmp/not-github.git' WHERE slug = 'r'",
+        [],
+    )
+    .unwrap();
+    let repo =
+        conductor_core::repo::RepoManager::new(&conn, &conductor_core::config::Config::default())
+            .get_by_slug("r")
+            .unwrap();
+    let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets(
+            &repo.id,
+            &[
+                conductor_core::test_helpers::make_ticket("7", "Issue 7"),
+                conductor_core::test_helpers::make_ticket("8", "Issue 8"),
+            ],
+        )
+        .unwrap();
+    let t7 = syncer.get_by_source_id(&repo.id, "7").unwrap().id;
+    let t8 = syncer.get_by_source_id(&repo.id, "8").unwrap().id;
+    if linked {
+        conn.execute(
+            "UPDATE worktrees SET ticket_id = ?1 WHERE slug = 'wt'",
+            [&t7],
+        )
+        .unwrap();
+    }
+    (dir, t7, t8)
+}
+
+/// The stored `ticket_id` input and `ticket_id` column of run `run_id`.
+#[cfg(unix)]
+fn run_ticket_ids(home: &std::path::Path, run_id: &str) -> (Option<String>, Option<String>) {
+    let conn = conductor_core::db::open_database(&home.join("conductor.db")).unwrap();
+    let (inputs, column): (String, Option<String>) = conn
+        .query_row(
+            "SELECT inputs, ticket_id FROM workflow_runs WHERE id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let inputs: serde_json::Value = serde_json::from_str(&inputs).unwrap();
+    (inputs["ticket_id"].as_str().map(str::to_string), column)
+}
+
+/// #3971: a run on a worktree linked to a ticket fills a required `ticket_id`
+/// input from it, as smokes do.
+#[cfg(unix)]
+#[test]
+fn workflow_run_fills_ticket_id_input_from_the_linked_worktree() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, t7, _t8) = needs_ticket_fixture(home.path(), true);
+
+    let (code, run_id, summary) = run_wait_json(home.path(), &["needs-ticket", "r", "wt"]);
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+    let (input, column) = run_ticket_ids(home.path(), &run_id);
+    assert_eq!(input.as_deref(), Some(t7.as_str()));
+    assert_eq!(column.as_deref(), Some(t7.as_str()));
+}
+
+/// #3971: a `--workflow-run` launch fills `ticket_id` from the linked ticket of the
+/// prior run's worktree.
+#[cfg(unix)]
+#[test]
+fn workflow_run_targeting_a_prior_run_fills_ticket_id_input() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, t7, _t8) = needs_ticket_fixture(home.path(), true);
+    let (_code, prior_id, _summary) = run_wait_json(home.path(), &["needs-ticket", "r", "wt"]);
+
+    let (code, run_id, summary) =
+        run_wait_json(home.path(), &["needs-ticket", "--workflow-run", &prior_id]);
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+    let (input, column) = run_ticket_ids(home.path(), &run_id);
+    assert_eq!(input.as_deref(), Some(t7.as_str()));
+    assert_eq!(column.as_deref(), Some(t7.as_str()));
+}
+
+/// #3971: an explicit `ticket_id` input naming the linked ticket still runs.
+#[cfg(unix)]
+#[test]
+fn workflow_run_accepts_a_ticket_id_input_matching_the_linked_ticket() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, t7, _t8) = needs_ticket_fixture(home.path(), true);
+
+    let (code, run_id, summary) = run_wait_json(
+        home.path(),
+        &["needs-ticket", "r", "wt", "--input", "ticket_id=7"],
+    );
+    assert_eq!(code, Some(0), "summary: {summary}");
+    assert_eq!(summary["outcome"], "completed");
+    let (_input, column) = run_ticket_ids(home.path(), &run_id);
+    assert_eq!(column.as_deref(), Some(t7.as_str()));
+}
+
+/// #3971 keeps #3953: an explicit `ticket_id` input naming another ticket than the
+/// linked one is refused before any run row exists.
+#[cfg(unix)]
+#[test]
+fn workflow_run_refuses_a_ticket_id_input_naming_another_ticket() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, _t7, _t8) = needs_ticket_fixture(home.path(), true);
+
+    conductor_cmd(home.path())
+        .args(["workflow", "run", "needs-ticket", "r", "wt"])
+        .args(["--input", "ticket_id=8"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("r#8"))
+        .stderr(predicate::str::contains("r#7"));
+    assert_eq!(workflow_run_count(home.path()), 0);
+}
+
+/// #3971: a worktree with no linked ticket still needs the `ticket_id` input.
+#[cfg(unix)]
+#[test]
+fn workflow_run_on_an_unlinked_worktree_still_requires_ticket_id() {
+    let home = tempfile::tempdir().unwrap();
+    let (_dir, _t7, _t8) = needs_ticket_fixture(home.path(), false);
+
+    conductor_cmd(home.path())
+        .args(["workflow", "run", "needs-ticket", "r", "wt"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Missing required input: 'ticket_id'",
+        ));
+    assert_eq!(workflow_run_count(home.path()), 0);
+}
+
 /// `workflow run --background` starts the workflow in a separate, re-executed
 /// process, prints only the run ID, and the run completes.
 ///

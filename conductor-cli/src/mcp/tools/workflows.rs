@@ -266,8 +266,9 @@ pub(super) fn tool_run_workflow(
         (None, repo.local_path.clone(), repo_slug.to_string())
     };
 
-    // A worktree linked to a ticket binds the run to it, as on the CLI; an input
-    // naming another ticket is refused here, before anything is launched (#3953).
+    // A worktree linked to a ticket binds the run to it, as on the CLI, and the
+    // run fills an absent `ticket_id` input from it (#3971); an input naming
+    // another ticket is refused here, before anything is launched (#3953).
     // The run itself checks again. A dry run is exempt, as the run itself is.
     let linked_ticket_id = worktree.as_ref().and_then(|wt| wt.ticket_id.clone());
     if let (Some(tid), false) = (linked_ticket_id.as_deref(), dry_run) {
