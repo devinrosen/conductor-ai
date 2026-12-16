@@ -4883,3 +4883,132 @@ fn tickets_get_json_names_the_repo_and_keeps_the_note_on_stderr() {
     assert_eq!(json["repo"], "alpha");
     assert_eq!(json["title"], "Only in alpha");
 }
+
+/// `conductor needs-you` with nothing open says so, and `--json` lists no requests (#3927).
+#[test]
+fn needs_you_empty() {
+    let home = tempfile::tempdir().unwrap();
+    conductor_cmd(home.path())
+        .arg("needs-you")
+        .assert()
+        .success()
+        .stdout("Nothing needs you.\n");
+    let out = conductor_cmd(home.path())
+        .args(["needs-you", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(got, serde_json::json!({ "requests": [] }));
+}
+
+/// A home with a failed queue item being fixed (10:00) and a later agent question (11:00):
+/// `--json` is the body `GET /api/needs-you` gives, claimed requests included, and the text
+/// lists one line per request, oldest first (#3927).
+#[test]
+fn needs_you_lists_every_open_request() {
+    use conductor_core::agent::AgentManager;
+    use conductor_core::queue;
+    use conductor_core::test_helpers::make_ticket;
+    use conductor_core::tickets::TicketSyncer;
+    use conductor_core::waits::PersonRequestKind;
+
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let conn = conductor_core::db::open_database(&home.path().join("conductor.db")).unwrap();
+    let config = conductor_core::config::Config::default();
+    let repo = conductor_core::repo::RepoManager::new(&conn, &config)
+        .register(
+            "r",
+            checkout.path().to_str().unwrap(),
+            "https://github.com/example/r.git",
+            None,
+        )
+        .unwrap();
+    let syncer = TicketSyncer::new(&conn);
+    syncer
+        .upsert_tickets(
+            &repo.id,
+            &[make_ticket("7", "Issue 7"), make_ticket("8", "Issue 8")],
+        )
+        .unwrap();
+    let t7 = syncer.get_by_source_id(&repo.id, "7").unwrap();
+    let t8 = syncer.get_by_source_id(&repo.id, "8").unwrap();
+
+    // Ticket 8 is queued, failed and being fixed. `queue::park_item` is crate-private, so
+    // park it with SQL.
+    queue::add_items(&conn, &repo, &[t8], "main", "ticket-to-pr").unwrap();
+    let item = queue::resolve_item(&conn, "r#8").unwrap();
+    conn.execute(
+        "UPDATE queue_items SET state = 'parked', parked_from = 'run', \
+         parked_reason = 'verify failed', updated_at = '2026-12-16T09:00:00Z' WHERE id = ?1",
+        [&item.id],
+    )
+    .unwrap();
+    queue::mark_fixing(&conn, "r#8", "lint", Some(2), chrono::Utc::now()).unwrap();
+    conn.execute(
+        "UPDATE queue_items SET updated_at = '2026-12-16T10:00:00Z' WHERE id = ?1",
+        [&item.id],
+    )
+    .unwrap();
+
+    // An agent on ticket 7's worktree asks a question, after the item failed.
+    let worktree_id = conductor_core::new_id();
+    conn.execute(
+        "INSERT INTO worktrees (id, repo_id, slug, branch, path, ticket_id, status, created_at) \
+         VALUES (?1, ?2, 'wt', 'feat/wt', ?3, ?4, 'active', '2026-01-01T00:00:00Z')",
+        rusqlite::params![
+            worktree_id,
+            repo.id,
+            checkout.path().to_str().unwrap(),
+            t7.id
+        ],
+    )
+    .unwrap();
+    let mgr = AgentManager::new(&conn);
+    let agent = mgr.create_run(Some(worktree_id.as_str()), "fix it", None).unwrap();
+    let feedback = mgr.request_feedback(&agent.id, "Which base?", None).unwrap();
+    conn.execute(
+        "UPDATE feedback_requests SET created_at = '2026-12-16T11:00:00Z' WHERE id = ?1",
+        [&feedback.id],
+    )
+    .unwrap();
+
+    let out = conductor_cmd(home.path())
+        .args(["needs-you", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let want = serde_json::to_value(conductor_core::needs_you::needs_you(&conn, &config).unwrap())
+        .unwrap();
+    assert_eq!(got, want);
+    let requests = got["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2, "{got:#}");
+    assert_eq!(requests[0]["request"]["kind"], "failed");
+    assert_eq!(requests[0]["request"]["claim"]["note"], "lint");
+    assert_eq!(requests[0]["about"]["ticket"], "8");
+    assert_eq!(requests[1]["request"]["kind"], "question");
+    assert_eq!(requests[1]["about"]["ticket"], "7");
+
+    let out = conductor_cmd(home.path()).arg("needs-you").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (line, kind, subject) in [
+        (lines[0], PersonRequestKind::Failed, "r#8"),
+        (lines[1], PersonRequestKind::Question, "r#7"),
+    ] {
+        let label_at = line.find(kind.label()).unwrap_or_else(|| panic!("{line}"));
+        let subject_at = line.find(subject).unwrap_or_else(|| panic!("{line}"));
+        let asks_at = line.find(&kind.asks()).unwrap_or_else(|| panic!("{line}"));
+        assert!(label_at < subject_at && subject_at < asks_at, "{line}");
+    }
+    assert!(
+        lines[0].contains("(being fixed: lint, until "),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[1].contains("being fixed"), "{}", lines[1]);
+}

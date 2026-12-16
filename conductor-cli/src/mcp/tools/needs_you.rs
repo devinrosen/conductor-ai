@@ -1,0 +1,52 @@
+use conductor_core::needs_you::needs_you;
+use conductor_core::Conductor;
+use rmcp::model::CallToolResult;
+
+use crate::mcp::helpers::{tool_err, tool_ok};
+
+/// `conductor_needs_you`: every open person request, oldest first. The same JSON as
+/// `conductor needs-you --json` and `GET /api/needs-you`.
+pub(super) fn tool_needs_you(conductor: &Conductor) -> CallToolResult {
+    let report = needs_you(&conductor.conn, &conductor.config)
+        .map_err(|e| e.to_string())
+        .and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| e.to_string()));
+    match report {
+        Ok(t) => tool_ok(t),
+        Err(e) => tool_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::tools::test_helpers::make_test_conductor;
+    use conductor_core::agent::AgentManager;
+    use serde_json::{json, Value};
+
+    fn tool_json(conductor: &Conductor) -> Value {
+        let r = tool_needs_you(conductor);
+        assert_ne!(r.is_error, Some(true), "{:?}", r.content);
+        serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    #[test]
+    fn empty_database_lists_no_requests() {
+        let (_f, conductor) = make_test_conductor();
+        assert_eq!(tool_json(&conductor), json!({ "requests": [] }));
+    }
+
+    #[test]
+    fn returns_the_same_json_as_needs_you() {
+        let (_f, conductor) = make_test_conductor();
+        let mgr = AgentManager::new(&conductor.conn);
+        let run = mgr.create_run(None, "do something", None).unwrap();
+        mgr.request_feedback(&run.id, "Which base?", None).unwrap();
+
+        let got = tool_json(&conductor);
+        let want =
+            serde_json::to_value(needs_you(&conductor.conn, &conductor.config).unwrap()).unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(got["requests"][0]["request"]["kind"], "question");
+    }
+}

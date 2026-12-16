@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod dev;
 pub mod mcp;
+pub mod needs_you;
 pub mod notifications;
 pub mod pipeline;
 pub mod queue;
