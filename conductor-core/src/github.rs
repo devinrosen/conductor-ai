@@ -670,6 +670,22 @@ pub fn issue_closed_as_completed(owner: &str, repo: &str, issue_number: i64) -> 
     parse_closed_as_completed(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Is the `gh pr view --json state` output a PR closed without merging (`CLOSED`, not
+/// `MERGED` or `OPEN`)?
+fn parse_pr_closed_unmerged(json: &str) -> Result<bool> {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| ConductorError::TicketSync(format!("failed to parse gh output: {e}")))?;
+    Ok(v["state"].as_str() == Some("CLOSED"))
+}
+
+/// Was PR `pr_number` closed without merging (#3920)?
+pub fn pr_closed_unmerged(owner: &str, repo: &str, pr_number: i64) -> Result<bool> {
+    let slug = repo_slug(owner, repo);
+    let number = pr_number.to_string();
+    let output = run_gh(&["pr", "view", &number, "--repo", &slug, "--json", "state"])?;
+    parse_pr_closed_unmerged(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// Create a new GitHub issue via the `gh` CLI.
 /// Returns `(source_id, url)` where `source_id` is the issue number as a string.
 ///
@@ -1926,5 +1942,13 @@ mod tests {
                 .unwrap()
         );
         assert!(!parse_closed_as_completed(r#"{"state":"OPEN","stateReason":null}"#).unwrap());
+    }
+
+    #[test]
+    fn test_parse_pr_closed_unmerged() {
+        assert!(parse_pr_closed_unmerged(r#"{"state":"CLOSED"}"#).unwrap());
+        assert!(!parse_pr_closed_unmerged(r#"{"state":"MERGED"}"#).unwrap());
+        assert!(!parse_pr_closed_unmerged(r#"{"state":"OPEN"}"#).unwrap());
+        assert!(parse_pr_closed_unmerged("not json").is_err());
     }
 }

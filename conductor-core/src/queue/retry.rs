@@ -422,7 +422,7 @@ fn already_fixed_plan(conn: &Connection, item: &QueueItem) -> Result<RetryPlan> 
 }
 
 /// The item's ticket source (`github`, `jira`, ...), `None` when the ticket row is gone.
-fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
+pub(super) fn ticket_source_type(conn: &Connection, item: &QueueItem) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             "SELECT source_type FROM tickets WHERE id = :id",
@@ -606,6 +606,15 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
         Some(ParkKind::SignOff) => Err(refusal(
             RetryRefusalReason::NeedsSignOff,
             format!("{label} is waiting for a sign-off; run `conductor queue approve {label}`"),
+        )),
+        // Nothing failed: a person merges its PR (#3920).
+        Some(ParkKind::Held) => Err(refusal(
+            RetryRefusalReason::NotFailed,
+            format!(
+                "{label} is held for a person to merge its PR ({}); it leaves the queue when \
+                 the PR merges or closes",
+                super::hold_reason(item).unwrap_or("no reason given")
+            ),
         )),
         Some(ParkKind::Waiting) => {
             let root = item

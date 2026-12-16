@@ -190,8 +190,9 @@ queue_check = false  # don't check this repo's tickets before they start (defaul
 
    A `merging` item is watched too: see [Merging](#merging). A usage-limit failure is not a
    failure, see [Usage limits](#usage-limits).
-3. Marks `merged` an item parked at merge (`verify-and-merge` refused it, or it needs a sign-off)
-   whose PR a person merged into its base outside the queue (#3880). The PR is the item's
+3. Marks `merged` an item parked at merge (`verify-and-merge` refused it, it needs a sign-off, or
+   it is held for a person to merge) whose PR a person merged into its base outside the queue
+   (#3880). A held item whose PR was closed without merging is parked as failed instead (#3920). The PR is the item's
    `pr_number`, else the PR from its worktree branch, looked up in the base's merged PRs. The
    item stops being a failure, so step 4 releases its dependents in the same poll. A failed run
    isn't asked about: its PR was never reviewed. This asks GitHub, so it runs at most once a
@@ -314,6 +315,28 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   workflow runs agents), with the same limits. It is checked even while a refused ticket run
   holds starts: a merge is much smaller and often still fits (#3875). A refused merge holds
   merges and ticket runs until the window resets, and the item stays `approved`.
+
+### Merges held for a person
+
+A repo can say which PRs a person merges, not the queue: `[[queue.hold_merge]]` rules in its
+`.conductor/pipeline.toml`, read from the registered checkout
+([pipeline README](../pipeline/README.md#prs-a-person-merges-queue-hold_merge), #3920). When an
+item's ticket run finishes with an approved review and the item matches a rule, it is parked as
+`held`, with the rule's reason, instead of going to `approved`. No `verify-and-merge` run starts and
+the queue pushes nothing to its branch. An item that is already `approved` is held the same way
+before its merge launches.
+
+- A held item needs no person: no notification, no needs-you entry, `needs_person` is false. Its
+  STATE is `held`; the JSON `state` is `parked`, with `parked_from` `merge` and a `parked_reason`
+  that starts with `held for a person to merge: `.
+- It doesn't hold the `ready` items for its base, and it is no root of the dependency parks: its
+  dependents stay `pending`, and WAITS ON names its PR's merge.
+- Each poll asks GitHub about its PR, like any merge park ([what the runner does each poll](#what-the-runner-does-each-poll)).
+  Merged: the item is `merged` and its dependents go on. Closed without merging: the item is
+  parked as failed, which notifies and parks its dependents.
+- `queue retry` and `queue approve` refuse it; `queue remove` takes it out.
+- A rule that can't be read parks the item as a failed merge instead; fix `pipeline.toml`, then
+  `queue retry` it.
 
 ### Admission holds
 
@@ -465,7 +488,7 @@ An item that failed, needs a sign-off, is already fixed or waits behind another 
 | Lane | When |
 |---|---|
 | `run` | the ticket run failed (`failed at <step>: <error>`), was cancelled, was deleted, found the ticket already fixed (see [Already fixed](#already-fixed)), or completed without an approved review (with the cause after it when a review stop was approved but can't count, for example because the review was incomplete), or couldn't start (`couldn't start: <error>`) |
-| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880) |
+| `merge` | `verify-and-merge` refused, a sign-off is needed, the item has no worktree, or the merge couldn't start (`couldn't start the merge: <error>`; a transient error fails it after 5 attempts). The park ends by itself, as `merged`, when a person merges the PR into the base outside the queue (#3880). A hold for a person to merge (`held`, see [Merges held for a person](#merges-held-for-a-person)) is stored as a merge park too |
 | `dependency` | an item it waits on failed, needs a sign-off, is already fixed or isn't ready (`waiting on <repo>#<n>`) |
 
 An item its check found not ready is parked from the `run` lane with `check.state` `held` and

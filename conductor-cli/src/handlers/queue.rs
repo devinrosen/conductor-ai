@@ -295,8 +295,9 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
 
 /// The STATE column: the state, or for a stored `parked` what it means: `failed`, `sign-off`
 /// (`queue approve` gives it), `waiting` behind an item it depends on or while it is being
-/// fixed, or `already-fixed` (a person confirms it with `queue retry --close-as-fixed`). The
-/// style goes with it.
+/// fixed, `already-fixed` (a person confirms it with `queue retry --close-as-fixed`), or `held`
+/// (a person merges its PR, `[[queue.hold_merge]]`, #3920; muted, it needs nothing). The style
+/// goes with it.
 fn state_label(e: &StatusEntry) -> (&'static str, Style) {
     let shown = e.shown_state();
     // The color follows `needs_person` first (#3867), which follows the item's person request
