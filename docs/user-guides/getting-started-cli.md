@@ -96,7 +96,16 @@ conductor workflow run my-repo fix-typo quick-fix-pr --input ticket_id=PROJ-124
 
 # Dry run (agents with can_commit = true will not commit or push):
 conductor workflow run my-repo fix-login-bug ticket-to-pr --dry-run
+
+# From inside a worktree, the repo and worktree come from the current directory:
+cd ~/.conductor/workspaces/my-repo/fix-login-bug
+conductor workflow run ticket-to-pr
+
+# Against a ticket with no worktree (a ULID, '#42' or 42 with --repo, or my-repo#42):
+conductor workflow run ticket-to-pr --ticket '#42' --repo my-repo
 ```
+
+With no `<repo> <worktree>` and no `--pr`, `--repo`, `--workflow-run` or `--ticket`, `workflow run` uses the registered worktree holding the current directory and names it on stderr. An explicit `<repo> <worktree>` always wins. To run on a worktree with its ticket, link them (`conductor tickets link 42 my-repo fix-login-bug`) and run on the worktree: the run takes the linked ticket.
 
 `ticket_id` takes an issue number of the run's repo (`123`, `#123` or `my-repo#123`), another source ID such as a Jira key, or a ticket ULID; a ticket of another repo is refused. To look a ticket up first, run `conductor tickets get my-repo#123` (or `--repo my-repo`). Without a repo, a number means the current directory's repo, then the only repo that has it; if several do, the command lists them and fails.
 

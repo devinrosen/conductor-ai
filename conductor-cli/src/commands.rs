@@ -465,30 +465,34 @@ pub enum WorkflowCommands {
     },
     /// Run a workflow
     #[command(
-        after_help = "Examples:\n  conductor workflow run ticket-to-pr my-repo my-worktree\n  conductor workflow run ticket-to-pr my-repo my-worktree --input key=value\n  conductor workflow run draft-release-notes --pr https://github.com/org/repo/pull/42\n  conductor workflow run publish-docs --pr org/repo#42 --input force=true\n  conductor workflow run draft-release-notes --repo my-repo\n  conductor workflow run workflow-postmortem --workflow-run 01ABC123\n  conductor workflow run ticket-to-pr --ticket 01KKFYDVE7F0X5KPR9Q7CX6SJ3\n  conductor workflow run review-pr my-repo --pr 42 --background\n  conductor workflow run ticket-to-pr my-repo my-worktree --wait --json\n\n--wait prints the run ID on its first line (`run_id: <id>`, or `{\"run_id\":\"<id>\"}` with\n--json), then waits like `conductor workflow wait <id>` and exits with its code: 0 completed,\n1 failed or cancelled, 2 timeout, 3 stalled, 4 waiting at a gate. A usage admission refusal\nexits 71 before any run exists; any other failure before the run ID line exits 1.\nInterrupting --wait leaves the run going."
+        after_help = "Examples:\n  conductor workflow run ticket-to-pr my-repo my-worktree\n  conductor workflow run ticket-to-pr   (from inside a conductor worktree: runs on that worktree)\n  conductor workflow run ticket-to-pr my-repo my-worktree --input key=value\n  conductor workflow run draft-release-notes --pr https://github.com/org/repo/pull/42\n  conductor workflow run publish-docs --pr org/repo#42 --input force=true\n  conductor workflow run draft-release-notes --repo my-repo\n  conductor workflow run workflow-postmortem --workflow-run 01ABC123\n  conductor workflow run ticket-to-pr --ticket 01KKFYDVE7F0X5KPR9Q7CX6SJ3\n  conductor workflow run ticket-to-pr --ticket '#42' --repo my-repo\n  conductor workflow run ticket-to-pr --ticket my-repo#42\n  conductor workflow run review-pr my-repo --pr 42 --background\n  conductor workflow run ticket-to-pr my-repo my-worktree --wait --json\n\n--wait prints the run ID on its first line (`run_id: <id>`, or `{\"run_id\":\"<id>\"}` with\n--json), then waits like `conductor workflow wait <id>` and exits with its code: 0 completed,\n1 failed or cancelled, 2 timeout, 3 stalled, 4 waiting at a gate. A usage admission refusal\nexits 71 before any run exists; any other failure before the run ID line exits 1.\nInterrupting --wait leaves the run going."
     )]
     Run {
         /// Workflow name (must match a .conductor/workflows/<name>.wf file)
         name: String,
-        /// Repo slug (required unless --pr, --repo, --workflow-run, or --ticket is used)
-        #[arg(required_unless_present_any = &["pr", "repo_flag", "workflow_run", "ticket"])]
+        /// Repo slug. With <WORKTREE> also left out and no --pr, --repo, --workflow-run or
+        /// --ticket, defaults to the repo of the worktree holding the current directory
         repo: Option<String>,
-        /// Worktree slug, branch or path (required unless --pr, --repo, --workflow-run, or --ticket is used)
-        #[arg(required_unless_present_any = &["pr", "repo_flag", "workflow_run", "ticket"])]
+        /// Worktree slug, branch or path. With <REPO> also left out and no --pr, --repo,
+        /// --workflow-run or --ticket, defaults to the worktree holding the current directory
         worktree: Option<String>,
         /// Run the workflow against a GitHub PR URL or `owner/repo#N` (e.g.
         /// https://github.com/owner/repo/pull/123); with a registered repo given first, also a
         /// bare number, which runs on the PR's linked worktree
         #[arg(long, conflicts_with_all = &["worktree", "repo_flag", "workflow_run", "ticket"])]
         pr: Option<String>,
-        /// Run a repo-targeted workflow without a worktree (conflicts with positional repo/worktree and --pr)
-        #[arg(long = "repo", conflicts_with_all = &["repo", "worktree", "pr", "workflow_run", "ticket"])]
+        /// Run a repo-targeted workflow without a worktree (conflicts with positional repo/worktree
+        /// and --pr). With --ticket, names the ticket's repo instead
+        #[arg(long = "repo", conflicts_with_all = &["repo", "worktree", "pr", "workflow_run"])]
         repo_flag: Option<String>,
         /// Run the workflow targeting a prior workflow run (e.g. for postmortem workflows)
         #[arg(long, conflicts_with_all = &["repo", "worktree", "pr", "repo_flag", "ticket"])]
         workflow_run: Option<String>,
-        /// Run the workflow against a ticket (ULID from `conductor ticket list`)
-        #[arg(long, conflicts_with_all = &["repo", "worktree", "pr", "repo_flag", "workflow_run"])]
+        /// Run the workflow against a ticket, with no worktree: a ULID, `#N`, `N` or
+        /// `<repo>#N`. A bare number uses --repo or the current directory's repo. To run on a
+        /// worktree with its ticket, link them (`conductor tickets link <ticket> <repo>
+        /// <worktree>`) and pass the worktree instead
+        #[arg(long, conflicts_with_all = &["repo", "worktree", "pr", "workflow_run"])]
         ticket: Option<String>,
         /// Model to use for agent steps
         #[arg(long)]
