@@ -16,11 +16,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use super::after::waiting_after;
 use super::lane::{Lane, Lanes};
-use super::parking::{needs_person, needs_person_reason, NeedsPerson};
+use super::person::{person_request, NeedsPerson};
 use super::retry::{retry_plan_or_none, RetryPlan};
 use super::slots::{held_answer, WaitingForSlot};
 use super::{
@@ -31,6 +32,7 @@ use crate::config::Config;
 use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
+use crate::waits::{classify_waiting_gate, GateWait, PersonRequest, PersonRequestKind};
 use crate::workflow::{waiting_gates_in_tree, GateType, WaitGateSummary};
 
 /// The GitHub questions readiness asks. Behind a trait so tests answer from a fixture.
@@ -341,17 +343,25 @@ pub struct StatusEntry {
     /// The item a `pending` item waits for after `queue retry --after`, and the retry applied
     /// once it merges (#3877).
     pub waiting_after: Option<QueueStatusAfter>,
+    /// The request a person has to answer for the item, if any (#3924): its open gate, with the
+    /// gate's kind ([`crate::waits::classify_gate`]), or its park. A failed item marked as being
+    /// fixed has a request with a claim, and needs no person until the mark runs out
+    /// ([`PersonRequest::needs_person`]). Worked out each time, never stored.
+    pub person_request: Option<PersonRequest>,
 }
 
 impl StatusEntry {
-    /// Whether the item needs a person now: see [`needs_person`].
+    /// Whether the item needs a person now: its `person_request` needs one
+    /// ([`PersonRequest::needs_person`]), which a claim holds off until it runs out.
     pub fn needs_person(&self) -> bool {
-        needs_person(&self.item, self.waiting_gate.as_ref())
+        self.needs_person_reason().is_some()
     }
 
-    /// Why the item needs a person, if it does: see [`needs_person_reason`].
+    /// Why the item needs a person, if it does: derived from `person_request`, the one source.
     pub fn needs_person_reason(&self) -> Option<NeedsPerson> {
-        needs_person_reason(&self.item, self.waiting_gate.as_ref())
+        self.person_request.as_ref().and_then(|request| {
+            NeedsPerson::of_request(request, self.waiting_gate.is_some(), Utc::now())
+        })
     }
 
     /// The state in the word people read (#3867): a `gated` item whose gate was answered and
@@ -592,6 +602,50 @@ fn waiting_for_slot(conn: &Connection, item: &QueueItem) -> Option<WaitingForSlo
     })
 }
 
+/// The kind of the open person gate `gate`. A failed lookup is logged and, like a gate the
+/// mapping says a resource decides (`pr_approval`, the only one that reaches here), gives a plain
+/// [`PersonRequestKind::Gate`], so whether the item needs a person doesn't change.
+fn gate_kind(conn: &Connection, gate: &WaitGateSummary) -> PersonRequestKind {
+    let step = match crate::workflow::get_step_by_id(conn, &gate.step_id) {
+        Ok(Some(step)) => step,
+        Ok(None) => {
+            tracing::warn!(step_id = gate.step_id.as_str(), "waiting gate step is gone");
+            return PersonRequestKind::Gate;
+        }
+        Err(e) => {
+            tracing::warn!(
+                step_id = gate.step_id.as_str(),
+                "waiting gate step lookup failed: {e}"
+            );
+            return PersonRequestKind::Gate;
+        }
+    };
+    match classify_waiting_gate(conn, &step, &gate.workflow_name) {
+        Ok(GateWait::Person(kind)) => kind,
+        Ok(GateWait::Resource(_)) => PersonRequestKind::Gate,
+        Err(e) => {
+            tracing::warn!(
+                step_id = gate.step_id.as_str(),
+                "waiting gate classification failed: {e}"
+            );
+            PersonRequestKind::Gate
+        }
+    }
+}
+
+/// The person request of `item` at `now`, given its open gate and retry plan. The gate's kind is
+/// classified here, so `queue status` and `queue wait` (#3924) ask the same question.
+pub(super) fn entry_person_request(
+    conn: &Connection,
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+    retry: Option<&RetryPlan>,
+    now: DateTime<Utc>,
+) -> Option<PersonRequest> {
+    let kind = waiting_gate.map(|g| gate_kind(conn, g));
+    person_request(item, waiting_gate, kind, retry, now)
+}
+
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
 /// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
@@ -656,7 +710,8 @@ pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> 
 }
 
 /// Join `items`, whose states are settled, with their `blockers` (one list per item) and the
-/// gate, merge or slot each waits for, or what a retry of a failed one can do.
+/// gate, merge or slot each waits for, what a retry of a failed one can do, and the request a
+/// person has to answer.
 fn status_entries(
     conn: &Connection,
     items: Vec<QueueItem>,
@@ -679,18 +734,26 @@ fn status_entries(
             _ => None,
         })
         .collect();
+    let now = Utc::now();
     items
         .into_iter()
         .zip(blockers)
         .zip(merges)
-        .map(|((item, waiting_on), waiting_for_merge)| StatusEntry {
-            waiting_gate: waiting_gate(conn, &item),
-            waiting_for_slot: waiting_for_slot(conn, &item),
-            retry: retry_plan_or_none(conn, &item),
-            waiting_after: waiting_after(conn, &item),
-            item,
-            waiting_on,
-            waiting_for_merge,
+        .map(|((item, waiting_on), waiting_for_merge)| {
+            let waiting_gate = waiting_gate(conn, &item);
+            let retry = retry_plan_or_none(conn, &item);
+            let person_request =
+                entry_person_request(conn, &item, waiting_gate.as_ref(), retry.as_ref(), now);
+            StatusEntry {
+                waiting_for_slot: waiting_for_slot(conn, &item),
+                waiting_after: waiting_after(conn, &item),
+                waiting_gate,
+                retry,
+                person_request,
+                item,
+                waiting_on,
+                waiting_for_merge,
+            }
         })
         .collect()
 }

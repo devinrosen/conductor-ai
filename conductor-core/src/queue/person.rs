@@ -1,0 +1,233 @@
+//! The request a person has to answer for a queue item, and the reason it needs one (#3924,
+//! part 2 of #3922).
+//!
+//! [`person_request`] works out the request from the open gate (which always wins) or the item's
+//! park ([`park_kind_at`]). [`NeedsPerson`], [`needs_person`] and [`needs_person_reason`]
+//! derive from it. This module sits above `parking` and below `readiness`, `wait` and
+//! `item_wait`.
+
+use chrono::{DateTime, Utc};
+
+use super::parking::{park_kind_at, ParkKind};
+use super::retry::RetryPlan;
+use super::QueueItem;
+use crate::waits::{
+    ActionKind, Claim, Claimant, PersonRequest, PersonRequestKind, RequestAction, Subject,
+};
+use crate::workflow::WaitGateSummary;
+
+/// The request a person has to answer for `item` at `now`, or `None` when it only waits.
+///
+/// An open person gate (`waiting_gate`) comes first, with the kind `gate_kind` from
+/// [`crate::waits::classify_waiting_gate`] (plain [`PersonRequestKind::Gate`] when not given).
+/// Then the park: a sign-off, a failure (with the retry options from `retry`), a failure that is
+/// being fixed (a `Failed` request with a [`Claim`], which needs no person until the mark runs
+/// out), already fixed, or not ready. A dependency park and every other state give `None`.
+pub fn person_request(
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+    gate_kind: Option<PersonRequestKind>,
+    retry: Option<&RetryPlan>,
+    now: DateTime<Utc>,
+) -> Option<PersonRequest> {
+    let subject = Subject::QueueItem {
+        id: item.id.clone(),
+    };
+    if let Some(gate) = waiting_gate {
+        let kind = gate_kind.unwrap_or(PersonRequestKind::Gate);
+        return Some(PersonRequest {
+            asks: kind.asks(),
+            kind,
+            subject,
+            asker: Some(Subject::Run {
+                id: gate.run_id.clone(),
+            }),
+            since: gate
+                .waiting_since
+                .clone()
+                .unwrap_or_else(|| item.updated_at.clone()),
+            actions: gate_actions(gate),
+            claim: None,
+        });
+    }
+    let label = item.label();
+    let (kind, actions, claim) = match park_kind_at(item, now)? {
+        ParkKind::SignOff => (
+            PersonRequestKind::MergeSignOff { criteria_count: 0 },
+            vec![RequestAction {
+                action: ActionKind::Approve,
+                does: format!(
+                    "Signs off the PR, so the queue merges it: `conductor queue approve {label}`."
+                ),
+            }],
+            None,
+        ),
+        ParkKind::Failed => (PersonRequestKind::Failed, retry_actions(retry), None),
+        ParkKind::BeingFixed => {
+            let claim = item.being_fixed.as_ref().map(|bf| Claim {
+                // `queue fixing` doesn't record who set the mark.
+                by: Claimant::Person { name: None },
+                note: Some(bf.note.clone()),
+                since: bf.since.clone(),
+                until: Some(bf.until.clone()),
+            });
+            (PersonRequestKind::Failed, retry_actions(retry), claim)
+        }
+        ParkKind::AlreadyFixed => (
+            PersonRequestKind::AlreadyFixed,
+            vec![
+                RequestAction {
+                    action: ActionKind::CloseAsFixed,
+                    does: format!(
+                        "Closes the ticket as already fixed: \
+                         `conductor queue retry {label} --close-as-fixed`."
+                    ),
+                },
+                RequestAction {
+                    action: ActionKind::Retry {
+                        options: vec![super::RetryAction::StartOver.as_str().to_string()],
+                    },
+                    does: format!("Starts the ticket over: `conductor queue retry {label}`."),
+                },
+            ],
+            None,
+        ),
+        ParkKind::NotReady => (
+            PersonRequestKind::NotReady,
+            vec![
+                RequestAction {
+                    action: ActionKind::AnswerOnTicket {
+                        url: item.ticket_url.clone(),
+                    },
+                    does: "Answer the check's questions on the ticket; an edit or comment \
+                           checks it again."
+                        .to_string(),
+                },
+                RequestAction {
+                    action: ActionKind::StartAnyway,
+                    does: format!(
+                        "Starts the ticket without the check: `conductor queue approve {label}`."
+                    ),
+                },
+            ],
+            None,
+        ),
+        ParkKind::Waiting => return None,
+    };
+    Some(PersonRequest {
+        asks: kind.asks(),
+        kind,
+        subject,
+        asker: None,
+        since: item.updated_at.clone(),
+        actions,
+        claim,
+    })
+}
+
+/// Approve or reject an open gate.
+fn gate_actions(gate: &WaitGateSummary) -> Vec<RequestAction> {
+    vec![
+        RequestAction {
+            action: ActionKind::Approve,
+            does: format!(
+                "Approves the gate, so the run goes on: `{}`.",
+                gate.approve_command()
+            ),
+        },
+        RequestAction {
+            action: ActionKind::Reject,
+            does: format!(
+                "Rejects the gate, which fails the run unless the gate continues on a rejection: \
+                 `conductor workflow gate-reject {} --step-id {}`.",
+                gate.run_id, gate.step_id
+            ),
+        },
+    ]
+}
+
+/// A retry with the plan's options, the recommended one first. No plan, no action.
+fn retry_actions(retry: Option<&RetryPlan>) -> Vec<RequestAction> {
+    let Some(plan) = retry else {
+        return Vec::new();
+    };
+    let Some(recommended) = plan.recommended() else {
+        return Vec::new();
+    };
+    vec![RequestAction {
+        action: ActionKind::Retry {
+            options: plan
+                .options
+                .iter()
+                .map(|o| o.action.as_str().to_string())
+                .collect(),
+        },
+        does: recommended.description.clone(),
+    }]
+}
+
+/// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
+/// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
+/// conductor decides itself or an answered gate), it failed, it needs a sign-off, or its run
+/// found it already fixed and a person confirms that (#3891), or its check held it as not ready
+/// (#3872). An item that
+/// only waits (for a slot after an answer, for a merge, behind another item, for another item to
+/// merge after `queue retry --after`, or while it is marked as being fixed, #3877) doesn't. `queue
+/// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
+/// they cover only failed, sign-off and already-fixed items, which always need a person.
+pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
+    needs_person_reason(item, waiting_gate).is_some()
+}
+
+/// Why an item needs a person (#3867). [`needs_person`] is `needs_person_reason(..).is_some()`,
+/// so callers that need the cause (`queue wait`, the colors of `queue status`) map from this one
+/// result instead of re-deriving it. It derives from the item's person request
+/// ([`person_request`], #3924): see [`NeedsPerson::from_request`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsPerson {
+    /// A gate a person has to answer is open.
+    Gate,
+    /// The item failed.
+    Failure,
+    /// The item's PR needs a sign-off.
+    SignOff,
+    /// The item's run found its ticket already fixed; a person confirms and closes it.
+    AlreadyFixed,
+    /// The item's check found its ticket not ready (#3872); a person answers or starts it anyway.
+    NotReady,
+}
+
+impl NeedsPerson {
+    /// The reason `req` gives if it needs a person at `now`, or `None` while a claim holds it.
+    pub fn of_request(req: &PersonRequest, from_gate: bool, now: DateTime<Utc>) -> Option<Self> {
+        req.needs_person_at(now)
+            .then(|| Self::from_request(req, from_gate))
+    }
+
+    /// The reason a person request gives: a request from an open gate (`from_gate`) is
+    /// [`NeedsPerson::Gate`] whatever its kind, and so is any kind a park doesn't give.
+    pub fn from_request(req: &PersonRequest, from_gate: bool) -> Self {
+        if from_gate {
+            return NeedsPerson::Gate;
+        }
+        match req.kind {
+            PersonRequestKind::Failed => NeedsPerson::Failure,
+            PersonRequestKind::MergeSignOff { .. } => NeedsPerson::SignOff,
+            PersonRequestKind::AlreadyFixed => NeedsPerson::AlreadyFixed,
+            PersonRequestKind::NotReady => NeedsPerson::NotReady,
+            _ => NeedsPerson::Gate,
+        }
+    }
+}
+
+/// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first. The
+/// item's person request ([`person_request`]), unless a claim holds it (a
+/// failure marked as being fixed, until the mark runs out).
+pub fn needs_person_reason(
+    item: &QueueItem,
+    waiting_gate: Option<&WaitGateSummary>,
+) -> Option<NeedsPerson> {
+    let now = Utc::now();
+    let req = person_request(item, waiting_gate, None, None, now)?;
+    NeedsPerson::of_request(&req, waiting_gate.is_some(), now)
+}

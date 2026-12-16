@@ -16,7 +16,6 @@ use super::check::CheckState;
 use super::{list_items, park_item, set_state, ParkedFrom, QueueItem, QueueState, SignOff};
 use crate::db::query_collect;
 use crate::error::Result;
-use crate::workflow::WaitGateSummary;
 
 /// What a [`reconcile_parked`] pass changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,7 +102,7 @@ fn stored_park_kind(item: &QueueItem) -> Option<ParkKind> {
 /// A root of the dependency parks: the item failed (being fixed or not), its PR needs a
 /// sign-off, it waits for a person to confirm it is already fixed, or its check held it as not
 /// ready. Whether an item needs a person, which also counts an
-/// open gate, is [`needs_person`].
+/// open gate, is [`super::person::needs_person`].
 pub(super) fn is_root(item: &QueueItem) -> bool {
     matches!(
         park_kind(item),
@@ -115,53 +114,6 @@ pub(super) fn is_root(item: &QueueItem) -> bool {
                 | ParkKind::NotReady
         )
     )
-}
-
-/// Whether `item` needs a person now (#3867): its run or merge waits at a gate a person has to
-/// answer and hasn't (`waiting_gate`, from the open-gate lookup, which never counts a gate
-/// conductor decides itself or an answered gate), it failed, it needs a sign-off, or its run
-/// found it already fixed and a person confirms that (#3891), or its check held it as not ready
-/// (#3872). An item that
-/// only waits (for a slot after an answer, for a merge, behind another item, for another item to
-/// merge after `queue retry --after`, or while it is marked as being fixed, #3877) doesn't. `queue
-/// status` and `queue wait` ask this. The runner's park and `queue.empty` notifications don't:
-/// they cover only failed, sign-off and already-fixed items, which always need a person.
-pub fn needs_person(item: &QueueItem, waiting_gate: Option<&WaitGateSummary>) -> bool {
-    needs_person_reason(item, waiting_gate).is_some()
-}
-
-/// Why an item needs a person (#3867). [`needs_person`] is `needs_person_reason(..).is_some()`,
-/// so callers that need the cause (`queue wait`, the colors of `queue status`) map from this one
-/// result instead of re-deriving it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NeedsPerson {
-    /// A gate a person has to answer is open.
-    Gate,
-    /// The item failed.
-    Failure,
-    /// The item's PR needs a sign-off.
-    SignOff,
-    /// The item's run found its ticket already fixed; a person confirms and closes it.
-    AlreadyFixed,
-    /// The item's check found its ticket not ready (#3872); a person answers or starts it anyway.
-    NotReady,
-}
-
-/// The reason `item` needs a person now, or `None` when it doesn't. A gate comes first.
-pub fn needs_person_reason(
-    item: &QueueItem,
-    waiting_gate: Option<&WaitGateSummary>,
-) -> Option<NeedsPerson> {
-    if waiting_gate.is_some() {
-        return Some(NeedsPerson::Gate);
-    }
-    match park_kind(item) {
-        Some(ParkKind::Failed) => Some(NeedsPerson::Failure),
-        Some(ParkKind::SignOff) => Some(NeedsPerson::SignOff),
-        Some(ParkKind::AlreadyFixed) => Some(NeedsPerson::AlreadyFixed),
-        Some(ParkKind::NotReady) => Some(NeedsPerson::NotReady),
-        _ => None,
-    }
 }
 
 /// The reason a dependency park shows. It names only the root, which may have failed, need a

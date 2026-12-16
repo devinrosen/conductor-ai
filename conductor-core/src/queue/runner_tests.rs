@@ -4194,6 +4194,27 @@ impl Fixture {
     }
 }
 
+/// Check that the item's person request in a snapshot agrees with `needs_person` (#3924): it
+/// needs a person exactly when `needs_person` says so, and is set exactly then unless a claim
+/// holds it.
+fn request_agrees(f: &Fixture, item: &QueueItem) {
+    let needs = needs_person(item, None);
+    let request = snapshot(&f.conn, &f.config)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.item.id == item.id)
+        .and_then(|e| e.person_request);
+    let label = item.label();
+    assert_eq!(
+        request.as_ref().is_some_and(|r| r.needs_person()),
+        needs,
+        "{label}: {request:?}"
+    );
+    if request.as_ref().is_none_or(|r| r.claim.is_none()) {
+        assert_eq!(request.is_some(), needs, "{label}: {request:?}");
+    }
+}
+
 #[test]
 fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm_not_as_failed() {
     let (f, run) = Fixture::already_fixed_with_a_dependent();
@@ -4203,6 +4224,7 @@ fn an_already_fixed_run_parks_the_item_for_a_person_to_confirm_not_as_failed() {
     assert_eq!(park_kind(&one), Some(ParkKind::AlreadyFixed));
     assert_eq!(one.shown_state(), "already-fixed");
     assert!(needs_person(&one, None));
+    request_agrees(&f, &one);
     assert_eq!(
         needs_person_reason(&one, None),
         Some(NeedsPerson::AlreadyFixed)
@@ -4341,6 +4363,7 @@ fn closing_as_fixed_closes_the_issue_finishes_the_item_and_its_dependent_starts(
     assert_eq!(one.parked_from, None);
     assert_eq!(park_kind(&one), None);
     assert!(!needs_person(&one, None));
+    request_agrees(&f, &one);
     // The record of why stays with the closed item.
     assert_eq!(
         one.already_fixed
@@ -4517,6 +4540,7 @@ fn retry_after_waits_for_the_other_item_then_starts_over_on_the_new_base() {
     f.first_run_fails();
     let one = f.item(1);
     assert!(needs_person(&one, None));
+    request_agrees(&f, &one);
 
     let outcome = f
         .retry_after("alpha#1", RetryRequest::Default, "alpha#2")
@@ -4532,6 +4556,7 @@ fn retry_after_waits_for_the_other_item_then_starts_over_on_the_new_base() {
     let one = f.item(1);
     assert_eq!(one.state, QueueState::Pending);
     assert!(!needs_person(&one, None));
+    request_agrees(&f, &one);
     assert_eq!(one.parked_reason, None);
     // Its run is kept until the release, so a failed wait still offers a resume.
     assert!(one.workflow_run_id.is_some());
@@ -4644,6 +4669,7 @@ fn a_waiting_retry_is_failed_again_when_the_other_item_fails() {
     assert_eq!(one.parked_from, Some(ParkedFrom::Run));
     assert_eq!(one.after, None);
     assert!(needs_person(&one, None));
+    request_agrees(&f, &one);
     let reason = one.parked_reason.unwrap();
     assert!(
         reason.starts_with("alpha#2, which it waited on, failed: ") && reason.contains("tests"),
@@ -4862,6 +4888,18 @@ fn an_item_being_fixed_waits_needs_no_person_and_holds_its_dependents() {
     assert_eq!(park_kind(&marked), Some(ParkKind::BeingFixed));
     assert_eq!(marked.shown_state(), "waiting");
     assert!(!needs_person(&marked, None));
+    request_agrees(&f, &marked);
+    let request = snapshot(&f.conn, &f.config)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.item.id == marked.id)
+        .and_then(|e| e.person_request)
+        .unwrap();
+    assert_eq!(request.kind, crate::waits::PersonRequestKind::Failed);
+    assert_eq!(
+        request.claim.as_ref().and_then(|c| c.note.as_deref()),
+        Some("fixing the test on the PR")
+    );
     assert!(marked.being_fixed_now().is_some());
 
     f.tick();
@@ -4916,6 +4954,7 @@ fn a_being_fixed_mark_that_runs_out_needs_a_person_again_and_is_announced_once()
     assert_eq!(one.being_fixed, None);
     assert_eq!(one.state, QueueState::Parked);
     assert!(needs_person(&one, None));
+    request_agrees(&f, &one);
     {
         let parked = f.host.parked.borrow();
         assert_eq!(parked.len(), 2);
@@ -5267,6 +5306,7 @@ fn a_ticket_that_isnt_ready_is_held_and_the_others_go_on() {
         needs_person_reason(&held, None),
         Some(NeedsPerson::NotReady)
     );
+    request_agrees(&f, &held);
     assert_eq!(f.item(2).shown_state(), "waiting");
     assert!(
         f.host.parked.borrow().is_empty(),
