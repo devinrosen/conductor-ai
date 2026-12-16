@@ -57,6 +57,30 @@ fn repo_not_found(slug: impl Into<String>) -> impl FnOnce(rusqlite::Error) -> Co
     }
 }
 
+/// The slug of the repo with this id, for callers that have no [`Config`].
+pub(crate) fn slug_by_id(conn: &Connection, id: &str) -> Result<String> {
+    conn.query_row(
+        "SELECT slug FROM repos WHERE id = :id",
+        named_params! { ":id": id },
+        |row| row.get(0),
+    )
+    .map_err(repo_not_found(id))
+}
+
+/// Replace a repo's saved remote URL, for callers that have no [`Config`].
+pub(crate) fn set_remote_url(conn: &Connection, repo_id: &str, remote_url: &str) -> Result<()> {
+    let affected = conn.execute(
+        "UPDATE repos SET remote_url = :url WHERE id = :id",
+        named_params! { ":url": remote_url, ":id": repo_id },
+    )?;
+    if affected == 0 {
+        return Err(ConductorError::RepoNotFound {
+            slug: repo_id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 pub struct RepoManager<'a> {
     conn: &'a Connection,
     config: &'a Config,
@@ -943,6 +967,32 @@ mod tests {
             .set_allow_agent_issue_creation("fake-repo-id", true)
             .unwrap_err();
         assert!(matches!(err, ConductorError::RepoNotFound { .. }));
+    }
+
+    // ── set_remote_url / slug_by_id ────────────────────────────────────
+
+    #[test]
+    fn test_set_remote_url_and_slug_by_id() {
+        let conn = crate::test_helpers::setup_db();
+        let config = Config::default();
+
+        set_remote_url(&conn, "r1", "https://github.com/new/apple.git").unwrap();
+
+        let repo = RepoManager::new(&conn, &config).get_by_id("r1").unwrap();
+        assert_eq!(repo.remote_url, "https://github.com/new/apple.git");
+        assert_eq!(slug_by_id(&conn, "r1").unwrap(), "test-repo");
+    }
+
+    #[test]
+    fn test_set_remote_url_and_slug_by_id_not_found() {
+        let conn = setup_db();
+
+        for err in [
+            set_remote_url(&conn, "nope", "url").unwrap_err(),
+            slug_by_id(&conn, "nope").unwrap_err(),
+        ] {
+            assert!(matches!(err, ConductorError::RepoNotFound { .. }));
+        }
     }
 
     // ── derive_slug_from_url ──────────────────────────────────────────
