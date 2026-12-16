@@ -109,7 +109,7 @@ pub use manager::queries::{
     list_active_workflow_runs_for_repo, list_all_waiting_gate_steps, list_all_workflow_runs,
     list_all_workflow_runs_filtered_paginated, list_child_workflow_runs,
     list_pending_usage_resumes, list_root_workflow_runs, list_runs_by_status,
-    list_waiting_gate_steps_for_repo, list_workflow_runs, list_workflow_runs_by_repo_id,
+    list_workflow_runs, list_workflow_runs_by_repo_id,
     list_workflow_runs_by_repo_id_filtered, list_workflow_runs_filtered,
     list_workflow_runs_filtered_paginated, list_workflow_runs_for_repo,
     list_workflow_runs_for_scope, list_workflow_runs_for_worktree, list_workflow_runs_page,
@@ -178,7 +178,7 @@ pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ConductorWorkflowRun,
-    PendingGateRow, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
+    RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
     WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
     WorkflowRunStepWithMetrics,
 };

@@ -558,7 +558,7 @@ impl App {
     }
 
     /// Open the feedback modal for a given request, with a configurable title prefix.
-    fn open_feedback_modal(&mut self, fb: &FeedbackRequest, title_prefix: &str) {
+    pub(super) fn open_feedback_modal(&mut self, fb: &FeedbackRequest, title_prefix: &str) {
         use conductor_core::agent::FeedbackType;
 
         let format_opts = |opts: &[conductor_core::agent::FeedbackOption]| -> String {
@@ -591,6 +591,8 @@ impl App {
             textarea: Box::new(textarea),
             on_submit: InputAction::FeedbackResponse {
                 feedback_id: fb.id.clone(),
+                feedback_type: fb.feedback_type.clone(),
+                options: fb.options.clone(),
             },
         };
     }

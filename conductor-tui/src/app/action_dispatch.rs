@@ -820,6 +820,7 @@ impl App {
             Action::CancelWorkflow => self.handle_cancel_workflow(),
             Action::DeleteWorkflowRun => self.handle_delete_workflow_run(),
             Action::ApproveGate => self.handle_approve_gate(),
+            Action::AnswerNeedsYouQuestion => self.answer_needs_you_question(),
             Action::RejectGate => self.handle_reject_gate(),
             Action::ViewWorkflowDef => self.handle_view_workflow_def(),
             Action::EditWorkflowDef => self.handle_edit_workflow_def(),
@@ -1056,6 +1057,7 @@ impl App {
                 self.state.data.workflow_run_estimates = payload.workflow_run_estimates;
                 self.state.data.completed_token_totals_by_worktree =
                     payload.completed_token_totals_by_worktree;
+                self.apply_needs_you(payload.needs_you);
                 self.refresh_pending_feedback();
                 self.refresh_pending_repo_feedback();
                 self.state.data.rebuild_maps();
@@ -1064,6 +1066,10 @@ impl App {
                 self.state.rebuild_filtered_tickets();
                 self.clamp_indices();
                 // Always redraw since workflow column is persistent across all views.
+                return true;
+            }
+            Action::NeedsYouLoaded(view) => {
+                self.apply_needs_you(*view);
                 return true;
             }
             Action::TicketSyncComplete { repo_slug, count } => {
@@ -1287,6 +1293,7 @@ impl App {
                     self.state.modal = Modal::None;
                     self.state.status_message = Some(gate_answer_status("Gate approved", after));
                     self.reload_workflow_steps();
+                    self.reload_needs_you();
                 }
                 Err(e) => {
                     self.state.modal = Modal::Error {
@@ -1294,6 +1301,7 @@ impl App {
                     };
                     // The gate may have been answered elsewhere meanwhile.
                     self.reload_workflow_steps();
+                    self.reload_needs_you();
                 }
             },
             Action::GateRejectComplete { result } => match result {
@@ -1301,6 +1309,7 @@ impl App {
                     self.state.modal = Modal::None;
                     self.state.status_message = Some(gate_answer_status("Gate rejected", after));
                     self.reload_workflow_steps();
+                    self.reload_needs_you();
                 }
                 Err(e) => {
                     self.state.modal = Modal::Error {
@@ -1308,6 +1317,7 @@ impl App {
                     };
                     // The gate may have been answered elsewhere meanwhile.
                     self.reload_workflow_steps();
+                    self.reload_needs_you();
                 }
             },
             Action::RepoUnregisterComplete { repo_slug, result } => {

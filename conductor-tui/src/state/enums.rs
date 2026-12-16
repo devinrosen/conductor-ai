@@ -167,6 +167,7 @@ impl RepoDetailFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowsFocus {
     Defs,
+    /// The Needs you pane at the top of the workflow column: every open person request.
     Gates,
     Runs,
 }
@@ -179,7 +180,7 @@ pub enum TargetType {
 }
 
 impl WorkflowsFocus {
-    /// Cycle forward: Gates → Runs → Defs → Gates, skipping Gates when empty.
+    /// Cycle forward: Gates (Needs you) → Runs → Defs → Gates, skipping Gates when empty.
     pub fn next_for_gates(self, has_gates: bool) -> Self {
         match self {
             Self::Gates => Self::Runs,
@@ -194,7 +195,7 @@ impl WorkflowsFocus {
         }
     }
 
-    /// Cycle backward: Defs → Runs → Gates → Defs, skipping Gates when empty.
+    /// Cycle backward: Defs → Runs → Gates (Needs you) → Defs, skipping Gates when empty.
     pub fn prev_for_gates(self, has_gates: bool) -> Self {
         match self {
             Self::Defs => Self::Runs,
@@ -642,9 +643,13 @@ pub enum InputAction {
     SetRepoModel {
         slug: String,
     },
-    /// Submit a response to a pending feedback request.
+    /// Submit a response to a pending feedback request. Carries the request's type and
+    /// options, which turn the typed answer into the stored one, so a question from the Needs
+    /// you list is answered with its own, not the selected worktree's.
     FeedbackResponse {
         feedback_id: String,
+        feedback_type: conductor_core::agent::FeedbackType,
+        options: Option<Vec<conductor_core::agent::FeedbackOption>>,
     },
     /// Second step: model picker for workflow runs.
     /// Carries the workflow target + inputs through the modal roundtrip.

@@ -138,9 +138,9 @@ impl App {
             self.state.detail_pr_index = pr_len - 1;
         }
 
-        let gate_len = self.state.detail_gates.len();
-        if gate_len > 0 && self.state.detail_gate_index >= gate_len {
-            self.state.detail_gate_index = gate_len - 1;
+        let needs_you_len = self.state.needs_you.rows.len();
+        if needs_you_len > 0 && self.state.needs_you_index >= needs_you_len {
+            self.state.needs_you_index = needs_you_len - 1;
         }
     }
 
@@ -212,7 +212,7 @@ impl App {
                 if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
                     self.state.workflow_def_focus = WorkflowDefFocus::List;
                 } else {
-                    let has_gates = !self.state.detail_gates.is_empty();
+                    let has_gates = !self.state.needs_you.rows.is_empty();
                     self.state.workflows_focus =
                         self.state.workflows_focus.next_for_gates(has_gates);
                 }
@@ -243,7 +243,7 @@ impl App {
                 {
                     self.state.workflow_def_focus = WorkflowDefFocus::List;
                 } else {
-                    let has_gates = !self.state.detail_gates.is_empty();
+                    let has_gates = !self.state.needs_you.rows.is_empty();
                     self.state.workflows_focus =
                         self.state.workflows_focus.prev_for_gates(has_gates);
                 }
@@ -308,7 +308,7 @@ impl App {
                 }
             }
             WorkflowsFocus::Gates => {
-                self.state.detail_gate_index = self.state.detail_gate_index.saturating_sub(1);
+                self.state.needs_you_index = self.state.needs_you_index.saturating_sub(1);
             }
             WorkflowsFocus::Runs => {
                 self.state.workflow_run_index = self.state.workflow_run_index.saturating_sub(1);
@@ -346,13 +346,66 @@ impl App {
             }
             WorkflowsFocus::Gates => {
                 clamp_increment(
-                    &mut self.state.detail_gate_index,
-                    self.state.detail_gates.len(),
+                    &mut self.state.needs_you_index,
+                    self.state.needs_you.rows.len(),
                 );
             }
             WorkflowsFocus::Runs => {
                 let visible_len = self.state.visible_workflow_run_rows_len();
                 clamp_increment(&mut self.state.workflow_run_index, visible_len);
+            }
+        }
+    }
+
+    /// Enter on the Needs you pane: open the gate's approve/reject, the question's answer, or
+    /// show a queue item's recommended command. Reads nothing: the row holds what it needs.
+    pub(super) fn select_needs_you_row(&mut self) {
+        let Some(row) = self.state.needs_you.rows.get(self.state.needs_you_index) else {
+            return;
+        };
+        match row.target.clone() {
+            crate::state::NeedsYouTarget::Gate {
+                run_id,
+                step_id,
+                gate_prompt,
+                options,
+            } => {
+                self.state.modal = super::workflow_management::gate_action_modal(
+                    run_id,
+                    step_id,
+                    gate_prompt,
+                    options,
+                );
+            }
+            crate::state::NeedsYouTarget::Question(fb) => {
+                self.open_feedback_modal(&fb, "Agent Feedback");
+            }
+            crate::state::NeedsYouTarget::Queue { command } => {
+                self.state.status_message = Some(
+                    command.unwrap_or_else(|| "See conductor queue status".to_string()),
+                );
+            }
+            crate::state::NeedsYouTarget::Gone => {
+                self.state.status_message = Some("Already answered — refreshing".to_string());
+                self.reload_needs_you();
+            }
+        }
+    }
+
+    /// `f` on the Needs you pane: answer the selected row's question. Any other row shows
+    /// what `f` is for.
+    pub(super) fn answer_needs_you_question(&mut self) {
+        let question = match self.state.needs_you.rows.get(self.state.needs_you_index) {
+            Some(crate::state::NeedsYouRow {
+                target: crate::state::NeedsYouTarget::Question(fb),
+                ..
+            }) => Some(fb.clone()),
+            _ => None,
+        };
+        match question {
+            Some(fb) => self.open_feedback_modal(&fb, "Agent Feedback"),
+            None => {
+                self.state.status_message = Some("f answers an agent's question".to_string());
             }
         }
     }
@@ -389,25 +442,7 @@ impl App {
                     self.state.view = View::WorkflowDefDetail;
                 }
             }
-            WorkflowsFocus::Gates => {
-                if let Some(gate) = self.state.detail_gates.get(self.state.detail_gate_index) {
-                    let run_id = gate.step.workflow_run_id.clone();
-                    if let Some(run) = self
-                        .state
-                        .data
-                        .workflow_runs
-                        .iter()
-                        .find(|r| r.id == run_id)
-                    {
-                        let worktree_id = run.worktree_id.clone();
-                        let run_id = run.id.clone();
-                        self.enter_workflow_run_detail(run_id, worktree_id);
-                    } else {
-                        self.state.status_message =
-                            Some("Workflow run not found — try refreshing".to_string());
-                    }
-                }
-            }
+            WorkflowsFocus::Gates => self.select_needs_you_row(),
             WorkflowsFocus::Runs => {
                 let visible = self.state.visible_workflow_run_rows();
                 if let Some(row) = visible.get(self.state.workflow_run_index) {
@@ -854,7 +889,6 @@ impl App {
                     );
                 }
             }
-            self.rebuild_detail_gates();
             self.state.rebuild_filtered_tickets();
             self.state.repo_detail_focus = RepoDetailFocus::Worktrees;
             self.state.view = View::RepoDetail;
@@ -1114,24 +1148,52 @@ mod tests {
         }
     }
 
-    fn make_gate(
-        id: &str,
-        run_id: &str,
-        step_name: &str,
-    ) -> conductor_core::workflow::PendingGateRow {
-        let base = crate::state::tests::make_wf_step(id, run_id, step_name, 0);
-        conductor_core::workflow::PendingGateRow {
-            step: conductor_core::workflow::WorkflowRunStep {
-                role: "worker".into(),
-                status: conductor_core::workflow::WorkflowStepStatus::Waiting,
-                ..base
-            },
-            workflow_name: "test-wf".into(),
-            target_label: None,
-            branch: None,
-            ticket_ref: None,
-            workflow_title: None,
+    /// A Needs you row whose request is answered by `target`.
+    fn needs_you_row(target: crate::state::NeedsYouTarget) -> crate::state::NeedsYouRow {
+        crate::state::NeedsYouRow {
+            label: "Gate",
+            subject: "repo#1".into(),
+            asks: "Answer the gate the run waits at.".into(),
+            claim_note: None,
+            since: "2026-12-16T10:00:00Z".into(),
+            target,
         }
+    }
+
+    fn gate_target(run_id: &str, step_id: &str) -> crate::state::NeedsYouTarget {
+        crate::state::NeedsYouTarget::Gate {
+            run_id: run_id.into(),
+            step_id: step_id.into(),
+            gate_prompt: "Ship it?".into(),
+            options: vec!["a".into(), "b".into()],
+        }
+    }
+
+    fn question_target() -> crate::state::NeedsYouTarget {
+        crate::state::NeedsYouTarget::Question(Box::new(
+            conductor_core::agent::FeedbackRequest {
+                id: "fb1".into(),
+                run_id: "a1".into(),
+                prompt: "Which base?".into(),
+                response: None,
+                status: conductor_core::agent::FeedbackStatus::Pending,
+                created_at: "2026-12-16T10:00:00Z".into(),
+                responded_at: None,
+                feedback_type: conductor_core::agent::FeedbackType::Confirm,
+                options: None,
+                timeout_secs: None,
+            },
+        ))
+    }
+
+    /// An app with the Needs you pane focused, holding `rows`.
+    fn app_on_needs_you(rows: Vec<crate::state::NeedsYouRow>) -> App {
+        let mut app = make_test_app();
+        app.state.needs_you.rows = rows;
+        app.state.needs_you_index = 0;
+        app.state.column_focus = ColumnFocus::Workflow;
+        app.state.workflows_focus = WorkflowsFocus::Gates;
+        app
     }
 
     fn make_test_worktree(
@@ -1411,7 +1473,7 @@ mod tests {
         app.state.column_focus = ColumnFocus::Workflow;
         app.state.workflows_focus = WorkflowsFocus::Defs;
         // Add a gate so Gates pane is visible
-        app.state.detail_gates = vec![make_gate("s1", "run1", "gate1")];
+        app.state.needs_you.rows = vec![needs_you_row(gate_target("run1", "s1"))];
         app.next_panel();
         assert_eq!(app.state.workflows_focus, WorkflowsFocus::Gates);
         app.next_panel();
@@ -1537,13 +1599,13 @@ mod tests {
         let mut app = make_test_app();
         app.state.column_focus = ColumnFocus::Workflow;
         app.state.workflows_focus = WorkflowsFocus::Gates;
-        app.state.detail_gate_index = 0;
-        app.state.detail_gates = vec![
-            make_gate("s1", "run1", "gate1"),
-            make_gate("s2", "run1", "gate2"),
+        app.state.needs_you_index = 0;
+        app.state.needs_you.rows = vec![
+            needs_you_row(gate_target("run1", "s1")),
+            needs_you_row(gate_target("run1", "s2")),
         ];
         app.move_down();
-        assert_eq!(app.state.detail_gate_index, 1);
+        assert_eq!(app.state.needs_you_index, 1);
     }
 
     // ── select ────────────────────────────────────────────────────────
@@ -1797,25 +1859,6 @@ mod tests {
     }
 
     #[test]
-    fn gates_navigation_syncs_arc_when_worktree_unset() {
-        let mut app = make_test_app();
-        app.state.selected_worktree_id = None;
-        let run = make_test_run_with_worktree("run1", "wt1");
-        app.state.data.workflow_runs = vec![run];
-        app.state.detail_gates = vec![make_gate("s1", "run1", "gate1")];
-        app.state.detail_gate_index = 0;
-        app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Gates;
-        app.workflow_column_select();
-        assert_eq!(
-            *app.selected_worktree_id_shared.lock().unwrap(),
-            Some("wt1".into()),
-            "shared Arc must reflect the worktree assigned during Gates navigation"
-        );
-        assert_eq!(app.state.view, View::WorkflowRunDetail);
-    }
-
-    #[test]
     fn runs_navigation_skips_arc_sync_when_worktree_already_set() {
         let mut app = make_test_app();
         app.state.selected_worktree_id = Some("existing".into());
@@ -1914,25 +1957,6 @@ mod tests {
     }
 
     #[test]
-    fn gates_navigation_syncs_arc_when_run_worktree_id_is_none() {
-        let mut app = make_test_app();
-        app.state.selected_worktree_id = None;
-        let run = make_test_run_without_worktree("run1");
-        app.state.data.workflow_runs = vec![run];
-        app.state.detail_gates = vec![make_gate("s1", "run1", "gate1")];
-        app.state.detail_gate_index = 0;
-        app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Gates;
-        app.workflow_column_select();
-        assert_eq!(
-            *app.selected_worktree_id_shared.lock().unwrap(),
-            None,
-            "Arc must be synced to None when run has no worktree_id"
-        );
-        assert_eq!(app.state.view, View::WorkflowRunDetail);
-    }
-
-    #[test]
     fn enter_on_workflow_step_drills_into_child_run() {
         use conductor_core::workflow::STEP_ROLE_WORKFLOW;
         let mut app = make_test_app();
@@ -1958,19 +1982,74 @@ mod tests {
         );
     }
 
+    // ── Needs you pane (#3930) ────────────────────────────────────────
+
     #[test]
-    fn gates_navigation_shows_status_when_run_not_found() {
-        let mut app = make_test_app();
-        // Gate references run "missing-run" but workflow_runs is empty
-        app.state.detail_gates = vec![make_gate("s1", "missing-run", "gate1")];
-        app.state.detail_gate_index = 0;
-        app.state.column_focus = ColumnFocus::Workflow;
-        app.state.workflows_focus = WorkflowsFocus::Gates;
+    fn enter_on_a_needs_you_gate_opens_its_approve_reject() {
+        let mut app = app_on_needs_you(vec![needs_you_row(gate_target("run1", "s1"))]);
         app.workflow_column_select();
+        match &app.state.modal {
+            Modal::GateAction {
+                run_id,
+                step_id,
+                gate_prompt,
+                options,
+                selected,
+                ..
+            } => {
+                assert_eq!(run_id, "run1");
+                assert_eq!(step_id, "s1");
+                assert_eq!(gate_prompt, "Ship it?");
+                assert_eq!(options.len(), 2);
+                assert_eq!(selected, &vec![false, false]);
+            }
+            other => panic!("expected GateAction, got {other:?}"),
+        }
         assert_eq!(app.state.view, View::Dashboard, "view must not change");
+    }
+
+    #[test]
+    fn enter_and_f_on_a_needs_you_question_open_its_answer() {
+        let mut app = app_on_needs_you(vec![needs_you_row(question_target())]);
+        app.workflow_column_select();
+        match &app.state.modal {
+            Modal::AgentPrompt { on_submit, .. } => assert!(matches!(
+                on_submit,
+                crate::state::InputAction::FeedbackResponse {
+                    feedback_id,
+                    feedback_type: conductor_core::agent::FeedbackType::Confirm,
+                    ..
+                } if feedback_id == "fb1"
+            )),
+            other => panic!("expected AgentPrompt, got {other:?}"),
+        }
+
+        app.state.modal = Modal::None;
+        app.answer_needs_you_question();
+        assert!(matches!(app.state.modal, Modal::AgentPrompt { .. }));
+    }
+
+    #[test]
+    fn enter_on_a_needs_you_queue_row_shows_the_command() {
+        let command = "conductor queue retry conductor-ai#3924 --from-step workflow:verify";
+        let mut app = app_on_needs_you(vec![needs_you_row(
+            crate::state::NeedsYouTarget::Queue {
+                command: Some(command.into()),
+            },
+        )]);
+        app.workflow_column_select();
+        assert!(matches!(app.state.modal, Modal::None));
+        assert_eq!(app.state.status_message.as_deref(), Some(command));
+    }
+
+    #[test]
+    fn f_on_a_row_that_is_not_a_question_says_what_f_does() {
+        let mut app = app_on_needs_you(vec![needs_you_row(gate_target("run1", "s1"))]);
+        app.answer_needs_you_question();
+        assert!(matches!(app.state.modal, Modal::None));
         assert_eq!(
             app.state.status_message.as_deref(),
-            Some("Workflow run not found — try refreshing"),
+            Some("f answers an agent's question")
         );
     }
 }

@@ -51,7 +51,6 @@ impl App {
                 .filter(|t| &t.repo_id == repo_id)
                 .cloned()
                 .collect();
-            self.rebuild_detail_gates();
         }
 
         self.state.rebuild_filtered_tickets();
@@ -59,18 +58,22 @@ impl App {
         self.clamp_indices();
     }
 
-    pub(super) fn rebuild_detail_gates(&mut self) {
-        if let Some(ref repo_id) = self.state.selected_repo_id.clone() {
-            self.state.detail_gates =
-                conductor_core::workflow::list_waiting_gate_steps_for_repo(&self.conn, repo_id)
-                    .unwrap_or_else(|e| {
-                        tracing::warn!("failed to load pending gates for repo {repo_id}: {e}");
-                        Vec::new()
-                    });
-        } else {
-            self.state.detail_gates = Vec::new();
+    /// Keep the Needs you list the background thread loaded, and keep its selection in range.
+    pub(super) fn apply_needs_you(&mut self, view: crate::state::NeedsYouView) {
+        self.state.needs_you = view;
+        let len = self.state.needs_you.rows.len();
+        if self.state.needs_you_index >= len {
+            self.state.needs_you_index = len.saturating_sub(1);
         }
-        self.state.detail_gate_index = 0;
+    }
+
+    /// Reload the Needs you list on a background thread with its own connection to this
+    /// app's database, so an answered request goes without waiting for the next poll.
+    pub(super) fn reload_needs_you(&self) {
+        let Some(ref tx) = self.bg_tx else { return };
+        let db_path = conductor_core::db::connection_db_path(&self.conn)
+            .unwrap_or_else(conductor_core::config::db_path);
+        crate::background::spawn_needs_you_load(tx.clone(), db_path, self.config.clone());
     }
 
     pub(super) fn reload_agent_events(&mut self) {

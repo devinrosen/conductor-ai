@@ -698,6 +698,8 @@ pub fn poll_data(
     // Return an empty map here; the loop merges in the incremental state.
     let live_turns_by_worktree = std::collections::HashMap::new();
 
+    let needs_you = crate::state::load_needs_you(&conn, &config);
+
     let action = Action::DataRefreshed(Box::new(DataRefreshedPayload {
         repos,
         worktrees,
@@ -722,6 +724,7 @@ pub fn poll_data(
         repo_agent_events_id,
         workflow_run_estimates,
         completed_token_totals_by_worktree,
+        needs_you,
     }));
     Some(PollResult {
         action,
@@ -1361,6 +1364,25 @@ pub fn spawn_pr_fetch_once(tx: BackgroundSender, remote_url: String, repo_id: St
         let _guard = PrFetchGuard;
         let prs = conductor_core::github::list_open_prs(&remote_url).unwrap_or_default();
         let _ = tx.send(Action::PrsRefreshed { repo_id, prs });
+    });
+}
+
+/// Spawn a one-shot load of the Needs you list on its own connection to `db_path`, and send
+/// `NeedsYouLoaded`. The caller passes its own connection's path, never the default home's.
+pub fn spawn_needs_you_load(
+    tx: BackgroundSender,
+    db_path: std::path::PathBuf,
+    config: conductor_core::config::Config,
+) {
+    thread::spawn(move || {
+        let view = match open_database(&db_path) {
+            Ok(conn) => crate::state::load_needs_you(&conn, &config),
+            Err(e) => {
+                tracing::warn!("needs-you: opening the database failed: {e}");
+                return;
+            }
+        };
+        let _ = tx.send(Action::NeedsYouLoaded(Box::new(view)));
     });
 }
 

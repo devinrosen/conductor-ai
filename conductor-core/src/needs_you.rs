@@ -16,7 +16,9 @@ use crate::error::{ConductorError, Result};
 use crate::queue::{self, QueueItemSource};
 use crate::repo::RepoManager;
 use crate::tickets::{Ticket, TicketSyncer};
-use crate::waits::{collect_waits, AgentQuestionSource, GateSource, PersonRequest, Subject, Wait};
+use crate::waits::{
+    collect_waits, AgentQuestionSource, GateSource, PersonRequest, ResourceWait, Subject, Wait,
+};
 use crate::worktree::{Worktree, WorktreeManager};
 
 /// Every open person request, oldest first.
@@ -66,21 +68,34 @@ pub struct RequestAbout {
 /// about. Reads the database only. A lookup for `about` that fails is logged and leaves its
 /// fields `null`, so one stale row can't fail the list.
 pub fn needs_you(conn: &Connection, config: &Config) -> Result<NeedsYou> {
+    needs_you_and_resources(conn, config).map(|(needs, _)| needs)
+}
+
+/// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
+/// TUI's Needs you list shows them as one summary line (#3930).
+pub fn needs_you_and_resources(
+    conn: &Connection,
+    config: &Config,
+) -> Result<(NeedsYou, Vec<ResourceWait>)> {
     let queue_items = QueueItemSource::new(config);
     // This order is the tie-break order for requests with the same `since`.
     let waits = collect_waits(conn, &[&GateSource, &queue_items, &AgentQuestionSource])?;
-    let requests = waits
+    let mut people = Vec::new();
+    let mut resources = Vec::new();
+    for (_, wait) in waits {
+        match wait {
+            Wait::Person(request) => people.push(request),
+            Wait::Resource(resource) => resources.push(resource),
+        }
+    }
+    let requests = people
         .into_iter()
-        .filter_map(|(_, wait)| match wait {
-            Wait::Person(request) => Some(request),
-            Wait::Resource(_) => None,
-        })
         .map(|request| NeedsYouEntry {
             about: about(conn, config, &request),
             request,
         })
         .collect();
-    Ok(NeedsYou { requests })
+    Ok((NeedsYou { requests }, resources))
 }
 
 /// What `request` is about, from its subject.
@@ -422,6 +437,23 @@ mod tests {
                 run_id: None,
                 pr_number: None,
             }
+        );
+    }
+
+    #[test]
+    fn resource_waits_come_beside_the_requests() {
+        let (conn, config) = seeded();
+        let (needs, resources) = needs_you_and_resources(&conn, &config).unwrap();
+        assert_eq!(needs, needs_you(&conn, &config).unwrap());
+        // Ticket 9 is pending with no runner: it waits on a resource, not a person.
+        assert!(!resources.is_empty(), "{resources:?}");
+        let item = queue::resolve_item(&conn, "test-repo#9").unwrap().id;
+        assert!(
+            !needs
+                .requests
+                .iter()
+                .any(|e| e.request.subject == Subject::QueueItem { id: item.clone() }),
+            "{needs:?}"
         );
     }
 

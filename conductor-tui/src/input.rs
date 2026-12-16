@@ -444,6 +444,9 @@ pub fn map_key(key: KeyEvent, state: &AppState) -> Action {
             KeyCode::Char('D') if state.workflows_focus == crate::state::WorkflowsFocus::Runs => {
                 return Action::DeleteWorkflowRun;
             }
+            KeyCode::Char('f') if state.workflows_focus == crate::state::WorkflowsFocus::Gates => {
+                return Action::AnswerNeedsYouQuestion;
+            }
             // Right / l: enter or exit the step tree pane when viewing defs.
             KeyCode::Right | KeyCode::Char('l')
                 if state.workflows_focus == crate::state::WorkflowsFocus::Defs =>
@@ -2083,6 +2086,17 @@ mod tests {
                 "{desc}: / should do nothing"
             );
         }
+    }
+
+    #[test]
+    fn f_on_the_needs_you_pane_answers_its_question() {
+        let mut state = AppState::new();
+        state.column_focus = ColumnFocus::Workflow;
+        state.workflows_focus = crate::state::WorkflowsFocus::Gates;
+        assert!(matches!(
+            map_key(key(KeyCode::Char('f')), &state),
+            Action::AnswerNeedsYouQuestion
+        ));
     }
 
     #[test]

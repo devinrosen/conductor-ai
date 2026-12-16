@@ -768,28 +768,27 @@ impl App {
                 };
                 self.spawn_set_repo_model(slug, model);
             }
-            InputAction::FeedbackResponse { feedback_id } => {
+            InputAction::FeedbackResponse {
+                feedback_id,
+                feedback_type,
+                options,
+            } => {
                 if value.is_empty() {
                     return;
                 }
-                // Convert user input based on feedback type (select → option value)
-                let resolved_value = if let Some(ref fb) = self.state.data.pending_feedback {
-                    use conductor_core::agent::normalize_feedback_response;
-                    match normalize_feedback_response(
-                        &fb.feedback_type,
-                        fb.options.as_deref(),
-                        &value,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            self.state.modal = Modal::Error {
-                                message: format!("Failed to encode feedback response: {e}"),
-                            };
-                            return;
-                        }
+                // Convert user input based on the request's type (select → option value).
+                let resolved_value = match conductor_core::agent::normalize_feedback_response(
+                    &feedback_type,
+                    options.as_deref(),
+                    &value,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.state.modal = Modal::Error {
+                            message: format!("Failed to encode feedback response: {e}"),
+                        };
+                        return;
                     }
-                } else {
-                    value.clone()
                 };
                 let mgr = AgentManager::new(&self.conn);
                 match mgr.submit_feedback(&feedback_id, &resolved_value) {
@@ -798,6 +797,7 @@ impl App {
                             Some("Feedback submitted — agent resumed".to_string());
                         self.state.data.pending_feedback = None;
                         self.refresh_data();
+                        self.reload_needs_you();
                     }
                     Err(e) => {
                         self.state.modal = Modal::Error {
@@ -1182,6 +1182,51 @@ mod tests {
             crate::config::TuiConfig::default(),
             Theme::default(),
         )
+    }
+
+    #[test]
+    fn a_feedback_answer_is_read_with_the_type_its_action_carries() {
+        use conductor_core::agent::{
+            AgentManager, FeedbackOption, FeedbackRequestParams, FeedbackType,
+        };
+        let mut app = make_app();
+        conductor_core::test_helpers::insert_test_agent_run(&app.conn, "a1", "w1");
+        let options = vec![
+            FeedbackOption {
+                value: "main".to_string(),
+                label: "Main".to_string(),
+            },
+            FeedbackOption {
+                value: "release".to_string(),
+                label: "Release".to_string(),
+            },
+        ];
+        let params = FeedbackRequestParams {
+            feedback_type: FeedbackType::SingleSelect,
+            options: Some(options.clone()),
+            timeout_secs: None,
+        };
+        let fb = AgentManager::new(&app.conn)
+            .request_feedback("a1", "Which base?", Some(&params))
+            .unwrap();
+        // The selected worktree has no pending question: the action alone says how to read "2".
+        app.state.data.pending_feedback = None;
+        app.state.modal = Modal::AgentPrompt {
+            title: "Agent Feedback: Which base?".to_string(),
+            prompt: "Which base?".to_string(),
+            textarea: Box::new(tui_textarea::TextArea::new(vec!["2".to_string()])),
+            on_submit: InputAction::FeedbackResponse {
+                feedback_id: fb.id.clone(),
+                feedback_type: FeedbackType::SingleSelect,
+                options: Some(options),
+            },
+        };
+        app.handle_input_submit();
+        let answered = AgentManager::new(&app.conn)
+            .get_feedback(&fb.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(answered.response.as_deref(), Some("release"));
     }
 
     /// on_submit action that targets the pre-seeded worktree so DB writes succeed.

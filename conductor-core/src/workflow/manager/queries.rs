@@ -7,7 +7,7 @@ use crate::db::{query_collect, sql_placeholders};
 use crate::error::{ConductorError, Result};
 
 use super::helpers::{
-    pending_gate_row_mapper, row_to_conductor_run, row_to_workflow_run, row_to_workflow_step,
+    row_to_conductor_run, row_to_workflow_run, row_to_workflow_step,
     waiting_gate_step_row_mapper,
 };
 use crate::workflow::constants::{
@@ -71,7 +71,7 @@ pub struct RunListFlags {
 const ACTIVE_WORKTREE_GUARD: &str =
     "workflow_runs.worktree_id IS NULL OR worktrees.status = 'active'";
 use crate::workflow::types::{
-    ActiveWorkflowCounts, ConductorWorkflowRun, PendingGateRow, WorkflowRunContext,
+    ActiveWorkflowCounts, ConductorWorkflowRun, WorkflowRunContext,
 };
 use crate::workflow::{WorkflowRun, WorkflowRunStep, WorkflowStepSummary};
 
@@ -1202,44 +1202,6 @@ pub fn list_all_waiting_gate_steps(
     )
 }
 
-/// List gate steps currently in `waiting` status for a specific repo.
-///
-/// Returns enriched [`PendingGateRow`] values that include the worktree branch and linked
-/// ticket source_id so the TUI can display context without additional queries.
-pub fn list_waiting_gate_steps_for_repo(
-    conn: &Connection,
-    repo_id: &str,
-) -> Result<Vec<PendingGateRow>> {
-    let active_strings = WorkflowRunStatus::active_strings();
-    let status_placeholders = sql_placeholders(active_strings.len());
-    let sql = format!(
-            "SELECT {cols}, r.workflow_name, r.target_label, wt.branch, t.source_id AS ticket_ref, r.workflow_title \
-             FROM workflow_run_steps s \
-             JOIN workflow_runs r ON r.id = s.workflow_run_id \
-             LEFT JOIN worktrees wt ON wt.id = r.worktree_id \
-             LEFT JOIN tickets t ON t.id = r.ticket_id \
-             WHERE {gate_pred} AND s.status = 'waiting' \
-             AND r.status IN ({status_placeholders}) \
-             AND (r.repo_id = ? OR wt.repo_id = ?) \
-             ORDER BY s.started_at",
-            cols = *STEP_COLUMNS_WITH_PREFIX,
-            gate_pred = gate_step_sql("s"),
-        );
-    let mut all_params: Vec<rusqlite::types::Value> = active_strings
-        .iter()
-        .map(|s| rusqlite::types::Value::Text(s.to_string()))
-        .collect();
-    // repo_id appears twice in the WHERE clause (once for r.repo_id, once for wt.repo_id)
-    all_params.push(rusqlite::types::Value::Text(repo_id.to_owned()));
-    all_params.push(rusqlite::types::Value::Text(repo_id.to_owned()));
-    crate::db::query_collect(
-        conn,
-        &sql,
-        rusqlite::params_from_iter(all_params.iter()),
-        pending_gate_row_mapper,
-    )
-}
-
 /// Batch-walk active child chains for all given root run IDs in a single recursive CTE query.
 ///
 /// Returns a map from `root_run_id` to the ordered list of `(child_id, child_workflow_name)`
@@ -1948,14 +1910,6 @@ mod tests {
         let all = super::list_all_waiting_gate_steps(&conn).unwrap();
         assert_eq!(all.len(), 1, "non-gate waiting rows must be excluded");
         assert_eq!(all[0].0.gate_type.as_deref(), Some("human_approval"));
-
-        let repo_rows = super::list_waiting_gate_steps_for_repo(&conn, "repo-null").unwrap();
-        assert_eq!(repo_rows.len(), 1, "quality_gate and actor rows excluded");
-        assert_eq!(repo_rows[0].step.id, "s-null");
-        assert_eq!(
-            repo_rows[0].step.gate_type.as_deref(),
-            Some("human_approval")
-        );
     }
 
     #[test]
