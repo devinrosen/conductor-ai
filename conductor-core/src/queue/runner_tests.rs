@@ -6040,13 +6040,6 @@ impl Fixture {
         std::fs::write(dir.join("pipeline.toml"), text).unwrap();
     }
 
-    /// Complete `alpha#n`'s running ticket run with an approved review.
-    fn finish_approved(&self, n: usize) {
-        let run = self.item(n).workflow_run_id.unwrap();
-        self.set_run_status(&run, "completed");
-        self.review(&run, true);
-    }
-
     fn assert_held(&self, n: usize) {
         let item = self.item(n);
         assert_eq!(item.state, QueueState::Parked);
