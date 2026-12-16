@@ -1192,6 +1192,17 @@ impl<'a> WorktreeManager<'a> {
     }
 
     pub fn delete(&self, repo_slug: &str, name: &str) -> Result<Worktree> {
+        self.delete_with_merge_check(repo_slug, name, crate::github::merged_pr_for_branch)
+    }
+
+    /// [`Self::delete`] with an injectable merged-PR lookup
+    /// (`(remote_url, branch) -> Option<MergedPr>`), so tests stay off the network.
+    pub(crate) fn delete_with_merge_check(
+        &self,
+        repo_slug: &str,
+        name: &str,
+        merged_pr: impl Fn(&str, &str) -> Option<MergedPr>,
+    ) -> Result<Worktree> {
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_slug(repo_slug)?;
 
@@ -1206,14 +1217,19 @@ impl<'a> WorktreeManager<'a> {
             )
             .map_err(worktree_not_found(name))?;
 
-        self.delete_internal(&repo, worktree, None)
+        self.delete_internal(&repo, worktree, None, merged_pr)
     }
 
     pub fn delete_by_id(&self, worktree_id: &str) -> Result<Worktree> {
         let worktree = self.get_by_id(worktree_id)?;
         let repo_mgr = RepoManager::new(self.conn, self.config);
         let repo = repo_mgr.get_by_id(&worktree.repo_id)?;
-        self.delete_internal(&repo, worktree, None)
+        self.delete_internal(
+            &repo,
+            worktree,
+            None,
+            crate::github::merged_pr_for_branch,
+        )
     }
 
     /// `ticket_closed_hint`: when `Some(true)` the caller already knows the
@@ -1223,10 +1239,10 @@ impl<'a> WorktreeManager<'a> {
         repo: &crate::repo::Repo,
         worktree: Worktree,
         ticket_closed_hint: Option<bool>,
+        merged_pr: impl Fn(&str, &str) -> Option<MergedPr>,
     ) -> Result<Worktree> {
-        // Determine merged vs abandoned:
-        // 1. Check if the linked ticket is closed (covers squash merges that git can't detect)
-        // 2. Fall back to git branch --merged (covers cases without a linked ticket)
+        // Merged or abandoned: a closed ticket, then a merged PR for the branch, then
+        // `git branch --merged` against the base branch (see `is_worktree_merged`).
         let ticket_closed = ticket_closed_hint.unwrap_or_else(|| {
             worktree
                 .ticket_id
@@ -1242,12 +1258,8 @@ impl<'a> WorktreeManager<'a> {
                 })
                 .unwrap_or(false)
         });
-        let is_merged = ticket_closed
-            || crate::git::is_branch_merged_local(
-                &repo.local_path,
-                &worktree.branch,
-                &repo.default_branch,
-            );
+        let (is_merged, pr_number) =
+            Self::is_worktree_merged(repo, &worktree, ticket_closed, merged_pr);
         let new_status = if is_merged {
             WorktreeStatus::Merged
         } else {
@@ -1273,10 +1285,57 @@ impl<'a> WorktreeManager<'a> {
             &repo.slug,
             &deleted_wt,
             crate::notify::WorktreeRemovedReason::from(&deleted_wt.status),
-            None,
+            pr_number,
         );
 
         Ok(deleted_wt)
+    }
+
+    /// Decide whether a worktree being deleted counts as merged, and the merged PR's
+    /// number when a PR decided it. The checks, in order:
+    /// 1. The linked ticket is closed (no network call).
+    /// 2. A merged PR for the branch exists on the GitHub remote. This covers squash and
+    ///    rebase merges and release-branch bases. A PR merged before the worktree was
+    ///    created belongs to an earlier use of the branch name and is ignored.
+    /// 3. `git branch --merged` against the worktree's base branch, then against the
+    ///    repo's default branch (repos without GitHub, or when `gh` fails).
+    fn is_worktree_merged(
+        repo: &crate::repo::Repo,
+        worktree: &Worktree,
+        ticket_closed: bool,
+        merged_pr: impl Fn(&str, &str) -> Option<MergedPr>,
+    ) -> (bool, Option<u64>) {
+        if ticket_closed {
+            return (true, None);
+        }
+
+        if let Some(pr) = merged_pr(&repo.remote_url, &worktree.branch) {
+            let reused = !pr.merged_at.is_empty()
+                && !worktree.created_at.is_empty()
+                && worktree.created_at.as_str() > pr.merged_at.as_str();
+            if !reused {
+                return (true, pr.number);
+            }
+            tracing::debug!(
+                worktree = %worktree.id,
+                branch = %worktree.branch,
+                wt_created_at = %worktree.created_at,
+                merged_at = %pr.merged_at,
+                "ignoring merged PR: worktree was created after it merged (branch reuse)"
+            );
+        }
+
+        let base = worktree
+            .base_branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .unwrap_or(&repo.default_branch);
+        let merged_into = |target: &str| {
+            crate::git::is_branch_merged_local(&repo.local_path, &worktree.branch, target)
+        };
+        let is_merged =
+            merged_into(base) || (base != repo.default_branch && merged_into(&repo.default_branch));
+        (is_merged, None)
     }
 
     /// Remove the git worktree directory and delete the associated branch (best-effort).

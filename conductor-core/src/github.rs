@@ -976,6 +976,32 @@ pub fn merged_branches_for_repo(
     parse_merged_branches_json(json, branches)
 }
 
+/// The newest merged PR whose head is `branch` on the GitHub repo at `remote_url`.
+/// Filters with `--head`, so an older PR can't fall off the page the way it can in
+/// [`merged_branches_for_repo`]. Returns `None` when the remote isn't GitHub, `gh`
+/// fails, or no merged PR exists (best-effort).
+pub fn merged_pr_for_branch(remote_url: &str, branch: &str) -> Option<MergedPr> {
+    let (owner, repo) = parse_github_remote(remote_url)?;
+    let slug = repo_slug(&owner, &repo);
+    let output = run_gh(&[
+        "pr",
+        "list",
+        "--repo",
+        &slug,
+        "--head",
+        branch,
+        "--state",
+        "merged",
+        "--json",
+        "headRefName,mergedAt,headRefOid,number",
+        "--limit",
+        "20",
+    ])
+    .ok()?;
+    let json = std::str::from_utf8(&output.stdout).ok()?;
+    parse_merged_branches_json(json, &[branch.to_string()]).remove(branch)
+}
+
 pub(crate) fn parse_merged_branches_json(
     json: &str,
     branches: &[String],
