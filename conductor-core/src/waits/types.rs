@@ -1,0 +1,530 @@
+//! The wait model's types. Everything serializes with snake_case names.
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// What a piece of work waits on, by who has to act.
+///
+/// Externally tagged: `{"person": {...}}` or `{"resource": {...}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wait {
+    /// A person has to answer.
+    Person(PersonRequest),
+    /// The work waits on something that frees up without a person.
+    Resource(ResourceWait),
+    // Agent(AgentRequest): reserved, not built. A request that an agent, not a person,
+    // can answer (#3922).
+}
+
+/// What a person is asked to do. Serialized as a top-level string `kind`, with any data
+/// (such as `criteria_count`) beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersonRequestKind {
+    /// A plan waits for its open decisions to be answered or approved.
+    PlanDecisions,
+    /// The review loop stopped without a clean review.
+    ReviewStopped,
+    /// The agent pushed back on review findings.
+    ReviewPushback,
+    /// A release waits for approval.
+    Release,
+    /// The PR changes the review pipeline, so a person signs off the merge.
+    MergeSignOff { criteria_count: u32 },
+    /// The merge waits on acceptance criteria only a person can check.
+    MergeCheck { criteria_count: u32 },
+    /// The run was started with `confirm`, so it asks before merging.
+    MergeConfirm,
+    /// A gate the mapping doesn't know more about.
+    Gate,
+    /// A ticket isn't ready to start.
+    NotReady,
+    /// The work failed and needs a decision.
+    Failed,
+    /// The ticket looks already fixed.
+    AlreadyFixed,
+    /// An agent asked a question.
+    Question,
+}
+
+fn criteria(n: u32) -> String {
+    if n == 1 {
+        "the 1 acceptance criterion".to_string()
+    } else {
+        format!("the {n} acceptance criteria")
+    }
+}
+
+impl PersonRequestKind {
+    /// The snake_case name, as serialized in `kind`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PlanDecisions => "plan_decisions",
+            Self::ReviewStopped => "review_stopped",
+            Self::ReviewPushback => "review_pushback",
+            Self::Release => "release",
+            Self::MergeSignOff { .. } => "merge_sign_off",
+            Self::MergeCheck { .. } => "merge_check",
+            Self::MergeConfirm => "merge_confirm",
+            Self::Gate => "gate",
+            Self::NotReady => "not_ready",
+            Self::Failed => "failed",
+            Self::AlreadyFixed => "already_fixed",
+            Self::Question => "question",
+        }
+    }
+
+    /// One line, written for a person, saying what they are asked to do.
+    pub fn asks(&self) -> String {
+        match self {
+            Self::PlanDecisions => {
+                "Answer the plan's open decisions, or approve it with the defaults.".into()
+            }
+            Self::ReviewStopped => {
+                "The review loop stopped before a clean review: decide whether the PR can go ahead."
+                    .into()
+            }
+            Self::ReviewPushback => {
+                "The agent pushed back on review findings: read its reasons and approve or reject."
+                    .into()
+            }
+            Self::Release => "Check the release and approve it.".into(),
+            Self::MergeSignOff { criteria_count: 0 } => {
+                "The PR changes the review pipeline: check its changes by hand and approve.".into()
+            }
+            Self::MergeSignOff { criteria_count } => format!(
+                "The PR changes the review pipeline: check its changes by hand, check {} and approve.",
+                criteria(*criteria_count)
+            ),
+            Self::MergeCheck { criteria_count } => format!(
+                "Check {} the merge waits on and approve.",
+                criteria(*criteria_count)
+            ),
+            Self::MergeConfirm => "Confirm the merge: the run was started to ask first.".into(),
+            Self::Gate => "Answer the gate the run waits at.".into(),
+            Self::NotReady => "The ticket isn't ready: fix it, or start it anyway.".into(),
+            Self::Failed => "The work failed: retry it, or decide what to do.".into(),
+            Self::AlreadyFixed => {
+                "The ticket looks already fixed: close it as fixed, or start it anyway.".into()
+            }
+            Self::Question => "An agent asked a question: reply to it.".into(),
+        }
+    }
+}
+
+/// A request for a person to act.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonRequest {
+    #[serde(flatten)]
+    pub kind: PersonRequestKind,
+    /// The work that waits.
+    pub subject: Subject,
+    /// Who asks, when it isn't the subject itself.
+    pub asker: Option<Subject>,
+    /// One line saying what the person is asked to do.
+    pub asks: String,
+    /// When the wait began, RFC 3339 or `YYYY-MM-DD HH:MM:SS` UTC.
+    pub since: String,
+    /// The answers the person can give.
+    pub actions: Vec<RequestAction>,
+    /// Someone has taken the request on.
+    pub claim: Option<Claim>,
+}
+
+impl PersonRequest {
+    /// Whether the request needs a person at `now`. A claimed request doesn't, until its
+    /// `until` passes. A claim with no `until` holds until it is released. An `until` that
+    /// can't be read counts as run out, so the request is shown.
+    pub fn needs_person_at(&self, now: DateTime<Utc>) -> bool {
+        let Some(claim) = &self.claim else {
+            return true;
+        };
+        let Some(until) = &claim.until else {
+            return false;
+        };
+        match parse_since(until) {
+            Some(until) => until <= now,
+            None => true,
+        }
+    }
+
+    /// [`Self::needs_person_at`] now.
+    pub fn needs_person(&self) -> bool {
+        self.needs_person_at(Utc::now())
+    }
+}
+
+/// Someone has taken a request on. Every key is always serialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub by: Claimant,
+    pub note: Option<String>,
+    /// When the claim was made.
+    pub since: String,
+    /// When the claim runs out. `None` holds it until it is released.
+    pub until: Option<String>,
+}
+
+/// Who holds a claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Claimant {
+    Person {
+        name: Option<String>,
+    },
+    Agent {
+        session: String,
+    },
+    // Machine { host }: reserved for workers on other machines (runkon/runkon#264), not built.
+}
+
+/// Something the work waits on that frees up without a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResourceWait {
+    /// The usage window is full until it resets.
+    Usage { resets_at: String },
+    /// A runner slot frees up after a step.
+    Slot { after_step: String },
+    /// Another ticket's PR has to merge first.
+    Merge { ticket: String, pr: Option<u64> },
+    /// Blocking tickets have to close first.
+    Blocker { tickets: Vec<String> },
+    /// A PR's checks or approvals.
+    PrChecks,
+    /// Queued behind other work.
+    InLine { position: u32 },
+    /// The runner that would start the work isn't running.
+    RunnerStopped,
+}
+
+/// The work that waits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Subject {
+    Run { id: String },
+    QueueItem { id: String },
+    AgentRun { id: String },
+}
+
+/// One answer a person can give, and what it does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestAction {
+    #[serde(flatten)]
+    pub action: ActionKind,
+    /// One line saying what the answer does.
+    pub does: String,
+}
+
+/// The answers a person request can take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ActionKind {
+    Approve,
+    Reject,
+    Retry { options: Vec<String> },
+    CloseAsFixed,
+    StartAnyway,
+    AnswerOnTicket { url: String },
+    Reply,
+}
+
+/// Parse a stored timestamp: RFC 3339, or SQLite's `YYYY-MM-DD HH:MM:SS` taken as UTC. The
+/// database holds both forms (#3076).
+pub(super) fn parse_since(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t.with_timezone(&Utc));
+    }
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .map(|t| t.and_utc())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn request(kind: PersonRequestKind, claim: Option<Claim>) -> PersonRequest {
+        PersonRequest {
+            asks: kind.asks(),
+            kind,
+            subject: Subject::Run { id: "r1".into() },
+            asker: None,
+            since: "2026-12-15T10:00:00Z".into(),
+            actions: vec![RequestAction {
+                action: ActionKind::Approve,
+                does: "Merges the PR.".into(),
+            }],
+            claim,
+        }
+    }
+
+    fn claim_until(until: Option<&str>) -> Claim {
+        Claim {
+            by: Claimant::Agent {
+                session: "s1".into(),
+            },
+            note: Some("looking".into()),
+            since: "2026-12-15T10:00:00Z".into(),
+            until: until.map(str::to_string),
+        }
+    }
+
+    fn all_kinds() -> Vec<PersonRequestKind> {
+        use PersonRequestKind::*;
+        vec![
+            PlanDecisions,
+            ReviewStopped,
+            ReviewPushback,
+            Release,
+            MergeSignOff { criteria_count: 0 },
+            MergeSignOff { criteria_count: 2 },
+            MergeCheck { criteria_count: 1 },
+            MergeCheck { criteria_count: 2 },
+            MergeConfirm,
+            Gate,
+            NotReady,
+            Failed,
+            AlreadyFixed,
+            Question,
+        ]
+    }
+
+    #[test]
+    fn person_request_has_a_top_level_kind() {
+        let r = request(PersonRequestKind::MergeSignOff { criteria_count: 2 }, None);
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["kind"], "merge_sign_off");
+        assert_eq!(v["criteria_count"], 2);
+        assert_eq!(v["subject"], json!({"type": "run", "id": "r1"}));
+        assert_eq!(v["asker"], json!(null));
+        assert_eq!(v["claim"], json!(null));
+        assert_eq!(
+            v["actions"],
+            json!([{"action": "approve", "does": "Merges the PR."}])
+        );
+        let back: PersonRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn wait_is_externally_tagged() {
+        let w = Wait::Person(request(PersonRequestKind::Gate, None));
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v["person"]["kind"], "gate");
+        assert_eq!(serde_json::from_value::<Wait>(v).unwrap(), w);
+
+        let w = Wait::Resource(ResourceWait::PrChecks);
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v, json!({"resource": {"kind": "pr_checks"}}));
+        assert_eq!(serde_json::from_value::<Wait>(v).unwrap(), w);
+    }
+
+    #[test]
+    fn every_person_kind_serializes_snake_case_and_round_trips() {
+        for kind in all_kinds() {
+            let v = serde_json::to_value(&kind).unwrap();
+            assert_eq!(v["kind"], kind.as_str(), "{kind:?}");
+            let back: PersonRequestKind = serde_json::from_value(v).unwrap();
+            assert_eq!(back, kind);
+            let r = request(kind.clone(), None);
+            let back: PersonRequest =
+                serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            assert_eq!(back, r);
+        }
+        assert_eq!(
+            serde_json::to_value(PersonRequestKind::MergeCheck { criteria_count: 3 }).unwrap(),
+            json!({"kind": "merge_check", "criteria_count": 3})
+        );
+        assert_eq!(
+            serde_json::to_value(PersonRequestKind::AlreadyFixed).unwrap(),
+            json!({"kind": "already_fixed"})
+        );
+    }
+
+    #[test]
+    fn every_resource_wait_serializes_snake_case_and_round_trips() {
+        let cases = [
+            (
+                ResourceWait::Usage {
+                    resets_at: "2026-12-15T12:00:00Z".into(),
+                },
+                json!({"kind": "usage", "resets_at": "2026-12-15T12:00:00Z"}),
+            ),
+            (
+                ResourceWait::Slot {
+                    after_step: "verify".into(),
+                },
+                json!({"kind": "slot", "after_step": "verify"}),
+            ),
+            (
+                ResourceWait::Merge {
+                    ticket: "12".into(),
+                    pr: Some(34),
+                },
+                json!({"kind": "merge", "ticket": "12", "pr": 34}),
+            ),
+            (
+                ResourceWait::Blocker {
+                    tickets: vec!["5".into()],
+                },
+                json!({"kind": "blocker", "tickets": ["5"]}),
+            ),
+            (ResourceWait::PrChecks, json!({"kind": "pr_checks"})),
+            (
+                ResourceWait::InLine { position: 2 },
+                json!({"kind": "in_line", "position": 2}),
+            ),
+            (ResourceWait::RunnerStopped, json!({"kind": "runner_stopped"})),
+        ];
+        for (wait, want) in cases {
+            let v = serde_json::to_value(&wait).unwrap();
+            assert_eq!(v, want);
+            assert_eq!(serde_json::from_value::<ResourceWait>(v).unwrap(), wait);
+        }
+    }
+
+    #[test]
+    fn subjects_and_actions_serialize_snake_case() {
+        assert_eq!(
+            serde_json::to_value(Subject::QueueItem { id: "q".into() }).unwrap(),
+            json!({"type": "queue_item", "id": "q"})
+        );
+        assert_eq!(
+            serde_json::to_value(Subject::AgentRun { id: "a".into() }).unwrap(),
+            json!({"type": "agent_run", "id": "a"})
+        );
+        let actions = [
+            (ActionKind::Reject, json!({"action": "reject", "does": "d"})),
+            (
+                ActionKind::Retry {
+                    options: vec!["from_step".into()],
+                },
+                json!({"action": "retry", "options": ["from_step"], "does": "d"}),
+            ),
+            (
+                ActionKind::CloseAsFixed,
+                json!({"action": "close_as_fixed", "does": "d"}),
+            ),
+            (
+                ActionKind::StartAnyway,
+                json!({"action": "start_anyway", "does": "d"}),
+            ),
+            (
+                ActionKind::AnswerOnTicket { url: "u".into() },
+                json!({"action": "answer_on_ticket", "url": "u", "does": "d"}),
+            ),
+            (ActionKind::Reply, json!({"action": "reply", "does": "d"})),
+        ];
+        for (action, want) in actions {
+            let a = RequestAction {
+                action,
+                does: "d".into(),
+            };
+            let v = serde_json::to_value(&a).unwrap();
+            assert_eq!(v, want);
+            assert_eq!(serde_json::from_value::<RequestAction>(v).unwrap(), a);
+        }
+    }
+
+    #[test]
+    fn claim_serializes_every_key() {
+        let c = claim_until(None);
+        let v = serde_json::to_value(&c).unwrap();
+        let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["by", "note", "since", "until"]);
+        assert_eq!(v["by"], json!({"type": "agent", "session": "s1"}));
+        assert_eq!(v["until"], json!(null));
+        assert_eq!(serde_json::from_value::<Claim>(v).unwrap(), c);
+
+        let c = Claim {
+            by: Claimant::Person { name: None },
+            note: None,
+            since: "2026-12-15 10:00:00".into(),
+            until: Some("2026-12-15 11:00:00".into()),
+        };
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["by"], json!({"type": "person", "name": null}));
+        assert_eq!(v["note"], json!(null));
+        assert_eq!(serde_json::from_value::<Claim>(v).unwrap(), c);
+    }
+
+    #[test]
+    fn claim_expiry_decides_whether_a_person_is_needed() {
+        let now = parse_since("2026-12-15T12:00:00Z").unwrap();
+        let needs = |claim| request(PersonRequestKind::Gate, claim).needs_person_at(now);
+        assert!(needs(None), "unclaimed");
+        assert!(!needs(Some(claim_until(Some("2026-12-15T13:00:00Z")))), "future");
+        assert!(!needs(Some(claim_until(Some("2026-12-15 13:00:00")))), "future, sqlite");
+        assert!(needs(Some(claim_until(Some("2026-12-15T11:00:00Z")))), "run out");
+        assert!(needs(Some(claim_until(Some("2026-12-15 11:00:00")))), "run out, sqlite");
+        assert!(needs(Some(claim_until(Some("2026-12-15T12:00:00Z")))), "until == now");
+        assert!(!needs(Some(claim_until(None))), "held until released");
+        assert!(needs(Some(claim_until(Some("soon")))), "unreadable until");
+    }
+
+    #[test]
+    fn needs_person_uses_the_clock() {
+        assert!(request(PersonRequestKind::Gate, None).needs_person());
+        let past = request(
+            PersonRequestKind::Gate,
+            Some(claim_until(Some("2000-01-01T00:00:00Z"))),
+        );
+        assert!(past.needs_person());
+        let future = request(
+            PersonRequestKind::Gate,
+            Some(claim_until(Some("2999-01-01T00:00:00Z"))),
+        );
+        assert!(!future.needs_person());
+    }
+
+    #[test]
+    fn parse_since_reads_both_formats() {
+        let a = parse_since("2026-12-15T10:00:00Z").unwrap();
+        let b = parse_since("2026-12-15 10:00:00").unwrap();
+        let c = parse_since("2026-12-15T11:00:00+01:00").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert!(parse_since("").is_none());
+        assert!(parse_since("yesterday").is_none());
+    }
+
+    #[test]
+    fn asks_is_one_line_for_every_kind() {
+        for kind in all_kinds() {
+            let asks = kind.asks();
+            assert!(!asks.trim().is_empty(), "{kind:?}");
+            assert!(!asks.contains('\n'), "{kind:?}: {asks}");
+        }
+    }
+
+    #[test]
+    fn asks_counts_criteria() {
+        use PersonRequestKind::*;
+        assert_eq!(
+            MergeCheck { criteria_count: 2 }.asks(),
+            "Check the 2 acceptance criteria the merge waits on and approve."
+        );
+        assert_eq!(
+            MergeCheck { criteria_count: 1 }.asks(),
+            "Check the 1 acceptance criterion the merge waits on and approve."
+        );
+        assert_eq!(
+            MergeSignOff { criteria_count: 0 }.asks(),
+            "The PR changes the review pipeline: check its changes by hand and approve."
+        );
+        assert_eq!(
+            MergeSignOff { criteria_count: 1 }.asks(),
+            "The PR changes the review pipeline: check its changes by hand, check the 1 \
+             acceptance criterion and approve."
+        );
+        assert_eq!(
+            MergeSignOff { criteria_count: 2 }.asks(),
+            "The PR changes the review pipeline: check its changes by hand, check the 2 \
+             acceptance criteria and approve."
+        );
+    }
+}
