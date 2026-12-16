@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use conductor_core::error::ConductorError;
 use conductor_core::queue::{answer_gate, AfterAnswer, AnsweredGate, GateAnswer};
 use conductor_core::repo::RepoManager;
+use conductor_core::waits::{person_request_for_run, PersonRequest};
 use conductor_core::workflow::{
     estimation, validate_resume_preconditions, ConductorWorkflowRun, OpenGate, WorkflowDef,
     WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
@@ -92,6 +93,10 @@ pub struct WorkflowRunDetail {
     /// is waiting.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     waiting_gates: Vec<OpenGate>,
+    /// What a person is asked to answer about the run, as `GET /api/needs-you` reports it: its
+    /// oldest gate waiting for a person (with the queue item as subject when the run is a queue
+    /// item's), else the oldest pending agent question in its tree. `null` when there is none.
+    person_request: Option<PersonRequest>,
 }
 
 /// Web-layer wrapper that attaches active steps to a `WorkflowRun` for the list endpoint.
@@ -143,6 +148,9 @@ pub struct WorkflowRunResponse {
     /// the time left in that step.
     #[serde(skip_serializing_if = "Option::is_none")]
     step_estimates: Option<HashMap<String, conductor_core::workflow::Estimate>>,
+    /// What a person is asked to answer about the run, as on `GET /api/workflows/runs/{id}`.
+    /// Always present: `null` when there is none.
+    person_request: Option<PersonRequest>,
 }
 
 /// A run that was cancelled, or that is being resumed.
@@ -555,6 +563,16 @@ pub async fn list_all_workflow_runs_handler(
             } else {
                 (None, None, None, None, None, None)
             };
+            // One run's lookup that fails is logged and gives `null`, so it can't fail the list.
+            // A finished run can't be waiting on anyone, so skip its queries.
+            let person_request = if run.status.is_terminal() {
+                None
+            } else {
+                person_request_for_run(&db, &run.id).unwrap_or_else(|e| {
+                    tracing::warn!(run_id = %run.id, "person_request_for_run failed: {e}");
+                    None
+                })
+            };
             WorkflowRunResponse {
                 run,
                 active_steps,
@@ -571,6 +589,7 @@ pub async fn list_all_workflow_runs_handler(
                 estimated_remaining_low_ms,
                 estimated_remaining_high_ms,
                 step_estimates: step_estimates_out,
+                person_request,
             }
         })
         .collect();
@@ -603,7 +622,12 @@ pub async fn get_workflow_run(
     let run = conductor_core::workflow::get_workflow_run(&db, &id)?
         .ok_or_else(|| ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() }))?;
     let waiting_gates = conductor_core::workflow::gates_to_report(&db, &run)?;
-    Ok(Json(WorkflowRunDetail { run, waiting_gates }))
+    let person_request = person_request_for_run(&db, &run.id)?;
+    Ok(Json(WorkflowRunDetail {
+        run,
+        waiting_gates,
+        person_request,
+    }))
 }
 
 #[utoipa::path(

@@ -53,6 +53,7 @@ use crate::db::query_collect;
 use crate::error::{ConductorError, Result};
 use crate::repo::{Repo, RepoManager};
 use crate::tickets::{Ticket, TicketSyncer};
+use crate::waits::PersonRequest;
 use crate::workflow::WaitGateSummary;
 
 pub mod after;
@@ -1369,6 +1370,10 @@ pub struct QueueStatusItem {
     /// another to merge before it retries (`waiting_after`) and one being fixed (`being_fixed`). `state` doesn't
     /// change when a gate is answered: a `gated` item whose run waits for a slot keeps `gated`.
     pub needs_person: bool,
+    /// The request a person is asked to answer for the item (its open gate, or its park), as
+    /// `GET /api/needs-you` reports it; `null` when there is none. A claimed request is still
+    /// shown here while `needs_person` is false.
+    pub person_request: Option<PersonRequest>,
     pub base_branch: String,
     pub workflow: String,
     pub workflow_run_id: Option<String>,
@@ -1507,8 +1512,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             waiting_for_slot,
             retry,
             waiting_after,
-            // The API shape gets the request in #3926/#3927; `needs_person` derives from it.
-            person_request: _,
+            person_request,
         } = e;
         let being_fixed = e.item.being_fixed_now().cloned();
         let QueueItem {
@@ -1550,6 +1554,7 @@ impl From<&StatusEntry> for QueueStatusItem {
             url: ticket_url,
             state,
             needs_person,
+            person_request: person_request.clone(),
             base_branch,
             workflow,
             workflow_run_id,
