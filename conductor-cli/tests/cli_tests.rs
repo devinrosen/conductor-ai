@@ -4897,7 +4897,11 @@ fn needs_you_empty() {
         .args(["needs-you", "--json"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(got, serde_json::json!({ "requests": [] }));
 }
@@ -4966,8 +4970,12 @@ fn needs_you_lists_every_open_request() {
     )
     .unwrap();
     let mgr = AgentManager::new(&conn);
-    let agent = mgr.create_run(Some(worktree_id.as_str()), "fix it", None).unwrap();
-    let feedback = mgr.request_feedback(&agent.id, "Which base?", None).unwrap();
+    let agent = mgr
+        .create_run(Some(worktree_id.as_str()), "fix it", None)
+        .unwrap();
+    let feedback = mgr
+        .request_feedback(&agent.id, "Which base?", None)
+        .unwrap();
     conn.execute(
         "UPDATE feedback_requests SET created_at = '2026-12-16T11:00:00Z' WHERE id = ?1",
         [&feedback.id],
@@ -4978,7 +4986,11 @@ fn needs_you_lists_every_open_request() {
         .args(["needs-you", "--json"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let want = serde_json::to_value(conductor_core::needs_you::needs_you(&conn, &config).unwrap())
         .unwrap();
@@ -4991,8 +5003,15 @@ fn needs_you_lists_every_open_request() {
     assert_eq!(requests[1]["request"]["kind"], "question");
     assert_eq!(requests[1]["about"]["ticket"], "7");
 
-    let out = conductor_cmd(home.path()).arg("needs-you").output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = conductor_cmd(home.path())
+        .arg("needs-you")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");

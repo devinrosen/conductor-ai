@@ -42,18 +42,12 @@ fn render_needs_you(report: &NeedsYou, now: DateTime<Utc>) -> String {
             ]
         })
         .collect();
-    let width = |i: usize| {
-        rows.iter()
-            .map(|r| r[i].chars().count())
-            .max()
-            .unwrap_or(0)
-    };
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
     let (w_waited, w_label, w_subject) = (width(0), width(1), width(2));
     let mut out = String::new();
     for [waited, label, subject, asks, claim] in &rows {
-        let mut line = format!(
-            "{waited:>w_waited$}  {label:<w_label$}  {subject:<w_subject$}  {asks}"
-        );
+        let mut line =
+            format!("{waited:>w_waited$}  {label:<w_label$}  {subject:<w_subject$}  {asks}");
         if !claim.is_empty() {
             line.push_str("  ");
             line.push_str(claim);
