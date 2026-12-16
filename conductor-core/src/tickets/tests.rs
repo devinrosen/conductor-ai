@@ -2152,6 +2152,68 @@ fn test_get_ready_tickets_completed_run_not_excluded() {
     assert_eq!(ready.len(), 1);
 }
 
+/// Upsert ticket "1", link one workflow run per status to it, and return how many
+/// tickets `get_ready_tickets` reports.
+fn ready_count_with_runs(statuses: &[&str]) -> usize {
+    let conn = setup_db();
+    let syncer = TicketSyncer::new(&conn);
+
+    syncer
+        .upsert_tickets("r1", &[make_ticket("1", "A")])
+        .unwrap();
+    let tid: String = conn
+        .query_row("SELECT id FROM tickets WHERE source_id = '1'", [], |row| {
+            row.get("id")
+        })
+        .unwrap();
+
+    for (i, status) in statuses.iter().enumerate() {
+        insert_workflow_run_for_ticket(&conn, &format!("wr{i}"), &tid, status);
+    }
+
+    syncer
+        .get_ready_tickets("r1", None, None, 50)
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn test_get_ready_tickets_unfinished_run_excluded() {
+    for status in [
+        "running",
+        "pending",
+        "waiting",
+        "needs_resume",
+        "cancelling",
+    ] {
+        assert_eq!(
+            ready_count_with_runs(&[status]),
+            0,
+            "ticket with a {status} run must not be ready"
+        );
+    }
+}
+
+#[test]
+fn test_get_ready_tickets_ended_run_not_excluded() {
+    for status in ["completed", "failed", "cancelled", "stopped"] {
+        assert_eq!(
+            ready_count_with_runs(&[status]),
+            1,
+            "ticket whose only run is {status} must be ready"
+        );
+    }
+}
+
+#[test]
+fn test_get_ready_tickets_ended_and_waiting_run_excluded() {
+    assert_eq!(
+        ready_count_with_runs(&["failed", "waiting"]),
+        0,
+        "a waiting run excludes the ticket even when an earlier run ended"
+    );
+}
+
 #[test]
 fn test_get_ready_tickets_root_ticket_id_scope() {
     let conn = setup_db();

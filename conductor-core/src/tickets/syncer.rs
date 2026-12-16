@@ -7,6 +7,7 @@ use tracing::warn;
 use crate::db::{query_collect, sql_placeholders, with_in_clause};
 use crate::error::{ConductorError, Result};
 use crate::github::{merged_branches_for_repo, MergedPr};
+use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
 use super::query::{map_ticket_row, query_dep_pairs, TICKET_COLS, TICKET_COLS_BARE};
 use super::{
@@ -1151,7 +1152,8 @@ impl<'a> TicketSyncer<'a> {
     /// - Its state is not `'closed'`
     /// - It has no unresolved `'blocks'` blocker (blocker is open OR its workflow run is not
     ///   completed)
-    /// - It is not already linked to an active workflow run
+    /// - It has no workflow run that hasn't ended (any status outside
+    ///   `TERMINAL_RUN_STATUSES_SQL`: running, pending, waiting)
     ///
     /// Optional filters:
     /// - `root_ticket_id`: restrict to direct children of this ticket (parent_of edges)
@@ -1164,7 +1166,7 @@ impl<'a> TicketSyncer<'a> {
         label: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ReadyTicket>> {
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT t.id, t.source_id, t.title, t.url, \
              (SELECT dep.dep_type FROM ticket_dependencies dep \
               WHERE dep.to_ticket_id = t.id AND dep.dep_type = 'parent_of' LIMIT 1) AS dep_type \
@@ -1182,7 +1184,7 @@ impl<'a> TicketSyncer<'a> {
                AND NOT EXISTS ( \
                    SELECT 1 FROM workflow_runs wr \
                    WHERE wr.ticket_id = t.id \
-                     AND wr.status IN ('running', 'waiting_for_feedback', 'paused') \
+                     AND wr.status NOT IN ({TERMINAL_RUN_STATUSES_SQL}) \
                )",
         );
 
