@@ -149,10 +149,11 @@ Read the matching section of [pipeline/README.md](pipeline/README.md) before cha
 
 - All record IDs are ULIDs (sortable, collision-resistant). All timestamps are ISO 8601 strings.
 - **Worktree names set the branch prefix:** `feat-`, `fix-`, `bug-` (→ `fix/`), `release-`, `chore-`, `docs-`, `refactor-`, `test-`, `ci-` and `perf-` (`SLUG_PREFIXES` in `conductor-core/src/worktree/manager.rs`). Any other name gets `feat-` prepended: `bump-0223` becomes slug `feat-bump-0223` on branch `feat/bump-0223`. Name a release-commit worktree `chore-bump-XYZ`, because `release-X.Y.Z` collides with the release branch. Names may contain only letters, digits and `-`, `_`, `.`, `+`, `@`.
-- **To start a run and watch it** from a session or script, run `conductor workflow run <wf> … --wait --json` as one background command. Its first stdout line is `{"run_id":"<id>"}`, then it waits and exits like `conductor workflow wait <id> --json` (0-4; 71 when usage admission refuses and no run exists). Don't copy a run ID from `--background` or `conductor_run_workflow` into a separate `workflow wait`.
+- **To start a run and watch it** from a session or script, run `conductor workflow run <wf> <repo> <worktree> --wait --json` as one background command. A target flag (`--pr`, `--repo`, `--workflow-run` or `--ticket`) can stand in for `<repo> <worktree>`, and inside a worktree both may be left out ([reference](docs/cli/workflow.md#conductor-workflow-run)). Its first stdout line is `{"run_id":"<id>"}`, then it waits and exits like `conductor workflow wait <id> --json` (0-4; 71 when usage admission refuses and no run exists). Don't copy a run ID from `--background` or `conductor_run_workflow` into a separate `workflow wait`.
 - **A GitHub issue filed after the last ticket sync** isn't known to conductor yet. Run a full `conductor_sync_tickets` (syncing that single ticket fails) before passing its number as `ticket_id`.
 - JS dependency auto-install detects the package manager by lockfile: bun > pnpm > yarn > npm.
 - **After changing a route, parameter or response** in `conductor-web`, run `cargo run --bin gen-api-docs` and commit `docs/api/` ([details](docs/development.md#generated-api-reference)).
+- **After changing a command, argument or its help text** in `conductor-cli`, run `cargo run --bin gen-cli-docs` and commit `docs/cli/` ([details](docs/development.md#generated-cli-reference)).
 - Ticket upserts use `ON CONFLICT DO UPDATE` on `(repo_id, source_type, source_id)` for idempotency.
 
 ## Further reading

@@ -79,6 +79,8 @@ conductor tickets sync <repo>             # Sync tickets from GitHub/Jira
 cargo run --bin conductor -- repo list
 ```
 
+Every command, argument and option is in the [CLI reference](docs/cli/README.md), generated from the `--help` text.
+
 ### TUI
 
 Interactive terminal UI for browsing repos, worktrees, and tickets. Supports launching Claude agent sessions.
@@ -105,16 +107,14 @@ Conductor includes a workflow engine that orchestrates multi-step AI agent pipel
 conductor workflow list                              # list available workflows
 conductor workflow show <name>                       # ASCII step graph
 conductor workflow validate <name>                   # check agents, schemas, scripts, cycles, gate types, variables
-conductor workflow validate --all --templates        # every repo workflow plus the embedded templates
-conductor workflow validate <name> --dry-run         # also smoke-start it as a dry run to the first agent step, then cancel (no scripts run, no model calls)
-conductor workflow run <name> [--input k=v] [--dry-run]
-conductor workflow cancel <run-id>
-conductor workflow runs [--worktree id]              # run history
+conductor workflow run <name> <repo> <worktree> [--input k=v] [--dry-run]
+conductor workflow run <name> <repo> <worktree> --wait --json   # start it and wait for the result
+conductor workflow runs                              # run history
 conductor workflow run-show <run-id>                 # per-step detail
-conductor workflow gate-approve  <run-id> --step-id <step-id>
-conductor workflow gate-reject   <run-id> --step-id <step-id> [--feedback "<text>"]
-conductor workflow gate-feedback <run-id> --step-id <step-id> "<text>"
+conductor workflow cancel <run-id>
 ```
+
+`<repo>` and `<worktree>` default to the worktree holding the current directory. Instead of them, `--pr`, `--repo`, `--workflow-run` or `--ticket` can pick what the run targets. Gates, waiting and the other subcommands are in [docs/cli/workflow.md](docs/cli/workflow.md).
 
 A gate answer names its gate by step ID, which `run-show`, `workflow wait` and `queue status` print. If that gate was already answered, the answer is refused and nothing changes.
 

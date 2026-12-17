@@ -1,0 +1,283 @@
+# conductor worktree
+
+<!-- Generated from the clap definitions: don't edit. Run `cargo run --bin gen-cli-docs` instead. -->
+
+```text
+Manage worktrees
+
+Usage: conductor worktree <COMMAND>
+
+Commands:
+  create           Create a new worktree
+  list             List worktrees
+  delete           Delete a worktree (soft-delete: marks as merged or abandoned)
+  purge            Permanently remove completed worktree records
+  push             Push worktree branch to origin
+  pr               Create a pull request for the worktree branch
+  set-model        Set (or clear) the per-worktree default model for agent runs
+  cleanup          Detect merged PRs and clean up their worktrees (branch + directory)
+  set-base-branch  Set (or clear) the recorded base branch for a worktree
+  adopt            Register an existing git worktree in conductor without recreating it
+  create-stack     Create a stack of worktrees from a ticket dependency graph
+  help             Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree create
+
+```text
+Create a new worktree
+
+Usage: conductor worktree create [OPTIONS] <REPO> <NAME>
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <NAME>
+          Worktree name, without `/` (e.g., smart-playlists, fix-scan-crash)
+
+Options:
+  -f, --from <FROM>
+          Base branch
+
+      --from-pr <FROM_PR>
+          Checkout an existing PR branch by PR number
+
+      --ticket <TICKET>
+          Link a ticket: issue number (42 or #42), Jira key or ticket ULID. Resolved before any git change; run `conductor tickets sync` first for a new issue
+
+      --auto-agent
+          Auto-start an agent after creation (requires --ticket)
+
+      --force
+          Proceed even if the base branch has uncommitted changes
+
+  -h, --help
+          Print help
+
+Examples:
+  conductor worktree create my-repo fix-42-crash --ticket 42
+  conductor worktree create my-repo smart-playlists --from main
+  conductor worktree create my-repo feat-proj-42-export --ticket PROJ-42 --auto-agent
+  conductor worktree create my-repo pr-42-fix --from-pr 42
+```
+
+## conductor worktree list
+
+```text
+List worktrees
+
+Usage: conductor worktree list [REPO]
+
+Arguments:
+  [REPO]
+          Filter by repo slug
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree delete
+
+```text
+Delete a worktree (soft-delete: marks as merged or abandoned)
+
+Usage: conductor worktree delete <REPO> <NAME>
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <NAME>
+          Worktree slug
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree purge
+
+```text
+Permanently remove completed worktree records
+
+Usage: conductor worktree purge <REPO> [NAME]
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  [NAME]
+          Specific worktree slug (purges all completed if omitted)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree push
+
+```text
+Push worktree branch to origin
+
+Usage: conductor worktree push <REPO> <NAME>
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <NAME>
+          Worktree slug
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree pr
+
+```text
+Create a pull request for the worktree branch
+
+Usage: conductor worktree pr [OPTIONS] <REPO> <NAME>
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <NAME>
+          Worktree slug
+
+Options:
+      --draft
+          Create as draft PR
+
+  -h, --help
+          Print help
+```
+
+## conductor worktree set-model
+
+```text
+Set (or clear) the per-worktree default model for agent runs
+
+Usage: conductor worktree set-model <REPO> <NAME> [MODEL]
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <NAME>
+          Worktree slug
+
+  [MODEL]
+          Model alias or full ID (e.g. "sonnet", "claude-opus-5-5"). Omit to clear
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree cleanup
+
+```text
+Detect merged PRs and clean up their worktrees (branch + directory)
+
+Usage: conductor worktree cleanup [REPO]
+
+Arguments:
+  [REPO]
+          Repo slug (cleans all repos if omitted)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor worktree set-base-branch
+
+```text
+Set (or clear) the recorded base branch for a worktree
+
+Usage: conductor worktree set-base-branch [OPTIONS] <REPO> <NAME> [BASE_BRANCH]
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <NAME>
+          Worktree slug
+
+  [BASE_BRANCH]
+          New base branch (omit to reset to repo default branch)
+
+Options:
+      --rebase
+          Rebase the worktree branch onto the new base (default: reject if not ancestor)
+
+  -h, --help
+          Print help
+```
+
+## conductor worktree adopt
+
+```text
+Register an existing git worktree in conductor without recreating it
+
+Usage: conductor worktree adopt [OPTIONS] <REPO> <PATH>
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  <PATH>
+          Absolute (or relative) path to the existing worktree directory
+
+Options:
+      --branch <BRANCH>
+          Branch name (auto-detected from on-disk state if omitted)
+
+      --base-branch <BASE_BRANCH>
+          Base branch to record (defaults to repo default branch)
+
+      --ticket <TICKET>
+          Link a ticket: issue number (42 or #42), Jira key or ticket ULID
+
+  -h, --help
+          Print help
+
+Examples:
+  conductor worktree adopt my-repo /path/to/existing/worktree
+  conductor worktree adopt my-repo /path/to/wt --base-branch release/1.0 --ticket 42
+```
+
+## conductor worktree create-stack
+
+```text
+Create a stack of worktrees from a ticket dependency graph
+
+Usage: conductor worktree create-stack [OPTIONS] --root-branch <ROOT_BRANCH> <REPO>
+
+Arguments:
+  <REPO>
+          Repo slug
+
+Options:
+      --root-branch <ROOT_BRANCH>
+          Base branch for tickets with no in-set blockers
+
+      --tickets <TICKETS>
+          Comma-separated issue numbers, Jira keys or ticket ULIDs
+
+  -h, --help
+          Print help
+
+Examples:
+  conductor worktree create-stack my-repo --root-branch main --tickets 101,102,103
+  conductor worktree create-stack my-repo --root-branch release/0.6.0 --tickets PROJ-1,PROJ-2
+```

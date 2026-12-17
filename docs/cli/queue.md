@@ -1,0 +1,277 @@
+# conductor queue
+
+<!-- Generated from the clap definitions: don't edit. Run `cargo run --bin gen-cli-docs` instead. -->
+
+```text
+The machine-wide milestone queue: what to work on, in what order
+
+Usage: conductor queue <COMMAND>
+
+Commands:
+  add      Queue a milestone's open tickets, or the tickets given, behind what is already queued. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`
+  status   Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+  wait     Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left to run, the runner is gone, or the wait times out. Reads only the database
+  remove   Remove tickets from the queue (refused while a run, gate or merge is in flight)
+  clear    Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
+  move     Move a ticket before or after another in the queue
+  approve  Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again
+  retry    Retry a failed item: a failed ticket run starts over with a new run, or with --from-step resumes from that step; an item that failed in verify-and-merge runs it again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway)
+  fixing   Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
+  run      Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs one at a time with verify-and-merge and moves each item along. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
+  stop     Ask the queue runner to stop starting items and exit. Runs already started keep going
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue add
+
+```text
+Queue a milestone's open tickets, or the tickets given, behind what is already queued. Tickets already queued, or with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless `--force`
+
+Usage: conductor queue add [OPTIONS] <REPO> [TICKETS]...
+
+Arguments:
+  <REPO>
+          Repo slug
+
+  [TICKETS]...
+          Tickets to queue (source id, `#n` or ULID), in order
+
+Options:
+      --milestone <MILESTONE>
+          Queue this GitHub milestone's open issues, in issue order
+
+      --base <BASE>
+          Branch the PRs target [default: the repo's default branch]
+
+      --workflow <WORKFLOW>
+          Workflow to run for each item [default: ticket-to-pr]
+
+      --force
+          Queue an explicitly named umbrella issue (one other issues name in a `Part k/M of #U` header)
+
+      --no-check
+          Don't check that the tickets are ready before they start. By default the runner checks each new ticket with qualify-ticket-comment first and holds one that isn't ready; `[repos.<slug>] queue_check = false` turns it off for a repo
+
+  -h, --help
+          Print help
+```
+
+## conductor queue status
+
+```text
+Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are hidden without `--all`
+
+Usage: conductor queue status [OPTIONS]
+
+Options:
+      --json
+          Output JSON: every item, never with color
+
+      --all
+          Show finished (merged, closed and cancelled) items too; `--json` always has them
+
+      --color <WHEN>
+          When to color the state. `auto` colors only a terminal and honors `NO_COLOR`; `always` and `never` override both
+
+          Possible values:
+          - auto:   Only on a terminal, and not when `NO_COLOR` is set
+          - always: Even when piped or with `NO_COLOR` set
+          - never:  No color
+
+          [default: auto]
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor queue wait
+
+```text
+Block until a queue item needs a person (a gate, a failure or a sign-off), nothing is left to run, the runner is gone, or the wait times out. Reads only the database
+
+Usage: conductor queue wait [OPTIONS]
+
+Options:
+      --repo <SLUG>
+          Count only this repo's items (repeat for more repos) [default: every repo]
+
+      --timeout <SECS>
+          Give up after this many seconds [default: no limit]
+
+      --json
+          Print the result as JSON
+
+  -h, --help
+          Print help
+
+Exit codes:
+  0  nothing left to run
+  2  timeout
+  4  an item's run or merge waits at a gate for a person
+  5  an item failed or needs a sign-off (items that only wait behind it don't count)
+  6  items are left to run, but the queue runner is not running
+
+A gate goes before a failed item when there are both; the output lists them all. An item left failed or unsigned makes the next wait return at once: retry, approve or remove it first. In the JSON both are `parked`. Any other exit code is an error, such as an unknown repo.
+
+Example:
+  conductor queue wait --repo my-repo --timeout 3600 --json
+```
+
+## conductor queue remove
+
+```text
+Remove tickets from the queue (refused while a run, gate or merge is in flight)
+
+Usage: conductor queue remove <TICKETS>...
+
+Arguments:
+  <TICKETS>...
+          Tickets: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue clear
+
+```text
+Remove every pending, ready, failed or waiting item (or only one repo's). Items whose run, gate or merge is in flight are kept and listed; finished items are kept. Without --yes, shows what would be removed and removes nothing
+
+Usage: conductor queue clear [OPTIONS]
+
+Options:
+      --repo <SLUG>
+          Clear only this repo's items [default: every repo]
+
+      --yes
+          Remove the items (without it, only show what would be removed)
+
+      --json
+          Print the report as JSON
+
+  -h, --help
+          Print help
+```
+
+## conductor queue move
+
+```text
+Move a ticket before or after another in the queue
+
+Usage: conductor queue move [OPTIONS] <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket to move
+
+Options:
+      --before <BEFORE>
+          Place it directly before this ticket
+
+      --after <AFTER>
+          Place it directly after this ticket
+
+  -h, --help
+          Print help
+```
+
+## conductor queue approve
+
+```text
+Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again
+
+Usage: conductor queue approve <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+  -h, --help
+          Print help
+```
+
+## conductor queue retry
+
+```text
+Retry a failed item: a failed ticket run starts over with a new run, or with --from-step resumes from that step; an item that failed in verify-and-merge runs it again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway)
+
+Usage: conductor queue retry [OPTIONS] <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+      --from-step <STEP>
+          Resume the failed run from this step instead of starting a new run (not for an item that failed in verify-and-merge)
+
+      --close-as-fixed
+          For an item whose run found it already fixed: close its GitHub issue as completed, with a link to the evidence, and finish the item
+
+      --start-over
+          Start the ticket over with a new run (what a retry without options does for an item its run parked)
+
+      --after <TICKET>
+          Wait for this queued ticket to merge (or be closed as fixed) first: the item is pending until then, and needs a person again if that ticket fails or leaves the queue
+
+  -h, --help
+          Print help
+```
+
+## conductor queue fixing
+
+```text
+Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
+
+Usage: conductor queue fixing [OPTIONS] <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+      --note <NOTE>
+          What is being done about it (at most 200 characters)
+
+      --for <HOURS>
+          How many hours the mark lasts, 1 to 24 [default: 4]
+
+      --clear
+          Remove the mark: the item is failed again and needs a person
+
+  -h, --help
+          Print help
+```
+
+## conductor queue run
+
+```text
+Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs one at a time with verify-and-merge and moves each item along. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
+
+Usage: conductor queue run [OPTIONS]
+
+Options:
+      --foreground
+          Run the loop in this process instead of starting a detached one
+
+  -h, --help
+          Print help
+```
+
+## conductor queue stop
+
+```text
+Ask the queue runner to stop starting items and exit. Runs already started keep going
+
+Usage: conductor queue stop
+
+Options:
+  -h, --help
+          Print help
+```
