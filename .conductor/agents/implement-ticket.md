@@ -26,6 +26,8 @@ Steps:
 
 Do not create files or make changes beyond what the ticket asks for.
 
+Don't delete a test or rewrite it to assert the opposite unless the ticket asks for that behaviour change, and never write a citation for such a removal (in a commit message, a comment or your FLOW_OUTPUT) that the ticket doesn't give: review-pr asks a person for a cited decision for each removed or flipped test (#3986). Restoring a test deleted by mistake is fine.
+
 ## Do NOT verify your own work
 
 **Do NOT run the build, tests, linters or formatters.** The Developer context at the end of this prompt lists this repo's commands under *Commands not to run*. A separate `verify` step (runs automatically after you commit) runs them as a script, keeping their output out of your context window. The verify step will loop back to you with a structured failure summary if anything fails — that is where you fix issues, not preemptively here. If the ticket lists such commands as a "definition of done", ignore them; verify owns that work now.

@@ -36,6 +36,10 @@ Write the plan to `PLAN.md` in the worktree's git directory, `"$(git rev-parse -
 
 Resolve the absolute path with `git rev-parse --absolute-git-dir` (the file is `<that>/PLAN.md`) and give that absolute path in your closing message only. The user reviewing the plan won't find it among the worktree's files. Keep it out of the FLOW_OUTPUT `summary` and out of any `Plan at …` sentence there: the summary becomes the PR's `## Summary` and the squash commit body, and a local path doesn't belong in the release history.
 
+## Removed and flipped tests
+
+Plan to delete a test, or to rewrite it to assert the opposite, only when the ticket asks for that behaviour change. review-pr lists every removed or flipped test (#3986), and each needs a cited decision that only a person gives. Your `summary` becomes the PR's `## Summary`, so never write a citation there or in `PLAN.md` (an issue or commit that "decided" the behaviour goes) unless the ticket itself gives it.
+
 ## Do NOT include verification commands in the plan
 
 Do **not** include build, test, lint or format commands (the Developer context's *Commands not to run* lists this repo's) in `PLAN.md` (no "definition of done", no "verification" section, no "finally run X" trailing notes). Verification runs automatically as a separate `verify` step after `implement` commits. Including such commands in the plan causes the implement agent to dutifully execute them, which fills its context with build output and defeats the implement → verify split.

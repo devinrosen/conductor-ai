@@ -34,6 +34,13 @@
 //! - A finding tagged `decision: N` within 1..decision_count of fetch-plan-decisions only
 //!   disputes a plan decision (#3484) and moves to `decided_findings`, unless it is Security
 //!   or critical.
+//! - A `sign_off` finding (#3986: an uncited removed or flipped test, which only a person can
+//!   clear) counts only from Test Coverage, is always critical, keeps the flag into the next
+//!   round and never merges with an ordinary finding. A previous-round one is set aside only
+//!   when detect-removed-tests made a complete list this round (`removed_tests_listed`) and
+//!   Test Coverage ran again with readable output and didn't raise it (it re-judges the whole
+//!   list, so a citation a person added clears it); a "fixed" reply check never settles it.
+//!   Otherwise it is carried, and only a person's reply answers it.
 //! - Blocking findings that different reviewers raise about one problem merge (#3482).
 //! - With `warnings_block` false (#3722), warnings move to `nonblocking_warnings` after the
 //!   merge; the synthetic findings always block.
@@ -53,14 +60,15 @@ use serde_json::{Number, Value};
 pub use model::{
     has_marker, needs_person, parse_prior_contexts, to_jq_json, Aggregate, AggregateError,
     CarriedFrom, Finding, FixedElsewhereFinding, Object, OffDiffFinding, PriorContextEntry,
-    ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER,
+    ReviewerOutput, Severity, UnverifiedFinding, SECURITY_REVIEWER, TEST_COVERAGE_REVIEWER,
 };
 pub use reviewers::{
     derived_name, is_reviewer_step, reviewer_info, reviewer_step, ReviewerInfo, REVIEWERS,
 };
 
 use model::{
-    alt, field, iter_values, num, number, objects, prefix_chars, text, tonumber, tostring,
+    alt, field, iter_values, num, number, objects, prefix_chars, sign_off_of, text, tonumber,
+    tostring,
 };
 
 /// The error when `prior_contexts` can't be read.
@@ -183,6 +191,11 @@ struct Rev {
     marker_blocks: bool,
 }
 
+/// Whether a finding object is a sign-off one: the flag counts only from Test Coverage.
+fn sign_off_from(reviewer: &str, o: &Object) -> Option<bool> {
+    sign_off_of(o).filter(|_| reviewer == TEST_COVERAGE_REVIEWER)
+}
+
 /// A finding on its way through the stages, with the fields that never reach the output.
 #[derive(Debug, Clone)]
 struct Work {
@@ -220,6 +233,8 @@ enum PrevState {
     Unverified,
     Unconfirmed,
     Open,
+    /// A sign-off finding Test Coverage judged again from a full list and didn't raise (#3986).
+    SignOffCleared,
 }
 
 /// A reply from someone whose reply can set a finding aside.
@@ -383,16 +398,27 @@ pub fn aggregate(
             .collect(),
         _ => Vec::new(),
     };
+    // Whether detect-removed-tests made a complete list this round (#3986).
+    let removed_tests_listed = parsed_of("detect-removed-tests").is_some_and(|p| {
+        field(&p, "removed_tests_listed").map(tostring).as_deref() == Some("true")
+    });
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
     let mut prev_classified = Vec::new();
     for p in prev {
-        let f = Finding::new(
+        let mut f = Finding::new(
             &text(p, "reviewer"),
             &text(p, "file"),
             number(p, "line"),
             Severity::of_value(field(p, "severity")),
             text(p, "message"),
         );
+        // A group that also holds another reviewer's finding is an ordinary one.
+        if iter_values(field(p, "also_raised_by")).is_empty() {
+            f.sign_off = sign_off_from(&f.reviewer, p);
+        }
+        if f.is_sign_off() {
+            f.severity = Severity::Critical;
+        }
         let s = prev_status.iter().copied().find(|o| matches_prev(o, &f));
         let ans = answers.iter().copied().find(|o| matches_prev(o, &f));
         let who = s
@@ -411,6 +437,16 @@ pub fn aggregate(
             .then(|| fresh.iter().find(|r| r.name == f.reviewer))
             .flatten()
             .and_then(|r| r.out.as_ref());
+        // A sign-off finding (#3986): judged again from a full list, and raised neither on nor
+        // off the diff, so the decision it asked for is now cited. Without a list, silence
+        // says nothing.
+        let sign_off_cleared = f.is_sign_off()
+            && removed_tests_listed
+            && fresh
+                .iter()
+                .find(|r| r.name == f.reviewer)
+                .and_then(|r| r.out.as_ref())
+                .is_some_and(|out| !raised_off_diff(out, &f));
         // In an incremental round an unchanged file is outside the diff, so a reviewer may
         // repeat its finding there as an off-diff one, which doesn't block by itself.
         let settled_elsewhere =
@@ -431,11 +467,21 @@ pub fn aggregate(
             Some(QuoteCheck::Unknown(e)) => Some(e),
             _ => None,
         };
-        let state = if reviewer_findings
-            .iter()
-            .any(|w| w.f.reviewer == f.reviewer && same_place(&w.f.file, &w.f.line, &f))
-        {
+        let state = if reviewer_findings.iter().any(|w| {
+            w.f.reviewer == f.reviewer
+                && w.f.is_sign_off() == f.is_sign_off()
+                && same_place(&w.f.file, &w.f.line, &f)
+        }) {
             PrevState::Covered
+        } else if f.is_sign_off() {
+            // Only a person's reply or a fresh judgement of the list settles it.
+            if says_answered && replies.can_answer(&who, &f.file, f.severity, &f.reviewer) {
+                PrevState::Answered
+            } else if sign_off_cleared {
+                PrevState::SignOffCleared
+            } else {
+                PrevState::Open
+            }
         } else if status_is("fixed") && file_changed {
             PrevState::Fixed
         } else if status_is("fixed") && settled_elsewhere {
@@ -558,7 +604,7 @@ pub fn aggregate(
                 reason: one_line_reason(&c.reason),
                 message: strip_carry(&c.f.message),
             }),
-            PrevState::Covered | PrevState::Fixed => {}
+            PrevState::Covered | PrevState::Fixed | PrevState::SignOffCleared => {}
         }
     }
 
@@ -606,7 +652,10 @@ pub fn aggregate(
         .filter(|c| {
             matches!(
                 c.state,
-                PrevState::Fixed | PrevState::FixedElsewhere | PrevState::Answered
+                PrevState::Fixed
+                    | PrevState::FixedElsewhere
+                    | PrevState::Answered
+                    | PrevState::SignOffCleared
             )
         })
         .count();
@@ -792,6 +841,10 @@ fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
             message,
         );
         f.decision = decision;
+        f.sign_off = sign_off_from(&v.name, o);
+        if f.is_sign_off() {
+            f.severity = Severity::Critical;
+        }
         found.push(Work {
             f,
             symbols: code_symbols(&suggestion.map(tostring).unwrap_or_default()),
@@ -841,7 +894,9 @@ pub fn code_symbols(suggestion: &str) -> BTreeSet<String> {
 }
 
 fn linked(a: &Work, b: &Work) -> bool {
-    a.f.file == b.f.file
+    // A sign-off finding stays apart: only a person clears it, an agent fixes the rest.
+    a.f.is_sign_off() == b.f.is_sign_off()
+        && a.f.file == b.f.file
         && !a.f.file.is_empty()
         && (num(&a.f.line) == num(&b.f.line)
             || (a.f.reviewer != b.f.reviewer

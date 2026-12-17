@@ -14,6 +14,7 @@ pub mod models;
 pub mod pin;
 pub mod pr_body;
 pub mod queue_config;
+pub mod removed_tests;
 pub mod resolve;
 pub mod review_state;
 pub mod smoke;
@@ -52,8 +53,12 @@ pub use pin::{
     validate_version, AgentsConfig, CiConfig, PipelineToml, ReleaseConfig, ReleaseMergeMethod,
     ReviewConfig, ReviewDelivery,
 };
-pub use pr_body::{pr_body, replace_smokes_section, PrBodyError, Section as PrBodySection};
+pub use pr_body::{
+    pr_body, replace_section, replace_smokes_section, PrBodyError, Section as PrBodySection,
+    REMOVED_TESTS_HEADING,
+};
 pub use queue_config::{read_hold_merge_rules, HoldMergeRule, QueueConfig};
+pub use removed_tests::{removed_tests, RemovedTestsReport};
 pub use resolve::{
     cached_fallback_roots, local_roots, lookup_paths, lookup_repo_root, repo_layer_is_worktree,
     worktree_layers, FetchPolicy, PinFollower, ResolvedBase, RunPipeline,
@@ -64,7 +69,8 @@ pub use review_state::{
 };
 pub use smoke::{select_smoke_repos, smoke_one_repo, smoke_worktree_name, RepoSmoke, SmokeReport};
 pub use verify_config::{
-    load_verify_config, parse_verify_config, VerifyConfig, VerifyConfigError, VERIFY_CONFIG_PATH,
+    load_verify_config, parse_verify_config, TestPattern, VerifyConfig, VerifyConfigError,
+    VERIFY_CONFIG_PATH,
 };
 pub use verify_plan::{
     changed_paths, decide, resolve_crates, run_cargo_metadata, smoke_targets, workflow_index,

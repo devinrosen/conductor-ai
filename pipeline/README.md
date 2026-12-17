@@ -596,6 +596,74 @@ stderr and keeps warnings blocking, and `pipeline drift` and `workflow validate`
 setting needs base 0.27.4 or later and the binary from the same release: older binaries refuse the
 unknown `[review]` key.
 
+### Removed and flipped tests
+
+A PR can delete a test, or rewrite it to assert the opposite, while every reviewer checks it
+against the ticket that asked for the change (runkon#274 turned `resume_re_runs_…` tests into
+`resume_refuses_…` and reversed runkon#256's rule). review-pr's `detect-removed-tests` step lists
+those tests without a model call, and a person must sign off on each one (#3986).
+
+**What is listed.** `conductor pipeline removed-tests` compares the test names in each changed
+file at the merge base with the base branch and at HEAD, always over the whole PR diff (an
+incremental review still sees a removal from an earlier commit). It recognises Rust (a `fn` under
+`#[test]`, `#[tokio::test]`, `#[sqlx::test]`, `#[rstest]`, `#[test_case]`, `#[wasm_bindgen_test]`
+or any attribute ending in `test`, and `fn test_*` in a file under `tests/`; a plain helper there
+doesn't count), Swift (`func test…` and `@Test func …`), JS/TS (`it(`, `test(` and their `.only`
+and `.skip` forms with a literal string name) and the repo's
+[`[[test_pattern]]`](#more-test-declarations-for-the-removed-tests-check-test_pattern) entries.
+Names are compared per file, a renamed file by its old path, so editing a test's body or adding
+tests lists nothing. Then:
+
+- **Moved:** a name gone from one file that appears in another. Listed, never blocks.
+- **Renamed:** a gone name paired with a new name in the same file whose words mostly match
+  (stemmed-word Jaccard similarity of 0.4 or more, best pairs first). Listed, never blocks.
+- **Flipped:** a renamed pair whose names suggest the opposite expectation: one side has a word
+  and the other its opposite (`re_runs`/`retries` and `refuses`, `accepts`/`rejects`,
+  `allows`/`denies`/`blocks`/`forbids`, `ok`/`err`, `succeeds`/`passes` and `fails`,
+  `enables`/`disables`, `includes`/`excludes`, `keeps`/`drops`/`removes`, `shows`/`hides`,
+  `valid`/`invalid`, `true`/`false`, `some`/`none`), or only one side has a negation (`not`,
+  `never`, `no`, `doesn't`, `cannot`, `without`, …).
+- **Removed:** a gone name with no move and no rename.
+
+The detection reads names only. A flip whose names share none of those words reads as a
+non-blocking rename (the Test Coverage reviewer's weakened-test rule still applies), and a rename
+to a very different name reads as removed, which a person then clears.
+
+**Where the list goes.** The step keeps a `## Removed or changed tests` section in the PR body,
+listing each test with its file and old and new name (`pr-body --section removed-tests`, placed
+before `## Risks and open questions`), and takes it out when the list is empty. It doesn't touch
+the body in a dry run. It also passes the list to the Test Coverage reviewer as
+`{{removed_tests}}`, with the ticket number.
+
+**Who judges a citation.** For each removed or flipped test, `review-test-coverage` looks in the PR
+description (not the generated section) and the ticket for a cited decision: an issue or commit
+that exists and decided the behaviour goes. It checks the citation with `gh issue view`,
+`git show` or `gh api …/commits/<sha>`; one it can't read doesn't count. The ticket being
+implemented counts on its own only when it says the behaviour is reversed and cites where it came
+from. No fixed format is required. Each test without a citation is a `critical` finding with
+`sign_off: true`.
+
+**Who clears it: a person only.** A sign-off finding is critical, so only a person's reply
+answers it, and it is never a plan decision. It counts only from Test Coverage and never merges
+with another finding. With one open, `submit-review.sh` adds a "Needs a person's sign-off" section,
+and posts the review as a COMMENT when nothing else blocks (other blocking findings still request
+changes). A
+person clears it by citing the decision in the PR description and re-running review-pr (the
+reviewer judges the whole list again every round, and a previous-round sign-off finding it
+doesn't raise again is set aside, but only in a round where the step made a complete list), by
+replying on the PR naming the test file, or at iterate-pr's
+review gate. `review-stop.sh` stops iterate-pr there with reason `sign_off` (joined with `+` to
+`repeat` or `cap`) once every blocking finding is a sign-off one: approving accepts the removal,
+and rejecting with feedback such as "restore `X`" sends the developer back. The triage,
+address-reviews, implement, implement-ticket and plan briefs forbid the agents to add or invent a
+citation; they may only restore a test that was deleted or flipped by mistake.
+
+**Limits.** The reviewer runs only when `detect-file-types` finds code changes. A repo whose test
+files don't count as code (Swift without `code_extensions = ["swift"]`, say) gets the PR body
+section but no judgement. The step never fails the review: with a conductor older than 0.34.0, or
+a git error, the reviewer is told no list could be made and applies its weakened-test rule by
+hand.
+
 ### The self-review notice in an overriding `submit-review.sh`
 
 A PR that changes the review pipeline (`lib-review-pipeline.sh`'s list, including
@@ -1101,6 +1169,10 @@ include_conductor = true        # default: false. Classify .conductor/ files lik
 
 [fix]                           # the fix-verify agent, in either mode (conductor 0.34.0+)
 run_checks = false              # default: true. false: fix-verify runs no build, lint or test command
+
+[[test_pattern]]                # review-pr's removed-tests check, in either mode (conductor 0.34.0+)
+paths = ["**/*.kt"]             # globs as in [[test_when]]; the files the pattern applies to
+pattern = '^\s*@Test\s+fun\s+(\w+)' # a one-line regex; capture group 1 is the test name
 ```
 
 A repo that isn't built with cargo declares its commands instead (#3625):
@@ -1183,6 +1255,38 @@ repeat = 3                      # default 1
 turns on command mode. It needs conductor 0.33.3 or later, whose `pipeline verify-config` and
 `verify-plan` know it. A merge of the base branch that changes the suite's paths, and a cached
 result for a head that already passed, are left to #3980.
+
+#### More test declarations for the removed-tests check: `[[test_pattern]]`
+
+review-pr lists the tests a PR removes or flips ([Removed and flipped tests](#removed-and-flipped-tests)).
+It recognises Rust, Swift and JS/TS tests itself; a repo adds its own test declarations with
+`[[test_pattern]]` entries (#3986):
+
+```toml
+[[test_pattern]]
+paths = ["**/*.kt"]
+pattern = '^\s*@Test\s+fun\s+(\w+)'
+
+[[test_pattern]]
+paths = ["spec/**"]
+pattern = '^\s*it\s+"([^"]+)"'
+```
+
+- `paths` are globs on the repo-relative path, matched as in `[[test_when]]`. A changed file that
+  matches one is read on both sides of the PR, even when its language isn't a built-in one.
+- `pattern` is a regex (Rust's `regex` syntax, ASCII classes) matched against each line; its first
+  capture group that matched is the test name. Use a TOML literal string (`'…'`) so backslashes
+  stay as written.
+- The entries add to the built-in patterns; they never replace them.
+- **Errors.** An entry without `paths` (or with an empty array), without `pattern`, with an empty
+  pattern, a regex that doesn't compile or has no capture group, an unknown key, or an empty or
+  absolute path is a config error naming the line.
+
+The check reads the entries from the **base branch's** `verify.toml`
+(`git show origin/<base>:.conductor/verify.toml`), never from the PR's, so a PR can't change the
+patterns to hide its own removals: a new pattern takes effect once it is merged. An invalid config
+on the base branch is reported to the reviewer, and the built-in patterns still run. The table
+needs conductor 0.34.0 or later: an older `pipeline verify-config` rejects it as an unknown table.
 
 #### Checks the fixer runs: `[fix]`
 

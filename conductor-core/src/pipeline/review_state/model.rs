@@ -145,6 +145,9 @@ impl Severity {
 /// The reviewer whose findings only a person can set aside.
 pub const SECURITY_REVIEWER: &str = "Security";
 
+/// The only reviewer whose findings can be sign-off ones (#3986): it judges the citations.
+pub const TEST_COVERAGE_REVIEWER: &str = "Test Coverage";
+
 /// Whether a finding of this reviewer and severity can be set aside only by a person's
 /// reply, and never by a plan decision: Security's and critical ones.
 pub fn needs_person(reviewer: &str, severity: Severity) -> bool {
@@ -322,6 +325,10 @@ pub struct Finding {
     pub answered_by_person: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
+    /// Only a person can clear it (#3986): an uncited removed or flipped test. submit-review
+    /// posts the review as a COMMENT and iterate-pr's review-stop stops for the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_off: Option<bool>,
 }
 
 impl Finding {
@@ -345,8 +352,19 @@ impl Finding {
             reply: None,
             answered_by_person: None,
             labels: None,
+            sign_off: None,
         }
     }
+
+    /// Whether it needs a person's sign-off (#3986).
+    pub fn is_sign_off(&self) -> bool {
+        self.sign_off == Some(true)
+    }
+}
+
+/// A finding object's `sign_off`: `Some(true)` only for the JSON `true`.
+pub fn sign_off_of(o: &Object) -> Option<bool> {
+    (o.get("sign_off") == Some(&Value::Bool(true))).then_some(true)
 }
 
 /// A previous-round finding that may be fixed (#3749): listed, not blocking. `in_other_file`

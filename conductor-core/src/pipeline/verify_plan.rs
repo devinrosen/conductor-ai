@@ -649,7 +649,7 @@ pub fn workflow_index(repo_root: &Path) -> (WorkflowIndex, Vec<String>) {
 
 /// Run git in `repo_root`; the error names the command, the repo and git's stderr (or its
 /// exit status when stderr is empty).
-fn git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let cmd = format!("git {}", args.join(" "));
     let out = Command::new("git")
         .args(args)

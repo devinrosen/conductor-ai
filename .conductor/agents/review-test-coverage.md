@@ -36,11 +36,32 @@ A weakened test is also a `warning`: the diff deletes or skips an existing test,
 
 Flag anything else under "Focus exclusively on" only when it is cheap to test and plausible to regress. When in doubt, leave it out: this review's output has no non-blocking severity, so every finding holds the PR for another round.
 
+## Removed or changed tests (#3986)
+
+review-pr's detect-removed-tests step listed, from the whole PR diff, the tests this PR removes, flips (renamed so the name suggests the opposite expectation), renames or moves:
+
+{{removed_tests}}
+
+If the list above is `None.`, or a literal `{{removed_tests}}` placeholder (the step didn't run), skip this section. If it says no list could be made, apply the weakened-test rule above to the diff by hand.
+
+For each **Removed** or **Flipped** item, look for a cited decision:
+
+1. Read the PR description with `gh pr view {{pr_number}} --json body`. Ignore its `## Removed or changed tests` section: review-pr writes it, so it is never a citation.
+2. Read the ticket the list names with `gh issue view <N>` (add `--repo owner/name` for another repo's issue).
+3. A citation counts only when it names an issue or commit that **exists** and that **decided this behaviour goes**: check it with `gh issue view <n> [--repo owner/name]`, `git show <sha>` or `gh api repos/<owner>/<repo>/commits/<sha>`. No fixed format is required. The ticket being implemented counts on its own only when it says the behaviour is being reversed and cites where that behaviour came from. A citation you can't read or confirm doesn't count.
+
+Raise one finding per **Removed** or **Flipped** item without such a citation:
+- `file` and `line`: the item's file and listed line;
+- `severity`: `critical`, and `sign_off`: `true`;
+- `message`: name the test (old → new for a flipped one), say which behaviour it pinned, and say that this is a decision for a person, not a defect: a person must cite the issue or commit that decided the behaviour goes (in the PR description), or accept the removal. Agents may not add the citation.
+
+Never raise a finding for a **Renamed** or **Moved** item, and never set `sign_off` on any other finding. An item with a confirmed citation raises nothing. These findings replace the weakened-test rule for the listed tests: don't raise a second, `warning` finding about the same test.
+
 Pipeline scripts are tested by fixture cases under `.conductor/tests/` (run by `.conductor/tests/run.sh`). Flag new decision logic in a `.conductor/scripts/*.sh` diff (a new branch, marker or exit path) when the same diff adds no matching case under `.conductor/tests/`.
 
 ## Scope constraint
 
-Work from the git diff. Run the `git diff` command from the diff scope rules to get it; don't open source files or run `cargo`, `npm`, `find` or any other command, with the exceptions of `git log` for a weakened test (above) and the search below.
+Work from the git diff. Run the `git diff` command from the diff scope rules to get it; don't open source files or run `cargo`, `npm`, `find` or any other command, with the exceptions of `git log` for a weakened test (above), the search below, and for a removed or flipped test (above) `gh pr view`, `gh issue view`, `git show` and `gh api repos/<owner>/<repo>/commits/<sha>`.
 
 If a new public function, type or enum appears in `+` lines but no test marker of the diff's language (for example Rust `#[test]` or `#[cfg(test)]`, Python `def test_`, JS `it(` or `test(`, Go `func Test`) appears anywhere in the same diff, it may be missing a test — unless it meets the "Do NOT flag" criteria above.
 

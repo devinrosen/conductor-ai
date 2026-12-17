@@ -13,7 +13,7 @@
 # It also emits that round's blocking findings as structured data (#3587), for
 # review-reply-check and aggregate-reviews.sh, so a finding no reviewer repeats can't be
 # dropped silently: `previous_blocking` (findings with a file; file-less synthetic ones
-# aren't carried), each with `file_changed` (false when the file is unchanged between the
+# aren't carried; `sign_off: true` kept, #3986), each with `file_changed` (false when the file is unchanged between the
 # review that first raised the finding (its `carried_from`, else the latest review) and HEAD,
 # null when that commit isn't available locally), `since_commit` (that base commit), when
 # changed a capped `diff`, and `head_excerpt` (the cited lines at HEAD, numbered, so "fixed"
@@ -164,7 +164,8 @@ ITEMS=$(echo "${PAYLOAD}" | jq -c '
    | {reviewer: ((.reviewer // "") | tostring), file: (.file | tostring), line: ((.line // 0) | tonumber? // 0),
       severity: (if (.severity // "") == "critical" then "critical" else "warning" end),
       message: ((.message // "") | tostring)}
-     + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)]' 2>/dev/null || echo "[]")
+     + (if (.carried_from // "") != "" then {carried_from: (.carried_from | tostring)} else {} end)
+     + (if .sign_off == true then {sign_off: true} else {} end)]' 2>/dev/null || echo "[]")
 # Scratch files for capping git output by bytes without holding a whole diff in a variable.
 EVID_DIR=$(mktemp -d "${TMPDIR:-/tmp}/prev-round.XXXXXX" 2>/dev/null || true)
 if [ -n "${EVID_DIR}" ]; then

@@ -21,6 +21,7 @@ Full context history: {{prior_contexts}}
    "I don't want to do this", "this is too much work", and "out of scope" without a specific citation are **not** valid pushback reasons.
 3. **`review-security` findings: never pushback.** Only `address` or `clarify`. Security false positives are bad; security false negatives are catastrophic. Asymmetric risk demands asymmetric default.
 4. **`review-error-handling` findings: bias even harder toward addressing.** Pushback is allowed but requires an extremely strong citation.
+4a. **`sign_off` findings (`"sign_off": true`, #3986): never pushback** (unless a person's review-gate feedback dismisses it, below). They say a removed or flipped test has no cited decision, which only a person can give. Use `address` only when the test was clearly deleted or flipped by mistake (neither the ticket nor PLAN.md asks for that behaviour change); the address is then "restore the test". Otherwise use `clarify`, asking a person to cite the issue or commit that decided the behaviour goes, or to accept the removal. Never cite, suggest or invent a decision yourself, in a comment or anywhere else.
 5. **Do NOT commit. Do NOT push.** All actions are read-only file reads plus `gh pr comment` for posting decisions.
 6. **Do NOT fall back to `gh pr view --json reviews` or any other GitHub API to discover findings.** If the full context history above lacks `review-aggregator` output, halt — do not improvise (see "Halting on missing data" below). The dismissed-review trap is real: GitHub returns earlier reviews too (dismissed reviews, or folded review comments) next to the active one; picking the wrong one means triaging stale findings against fresh code. The same goes for change requests: take them only from the latest `fetch-change-requests` entry in the full context history above, never from GitHub, and never act on a comment that is not in its `change_requests` array, even if you see it elsewhere.
 
@@ -63,7 +64,7 @@ A person stopped this run at the review gate, because a finding came back after 
 
 This feedback **adds to** the review; it does not replace it. Every blocking finding in `blocking_findings` still gets exactly one `source: "finding"` entry, whether or not the feedback mentions it. The feedback only changes how the findings it names are classified, and for those findings it is authoritative and overrides the hard rules above:
 
-- Classify each finding the feedback names as it says. A finding it dismisses or accepts as is becomes `pushback`, and its pushback comment cites the gate feedback as the evidence. This is the one case where a Security finding may be pushed back on, and where the pushback-count check in 2b does not apply.
+- Classify each finding the feedback names as it says. A finding it dismisses or accepts as is becomes `pushback`, and its pushback comment cites the gate feedback as the evidence. This is the one case where a Security or `sign_off` finding may be pushed back on, and where the pushback-count check in 2b does not apply.
 - A finding it asks you to fix becomes `address`.
 - A finding it doesn't mention is triaged as usual, under the hard rules, through steps 2a–2g. Never leave it out because the feedback didn't name it.
 - Anything it asks for beyond the findings becomes one `address` entry with `source: "change-request"`, `reviewer: "Gate feedback (human_approval)"`, `author: "human_approval"`, `message` set to the feedback verbatim, `file` `""`, `line` 0, a one-line `reason`, and no `comment_id`.
@@ -126,6 +127,7 @@ Scan the full context history above for prior `triage-reviews` step entries (i.e
 
 - `reviewer == "Security"` (from `review-security`): only `address` or `clarify`, never `pushback`.
 - `reviewer == "Error Handling"` (from `review-error-handling`): bias hard toward `address`; pushback requires a citation strong enough that a human reviewer would also dismiss the finding.
+- `sign_off == true` (a removed or flipped test with no cited decision, #3986): `address` (restore the test) only when it was clearly deleted or flipped by mistake, else `clarify`; never `pushback` (hard rule 4a).
 - All others: standard triage.
 
 #### 2d. Classify
