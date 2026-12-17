@@ -16,7 +16,8 @@
 //!   (crate names, relative paths), `[features]` (feature names), `[review]` (extensions,
 //!   file names, globs, `code` and `detect_diff` values), `[commands]` (no empty command)
 //!   and `[[test_when]]` (#3785: non-empty `paths` of relative globs, a non-blank `run`,
-//!   `repeat` a whole number from 1 to 100, no other key);
+//!   `repeat` a whole number from 1 to 100, no other key) and `[fix]` (#3990: `run_checks`,
+//!   true or false, the only key; mode-neutral);
 //! - the whole-file rules: an empty `conductor`, `[commands]` with a cargo-only key or
 //!   table, the `[review]` deny-list keys without `code = "all-except"` and the allow-list
 //!   keys with it, an incomplete `[prebuild]`, and a `[path_crates]` crate missing from
@@ -111,6 +112,21 @@ pub struct CommandSettings {
     pub fix: Vec<String>,
 }
 
+/// `[fix]` (#3990): what the fix-verify agent may run. Mode-neutral: it works with and
+/// without `[commands]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FixSettings {
+    /// Whether fix-verify runs the build, lint or single-test command that reproduces each
+    /// failure it fixed. Default true.
+    pub run_checks: bool,
+}
+
+impl Default for FixSettings {
+    fn default() -> Self {
+        Self { run_checks: true }
+    }
+}
+
 /// One `[[test_when]]` entry (#3785): a command verify runs, up to `repeat` times, when the
 /// PR changes a path matching one of `paths`. Mode-neutral: it works with and without
 /// `[commands]`.
@@ -148,6 +164,7 @@ pub struct VerifyConfig {
     /// `[[test_when]]`, in document order. verify.sh reads them from the plan
     /// (`verify_plan::TestWhenPlan`), not from `to_shell`.
     pub test_when: Vec<TestWhen>,
+    pub fix: FixSettings,
 }
 
 impl Default for VerifyConfig {
@@ -165,6 +182,7 @@ impl Default for VerifyConfig {
             review: ReviewSettings::default(),
             commands: None,
             test_when: Vec::new(),
+            fix: FixSettings::default(),
         }
     }
 }
@@ -293,6 +311,7 @@ impl VerifyConfig {
             ("VC_CMD_TEST", cmd_list(|c| &c.test)),
             ("VC_CMD_LINT", cmd_list(|c| &c.lint)),
             ("VC_CMD_FIX", cmd_list(|c| &c.fix)),
+            ("VC_FIX_RUN_CHECKS", flag(self.fix.run_checks)),
             (
                 "_VC_CFG_CRATES",
                 self.crates.as_deref().unwrap_or_default().join("\n"),
@@ -466,6 +485,7 @@ const TABLES: &[&str] = &[
     "path_crates",
     "review",
     "commands",
+    "fix",
 ];
 
 impl Builder<'_> {
@@ -503,6 +523,7 @@ impl Builder<'_> {
                     "prebuild" => self.prebuild(entries)?,
                     "review" => self.review(entries)?,
                     "commands" => self.commands(entries)?,
+                    "fix" => self.fix(entries)?,
                     _ => self.key_lists(t, entries)?,
                 }
             }
@@ -591,6 +612,26 @@ impl Builder<'_> {
             }
         }
         self.cfg.commands = Some(c);
+        Ok(())
+    }
+
+    /// `[fix]` (#3990): `run_checks`, a bool, is its only key.
+    fn fix(&mut self, entries: Vec<(Spanned<String>, Raw)>) -> R<()> {
+        for (key, value) in entries {
+            let at = key.span().start;
+            let name = key.into_inner();
+            match name.as_str() {
+                "run_checks" => match value {
+                    Raw::Bool(b) => self.cfg.fix.run_checks = b,
+                    _ => {
+                        return Err(self
+                            .src
+                            .err_at(at, format!("`{name}` must be true or false (unquoted)")))
+                    }
+                },
+                _ => return Err(self.unknown_key(at, &name, "fix")),
+            }
+        }
         Ok(())
     }
 

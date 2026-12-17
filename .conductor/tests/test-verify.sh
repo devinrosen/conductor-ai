@@ -853,6 +853,32 @@ assert_jq '[.checks[] | select(.name == "lint: cmd-ok lint")][0].status == "pass
 assert_eq "build,lint" "$(cmds_run)" "commands run"
 assert_jq '.failures == ["build"]'
 
+case_begin "fix checks: a failing verify carries the commands fix-verify may run (#3990)"
+cmd_repo '[commands]
+build = "cmd-fail build"
+lint = ["cmd-ok lint"]'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '.fix_checks == "- Compile error: `cmd-fail build`\n- Lint error: `cmd-ok lint` (limit it to the changed files where the tool allows it)"'
+
+case_begin "fix checks: [fix] run_checks = false gives an empty fix_checks"
+cmd_repo '[commands]
+build = "cmd-fail build"
+[fix]
+run_checks = false'
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '.fix_checks == ""'
+
+case_begin "fix checks: a passing verify carries them too"
+cmd_repo "$CMD_CONFIG"
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_no_markers
+assert_jq '.fix_checks | startswith("- Compile error: `cmd-ok build`\n")'
+
 case_begin "commands: a Markdown-only change skips every check"
 cmd_repo "$CMD_CONFIG"
 commit_file "$repo" docs/notes.md "notes" change

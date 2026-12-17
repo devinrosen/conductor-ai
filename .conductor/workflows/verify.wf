@@ -7,6 +7,9 @@
 //     Callers read no marker, so a replacement needs no `has_failures` of its own.
 //   - A step named `verify` whose structured output has verify.sh's shape (`passed`,
 //     `checks`, `smokes`) feeds the PR body's ## Verification and ## Smokes. Optional.
+//   - That step may also emit `fix_checks` (#3990), the Markdown list of build, lint and
+//     single-test commands fix-verify reads as its fix_checks variable and runs once after
+//     its edits. Optional: without it fix-verify runs no checks.
 //
 // The same-name `verify` retry is deliberate: a condition reads the latest result under
 // a name, and resume matches repeated names by occurrence order. fix-verify runs twice
