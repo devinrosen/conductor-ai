@@ -405,3 +405,21 @@ pub(super) fn insert_terminal_step_with_id(
     )
     .unwrap();
 }
+
+/// A run's own wait at the gate `gate_name` of `kind`, as the engine stores it.
+pub(super) fn gate_wait(
+    run_id: &str,
+    gate_name: &str,
+    kind: crate::workflow::GateKind,
+    prompt: Option<&str>,
+) -> crate::workflow::WaitingOn {
+    crate::workflow::WaitingOn::for_gate(crate::workflow::GateWait {
+        run_id: run_id.to_string(),
+        gate_name: gate_name.to_string(),
+        kind,
+        prompt: prompt.map(String::from),
+        options: vec![],
+        approvals_needed: None,
+        since: "2026-01-01T00:00:00Z".to_string(),
+    })
+}

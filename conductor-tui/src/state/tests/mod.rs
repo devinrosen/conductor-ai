@@ -100,7 +100,7 @@ pub(crate) fn make_wf_run_full(
             inputs: std::collections::HashMap::new(),
             parent_workflow_run_id: parent_workflow_run_id.map(|s| s.into()),
             iteration: 0,
-            blocked_on: None,
+            waiting_on: None,
             workflow_title: None,
             total_duration_ms: None,
             extensions: Default::default(),

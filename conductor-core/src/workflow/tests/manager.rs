@@ -1607,14 +1607,10 @@ fn test_cancel_run_waiting_status() {
     let (_parent, run) = make_workflow_run(&conn);
 
     // Advance run to Waiting (e.g. at a gate)
-    crate::workflow::set_waiting_blocked_on(
+    crate::workflow::set_waiting_on(
         &conn,
         &run.id,
-        &BlockedOn::HumanApproval {
-            gate_name: "human-gate".to_string(),
-            prompt: None,
-            options: vec![],
-        },
+        &gate_wait(&run.id, "human-gate", GateKind::HumanApproval, None),
     )
     .unwrap();
 
@@ -2037,11 +2033,12 @@ fn test_waiting_run_with_live_lease_shows_blocked_on_and_is_not_reaped() {
         Some("1s"),
         Some("2020-01-01T00:00:00Z"),
     );
-    let blocked = crate::workflow::BlockedOn::HumanApproval {
-        gate_name: "approval-gate".into(),
-        prompt: Some("ok?".into()),
-        options: vec![],
-    };
+    let blocked = gate_wait(
+        run_id,
+        "approval-gate",
+        GateKind::HumanApproval,
+        Some("ok?"),
+    );
     conn.execute(
         "UPDATE workflow_runs SET blocked_on = :b, lease_until = datetime('now', '+60 seconds') \
          WHERE id = :id",
@@ -2054,9 +2051,8 @@ fn test_waiting_run_with_live_lease_shows_blocked_on_and_is_not_reaped() {
         .unwrap();
     assert_eq!(run.status, crate::workflow::WorkflowRunStatus::Waiting);
     assert!(matches!(
-        run.blocked_on,
-        Some(crate::workflow::BlockedOn::HumanApproval { ref gate_name, .. })
-            if gate_name == "approval-gate"
+        run.waiting_on,
+        Some(crate::workflow::WaitingOn::Person(ref w)) if w.gate_name == "approval-gate"
     ));
     assert_eq!(
         crate::workflow::reap_orphaned_workflow_runs(&conn).unwrap(),
@@ -2671,7 +2667,7 @@ fn test_resolve_run_context_no_worktree_no_repo() {
 }
 
 #[test]
-fn test_set_waiting_blocked_on_atomically_sets_status_and_blocked_on() {
+fn test_set_waiting_on_atomically_sets_status_and_blocked_on() {
     let conn = setup_db();
     let (_parent, run) = make_workflow_run(&conn);
 
@@ -2679,28 +2675,20 @@ fn test_set_waiting_blocked_on_atomically_sets_status_and_blocked_on() {
     crate::workflow::update_workflow_status(&conn, &run.id, WorkflowRunStatus::Running, None, None)
         .unwrap();
 
-    let blocked = BlockedOn::HumanApproval {
-        gate_name: "deploy-gate".to_string(),
-        prompt: Some("Approve deploy?".to_string()),
-        options: vec![],
-    };
+    let blocked = gate_wait(
+        &run.id,
+        "deploy-gate",
+        GateKind::HumanApproval,
+        Some("Approve deploy?"),
+    );
 
-    crate::workflow::set_waiting_blocked_on(&conn, &run.id, &blocked).unwrap();
+    crate::workflow::set_waiting_on(&conn, &run.id, &blocked).unwrap();
 
     let updated = crate::workflow::get_workflow_run(&conn, &run.id)
         .unwrap()
         .unwrap();
     assert_eq!(updated.status, WorkflowRunStatus::Waiting);
-    assert!(updated.blocked_on.is_some());
-    match updated.run.blocked_on.unwrap() {
-        BlockedOn::HumanApproval {
-            gate_name, prompt, ..
-        } => {
-            assert_eq!(gate_name, "deploy-gate");
-            assert_eq!(prompt.as_deref(), Some("Approve deploy?"));
-        }
-        other => panic!("expected HumanApproval, got {other:?}"),
-    }
+    assert_eq!(updated.run.waiting_on, Some(blocked));
 }
 
 #[test]
@@ -2709,16 +2697,14 @@ fn test_blocked_on_cleared_when_transitioning_away_from_waiting() {
     let (_parent, run) = make_workflow_run(&conn);
 
     // Set waiting with blocked_on
-    let blocked = BlockedOn::PrChecks {
-        gate_name: "ci-gate".to_string(),
-    };
-    crate::workflow::set_waiting_blocked_on(&conn, &run.id, &blocked).unwrap();
+    let blocked = gate_wait(&run.id, "ci-gate", GateKind::PrChecks, None);
+    crate::workflow::set_waiting_on(&conn, &run.id, &blocked).unwrap();
 
     let waiting = crate::workflow::get_workflow_run(&conn, &run.id)
         .unwrap()
         .unwrap();
     assert_eq!(waiting.status, WorkflowRunStatus::Waiting);
-    assert!(waiting.blocked_on.is_some());
+    assert!(waiting.waiting_on.is_some());
 
     // Transition to Running — blocked_on must be auto-cleared
     crate::workflow::update_workflow_status(&conn, &run.id, WorkflowRunStatus::Running, None, None)
@@ -2729,7 +2715,7 @@ fn test_blocked_on_cleared_when_transitioning_away_from_waiting() {
         .unwrap();
     assert_eq!(running.status, WorkflowRunStatus::Running);
     assert!(
-        running.blocked_on.is_none(),
+        running.waiting_on.is_none(),
         "blocked_on should be cleared when leaving Waiting"
     );
 }
@@ -2751,7 +2737,7 @@ fn test_malformed_blocked_on_json_is_silently_dropped() {
         .unwrap()
         .unwrap();
     assert!(
-        loaded.blocked_on.is_none(),
+        loaded.waiting_on.is_none(),
         "malformed blocked_on should deserialize as None"
     );
 }
@@ -2762,7 +2748,7 @@ fn test_update_workflow_status_rejects_waiting() {
     let (_parent, run) = make_workflow_run(&conn);
 
     // Calling update_workflow_status with Waiting must return an error — callers
-    // should use set_waiting_blocked_on() to enforce the blocked_on invariant.
+    // should use set_waiting_on() to enforce the blocked_on invariant.
     let err = crate::workflow::update_workflow_status(
         &conn,
         &run.id,
@@ -2772,7 +2758,7 @@ fn test_update_workflow_status_rejects_waiting() {
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("set_waiting_blocked_on()"),
+        err.to_string().contains("set_waiting_on()"),
         "Expected InvalidInput error, got: {err}"
     );
 }

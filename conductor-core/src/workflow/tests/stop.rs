@@ -305,6 +305,54 @@ fn resuming_the_parent_reruns_the_childs_stopping_step() {
     assert_eq!(after[0].status, WorkflowStepStatus::Completed);
 }
 
+/// A run stopped by a `FLOW_STOP:` script stays resumable with runkon 0.17 (runkon#279): a
+/// resume re-runs the stopping step, and the run completes once its cause is fixed (#3982).
+#[test]
+fn resuming_a_stopped_run_reruns_its_stopping_step() {
+    let e = env();
+    let flag = e.ws.path().join("fixed");
+    write_script(
+        &e,
+        "check",
+        &format!(
+            "if [ -f '{f}' ]; then exit 0; fi\ntouch '{f}'\necho 'FLOW_STOP: x' >&2\nexit 1\n",
+            f = flag.display()
+        ),
+    );
+    run(&e, "solo", &script_step("check"));
+    let stopped = run_of(&e, "solo");
+    assert_eq!(stopped.status, WorkflowRunStatus::Stopped);
+
+    let params = WorkflowResumeStandalone {
+        config: Config::default(),
+        workflow_run_id: stopped.id.clone(),
+        model: None,
+        runtime: None,
+        from_step: None,
+        restart: false,
+        db_path: Some(e.db_path.clone()),
+        conductor_bin_dir: None,
+        shutdown: None,
+        event_sinks: vec![],
+        usage_admission: crate::workflow::UsageAdmission::Skip,
+    };
+    let _ = crate::workflow::resume_workflow_standalone(&params);
+
+    let resumed = crate::workflow::get_workflow_run(&conn(&e), &stopped.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.status, WorkflowRunStatus::Completed);
+    let checks: Vec<_> = steps_named(&e, &stopped.id, "check")
+        .into_iter()
+        .map(|s| s.status)
+        .collect();
+    assert_eq!(
+        checks,
+        vec![WorkflowStepStatus::Stopped, WorkflowStepStatus::Completed],
+        "the stopping step runs again on resume"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Loop cost ceiling
 // ---------------------------------------------------------------------------
@@ -348,7 +396,8 @@ impl runkon_flow::traits::action_executor::ActionExecutor for CostExecutor {
 #[test]
 fn a_loop_over_its_cost_ceiling_with_continue_writes_its_loop_row() {
     use runkon_flow::traits::action_executor::{ActionExecutor, ActionRegistry};
-    use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
+    use runkon_flow::traits::persistence::prelude::*;
+    use runkon_flow::traits::persistence::NewRun;
 
     let db = setup_db();
     let parent = crate::agent::AgentManager::new(&db)
@@ -402,14 +451,17 @@ fn a_loop_over_its_cost_ceiling_with_continue_writes_its_loop_row() {
         .build()
         .unwrap();
     let run = persistence
-        .create_run(NewRun {
-            workflow_name: "budget".to_string(),
-            parent_run_id: parent.id,
-            dry_run: false,
-            trigger: "manual".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        })
+        .create_run(
+            NewRun {
+                workflow_name: "budget".to_string(),
+                parent_run_id: parent.id,
+                dry_run: false,
+                trigger: "manual".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(
         Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>,

@@ -1,7 +1,7 @@
 use runkon_flow::dsl::QUALITY_GATE_TYPE;
 
 use super::constants::TERMINAL_RUN_STATUSES_SQL;
-use super::BlockedOn;
+use super::{GateKind, WaitingOn};
 
 /// Whether a step is a gate. Rows written before runkon-flow 0.8.0 (conductor
 /// < 0.18.0) have NULL `gate_type`, so a `gate` role also counts. Quality gates complete immediately and
@@ -186,10 +186,10 @@ pub fn parse_gate_options(json: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// One-line description of what a `waiting` run is blocked on, plus the gate's
-/// prompt (if any). The match is exhaustive so a new `BlockedOn` variant fails to
-/// compile here instead of going unshown.
-pub fn format_blocked_on(blocked: &BlockedOn) -> (String, Option<String>) {
+/// One-line description of what a `waiting` run waits on, plus the gate's prompt (if any).
+/// The text is the one conductor 0.33 printed for the same gate. The match is exhaustive so a
+/// new `WaitingOn` case fails to compile here instead of going unshown.
+pub fn format_waiting_on(waiting_on: &WaitingOn) -> (String, Option<String>) {
     fn with_options(base: String, options: &[String]) -> String {
         if options.is_empty() {
             base
@@ -197,39 +197,31 @@ pub fn format_blocked_on(blocked: &BlockedOn) -> (String, Option<String>) {
             format!("{base} (options: {})", options.join(", "))
         }
     }
-    match blocked {
-        BlockedOn::HumanApproval {
-            gate_name,
-            prompt,
-            options,
-        } => (
-            with_options(format!("human_approval gate '{gate_name}'"), options),
-            prompt.clone(),
-        ),
-        BlockedOn::HumanReview {
-            gate_name,
-            prompt,
-            options,
-        } => (
-            with_options(format!("human_review gate '{gate_name}'"), options),
-            prompt.clone(),
-        ),
-        BlockedOn::PrApproval {
-            gate_name,
-            approvals_needed,
-        } => (
-            format!("pr_approval gate '{gate_name}' ({approvals_needed} approval(s) needed)"),
+    let wait = match waiting_on {
+        WaitingOn::Person(wait) | WaitingOn::Automatic(wait) => wait,
+        WaitingOn::Resource { pool, step, .. } => {
+            return (format!("pool '{pool}' (step '{step}')"), None)
+        }
+    };
+    let gate_name = &wait.gate_name;
+    match &wait.kind {
+        GateKind::PrApproval => (
+            format!(
+                "pr_approval gate '{gate_name}' ({} approval(s) needed)",
+                wait.approvals_needed.unwrap_or(1)
+            ),
             None,
         ),
-        BlockedOn::PrChecks { gate_name } => (format!("pr_checks gate '{gate_name}'"), None),
-        BlockedOn::Gate {
-            gate_name,
-            gate_type,
-            prompt,
-            options,
-        } => (
-            with_options(format!("{gate_type} gate '{gate_name}'"), options),
-            prompt.clone(),
+        GateKind::PrChecks => (format!("pr_checks gate '{gate_name}'"), None),
+        kind @ (GateKind::HumanApproval
+        | GateKind::HumanReview
+        | GateKind::Quality
+        | GateKind::Custom(_)) => (
+            with_options(
+                format!("{} gate '{gate_name}'", kind.as_str()),
+                &wait.options,
+            ),
+            wait.prompt.clone(),
         ),
     }
 }
@@ -248,26 +240,48 @@ mod tests {
         }
     }
 
+    fn gate_wait(gate_name: &str, kind: GateKind) -> crate::workflow::GateWait {
+        crate::workflow::GateWait {
+            run_id: "run1".into(),
+            gate_name: gate_name.into(),
+            kind,
+            prompt: None,
+            options: vec![],
+            approvals_needed: None,
+            since: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
     #[test]
-    fn format_blocked_on_gate_and_pr_approval() {
-        let (line, prompt) = format_blocked_on(&BlockedOn::Gate {
-            gate_name: "ack".into(),
-            gate_type: "slack_ack".into(),
+    fn format_waiting_on_gate_and_pr_approval() {
+        let (line, prompt) = format_waiting_on(&WaitingOn::Person(crate::workflow::GateWait {
             prompt: Some("go?".into()),
             options: vec!["yes".into(), "no".into()],
-        });
+            ..gate_wait("ack", GateKind::Custom("slack_ack".into()))
+        }));
         assert_eq!(line, "slack_ack gate 'ack' (options: yes, no)");
         assert_eq!(prompt.as_deref(), Some("go?"));
-        let (line, prompt) = format_blocked_on(&BlockedOn::PrApproval {
-            gate_name: "pr".into(),
-            approvals_needed: 2,
-        });
+        let (line, prompt) = format_waiting_on(&WaitingOn::Automatic(crate::workflow::GateWait {
+            approvals_needed: Some(2),
+            ..gate_wait("pr", GateKind::PrApproval)
+        }));
         assert_eq!(line, "pr_approval gate 'pr' (2 approval(s) needed)");
         assert!(prompt.is_none());
-        let (line, _) = format_blocked_on(&BlockedOn::PrChecks {
-            gate_name: "ci".into(),
-        });
+        let (line, _) = format_waiting_on(&WaitingOn::Automatic(gate_wait("ci", GateKind::PrChecks)));
         assert_eq!(line, "pr_checks gate 'ci'");
+        let (line, _) = format_waiting_on(&WaitingOn::Person(gate_wait(
+            "plan-review",
+            GateKind::HumanReview,
+        )));
+        assert_eq!(line, "human_review gate 'plan-review'");
+        let (line, prompt) = format_waiting_on(&WaitingOn::Resource {
+            run_id: "run1".into(),
+            pool: "merge".into(),
+            step: "merge".into(),
+            since: String::new(),
+        });
+        assert_eq!(line, "pool 'merge' (step 'merge')");
+        assert!(prompt.is_none());
     }
 
     #[test]

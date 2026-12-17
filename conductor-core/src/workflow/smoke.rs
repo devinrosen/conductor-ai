@@ -198,8 +198,8 @@ impl<R: GateResolver> SmokeStopGateResolver<R> {
 }
 
 impl<R: GateResolver> GateResolver for SmokeStopGateResolver<R> {
-    fn gate_type(&self) -> &str {
-        self.inner.gate_type()
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        self.inner.gate_kind()
     }
 
     fn poll(

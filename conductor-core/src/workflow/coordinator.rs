@@ -1884,6 +1884,11 @@ pub fn execute_workflow_standalone(params: &WorkflowExecStandalone) -> Result<Wo
     Ok(rk_result)
 }
 
+/// Why a completed run can be neither resumed nor restarted.
+pub const COMPLETED_RUN_IS_FINAL: &str =
+    "Cannot resume a completed workflow run: a completed run is final and can't be restarted. \
+     Start a new run of the same workflow instead.";
+
 /// Validate resume preconditions that can be checked from status alone.
 ///
 /// Shared by the core `resume_workflow` function and the web endpoint so that
@@ -1893,11 +1898,9 @@ pub fn validate_resume_preconditions(
     restart: bool,
     from_step: Option<&str>,
 ) -> Result<()> {
-    if matches!(status, WorkflowRunStatus::Completed) && !restart {
-        return Err(ConductorError::Workflow(
-            "Cannot resume a completed workflow run. Use --restart to re-run from the beginning."
-                .to_string(),
-        ));
+    // runkon 0.16+ never reopens a completed run, so `restart` doesn't change this (#3982).
+    if matches!(status, WorkflowRunStatus::Completed) {
+        return Err(ConductorError::Workflow(COMPLETED_RUN_IS_FINAL.to_string()));
     }
     if matches!(status, WorkflowRunStatus::Running) {
         return Err(ConductorError::Workflow(
@@ -2338,7 +2341,11 @@ pub fn resume_workflow(input: &WorkflowResumeInput<'_>) -> Result<WorkflowResult
         crate::workflow::supersede_waiting_gates(conn, &wf_run.id)?;
 
         // Reset run status to Running, under a grace lease so the dead-parent
-        // reaper can't fail it before the engine takes ownership (#3076).
+        // reaper can't fail it before the engine takes ownership (#3076). This conductor-owned
+        // write stays even though runkon reopens ended runs itself (`reopen_ended_run`): it runs
+        // only after `validate_resume_preconditions`, just before `FlowEngine::resume`, so the
+        // run never reads `failed` once a resume is accepted. It refuses completed and cancelled
+        // runs, which runkon 0.16+ treats as final (#3982).
         crate::workflow::mark_run_resuming(conn, &wf_run.id)?;
 
         tracing::info!(
@@ -2721,7 +2728,8 @@ mod tests {
         runkon_flow::status::WorkflowStepStatus,
         Option<String>,
     ) {
-        use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
+        use runkon_flow::traits::persistence::prelude::*;
+        use runkon_flow::traits::persistence::NewRun;
 
         let ws = tempfile::tempdir().unwrap();
         let schemas = ws.path().join(".conductor/schemas");
@@ -2741,14 +2749,17 @@ mod tests {
         let persistence =
             Arc::new(runkon_flow::persistence_memory::InMemoryWorkflowPersistence::new());
         let run = persistence
-            .create_run(NewRun {
+            .create_run(
+                NewRun {
                 workflow_name: "w".to_string(),
                 parent_run_id: String::new(),
                 dry_run: false,
                 trigger: "test".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let mut state = runkon_flow::test_helpers::make_test_execution_state(
             Arc::clone(&persistence)
@@ -3050,10 +3061,18 @@ mod tests {
         );
     }
 
+    /// runkon 0.16+ refuses to reopen a completed run, so `--restart` is refused too, and the
+    /// message points to a new run instead of suggesting `--restart` (#3982).
     #[test]
-    fn validate_resume_completed_with_restart_ok() {
-        validate_resume_preconditions(&WorkflowRunStatus::Completed, true, None)
-            .expect("restart on completed should be allowed");
+    fn validate_resume_completed_with_restart_errors() {
+        for restart in [false, true] {
+            let err = validate_resume_preconditions(&WorkflowRunStatus::Completed, restart, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Cannot resume a completed"), "{err}");
+            assert!(err.contains("Start a new run"), "{err}");
+            assert!(!err.contains("--restart"), "{err}");
+        }
     }
 
     #[test]

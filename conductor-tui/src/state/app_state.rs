@@ -1457,7 +1457,7 @@ mod tests {
                 inputs: Default::default(),
                 parent_workflow_run_id: parent_workflow_run_id.map(String::from),
                 iteration: 0,
-                blocked_on: None,
+                waiting_on: None,
                 workflow_title: None,
                 total_duration_ms: None,
                 extensions: Default::default(),

@@ -250,6 +250,8 @@ pub(crate) fn recover_stuck_steps(
 /// `conn` to avoid mutex contention inside `SqliteWorkflowPersistence`.
 pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Result<usize> {
     let write_conn = open_database(db_path)?;
+    // conductor owns the workflow tables and their migrations (runkon#131), so it uses the
+    // unchecked constructor and never calls `SchemaStore::migrate` or `open_checked`.
     let persistence =
         SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(write_conn)));
     recover_stuck_steps(read_conn, &persistence)
@@ -257,6 +259,9 @@ pub fn recover_stuck_steps_from_db(read_conn: &Connection, db_path: &Path) -> Re
 
 /// Has the gate `step` of `run_id` waited for its whole timeout, by the wall clock? A timeout or
 /// start time that can't be read is logged and never ends the wait.
+///
+/// A `NULL` `gate_timeout` is a gate with no time limit (`timeout = none` on a human gate,
+/// runkon 0.17): it is never up, and nothing is logged for it.
 pub(super) fn gate_time_is_up(
     run_id: &str,
     step: &crate::workflow::WorkflowRunStep,
@@ -1400,6 +1405,26 @@ mod tests {
     /// Constant error string produced by the reaper — must match the classifier SQL.
     const ORPHAN_ERROR: &str =
         "parent agent run reached terminal state without completing the workflow";
+
+    /// A gate with `timeout = none` is stored with a `NULL` `gate_timeout`: its time is never
+    /// up, however long it waited (#3982).
+    #[test]
+    fn gate_time_is_up_never_for_a_gate_with_no_limit() {
+        let started = "2026-01-01T00:00:00Z";
+        let now = chrono::DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let gate = |timeout: Option<&str>| crate::workflow::WorkflowRunStep {
+            step_name: "approve".into(),
+            role: "gate".into(),
+            gate_type: Some("human_approval".into()),
+            gate_timeout: timeout.map(String::from),
+            started_at: Some(started.into()),
+            ..Default::default()
+        };
+        assert!(!super::gate_time_is_up("run1", &gate(None), now));
+        assert!(super::gate_time_is_up("run1", &gate(Some("60s")), now));
+    }
 
     #[test]
     fn resume_db_path_skips_in_memory_connection() {
