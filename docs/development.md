@@ -101,6 +101,21 @@ cargo run --bin gen-api-docs
 
 Other tests fail when a route in the router isn't documented, or lacks a summary or a described response.
 
+## Generated CLI reference
+
+`docs/cli/` is generated from the clap definitions in `conductor-cli/src/commands.rs`: `README.md` holds the root help and a table of the top-level commands, and each `<command>.md` holds the `--help` text of a top-level command and of every subcommand under it. Never edit them by hand.
+
+Regenerate and commit them after adding, removing or renaming a command, or changing an argument, an option or its help text.
+
+```bash
+cargo run --bin gen-cli-docs
+```
+
+- **When they are out of date,** the `cli_docs::tests::committed_files_are_current` test in `conductor-cli` fails and names the command. It also fails on a page whose command is gone; the generator deletes such pages.
+- **On a merge conflict** in these files, resolve the code first, then regenerate them instead of merging by hand.
+- **A release doesn't change them:** the pages don't contain the version.
+- **Hidden commands and options** (`session hook`, `workflow launch-detached` and the like) are left out, as `--help` leaves them out.
+
 ## Test isolation
 
 Tests never touch the real conductor home (`~/.conductor`).

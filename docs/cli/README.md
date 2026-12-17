@@ -1,0 +1,52 @@
+# conductor CLI reference
+
+<!-- Generated from the clap definitions: don't edit. Run `cargo run --bin gen-cli-docs` instead. -->
+
+Every command, argument and option of `conductor`, as its `--help` prints them. The pages are generated from the clap definitions with `cargo run --bin gen-cli-docs`.
+
+```text
+Multi-repo orchestration tool
+
+Usage: conductor <COMMAND>
+
+Commands:
+  repo           Manage repositories
+  worktree       Manage worktrees
+  tickets        Manage tickets
+  queue          The machine-wide milestone queue: what to work on, in what order
+  agent          Run Claude agent (used internally as a headless subprocess)
+  pipeline       Shared pipeline tooling: compare a repo's .conductor/ with conductor's own
+  workflow       Multi-step workflow engine
+  setup          Set up Claude Code integration (MCP server registration)
+  mcp            Model Context Protocol server (stdio transport for Claude Code integration)
+  usage          Show the latest Claude usage-window reading recorded from agent runs, with an estimate
+  needs-you      What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first
+  dev            Development utilities
+  notifications  Manage notification hooks (alias: notify) [aliases: notify]
+  session        Interactive Claude Code sessions: open, resume or focus one in tmux
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help
+          Print help
+
+  -V, --version
+          Print version
+```
+
+| Command | Aliases | Description |
+| --- | --- | --- |
+| [`conductor repo`](repo.md) |  | Manage repositories |
+| [`conductor worktree`](worktree.md) |  | Manage worktrees |
+| [`conductor tickets`](tickets.md) |  | Manage tickets |
+| [`conductor queue`](queue.md) |  | The machine-wide milestone queue: what to work on, in what order |
+| [`conductor agent`](agent.md) |  | Run Claude agent (used internally as a headless subprocess) |
+| [`conductor pipeline`](pipeline.md) |  | Shared pipeline tooling: compare a repo's .conductor/ with conductor's own |
+| [`conductor workflow`](workflow.md) |  | Multi-step workflow engine |
+| [`conductor setup`](setup.md) |  | Set up Claude Code integration (MCP server registration) |
+| [`conductor mcp`](mcp.md) |  | Model Context Protocol server (stdio transport for Claude Code integration) |
+| [`conductor usage`](usage.md) |  | Show the latest Claude usage-window reading recorded from agent runs, with an estimate |
+| [`conductor needs-you`](needs-you.md) |  | What a person is asked to answer: open gates, failed or held queue items and agent questions, oldest first |
+| [`conductor dev`](dev.md) |  | Development utilities |
+| [`conductor notifications`](notifications.md) | `notify` | Manage notification hooks (alias: notify) |
+| [`conductor session`](session.md) |  | Interactive Claude Code sessions: open, resume or focus one in tmux |
