@@ -4,7 +4,7 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::github;
 use conductor_core::issue_source::IssueSourceManager;
-use conductor_core::repo::RepoManager;
+use conductor_core::repo::{RepoManager, RepoUpdate};
 use conductor_core::ticket_source::TicketSource;
 
 use crate::commands::{RepoCommands, SourceCommands};
@@ -97,6 +97,26 @@ pub fn handle_repo(command: RepoCommands, conn: &Connection, config: &Config) ->
             let mgr = RepoManager::new(conn, config);
             mgr.unregister(&slug)?;
             println!("Unregistered repo: {slug}");
+        }
+        RepoCommands::Update {
+            slug,
+            new_slug,
+            remote_url,
+            local_path,
+            workspace,
+        } => {
+            let report = RepoManager::new(conn, config).update(
+                &slug,
+                &RepoUpdate {
+                    remote_url,
+                    slug: new_slug,
+                    local_path,
+                    workspace_dir: workspace,
+                },
+            )?;
+            for line in report.lines() {
+                println!("{line}");
+            }
         }
         RepoCommands::SetModel { slug, model } => {
             let mgr = RepoManager::new(conn, config);

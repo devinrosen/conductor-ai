@@ -102,6 +102,25 @@ pub(super) fn tool_unregister_repo(
     }
 }
 
+pub(super) fn tool_update_repo(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    use conductor_core::repo::{RepoManager, RepoUpdate};
+
+    let slug = require_arg!(args, "repo");
+    let upd = RepoUpdate {
+        remote_url: get_arg(args, "remote_url").map(str::to_string),
+        slug: get_arg(args, "slug").map(str::to_string),
+        local_path: get_arg(args, "local_path").map(str::to_string),
+        workspace_dir: get_arg(args, "workspace_dir").map(str::to_string),
+    };
+    match RepoManager::new(&conductor.conn, &conductor.config).update(slug, &upd) {
+        Ok(report) => tool_ok(report.lines().join("\n") + "\n"),
+        Err(e) => tool_err(e),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -391,6 +410,68 @@ mod tests {
         assert!(
             text.contains("local directory was not modified"),
             "expected non-destructive note, got: {text}"
+        );
+    }
+    // -- tool_update_repo ---------------------------------------------------
+
+    fn text_of(result: &CallToolResult) -> String {
+        result.content[0]
+            .as_text()
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    }
+
+    fn register_two(conductor: &Conductor) {
+        use conductor_core::repo::RepoManager;
+        let mgr = RepoManager::new(&conductor.conn, &conductor.config);
+        mgr.register(
+            "old-name",
+            "/tmp/old-name",
+            "https://github.com/acme/old-name",
+            None,
+        )
+        .expect("register");
+        mgr.register("taken", "/tmp/taken", "https://github.com/acme/taken", None)
+            .expect("register");
+    }
+
+    #[test]
+    fn test_dispatch_update_repo_renames_slug() {
+        let (_f, conductor) = make_test_conductor();
+        register_two(&conductor);
+        let mut args = args_with("repo", "old-name");
+        args.insert("slug".into(), Value::String("new-name".into()));
+        let result = tool_update_repo(&conductor, &args);
+        let text = text_of(&result);
+        assert_ne!(result.is_error, Some(true), "got: {text}");
+        assert!(text.contains("Updated repo new-name: slug"), "got: {text}");
+
+        let list = text_of(&tool_list_repos(&conductor));
+        assert!(list.contains("new-name"), "got: {list}");
+        let mgr = conductor_core::repo::RepoManager::new(&conductor.conn, &conductor.config);
+        assert!(mgr.get_by_slug("old-name").is_err());
+    }
+
+    #[test]
+    fn test_dispatch_update_repo_taken_slug_refused() {
+        let (_f, conductor) = make_test_conductor();
+        register_two(&conductor);
+        let mut args = args_with("repo", "old-name");
+        args.insert("slug".into(), Value::String("taken".into()));
+        let result = tool_update_repo(&conductor, &args);
+        assert_eq!(result.is_error, Some(true), "got: {}", text_of(&result));
+    }
+
+    #[test]
+    fn test_dispatch_update_repo_no_fields_is_error() {
+        let (_f, conductor) = make_test_conductor();
+        register_two(&conductor);
+        let result = tool_update_repo(&conductor, &args_with("repo", "old-name"));
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text_of(&result).contains("nothing to change"),
+            "got: {}",
+            text_of(&result)
         );
     }
 }
