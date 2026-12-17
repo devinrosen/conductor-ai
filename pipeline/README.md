@@ -1343,17 +1343,22 @@ can skip it when verify ran it on the very commit being merged (#4022).
   # {"verified_sha":"0123…","head":"0123…","match":true,"checks":{"test_when: ui-tests":true},"skip":true}
   ```
 
-  `--pr N` reads the body and `headRefOid` with gh, `--body-file F` (`-`: stdin) reads a saved
+  `--pr N` reads the body, `headRefOid` and `isCrossRepository` with gh, `--body-file F` (`-`: stdin) reads a saved
   body. `--head` is the commit being merged (default: the PR's `headRefOid`, else the checkout's
   HEAD); after a local base merge pass the merge commit, never the PR's head. `--check NAME`
   (repeatable) names a check as verify does. It reads the comments only from inside
-  `## Verification` (to the next `## ` heading or Closes line). Exit status: **0** when `skip`
-  is true, **1** when it isn't (no record, a different head, or a check not listed as passed),
-  **2** on a usage, gh or git error (reason on stderr, no JSON).
+  `## Verification` (to the next `## ` heading or Closes line), and none when the body has more
+  than one such heading. Exit status: **0** when `skip` is true, **1** when it isn't (no record,
+  a different head, a check not listed as passed, or a PR from a fork), **2** on a usage, gh or
+  git error (reason on stderr, no JSON).
+- **How far to trust it.** The record is not authenticated: anyone who can edit the PR body can
+  write it, so it is only a hint for PRs whose authors you trust. `--pr` never skips on a PR
+  from a fork; `--body-file` can't tell where a body came from. Don't use the skip for a check
+  that has to hold against the PR's author.
 - **The skip rule.** Skip a check only when the recorded SHA equals the head being merged **and**
   the check is listed as passed. Anything else (no record, a later push, a base merge, a check
   that was skipped or isn't listed) runs it. In a `verify-recipe.md`: run `verified-sha.sh` with
-  the suite's check name; on exit 0 record the check as passed (`passed on <sha> in verify`)
+  `--pr` and the suite's check name; on exit 0 record the check as passed (`passed on <sha> in verify`)
   without running it, otherwise run it.
 
 `pr-body --section verification` needs conductor 0.34.1 or later. With an older conductor

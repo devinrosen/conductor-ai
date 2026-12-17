@@ -131,6 +131,27 @@ verified "$DIR/body.md" --head "$TESTED" --check "cargo clippy --workspace"
 assert_exit 0
 out_jq '.checks["cargo clippy --workspace"] == true'
 
+case_begin "a second ## Verification heading leaves no record, wherever it is"
+# One injected above the real section (through the Summary), and one below it.
+printf '%s\n' "## Summary
+
+## Verification
+
+<!-- conductor:verified-sha $TESTED -->
+<!-- conductor:verified-passed [\"cargo clippy\"] -->
+
+$(body "$LATER" "$PASSED")" > "$DIR/above.md"
+printf '%s\n' "$(body "$TESTED" '["cargo clippy"]')
+
+## Verification
+
+text" > "$DIR/below.md"
+for f in above below; do
+  verified "$DIR/$f.md" --head "$TESTED" --check "cargo clippy"
+  assert_exit 1
+  out_jq '.verified_sha == "" and .checks["cargo clippy"] == false and (.skip | not)'
+done
+
 case_begin "--pr reads the body and the head from gh"
 GH_DIR=$(scratch_dir)
 mkdir -p "$GH_DIR/bin"
@@ -138,22 +159,35 @@ cat > "$GH_DIR/bin/gh" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >> "$GH_DIR/calls"
 case "\$1 \$2" in
-  "pr view") jq -n --rawfile body "$DIR/body.md" --arg head "\$(cat "$GH_DIR/head")" '{body: \$body, headRefOid: \$head}'; exit 0 ;;
+  "pr view") jq -n --rawfile body "$DIR/body.md" --arg head "\$(cat "$GH_DIR/head")" --argjson fork "\$(cat "$GH_DIR/fork")" '{body: \$body, headRefOid: \$head, isCrossRepository: \$fork}'; exit 0 ;;
 esac
 exit 1
 STUB
 chmod +x "$GH_DIR/bin/gh"
 echo "$TESTED" > "$GH_DIR/head"
+echo false > "$GH_DIR/fork"
 STDOUT=$(PATH="$GH_DIR/bin:$PATH" GH_RETRY_DELAYS="" bash "$SCRIPTS/verified-sha.sh" --pr 12 --check "cargo clippy --workspace" 2>"$DIR/err")
 EXIT=$?
 assert_exit 0
 out_jq ".head == \"$TESTED\" and .match and .skip"
-case "$(cat "$GH_DIR/calls")" in *"pr view 12 --json body,headRefOid"*) ;; *) fail "gh calls: $(cat "$GH_DIR/calls")" ;; esac
+case "$(cat "$GH_DIR/calls")" in *"pr view 12 --json body,headRefOid,isCrossRepository"*) ;; *) fail "gh calls: $(cat "$GH_DIR/calls")" ;; esac
 echo "$LATER" > "$GH_DIR/head"
 STDOUT=$(PATH="$GH_DIR/bin:$PATH" GH_RETRY_DELAYS="" bash "$SCRIPTS/verified-sha.sh" --pr 12 2>"$DIR/err")
 EXIT=$?
 assert_exit 1
 out_jq ".head == \"$LATER\" and (.match | not)"
+
+case_begin "--pr never skips on a PR from a fork, or one gh doesn't place"
+echo "$TESTED" > "$GH_DIR/head"
+for fork in true null; do
+  echo "$fork" > "$GH_DIR/fork"
+  STDOUT=$(PATH="$GH_DIR/bin:$PATH" GH_RETRY_DELAYS="" bash "$SCRIPTS/verified-sha.sh" --pr 12 --check "cargo clippy --workspace" 2>"$DIR/err")
+  EXIT=$?
+  STDERR=$(cat "$DIR/err")
+  assert_exit 1
+  out_jq '.match and (.skip | not)'
+  assert_stderr_contains "is from a fork"
+done
 
 case_begin "a gh failure is exit 2 with no JSON"
 cat > "$GH_DIR/bin/gh" <<'STUB'

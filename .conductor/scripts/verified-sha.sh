@@ -9,6 +9,12 @@
 #   <!-- conductor:verified-passed <JSON array of the names of the checks that passed> -->
 # Only the comments inside `## Verification` (its heading to the next `## ` heading or a
 # `Closes|Fixes|Resolves #N` line) count; the same text anywhere else in the body is ignored.
+# A body with more than one `## Verification` heading has no record: which one verify wrote
+# can't be told.
+#
+# The record is not authenticated: anyone who can edit the PR body can write it, so it is only
+# a hint for PRs whose authors are trusted. --pr never skips on a PR from a fork (or when gh
+# doesn't say it isn't one); --body-file can't tell, so its caller has to.
 #
 # The skip rule: skip a check only when the recorded SHA equals the head being merged AND the
 # check is listed as passed. A `[[test_when]]` suite verify skipped (no change under its paths)
@@ -20,7 +26,7 @@
 #
 # Usage:
 #   verified-sha.sh (--pr N | --body-file FILE) [--head SHA] [--check NAME]...
-#     --pr N          read the body and headRefOid of PR N with gh
+#     --pr N          read the body, headRefOid and isCrossRepository of PR N with gh
 #     --body-file F   read the body from F (`-`: stdin)
 #     --head SHA      the head being merged (default: the PR's headRefOid with --pr, else
 #                     this checkout's HEAD)
@@ -32,7 +38,8 @@
 #   {"verified_sha": "<sha>"|"", "head": "<sha>", "match": bool,
 #    "checks": {"<name>": bool, ...}, "skip": bool}
 # where checks says whether each --check is in the passed list. Exit status: 0 when skip is
-# true, 1 when it isn't (no record, a different head, or a check not listed as passed), 2 on a
+# true, 1 when it isn't (no record, a different head, a check not listed as passed, or a PR
+# from a fork), 2 on a
 # usage, gh or git error (with the reason on stderr, and no JSON).
 #
 # Needs bash, jq and, for --pr, gh. Calls no conductor subcommand.
@@ -87,13 +94,15 @@ case "${pr}" in
   '' | *[!0-9]*) [ -z "${pr}" ] || usage "--pr must be a PR number: ${pr}" ;;
 esac
 
+trusted=true
 if [ -n "${pr}" ]; then
-  if ! view=$(gh_retry gh pr view "${pr}" --json body,headRefOid); then
+  if ! view=$(gh_retry gh pr view "${pr}" --json body,headRefOid,isCrossRepository); then
     echo "verified-sha.sh: could not read PR #${pr}" >&2
     exit 2
   fi
   if ! body=$(jq -r '.body // ""' <<< "${view}") \
-     || ! pr_head=$(jq -r '.headRefOid // ""' <<< "${view}"); then
+     || ! pr_head=$(jq -r '.headRefOid // ""' <<< "${view}") \
+     || ! trusted=$(jq -r '.isCrossRepository == false' <<< "${view}"); then
     echo "verified-sha.sh: gh printed something other than JSON for PR #${pr}" >&2
     exit 2
   fi
@@ -116,10 +125,12 @@ head=$(printf '%s' "${head}" | tr 'A-F' 'a-f')
 [ -n "${head}" ] || usage "--head is empty"
 
 # The `## Verification` section only: its heading to the next `## ` heading or Closes line.
+# With a second such heading there is no section to read.
 section=$(printf '%s\n' "${body}" | tr -d '\r' | awk '
-  /^## Verification[[:space:]]*$/ { inside = 1; next }
+  /^## Verification[[:space:]]*$/ { headings++; inside = 1; next }
   inside && (/^## / || /^(Closes|Fixes|Resolves) #[0-9]/) { inside = 0 }
-  inside { print }')
+  inside { section = section $0 "\n" }
+  END { if (headings == 1) printf "%s", section }')
 
 # The first record of each kind in it.
 sha=$(printf '%s\n' "${section}" \
@@ -140,14 +151,16 @@ passed=$(jq -c 'if type == "array" then map(select(type == "string")) else [] en
 [ -n "${sha}" ] || passed='[]'
 
 out=$(jq -cn --arg sha "${sha}" --arg head "${head}" --argjson passed "${passed}" \
-  --argjson checks "${checks_json}" '
+  --argjson checks "${checks_json}" --argjson trusted "${trusted}" '
   ($sha != "" and $sha == $head) as $match
   | (reduce $checks[] as $c ({}; . + {($c): ($passed | any(.[]; . == $c))})) as $ck
   | {verified_sha: $sha, head: $head, match: $match, checks: $ck,
-     skip: ($match and ($ck | all(.[]; .)))}') || {
+     skip: ($trusted and $match and ($ck | all(.[]; .)))}') || {
   echo "verified-sha.sh: jq failed" >&2
   exit 2
 }
+[ "${trusted}" = "true" ] \
+  || echo "verified-sha.sh: PR #${pr} is from a fork, so its record is not trusted: no skip" >&2
 printf '%s\n' "${out}"
 if [ "$(jq -r .skip <<< "${out}")" = "true" ]; then
   exit 0
