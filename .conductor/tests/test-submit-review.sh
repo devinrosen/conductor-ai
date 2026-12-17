@@ -1062,13 +1062,15 @@ payload=$(printf '%s' "$posted_body" | sed -n 's/.*conductor-review-data:v1 \([A
 assert_eq "false" "$(printf '%s' "$payload" | jq '.overall_approved' 2>/dev/null)" "approved in the payload"
 assert_eq "true" "$(printf '%s' "$payload" | jq '.blocking_findings[0].sign_off' 2>/dev/null)" "sign_off in the payload"
 
-case_begin "a sign-off finding next to another blocking finding still posts a COMMENT; without one it is REQUEST_CHANGES (#3986)"
+case_begin "a sign-off finding next to another blocking finding is REQUEST_CHANGES with the sign-off section; so is a review without one (#3986)"
 new_case
 PRIOR='{"overall_approved":false,"reviewed_by":"Test Coverage, Correctness","summary":"s","off_diff_findings":[],
   "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Test Coverage","sign_off":true,"message":"t"},
     {"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Correctness","message":"m"}]}'
 run_submit
-assert_jq '.event == "COMMENT"'
+assert_jq '.event == "REQUEST_CHANGES"'
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in *"Needs a person's sign-off"*"still need fixing"*) ;; *) fail "no sign-off section beside another finding: $posted_body" ;; esac
 new_case
 PRIOR='{"overall_approved":false,"reviewed_by":"Test Coverage","summary":"s","off_diff_findings":[],
   "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Test Coverage","sign_off":false,"message":"t"}]}'

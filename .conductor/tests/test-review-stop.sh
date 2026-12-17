@@ -331,6 +331,13 @@ assert_jq '.review_stop_prompt | contains("**Approve** to accept the removal")'
 assert_jq '.review_stop_prompt | contains("restore `<test>`")'
 assert_jq '.review_stop_findings | length == 1'
 
+case_begin "a sign-off stop on an incomplete review never says approving accepts the removal (#3986)"
+run_stop "$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 9 'gone' "$SO")]"; submitted "$HEAD_SHA" true; } | arr)"
+assert_marker stop_for_review
+assert_jq '.review_stop_prompt | contains("**Approve** only stops iterating")'
+assert_jq '.review_stop_prompt | contains("to accept the removal") | not'
+assert_jq '.review_stop_prompt | contains("restore `<test>`")'
+
 case_begin "sign-off findings at the round cap: reason sign_off+cap"
 run_stop "$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 9 'gone' "$SO")]"; } | arr)" 1
 assert_marker stop_for_review

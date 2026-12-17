@@ -1331,23 +1331,85 @@ fn a_reviewers_sign_off_flag_is_kept_and_only_true_counts() {
     assert!(!to_jq_json(&a.blocking_findings[2]).contains("sign_off"));
 }
 
+fn listed(value: &str) -> Value {
+    entry("detect-removed-tests", json!({"removed_tests_listed": value}))
+}
+
 #[test]
-fn a_merged_group_keeps_the_sign_off_flag() {
+fn a_sign_off_finding_never_merges_with_an_ordinary_one() {
+    for other in ["review-architecture", "review-security", "review-test-coverage"] {
+        let ordinary = json!({"file": "src/t.rs", "line": 4, "severity": "warning", "message": "a"});
+        let reviewers = if other == "review-test-coverage" {
+            vec![rev(other, false, json!([ordinary, sign_off_finding("src/t.rs", 4)]))]
+        } else {
+            vec![
+                rev(other, false, json!([ordinary])),
+                rev("review-test-coverage", false, json!([sign_off_finding("src/t.rs", 4)])),
+            ]
+        };
+        let a = agg(reviewers);
+        let flags: Vec<Option<bool>> = a.blocking_findings.iter().map(|f| f.sign_off).collect();
+        assert_eq!(flags, vec![None, Some(true)], "{other}");
+        assert!(a.blocking_findings.iter().all(|f| f.also_raised_by.is_none()));
+    }
+}
+
+#[test]
+fn only_test_coverage_can_flag_a_sign_off_finding() {
+    let a = agg(vec![rev(
+        "review-security",
+        false,
+        json!([sign_off_finding("src/t.rs", 4)]),
+    )]);
+    assert_eq!(a.blocking_findings[0].sign_off, None);
+}
+
+#[test]
+fn a_security_finding_beside_a_previous_sign_off_finding_is_carried_next_round() {
+    let security = json!({"reviewer": "Security", "file": "src/t.rs", "line": 4,
+                          "severity": "critical", "sign_off": true, "message": "unquoted",
+                          "file_changed": false});
     let a = agg(vec![
-        rev(
-            "review-architecture",
-            false,
-            json!([{"file": "src/t.rs", "line": 4, "severity": "warning", "message": "a"}]),
-        ),
-        rev(
-            "review-test-coverage",
-            false,
-            json!([sign_off_finding("src/t.rs", 4)]),
+        rev("review-security", true, json!([])),
+        rev("review-test-coverage", true, json!([])),
+        listed("true"),
+        entry(
+            "fetch-previous-round",
+            json!({"previous_available": "true", "previous_head": "abcdef0123456",
+                   "previous_blocking": [security]}),
         ),
     ]);
     assert_eq!(a.blocking_findings.len(), 1);
-    assert_eq!(a.blocking_findings[0].sign_off, Some(true));
-    assert!(a.blocking_findings[0].severity.is_critical());
+    assert_eq!(a.blocking_findings[0].reviewer, "Security");
+    assert_eq!(a.blocking_findings[0].sign_off, None);
+}
+
+#[test]
+fn a_previous_sign_off_finding_is_carried_without_a_removed_test_list() {
+    for list in [None, Some(listed("false"))] {
+        let mut entries = vec![
+            rev("review-test-coverage", true, json!([])),
+            prev_sign_off(),
+        ];
+        entries.extend(list);
+        let a = agg(entries);
+        assert!(!a.overall_approved, "{a:?}");
+        assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+    }
+}
+
+#[test]
+fn an_ordinary_finding_at_the_same_place_does_not_replace_a_sign_off_one() {
+    let a = agg(vec![
+        rev(
+            "review-test-coverage",
+            false,
+            json!([finding("src/t.rs", 4, "warning")]),
+        ),
+        prev_sign_off(),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 2, "{a:?}");
+    assert!(a.blocking_findings.iter().any(|f| f.sign_off == Some(true)));
 }
 
 #[test]
@@ -1391,6 +1453,7 @@ fn a_previous_sign_off_finding_is_carried_when_test_coverage_output_is_unreadabl
 fn a_previous_sign_off_finding_is_set_aside_when_test_coverage_ran_and_did_not_raise_it() {
     let a = agg(vec![
         rev("review-test-coverage", true, json!([])),
+        listed("true"),
         prev_sign_off(),
     ]);
     assert!(a.overall_approved, "{a:?}");
@@ -1409,6 +1472,7 @@ fn a_previous_sign_off_finding_raised_again_off_the_diff_is_carried() {
             json!([]),
             json!([{"file": "src/t.rs", "line": 4, "severity": "critical", "title": "t", "body": "b"}]),
         ),
+        listed("true"),
         prev_sign_off(),
     ]);
     assert!(!a.overall_approved);

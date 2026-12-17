@@ -22,6 +22,9 @@
 #                        or a note saying why no list could be made
 #   removed_tests_count  the number of removed and flipped tests (the ones that need a cited
 #                        decision), as a string; "0" when no list could be made
+#   removed_tests_listed "true" when a complete list was made; "false" when none was, or the
+#                        base's [[test_pattern]] entries were not used. review-state sets a
+#                        previous sign-off finding aside only on "true"
 #   marker has_removed_tests when that count is above 0
 #
 # PR body: unless DRY_RUN is "true" or there is no PR number, the `## Removed or changed tests`
@@ -43,9 +46,10 @@ source "$(lib_path lib-pipeline-conductor.sh)" || exit 1
 
 HEADING="## Removed or changed tests"
 
-emit() { # MARKERS_JSON CONTEXT REMOVED_TESTS COUNT
-  jq -cn --argjson markers "$1" --arg context "$2" --arg list "$3" --arg count "$4" \
-    '{markers: $markers, context: $context, removed_tests: $list, removed_tests_count: $count}' \
+emit() { # MARKERS_JSON CONTEXT REMOVED_TESTS COUNT LISTED
+  jq -cn --argjson markers "$1" --arg context "$2" --arg list "$3" --arg count "$4" --arg listed "$5" \
+    '{markers: $markers, context: $context, removed_tests: $list, removed_tests_count: $count,
+      removed_tests_listed: $listed}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -53,7 +57,7 @@ emit() { # MARKERS_JSON CONTEXT REMOVED_TESTS COUNT
 note() {
   local text="No list: ${1}. Apply the weakened-test rule to the diff by hand: a deleted test or one rewritten to assert the opposite still needs a cited decision."
   echo "WARNING: detect-removed-tests: $1" >&2
-  emit '[]' "Could not list the removed or changed tests: $1" "${text}" "0"
+  emit '[]' "Could not list the removed or changed tests: $1" "${text}" "0" "false"
   exit 0
 }
 
@@ -106,7 +110,9 @@ LIST=$(jq -r --arg ticket "${TICKET_LINE}" '
     lines("**Moved** (never blocks):"; .moved;
           "- `\(.name)` from `\(.from_file)` to `\(.to_file)`")
   end' <<< "${REPORT}")
+LISTED="true"
 if [ -n "${CONFIG_ERROR}" ]; then
+  LISTED="false"
   echo "WARNING: the base branch's [[test_pattern]] entries were not used: ${CONFIG_ERROR}" >&2
   LIST="${LIST}
 
@@ -158,5 +164,5 @@ else
   fi
 fi
 
-emit "${MARKERS}" "${CONTEXT}" "${LIST}" "${COUNT}"
+emit "${MARKERS}" "${CONTEXT}" "${LIST}" "${COUNT}" "${LISTED}"
 exit 0

@@ -644,11 +644,14 @@ from. No fixed format is required. Each test without a citation is a `critical` 
 `sign_off: true`.
 
 **Who clears it: a person only.** A sign-off finding is critical, so only a person's reply
-answers it, and it is never a plan decision. With one open, `submit-review.sh` posts the review
-as a COMMENT, not REQUEST_CHANGES or an approval, with a "Needs a person's sign-off" section. A
+answers it, and it is never a plan decision. It counts only from Test Coverage and never merges
+with another finding. With one open, `submit-review.sh` adds a "Needs a person's sign-off" section,
+and posts the review as a COMMENT when nothing else blocks (other blocking findings still request
+changes). A
 person clears it by citing the decision in the PR description and re-running review-pr (the
 reviewer judges the whole list again every round, and a previous-round sign-off finding it
-doesn't raise again is set aside), by replying on the PR naming the test file, or at iterate-pr's
+doesn't raise again is set aside, but only in a round where the step made a complete list), by
+replying on the PR naming the test file, or at iterate-pr's
 review gate. `review-stop.sh` stops iterate-pr there with reason `sign_off` (joined with `+` to
 `repeat` or `cap`) once every blocking finding is a sign-off one: approving accepts the removal,
 and rejecting with feedback such as "restore `X`" sends the developer back. The triage,

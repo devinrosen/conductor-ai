@@ -163,9 +163,10 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
                + "that the behaviour they pinned goes. Agents may not add a citation, so only you can settle it:", "" ]
              + [ $r.blocking[] | finding_bullet ]
              + [ "",
-                 "**Approve** to accept the removal (the decision is yours), or cite the deciding issue or commit in "
-                 + "the PR description and re-run review-pr. **Reject** with feedback such as \"restore `<test>`\" "
-                 + "to have the developer restore a test that was deleted or flipped by mistake.", "" ]
+                 (if $why_not == "" then "**Approve** to accept the removal (the decision is yours). " else "" end)
+                 + "To clear them instead, cite the deciding issue or commit in the PR description and re-run "
+                 + "review-pr. If a test was deleted or flipped by mistake, give feedback such as "
+                 + "\"restore `<test>`\" when you reject.", "" ]
            else [] end)
         + (if $repeat then
              [ "**Repeated findings** (raised again after an earlier round triaged them):", "" ]

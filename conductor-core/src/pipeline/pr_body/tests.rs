@@ -582,6 +582,19 @@ fn an_empty_removed_tests_section_removes_the_old_one() {
 }
 
 #[test]
+fn replacing_or_removing_the_section_keeps_a_trailing_closes_line() {
+    let before = format!("## Summary\n\ns\n\n{REMOVED}\n\nCloses #7\n");
+    assert_eq!(
+        replace_section(&before, REMOVED_TESTS_HEADING, REMOVED),
+        before
+    );
+    assert_eq!(
+        replace_section(&before, REMOVED_TESTS_HEADING, ""),
+        "## Summary\n\ns\n\nCloses #7\n"
+    );
+}
+
+#[test]
 fn the_removed_tests_section_is_never_built_from_prior_contexts() {
     assert_eq!(
         pr_body(

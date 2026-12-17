@@ -46,8 +46,9 @@
 #
 # Sign-off findings (#3986): when the review doesn't approve and a posted blocking finding has
 # `sign_off: true` (an uncited removed or flipped test, which only a person can clear), the review
-# is posted as a COMMENT, not REQUEST_CHANGES, with a "Needs a person's sign-off" section listing
-# them and the ways to clear them. The payload stays not approved.
+# gets a "Needs a person's sign-off" section listing them and the ways to clear them. When every
+# posted blocking finding is one, it is posted as a COMMENT, not REQUEST_CHANGES; other blocking
+# findings keep the usual event. The payload stays not approved.
 #
 # Any "<!--" in the visible text (findings, replies, reasons, hook output) is defused to
 # "&lt;!--", so that text can't plant a conductor marker; the real markers come after it (#3787).
@@ -798,16 +799,22 @@ ${HOOK_OUT}"
   rm -f "${REVIEW_DATA_FILE}"
 fi
 
-# Findings only a person can clear (#3986): an uncited removed or flipped test. They make the
-# review a COMMENT (step 6), and this section says how to clear them.
+# Findings only a person can clear (#3986): an uncited removed or flipped test. This section says
+# how to clear them; when nothing else blocks, the review is a COMMENT (step 6).
 SIGN_OFF_COUNT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'(open_blocking | map(select(is_sign_off))) | length' 2>/dev/null || echo 0)
 [[ "${SIGN_OFF_COUNT}" =~ ^[0-9]+$ ]] || SIGN_OFF_COUNT=0
-NEEDS_SIGN_OFF="false"
+NEEDS_SIGN_OFF="false"  # true when only sign-off findings block
 if [ "${OVERALL_APPROVED}" != "true" ] && [ "${SIGN_OFF_COUNT}" -gt 0 ]; then
-  NEEDS_SIGN_OFF="true"
-  SIGN_OFF_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r "${FINDINGS_JQ_DEFS}"'
+  OTHER_COUNT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'(open_blocking | map(select(is_sign_off | not))) | length' 2>/dev/null || echo 1)
+  if [ "${OTHER_COUNT}" = "0" ]; then
+    NEEDS_SIGN_OFF="true"
+    SIGN_OFF_NOTE="This is a decision for a person, not a defect, so the review is a comment, not a change request."
+  else
+    SIGN_OFF_NOTE="This is a decision for a person; the other blocking findings are separate and still need fixing."
+  fi
+  SIGN_OFF_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r --arg note "${SIGN_OFF_NOTE}" "${FINDINGS_JQ_DEFS}"'
     "\n### Needs a person'"'"'s sign-off (\((open_blocking | map(select(is_sign_off))) | length))\n",
-    "This PR removes or flips these tests, and nothing cites the decision that the behaviour they pinned goes. This is a decision for a person, not a defect, so the review is a comment, not a change request. Agents do not add citations.\n",
+    "This PR removes or flips these tests, and nothing cites the decision that the behaviour they pinned goes. \($note) Agents do not add citations.\n",
     ((open_blocking | map(select(is_sign_off)))[] | "- \(where): \(.message // "" | short)"),
     "\nTo clear them, a person either:",
     "- cites, in the PR description, the issue or commit that decided each behaviour goes, then re-runs review-pr;",

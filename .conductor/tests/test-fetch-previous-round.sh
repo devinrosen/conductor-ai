@@ -206,6 +206,15 @@ assert_jq '.previous_blocking | length == 2 and all(.file_changed == false) and 
 assert_jq '.previous_blocking | all(.other_files_changed == false) and all(has("related_diff") | not)'
 assert_jq '.previous_blocking[0] | .reviewer == "Test Coverage" and .file == "src/a.rs" and .line == 10 and .severity == "warning"'
 
+case_begin "sign_off is carried into previous_blocking, and only where set (#3986)"
+so_findings='[{"file":"src/a.rs","line":10,"severity":"critical","reviewer":"Test Coverage","sign_off":true,"message":"gone"},
+              {"file":"src/b.rs","line":20,"severity":"critical","reviewer":"Security","message":"unquoted"}]'
+new_case "$(REVIEW_COMMIT="$C1" review 1 "$BOT" Bot NONE CHANGES_REQUESTED 2026-01-01T00:00:00Z "$(body "$(payload "$so_findings")")")"
+run_prev
+assert_exit 0
+assert_jq '.previous_blocking[0].sign_off == true'
+assert_jq '.previous_blocking[1] | has("sign_off") | not'
+
 commit_file "$REPO" src/a.rs "fn a() { 1 }" "change a"
 git -C "$REPO" commit -q --allow-empty -m "later"
 

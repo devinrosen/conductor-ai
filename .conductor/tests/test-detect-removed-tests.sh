@@ -199,7 +199,7 @@ reset_body
 detect
 assert_exit 0
 assert_no_markers
-assert_jq '.removed_tests == "None." and .removed_tests_count == "0"'
+assert_jq '.removed_tests == "None." and .removed_tests_count == "0" and .removed_tests_listed == "true"'
 assert_no_edit
 
 case_begin "rust: a deleted helper in tests/common/mod.rs reports nothing"
@@ -385,6 +385,7 @@ detect "VERIFY_CONFIG_CONDUCTOR=$OLD_DIR/conductor"
 assert_exit 0
 assert_no_markers
 assert_jq '.removed_tests_count == "0"'
+assert_jq '.removed_tests_listed == "false"'
 assert_list_contains "No list:"
 assert_list_contains "conductor older than 0.34.0"
 assert_no_edit

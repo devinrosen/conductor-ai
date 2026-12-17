@@ -145,6 +145,9 @@ impl Severity {
 /// The reviewer whose findings only a person can set aside.
 pub const SECURITY_REVIEWER: &str = "Security";
 
+/// The only reviewer whose findings can be sign-off ones (#3986): it judges the citations.
+pub const TEST_COVERAGE_REVIEWER: &str = "Test Coverage";
+
 /// Whether a finding of this reviewer and severity can be set aside only by a person's
 /// reply, and never by a plan decision: Security's and critical ones.
 pub fn needs_person(reviewer: &str, severity: Severity) -> bool {

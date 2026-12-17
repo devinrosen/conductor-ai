@@ -638,7 +638,7 @@ impl<'a> Ctx<'a> {
 
 /// Put `section` (a rendered `## Smokes` section) in the PR body `body`, as update-pr-smokes.sh
 /// did after a push (#3453): an existing `## Smokes` section (its heading to the next `## `
-/// heading) is dropped and runs of empty lines are squeezed to one (`cat -s`), then the
+/// heading or `Closes #N` line) is dropped and runs of empty lines are squeezed to one (`cat -s`), then the
 /// section goes before `## Risks and open questions`, else before a trailing
 /// `Closes|Fixes|Resolves #N` line, else at the end. Every other line is kept as it was.
 ///
@@ -650,7 +650,7 @@ pub fn replace_smokes_section(body: &str, section: &str) -> String {
 
 /// Put `section` (rendered, starting with `heading`) in the PR body `body`, by the rule
 /// [`replace_smokes_section`] gives for `## Smokes`: an existing `heading` section (to the
-/// next `## ` heading) is dropped and runs of empty lines are squeezed to one, then the
+/// next `## ` heading or `Closes|Fixes|Resolves #N` line) is dropped and runs of empty lines are squeezed to one, then the
 /// section goes before `## Risks and open questions`, else before a trailing
 /// `Closes|Fixes|Resolves #N` line, else at the end. An empty `section` only removes the
 /// existing one (#3986: the `## Removed or changed tests` section goes when the list is
@@ -671,7 +671,7 @@ pub fn replace_section(body: &str, heading: &str, section: &str) -> String {
             skip = true;
             continue;
         }
-        if skip && line.starts_with("## ") {
+        if skip && (line.starts_with("## ") || closes_line(line)) {
             skip = false;
         }
         if !skip {
