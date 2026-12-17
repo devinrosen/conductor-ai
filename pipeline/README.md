@@ -1335,7 +1335,11 @@ can skip it when verify ran it on the very commit being merged (#4022).
   in the same body edit as `## Smokes`; a round whose verify recorded no commit leaves it as it
   was. A base merge (verify-and-merge's `sync-base`, the queue's base check) doesn't rewrite it,
   and the merge commit never equals the recorded SHA.
-- **Reading it: `verified-sha.sh`.** A base script; needs `jq`, and `gh` for `--pr`:
+- **Reading it: `verified-sha.sh`.** A base script; needs `jq`, and `gh` for `--pr`. A repo
+  that pins the base has no copy under `.conductor/scripts/`: the script is in the base cache.
+  `verify-and-merge` gives `verify-acceptance` its full path (`merged-suites`'
+  `verified_sha_script`), so a `verify-recipe.md` just names `verified-sha.sh`. Run from this
+  repository, or a repo with its own copy:
 
   ```bash
   .conductor/scripts/verified-sha.sh --pr "$PR_NUMBER" --head "$(git rev-parse HEAD)" \

@@ -37,6 +37,9 @@
 # the suites that passed, `- \`<check>\`: \`<command>\` (<summary>)`; empty when none ran) and
 # suites_head (the head they ran on; empty when none ran). The verify-acceptance brief reads the
 # last two: on that head it records each passing suite as a check and doesn't run it again.
+# Also always emits verified_sha_script, the path of verified-sha.sh (#4022): a repo's
+# verify-recipe.md may run it, the verify-acceptance agent gets no CONDUCTOR_PIPELINE_BASE, and
+# in a repo that pins the pipeline base the script is only in the base cache.
 # A long suite blocks the step: give the step a timeout (in seconds) that fits it.
 #
 # Env: MERGED_FROM (the head before the merge: check-pr-ready's merged_from, sync-base's
@@ -66,9 +69,10 @@ BASE="${BASE_BRANCH:-}"
 
 # emit MARKERS(JSON) CONTEXT REPORT PASSED SUITES_HEAD
 emit() {
-  local out
-  out=$(jq -n --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
-    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head}') \
+  local out helper
+  helper=$(lib_path verified-sha.sh 2>/dev/null) || helper=""
+  out=$(jq -n --arg helper "${helper}" --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
+    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head, verified_sha_script: $helper}') \
     || fail "could not write the suites result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0

@@ -87,6 +87,12 @@ run_suites report MERGED_FROM=
 assert_noop
 assert_context_contains "No base merge to check"
 
+case_begin "verified_sha_script names verified-sha.sh, which runs without CONDUCTOR_PIPELINE_BASE"
+helper=$(printf '%s\n' "$STDOUT" | sed -n '/^<<<FLOW_OUTPUT>>>$/,/^<<<END_FLOW_OUTPUT>>>$/p' | sed '1d;$d' | jq -r .verified_sha_script)
+case "$helper" in /*/verified-sha.sh) ;; *) fail "verified_sha_script: $helper" ;; esac
+printf '## Summary\n' | env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO bash "$helper" --body-file - --head "$FROM" >/dev/null 2>&1
+assert_eq 1 "$?" "helper exit on a body without a record"
+
 case_begin "an unfilled {{merged_from}} counts as no base merge"
 new_repo
 base_moves ui/NewTests.swift
