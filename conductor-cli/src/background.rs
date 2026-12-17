@@ -996,7 +996,7 @@ mod tests {
         .unwrap();
         conductor_core::workflow::update_workflow_status(&conn, &run.id, status, None, None)
             .unwrap();
-        (dir, db, parent.id, run.id)
+        (dir, db, parent.id, run.id.clone())
     }
 
     /// Run `cleanup_failed_run` on a workflow run that starts as `start`; return the
