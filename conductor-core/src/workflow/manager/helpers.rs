@@ -1,6 +1,6 @@
 use crate::error::Result;
 use crate::workflow::types::{ConductorWorkflowRun, UsageLimitState};
-use crate::workflow::{BlockedOn, WorkflowRun, WorkflowRunStep};
+use crate::workflow::{WaitingOn, WorkflowRun, WorkflowRunStep};
 
 /// Execute a single SQL `UPDATE` and map the rusqlite error to [`crate::error::ConductorError`].
 ///
@@ -33,6 +33,35 @@ pub(super) fn json_or_warn<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
+/// A run's stored `blocked_on` value: runkon's `WaitingOn` shape, or the `BlockedOn` shape
+/// runkon 0.15 and conductor 0.33 wrote, which reads as a `Person` or `Automatic` wait
+/// (`WaitingOn::from_stored_json`). An old value has no run id or start time, so it takes the
+/// run's own. A malformed value is logged and read as no wait.
+pub(in crate::workflow) fn read_waiting_on(
+    json: Option<&str>,
+    run_id: &str,
+    started_at: &str,
+) -> Option<WaitingOn> {
+    let mut waiting_on = match WaitingOn::from_stored_json(json?) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!("Malformed blocked_on JSON in workflow run {run_id}: {e}");
+            return None;
+        }
+    };
+    let (id, since) = match &mut waiting_on {
+        WaitingOn::Person(w) | WaitingOn::Automatic(w) => (&mut w.run_id, &mut w.since),
+        WaitingOn::Resource { run_id, since, .. } => (run_id, since),
+    };
+    if id.is_empty() {
+        *id = run_id.to_string();
+    }
+    if since.is_empty() {
+        *since = started_at.to_string();
+    }
+    Some(waiting_on)
+}
+
 pub(in crate::workflow) fn row_to_workflow_run(
     row: &rusqlite::Row,
 ) -> rusqlite::Result<WorkflowRun> {
@@ -45,10 +74,9 @@ pub(in crate::workflow) fn row_to_workflow_run(
         });
     let parent_workflow_run_id: Option<String> = row.get("parent_workflow_run_id")?;
     let iteration: i64 = row.get("iteration")?;
+    let started_at: String = row.get("started_at")?;
     let blocked_on_json: Option<String> = row.get("blocked_on")?;
-    let blocked_on: Option<BlockedOn> = json_or_warn(blocked_on_json.as_deref(), || {
-        format!("Malformed blocked_on JSON in workflow run {id}")
-    });
+    let waiting_on = read_waiting_on(blocked_on_json.as_deref(), &id, &started_at);
     let total_input_tokens: Option<i64> = row.get("total_input_tokens")?;
     let total_output_tokens: Option<i64> = row.get("total_output_tokens")?;
     let total_cache_read_input_tokens: Option<i64> = row.get("total_cache_read_input_tokens")?;
@@ -69,7 +97,7 @@ pub(in crate::workflow) fn row_to_workflow_run(
         status: row.get("status")?,
         dry_run: dry_run_int != 0,
         trigger: row.get("trigger")?,
-        started_at: row.get("started_at")?,
+        started_at,
         ended_at: row.get("ended_at")?,
         result_summary: row.get("result_summary")?,
         error,
@@ -77,7 +105,7 @@ pub(in crate::workflow) fn row_to_workflow_run(
         inputs,
         parent_workflow_run_id,
         iteration,
-        blocked_on,
+        waiting_on,
         workflow_title,
         total_duration_ms,
         extensions: Default::default(),
@@ -183,4 +211,90 @@ pub(in crate::workflow) fn row_to_workflow_step(
         fan_out_skipped: row.get::<_, Option<i64>>("fan_out_skipped")?.unwrap_or(0),
         step_error: row.get::<_, Option<String>>("step_error")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_helpers::{insert_test_wf_run, setup_db};
+    use crate::workflow::{BlockedOn, GateKind, GateWait};
+
+    const LEGACY_REVIEW: &str =
+        r#"{"type":"human_review","gate_name":"plan-review","prompt":"p","options":[]}"#;
+
+    /// A `blocked_on` value stored before runkon 0.16 (conductor 0.33 and earlier wrote the
+    /// `BlockedOn` shape) still loads, as a `Person` wait with the run's own id and start time,
+    /// and `/api` shows it as it was stored (#3982).
+    #[test]
+    fn an_old_shape_blocked_on_still_loads_and_shows_as_stored() {
+        let conn = setup_db();
+        insert_test_wf_run(&conn, "run1", "ticket-to-pr", "waiting", None);
+        conn.execute(
+            "UPDATE workflow_runs SET blocked_on = ?1 WHERE id = 'run1'",
+            [LEGACY_REVIEW],
+        )
+        .unwrap();
+        let run = crate::workflow::get_workflow_run(&conn, "run1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.waiting_on,
+            Some(WaitingOn::Person(GateWait {
+                run_id: "run1".into(),
+                gate_name: "plan-review".into(),
+                kind: GateKind::HumanReview,
+                prompt: Some("p".into()),
+                options: vec![],
+                approvals_needed: None,
+                since: "2026-01-01T00:00:00Z".into(),
+            }))
+        );
+
+        let api = serde_json::to_value(&run).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(LEGACY_REVIEW).unwrap();
+        assert_eq!(api["blocked_on"], stored);
+        assert!(api.get("waiting_on").is_none(), "{api}");
+        assert_eq!(api["id"], "run1");
+        assert_eq!(api["status"], "waiting");
+    }
+
+    /// What a conductor 0.33.x binary sharing the database does with a `blocked_on` value a
+    /// 0.34 run stored: 0.33's row mapper reads the column as `Option<BlockedOn>` with
+    /// `json_or_warn`, the new `WaitingOn` shape doesn't parse as `BlockedOn`, and so it logs
+    /// `Malformed blocked_on JSON` and shows the run with no `blocked_on` (`null` in `/api`).
+    /// It doesn't fail: its waits and gates come from the gate step rows, so they still show.
+    /// For the 0.34.0 upgrade note: upgrade every binary together.
+    #[test]
+    fn a_new_shape_value_reads_as_no_blocked_on_in_0_33() {
+        let new_shape = serde_json::to_string(&WaitingOn::Person(GateWait {
+            run_id: "run1".into(),
+            gate_name: "plan-review".into(),
+            kind: GateKind::HumanReview,
+            prompt: Some("p".into()),
+            options: vec![],
+            approvals_needed: None,
+            since: "2026-01-01T00:00:00Z".into(),
+        }))
+        .unwrap();
+        // `BlockedOn` is 0.33's type, kept byte for byte.
+        assert!(serde_json::from_str::<BlockedOn>(&new_shape).is_err());
+        let read: Option<BlockedOn> = json_or_warn(Some(&new_shape), || "0.33.x".into());
+        assert_eq!(read, None);
+        // An old value still reads the same way in 0.33.
+        let old: Option<BlockedOn> = json_or_warn(Some(LEGACY_REVIEW), || "0.33.x".into());
+        assert!(matches!(old, Some(BlockedOn::HumanReview { .. })));
+    }
+
+    #[test]
+    fn read_waiting_on_keeps_a_new_values_own_run_and_time() {
+        let json = r#"{"type":"person","run_id":"child","gate_name":"g","kind":"human_approval","prompt":null,"options":[],"approvals_needed":null,"since":"2026-02-02T00:00:00Z"}"#;
+        let wait = read_waiting_on(Some(json), "parent", "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(wait.run_id(), "child");
+        assert_eq!(wait.since(), "2026-02-02T00:00:00Z");
+        assert_eq!(
+            read_waiting_on(Some("{\"type\":\"stale\"}"), "r", "t"),
+            None
+        );
+        assert_eq!(read_waiting_on(None, "r", "t"), None);
+    }
 }

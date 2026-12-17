@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use runkon_flow::dsl::GateKind;
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::run_context::RunContext;
@@ -105,8 +106,8 @@ fn evaluate_checks(val: &serde_json::Value, gate_name: &str) -> GatePoll {
 }
 
 impl GateResolver for PrChecksGateResolver {
-    fn gate_type(&self) -> &str {
-        "pr_checks"
+    fn gate_kind(&self) -> GateKind {
+        GateKind::PrChecks
     }
 
     fn poll_interval(&self) -> Option<Duration> {

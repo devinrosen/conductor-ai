@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use runkon_flow::dsl::ApprovalMode;
+use runkon_flow::dsl::{ApprovalMode, GateKind};
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::run_context::RunContext;
@@ -91,8 +91,8 @@ fn evaluate_approval(val: &serde_json::Value, params: &GateParams) -> GatePoll {
 }
 
 impl GateResolver for PrApprovalGateResolver {
-    fn gate_type(&self) -> &str {
-        "pr_approval"
+    fn gate_kind(&self) -> GateKind {
+        GateKind::PrApproval
     }
 
     fn poll_interval(&self) -> Option<Duration> {
@@ -142,7 +142,7 @@ mod tests {
             min_approvals,
             approval_mode: mode,
             options: HashMap::new(),
-            timeout_secs: 60,
+            timeout_secs: Some(60),
             as_identity: None,
             step_id: "step-1".into(),
         }

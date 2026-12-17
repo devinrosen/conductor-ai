@@ -506,8 +506,8 @@ fn format_run_detail(
         out.push_str(&format!("wait: {}\n", wait.describe()));
     }
     if run.status == conductor_core::workflow::WorkflowRunStatus::Waiting && !queue_hold {
-        if let Some(blocked) = run.blocked_on.as_ref() {
-            let (line, prompt) = conductor_core::workflow::format_blocked_on(blocked);
+        if let Some(waiting_on) = run.waiting_on.as_ref() {
+            let (line, prompt) = conductor_core::workflow::format_waiting_on(waiting_on);
             out.push_str(&format!("blocked_on: {line}\n"));
             if let Some(first) = prompt.as_deref().and_then(|p| p.lines().next()) {
                 let first: String = first.chars().take(200).collect();

@@ -679,7 +679,7 @@ pub enum WorkflowCommands {
         /// Model override for agent steps
         #[arg(long)]
         model: Option<String>,
-        /// Restart from the beginning (reuse same run record)
+        /// Restart a failed or stopped run from the beginning (reuse same run record; a completed run can't be restarted)
         #[arg(long)]
         restart: bool,
         /// Resume even if the usage admission check refuses (recorded on the run)
