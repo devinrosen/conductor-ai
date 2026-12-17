@@ -12,8 +12,8 @@ use conductor_core::queue::{run_wait_for, RunWaits};
 use conductor_core::repo::RepoManager;
 use conductor_core::waits::{PersonRequest, Wait};
 use conductor_core::workflow::{
-    estimation, validate_resume_preconditions, ConductorWorkflowRun, OpenGate, WorkflowDef,
-    WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
+    estimation, final_run_refusal, validate_resume_preconditions, ConductorWorkflowRun, OpenGate,
+    WorkflowDef, WorkflowHistory, WorkflowResumeStandalone, WorkflowRunStatus, WorkflowRunStep,
     WorkflowStepStatus,
 };
 use conductor_core::worktree::WorktreeManager;
@@ -835,16 +835,18 @@ pub async fn cancel_workflow(
         (status = 202, description = "Workflow resume started", body = RunActionResponse),
         (status = 400, description = "The body is not valid JSON", body = String, content_type = "text/plain"),
         (status = 404, description = "Workflow run not found", body = ErrorResponse),
-        (status = 409, description = "The usage check refused the run; `admission` has the details", body = ErrorResponse),
+        (status = 409, description = "Refused, nothing changed: the usage check refused the run (`admission` has the details), or the run is completed or cancelled, which is final (`code` is `run_not_resumable`, and `error` says why; start a new run instead)", body = ErrorResponse),
         (status = 415, description = "The request has no JSON `Content-Type`", body = String, content_type = "text/plain"),
         (status = 422, description = "The JSON body lacks a field, or has one of the wrong type", body = String, content_type = "text/plain"),
-        (status = 500, description = "The run can't be resumed in its current status or with these options, or an internal error", body = ErrorResponse),
+        (status = 500, description = "The run is running, `restart` and `from_step` were given together, or an internal error", body = ErrorResponse),
     ),
     tag = "workflows",
 )]
 /// Resume a failed or stopped workflow run, or restart it.
 ///
 /// It answers as soon as the run is accepted; the run then continues in the background.
+/// A completed or cancelled run is final: it is refused with 409 (`run_not_resumable`), with or
+/// without `restart`.
 pub async fn resume_workflow_endpoint(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -862,6 +864,15 @@ pub async fn resume_workflow_endpoint(
         let run = conductor_core::workflow::get_workflow_run(&db, &id)?.ok_or_else(|| {
             ApiError::Core(ConductorError::WorkflowRunNotFound { id: id.clone() })
         })?;
+        // A final run is a refusal a person can act on (start a new run), so it's a 409, not
+        // the 500 a plain workflow error maps to (#3993).
+        if let Some(refusal) = final_run_refusal(&run.status) {
+            tracing::warn!("resume of run {id} refused: {refusal}");
+            return Err(ApiError::Conflict(Box::new(ErrorResponse {
+                code: Some("run_not_resumable"),
+                ..ErrorResponse::new(refusal.to_string())
+            })));
+        }
         validate_resume_preconditions(&run.status, restart, from_step.as_deref())
             .map_err(ApiError::Core)?;
         (
