@@ -13,6 +13,12 @@ pub(crate) fn git_in(dir: impl AsRef<std::path::Path>) -> Command {
     cmd
 }
 
+/// Does the worktree at `dir` have no uncommitted changes, untracked files included?
+pub(crate) fn is_clean(dir: impl AsRef<std::path::Path>) -> Result<bool> {
+    let status = check_output(git_in(dir).args(["status", "--porcelain"]))?;
+    Ok(String::from_utf8_lossy(&status.stdout).trim().is_empty())
+}
+
 /// Run `cmd`, returning its `Output` on success or a `ConductorError::Git` on non-zero exit.
 pub(crate) fn check_output(cmd: &mut Command) -> Result<std::process::Output> {
     run_command(cmd, ConductorError::Git)

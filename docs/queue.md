@@ -382,7 +382,13 @@ the runner checks the other PRs on that base before their turn (#3934).
 - **Limits.** One check at a time, on a thread of the runner. No agent call, no usage
   admission, no `max_concurrent` slot. A check starts only while no merge uses the merge lane,
   and holds the lane while it runs; the base's next merge waits until its checks are done. Merges
-  into other bases go on while none is in flight.
+  into other bases go on while none is in flight. The hold is the runner's own: a merge whose
+  gate a person answers during a check continues alongside it. When that merge completes, its
+  base's items are checked again, including the one being checked.
+- **A check that can't run** (the fetch, the build's launch or the push fails) parks nothing.
+  The runner reports it as its error (`queue status`), and `verify-and-merge` brings the base in
+  at the item's turn. A dirty worktree, or a head that differs from the PR's, is skipped
+  quietly. If an unpushed merge can't be reset, the item fails from the merge.
 - **In memory.** The pending checks live in the runner. A restart drops them (the item's
   `verify-and-merge` still brings the base in). `queue stop` waits for the check in flight, so
   no unpushed merge is left in a worktree.

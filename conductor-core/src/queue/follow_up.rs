@@ -5,7 +5,9 @@
 //! an item still needs one, whether the lane is free and how an item is parked are the host's
 //! ([`FollowUpHost`]). Checks run one at a time; while one is in flight no other work may take
 //! the lane ([`FollowUps::busy`]), and while checks for a lane are pending or in flight that
-//! lane's next turn waits ([`FollowUps::blocks`]).
+//! lane's next turn waits ([`FollowUps::blocks`]). A host may still let work that already had
+//! its turn come back while a check runs; when it finishes, the item being checked is queued
+//! again ([`FollowUps::on_finished`]).
 //!
 //! Nothing here is stored: the pending checks live in the host's memory.
 
@@ -22,6 +24,8 @@ pub enum CheckOutcome {
     /// There was nothing to judge (say, the item's work wasn't in a state to check). Logged,
     /// not parked.
     Skipped(String),
+    /// The check couldn't be carried out. Not parked, but the host reports it as an error.
+    Errored(String),
 }
 
 /// A check the host started, polled until it gives its outcome.
@@ -36,7 +40,7 @@ pub trait FollowUpHost {
     fn eligible(&mut self, lane: &str, item: &str) -> bool;
     /// May a check take the lane now? Nothing starts while it may not.
     fn lane_free(&mut self, lane: &str) -> bool;
-    /// Start the check of `item`. An error counts as [`CheckOutcome::Skipped`] with the message,
+    /// Start the check of `item`. An error counts as [`CheckOutcome::Errored`] with the message,
     /// so one bad item never stalls the lane.
     fn start(
         &mut self,
@@ -64,6 +68,10 @@ pub enum FollowUpEvent {
         park_error: Option<String>,
     },
     Skipped {
+        item: String,
+        reason: String,
+    },
+    Errored {
         item: String,
         reason: String,
     },
@@ -101,15 +109,14 @@ impl fmt::Debug for FollowUps {
 
 impl FollowUps {
     /// An item in `lane` finished: queue a check for each of `later`, in order. An item already
-    /// queued or in flight isn't added again.
+    /// pending isn't added again. The one in flight is: its check may have started before this
+    /// finish, so it is checked again after it.
     pub fn on_finished<I>(&mut self, lane: &str, later: I)
     where
         I: IntoIterator<Item = String>,
     {
         for item in later {
-            let queued = self.pending.iter().any(|(_, i)| *i == item)
-                || self.in_flight.as_ref().is_some_and(|c| c.item == item);
-            if !queued {
+            if !self.pending.iter().any(|(_, i)| *i == item) {
                 self.pending.push_back((lane.to_string(), item));
             }
         }
@@ -159,7 +166,7 @@ impl FollowUps {
                     self.in_flight = Some(InFlight { lane, item, check });
                     events.extend(self.poll_in_flight(host));
                 }
-                Err(reason) => events.push(FollowUpEvent::Skipped { item, reason }),
+                Err(reason) => events.push(FollowUpEvent::Errored { item, reason }),
             }
         }
         events
@@ -181,6 +188,10 @@ impl FollowUps {
                 note,
             },
             CheckOutcome::Skipped(reason) => FollowUpEvent::Skipped {
+                item: done.item,
+                reason,
+            },
+            CheckOutcome::Errored(reason) => FollowUpEvent::Errored {
                 item: done.item,
                 reason,
             },
@@ -270,13 +281,14 @@ mod tests {
         let mut host = FakeHost::default();
         f.step(&mut host);
         assert_eq!(host.started, ids(&["a"]));
-        // `a` is in flight: finishing another item doesn't queue it again.
+        // `a` is in flight and may have started before this finish: it is checked again, once.
         f.on_finished("x", ids(&["a"]));
-        for item in ["a", "b", "c"] {
+        f.on_finished("x", ids(&["a"]));
+        for item in ["a", "b", "c", "a"] {
             host.finish(item, passed());
             f.step(&mut host);
         }
-        assert_eq!(host.started, ids(&["a", "b", "c"]));
+        assert_eq!(host.started, ids(&["a", "b", "c", "a"]));
         assert!(f.is_idle());
     }
 
@@ -407,6 +419,24 @@ mod tests {
     }
 
     #[test]
+    fn a_check_that_errored_parks_nothing() {
+        let mut f = FollowUps::default();
+        f.on_finished("x", ids(&["a"]));
+        let mut host = FakeHost::default();
+        f.step(&mut host);
+        host.finish("a", CheckOutcome::Errored("push refused".into()));
+        assert_eq!(
+            f.step(&mut host),
+            vec![FollowUpEvent::Errored {
+                item: "a".into(),
+                reason: "push refused".into()
+            }]
+        );
+        assert!(host.parked.is_empty());
+        assert!(f.is_idle());
+    }
+
+    #[test]
     fn a_check_done_at_once_lets_the_next_one_start_in_the_same_step() {
         /// A check that is already done when it starts.
         struct Done;
@@ -475,7 +505,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                FollowUpEvent::Skipped {
+                FollowUpEvent::Errored {
                     item: "a".into(),
                     reason: "no worktree for a".into()
                 },

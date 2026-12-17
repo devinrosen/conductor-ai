@@ -11,8 +11,17 @@
 //!
 //! The checks make no agent calls and take no usage admission or `max_concurrent` slot. They run
 //! one at a time on a thread ([`ThreadCheck`]), only while no merge uses the lane, and the base's
-//! next merge waits for them ([`super::runner`]'s `start_merge`). They live in the runner's
-//! memory: a restart drops the pending ones, and `verify-and-merge` still brings the base in at
+//! next merge waits for them ([`super::runner`]'s `start_merge`).
+//!
+//! The check's hold on the lane is the runner's alone: [`Lanes`] reads the database and doesn't
+//! see it. So a merge whose gate a person answers while a check runs continues alongside it.
+//! They work in different worktrees, and when that merge completes, the items on its base are
+//! checked again, the one in flight included, so none is left judged against the old base.
+//!
+//! A check that couldn't be carried out (a fetch, the build's launch or the push failed) parks
+//! nothing and is reported as the runner's error.
+//!
+//! The checks live in the runner's memory: a restart drops the pending ones, and `verify-and-merge` still brings the base in at
 //! the item's turn.
 
 use std::fs::File;
@@ -53,12 +62,25 @@ pub(crate) fn lane_key(item: &QueueItem) -> String {
 }
 
 /// `merged` just merged into its base: queue a base check for every other `approved` item on the
-/// same repo and base, in queue order.
+/// same repo and base, in queue order. A failure is noted in `report`.
 pub(super) fn on_merged(
     conn: &Connection,
     state: &mut RunnerState,
     merged: &QueueItem,
-) -> Result<()> {
+    report: &mut TickReport,
+) {
+    if let Err(e) = queue_checks(conn, state, merged) {
+        note_error(
+            report,
+            format!(
+                "queueing the base checks after {} merged: {e}",
+                merged.label()
+            ),
+        );
+    }
+}
+
+fn queue_checks(conn: &Connection, state: &mut RunnerState, merged: &QueueItem) -> Result<()> {
     let later: Vec<QueueItem> = list_items(conn)?
         .into_iter()
         .filter(|i| {
@@ -156,6 +178,10 @@ fn record(
                     label(&item)
                 )
             }
+            FollowUpEvent::Errored { item, reason } => note_error(
+                report,
+                format!("the base check of {}: {reason}", label(&item)),
+            ),
             FollowUpEvent::Dropped { item } => tracing::info!(
                 "queue runner: {}: no base check: it is no longer approved, is held or has a \
                  live run",
@@ -325,7 +351,7 @@ impl PendingCheck for ThreadCheck {
         match self.rx.try_recv() {
             Ok(outcome) => Some(outcome),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(CheckOutcome::Skipped(
+            Err(mpsc::TryRecvError::Disconnected) => Some(CheckOutcome::Errored(
                 "the check ended without a result".to_string(),
             )),
         }
@@ -386,26 +412,29 @@ fn cargo_args(features: &[String], excluded: &[String]) -> Vec<String> {
 
 /// Merge the new `origin/<base>` into `branch`, checked out in `dir`, build it and push it.
 ///
-/// - Skipped when the base or the branch can't be fetched, the local head isn't the PR's head,
-///   or the worktree has uncommitted changes: nothing to judge, and nobody's work is touched.
+/// - Skipped when the local head isn't the PR's head or the worktree has uncommitted changes:
+///   nothing to judge, and nobody's work is touched.
+/// - Errored when git or the build can't be run, including a fetch or a push that fails. A merge
+///   already made is reset.
 /// - Passed with nothing done when the branch already has the base.
 /// - Failed on a conflict (aborted, with the files) or a failed build (the merge is reset, with
 ///   the first compiler errors). Nothing is pushed.
-/// - Passed once the merge is built and pushed. A push that fails resets the merge and skips.
+/// - Failed also when a merge that wasn't pushed can't be reset, so it is never merged as is.
+/// - Passed once the merge is built and pushed.
 pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
     use crate::git::{check_output, git_in};
 
     let remote = format!("origin/{base}");
     if let Err(e) = fetch_base(dir, base) {
-        return CheckOutcome::Skipped(format!("couldn't fetch {remote}: {e}"));
+        return CheckOutcome::Errored(format!("couldn't fetch {remote}: {e}"));
     }
     let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
     if let Err(e) = check_output(git_in(dir).args(["fetch", "origin", refspec.as_str()])) {
-        return CheckOutcome::Skipped(format!("couldn't fetch origin/{branch}: {e}"));
+        return CheckOutcome::Errored(format!("couldn't fetch origin/{branch}: {e}"));
     }
     let head = match rev_parse(dir, "HEAD") {
         Ok(h) => h,
-        Err(e) => return CheckOutcome::Skipped(e),
+        Err(e) => return CheckOutcome::Errored(e),
     };
     match rev_parse(dir, &format!("refs/remotes/origin/{branch}")) {
         Ok(pr_head) if pr_head == head => {}
@@ -415,12 +444,14 @@ pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
                  {remote} in at its turn"
             ))
         }
-        Err(e) => return CheckOutcome::Skipped(e),
+        Err(e) => return CheckOutcome::Errored(e),
     }
-    match check_output(git_in(dir).args(["status", "--porcelain"])) {
-        Ok(o) if String::from_utf8_lossy(&o.stdout).trim().is_empty() => {}
-        Ok(_) => return CheckOutcome::Skipped("the worktree has uncommitted changes".to_string()),
-        Err(e) => return CheckOutcome::Skipped(format!("reading the worktree's status: {e}")),
+    match crate::git::is_clean(dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return CheckOutcome::Skipped("the worktree has uncommitted changes".to_string())
+        }
+        Err(e) => return CheckOutcome::Errored(format!("reading the worktree's status: {e}")),
     }
     match merge_base(dir, base) {
         Ok(MergeOutcome::UpToDate) => {
@@ -431,15 +462,23 @@ pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
         Ok(MergeOutcome::Merged) => {}
         // The conflict, with its files; the merge was aborted.
         Err(ConductorError::InvalidInput(message)) => return CheckOutcome::Failed(message),
-        Err(e) => return CheckOutcome::Skipped(format!("merging {remote}: {e}")),
+        Err(e) => return CheckOutcome::Errored(format!("merging {remote}: {e}")),
     }
     // Reset to the recorded head, not ORIG_HEAD, which a pre-build's git command could move.
     let undo = |outcome: CheckOutcome| -> CheckOutcome {
         match check_output(git_in(dir).args(["reset", "--hard", head.as_str()])) {
             Ok(_) => outcome,
-            Err(e) => CheckOutcome::Skipped(format!(
-                "{outcome:?}; resetting the merge of {remote} then failed: {e}"
-            )),
+            Err(e) => {
+                let why = match outcome {
+                    CheckOutcome::Failed(why) | CheckOutcome::Errored(why) => why,
+                    other => format!("{other:?}"),
+                };
+                CheckOutcome::Failed(format!(
+                    "{why}\nresetting the merge of {remote} then failed, so the unpushed merge is \
+                     still in {}: {e}",
+                    dir.display()
+                ))
+            }
         }
     };
 
@@ -458,7 +497,7 @@ pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
         _ => match run_build(dir, &plan) {
             Ok(b) => Some(b),
             Err(e) => {
-                return undo(CheckOutcome::Skipped(format!(
+                return undo(CheckOutcome::Errored(format!(
                     "couldn't run the build after merging {remote}: {e}"
                 )))
             }
@@ -476,7 +515,7 @@ pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
         )));
     }
     if let Err(e) = push_head(dir) {
-        return undo(CheckOutcome::Skipped(format!(
+        return undo(CheckOutcome::Errored(format!(
             "couldn't push the merge of {remote}: {e}"
         )));
     }
@@ -503,12 +542,14 @@ struct Build {
 }
 
 /// Run `plan`'s build in `dir`, its output to a log in the worktree's git directory.
-fn run_build(dir: &Path, plan: &BuildPlan) -> std::io::Result<Build> {
+fn run_build(dir: &Path, plan: &BuildPlan) -> std::result::Result<Build, String> {
     let git_dir =
         crate::git::check_output(crate::git::git_in(dir).args(["rev-parse", "--absolute-git-dir"]))
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+            .map_err(|e| format!("finding the git directory: {e}"))?;
     let log_path = PathBuf::from(String::from_utf8_lossy(&git_dir.stdout).trim()).join(BUILD_LOG);
-    let log = File::create(&log_path)?;
+    let log_error =
+        |e: std::io::Error| format!("writing the build log {}: {e}", log_path.display());
+    let log = File::create(&log_path).map_err(log_error)?;
 
     let (mut cmd, command) = match plan {
         BuildPlan::None => unreachable!("no build to run"),
@@ -520,29 +561,40 @@ fn run_build(dir: &Path, plan: &BuildPlan) -> std::io::Result<Build> {
         BuildPlan::Cargo { prebuild, features } => {
             let mut excluded = Vec::new();
             if let Some(pre) = prebuild {
-                run_prebuild(dir, pre, &log)?;
-                if !pre.creates.is_empty() && !dir.join(&pre.creates).exists() {
-                    excluded.clone_from(&pre.crates);
-                }
+                run_prebuild(dir, pre, &log).map_err(log_error)?;
+                excluded = excluded_crates(dir, pre);
             }
             let args = cargo_args(features, &excluded);
             let mut cmd = Command::new("cargo");
-            cmd.args(&args);
+            // Colour codes would hide the `error:` lines from `first_errors`.
+            cmd.args(&args).env("CARGO_TERM_COLOR", "never");
             (cmd, format!("cargo {}", args.join(" ")))
         }
     };
     let status = cmd
         .current_dir(dir)
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
+        .stdout(log.try_clone().map_err(log_error)?)
         .stderr(log)
-        .status()?;
-    let output = std::fs::read(&log_path)?;
+        .status()
+        .map_err(|e| format!("starting `{command}`: {e}"))?;
+    let output = std::fs::read(&log_path)
+        .map_err(|e| format!("reading the build log {}: {e}", log_path.display()))?;
     Ok(Build {
         ok: status.success(),
         command,
         log: String::from_utf8_lossy(&output).into_owned(),
     })
+}
+
+/// The crates a cargo-mode build leaves out: the `[prebuild]` ones when its `creates` path is
+/// still missing.
+fn excluded_crates(dir: &Path, pre: &PrebuildSettings) -> Vec<String> {
+    if !pre.creates.is_empty() && !dir.join(&pre.creates).exists() {
+        pre.crates.clone()
+    } else {
+        Vec::new()
+    }
 }
 
 /// `[prebuild]` as verify.sh's `vc_run_prebuild` runs it: only when its `creates` path is
@@ -854,6 +906,119 @@ mod tests {
         let outcome = r.check();
         assert!(matches!(outcome, CheckOutcome::Skipped(_)), "{outcome:?}");
         assert!(!r.has_base());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_push_resets_the_merge() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let r = Repos::new();
+        r.advance_base("b.txt", "b\n");
+        let hooks = r.origin.join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A global `core.hooksPath` would skip the hook.
+        git(
+            &r.origin,
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        );
+        let before = r.head();
+        let outcome = r.check();
+        let CheckOutcome::Errored(reason) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(reason.contains("couldn't push"), "{reason}");
+        assert_eq!(r.head(), before);
+        assert_eq!(r.origin_feat(), before);
+    }
+
+    #[test]
+    fn a_merge_that_cannot_be_reset_fails() {
+        let r = Repos::new();
+        // The build leaves an index lock behind, so `git reset --hard` fails.
+        r.commit_feat(
+            VERIFY_CONFIG_PATH,
+            "[commands]\nbuild = 'touch \"$(git rev-parse --git-dir)/index.lock\"; exit 1'\n",
+        );
+        r.advance_base("b.txt", "b\n");
+        let before = r.origin_feat();
+        let reason = failure(r.check());
+        assert!(reason.contains("the build (`touch"), "{reason}");
+        assert!(
+            reason.contains("the unpushed merge is still in"),
+            "{reason}"
+        );
+        assert_eq!(r.origin_feat(), before);
+        assert_ne!(r.head(), before);
+    }
+
+    #[test]
+    fn cargo_mode_fails_test_code_that_calls_what_the_base_removed() {
+        let r = Repos::new();
+        r.advance_base(
+            "Cargo.toml",
+            "[package]\nname = \"queue-base-check-fixture\"\nversion = \"0.0.0\"\n\
+             edition = \"2021\"\n\n[workspace]\n",
+        );
+        r.advance_base("src/lib.rs", "pub fn gone() {}\n");
+        git(&r.work, &["fetch", "-q", "origin"]);
+        git(&r.work, &["merge", "-q", "--no-edit", "origin/main"]);
+        r.commit_feat(VERIFY_CONFIG_PATH, "[features]\n");
+        r.commit_feat(
+            "tests/t.rs",
+            "#[test]\nfn t() {\n    queue_base_check_fixture::gone();\n}\n",
+        );
+        r.advance_base("src/lib.rs", "\n");
+        let before = r.head();
+        let reason = failure(r.check());
+        assert!(
+            reason.contains("cargo test --workspace --no-run"),
+            "{reason}"
+        );
+        assert!(reason.contains("gone"), "{reason}");
+        assert_eq!(r.head(), before);
+        assert_eq!(r.origin_feat(), before);
+    }
+
+    #[test]
+    fn the_prebuild_runs_only_when_needed_and_possible() {
+        let ran = |creates_exists: bool, requires_tool: &str, command: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            if creates_exists {
+                std::fs::create_dir(tmp.path().join("dist")).unwrap();
+            }
+            let pre = PrebuildSettings {
+                command: command.to_string(),
+                creates: "dist".to_string(),
+                requires_tool: requires_tool.to_string(),
+                crates: Vec::new(),
+            };
+            let log = File::create(tmp.path().join("log")).unwrap();
+            run_prebuild(tmp.path(), &pre, &log).unwrap();
+            tmp.path().join("ran").exists()
+        };
+        assert!(ran(false, "", "touch ran"));
+        assert!(ran(false, "bash", "touch ran"));
+        assert!(!ran(true, "", "touch ran"));
+        assert!(!ran(false, "no-such-tool-3934", "touch ran"));
+        // A failing command isn't an error.
+        assert!(ran(false, "", "touch ran; exit 1"));
+    }
+
+    #[test]
+    fn crates_that_need_a_missing_prebuild_are_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pre = PrebuildSettings {
+            creates: "dist".to_string(),
+            crates: vec!["web".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(excluded_crates(tmp.path(), &pre), vec!["web".to_string()]);
+        std::fs::create_dir(tmp.path().join("dist")).unwrap();
+        assert!(excluded_crates(tmp.path(), &pre).is_empty());
     }
 
     fn plan_of(text: &str) -> BuildPlan {

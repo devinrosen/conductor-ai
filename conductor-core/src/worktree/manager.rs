@@ -1430,15 +1430,7 @@ impl<'a> WorktreeManager<'a> {
                 }
 
                 // Dirty check before rebase.
-                let status_out = check_output(
-                    Command::new("git")
-                        .args(["status", "--porcelain"])
-                        .current_dir(wt_path),
-                )?;
-                if !String::from_utf8_lossy(&status_out.stdout)
-                    .trim()
-                    .is_empty()
-                {
+                if !crate::git::is_clean(wt_path)? {
                     return Err(ConductorError::InvalidInput(
                         "Worktree has uncommitted changes. Stash or commit them before rebasing."
                             .into(),

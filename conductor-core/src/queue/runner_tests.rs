@@ -213,6 +213,10 @@ struct FakeHost {
     base_checks: RefCell<Vec<String>>,
     /// What every base check gives when polled; `None` keeps it running.
     base_check_outcome: Rc<RefCell<Option<CheckOutcome>>>,
+    /// Starting a base check also asks the runner to stop.
+    stop_on_base_check: Cell<bool>,
+    /// The sleeps left until the base check ends with this outcome.
+    base_check_ends_after: RefCell<Option<(u32, CheckOutcome)>>,
     lookup: HostLookup,
 }
 
@@ -262,6 +266,8 @@ impl FakeHost {
             checkout_syncs: RefCell::default(),
             base_checks: RefCell::default(),
             base_check_outcome: Rc::new(RefCell::new(Some(CheckOutcome::Passed { note: None }))),
+            stop_on_base_check: Cell::new(false),
+            base_check_ends_after: RefCell::default(),
             lookup: HostLookup::default(),
         }
     }
@@ -309,6 +315,14 @@ impl QueueHost for FakeHost {
 
     fn sleep(&self, d: Duration) {
         self.advance(d.as_secs() as i64);
+        let mut ends = self.base_check_ends_after.borrow_mut();
+        if let Some((left, outcome)) = ends.as_mut() {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                *self.base_check_outcome.borrow_mut() = Some(outcome.clone());
+                *ends = None;
+            }
+        }
     }
 
     fn pid_alive(&self, pid: u32) -> bool {
@@ -561,12 +575,18 @@ impl QueueHost for FakeHost {
 
     fn start_base_check(
         &self,
-        _: &Connection,
+        conn: &Connection,
         _: &Config,
         item: &QueueItem,
         _: &Worktree,
     ) -> Result<Box<dyn PendingCheck>> {
         self.base_checks.borrow_mut().push(item.id.clone());
+        if self.stop_on_base_check.get() {
+            conn.execute(
+                "UPDATE queue_runner SET stop_requested_at = ?1 WHERE id = 1",
+                [self.now().to_rfc3339()],
+            )?;
+        }
         Ok(Box::new(FakeBaseCheck(self.base_check_outcome.clone())))
     }
 
@@ -6655,4 +6675,103 @@ fn the_check_in_flight_is_finished_without_starting_another() {
     super::base_check::finish_in_flight(&f.conn, &f.config, &f.host, &mut state, &mut report);
     assert!(!state.follow_ups.busy());
     assert_eq!(f.item(2).state, QueueState::Parked);
+}
+
+#[test]
+fn an_item_whose_merge_run_is_live_gets_no_base_check() {
+    let f = Fixture::new(2);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    let two = f.item(2);
+    let run = seed_workflow_run_on_worktree(
+        &f.conn,
+        two.worktree_id.as_deref().unwrap(),
+        MERGE_WORKFLOW,
+        WorkflowRunStatus::Running,
+        None,
+        None,
+    );
+    set_merge_run(&f.conn, &two.id, Some(&run)).unwrap();
+
+    f.set_run_status(&merge, "completed");
+    let report = f.tick();
+    assert!(report.base_checks.is_empty(), "{report:?}");
+    assert!(f.host.base_checks.borrow().is_empty());
+}
+
+#[test]
+fn a_failed_base_check_does_not_park_an_item_that_moved_on() {
+    let f = Fixture::new(2);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    f.set_base_check(None);
+    f.set_run_status(&merge, "completed");
+    f.tick();
+    let two = f.item(2).id;
+    assert_eq!(*f.host.base_checks.borrow(), vec![two.clone()]);
+
+    set_state(&f.conn, &two, QueueState::Cancelled, None).unwrap();
+    f.set_base_check(Some(CheckOutcome::Failed("conflicts in a.rs".into())));
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Cancelled);
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_failed_base_check_drops_the_refused_merge_run_before_parking() {
+    let f = Fixture::new(2);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    let two = f.item(2);
+    let refused = seed_workflow_run_on_worktree(
+        &f.conn,
+        two.worktree_id.as_deref().unwrap(),
+        MERGE_WORKFLOW,
+        WorkflowRunStatus::Failed,
+        None,
+        None,
+    );
+    set_merge_run(&f.conn, &two.id, Some(&refused)).unwrap();
+    f.set_base_check(Some(CheckOutcome::Failed("conflicts in a.rs".into())));
+
+    f.set_run_status(&merge, "completed");
+    f.tick();
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Parked);
+    assert_eq!(two.merge_run_id, None);
+}
+
+#[test]
+fn a_base_check_that_errored_is_the_runners_error_and_parks_nothing() {
+    let f = Fixture::new(2);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    f.set_base_check(Some(CheckOutcome::Errored("couldn't push".into())));
+
+    f.set_run_status(&merge, "completed");
+    let report = f.tick();
+    let error = report.error.expect("the error is reported");
+    assert!(error.contains("alpha#2"), "{error}");
+    assert!(error.contains("couldn't push"), "{error}");
+    assert!(f.host.parked.borrow().is_empty());
+}
+
+#[test]
+fn a_stop_waits_for_the_base_check_in_flight_and_keeps_heartbeating() {
+    let f = Fixture::new(2);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    f.set_run_status(&merge, "completed");
+    f.set_base_check(None);
+    f.host.stop_on_base_check.set(true);
+    // Far longer than the heartbeat's stale threshold.
+    *f.host.base_check_ends_after.borrow_mut() =
+        Some((600, CheckOutcome::Failed("conflicts in a.rs".into())));
+
+    let end = run_loop(&f.conn, &f.config, &f.host, RUNNER, "b").unwrap();
+    assert_eq!(end, LoopEnd::Stopped);
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    let heartbeat = f.runner().heartbeat_at.expect("a heartbeat");
+    let heartbeat = DateTime::parse_from_rfc3339(&heartbeat).unwrap();
+    assert!((f.host.now() - heartbeat.with_timezone(&Utc)).num_seconds() <= 1);
 }

@@ -832,7 +832,7 @@ pub fn tick(
             return Ok(report);
         }
         let watched = if item.state == QueueState::Merging {
-            watch_merging(conn, config, host, state, &item)
+            watch_merging(conn, config, host, state, &item, &mut report)
         } else {
             watch_item(conn, config, host, state, &item)
         };
@@ -1021,12 +1021,7 @@ fn adopt_outside_merges(
         })();
         // The other approved items on its base get the new base before their turn (#3934).
         if matches!(adopted, Ok(Outside::Merged(_))) {
-            if let Err(e) = base_check::on_merged(conn, state, item) {
-                note_error(
-                    report,
-                    format!("queueing the base checks after {label} merged: {e}"),
-                );
-            }
+            base_check::on_merged(conn, state, item, report);
         }
         match adopted {
             Ok(Outside::Merged(n)) => {
@@ -1669,6 +1664,7 @@ fn watch_merging(
     host: &dyn QueueHost,
     state: &mut RunnerState,
     item: &QueueItem,
+    report: &mut TickReport,
 ) -> Result<bool> {
     use crate::workflow::{classify_run, failed_step_message, RunClass};
 
@@ -1686,12 +1682,7 @@ fn watch_merging(
         RunClass::Completed => {
             set_state(conn, &item.id, QueueState::Merged, None)?;
             // The other approved items on its base get the new base before their turn (#3934).
-            if let Err(e) = base_check::on_merged(conn, state, item) {
-                tracing::warn!(
-                    "queue runner: queueing the base checks after {} merged: {e}",
-                    item.label()
-                );
-            }
+            base_check::on_merged(conn, state, item, report);
             Ok(true)
         }
         // A usage-limit failure with a resume pending is the #3492 waiter's.
@@ -2397,7 +2388,17 @@ pub fn run_loop(
         let mut report = TickReport::default();
         while state.follow_ups.busy() {
             host.sleep(Duration::from_secs(1));
+            // A build outlasts the stale threshold: keep looking alive. A claim already lost
+            // stays lost (`release` leaves it alone), and the check is still waited for.
+            if let Err(e) = beat(conn, host, pid, &mut report) {
+                tracing::warn!("queue runner: heartbeat while waiting for a base check: {e}");
+            }
             base_check::finish_in_flight(conn, config, host, &mut state, &mut report);
+        }
+        if let Some(e) = report.error.as_deref() {
+            if let Err(err) = set_last_error(conn, pid, Some(e)) {
+                tracing::warn!("queue runner: recording its last error: {err}");
+            }
         }
     }
     release(conn, pid)?;

@@ -604,8 +604,7 @@ pub(crate) fn merge_base(dir: &Path, base: &str) -> Result<MergeOutcome> {
     if has_base {
         return Ok(MergeOutcome::UpToDate);
     }
-    let status = check_output(git_in(dir).args(["status", "--porcelain"]))?;
-    if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
+    if !crate::git::is_clean(dir)? {
         return Err(ConductorError::InvalidInput(format!(
             "{} has uncommitted changes",
             dir.display()
