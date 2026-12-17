@@ -1417,7 +1417,10 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     let kinds: Vec<&Value> = requests.iter().map(|r| &r["kind"]).collect();
     assert_eq!(kinds, ["gate", "failed", "not_ready", "question"]);
     // Every request today is a person's.
-    assert!(requests.iter().all(|r| r["who"] == "person"), "{requests:?}");
+    assert!(
+        requests.iter().all(|r| r["who"] == "person"),
+        "{requests:?}"
+    );
 
     for entry in entries {
         assert_keys(entry, &[&["request", "about"]]);
