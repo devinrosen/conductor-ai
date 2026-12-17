@@ -82,7 +82,7 @@
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -308,6 +308,15 @@ pub trait QueueHost {
         worktree: &Worktree,
     ) -> Result<()> {
         super::after::merge_remote_base(item, worktree)
+    }
+    /// Fetch `origin` and fast-forward `repo`'s checkout to `origin/<default branch>` before a
+    /// ready check runs from it, so the check loads the pipeline base `origin` pins (#3979).
+    /// Returns warnings only: a dirty, diverged or unreachable checkout never stops the check.
+    fn sync_checkout(&self, _conn: &Connection, _config: &Config, repo: &Repo) -> Vec<String> {
+        match crate::worktree::sync_checkout_to_origin(&repo.local_path, &repo.default_branch) {
+            Ok(warnings) => warnings,
+            Err(e) => vec![format!("couldn't bring it up to date with origin: {e}")],
+        }
     }
 }
 
@@ -606,6 +615,12 @@ pub struct RunnerState {
     pub(super) check_read_during_hold: HashMap<String, DateTime<Utc>>,
     /// The dedup key of the held tickets last announced, so a tick doesn't announce them again.
     pub(super) not_ready_announced: Option<String>,
+    /// When each repo's checkout was last brought up to date before a ready check, per repo id,
+    /// so the checks of one tick fetch once ([`super::check::CHECKOUT_SYNC_EVERY`], #3979).
+    pub(super) checkout_synced: HashMap<String, DateTime<Utc>>,
+    /// The repos (ids) whose ready check was logged as lacking the `queue_blockers` input, so
+    /// the runner says so once per repo (#3979).
+    pub(super) blockers_input_missing_logged: HashSet<String>,
 }
 
 /// Consecutive transient start failures after which an item is parked: about 50 s at the

@@ -1,7 +1,105 @@
 //! OS-level process utilities used by multiple modules.
 
+use std::io::Read;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
 // Re-export moved functions from runkon-runtimes
 pub use runkon_runtimes::process_utils::{cancel_subprocess, pid_is_alive};
+
+/// Kill the whole process group led by `pid` (best effort).
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // SAFETY: plain syscall; a negative pid targets the process group. ESRCH
+    // (group already gone) is harmless and ignored.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+/// Kill the child's process group, then the child itself, and reap it.
+fn kill_and_reap(child: &mut Child) {
+    kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Why [`output_within`] returned no output.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BoundedError {
+    #[error("{0}")]
+    Spawn(std::io::Error),
+    #[error("{0}")]
+    Wait(std::io::Error),
+    /// The child was still running at the deadline.
+    #[error("timed out after {0:?}")]
+    TimedOut(Duration),
+    /// The child exited, but something it started kept a pipe open until the deadline.
+    #[error("timed out after {0:?} with output pipes still open")]
+    PipesOpen(Duration),
+}
+
+/// Run `cmd` for at most `timeout`, returning its exit status, stdout and stderr.
+///
+/// Both pipes are drained on helper threads so a large response can't fill one and look like a
+/// hang. The child gets its own process group, which is killed on any error after the spawn, so
+/// a grandchild (`ssh`, `git-remote-https`) doesn't outlive it or keep the pipes open.
+pub(crate) fn output_within(cmd: &mut Command, timeout: Duration) -> Result<Output, BoundedError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd.spawn().map_err(BoundedError::Spawn)?;
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+    let out_reader = drain(child.stdout.take());
+    let err_reader = drain(child.stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                kill_and_reap(&mut child);
+                return Err(BoundedError::TimedOut(timeout));
+            }
+            Err(e) => {
+                kill_and_reap(&mut child);
+                return Err(BoundedError::Wait(e));
+            }
+        }
+    };
+    // The child has exited, but a grandchild may have inherited the pipes and
+    // kept them open. Bound the drain by the same deadline; on expiry kill the
+    // process group so the pipes close and the reader threads terminate.
+    let remaining = |d: Instant| d.saturating_duration_since(Instant::now());
+    let (Ok(stdout), Ok(stderr)) = (
+        out_reader.recv_timeout(remaining(deadline)),
+        err_reader.recv_timeout(remaining(deadline)),
+    ) else {
+        kill_process_group(child.id());
+        return Err(BoundedError::PipesOpen(timeout));
+    };
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// Returns the OS-recorded start time of the given process, or `None` if the
 /// information is unavailable (sysctl error, process not found, or non-macOS).
@@ -189,6 +287,31 @@ pub fn awake_for() -> Option<std::time::Duration> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn output_within_captures_status_and_both_pipes() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let output = super::output_within(&mut cmd, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_within_tells_its_failures_apart() {
+        use super::{output_within, BoundedError};
+        let run = |program: &str, script: &str| {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(["-c", script]);
+            output_within(&mut cmd, std::time::Duration::from_millis(300)).unwrap_err()
+        };
+        assert!(matches!(run("/nonexistent/sh", ""), BoundedError::Spawn(_)));
+        assert!(matches!(run("sh", "sleep 5"), BoundedError::TimedOut(_)));
+        assert!(matches!(run("sh", "sleep 5 &"), BoundedError::PipesOpen(_)));
+    }
+
     #[test]
     #[cfg(unix)]
     fn pid_is_alive_current_process() {
