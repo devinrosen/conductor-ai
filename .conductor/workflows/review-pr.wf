@@ -108,6 +108,20 @@ workflow review-pr {
       SINCE       = "{{since}}"
     }
   }
+  // The tests the PR removes, renames, moves or flips (#3986), always over the whole PR diff:
+  // exported as {{removed_tests}} for review-test-coverage, which asks for a cited decision for
+  // each removed or flipped test, and kept in the PR body's `## Removed or changed tests`
+  // section. Never fails the review. Never name it review-*: aggregate-reviews.sh counts every
+  // review-* step as a reviewer.
+  script detect-removed-tests {
+    run = ".conductor/scripts/detect-removed-tests.sh"
+    env = {
+      BASE_BRANCH      = "{{base_branch}}"
+      PR_NUMBER        = "{{pr_number}}"
+      TICKET_SOURCE_ID = "{{ticket_source_id}}"
+      DRY_RUN          = "{{dry_run}}"
+    }
+  }
 
   // Which reviewers run (#3720). Without only_reviewers, or when the latest conductor review
   // can't be carried (dismissed, untrusted, not on HEAD, unreadable or incomplete), the full

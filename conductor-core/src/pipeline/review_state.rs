@@ -34,6 +34,11 @@
 //! - A finding tagged `decision: N` within 1..decision_count of fetch-plan-decisions only
 //!   disputes a plan decision (#3484) and moves to `decided_findings`, unless it is Security
 //!   or critical.
+//! - A `sign_off` finding (#3986: an uncited removed or flipped test, which only a person can
+//!   clear) keeps the flag through the merge and into the next round. A previous-round one is
+//!   set aside when the reviewer that raised it ran again with readable output and didn't
+//!   raise it again (the reviewer re-judges the whole list every round, so a citation a person
+//!   added clears it); otherwise it is carried, and only a person's reply answers it.
 //! - Blocking findings that different reviewers raise about one problem merge (#3482).
 //! - With `warnings_block` false (#3722), warnings move to `nonblocking_warnings` after the
 //!   merge; the synthetic findings always block.
@@ -60,7 +65,8 @@ pub use reviewers::{
 };
 
 use model::{
-    alt, field, iter_values, num, number, objects, prefix_chars, text, tonumber, tostring,
+    alt, field, iter_values, num, number, objects, prefix_chars, sign_off_of, text, tonumber,
+    tostring,
 };
 
 /// The error when `prior_contexts` can't be read.
@@ -220,6 +226,8 @@ enum PrevState {
     Unverified,
     Unconfirmed,
     Open,
+    /// A sign-off finding its reviewer looked at again and didn't raise (#3986).
+    SignOffCleared,
 }
 
 /// A reply from someone whose reply can set a finding aside.
@@ -386,13 +394,14 @@ pub fn aggregate(
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
     let mut prev_classified = Vec::new();
     for p in prev {
-        let f = Finding::new(
+        let mut f = Finding::new(
             &text(p, "reviewer"),
             &text(p, "file"),
             number(p, "line"),
             Severity::of_value(field(p, "severity")),
             text(p, "message"),
         );
+        f.sign_off = sign_off_of(p);
         let s = prev_status.iter().copied().find(|o| matches_prev(o, &f));
         let ans = answers.iter().copied().find(|o| matches_prev(o, &f));
         let who = s
@@ -411,6 +420,14 @@ pub fn aggregate(
             .then(|| fresh.iter().find(|r| r.name == f.reviewer))
             .flatten()
             .and_then(|r| r.out.as_ref());
+        // A sign-off finding (#3986): its reviewer ran again with readable output and raised it
+        // neither on nor off the diff, so the decision it asked for is now cited.
+        let sign_off_cleared = f.is_sign_off()
+            && fresh
+                .iter()
+                .find(|r| r.name == f.reviewer)
+                .and_then(|r| r.out.as_ref())
+                .is_some_and(|out| !raised_off_diff(out, &f));
         // In an incremental round an unchanged file is outside the diff, so a reviewer may
         // repeat its finding there as an off-diff one, which doesn't block by itself.
         let settled_elsewhere =
@@ -442,6 +459,8 @@ pub fn aggregate(
             PrevState::FixedElsewhere
         } else if says_answered && replies.can_answer(&who, &f.file, f.severity, &f.reviewer) {
             PrevState::Answered
+        } else if sign_off_cleared {
+            PrevState::SignOffCleared
         } else if status_is("unverified") {
             if (file_changed && looked_again.is_some()) || settled_elsewhere {
                 PrevState::Unverified
@@ -558,7 +577,7 @@ pub fn aggregate(
                 reason: one_line_reason(&c.reason),
                 message: strip_carry(&c.f.message),
             }),
-            PrevState::Covered | PrevState::Fixed => {}
+            PrevState::Covered | PrevState::Fixed | PrevState::SignOffCleared => {}
         }
     }
 
@@ -606,7 +625,10 @@ pub fn aggregate(
         .filter(|c| {
             matches!(
                 c.state,
-                PrevState::Fixed | PrevState::FixedElsewhere | PrevState::Answered
+                PrevState::Fixed
+                    | PrevState::FixedElsewhere
+                    | PrevState::Answered
+                    | PrevState::SignOffCleared
             )
         })
         .count();
@@ -792,6 +814,7 @@ fn reviewer_findings_of(v: &Rev) -> Result<Vec<Work>, String> {
             message,
         );
         f.decision = decision;
+        f.sign_off = sign_off_of(o);
         found.push(Work {
             f,
             symbols: code_symbols(&suggestion.map(tostring).unwrap_or_default()),
@@ -901,6 +924,9 @@ fn merge_findings(items: Vec<Work>) -> Vec<Work> {
             }
             if !also.is_empty() {
                 w.f.also_raised_by = Some(also.into_iter().map(str::to_string).collect());
+            }
+            if g.iter().any(|&i| items[i].f.is_sign_off()) {
+                w.f.sign_off = Some(true);
             }
             w.symbols.clear();
             w

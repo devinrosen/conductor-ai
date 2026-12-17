@@ -12,7 +12,8 @@ job when `.conductor/scripts/**`, `.conductor/tests/**`, `scripts/release/**`, `
 
 The scripts read `.conductor/verify.toml` through `vc_load`, which runs `conductor pipeline verify-config` (#3705), and
 `aggregate-reviews.sh` and `hook-context.sh` run `conductor pipeline review-state` and `hook-context` (#3707), and
-`squash-merge.sh`, `pr-body.sh` and `update-pr-smokes.sh` run `conductor pipeline commit-message` and `pr-body` (#3708), all through
+`squash-merge.sh`, `pr-body.sh` and `update-pr-smokes.sh` run `conductor pipeline commit-message` and `pr-body` (#3708), and
+`detect-removed-tests.sh` runs `pipeline removed-tests` and `pr-body` (#3986, `test-detect-removed-tests.sh`), all through
 `lib-pipeline-conductor.sh`, while the tests stub `conductor` and `cargo` on `PATH`. So run.sh resolves a real conductor
 once, before any test runs, and exports it as an absolute `VERIFY_CONFIG_CONDUCTOR`, which those calls use before anything
 else: the caller's

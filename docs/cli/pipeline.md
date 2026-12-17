@@ -18,6 +18,7 @@ Commands:
   hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
   commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
   pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` section into an existing PR body
+  removed-tests      List the tests a PR removes, renames, moves or flips (#3986), for review-pr's detect-removed-tests step
   review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON
   help               Print this message or the help of the given subcommand(s)
 
@@ -340,7 +341,7 @@ Print the PR description built from the engine's prior_contexts (#3708), for pr-
 
 Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable, and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database and no conductor config.
 
-With `--replace-in FILE` (only with `--section smokes`), prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks and open questions`, else before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a push. The section is `--section-file`'s text when given, else built from the prior contexts; without one the body is printed unchanged.
+With `--replace-in FILE` (only with `--section smokes` or `--section removed-tests`), prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks and open questions`, else before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a push. The section is `--section-file`'s text when given, else built from the prior contexts; without one the body is printed unchanged. `--section removed-tests` (#3986) splices the `## Removed or changed tests` section the same way, from `--section-file` only, and an empty file removes the section.
 
 Exit status: 0 (with no output when there is nothing to write), or 1: with nothing on stderr when the prior contexts are empty or a bare `{{...}}` template, with the reason on stderr when they can't be read.
 
@@ -354,15 +355,57 @@ Options:
           The text to print (default: $PR_BODY_SECTION, else the whole body)
 
           Possible values:
-          - full:      The whole description
-          - smokes:    Only the `## Smokes` section
-          - decisions: Only the Decisions text, without its heading
+          - full:          The whole description
+          - smokes:        Only the `## Smokes` section
+          - decisions:     Only the Decisions text, without its heading
+          - removed-tests: The `## Removed or changed tests` section; only with `--replace-in` and `--section-file`
 
       --replace-in <FILE>
-          The PR body file to put the `## Smokes` section in
+          The PR body file to put the section in
 
       --section-file <FILE>
-          The rendered `## Smokes` section to put in `--replace-in`'s body
+          The rendered section to put in `--replace-in`'s body
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+## conductor pipeline removed-tests
+
+```text
+List the tests a PR removes, renames, moves or flips (#3986), for review-pr's detect-removed-tests step.
+
+Compares the test names in each changed file between the merge base of `--base` and `--head` and `--head` itself (the whole PR diff, renamed files by their old path). Test declarations are recognised for Rust (`#[test]`, `#[tokio::test]`, `#[rstest]`, … and `fn test_*` under `tests/`), Swift (`func test…`, `@Test`) and JS/TS (`it(`, `test(`), plus the `[[test_pattern]]` entries of `--patterns-from`'s .conductor/verify.toml (the base branch, never the PR's own). Within a file, a gone test and a new one with similar names pair as a rename, which is flipped when the names suggest the opposite expectation (`accepts`/`rejects`, `re_runs`/`refuses`, a negation on one side, …). A test that left one file for another is moved. The rules are conductor-core's `pipeline::removed_tests`. Reads no database and no conductor config.
+
+`--format json` prints `{removed, flipped, renamed, moved, config_error, section}`; `--format section` prints only the PR body's `## Removed or changed tests` section (nothing when no test is listed). An invalid verify.toml at `--patterns-from` is reported in `config_error`, and the built-in patterns still run.
+
+Exit status: 0, or 1 when git can't find the merge base or list the changes, printed on stderr.
+
+Usage: conductor pipeline removed-tests [OPTIONS] --base <REF>
+
+Options:
+      --base <REF>
+          The base: the PR's base branch, such as origin/main
+
+      --head <REF>
+          The PR's head
+
+          [default: HEAD]
+
+      --patterns-from <REF>
+          Read `[[test_pattern]]` from this ref's .conductor/verify.toml (default: none)
+
+      --repo <DIR>
+          The repo or worktree root (default: the current directory)
+
+      --format <FORMAT>
+          Output format
+
+          Possible values:
+          - json:    The lists, the config error and the PR body section, as JSON
+          - section: Only the PR body's `## Removed or changed tests` section
+
+          [default: json]
 
   -h, --help
           Print help (see a summary with '-h')

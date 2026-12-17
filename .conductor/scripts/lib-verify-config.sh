@@ -79,6 +79,12 @@
 #                                  # run once the build, lint or single-test command
 #                                  # (vc_fix_checks) that reproduces each failure it fixed.
 #                                  # false: it runs nothing (for a slow build)
+#   [[test_pattern]]               # review-pr's detect-removed-tests (#3986), in either mode:
+#   paths = ["**/*.kt"]            # a test declaration to recognise, on top of the built-in
+#   pattern = '@Test\s+fun\s+(\w+)' # Rust, Swift and JS/TS ones, in files matching the
+#                                  # `**`-style globs; capture group 1 is the test name.
+#                                  # Repeatable. `conductor pipeline removed-tests` reads it
+#                                  # from the BASE branch's file, never the PR's
 #
 # The file is TOML, parsed and validated by `conductor pipeline verify-config` (#3705;
 # conductor-core's pipeline::verify_config), whose `--format sh` output vc_load evals. An
@@ -120,6 +126,7 @@
 #                         prints `label<TAB>command` lines with unique check labels
 #   VC_FIX_RUN_CHECKS     1 unless [fix] run_checks = false, then 0; vc_fix_checks prints
 #                         the commands fix-verify may run
+#   VC_TEST_PATTERNS      lines `path<TAB>pattern`, one per [[test_pattern]] glob
 # vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo; a no-op setting
 # VC_CRATES empty in command mode) then sets
 #   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a

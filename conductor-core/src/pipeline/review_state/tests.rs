@@ -1293,3 +1293,133 @@ fn reviewer_table_matches_lib_reviewers() {
 fn del_is_escaped_as_jq_does() {
     assert_eq!(to_jq_json(&"a\u{7f}b"), "\"a\\u007fb\"");
 }
+
+// --- sign_off (#3986) ----------------------------------------------------------------------
+
+fn sign_off_finding(file: &str, line: i64) -> Value {
+    json!({"file": file, "line": line, "severity": "critical", "sign_off": true,
+           "message": "Removed test `gone` has no cited decision."})
+}
+
+fn prev_sign_off() -> Value {
+    entry(
+        "fetch-previous-round",
+        json!({"previous_available": "true", "previous_head": "abcdef0123456",
+               "previous_blocking": [{"reviewer": "Test Coverage", "file": "src/t.rs", "line": 4,
+                                      "severity": "critical", "sign_off": true,
+                                      "message": "Removed test `gone` has no cited decision.",
+                                      "file_changed": false}]}),
+    )
+}
+
+#[test]
+fn a_reviewers_sign_off_flag_is_kept_and_only_true_counts() {
+    let a = agg(vec![rev(
+        "review-test-coverage",
+        false,
+        json!([
+            sign_off_finding("src/t.rs", 4),
+            {"file": "src/u.rs", "line": 1, "severity": "critical", "sign_off": "yes", "message": "m"},
+            finding("src/v.rs", 1, "warning"),
+        ]),
+    )]);
+    let flags: Vec<Option<bool>> = a.blocking_findings.iter().map(|f| f.sign_off).collect();
+    assert_eq!(flags, vec![Some(true), None, None]);
+    let json = to_jq_json(&a);
+    assert_eq!(json.matches("\"sign_off\":true").count(), 1, "{json}");
+    // A finding without the flag serializes as before.
+    assert!(!to_jq_json(&a.blocking_findings[2]).contains("sign_off"));
+}
+
+#[test]
+fn a_merged_group_keeps_the_sign_off_flag() {
+    let a = agg(vec![
+        rev(
+            "review-architecture",
+            false,
+            json!([{"file": "src/t.rs", "line": 4, "severity": "warning", "message": "a"}]),
+        ),
+        rev(
+            "review-test-coverage",
+            false,
+            json!([sign_off_finding("src/t.rs", 4)]),
+        ),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+    assert!(a.blocking_findings[0].severity.is_critical());
+}
+
+#[test]
+fn a_sign_off_finding_is_never_a_plan_decision() {
+    let mut f = sign_off_finding("src/t.rs", 4);
+    f["decision"] = json!(1);
+    let a = agg(vec![
+        rev("review-test-coverage", false, json!([f])),
+        entry("fetch-plan-decisions", json!({"decision_count": 2})),
+    ]);
+    assert!(a.decided_findings.is_empty());
+    assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+}
+
+#[test]
+fn a_previous_sign_off_finding_is_carried_with_its_flag_when_test_coverage_did_not_run() {
+    let a = agg(vec![rev("review-architecture", true, json!([])), prev_sign_off()]);
+    assert!(!a.overall_approved);
+    let f = &a.blocking_findings[0];
+    assert_eq!(f.sign_off, Some(true));
+    assert_eq!(f.carried_from.as_deref(), Some("abcdef01"));
+}
+
+#[test]
+fn a_previous_sign_off_finding_is_carried_when_test_coverage_output_is_unreadable() {
+    let a = agg(vec![
+        json!({"step": "review-test-coverage", "iteration": 0, "context": "not json",
+               "markers": [], "structured_output": "not json"}),
+        prev_sign_off(),
+    ]);
+    assert!(a
+        .blocking_findings
+        .iter()
+        .any(|f| f.sign_off == Some(true) && f.carried_from.is_some()));
+}
+
+#[test]
+fn a_previous_sign_off_finding_is_set_aside_when_test_coverage_ran_and_did_not_raise_it() {
+    let a = agg(vec![rev("review-test-coverage", true, json!([])), prev_sign_off()]);
+    assert!(a.overall_approved, "{a:?}");
+    assert!(a.blocking_findings.is_empty());
+    assert!(a
+        .summary
+        .contains("1 finding(s) from the previous review were fixed or answered."));
+}
+
+#[test]
+fn a_previous_sign_off_finding_raised_again_off_the_diff_is_carried() {
+    let a = agg(vec![
+        rev_off(
+            "review-test-coverage",
+            true,
+            json!([]),
+            json!([{"file": "src/t.rs", "line": 4, "severity": "critical", "title": "t", "body": "b"}]),
+        ),
+        prev_sign_off(),
+    ]);
+    assert!(!a.overall_approved);
+    assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+}
+
+#[test]
+fn a_previous_sign_off_finding_raised_again_is_covered_by_the_fresh_one() {
+    let a = agg(vec![
+        rev(
+            "review-test-coverage",
+            false,
+            json!([sign_off_finding("src/t.rs", 4)]),
+        ),
+        prev_sign_off(),
+    ]);
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert!(a.blocking_findings[0].carried_from.is_none());
+    assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+}

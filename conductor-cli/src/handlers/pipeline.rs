@@ -6,8 +6,8 @@ use conductor_core::workflow::review_acceptance::{self, AcceptanceLookup};
 use rusqlite::Connection;
 
 use crate::commands::{
-    CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg, ReviewStateFormat,
-    VerifyConfigFormat, VerifyPlanFormat,
+    CommitMessageFormat, HookContextFormat, PipelineCommands, PrBodySectionArg,
+    RemovedTestsFormat, ReviewStateFormat, VerifyConfigFormat, VerifyPlanFormat,
 };
 
 /// Run a `pipeline` subcommand and return the process exit code.
@@ -95,6 +95,19 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             section,
             replace_in.as_deref(),
             section_file.as_deref(),
+        ),
+        PipelineCommands::RemovedTests {
+            base,
+            head,
+            patterns_from,
+            repo,
+            format,
+        } => handle_removed_tests(
+            repo.as_deref(),
+            &base,
+            &head,
+            patterns_from.as_deref(),
+            format,
         ),
         PipelineCommands::ReviewAcceptance {
             gate_run,
@@ -932,14 +945,30 @@ pub fn handle_pr_body(
         Some(PrBodySectionArg::Full) => pipeline::PrBodySection::Full,
         Some(PrBodySectionArg::Smokes) => pipeline::PrBodySection::Smokes,
         Some(PrBodySectionArg::Decisions) => pipeline::PrBodySection::Decisions,
+        Some(PrBodySectionArg::RemovedTests) => pipeline::PrBodySection::RemovedTests,
         None => pipeline::PrBodySection::from_env_value(
             &std::env::var("PR_BODY_SECTION").unwrap_or_default(),
         ),
     };
 
+    if section == pipeline::PrBodySection::RemovedTests {
+        // Nothing is built from the prior contexts: the section comes from detect-removed-tests.
+        let (Some(body_file), Some(section_file)) = (replace_in, section_file) else {
+            eprintln!("pr-body: --section removed-tests needs --replace-in and --section-file");
+            return Ok(1);
+        };
+        let body = read_input(body_file, "the PR body")?;
+        let rendered = read_input(section_file, "the Removed or changed tests section")?;
+        print!(
+            "{}",
+            pipeline::replace_section(&body, pipeline::REMOVED_TESTS_HEADING, &rendered)
+        );
+        return Ok(0);
+    }
+
     if let Some(body_file) = replace_in {
         if section != pipeline::PrBodySection::Smokes {
-            eprintln!("pr-body: --replace-in needs --section smokes");
+            eprintln!("pr-body: --replace-in needs --section smokes or removed-tests");
             return Ok(1);
         }
         let body = read_input(body_file, "the PR body")?;
@@ -988,6 +1017,39 @@ fn build_pr_body(
         }
     };
     Ok(built)
+}
+
+/// List the tests a PR removes, renames, moves or flips (#3986). Needs no database and no
+/// config. Exit 0, or 1 with the git error on stderr.
+pub fn handle_removed_tests(
+    repo: Option<&Path>,
+    base: &str,
+    head: &str,
+    patterns_from: Option<&str>,
+    format: RemovedTestsFormat,
+) -> Result<i32> {
+    let root = repo.unwrap_or(Path::new("."));
+    let report = match pipeline::removed_tests(root, base, head, patterns_from) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("removed-tests: {e}");
+            return Ok(1);
+        }
+    };
+    let section = report.section();
+    match format {
+        RemovedTestsFormat::Section => {
+            if !section.is_empty() {
+                println!("{section}");
+            }
+        }
+        RemovedTestsFormat::Json => {
+            let mut v = serde_json::to_value(&report)?;
+            v["section"] = serde_json::Value::String(section);
+            println!("{}", serde_json::to_string(&v)?);
+        }
+    }
+    Ok(0)
 }
 
 /// Fetch a pipeline base into the cache. The version is the argument, else the pin of

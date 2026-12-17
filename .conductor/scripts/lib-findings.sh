@@ -23,6 +23,8 @@
 #               review stop records as shown, and what check-pr-ready.sh compares (#3853)
 #   reblocks    an answered finding that still blocks: a Security finding no person answered
 #               (#3624)
+#   is_sign_off a finding only a person can clear (#3986: an uncited removed or flipped test,
+#               `sign_off: true`); submit-review.sh posts a COMMENT and review-stop.sh stops
 #   posted_blocking  each blocking finding of an aggregate as the posted review carries it: its
 #               blocking_findings plus the answered ones that reblock
 #   open_blocking    an aggregate's posted_blocking as an array, with .file trimmed and .line a number
@@ -63,6 +65,7 @@ FINDINGS_JQ_DEFS='
                     line: (lineno | floor), severity: ((.severity // "warning") | trim),
                     message: ((.message // .title // "") | trim)};
   def reblocks: .reviewer == "Security" and (.answered_by_person != true);
+  def is_sign_off: (.sign_off // false) == true;
   def posted_blocking:
     ((.blocking_findings // [])[]?),
     ((.answered_findings // [])[]? | objects | select(reblocks) | del(.answered_by, .reply, .answered_by_person));

@@ -316,4 +316,30 @@ assert_no_markers
 assert_jq '[.review_stop_pr, .review_stop_head, .review_stop_review_id, .review_stop_incomplete] | all(. == "")'
 assert_jq '.review_stop_findings == []'
 
+case_begin "only sign-off findings open: stop with reason sign_off on the first round (#3986)"
+SO='{"severity": "critical", "sign_off": true}'
+run_script review-stop.sh "PRIOR_CONTEXTS=$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 9 'Removed test gone has no cited decision' "$SO")]"
+  submitted "$HEAD_SHA" false; } | arr)" PR_NUMBER=7
+assert_exit 0
+assert_marker stop_for_review
+assert_all_fields
+assert_jq '.review_stop_reason == "sign_off"'
+assert_counts 1 0 3
+assert_jq '.review_stop_prompt | contains("only findings that need a person'"'"'s sign-off are open")'
+assert_jq '.review_stop_prompt | contains("**Test Coverage** `src/t.rs:9`")'
+assert_jq '.review_stop_prompt | contains("**Approve** to accept the removal")'
+assert_jq '.review_stop_prompt | contains("restore `<test>`")'
+assert_jq '.review_stop_findings | length == 1'
+
+case_begin "sign-off findings at the round cap: reason sign_off+cap"
+run_stop "$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 9 'gone' "$SO")]"; } | arr)" 1
+assert_marker stop_for_review
+assert_jq '.review_stop_reason == "sign_off+cap"'
+
+case_begin "a sign-off finding next to another blocking finding: no sign_off stop"
+run_stop "$( { agg_entry "[$(bf 'Test Coverage' src/t.rs 9 'gone' "$SO"),$(bf Performance src/a.rs 10 'allocates')]"; } | arr)"
+assert_exit 0
+assert_no_markers
+assert_jq '.review_stop_reason == ""'
+
 finish

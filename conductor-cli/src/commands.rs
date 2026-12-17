@@ -1678,11 +1678,13 @@ pub enum PipelineCommands {
     /// PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database
     /// and no conductor config.
     ///
-    /// With `--replace-in FILE` (only with `--section smokes`), prints that PR body with its
-    /// `## Smokes` section replaced (or inserted before `## Risks and open questions`, else
-    /// before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a
-    /// push. The section is `--section-file`'s text when given, else built from the prior
-    /// contexts; without one the body is printed unchanged.
+    /// With `--replace-in FILE` (only with `--section smokes` or `--section removed-tests`),
+    /// prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks
+    /// and open questions`, else before a trailing Closes line, else at the end), as
+    /// update-pr-smokes.sh does after a push. The section is `--section-file`'s text when
+    /// given, else built from the prior contexts; without one the body is printed unchanged.
+    /// `--section removed-tests` (#3986) splices the `## Removed or changed tests` section the
+    /// same way, from `--section-file` only, and an empty file removes the section.
     ///
     /// Exit status: 0 (with no output when there is nothing to write), or 1: with nothing on
     /// stderr when the prior contexts are empty or a bare `{{...}}` template, with the reason
@@ -1694,12 +1696,50 @@ pub enum PipelineCommands {
         /// The text to print (default: $PR_BODY_SECTION, else the whole body)
         #[arg(long, value_enum)]
         section: Option<PrBodySectionArg>,
-        /// The PR body file to put the `## Smokes` section in
+        /// The PR body file to put the section in
         #[arg(long, value_name = "FILE", requires = "section")]
         replace_in: Option<std::path::PathBuf>,
-        /// The rendered `## Smokes` section to put in `--replace-in`'s body
+        /// The rendered section to put in `--replace-in`'s body
         #[arg(long, value_name = "FILE", requires = "replace_in")]
         section_file: Option<std::path::PathBuf>,
+    },
+    /// List the tests a PR removes, renames, moves or flips (#3986), for review-pr's
+    /// detect-removed-tests step.
+    ///
+    /// Compares the test names in each changed file between the merge base of `--base` and
+    /// `--head` and `--head` itself (the whole PR diff, renamed files by their old path). Test
+    /// declarations are recognised for Rust (`#[test]`, `#[tokio::test]`, `#[rstest]`, … and
+    /// `fn test_*` under `tests/`), Swift (`func test…`, `@Test`) and JS/TS (`it(`, `test(`),
+    /// plus the `[[test_pattern]]` entries of `--patterns-from`'s .conductor/verify.toml (the
+    /// base branch, never the PR's own). Within a file, a gone test and a new one with similar
+    /// names pair as a rename, which is flipped when the names suggest the opposite expectation
+    /// (`accepts`/`rejects`, `re_runs`/`refuses`, a negation on one side, …). A test that left
+    /// one file for another is moved. The rules are conductor-core's
+    /// `pipeline::removed_tests`. Reads no database and no conductor config.
+    ///
+    /// `--format json` prints `{removed, flipped, renamed, moved, config_error, section}`;
+    /// `--format section` prints only the PR body's `## Removed or changed tests` section
+    /// (nothing when no test is listed). An invalid verify.toml at `--patterns-from` is
+    /// reported in `config_error`, and the built-in patterns still run.
+    ///
+    /// Exit status: 0, or 1 when git can't find the merge base or list the changes, printed
+    /// on stderr.
+    RemovedTests {
+        /// The base: the PR's base branch, such as origin/main
+        #[arg(long, value_name = "REF")]
+        base: String,
+        /// The PR's head
+        #[arg(long, value_name = "REF", default_value = "HEAD")]
+        head: String,
+        /// Read `[[test_pattern]]` from this ref's .conductor/verify.toml (default: none)
+        #[arg(long, value_name = "REF")]
+        patterns_from: Option<String>,
+        /// The repo or worktree root (default: the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<std::path::PathBuf>,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = RemovedTestsFormat::Json)]
+        format: RemovedTestsFormat,
     },
     /// Say whether a person accepted a review's blocking findings at iterate-pr's review stop
     /// (#3853) or pushback gate (#3865), as one line of JSON.
@@ -1756,6 +1796,17 @@ pub enum PrBodySectionArg {
     Smokes,
     /// Only the Decisions text, without its heading
     Decisions,
+    /// The `## Removed or changed tests` section; only with `--replace-in` and `--section-file`
+    RemovedTests,
+}
+
+/// The output of `pipeline removed-tests`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RemovedTestsFormat {
+    /// The lists, the config error and the PR body section, as JSON
+    Json,
+    /// Only the PR body's `## Removed or changed tests` section
+    Section,
 }
 
 /// The output of `pipeline review-state`.

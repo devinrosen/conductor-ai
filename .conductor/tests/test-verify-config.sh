@@ -656,4 +656,17 @@ run_checks = "no"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
 assert_eq "rc=1
 .conductor/verify.toml:2: \`run_checks\` must be true or false (unquoted)" "$STDOUT" "bad value"
 
+case_begin "vc_load: [[test_pattern]] sets VC_TEST_PATTERNS; a pattern without a group is an error (#3986)"
+lc "[[test_pattern]]
+paths = [\"**/*.kt\", \"android/\"]
+pattern = '@Test\s+fun\s+(\w+)'" 'vc_load; echo "rc=$?"; printf "%s\n" "$VC_TEST_PATTERNS" | tr "\t" ">"'
+assert_eq 'rc=0
+**/*.kt>@Test\s+fun\s+(\w+)
+android/>@Test\s+fun\s+(\w+)' "$STDOUT" "patterns"
+lc "[[test_pattern]]
+paths = [\"**/*.kt\"]
+pattern = 'fun \w+'" 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq 'rc=1
+.conductor/verify.toml:3: [[test_pattern]] `pattern` needs a capture group, the test name: (...)' "$STDOUT" "no group"
+
 finish

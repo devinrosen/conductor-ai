@@ -508,3 +508,82 @@ fn an_update_after_a_push_swaps_the_old_smokes_for_the_new() {
     // Running it again changes nothing.
     assert_eq!(replace_smokes_section(&updated, &second), updated);
 }
+
+// --- replace_section: the `## Removed or changed tests` section (#3986) ------------------
+
+const REMOVED: &str = "## Removed or changed tests\n\nlead\n\n- Removed: `a.rs`: `old_test`";
+
+#[test]
+fn a_removed_tests_section_is_inserted_before_risks_else_before_closes_else_at_the_end() {
+    assert_eq!(
+        replace_section(
+            "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n\nCloses #2\n",
+            REMOVED_TESTS_HEADING,
+            REMOVED
+        ),
+        format!("## Summary\n\ns\n\n{REMOVED}\n\n## Risks and open questions\n\n- r\n\nCloses #2\n")
+    );
+    assert_eq!(
+        replace_section("## Summary\n\ns\n\nCloses #7", REMOVED_TESTS_HEADING, REMOVED),
+        format!("## Summary\n\ns\n\n{REMOVED}\n\nCloses #7\n")
+    );
+    assert_eq!(
+        replace_section("## Summary\n\ns", REMOVED_TESTS_HEADING, REMOVED),
+        format!("## Summary\n\ns\n\n{REMOVED}\n")
+    );
+}
+
+#[test]
+fn a_removed_tests_section_is_replaced_in_place_and_leaves_smokes_alone() {
+    let before = format!(
+        "## Summary\n\ns\n\n## Removed or changed tests\n\nold lead\n\n- Removed: `x.rs`: `gone`\n\n\
+         {SECTION}\n\n## Risks and open questions\n\n- r"
+    );
+    let after = replace_section(&before, REMOVED_TESTS_HEADING, REMOVED);
+    assert!(!after.contains("`gone`"), "{after}");
+    assert_eq!(after.matches(REMOVED_TESTS_HEADING).count(), 1);
+    assert!(after.contains(SECTION), "{after}");
+    // Running it again changes nothing.
+    assert_eq!(
+        replace_section(&after, REMOVED_TESTS_HEADING, REMOVED),
+        after
+    );
+}
+
+#[test]
+fn an_empty_removed_tests_section_removes_the_old_one() {
+    assert_eq!(
+        replace_section(
+            &format!("## Summary\n\ns\n\n{REMOVED}\n\n## Risks and open questions\n\n- r\n"),
+            REMOVED_TESTS_HEADING,
+            ""
+        ),
+        "## Summary\n\ns\n\n## Risks and open questions\n\n- r\n"
+    );
+    assert_eq!(
+        replace_section(
+            &format!("## Summary\n\ns\n\n{REMOVED}\n"),
+            REMOVED_TESTS_HEADING,
+            "\n"
+        ),
+        "## Summary\n\ns\n"
+    );
+    // Without a section, an empty one leaves the body as it was.
+    assert_eq!(
+        replace_section("## Summary\n\ns\n\nCloses #1", REMOVED_TESTS_HEADING, ""),
+        "## Summary\n\ns\n\nCloses #1\n"
+    );
+}
+
+#[test]
+fn the_removed_tests_section_is_never_built_from_prior_contexts() {
+    assert_eq!(
+        pr_body(
+            &contexts(&[smokes_verify("01X")]),
+            None,
+            Section::RemovedTests
+        )
+        .unwrap(),
+        None
+    );
+}

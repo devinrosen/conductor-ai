@@ -33,8 +33,13 @@
 # Cap: the number of rounds is at least MAX_REVIEW_ROUNDS and the latest review still has
 # blocking findings.
 #
-# Emits the stop_for_review marker on either stop, plus review_stop_reason (repeat, cap,
-# repeat+cap or ""), review_rounds (the round count, a string), review_stop_prompt (the
+# Sign-off (#3986): every blocking finding of the latest review (at least one) has
+# `sign_off: true`: an uncited removed or flipped test, which only a person can clear. The agents
+# have nothing left to do, so another round would be wasted. The prompt says approving accepts
+# the removal and rejecting with feedback (for example "restore `X`") runs another round.
+#
+# Emits the stop_for_review marker on any stop, plus review_stop_reason (sign_off, repeat, cap,
+# joined with "+" when several hold, such as repeat+cap or sign_off+cap, or ""), review_rounds (the round count, a string), review_stop_prompt (the
 # gate prompt, markdown; "" without a stop) and the latest review's numbers (#3833), also
 # strings: review_blocking (its blocking findings), review_repeated (how many of them repeat)
 # and review_max_rounds (the cap in effect). Those three are set whenever a review was read,
@@ -140,16 +145,28 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
   | ($shown | why_not_accepted) as $why_not
   | ($r.repeats | length > 0) as $repeat
   | ($r.rounds >= $max and ($r.blocking | length) > 0) as $cap
-  | (if $repeat and $cap then "repeat+cap" elif $repeat then "repeat" elif $cap then "cap" else "" end) as $reason
+  | (($r.blocking | length) > 0 and all($r.blocking[]; is_sign_off)) as $sign_off
+  | ([ (if $sign_off then "sign_off" else empty end), (if $repeat then "repeat" else empty end),
+       (if $cap then "cap" else empty end) ] | join("+")) as $reason
   | {rounds: $r.rounds, reason: $reason,
      repeated: ($r.repeats | length), blocking: ($r.blocking | length),
      shown: $shown,
      prompt: (if $reason == "" then "" else
        ([ "### Review stopped at round \($r.rounds): "
-          + ([ (if $repeat then "a blocking finding came back after triage" else empty end),
+          + ([ (if $sign_off then "only findings that need a person'"'"'s sign-off are open" else empty end),
+               (if $repeat then "a blocking finding came back after triage" else empty end),
                (if $cap then "the round cap (\($max) review rounds) is reached with blocking findings open" else empty end) ]
              | join("; ")),
           "" ]
+        + (if $sign_off then
+             [ "**Needs a person'"'"'s sign-off:** this PR removes or flips these tests, and nothing cites the decision "
+               + "that the behaviour they pinned goes. Agents may not add a citation, so only you can settle it:", "" ]
+             + [ $r.blocking[] | finding_bullet ]
+             + [ "",
+                 "**Approve** to accept the removal (the decision is yours), or cite the deciding issue or commit in "
+                 + "the PR description and re-run review-pr. **Reject** with feedback such as \"restore `<test>`\" "
+                 + "to have the developer restore a test that was deleted or flipped by mistake.", "" ]
+           else [] end)
         + (if $repeat then
              [ "**Repeated findings** (raised again after an earlier round triaged them):", "" ]
              + [ $r.repeats[]
@@ -159,7 +176,8 @@ if ! RESULT=$(jq -c --argjson max "${MAX}" --arg pr "${PR}" "${FINDINGS_JQ_DEFS}
                    + "; raised in rounds \(.seen | join_rounds)" ]
              + [ "" ]
            else [] end)
-        + (if $cap then
+        + (if $sign_off then []
+           elif $cap then
              [ "**Open blocking findings** (round \($r.rounds) of \($max)):", "" ]
              + [ $r.blocking[] | finding_bullet ]
              + [ "" ]
