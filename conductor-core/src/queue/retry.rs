@@ -645,7 +645,7 @@ fn check_failed(conn: &Connection, item: &QueueItem) -> Result<()> {
             Err(refusal(RetryRefusalReason::Waiting, message))
         }
         None => {
-            let message = match super::after::waiting_after(conn, item) {
+            let message = match super::after::waiting_after(conn, item).filter(|a| !a.hold) {
                 Some(after) => format!(
                     "{label} already waits for {} to merge, then retries; remove it from the \
                      queue to drop the retry",

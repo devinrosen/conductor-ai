@@ -1788,11 +1788,11 @@
         "type": "object"
       },
       "QueueStatusAfter": {
-        "description": "The item a `retry --after` waits for.",
+        "description": "The item a `retry --after` waits for, or that an item's merge is held after (`queue hold\n--after`).",
         "properties": {
           "action": {
             "$ref": "#/components/schemas/RetryAction",
-            "description": "The retry applied once it merges: `start_over`, `resume` or `merge_again`."
+            "description": "The retry applied once it merges: `start_over`, `resume` or `merge_again`. For a hold\n(`hold` is true) it is always `merge_again`: the item's merge starts once it is approved."
           },
           "from_step": {
             "description": "The step `resume` resumes from.",
@@ -1800,6 +1800,10 @@
               "string",
               "null"
             ]
+          },
+          "hold": {
+            "description": "True for a merge hold (`conductor queue hold --after`, #3933), false for a retry that\nwaits. A hold only keeps the item's merge from starting; if the other item fails, needs a\nperson or leaves the queue, the held item parks as a failed merge once it is approved.",
+            "type": "boolean"
           },
           "item_id": {
             "description": "The queue item waited for.",
@@ -1827,7 +1831,8 @@
           "item_id",
           "repo",
           "ticket",
-          "action"
+          "action",
+          "hold"
         ],
         "type": "object"
       },
@@ -2090,7 +2095,7 @@
               },
               {
                 "$ref": "#/components/schemas/QueueStatusAfter",
-                "description": "The item a `pending` item waits for after `conductor queue retry --after`, and the retry\nthe runner applies once it merges."
+                "description": "The item a `pending` item waits for after `conductor queue retry --after`, and the retry\nthe runner applies once it merges. Also set for an item whose merge is held after\nanother (`conductor queue hold --after`, #3933): `hold` is then true and `action` is\n`merge_again`, the merge that starts once the other item merges. A held item keeps its\nstate and its ticket run goes on; it needs no person while it holds."
               }
             ]
           },

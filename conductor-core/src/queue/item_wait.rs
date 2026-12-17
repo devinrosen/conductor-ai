@@ -41,7 +41,8 @@ fn runner_stopped(runner: &RunnerStatus) -> bool {
 /// guessed. `run_limit` is the usage limit of the run a `running` or `merging` item is on.
 ///
 /// A held item (#3920) waits on its own PR's merge, and so does a `pending` item whose first
-/// blocker is held.
+/// blocker is held. An `approved` item whose merge is held after another (#3933) waits on that
+/// one's merge.
 ///
 /// In order: a blocker, a merge, a slot, the runner stopped, the runner's usage hold (a `ready`
 /// item), a usage limit on the item's own run, then its place in line. `None` when it waits on
@@ -98,7 +99,13 @@ pub(crate) fn resource_wait(
                 .collect(),
         });
     }
-    if let Some(after) = &entry.waiting_after {
+    // A merge hold (#3933) only holds an `approved` item: before that the item runs, or waits
+    // to, as any other does.
+    let after = entry
+        .waiting_after
+        .as_ref()
+        .filter(|a| !a.hold || item.state == QueueState::Approved);
+    if let Some(after) = after {
         let pr = entries
             .iter()
             .find(|e| e.item.id == after.item_id)
@@ -235,6 +242,8 @@ mod tests {
             after: None,
             being_fixed: None,
             check: None,
+            hold: None,
+            hold_ended: None,
         }
     }
 
@@ -627,6 +636,7 @@ mod tests {
             state: Some(QueueState::Running),
             action: RetryAction::StartOver,
             from_step: None,
+            hold: false,
         });
         let merge = |id: &str, n: &str, state| {
             let mut e = entry(item(id, n, state));
@@ -664,6 +674,41 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    #[test]
+    fn a_merge_hold_waits_on_the_other_merge_only_once_approved() {
+        let other = entry(QueueItem {
+            pr_number: Some(42),
+            ..item("other", "3", QueueState::Running)
+        });
+        let held = |id: &str, n: &str, state| {
+            let mut e = entry(item(id, n, state));
+            e.waiting_after = Some(QueueStatusAfter {
+                item_id: "other".into(),
+                repo: "alpha".into(),
+                ticket: "3".into(),
+                state: Some(QueueState::Running),
+                action: RetryAction::MergeAgain,
+                from_step: None,
+                hold: true,
+            });
+            e
+        };
+        let entries = [
+            other,
+            held("approved", "1", QueueState::Approved),
+            held("running", "2", QueueState::Running),
+        ];
+        assert_eq!(
+            resource(&entries, &running(), "approved"),
+            Some(ResourceWait::Merge {
+                ticket: "alpha#3".into(),
+                pr: Some(42)
+            })
+        );
+        // Its run goes on: it waits on what any running item does.
+        assert_eq!(resource(&entries, &running(), "running"), None);
     }
 
     #[test]

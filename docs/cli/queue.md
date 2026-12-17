@@ -17,6 +17,7 @@ Commands:
   approve  Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before 0.31.0). The queue runner then reruns verify-and-merge with the sign-off and merges the PR. A newer one asks at the `human_review` gate: answer that with `conductor workflow gate-approve`. On an item shown as `not-ready` (its check found the ticket not ready), it starts the item anyway, without checking it again
   retry    Retry a failed item: a failed ticket run starts over with a new run, or with --from-step resumes from that step; an item that failed in verify-and-merge runs it again. An item whose run found it already fixed is closed with --close-as-fixed, or started over. The items waiting behind it return to pending and become ready once it merges (at once when it is closed as fixed). `queue status` shows the recommended command for each item. With --after, the item waits for another queued ticket to merge first, and the runner then does the retry; a ticket run gets the new base in its worktree before it runs. On an item shown as `not-ready`, it checks the ticket again (`queue approve` starts it anyway)
   fixing   Mark a failed item as being fixed, with a note, so it stops needing a person: it shows as waiting, the runner doesn't start it and the items behind it keep waiting. A retry, --clear or the time limit ends the mark; after the time limit the item needs a person again. Running it again replaces the note and restarts the clock
+  hold     Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state and its ticket run goes on; only its verify-and-merge waits, and the approved items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved (`queue retry` then runs the merge again). For a pending, ready, running, gated or approved item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
   run      Start the queue runner: one detached process per machine that starts ready items (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs one at a time with verify-and-merge and moves each item along. Reports the runner already running, cancels its pending stop and clears a usage hold, so the next launch is checked again
   stop     Ask the queue runner to stop starting items and exit. Runs already started keep going
   help     Print this message or the help of the given subcommand(s)
@@ -244,6 +245,28 @@ Options:
 
       --clear
           Remove the mark: the item is failed again and needs a person
+
+  -h, --help
+          Print help
+```
+
+## conductor queue hold
+
+```text
+Hold an item's merge until another queued ticket merges (or is closed as fixed). The item keeps its state and its ticket run goes on; only its verify-and-merge waits, and the approved items behind it may merge first. If the other ticket fails, needs a person or leaves the queue, the hold ends and the item is parked as a failed merge with the reason once it is approved (`queue retry` then runs the merge again). For a pending, ready, running, gated or approved item; to have a failed item wait, use `queue retry --after`. Running it again replaces the hold
+
+Usage: conductor queue hold [OPTIONS] <TICKET>
+
+Arguments:
+  <TICKET>
+          The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+
+Options:
+      --after <TICKET>
+          The queued ticket whose merge the item's merge waits for
+
+      --clear
+          End the hold: the item merges at its turn
 
   -h, --help
           Print help

@@ -5,7 +5,7 @@ use crate::error::{ConductorError, Result};
 
 /// The highest migration version this binary knows about.
 /// **When adding a new migration, update this constant to match the new version.**
-pub const LATEST_SCHEMA_VERSION: u32 = 102;
+pub const LATEST_SCHEMA_VERSION: u32 = 103;
 
 /// Legacy plan step shape used only for migrating JSON data from agent_runs.plan.
 #[derive(Deserialize)]
@@ -1628,6 +1628,20 @@ pub fn run(conn: &Connection) -> Result<()> {
             add_missing_columns(conn, "queue_items", sql)?;
         }
         bump_version(conn, 102)?;
+    }
+
+    // 103: queue_items.hold_* record a hold on an item's merge until another item is done, and
+    // why a hold ended (#3933). Each column is added only when it is missing, so a half-applied
+    // run finishes.
+    if version < 103 {
+        if table_exists(conn, "queue_items")? {
+            add_missing_columns(
+                conn,
+                "queue_items",
+                include_str!("migrations/103_queue_hold.sql"),
+            )?;
+        }
+        bump_version(conn, 103)?;
     }
 
     Ok(())
@@ -4453,6 +4467,48 @@ mod tests {
         )
         .unwrap();
         run(&conn).expect("102 must tolerate the existing table and columns");
+        assert_eq!(table_sql(&conn, "queue_items"), sql_before);
+        assert_eq!(
+            read_schema_version(&conn).unwrap(),
+            LATEST_SCHEMA_VERSION as i64
+        );
+    }
+
+    #[test]
+    fn test_migration_103_adds_the_hold_columns_idempotently() {
+        const COLUMNS: [&str; 3] = ["hold_item_id", "hold_ticket_id", "hold_ended"];
+        let conn = Connection::open_in_memory().unwrap();
+        run(&conn).unwrap();
+        const { assert!(LATEST_SCHEMA_VERSION >= 103) };
+        for column in COLUMNS {
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        // A run that stopped half way adds only what is missing.
+        conn.execute_batch(
+            "ALTER TABLE queue_items DROP COLUMN hold_ended;
+             UPDATE _conductor_meta SET value = '102' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        run(&conn).expect("103 must add the missing columns");
+        for column in COLUMNS {
+            assert!(
+                column_exists(&conn, "queue_items", column).unwrap(),
+                "{column}"
+            );
+        }
+
+        // A second run is a no-op.
+        let sql_before = table_sql(&conn, "queue_items");
+        conn.execute(
+            "UPDATE _conductor_meta SET value = '102' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        run(&conn).expect("103 must tolerate the existing columns");
         assert_eq!(table_sql(&conn, "queue_items"), sql_before);
         assert_eq!(
             read_schema_version(&conn).unwrap(),
