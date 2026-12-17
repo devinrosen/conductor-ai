@@ -7,16 +7,24 @@
 //! tests below verify the runkon-flow implementation against conductor's actual
 //! schema (migrations + helper tables) rather than re-testing trait semantics.
 
+//!
+//! conductor owns the workflow tables and their migrations (runkon#131), so non-test code
+//! wraps its connection with the unchecked `from_shared_connection` and never calls
+//! `SchemaStore::migrate` or `open_checked`. `open` is used only by tests.
+
 pub use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use chrono::Utc;
+    use runkon_flow::traits::persistence::prelude::*;
     use runkon_flow::traits::persistence::{
-        GateApprovalState, NewRun, NewStep, WorkflowPersistence,
+        GateAnswer, GateApprovalState, NewRun, NewStep, RunStatusWrite, StepUpdate,
     };
-    use runkon_flow::traits::GateApprovalStore;
+
+    use crate::workflow::WorkflowStepStatus;
 
     use crate::agent::AgentManager;
     use crate::workflow::WorkflowRunStatus;
@@ -45,6 +53,45 @@ mod tests {
         }
     }
 
+    /// A gate step of `run_id` that waits for an answer: runkon 0.16+ answers only a
+    /// `waiting` step.
+    fn waiting_gate_step(p: &SqliteWorkflowPersistence, run_id: &str, name: &str) -> String {
+        let step_id = p
+            .insert_step(
+                NewStep {
+                    gate: None,
+                    workflow_run_id: run_id.to_string(),
+                    step_name: name.to_string(),
+                    role: "gate".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: None,
+                    generation: 0,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+        p.update_step(
+            &step_id,
+            StepUpdate {
+                generation: 0,
+                status: WorkflowStepStatus::Waiting,
+                child_run_id: None,
+                result_text: None,
+                context_out: None,
+                markers_out: None,
+                retry_count: None,
+                structured_output: None,
+                step_error: None,
+                output_file: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+        step_id
+    }
+
     #[test]
     fn get_gate_approval_returns_pending_for_unknown_step() {
         let (p, _) = make_persistence();
@@ -55,7 +102,7 @@ mod tests {
     #[test]
     fn create_run_and_get_run_roundtrip() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
         assert_eq!(run.workflow_name, "test-wf");
         let fetched = p.get_run(&run.id).unwrap();
         assert_eq!(fetched.map(|r| r.id), Some(run.id));
@@ -64,22 +111,13 @@ mod tests {
     #[test]
     fn approve_gate_then_get_approval_returns_approved() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        let step_id = p
-            .insert_step(NewStep {
-                gate: None,
-                workflow_run_id: run.id,
-                step_name: "approval-gate".to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                generation: 0,
-            })
-            .unwrap();
-        p.approve_gate(&step_id, "human", Some("looks good"), None)
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        let step_id = waiting_gate_step(&p, &run.id, "approval-gate");
+        assert_eq!(
+            p.approve_gate(&step_id, "human", Some("looks good"), None, Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
         let state = p.get_gate_approval(&step_id).unwrap();
         assert!(matches!(state, GateApprovalState::Approved { .. }));
     }
@@ -87,22 +125,13 @@ mod tests {
     #[test]
     fn reject_gate_then_get_approval_returns_rejected() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        let step_id = p
-            .insert_step(NewStep {
-                gate: None,
-                workflow_run_id: run.id,
-                step_name: "review-gate".to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                generation: 0,
-            })
-            .unwrap();
-        p.reject_gate(&step_id, "human", Some("needs work"))
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        let step_id = waiting_gate_step(&p, &run.id, "review-gate");
+        assert_eq!(
+            p.reject_gate(&step_id, "human", Some("needs work"), Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
         let state = p.get_gate_approval(&step_id).unwrap();
         assert!(matches!(state, GateApprovalState::Rejected { .. }));
     }
@@ -110,9 +139,12 @@ mod tests {
     #[test]
     fn update_run_status_roundtrip() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        assert_eq!(
+            p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None, Utc::now())
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
         let active = p.list_active_runs(&[WorkflowRunStatus::Running]).unwrap();
         assert!(active.iter().any(|r| r.id == run.id));
     }
@@ -126,7 +158,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(conn));
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&shared));
 
-        let run = p.create_run(make_new_run(parent.id)).unwrap();
+        let run = p.create_run(make_new_run(parent.id), Utc::now()).unwrap();
         assert_eq!(run.workflow_name, "test-wf");
 
         let fetched = p.get_run(&run.id).unwrap();
@@ -145,7 +177,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(conn));
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&shared));
 
-        let run = p.create_run(make_new_run(parent.id)).unwrap();
+        let run = p.create_run(make_new_run(parent.id), Utc::now()).unwrap();
 
         // Verify state is visible through the shared connection handle too.
         let guard = shared.lock().unwrap();
@@ -159,27 +191,48 @@ mod tests {
     #[test]
     fn is_run_cancelled_returns_true_for_cancelled_status() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        p.update_run_status(&run.id, WorkflowRunStatus::Cancelled, None, None)
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        assert_eq!(
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Cancelled,
+                None,
+                None,
+                Utc::now()
+            )
+            .unwrap(),
+            RunStatusWrite::Applied
+        );
         assert!(p.is_run_cancelled(&run.id).unwrap());
     }
 
     #[test]
     fn is_run_cancelled_returns_true_for_cancelling_status() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        p.update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None)
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        assert_eq!(
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                Utc::now()
+            )
+            .unwrap(),
+            RunStatusWrite::Applied
+        );
         assert!(p.is_run_cancelled(&run.id).unwrap());
     }
 
     #[test]
     fn is_run_cancelled_returns_false_for_running_status() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        assert_eq!(
+            p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None, Utc::now())
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
         assert!(!p.is_run_cancelled(&run.id).unwrap());
     }
 
@@ -199,20 +252,8 @@ mod tests {
         let shared = Arc::new(Mutex::new(conn));
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&shared));
 
-        let run = p.create_run(make_new_run(parent.id)).unwrap();
-        let step_id = p
-            .insert_step(NewStep {
-                gate: None,
-                workflow_run_id: run.id.clone(),
-                step_name: "review-gate".to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                generation: 0,
-            })
-            .unwrap();
+        let run = p.create_run(make_new_run(parent.id), Utc::now()).unwrap();
+        let step_id = waiting_gate_step(&p, &run.id, "review-gate");
 
         // Configure gate_options so validation passes for the selections.
         // The validation expects an array of objects with a "value" key.
@@ -227,8 +268,11 @@ mod tests {
         }
 
         let selections = vec!["item-a".to_string(), "item-b".to_string()];
-        p.approve_gate(&step_id, "human", None, Some(&selections))
-            .unwrap();
+        assert_eq!(
+            p.approve_gate(&step_id, "human", None, Some(&selections), Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
 
         let steps = p.get_steps(&run.id).unwrap();
         let step = steps.iter().find(|s| s.id == step_id).unwrap();
@@ -251,22 +295,14 @@ mod tests {
     #[test]
     fn approve_gate_with_empty_selections_sets_no_context_out() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        let step_id = p
-            .insert_step(NewStep {
-                gate: None,
-                workflow_run_id: run.id.clone(),
-                step_name: "review-gate".to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                generation: 0,
-            })
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        let step_id = waiting_gate_step(&p, &run.id, "review-gate");
 
-        p.approve_gate(&step_id, "human", None, Some(&[])).unwrap();
+        assert_eq!(
+            p.approve_gate(&step_id, "human", None, Some(&[]), Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
 
         let steps = p.get_steps(&run.id).unwrap();
         let step = steps.iter().find(|s| s.id == step_id).unwrap();
@@ -281,23 +317,14 @@ mod tests {
     #[test]
     fn get_gate_approval_approved_preserves_feedback() {
         let (p, parent_id) = make_persistence();
-        let run = p.create_run(make_new_run(parent_id)).unwrap();
-        let step_id = p
-            .insert_step(NewStep {
-                gate: None,
-                workflow_run_id: run.id,
-                step_name: "approval-gate".to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                generation: 0,
-            })
-            .unwrap();
+        let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
+        let step_id = waiting_gate_step(&p, &run.id, "approval-gate");
 
-        p.approve_gate(&step_id, "human", Some("lgtm"), None)
-            .unwrap();
+        assert_eq!(
+            p.approve_gate(&step_id, "human", Some("lgtm"), None, Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
 
         let state = p.get_gate_approval(&step_id).unwrap();
         match state {

@@ -1344,6 +1344,49 @@ mod tests {
         }
     }
 
+    fn timeout_none_src(gate_type: &str, extra: &str) -> String {
+        format!(
+            r#"workflow gate-test {{
+                meta {{ trigger = "manual" targets = ["worktree"] }}
+                gate {gate_type} {{ prompt = "x" timeout = none {extra} }}
+            }}"#
+        )
+    }
+
+    /// `timeout = none` gives a human gate no time limit (runkon 0.17, #3982).
+    #[test]
+    fn batch_timeout_none_on_a_human_gate_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        for gate_type in ["human_approval", "human_review"] {
+            let wf = parse_wf(&timeout_none_src(gate_type, ""));
+            match &wf.body[0] {
+                WorkflowNode::Gate(g) => assert_eq!(g.timeout_secs, None, "{gate_type}"),
+                other => panic!("expected a gate, got {other:?}"),
+            }
+            let entry = run_batch(dir.path(), wf);
+            assert!(entry.errors.is_empty(), "{gate_type}: {:?}", entry.errors);
+        }
+    }
+
+    /// `timeout = none` is refused with `on_timeout`, and on a gate a machine decides.
+    #[test]
+    fn timeout_none_with_on_timeout_or_on_pr_checks_is_rejected() {
+        let err = parse_workflow_str(
+            &timeout_none_src("human_approval", "on_timeout = fail"),
+            "<test>",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("`timeout = none` cannot be combined with `on_timeout`"),
+            "{err}"
+        );
+        let err = parse_workflow_str(&timeout_none_src("pr_checks", ""), "<test>")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`timeout = none` is valid only on"), "{err}");
+    }
+
     #[test]
     fn batch_call_passes_registry_check() {
         let dir = tempfile::tempdir().unwrap();

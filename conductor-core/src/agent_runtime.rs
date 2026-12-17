@@ -25,7 +25,7 @@ pub const DEFAULT_MAX_TURNS: u32 = 100;
 
 // Re-export conductor-CLI-specific argv builder from the local submodule.
 pub use conductor_headless::{build_headless_agent_args, SpawnHeadlessParams};
-pub use runkon_runtimes::tracker::{EventSink, RunEventSink, RunTracker, RuntimeEvent};
+pub use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent, RuntimeEventSink};
 
 /// Resolve the path to the `conductor` binary.
 ///

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use runkon_flow::dsl::GateKind;
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::persistence::{GateApprovalState, WorkflowPersistence};
@@ -35,10 +36,10 @@ impl HumanApprovalGateResolver {
 }
 
 impl GateResolver for HumanApprovalGateResolver {
-    fn gate_type(&self) -> &str {
+    fn gate_kind(&self) -> GateKind {
         match self.kind {
-            HumanGateKind::HumanApproval => "human_approval",
-            HumanGateKind::HumanReview => "human_review",
+            HumanGateKind::HumanApproval => GateKind::HumanApproval,
+            HumanGateKind::HumanReview => GateKind::HumanReview,
         }
     }
 
@@ -91,7 +92,7 @@ mod tests {
             min_approvals: 1,
             approval_mode: ApprovalMode::default(),
             options: HashMap::new(),
-            timeout_secs: 3600,
+            timeout_secs: Some(3600),
             as_identity: None,
             step_id: step_id.into(),
         }
@@ -226,7 +227,7 @@ mod tests {
 
         let persistence = make_persistence(&db_path);
         let resolver = HumanApprovalGateResolver::new(persistence, HumanGateKind::HumanReview);
-        assert_eq!(resolver.gate_type(), "human_review");
+        assert_eq!(resolver.gate_kind(), GateKind::HumanReview);
     }
 
     #[test]

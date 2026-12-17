@@ -11,25 +11,35 @@
 //! error, never `Pending`: after `Pending` the engine may record a resolver's decision over
 //! the person's answer. On an error the gate loop checks for both and ends the run.
 //!
-//! Only the gate loop and the human gate resolver call `get_gate_approval` in runkon-flow
-//! 0.15. Check that again when runkon is upgraded: a new caller may not expect it to block.
+//! Only the gate loop (`executors/gate.rs`: its poll loop, and the re-check before it records
+//! a resolver's decision) and the human gate resolver call `get_gate_approval` in runkon-flow
+//! 0.17. Check that again when runkon is upgraded: a new caller may not expect it to block.
+//!
+//! The wrapper implements runkon's five store traits ([`RunStore`], [`StepStore`],
+//! [`FanOutStore`], [`LeaseStore`] and [`GateDecisionStore`]), so it is a
+//! `WorkflowPersistence`, plus [`SchemaStore`] for runkon's store conformance suite. Every
+//! method but the gate ones delegates to the SQLite store. Gate answers go through conductor's
+//! own first-answer-wins functions, and a refused answer is `GateAnswer::NotWaiting`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use runkon_flow::cancellation_reason::CancellationReason;
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::persistence::{
-    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, GateApprovalState, GateApprovalStore,
-    NewRun, NewStep, StepUpdate, WorkflowPersistence,
+    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, GateAnswer, GateApprovalState,
+    GateDecisionStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore,
+    StepUpdate,
 };
-use runkon_flow::types::{BlockedOn, WorkflowRun, WorkflowRunStep};
-use rusqlite::Connection;
+use runkon_flow::traits::schema::{SchemaStore, SchemaVersions};
+use runkon_flow::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
+use rusqlite::{Connection, OptionalExtension};
 
 use super::persistence_sqlite::SqliteWorkflowPersistence;
-use super::WorkflowRunStatus;
+use super::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::config::Config;
 use crate::queue::runner::SILENT_RUNNER_GRACE;
 use crate::queue::slots::{gate_hold, GateHold};
@@ -65,6 +75,8 @@ impl SlotHoldPersistence {
         silent_grace: Duration,
     ) -> Self {
         Self {
+            // conductor owns the workflow tables and their migrations (runkon#131), so it uses
+            // the unchecked constructor and never calls `SchemaStore::migrate` or `open_checked`.
             inner: SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&conn)),
             conn,
             config,
@@ -75,11 +87,21 @@ impl SlotHoldPersistence {
         }
     }
 
-    /// Record a decision the engine made itself, unless the gate was answered meanwhile. After
-    /// an error the gate loop reads the stored answer on its next poll (#3822).
-    fn decide(&self, write: impl FnOnce(&Connection) -> crate::error::Result<()>) -> Result<()> {
+    /// Record a decision the engine made itself, unless the gate was answered meanwhile (#3822).
+    /// A gate that no longer takes an answer is [`GateAnswer::NotWaiting`] with the step's
+    /// status, and the gate loop reads the stored answer on its next poll. A missing step is an
+    /// error, as in runkon's SQLite store.
+    fn decide(
+        &self,
+        step_id: &str,
+        write: impl FnOnce(&Connection) -> crate::error::Result<()>,
+    ) -> Result<GateAnswer> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        write(&conn).map_err(|e| EngineError::Persistence(e.to_string()))
+        match write(&conn) {
+            Ok(()) => Ok(GateAnswer::Recorded),
+            Err(crate::error::ConductorError::GateAnswerRefused(_)) => not_waiting(&conn, step_id),
+            Err(e) => Err(EngineError::Persistence(e.to_string())),
+        }
     }
 
     /// Reads under the shared connection's lock, and releases it before the caller sleeps: the
@@ -159,7 +181,27 @@ fn user_cancelled() -> EngineError {
     EngineError::Cancelled(CancellationReason::UserRequested(None))
 }
 
-impl GateApprovalStore for SlotHoldPersistence {
+/// The answer for a gate step that no longer takes one: its current status.
+fn not_waiting(conn: &Connection, step_id: &str) -> Result<GateAnswer> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM workflow_run_steps WHERE id = ?1",
+            [step_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| EngineError::Persistence(e.to_string()))?;
+    let status =
+        status.ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
+    let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
+        EngineError::Persistence(format!(
+            "step {step_id}: unrecognised status '{status}': {e}"
+        ))
+    })?;
+    Ok(GateAnswer::NotWaiting { status })
+}
+
+impl GateDecisionStore for SlotHoldPersistence {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState> {
         let answer = self.inner.get_gate_approval(step_id)?;
         if matches!(answer, GateApprovalState::Pending) {
@@ -178,18 +220,36 @@ impl GateApprovalStore for SlotHoldPersistence {
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
-    ) -> Result<()> {
-        self.decide(|conn| super::approve_gate(conn, step_id, approved_by, feedback, selections))
+        now: DateTime<Utc>,
+    ) -> Result<GateAnswer> {
+        self.decide(step_id, |conn| {
+            super::manager::steps::approve_gate_at(
+                conn,
+                step_id,
+                approved_by,
+                feedback,
+                selections,
+                now,
+            )
+        })
     }
 
-    fn reject_gate(&self, step_id: &str, rejected_by: &str, feedback: Option<&str>) -> Result<()> {
-        self.decide(|conn| super::reject_gate(conn, step_id, rejected_by, feedback))
+    fn reject_gate(
+        &self,
+        step_id: &str,
+        rejected_by: &str,
+        feedback: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<GateAnswer> {
+        self.decide(step_id, |conn| {
+            super::manager::steps::reject_gate_at(conn, step_id, rejected_by, feedback, now)
+        })
     }
 }
 
-impl WorkflowPersistence for SlotHoldPersistence {
-    fn create_run(&self, new_run: NewRun) -> Result<WorkflowRun> {
-        self.inner.create_run(new_run)
+impl RunStore for SlotHoldPersistence {
+    fn create_run(&self, new_run: NewRun, now: DateTime<Utc>) -> Result<WorkflowRun> {
+        self.inner.create_run(new_run, now)
     }
 
     fn get_run(&self, run_id: &str) -> Result<Option<WorkflowRun>> {
@@ -206,31 +266,68 @@ impl WorkflowPersistence for SlotHoldPersistence {
         status: WorkflowRunStatus,
         result_summary: Option<&str>,
         error: Option<&str>,
-    ) -> Result<()> {
+        now: DateTime<Utc>,
+    ) -> Result<RunStatusWrite> {
         self.inner
-            .update_run_status(run_id, status, result_summary, error)
+            .update_run_status(run_id, status, result_summary, error, now)
     }
 
-    fn set_run_waiting(&self, run_id: &str, blocked_on: &BlockedOn) -> Result<bool> {
-        self.inner.set_run_waiting(run_id, blocked_on)
+    fn update_run_status_fenced(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        status: WorkflowRunStatus,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RunStatusWrite> {
+        self.inner.update_run_status_fenced(
+            run_id,
+            token,
+            generation,
+            status,
+            result_summary,
+            error,
+            now,
+        )
     }
 
-    fn clear_run_waiting(&self, run_id: &str) -> Result<bool> {
-        self.inner.clear_run_waiting(run_id)
+    fn reopen_ended_run(&self, run_id: &str, token: &str, generation: i64) -> Result<bool> {
+        self.inner.reopen_ended_run(run_id, token, generation)
     }
 
-    fn insert_step(&self, new_step: NewStep) -> Result<String> {
-        self.inner.insert_step(new_step)
+    fn set_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        waiting_on: &WaitingOn,
+    ) -> Result<bool> {
+        self.inner
+            .set_run_waiting(run_id, token, generation, waiting_on)
     }
 
-    fn update_step(&self, step_id: &str, update: StepUpdate) -> Result<()> {
-        self.inner.update_step(step_id, update)
+    fn clear_run_waiting(&self, run_id: &str, token: &str, generation: i64) -> Result<bool> {
+        self.inner.clear_run_waiting(run_id, token, generation)
+    }
+}
+
+impl StepStore for SlotHoldPersistence {
+    fn insert_step(&self, new_step: NewStep, now: DateTime<Utc>) -> Result<String> {
+        self.inner.insert_step(new_step, now)
+    }
+
+    fn update_step(&self, step_id: &str, update: StepUpdate, now: DateTime<Utc>) -> Result<()> {
+        self.inner.update_step(step_id, update, now)
     }
 
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>> {
         self.inner.get_steps(run_id)
     }
+}
 
+impl FanOutStore for SlotHoldPersistence {
     fn insert_fan_out_item(
         &self,
         step_run_id: &str,
@@ -243,13 +340,22 @@ impl WorkflowPersistence for SlotHoldPersistence {
             .insert_fan_out_item(step_run_id, item_type, item_id, item_ref, context)
     }
 
-    fn update_fan_out_item(&self, item_id: &str, update: FanOutItemUpdate) -> Result<()> {
-        self.inner.update_fan_out_item(item_id, update)
+    fn update_fan_out_item(
+        &self,
+        item_id: &str,
+        update: FanOutItemUpdate,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.inner.update_fan_out_item(item_id, update, now)
     }
 
     // The trait's default would replace the bulk write with one write per item.
-    fn batch_update_fan_out_items(&self, updates: &[(String, FanOutItemUpdate)]) -> Result<()> {
-        self.inner.batch_update_fan_out_items(updates)
+    fn batch_update_fan_out_items(
+        &self,
+        updates: &[(String, FanOutItemUpdate)],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.inner.batch_update_fan_out_items(updates, now)
     }
 
     fn get_fan_out_items(
@@ -259,9 +365,17 @@ impl WorkflowPersistence for SlotHoldPersistence {
     ) -> Result<Vec<FanOutItemRow>> {
         self.inner.get_fan_out_items(step_run_id, status_filter)
     }
+}
 
-    fn acquire_lease(&self, run_id: &str, token: &str, ttl_seconds: i64) -> Result<Option<i64>> {
-        let lease = self.inner.acquire_lease(run_id, token, ttl_seconds);
+impl LeaseStore for SlotHoldPersistence {
+    fn acquire_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        ttl_seconds: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let lease = self.inner.acquire_lease(run_id, token, ttl_seconds, now);
         // The refresh thread aborts the run on either, but it can only set a flag that the gate
         // loop reads after this call returns.
         if !matches!(lease, Ok(Some(_))) {
@@ -270,8 +384,25 @@ impl WorkflowPersistence for SlotHoldPersistence {
         lease
     }
 
+    // Giving a lease up on purpose is not losing it, so `lease_lost` stays as it is.
+    fn release_lease(&self, run_id: &str, token: &str, generation: i64) -> Result<bool> {
+        self.inner.release_lease(run_id, token, generation)
+    }
+
     fn is_run_cancelled(&self, run_id: &str) -> Result<bool> {
         self.inner.is_run_cancelled(run_id)
+    }
+}
+
+/// For runkon's store conformance suite. conductor itself never calls `migrate`: it owns the
+/// workflow tables and their migrations (runkon#131).
+impl SchemaStore for SlotHoldPersistence {
+    fn schema_version(&self) -> Result<SchemaVersions> {
+        self.inner.schema_version()
+    }
+
+    fn migrate(&self) -> Result<()> {
+        self.inner.migrate()
     }
 }
 
@@ -387,11 +518,15 @@ mod tests {
         let resolver = "gate_resolver:pr_checks";
         let p = &h.persistence;
         for refused in [
-            p.approve_gate("step1", resolver, Some("green"), None),
-            p.reject_gate("step1", resolver, Some("red")),
+            p.approve_gate("step1", resolver, Some("green"), None, Utc::now()),
+            p.reject_gate("step1", resolver, Some("red"), Utc::now()),
         ] {
-            let error = refused.unwrap_err().to_string();
-            assert!(error.contains("already approved by alice"), "{error}");
+            assert_eq!(
+                refused.unwrap(),
+                GateAnswer::NotWaiting {
+                    status: WorkflowStepStatus::Completed
+                }
+            );
         }
         assert_approved(p.get_gate_approval("step1"));
         let by: String = h
@@ -430,7 +565,11 @@ mod tests {
     #[test]
     fn a_lost_lease_ends_the_hold() {
         let h = Held::new(true, LONG);
-        let lease = |token| h.persistence.acquire_lease("run1", token, 30).unwrap();
+        let lease = |token| {
+            h.persistence
+                .acquire_lease("run1", token, 30, Utc::now())
+                .unwrap()
+        };
         assert!(lease("mine").is_some());
         let reader = h.read_held();
         // The refresh thread finds that another engine took the run.
@@ -501,4 +640,59 @@ mod tests {
         assert_eq!(wait().outcome, WaitOutcome::Stalled);
         assert_eq!(reap(), 1);
     }
+}
+
+/// runkon's store conformance suite (#3982) against the wrapper on conductor's own schema, so a
+/// runkon upgrade that changes the store contract fails here. Without `newer_schema`: conductor
+/// owns the workflow tables and versions them with its own migrations.
+#[cfg(test)]
+mod store_conformance {
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::Connection;
+
+    use super::SlotHoldPersistence;
+    use crate::config::Config;
+
+    /// The CHECKs of conductor's schema that refuse the suite's made-up values: its runs have
+    /// the trigger `conformance` and its fan-out items the type `t`, which conductor never
+    /// writes. Every other constraint, the status CHECKs among them, stays in force.
+    const SUITE_REFUSED_CHECKS: [(&str, &str); 2] = [
+        (
+            "workflow_runs",
+            "CHECK (trigger IN ('manual','pr','scheduled','hook'))",
+        ),
+        (
+            "workflow_run_step_fan_out_items",
+            "CHECK (item_type IN ('ticket', 'repo', 'workflow_run', 'worktree'))",
+        ),
+    ];
+
+    fn drop_refused_checks(conn: &Connection) {
+        conn.execute_batch("PRAGMA writable_schema = ON;").unwrap();
+        for (table, check) in SUITE_REFUSED_CHECKS {
+            let changed = conn
+                .execute(
+                    "UPDATE sqlite_master SET sql = replace(sql, ?2, '') \
+                     WHERE type = 'table' AND name = ?1 AND instr(sql, ?2) > 0",
+                    [table, check],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{table} no longer has `{check}`");
+        }
+        // Reloads the schema, so the connection sees the edit.
+        conn.execute_batch("PRAGMA writable_schema = RESET;")
+            .unwrap();
+    }
+
+    fn make_slot_hold_store() -> SlotHoldPersistence {
+        let conn = crate::test_helpers::setup_db();
+        drop_refused_checks(&conn);
+        // The suite's runs have no agent run behind `parent_run_id`, which conductor's schema
+        // references.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        SlotHoldPersistence::new(Arc::new(Mutex::new(conn)), Config::default())
+    }
+
+    runkon_test_support::flow_store_conformance!(make_slot_hold_store());
 }

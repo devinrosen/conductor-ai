@@ -18,7 +18,7 @@ pub mod helpers;
 pub mod review_acceptance;
 pub mod review_report;
 pub mod run_stats;
-pub use helpers::{format_blocked_on, gate_type_or_name, is_gate_step, is_waiting_gate};
+pub use helpers::{format_waiting_on, gate_type_or_name, is_gate_step, is_waiting_gate};
 pub(crate) mod item_provider;
 pub(crate) mod manager;
 pub(crate) mod output;
@@ -93,9 +93,10 @@ pub use manager::gate_plan::{
 pub use manager::lifecycle::{
     cancel_run, create_workflow_run, create_workflow_run_with_targets, fail_workflow_run,
     get_workflow_run_pipeline, mark_run_resuming, persist_workflow_metrics,
-    record_followed_workflow_run_pipeline, set_dismissed, set_waiting_blocked_on,
+    record_followed_workflow_run_pipeline, set_dismissed, set_waiting_on,
     set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
-    set_workflow_run_pipeline, update_workflow_status, RecordedPipeline,
+    set_workflow_run_pipeline, update_workflow_status, update_workflow_status_guarded,
+    RecordedPipeline,
 };
 pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
@@ -154,8 +155,8 @@ pub use output_excerpt::{
     step_has_output_error, step_output_error_excerpt, STDERR_EXCERPT_LINES,
 };
 pub use runkon_flow::traits::persistence::{
-    FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, StepUpdate,
-    WorkflowPersistence,
+    FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
+    StepUpdate, WorkflowPersistence,
 };
 pub use runkon_flow::types::FanOutItemRow;
 pub(crate) use smoke::find_failed_step;
@@ -176,9 +177,10 @@ pub use types::FailedOrStopped;
 pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
-    resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ConductorWorkflowRun,
-    RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput, WorkflowExecStandalone,
-    WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
+    resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
+    ConductorWorkflowRun, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
+    WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
+    WorkflowRunStepWithMetrics,
 };
 
 // Re-export DSL types and helpers that downstream crates (conductor-web,
@@ -187,9 +189,9 @@ pub use runkon_flow::dsl::{
     collect_agent_names, collect_workflow_refs, default_skills_dir, detect_workflow_cycles,
     make_script_resolver, parse_workflow_str, resolve_script_path, validate_script_steps,
     validate_workflow_semantics, AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition,
-    DoNode, DoWhileNode, GateNode, IfNode, InputDecl, InputType, OnChildStop, OnFail, OnMaxIter,
-    ParallelNode, StopNode, UnlessNode, ValidationContext, ValidationError, ValidationReport,
-    WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger, WorkflowWarning,
+    DoNode, DoWhileNode, GateKind, GateNode, IfNode, InputDecl, InputType, OnChildStop, OnFail,
+    OnMaxIter, ParallelNode, StopNode, UnlessNode, ValidationContext, ValidationError,
+    ValidationReport, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger, WorkflowWarning,
     LOOP_OVER_BUDGET_MARKER, MAX_WORKFLOW_DEPTH,
 };
 
@@ -198,8 +200,8 @@ pub use runkon_flow::dsl::{
 pub use runkon_flow::extensions::LlmRunMetrics;
 pub use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 pub use runkon_flow::types::{
-    extract_workflow_title, BlockedOn, ContextEntry, StepResult, WorkflowExecConfig,
-    WorkflowResult, WorkflowRun, WorkflowRunStep, WorkflowStepSummary,
+    extract_workflow_title, ContextEntry, GateWait, PoolKey, StepResult, WaitingOn,
+    WorkflowExecConfig, WorkflowResult, WorkflowRun, WorkflowRunStep, WorkflowStepSummary,
 };
 
 use crate::agent_config::AgentSpec;

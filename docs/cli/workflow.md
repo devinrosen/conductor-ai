@@ -391,7 +391,7 @@ Options:
           Model override for agent steps
 
       --restart
-          Restart from the beginning (reuse same run record)
+          Restart a failed or stopped run from the beginning (reuse same run record; a completed run can't be restarted)
 
       --force
           Resume even if the usage admission check refuses (recorded on the run)

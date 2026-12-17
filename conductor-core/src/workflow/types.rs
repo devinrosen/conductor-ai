@@ -1,7 +1,13 @@
 use std::collections::HashMap;
 
-use serde::Serialize;
+use runkon_flow::dsl::GateKind;
+use runkon_flow::status::WorkflowRunStatus;
+use runkon_flow::types::{WaitingOn, WorkflowRun};
+use serde::{Deserialize, Serialize};
 
+// The run serializes through `ApiWorkflowRun`, runkon 0.15's field list, so `/api` keeps
+// `blocked_on` in its old shape and never shows runkon's `waiting_on` (#3982). Not part of the
+// doc comment below, which is the schema's description in docs/api/.
 /// Conductor-specific metadata alongside a harness-neutral WorkflowRun.
 ///
 /// `#[serde(flatten)]` preserves the JSON wire shape — all fields appear at the
@@ -11,7 +17,8 @@ use serde::Serialize;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ConductorWorkflowRun {
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "serialize_api_run")]
+    #[cfg_attr(feature = "openapi", schema(value_type = ApiWorkflowRun))]
     pub run: runkon_flow::types::WorkflowRun,
     pub worktree_id: Option<String>,
     pub ticket_id: Option<String>,
@@ -27,6 +34,149 @@ pub struct ConductorWorkflowRun {
     /// `conductor-stop:` line or a person's gate rejection (#3611; its status stays `failed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+}
+
+// What a waiting run is blocked on, in the shape `/api` and conductor 0.33 and earlier use:
+// runkon 0.15's `BlockedOn`, kept by conductor when runkon replaced it with `WaitingOn`
+// (#3982), so the iPhone app needs no change. Build one with `BlockedOn::from_waiting_on`.
+// The doc comment below is runkon 0.15's word for word: it is the schema's description in
+// docs/api/.
+/// Describes what a workflow run is currently blocked on when in `Waiting` status.
+///
+/// `gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus
+/// `step_name` with status `waiting`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockedOn {
+    HumanApproval {
+        gate_name: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+    HumanReview {
+        gate_name: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+    PrApproval {
+        gate_name: String,
+        approvals_needed: u32,
+    },
+    PrChecks {
+        gate_name: String,
+    },
+    /// A gate whose type has no dedicated variant (for example a custom resolver type).
+    Gate {
+        gate_name: String,
+        gate_type: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+    },
+}
+
+impl BlockedOn {
+    /// The old shape of a wait. A resource-pool wait has none, so it is `None`: conductor
+    /// doesn't use runkon's pools yet. A `pr_approval` wait rebuilt from a gate row doesn't
+    /// know its approvals and says 1.
+    pub fn from_waiting_on(waiting_on: &WaitingOn) -> Option<Self> {
+        let (WaitingOn::Person(w) | WaitingOn::Automatic(w)) = waiting_on else {
+            return None;
+        };
+        let gate_name = w.gate_name.clone();
+        let prompt = w.prompt.clone();
+        let options = w.options.clone();
+        Some(match &w.kind {
+            GateKind::HumanApproval => Self::HumanApproval {
+                gate_name,
+                prompt,
+                options,
+            },
+            GateKind::HumanReview => Self::HumanReview {
+                gate_name,
+                prompt,
+                options,
+            },
+            GateKind::PrApproval => Self::PrApproval {
+                gate_name,
+                approvals_needed: w.approvals_needed.unwrap_or(1),
+            },
+            GateKind::PrChecks => Self::PrChecks { gate_name },
+            kind @ (GateKind::Quality | GateKind::Custom(_)) => Self::Gate {
+                gate_name,
+                gate_type: kind.as_str().to_string(),
+                prompt,
+                options,
+            },
+        })
+    }
+}
+
+// A run as `/api` shows it: runkon 0.15's `WorkflowRun`, with `blocked_on` in the old shape
+// in place of runkon's `waiting_on` (#3982). Its schema keeps the name `WorkflowRun` and
+// runkon 0.15's doc comments, so docs/api/ is unchanged.
+/// A workflow run record from the database.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = WorkflowRun))]
+#[derive(Debug, Clone, Serialize)]
+pub struct ApiWorkflowRun {
+    pub id: String,
+    pub workflow_name: String,
+    pub parent_run_id: String,
+    pub status: WorkflowRunStatus,
+    pub dry_run: bool,
+    pub trigger: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub result_summary: Option<String>,
+    /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
+    /// stopped.
+    ///
+    /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
+    pub error: Option<String>,
+    pub definition_snapshot: Option<String>,
+    pub inputs: HashMap<String, String>,
+    pub parent_workflow_run_id: Option<String>,
+    pub iteration: i64,
+    pub blocked_on: Option<BlockedOn>,
+    pub workflow_title: Option<String>,
+    pub total_duration_ms: Option<i64>,
+    pub dismissed: bool,
+}
+
+impl From<&WorkflowRun> for ApiWorkflowRun {
+    fn from(run: &WorkflowRun) -> Self {
+        Self {
+            id: run.id.clone(),
+            workflow_name: run.workflow_name.clone(),
+            parent_run_id: run.parent_run_id.clone(),
+            status: run.status.clone(),
+            dry_run: run.dry_run,
+            trigger: run.trigger.clone(),
+            started_at: run.started_at.clone(),
+            ended_at: run.ended_at.clone(),
+            result_summary: run.result_summary.clone(),
+            error: run.error.clone(),
+            definition_snapshot: run.definition_snapshot.clone(),
+            inputs: run.inputs.clone(),
+            parent_workflow_run_id: run.parent_workflow_run_id.clone(),
+            iteration: run.iteration,
+            blocked_on: run.waiting_on.as_ref().and_then(BlockedOn::from_waiting_on),
+            workflow_title: run.workflow_title.clone(),
+            total_duration_ms: run.total_duration_ms,
+            dismissed: run.dismissed,
+        }
+    }
+}
+
+fn serialize_api_run<S: serde::Serializer>(
+    run: &WorkflowRun,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    ApiWorkflowRun::from(run).serialize(serializer)
 }
 
 /// The one definition of "ended badly or on purpose" for a run or step status: `failed` or
@@ -397,4 +547,59 @@ pub struct SpikeBaseline {
     pub avg_cost_usd: f64,
     pub p75_duration_ms: f64,
     pub run_count: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runkon_flow::types::{GateWait, PoolKey};
+    use serde_json::{json, Value};
+
+    fn old_shape(kind: &str, approvals_needed: Option<u32>) -> Value {
+        let waiting_on = WaitingOn::for_gate(GateWait {
+            run_id: "run-1".into(),
+            gate_name: "review".into(),
+            kind: GateKind::parse(kind),
+            prompt: Some("ok?".into()),
+            options: vec!["a".into()],
+            approvals_needed,
+            since: "2026-01-01T00:00:00Z".into(),
+        });
+        serde_json::to_value(BlockedOn::from_waiting_on(&waiting_on)).unwrap()
+    }
+
+    #[test]
+    fn blocked_on_keeps_the_0_33_api_shape() {
+        let person = |kind: &str| json!({"type": kind, "gate_name": "review", "prompt": "ok?", "options": ["a"]});
+        let custom = |gate_type: &str| {
+            json!({"type": "gate", "gate_name": "review", "gate_type": gate_type,
+                   "prompt": "ok?", "options": ["a"]})
+        };
+        let pr_approval =
+            |n: u32| json!({"type": "pr_approval", "gate_name": "review", "approvals_needed": n});
+        let cases = [
+            ("human_approval", None, person("human_approval")),
+            ("human_review", None, person("human_review")),
+            ("pr_approval", Some(2), pr_approval(2)),
+            ("pr_approval", None, pr_approval(1)),
+            (
+                "pr_checks",
+                None,
+                json!({"type": "pr_checks", "gate_name": "review"}),
+            ),
+            ("quality_gate", None, custom("quality_gate")),
+            ("my_gate", None, custom("my_gate")),
+        ];
+        for (kind, approvals_needed, expected) in cases {
+            assert_eq!(old_shape(kind, approvals_needed), expected, "{kind}");
+        }
+
+        let resource = WaitingOn::Resource {
+            run_id: "run-1".into(),
+            pool: PoolKey::new("merge"),
+            step: "merge".into(),
+            since: "2026-01-01T00:00:00Z".into(),
+        };
+        assert_eq!(BlockedOn::from_waiting_on(&resource), None);
+    }
 }

@@ -282,6 +282,47 @@ mod tests {
         assert_eq!(got[0].asker, Some(subject("child")));
     }
 
+    /// runkon 0.16+ shows a child's wait on its ancestors: the parent is `waiting` too, with
+    /// the child's `WaitingOn` (#3982). The gate is still one person request, and one waiting
+    /// gate of the run tree, because both come from gate rows, not from the runs' waits.
+    #[test]
+    fn a_childs_wait_inherited_by_its_parent_is_one_request() {
+        let conn = create_test_conn();
+        run(&conn, "root", "ticket-to-pr", "waiting", None);
+        run(&conn, "child", "iterate-pr", "waiting", Some("root"));
+        gate(&conn, "stop", "child", "human_approval", "waiting");
+        let wait = crate::workflow::WaitingOn::Person(crate::workflow::GateWait {
+            run_id: "child".into(),
+            gate_name: "human_approval".into(),
+            kind: crate::workflow::GateKind::HumanApproval,
+            prompt: None,
+            options: vec![],
+            approvals_needed: None,
+            since: "2026-12-16T10:00:00Z".into(),
+        });
+        for id in ["root", "child"] {
+            crate::workflow::set_waiting_on(&conn, id, &wait).unwrap();
+        }
+
+        let got = requests(&conn);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, subject("root"));
+        assert_eq!(got[0].asker, Some(subject("child")));
+
+        let gates = crate::workflow::waiting_gates_in_tree(&conn, "root").unwrap();
+        assert_eq!(gates.len(), 1, "{gates:?}");
+        assert_eq!(gates[0].step_id, "stop");
+
+        let root = crate::workflow::get_workflow_run(&conn, "root")
+            .unwrap()
+            .unwrap();
+        assert_eq!(root.waiting_on.as_ref().map(|w| w.run_id()), Some("child"));
+        assert!(matches!(
+            crate::queue::run_wait_for(&conn, &root),
+            Some(Wait::Person(_))
+        ));
+    }
+
     #[test]
     fn a_live_queue_items_gates_are_left_to_the_queue_item() {
         let conn = create_test_conn();

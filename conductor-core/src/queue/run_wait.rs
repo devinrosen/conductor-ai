@@ -1,9 +1,9 @@
 //! What holds a run when nobody has to act (#3929): a free queue slot, another merge, or the
 //! usage limit.
 //!
-//! The run's own `blocked_on` can't say so. After a person answers the gate of a queued run, the
+//! The run's own `waiting_on` can't say so. After a person answers the gate of a queued run, the
 //! run blocks until the queue lets it go on (`SlotHoldPersistence::get_gate_approval`), and the
-//! engine clears `blocked_on` only after that returns: the run shows `waiting` at the answered
+//! engine clears `waiting_on` only after that returns: the run shows `waiting` at the answered
 //! gate for the whole hold. So the hold is read from conductor's side, from the queue lanes,
 //! with the same rules the queue item uses ([`super::slots::held_answer`] and
 //! [`super::lane::held_merge`]), so a run and its item agree.
@@ -24,7 +24,7 @@ use crate::error::Result;
 use crate::waits::{
     live_queue_item_sql, person_request_for_run, run_usage_limit, run_wait, ResourceWait, Wait,
 };
-use crate::workflow::ConductorWorkflowRun;
+use crate::workflow::{ConductorWorkflowRun, GateKind, WaitingOn, WorkflowRunStatus};
 
 /// The live queue items, their merge lanes, and the item each run in their trees belongs to.
 #[derive(Debug, Default)]
@@ -148,7 +148,32 @@ impl RunWaits {
                 None
             }
         };
-        run_wait(None, hold.or_else(|| run_usage_limit(run)))
+        run_wait(
+            None,
+            hold.or_else(|| automatic_wait(run))
+                .or_else(|| run_usage_limit(run)),
+        )
+    }
+}
+
+/// The wait a `waiting` run's own `waiting_on` gives when nothing above applies: a PR gate,
+/// which a resolver decides (`Automatic`), waits for the PR's checks or approvals. A child's
+/// wait shows on its ancestors (runkon 0.16+), so a parent waits on the same PR.
+///
+/// A `Person` wait gives nothing here: the person request above comes from the gate rows,
+/// which have the step ids an answer needs. A `Resource` wait gives nothing yet: conductor
+/// doesn't use runkon's resource pools (#3915), and a new `ResourceWait` would change `/api`.
+fn automatic_wait(run: &ConductorWorkflowRun) -> Option<ResourceWait> {
+    if run.status != WorkflowRunStatus::Waiting {
+        return None;
+    }
+    match run.waiting_on.as_ref()? {
+        WaitingOn::Automatic(wait)
+            if matches!(wait.kind, GateKind::PrChecks | GateKind::PrApproval) =>
+        {
+            Some(ResourceWait::PrChecks)
+        }
+        WaitingOn::Automatic(_) | WaitingOn::Person(_) | WaitingOn::Resource { .. } => None,
     }
 }
 
@@ -309,6 +334,32 @@ mod tests {
 
         run(&conn, "plain", "ticket-to-pr", "running", None);
         assert_eq!(wait_of(&conn, "plain"), None);
+    }
+
+    /// A run waiting at a PR gate, which a resolver decides, waits for the PR's checks. A value
+    /// stored in the old `BlockedOn` shape reads the same (#3982).
+    #[test]
+    fn a_run_at_a_pr_gate_waits_for_the_pr() {
+        let conn = setup_db();
+        for (id, stored) in [
+            ("old", r#"{"type":"pr_checks","gate_name":"ci"}"#),
+            (
+                "new",
+                r#"{"type":"automatic","run_id":"new","gate_name":"approve","kind":"pr_approval","prompt":null,"options":[],"approvals_needed":2,"since":"2026-12-16T10:00:00Z"}"#,
+            ),
+        ] {
+            run(&conn, id, "iterate-pr", "waiting", None);
+            conn.execute(
+                "UPDATE workflow_runs SET blocked_on = ?2 WHERE id = ?1",
+                [id, stored],
+            )
+            .unwrap();
+            assert_eq!(
+                wait_of(&conn, id),
+                Some(Wait::Resource(ResourceWait::PrChecks)),
+                "{id}"
+            );
+        }
     }
 
     #[test]

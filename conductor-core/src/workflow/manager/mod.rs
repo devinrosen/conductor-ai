@@ -2,8 +2,9 @@
 //!
 //! ## Trait-vs-helper boundary
 //!
-//! Methods on `runkon_flow::traits::persistence::WorkflowPersistence` and
-//! `GateApprovalStore` are the canonical engine-facing write path. The helpers
+//! Methods on runkon's store traits (`runkon_flow::traits::persistence`: `RunStore`,
+//! `StepStore`, `FanOutStore`, `LeaseStore` and `GateDecisionStore`, whose union is
+//! `WorkflowPersistence`) are the canonical engine-facing write path. The helpers
 //! in this module (`steps`, `lifecycle`, `recovery`, …) are the
 //! conductor-core API-layer write path: they own raw `&Connection` and write
 //! directly to SQLite for operations that originate *above* the engine (UI

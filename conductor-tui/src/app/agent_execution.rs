@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use conductor_core::agent::{AgentManager, AgentRun, FeedbackRequest};
 use conductor_core::agent_config::{AgentDef, AgentRole};
-use conductor_core::agent_runtime::{EventSink, RuntimeEvent};
+use conductor_core::agent_runtime::{RuntimeEvent, RuntimeEventSink};
 use conductor_core::config::AutoStartAgent;
 use conductor_core::runtime::adapter::ConductorRuntimeResolver;
 use conductor_core::runtime::adapter::SqliteHostAdapter;
@@ -57,7 +57,7 @@ struct TuiEventSink {
     tx: std::sync::Mutex<crate::event::BackgroundSender>,
 }
 
-impl EventSink for TuiEventSink {
+impl RuntimeEventSink for TuiEventSink {
     fn on_event(&self, run_id: &str, event: RuntimeEvent) {
         self.inner.on_event(run_id, event);
     }

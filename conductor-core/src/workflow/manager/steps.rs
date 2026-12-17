@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::named_params;
 use rusqlite::Connection;
 
@@ -299,9 +299,9 @@ pub fn add_step_metrics_from_agent_run(
 
 /// API-layer bypass: writes a gate approval directly to SQLite.
 ///
-/// Called from conductor-core web/TUI handlers, not from within the engine.
-/// The engine-facing path is `GateApprovalStore::approve_gate` on the
-/// `WorkflowPersistence` trait in runkon-flow.
+/// Called from conductor-core web/TUI handlers. The engine-facing path is
+/// `GateDecisionStore::approve_gate` on `SlotHoldPersistence`, which calls
+/// [`approve_gate_at`] and reports a refusal as `GateAnswer::NotWaiting`.
 ///
 /// The first answer wins: a step that isn't an open gate any more is left as it is, with
 /// [`ConductorError::GateAnswerRefused`].
@@ -312,7 +312,20 @@ pub fn approve_gate(
     feedback: Option<&str>,
     selections: Option<&[String]>,
 ) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
+    approve_gate_at(conn, step_id, approved_by, feedback, selections, Utc::now())
+}
+
+/// [`approve_gate`] at the caller's `now`, which becomes `gate_approved_at` and `ended_at`.
+/// The engine's path (`SlotHoldPersistence`) passes the time runkon gives it.
+pub(crate) fn approve_gate_at(
+    conn: &Connection,
+    step_id: &str,
+    approved_by: &str,
+    feedback: Option<&str>,
+    selections: Option<&[String]>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = now.to_rfc3339();
 
     // Before the selections, so a late answer hears that it is late.
     ensure_open(conn, step_id)?;
@@ -363,7 +376,18 @@ pub fn reject_gate(
     rejected_by: &str,
     feedback: Option<&str>,
 ) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
+    reject_gate_at(conn, step_id, rejected_by, feedback, Utc::now())
+}
+
+/// [`reject_gate`] at the caller's `now`, which becomes `ended_at`.
+pub(crate) fn reject_gate_at(
+    conn: &Connection,
+    step_id: &str,
+    rejected_by: &str,
+    feedback: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = now.to_rfc3339();
     let changed = conn.execute(
         &format!(
             "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, \
@@ -453,8 +477,7 @@ pub fn active_step_exists(
 /// API-layer bypass: reads gate approval state directly from SQLite.
 ///
 /// See `approve_gate` above — same boundary note applies. The engine-facing
-/// path is `GateApprovalStore::get_gate_approval` on the `WorkflowPersistence`
-/// trait in runkon-flow.
+/// path is `GateDecisionStore::get_gate_approval` in runkon-flow.
 pub fn get_gate_approval_state(
     conn: &Connection,
     step_id: &str,

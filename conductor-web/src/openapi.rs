@@ -2,7 +2,7 @@ use utoipa::OpenApi;
 
 use conductor_core::waits::{ActionKind, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
-    BlockedOn, ConductorWorkflowRun, UsageLimitState, WorkflowRun, WorkflowRunStatus,
+    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, UsageLimitState, WorkflowRunStatus,
     WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
@@ -70,7 +70,8 @@ with an empty body.";
     ),
     components(schemas(
         ConductorWorkflowRun,
-        WorkflowRun,
+        // Named `WorkflowRun`: runkon 0.15's shape, with `blocked_on` (#3982).
+        ApiWorkflowRun,
         WorkflowRunStatus,
         BlockedOn,
         UsageLimitState,

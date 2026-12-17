@@ -461,14 +461,10 @@ fn test_default_bot_name_persists_through_suspend_and_resume() {
     crate::workflow::set_workflow_run_default_bot_name(&conn, &run.id, "deploy-bot").unwrap();
 
     // Simulate a suspend by marking the run as waiting
-    crate::workflow::set_waiting_blocked_on(
+    crate::workflow::set_waiting_on(
         &conn,
         &run.id,
-        &BlockedOn::HumanApproval {
-            gate_name: "deploy-gate".to_string(),
-            prompt: None,
-            options: vec![],
-        },
+        &gate_wait(&run.id, "deploy-gate", GateKind::HumanApproval, None),
     )
     .unwrap();
 
@@ -722,7 +718,9 @@ fn test_from_step_skip_set_and_step_map() {
 }
 
 #[test]
-fn test_resume_allows_restart_on_completed_run() {
+/// A completed run is final in runkon 0.16+: `--restart` is refused like a plain resume, with
+/// the message that points to a new run (#3982).
+fn test_resume_refuses_restart_on_completed_run() {
     let (_tmp, db_path) = make_standalone_db();
     let conn = crate::db::open_database(&db_path).unwrap();
     let config = make_resume_config();
@@ -763,8 +761,7 @@ fn test_resume_allows_restart_on_completed_run() {
     };
     assert!(resume_workflow(&input).is_err());
 
-    // With restart, completed run should pass the status check
-    // (will fail later due to missing worktree, but the status check should pass)
+    // With restart, the completed run is refused too.
     let input = WorkflowResumeInput {
         usage_admission: Default::default(),
         config,
@@ -778,12 +775,9 @@ fn test_resume_allows_restart_on_completed_run() {
         db_path: Some(db_path.clone()),
         shutdown: None,
     };
-    let err = resume_workflow(&input).unwrap_err();
-    // Should fail on worktree resolution, NOT on "Cannot resume a completed"
-    assert!(
-        !err.to_string().contains("Cannot resume a completed"),
-        "restart=true should bypass the completed-run check, got: {err}"
-    );
+    let err = resume_workflow(&input).unwrap_err().to_string();
+    assert!(err.contains("Cannot resume a completed"), "{err}");
+    assert!(err.contains("Start a new run"), "{err}");
 }
 
 /// Validates that the min_success calculation in execute_parallel correctly

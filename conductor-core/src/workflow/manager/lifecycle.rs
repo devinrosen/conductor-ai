@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
+use runkon_flow::traits::persistence::RunStatusWrite;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde_json;
 
@@ -94,7 +95,7 @@ pub fn create_workflow_run_with_targets(
             inputs: HashMap::new(),
             parent_workflow_run_id: parent_workflow_run_id.map(String::from),
             iteration: 0,
-            blocked_on: None,
+            waiting_on: None,
             workflow_title,
             total_duration_ms: None,
             extensions: Default::default(),
@@ -257,9 +258,28 @@ const RESUME_GRACE_LEASE_SECS: i64 = 60;
 ///
 /// The status reset and the lease are written in one transaction, so another
 /// process's reaper never sees the run `running` without the grace lease.
+///
+/// This is conductor's own write on conductor-owned tables, made only on the resume path after
+/// `validate_resume_preconditions` and just before `FlowEngine::resume`, which takes the
+/// `running` run over (runkon's own reopen is `reopen_ended_run`). It never reopens a
+/// `completed` or `cancelled` run, which runkon 0.16+ treats as final (#3982).
 pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    update_workflow_status(&tx, workflow_run_id, WorkflowRunStatus::Running, None, None)?;
+    let changed = tx.execute(
+        "UPDATE workflow_runs SET status = :status, result_summary = NULL, ended_at = NULL, \
+             blocked_on = NULL, error = NULL \
+         WHERE id = :id AND status NOT IN ('completed', 'cancelled')",
+        named_params![":status": WorkflowRunStatus::Running, ":id": workflow_run_id],
+    )?;
+    if changed == 0 {
+        let status = super::queries::get_workflow_run_status(&tx, workflow_run_id)?;
+        return Err(ConductorError::Workflow(match status {
+            Some(status) => format!(
+                "Cannot resume workflow run {workflow_run_id}: it is {status}, which is final"
+            ),
+            None => format!("Workflow run not found: {workflow_run_id}"),
+        }));
+    }
     tx.execute(
         &format!(
             "UPDATE workflow_runs SET owner_token = NULL, \
@@ -273,6 +293,17 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     Ok(())
 }
 
+/// `Waiting` is only entered through [`set_waiting_on`], which also records what the run
+/// waits for.
+fn reject_waiting_status(status: &WorkflowRunStatus) -> Result<()> {
+    if matches!(status, WorkflowRunStatus::Waiting) {
+        return Err(ConductorError::InvalidInput(
+            "Use set_waiting_on() to transition to Waiting status".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn update_workflow_status(
     conn: &Connection,
     workflow_run_id: &str,
@@ -280,43 +311,93 @@ pub fn update_workflow_status(
     result_summary: Option<&str>,
     error: Option<&str>,
 ) -> Result<()> {
-    if matches!(status, WorkflowRunStatus::Waiting) {
-        return Err(ConductorError::InvalidInput(
-            "Use set_waiting_blocked_on() to transition to Waiting status".into(),
-        ));
-    }
+    reject_waiting_status(&status)?;
+    write_status(conn, workflow_run_id, &status, result_summary, error, None)?;
+    Ok(())
+}
 
+/// Write a run's status, only while it is `only_from` when that is given. Returns the rows
+/// changed.
+fn write_status(
+    conn: &Connection,
+    workflow_run_id: &str,
+    status: &WorkflowRunStatus,
+    result_summary: Option<&str>,
+    error: Option<&str>,
+    only_from: Option<&WorkflowRunStatus>,
+) -> Result<usize> {
     let now = Utc::now().to_rfc3339();
-    let is_terminal = status.is_terminal();
-    let ended_at = if is_terminal {
-        Some(now.as_str())
-    } else {
-        None
-    };
+    let ended_at = status.is_terminal().then_some(now.as_str());
 
     // Always clear blocked_on — the only way to enter Waiting (which sets
-    // blocked_on) is through set_waiting_blocked_on().
-    conn.execute(
+    // blocked_on) is through set_waiting_on().
+    Ok(conn.execute(
         "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
-             ended_at = :ended_at, blocked_on = NULL, error = :error WHERE id = :id",
+             ended_at = :ended_at, blocked_on = NULL, error = :error \
+         WHERE id = :id AND (:only_from IS NULL OR status = :only_from)",
         named_params![
             ":status": status,
             ":result_summary": result_summary,
             ":ended_at": ended_at,
             ":error": error,
             ":id": workflow_run_id,
+            ":only_from": only_from,
         ],
-    )?;
-    Ok(())
+    )?)
 }
 
-pub fn set_waiting_blocked_on(
+/// [`update_workflow_status`], guarded like runkon's run-status writes: a run that already
+/// ended keeps its status, and a `cancelling` run can only become `cancelled`. The write is a
+/// compare-and-set on the status it read, so an engine that ends the run meanwhile wins.
+pub fn update_workflow_status_guarded(
     conn: &Connection,
     workflow_run_id: &str,
-    blocked_on: &crate::workflow::BlockedOn,
+    status: WorkflowRunStatus,
+    result_summary: Option<&str>,
+    error: Option<&str>,
+) -> Result<RunStatusWrite> {
+    reject_waiting_status(&status)?;
+    // A few tries, in case another writer changes the status between the read and the write.
+    for _ in 0..3 {
+        let current: WorkflowRunStatus = conn
+            .query_row(
+                "SELECT status FROM workflow_runs WHERE id = ?1",
+                [workflow_run_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ConductorError::Workflow(format!("Workflow run not found: {workflow_run_id}"))
+            })?;
+        if !current.can_transition_to(&status) {
+            return Ok(RunStatusWrite::Kept { status: current });
+        }
+        let changed = write_status(
+            conn,
+            workflow_run_id,
+            &status,
+            result_summary,
+            error,
+            Some(&current),
+        )?;
+        if changed > 0 {
+            return Ok(RunStatusWrite::Applied);
+        }
+    }
+    Err(ConductorError::Workflow(format!(
+        "Workflow run {workflow_run_id}: its status kept changing; {status} was not written"
+    )))
+}
+
+/// Set the run waiting at `waiting_on`. The value is stored in the `blocked_on` column in
+/// runkon's `WaitingOn` shape, as the engine writes it.
+pub fn set_waiting_on(
+    conn: &Connection,
+    workflow_run_id: &str,
+    waiting_on: &crate::workflow::WaitingOn,
 ) -> Result<()> {
-    let json = serde_json::to_string(blocked_on)
-        .map_err(|e| ConductorError::Workflow(format!("Failed to serialize blocked_on: {e}")))?;
+    let json = serde_json::to_string(waiting_on)
+        .map_err(|e| ConductorError::Workflow(format!("Failed to serialize waiting_on: {e}")))?;
     conn.execute(
             "UPDATE workflow_runs SET status = :status, blocked_on = :blocked_on WHERE id = :id",
             named_params![":status": WorkflowRunStatus::Waiting, ":blocked_on": json, ":id": workflow_run_id],
@@ -442,13 +523,23 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         }
     }
 
-    update_workflow_status(
+    // The run may have ended while its steps were cancelled: its status stands. If it ended
+    // `cancelled` the cancel took effect; otherwise the person hears that it came too late.
+    match update_workflow_status_guarded(
         conn,
         run_id,
         WorkflowRunStatus::Cancelled,
         Some(reason),
         None,
-    )
+    )? {
+        RunStatusWrite::Applied
+        | RunStatusWrite::Kept {
+            status: WorkflowRunStatus::Cancelled,
+        } => Ok(()),
+        RunStatusWrite::Kept { status } => Err(ConductorError::Workflow(format!(
+            "Run {run_id} already ended {status}; it was not cancelled"
+        ))),
+    }
 }
 
 /// Writes accumulated metrics to the `workflow_runs` row.
