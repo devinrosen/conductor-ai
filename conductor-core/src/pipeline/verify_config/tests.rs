@@ -1091,16 +1091,8 @@ fn test_when_rejections() {
         Some(1),
         "`test_when` must be an array of tables, written [[test_when]]",
     );
-    rejects(
-        "test_when = \"x\"",
-        Some(1),
-        "must be an array of tables",
-    );
-    rejects(
-        "test_when = [\"x\"]",
-        Some(1),
-        "must be an array of tables",
-    );
+    rejects("test_when = \"x\"", Some(1), "must be an array of tables");
+    rejects("test_when = [\"x\"]", Some(1), "must be an array of tables");
 }
 
 // --- shell output ------------------------------------------------------------------------

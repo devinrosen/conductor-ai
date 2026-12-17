@@ -441,8 +441,14 @@ fn path_globs_match_by_segment() {
     no("a?.txt", "a.txt");
     no("a?b", "a/b");
     // An exact path, and a trailing slash as `/**`.
-    yes(".conductor/scripts/ios-ui-test.sh", ".conductor/scripts/ios-ui-test.sh");
-    no(".conductor/scripts/ios-ui-test.sh", ".conductor/scripts/ios-ui-test.shx");
+    yes(
+        ".conductor/scripts/ios-ui-test.sh",
+        ".conductor/scripts/ios-ui-test.sh",
+    );
+    no(
+        ".conductor/scripts/ios-ui-test.sh",
+        ".conductor/scripts/ios-ui-test.shx",
+    );
     yes("ui/", "ui/x/y.swift");
     no("ui/", "uix/y.swift");
     // Case-sensitive and literal otherwise.
