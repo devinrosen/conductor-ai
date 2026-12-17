@@ -16,14 +16,14 @@ version = "0.33.3"
 # commit-message` and `pr-body` (#3708; an older conductor merges nothing and opens PRs with
 # --fill bodies). Set to "0.31.0" since the 0.31.0 release: check-pr-ready.sh and
 # record-review-acceptance.sh call `conductor pipeline review-acceptance` (#3853; with an older
-# conductor no findings are accepted). To ask for a raise with a later release, add a line
-# `Raise it to "X.Y.Z" with the X.Y.Z release`: scripts/release/bump.sh X.Y.Z refuses
-# until min_conductor is X.Y.Z.
-# Raise it to "0.34.0" with the 0.34.0 release: detect-removed-tests.sh calls `conductor
-# pipeline removed-tests` and `pr-body --section removed-tests` (#3986; an older conductor lists
-# no removed or flipped tests), and review-state reads `sign_off` (an older conductor drops the
-# flag, so a sign-off finding is posted as REQUEST_CHANGES and never stops iterate-pr for a person).
-min_conductor = "0.31.0"
+# conductor no findings are accepted). Set to "0.34.0" since the 0.34.0 release:
+# detect-removed-tests.sh calls `conductor pipeline removed-tests` and `pr-body --section
+# removed-tests` (#3986; an older conductor lists no removed or flipped tests), and review-state
+# reads `sign_off` (an older conductor drops the flag, so a sign-off finding is posted as
+# REQUEST_CHANGES and never stops iterate-pr for a person). To ask for a raise with a later
+# release, add a line `Raise it to "X.Y.Z" with the X.Y.Z release`: scripts/release/bump.sh
+# X.Y.Z refuses until min_conductor is X.Y.Z.
+min_conductor = "0.34.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.
 # scripts/release/package-base.sh fails on an entry that matches no file, so a stale entry
