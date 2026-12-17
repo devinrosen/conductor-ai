@@ -20,7 +20,7 @@ What conductor is now, and what that means for what gets built. It supersedes [V
 ## Surfaces
 
 - **Claude, through MCP,** is how the owner works with conductor day to day. New features for people go to MCP first.
-- **The Apple app** ([conductor-apple](https://github.com/devinrosen/conductor-apple)) is how a person sees and answers conductor outside a Claude session. On the iPhone it covers what needs a person away from the desk: gates, sign-offs, failures, the queue and run progress. On the Mac it grows into the desktop surface: first a menu bar app, then a native Mac window with what the desk needs that the phone doesn't, such as a run's step log. `conductor-web` is the API server behind it and keeps only the routes the app uses.
+- **The Apple app** is how a person sees and answers conductor outside a Claude session. On the iPhone it covers what needs a person away from the desk: gates, sign-offs, failures, the queue and run progress. On the Mac it grows into the desktop surface: first a menu bar app, then a native Mac window with what the desk needs that the phone doesn't, such as a run's step log. `conductor-web` is the API server behind it and keeps only the routes the app uses.
 - **The CLI** is for setup, scripts and the pipeline's own steps.
 - **The TUI is frozen** (decided 2026-12-17): it builds and gets fixes, and loses what nobody uses, but gets no new features. It reads one machine's database directly, so it stays the tool for looking at a machine over SSH; the desktop surface is the Mac app.
 - **No web pages.** They were removed in 0.30.0, with the web-based desktop app; the native Mac app above replaces that, on `conductor-web`'s API.
