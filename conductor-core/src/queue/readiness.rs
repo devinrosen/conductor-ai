@@ -818,9 +818,18 @@ fn own_run_usage_limit(conn: &Connection, item: &QueueItem) -> Option<ResourceWa
     }
 }
 
+/// Whether `item` is parked because its ready check held it as not ready, with no `after`: it
+/// gets its blockers listed as `waiting_on`, so a person can see what it will wait for once
+/// started, but its state stays parked (#3979).
+fn is_held(item: &QueueItem) -> bool {
+    item.after.is_none() && super::park_kind(item) == Some(super::ParkKind::NotReady)
+}
+
 /// Evaluate every item and return them in queue order. For an item that is `pending` or
 /// `ready`, the stored state follows the result (`pending` <-> `ready`); every other state
-/// belongs to the runner and is left alone, with no `gh` lookups made for it. A `gated` or
+/// belongs to the runner and is left alone, with no `gh` lookups made for it, except an item the
+/// ready check held as not ready ([`is_held`]): it is evaluated for its `waiting_on` (held items
+/// are few), and its state still isn't changed (#3979). A `gated` or
 /// `merging` item also gets the gate its run waits at (a `gated` one, instead, the answered
 /// gate whose run waits for a slot), and a `ready` or answered `merging` one the merge that
 /// holds it ([`merge_ahead`], [`super::lane`]). An item whose check is due or in flight stays
@@ -834,7 +843,11 @@ pub fn refresh(
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
         let mut waiting_on = Vec::new();
-        if matches!(item.state, QueueState::Pending | QueueState::Ready) && item.after.is_none() {
+        if is_held(item) {
+            waiting_on = evaluate(conn, config, item, lookup)?.waiting_on;
+        } else if matches!(item.state, QueueState::Pending | QueueState::Ready)
+            && item.after.is_none()
+        {
             let readiness = evaluate(conn, config, item, lookup)?;
             // An item isn't ready before its check passes (#3872).
             let want = if readiness.ready && !super::check::awaits_check(item) {
@@ -862,14 +875,17 @@ pub fn refresh(
 /// `ready`, like `refresh`, but the stored state stays. A blocker that only GitHub knows is done
 /// (a closing PR, or its own PR from its queue item or worktree branch, merged into the base) is
 /// still listed, as `not_merged`. (A GitHub ticket that is `closed` in the database is too:
-/// whether it was closed as completed isn't stored.)
+/// whether it was closed as completed isn't stored.) An item the ready check held as not ready
+/// gets its `waiting_on` the same way, and stays parked (#3979).
 pub fn snapshot(conn: &Connection, config: &Config) -> Result<Vec<StatusEntry>> {
     let mut items = list_items(conn)?;
     items.retain(|item| !item.state.is_finished());
     let mut blockers = Vec::with_capacity(items.len());
     for item in &mut items {
         let mut waiting_on = Vec::new();
-        if item.state == QueueState::Pending && item.after.is_none() {
+        if is_held(item) {
+            waiting_on = evaluate(conn, config, item, &StoredLookup)?.waiting_on;
+        } else if item.state == QueueState::Pending && item.after.is_none() {
             let readiness = evaluate(conn, config, item, &StoredLookup)?;
             if readiness.ready && !super::check::awaits_check(item) {
                 item.state = QueueState::Ready;

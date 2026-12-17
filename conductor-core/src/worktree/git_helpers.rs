@@ -207,6 +207,31 @@ pub(super) fn resolve_base_branch(repo_path: &str, configured_default: &str) -> 
     configured_default.to_string()
 }
 
+/// Fetch `origin` and fast-forward the checkout at `repo_path`'s default branch to
+/// `origin/<default>`, as worktree creation does to its base (#3979). The queue runs its ready
+/// check from the checkout, so this makes the check load the pipeline base `origin` pins.
+///
+/// A dirty checkout is never touched (only a warning says so); a checkout on another branch has
+/// only its local default branch fast-forwarded; a diverged one is left with a warning. A failed
+/// fetch is a warning, not an error. Returns the warnings.
+pub(crate) fn sync_checkout_to_origin(
+    repo_path: &str,
+    configured_default: &str,
+) -> Result<Vec<String>> {
+    let base_branch = resolve_base_branch(repo_path, configured_default);
+    let update = ensure_base_up_to_date_with_fetch_control(
+        repo_path,
+        &base_branch,
+        BaseUpdateOptions {
+            force_dirty: true,
+            pre_verified_clean: false,
+            require_remote_base: false,
+        },
+        true,
+    )?;
+    Ok(update.warnings)
+}
+
 /// Check if a local branch exists.
 pub(super) fn branch_exists(repo_path: &str, branch: &str) -> bool {
     git_in(repo_path)
@@ -1399,5 +1424,48 @@ mod tests {
         assert!(branches.contains(&"release/0.16.0".to_string()));
         assert!(branches.contains(&"feat/test".to_string()));
         assert!(!branches.contains(&"HEAD".to_string()));
+    }
+
+    #[test]
+    fn sync_checkout_to_origin_fast_forwards_a_lagging_checkout() {
+        use crate::pipeline::pin::read_pin;
+        use crate::test_helpers::{git_rev, lagging_checkout};
+        let dir = TempDir::new().unwrap();
+        let checkout = lagging_checkout(dir.path());
+        let path = checkout.to_str().unwrap();
+        assert_eq!(read_pin(&checkout).unwrap().as_deref(), Some("0.32.0"));
+
+        let warnings = sync_checkout_to_origin(path, "main").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read_pin(&checkout).unwrap().as_deref(), Some("0.33.1"));
+        assert_eq!(git_rev(&checkout, "HEAD"), git_rev(&checkout, "origin/main"));
+        // The check now loads origin's definition, with the queue_blockers input.
+        let def = crate::workflow::load_def_by_name(path, path, "qualify-ticket-comment").unwrap();
+        assert!(def.inputs.iter().any(|i| i.name == "queue_blockers"));
+    }
+
+    #[test]
+    fn sync_checkout_to_origin_leaves_a_dirty_checkout_alone() {
+        use crate::pipeline::pin::{read_pin, read_pin_at_ref};
+        use crate::test_helpers::{git_rev, lagging_checkout};
+        let dir = TempDir::new().unwrap();
+        let checkout = lagging_checkout(dir.path());
+        let path = checkout.to_str().unwrap();
+        fs::write(checkout.join("notes.txt"), "edited\n").unwrap();
+        let before = git_rev(&checkout, "HEAD");
+
+        let warnings = sync_checkout_to_origin(path, "main").unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("uncommitted changes")),
+            "{warnings:?}"
+        );
+        assert_eq!(git_rev(&checkout, "HEAD"), before);
+        assert_eq!(fs::read_to_string(checkout.join("notes.txt")).unwrap(), "edited\n");
+        assert_eq!(read_pin(&checkout).unwrap().as_deref(), Some("0.32.0"));
+        // The fetch still happened, so the runner can name origin's pin.
+        assert_eq!(
+            read_pin_at_ref(&checkout, "origin/main").unwrap().as_deref(),
+            Some("0.33.1")
+        );
     }
 }

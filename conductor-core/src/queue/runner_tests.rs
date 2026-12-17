@@ -204,6 +204,9 @@ struct FakeHost {
     check_launch_fails: Cell<bool>,
     /// Each `queue.items_not_ready` announcement: the labels and the dedup key.
     not_ready: RefCell<Vec<(Vec<String>, String)>>,
+    /// Each `sync_checkout` call: the repo's id and how many checks had launched before it
+    /// (#3979).
+    checkout_syncs: RefCell<Vec<(String, usize)>>,
     lookup: HostLookup,
 }
 
@@ -241,6 +244,7 @@ impl FakeHost {
             check_inputs: RefCell::default(),
             check_launch_fails: Cell::new(false),
             not_ready: RefCell::default(),
+            checkout_syncs: RefCell::default(),
             lookup: HostLookup::default(),
         }
     }
@@ -536,6 +540,14 @@ impl QueueHost for FakeHost {
         }
         self.base_syncs.borrow_mut().push(item.id.clone());
         Ok(())
+    }
+
+    fn sync_checkout(&self, _: &Connection, _: &Config, repo: &Repo) -> Vec<String> {
+        let launched = self.check_launches.borrow().len();
+        self.checkout_syncs
+            .borrow_mut()
+            .push((repo.id.clone(), launched));
+        Vec::new()
     }
 }
 
@@ -5547,6 +5559,123 @@ fn the_check_is_told_a_blocker_that_isnt_queued_cant_be_resolved() {
         blockers.contains("the queue can't resolve it"),
         "{blockers}"
     );
+}
+
+#[test]
+fn a_check_brings_the_checkout_up_to_date_first_once_a_minute() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1", "2", "3"]);
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(
+        *f.host.checkout_syncs.borrow(),
+        vec![(repo.id.clone(), 0)],
+        "synced before the check launched"
+    );
+
+    // The next check within the minute doesn't fetch again.
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_launches(), 2);
+    assert_eq!(f.host.checkout_syncs.borrow().len(), 1);
+
+    // A check after the window syncs again, before it launches.
+    f.host
+        .advance(check::CHECKOUT_SYNC_EVERY.as_secs() as i64 + 1);
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_launches(), 3);
+    assert_eq!(
+        *f.host.checkout_syncs.borrow(),
+        vec![(repo.id.clone(), 0), (repo.id.clone(), 2)]
+    );
+}
+
+#[test]
+fn a_check_without_the_blockers_input_is_noted_once_per_repo() {
+    let f = Fixture::new(0);
+    f.write_check_def(false);
+    f.add_checked(&["1", "2"]);
+    let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_launches(), 2);
+    assert_eq!(
+        f.state.borrow().blockers_input_missing_logged,
+        HashSet::from([repo.id.clone()])
+    );
+
+    // The helper logs the first time only, per repo.
+    let mut logged = HashSet::new();
+    assert!(check::note_blockers_input_missing(&mut logged, &repo));
+    assert!(!check::note_blockers_input_missing(&mut logged, &repo));
+    let other = Repo {
+        id: "other".into(),
+        ..repo.clone()
+    };
+    assert!(check::note_blockers_input_missing(&mut logged, &other));
+}
+
+#[test]
+fn a_check_with_the_blockers_input_isnt_noted() {
+    let f = Fixture::new(0);
+    f.write_check_def(true);
+    f.add_checked(&["1"]);
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert!(f.state.borrow().blockers_input_missing_logged.is_empty());
+}
+
+#[test]
+fn a_held_item_shows_the_blockers_it_will_wait_for() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1", "2"]);
+    let t1 = f.item(1).ticket_id;
+    let t2 = f.item(2).ticket_id;
+    crate::test_helpers::insert_blocks_edge(&f.conn, &t1, &t2);
+
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    f.finish_check(
+        &f.last_check_run(),
+        &["has_open_questions"],
+        "- Which endpoint should the export call?",
+    );
+    f.tick();
+    let held = f.item(2);
+    assert_eq!(held.state, QueueState::Parked);
+    assert_eq!(held.shown_state(), "not-ready");
+
+    let blocked = |entries: &[StatusEntry]| {
+        let entry = entries
+            .iter()
+            .find(|e| e.item.id == held.id)
+            .expect("the held item is listed");
+        assert_eq!(entry.item.state, QueueState::Parked, "its state is unchanged");
+        entry
+            .waiting_on
+            .iter()
+            .map(|w| format!("{}#{}", w.repo_slug, w.source_id))
+            .collect::<Vec<_>>()
+    };
+    let entries = snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(blocked(&entries), ["alpha#1"]);
+    let json = status_json(&entries, &RunnerStatus::default());
+    let item = json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == held.id.as_str())
+        .unwrap();
+    assert_eq!(item["waiting_on"][0]["ticket"], "1");
+
+    let refreshed = readiness::refresh(&f.conn, &f.config, &f.host.lookup).unwrap();
+    assert_eq!(blocked(&refreshed), ["alpha#1"]);
+    assert_eq!(f.item(2).state, QueueState::Parked, "refresh leaves it parked");
 }
 
 #[test]

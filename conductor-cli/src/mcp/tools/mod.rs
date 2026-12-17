@@ -689,7 +689,7 @@ fn all_tools() -> Vec<Tool> {
             "The machine-wide milestone queue: each item's state (pending, ready, running, \
              gated, approved, merging, merged, closed, parked, failed, cancelled), base branch, \
              workflow, run, PR and, for a waiting item, the blocking tickets it waits on \
-             (any repo). Finished (merged, closed and cancelled) items are left out by default and \
+             (any repo; for an item held as not ready, the ones it will wait for once started). Finished (merged, closed and cancelled) items are left out by default and \
              counted in `finished_hidden`; `all: true` returns every item. \
              `needs_person` is true when the item's run or merge waits at a gate a person has \
              to answer, it failed, it needs a sign-off, or its run found it already fixed, and \
