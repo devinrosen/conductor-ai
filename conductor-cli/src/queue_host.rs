@@ -323,6 +323,46 @@ pub fn fixing(
     ))
 }
 
+/// `queue hold`: hold an item's merge until the queued ticket `after` names merges, or with
+/// `clear` end the hold (the checks live in [`queue::hold_item`] and [`queue::clear_hold`]). The
+/// one path the CLI and `conductor_queue_hold` share. Returns the message to print.
+pub fn hold(
+    conn: &Connection,
+    spec: &str,
+    after: Option<&str>,
+    clear: bool,
+) -> anyhow::Result<String> {
+    if clear {
+        let item = queue::clear_hold(conn, spec)?;
+        return Ok(format!(
+            "Ended the hold on {}'s merge: it merges at its turn once it is approved.",
+            item.label()
+        ));
+    }
+    let after = after.ok_or_else(|| anyhow::anyhow!("give --after <ticket>, or clear the hold"))?;
+    let outcome = queue::hold_item(conn, spec, after)?;
+    let label = outcome.item.label();
+    let other = &outcome.after;
+    let replaced = outcome
+        .replaced
+        .as_deref()
+        .map(|old| format!(" It replaces the hold after {old}."))
+        .unwrap_or_default();
+    if outcome.after_done {
+        return Ok(format!(
+            "{other} is already done, so the hold on {label}'s merge is released at the queue \
+             runner's next poll.{replaced}"
+        ));
+    }
+    Ok(format!(
+        "Held {label}'s merge until {other} merges. {label} stays {state} and its run goes on; \
+         its merge starts once {other} has merged. If {other} fails, needs a person or leaves \
+         the queue, {label} is parked as a failed merge once it is approved. End the hold with \
+         `conductor queue hold {label} --clear`.{replaced}",
+        state = outcome.item.state
+    ))
+}
+
 /// `queue approve`: record a person's sign-off on an item whose PR's review was a COMMENT, or
 /// start an item its check held as not ready anyway (the checks live in
 /// [`queue::approve_item`]). The one path the CLI and `conductor_queue_approve` share. Returns

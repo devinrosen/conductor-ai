@@ -6775,3 +6775,506 @@ fn a_stop_waits_for_the_base_check_in_flight_and_keeps_heartbeating() {
     let heartbeat = DateTime::parse_from_rfc3339(&heartbeat).unwrap();
     assert!((f.host.now() - heartbeat.with_timezone(&Utc)).num_seconds() <= 1);
 }
+
+// ---------------------------------------------------------------------------------------
+// Holding an item's merge until another merges (#3933)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// `queue hold <label> --after <after>`.
+    fn hold(&self, label: &str, after: &str) -> Result<HoldOutcome> {
+        hold_item(&self.conn, label, after)
+    }
+
+    /// The message of a refused `queue hold`.
+    fn hold_refused(&self, label: &str, after: &str) -> String {
+        match self.hold(label, after) {
+            Err(ConductorError::InvalidInput(message)) => message,
+            other => panic!("expected {label} --after {after} refused, got {other:?}"),
+        }
+    }
+
+    /// The `verify-and-merge` launches so far, by item id.
+    fn merged_items(&self) -> Vec<String> {
+        self.host
+            .merge_launches
+            .borrow()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+#[test]
+fn a_held_item_merges_only_after_the_item_it_waits_for_merged() {
+    let f = Fixture::new(2);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Running);
+    let outcome = f.hold("alpha#1", "alpha#2").unwrap();
+    assert_eq!(outcome.after, "alpha#2");
+    assert!(!outcome.after_done);
+    assert_eq!(outcome.replaced, None);
+    // A running item's run isn't touched by the hold.
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(
+        one.hold.as_ref().map(|h| h.item_id.as_str()),
+        Some(f.item(2).id.as_str())
+    );
+    assert_eq!(f.launches(), 1);
+
+    // alpha#1 is approved but doesn't merge, and doesn't hold alpha#2 back from starting.
+    f.finish_approved(1);
+    let report = f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(report.merges_started.is_empty());
+    assert_eq!(report.started, vec![f.item(2).id]);
+
+    // alpha#2 comes after alpha#1 in the queue, and merges first.
+    f.finish_approved(2);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![f.item(2).id]);
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert_eq!(f.merged_items(), vec![f.item(2).id]);
+
+    let merge = f.item(2).merge_run_id.unwrap();
+    f.set_run_status(&merge, "completed");
+    let report = f.tick();
+    assert_eq!(f.item(2).state, QueueState::Merged);
+    // The hold is released. alpha#1 gets the new base checked first (#3934), then merges.
+    assert_eq!(f.item(1).hold, None);
+    let mut started = report.merges_started;
+    if started.is_empty() {
+        started = f.tick().merges_started;
+    }
+    assert_eq!(started, vec![f.item(1).id]);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Merging);
+    assert_eq!(one.hold, None);
+    assert_eq!(f.merged_items(), vec![f.item(2).id, one.id.clone()]);
+}
+
+#[test]
+fn a_held_approved_item_parks_as_a_failed_merge_when_the_other_fails() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    f.finish_approved(1);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert_eq!(f.item(2).state, QueueState::Running);
+    let parked_before = f.host.parked.borrow().len();
+
+    let run = f.item(2).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "tests failed", 0);
+    f.tick();
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(one.hold, None);
+    assert_eq!(one.hold_ended, None);
+    assert_eq!(park_kind(&one), Some(ParkKind::Failed));
+    assert!(needs_person(&one, None));
+    request_agrees(&f, &one);
+    let reason = one.parked_reason.clone().unwrap();
+    assert!(
+        reason.starts_with("alpha#2, which its merge waited on, failed: ")
+            && reason.contains("tests"),
+        "{reason}"
+    );
+    let parked = f.host.parked.borrow();
+    assert_eq!(parked.len(), parked_before + 2, "{parked:?}");
+    assert!(parked
+        .iter()
+        .any(|(label, r, _, _)| label == "alpha#1" && *r == reason));
+    drop(parked);
+    // A failed merge: the retry runs the merge again.
+    let plan = retry_plan(&f.conn, &one).unwrap().unwrap();
+    assert_eq!(
+        plan.recommended().map(|o| o.action),
+        Some(RetryAction::MergeAgain)
+    );
+    assert!(f.merged_items().is_empty());
+
+    let outcome = retry_spec(&f.conn, "alpha#1", None).unwrap();
+    assert_eq!(outcome.action, RetryAction::MergeAgain);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![one.id]);
+}
+
+#[test]
+fn a_held_running_item_runs_on_and_parks_once_approved_when_the_other_fails() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    f.fail("alpha#2");
+    f.tick();
+    let one = f.item(1);
+    // Its run goes on; the reason waits for it to be approved.
+    assert_eq!(one.state, QueueState::Running);
+    assert_eq!(one.hold, None);
+    let ended = one.hold_ended.clone().unwrap();
+    assert!(
+        ended.starts_with("alpha#2, which its merge waited on, failed: "),
+        "{ended}"
+    );
+    assert!(!needs_person(&one, None));
+    assert!(!f.host.parked.borrow().iter().any(|(l, ..)| l == "alpha#1"));
+
+    f.finish_approved(1);
+    let report = f.tick();
+    assert!(report.merges_started.is_empty());
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    assert_eq!(one.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(one.parked_reason.as_deref(), Some(ended.as_str()));
+    assert_eq!(one.hold_ended, None);
+    assert!(f.merged_items().is_empty());
+    assert!(f
+        .host
+        .parked
+        .borrow()
+        .iter()
+        .any(|(l, r, _, _)| l == "alpha#1" && *r == ended));
+}
+
+#[test]
+fn a_hold_ends_when_the_other_item_needs_a_sign_off_or_leaves() {
+    for case in ["sign-off", "removed", "cancelled"] {
+        let f = Fixture::new(3);
+        let one = f.item(1).id;
+        set_state(&f.conn, &one, QueueState::Approved, None).unwrap();
+        f.hold("alpha#1", "alpha#3").unwrap();
+        f.tick();
+        assert_eq!(f.item(1).state, QueueState::Approved, "{case}");
+        let three = f.item(3).id;
+        match case {
+            "sign-off" => park_item(
+                &f.conn,
+                &three,
+                "needs sign-off",
+                ParkedFrom::Merge,
+                None,
+                Some(SignOff::Needed),
+                None,
+            )
+            .unwrap(),
+            "removed" => {
+                remove_item(&f.conn, &three).unwrap();
+            }
+            _ => set_state(&f.conn, &three, QueueState::Cancelled, None).unwrap(),
+        }
+        f.tick();
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{case}");
+        assert_eq!(item.parked_from, Some(ParkedFrom::Merge), "{case}");
+        let want = if case == "sign-off" {
+            "alpha#3, which its merge waited on, needs a sign-off"
+        } else {
+            "alpha#3, which its merge waited on, left the queue before it merged; retry \
+             alpha#1 to merge it anyway"
+        };
+        assert_eq!(item.parked_reason.as_deref(), Some(want), "{case}");
+        assert!(f.merged_items().is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn clearing_a_hold_lets_the_merge_start() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    f.finish_approved(1);
+    f.tick();
+    assert_eq!(f.item(1).state, QueueState::Approved);
+    assert!(f.merged_items().is_empty());
+
+    let cleared = clear_hold(&f.conn, "alpha#1").unwrap();
+    assert_eq!(cleared.hold, None);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+    // Nothing left to clear.
+    let err = clear_hold(&f.conn, "alpha#1").unwrap_err().to_string();
+    assert!(err.contains("no hold"), "{err}");
+}
+
+#[test]
+fn clearing_an_ended_hold_lets_the_item_merge_instead_of_parking() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    f.fail("alpha#2");
+    f.tick();
+    assert!(f.item(1).hold_ended.is_some());
+    clear_hold(&f.conn, "alpha#1").unwrap();
+    assert_eq!(f.item(1).hold_ended, None);
+    f.finish_approved(1);
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![f.item(1).id]);
+}
+
+#[test]
+fn hold_refuses_what_it_cannot_hold_and_changes_nothing() {
+    let f = Fixture::new(6);
+    f.fail("alpha#1");
+    let message = f.hold_refused("alpha#1", "alpha#2");
+    assert!(message.contains("retry alpha#1 --after"), "{message}");
+    set_state(&f.conn, &f.item(2).id, QueueState::Merging, None).unwrap();
+    let message = f.hold_refused("alpha#2", "alpha#3");
+    assert!(message.contains("its merge already started"), "{message}");
+    set_state(&f.conn, &f.item(3).id, QueueState::Merged, None).unwrap();
+    let message = f.hold_refused("alpha#3", "alpha#4");
+    assert!(message.contains("no merge left"), "{message}");
+    set_state(&f.conn, &f.item(3).id, QueueState::Failed, None).unwrap();
+    assert!(f
+        .hold_refused("alpha#3", "alpha#4")
+        .contains("only an item that hasn't failed"));
+
+    assert!(f.hold_refused("alpha#4", "alpha#4").contains("itself"));
+    assert!(f
+        .hold_refused("alpha#4", "alpha#9")
+        .contains("queue it first"));
+    // A target that needs a person now.
+    let message = f.hold_refused("alpha#4", "alpha#1");
+    assert!(
+        message.contains("conductor queue fixing alpha#1"),
+        "{message}"
+    );
+    assert_eq!(f.item(4).hold, None);
+
+    // A cycle through another hold.
+    f.hold("alpha#5", "alpha#6").unwrap();
+    let message = f.hold_refused("alpha#6", "alpha#5");
+    assert!(
+        message.contains("alpha#5 can't merge before alpha#6 (alpha#6 -> alpha#5)"),
+        "{message}"
+    );
+    assert_eq!(f.item(6).hold, None);
+
+    // A second hold replaces the first.
+    let outcome = f.hold("alpha#5", "alpha#4").unwrap();
+    assert_eq!(outcome.replaced.as_deref(), Some("alpha#6"));
+    assert_eq!(f.item(5).hold.map(|h| h.item_id), Some(f.item(4).id));
+}
+
+#[test]
+fn a_hold_after_an_item_that_already_merged_is_released_at_the_next_poll() {
+    let f = Fixture::new(2);
+    set_state(&f.conn, &f.item(2).id, QueueState::Merged, None).unwrap();
+    let outcome = f.hold("alpha#1", "alpha#2").unwrap();
+    assert!(outcome.after_done);
+    f.tick();
+    assert_eq!(f.item(1).hold, None);
+}
+
+#[test]
+fn remove_takes_out_a_held_approved_item_but_not_an_unheld_or_merging_one() {
+    let f = Fixture::new(4);
+    for n in [1, 3] {
+        set_state(&f.conn, &f.item(n).id, QueueState::Approved, None).unwrap();
+    }
+    set_state(&f.conn, &f.item(4).id, QueueState::Merging, None).unwrap();
+    f.hold("alpha#1", "alpha#2").unwrap();
+
+    let preview = clear(&f.conn, &f.config, None, true).unwrap();
+    let removable: Vec<String> = preview.removed.iter().map(|i| i.label()).collect();
+    assert!(removable.contains(&"alpha#1".to_string()), "{removable:?}");
+    assert!(!removable.contains(&"alpha#3".to_string()), "{removable:?}");
+
+    for n in [3, 4] {
+        let err = remove_item(&f.conn, &f.item(n).id).unwrap_err().to_string();
+        assert!(err.contains("cancel its run"), "alpha#{n}: {err}");
+    }
+    let one = f.item(1).id;
+    remove_item(&f.conn, &one).unwrap();
+    assert!(find_item(&f.conn, &one).unwrap().is_none());
+}
+
+#[test]
+fn a_held_item_shows_its_hold_and_needs_no_person() {
+    let f = Fixture::new(2);
+    let one = f.item(1);
+    set_state(&f.conn, &one.id, QueueState::Approved, None).unwrap();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    let one = f.item(1);
+    assert!(!needs_person(&one, None));
+    request_agrees(&f, &one);
+    for entries in [
+        readiness::refresh(&f.conn, &f.config, &NoLookup).unwrap(),
+        readiness::snapshot(&f.conn, &f.config).unwrap(),
+    ] {
+        let entry = &entries[0];
+        assert!(!entry.needs_person());
+        let after = entry.waiting_after.clone().unwrap();
+        assert!(after.hold);
+        assert_eq!(after.label(), "alpha#2");
+        assert_eq!(after.action, RetryAction::MergeAgain);
+        assert_eq!(after.then(), "merge");
+        // alpha#2 isn't held back by the approved alpha#1: its merge waits for alpha#2's.
+        assert!(entries[1].waiting_for_merge.is_none());
+    }
+    let entries = readiness::snapshot(&f.conn, &f.config).unwrap();
+    assert_eq!(
+        entries[0].wait,
+        Some(crate::waits::Wait::Resource(
+            crate::waits::ResourceWait::Merge {
+                ticket: "alpha#2".into(),
+                pr: None,
+            }
+        ))
+    );
+    let status = QueueStatusItem::from(&entries[0]);
+    assert!(status.waiting_after.unwrap().hold);
+    assert!(!status.needs_person);
+    // A retry of a held item that didn't fail doesn't call the hold a retry.
+    let err = retry_spec(&f.conn, "alpha#1", None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not failed"), "{err}");
+}
+
+#[test]
+fn a_held_item_that_fails_shows_its_failure_not_the_hold() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "boom", 0);
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    // The park keeps the hold, which `queue status` leaves out while the item is parked.
+    assert!(one.hold.is_some());
+    let entries = readiness::snapshot(&f.conn, &f.config).unwrap();
+    assert!(entries[0].needs_person());
+    assert_eq!(entries[0].waiting_after, None);
+    let status = QueueStatusItem::from(&entries[0]);
+    assert!(status.needs_person);
+    assert_eq!(status.waiting_after, None);
+
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
+    let entries = readiness::snapshot(&f.conn, &f.config).unwrap();
+    assert!(entries[0].waiting_after.as_ref().is_some_and(|a| a.hold));
+}
+
+#[test]
+fn a_hold_keeps_waiting_while_the_other_item_is_still_on_its_way() {
+    for case in [
+        "being fixed",
+        "retry after",
+        "dependency",
+        "held for a person",
+    ] {
+        let f = Fixture::new(3);
+        f.hold("alpha#1", "alpha#2").unwrap();
+        let two = f.item(2).id;
+        match case {
+            "being fixed" => {
+                f.fail("alpha#2");
+                f.mark("alpha#2", "on it", f.host.now()).unwrap();
+            }
+            "retry after" => {
+                f.fail("alpha#2");
+                f.retry_after("alpha#2", RetryRequest::Default, "alpha#3")
+                    .unwrap();
+            }
+            "dependency" => park_item(
+                &f.conn,
+                &two,
+                "waiting on alpha#3",
+                ParkedFrom::Dependency,
+                Some(&f.item(3).id),
+                None,
+                None,
+            )
+            .unwrap(),
+            _ => park_item(
+                &f.conn,
+                &two,
+                &format!("{MERGE_HOLD_PREFIX}QA merges this PR"),
+                ParkedFrom::Merge,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        }
+        // Only the hold pass, so nothing else moves alpha#2 first.
+        super::hold::release_holds(&f.conn, &f.config, &f.host, &mut TickReport::default())
+            .unwrap();
+        let one = f.item(1);
+        assert_eq!(one.hold.map(|h| h.item_id), Some(two), "{case}");
+        assert_eq!(one.hold_ended, None, "{case}");
+    }
+}
+
+#[test]
+fn a_hold_ends_when_the_other_item_is_already_fixed_or_not_ready() {
+    for case in ["already fixed", "not ready"] {
+        let f = Fixture::new(2);
+        let one = f.item(1).id;
+        set_state(&f.conn, &one, QueueState::Approved, None).unwrap();
+        f.hold("alpha#1", "alpha#2").unwrap();
+        let two = f.item(2).id;
+        let found = AlreadyFixed {
+            run_id: "run2".into(),
+            base: "main".into(),
+            fixed_by: None,
+            comment_url: None,
+        };
+        let already_fixed = (case == "already fixed").then_some(&found);
+        park_item(
+            &f.conn,
+            &two,
+            case,
+            ParkedFrom::Run,
+            None,
+            None,
+            already_fixed,
+        )
+        .unwrap();
+        if already_fixed.is_none() {
+            f.conn
+                .execute(
+                    "UPDATE queue_items SET check_state = 'held' WHERE id = ?1",
+                    [&two],
+                )
+                .unwrap();
+        }
+        super::hold::release_holds(&f.conn, &f.config, &f.host, &mut TickReport::default())
+            .unwrap();
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{case}");
+        assert_eq!(item.parked_from, Some(ParkedFrom::Merge), "{case}");
+        let want = if case == "already fixed" {
+            "alpha#2, which its merge waited on, was found already fixed"
+        } else {
+            "alpha#2, which its merge waited on, isn't ready"
+        };
+        assert_eq!(item.parked_reason.as_deref(), Some(want), "{case}");
+    }
+}
+
+#[test]
+fn claim_merge_refuses_a_held_item_and_one_whose_hold_ended() {
+    let f = Fixture::new(2);
+    let one = f.item(1).id;
+    set_state(&f.conn, &one, QueueState::Approved, None).unwrap();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    assert!(!lane::claim_merge(&f.conn, &one).unwrap());
+
+    f.conn
+        .execute(
+            "UPDATE queue_items SET hold_item_id = NULL, hold_ticket_id = NULL, \
+             hold_ended = 'alpha#2 failed' WHERE id = ?1",
+            [&one],
+        )
+        .unwrap();
+    assert!(!lane::claim_merge(&f.conn, &one).unwrap());
+    assert_eq!(f.item(1).state, QueueState::Approved);
+
+    clear_hold(&f.conn, "alpha#1").unwrap();
+    assert!(lane::claim_merge(&f.conn, &one).unwrap());
+}

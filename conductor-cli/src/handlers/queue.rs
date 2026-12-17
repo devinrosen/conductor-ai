@@ -147,6 +147,14 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             "{}",
             crate::queue_host::fixing(conn, &ticket, note.as_deref(), hours, clear)?
         ),
+        QueueCommands::Hold {
+            ticket,
+            after,
+            clear,
+        } => println!(
+            "{}",
+            crate::queue_host::hold(conn, &ticket, after.as_deref(), clear)?
+        ),
         QueueCommands::Run { foreground: true } => run_foreground(conn, config)?,
         QueueCommands::Run { foreground: false } => {
             let exe = std::env::current_exe().context("failed to locate the conductor binary")?;
@@ -415,7 +423,11 @@ pub(crate) fn render_status_text(entries: &[StatusEntry], all: bool, painter: Pa
             } else {
                 ""
             };
-            format!("waiting on {} to merge{gone}, then {}", a.label(), a.then())
+            if a.hold {
+                format!("merge held until {} merges{gone}", a.label())
+            } else {
+                format!("waiting on {} to merge{gone}, then {}", a.label(), a.then())
+            }
         } else if let Some(b) = i.being_fixed_now() {
             format!("being fixed: {} (until {})", b.note, b.until_local())
         } else if e.shown_state() == ParkKind::NotReady.as_str() {
@@ -696,6 +708,8 @@ mod tests {
                 after: None,
                 being_fixed: None,
                 check: None,
+                hold: None,
+                hold_ended: None,
             },
             waiting_on: vec![],
             waiting_gate: None,
@@ -732,6 +746,7 @@ mod tests {
             state: Some(QueueState::Running),
             action: RetryAction::Resume,
             from_step: Some("verify".into()),
+            hold: false,
         });
         waiting
     }
@@ -766,6 +781,7 @@ mod tests {
                 "state": "running",
                 "action": "resume",
                 "from_step": "verify",
+                "hold": false,
             })
         );
         assert!(after["being_fixed"].is_null());
@@ -788,6 +804,19 @@ mod tests {
             text.contains("failed") && !text.contains("being fixed"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn status_text_shows_a_held_merge_with_nothing_after_it() {
+        let mut held = waiting_after();
+        held.item.state = QueueState::Approved;
+        let after = held.waiting_after.as_mut().unwrap();
+        after.action = RetryAction::MergeAgain;
+        after.from_step = None;
+        after.hold = true;
+        let text = plain_text(&[held]);
+        assert!(text.contains("merge held until alpha#3 merges"), "{text}");
+        assert!(!text.contains(", then"), "{text}");
     }
 
     /// The default rendering, without color.

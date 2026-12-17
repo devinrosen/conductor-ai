@@ -99,7 +99,9 @@ already fixed is `closed`: finished, with no PR merged.
   run, gate or merge is in flight (cancel the run first). An item whose own run has ended
   (cancelled, failed with no resume coming, completed, stopped) can be removed at once, even with
   the runner stopped and before it moves the item. A run whose engine died hasn't ended: start
-  the runner to resume it (see [After a restart](#after-a-restart)), then cancel it.
+  the runner to resume it (see [After a restart](#after-a-restart)), then cancel it. An
+  `approved` item whose merge is held (`queue hold`) hasn't started its merge, so it can be
+  removed.
 - `conductor queue clear [--repo <slug>] [--yes] [--json]` removes every pending, ready, failed
   and waiting item (only that repo's with `--repo`). Items whose run, gate or merge is in flight
   are kept and listed (cancel the run first to remove one). An item whose own run has ended is
@@ -119,10 +121,13 @@ already fixed is `closed`: finished, with no PR merged.
   [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
 - `conductor queue fixing <ticket> --note <text> [--for <hours>]` marks a failed item as being
   fixed, and `conductor queue fixing <ticket> --clear` removes the mark (same section).
+- `conductor queue hold <ticket> --after <other>` holds an unfinished item's merge until another
+  queued ticket merges, and `conductor queue hold <ticket> --clear` ends the hold (see
+  [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
 - MCP: `conductor_queue_run`, `conductor_queue_stop`, `conductor_queue_wait`,
   `conductor_queue_clear` (`repo`, `dry_run`), `conductor_queue_approve`,
-  `conductor_queue_retry` (with `after`) and `conductor_queue_fixing` (`ticket`, `note`,
-  `hours`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
+  `conductor_queue_retry` (with `after`), `conductor_queue_fixing` (`ticket`, `note`,
+  `hours`, `clear`) and `conductor_queue_hold` (`ticket`, `after`, `clear`). The plugin's `/conductor-queue-reset` skill walks through stopping,
   clearing and unpausing the queue with them.
 - `conductor needs-you` (MCP: `conductor_needs_you`) lists what needs a person across repos:
   the queue's items at a gate, failed, held for sign-off, not ready or already fixed, with gates
@@ -229,6 +234,10 @@ queue_check = false  # don't check this repo's tickets before they start (defaul
    over, or fails it again when the item it waited for can't merge, and ends the being-fixed
    marks that ran out, with a notification each (see
    [Retry after another item, and being fixed](#retry-after-another-item-and-being-fixed)).
+   Between the two it checks every merge hold: it clears a hold whose other ticket is done, and
+   ends one whose other ticket failed, needs a person or left the queue, parking the held item
+   as a failed merge if it is `approved` (see
+   [Holding a merge until another ticket merges](#holding-a-merge-until-another-ticket-merges)).
 5. Watches the ticket checks in flight, and re-reads the tickets held as not ready for a change
    (see [Checking tickets before they start](#checking-tickets-before-they-start)).
    Then gives free slots to the answered runs that wait for one, first answered first (see
@@ -238,7 +247,7 @@ queue_check = false  # don't check this repo's tickets before they start (defaul
    (see [Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
 7. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
    unblocks its dependents. Not while a ticket check or a base check is in flight, and not for an
-   item whose base still has base checks pending.
+   item whose base still has base checks pending or whose merge is held.
 8. Starts the next ticket check, when one is due and no item is `running` or `merging`. Once no
    check is due or in flight and some tickets are held, announces them all in one
    `queue.items_not_ready`.
@@ -324,8 +333,8 @@ There is no new admission check: the run was admitted when it started.
 An `approved` item is merged by `verify-and-merge` ([docs](workflow/verify-and-merge.md)), so
 nobody merges PRs by hand and the dependents that waited on the merge get going.
 
-- **One at a time.** The runner starts the first `approved` item in queue order only when no
-  other merge is running, so each merge sees the base the previous one left. The lane is outside
+- **One at a time.** The runner starts the first `approved` item in queue order whose merge
+  isn't held (`queue hold`) only when no other merge is running, so each merge sees the base the previous one left. The lane is outside
   `max_concurrent`: a merge neither counts toward it nor waits for a free slot. A merge that
   waits for a person lets others pass: see
   [A merge that waits at a gate](#a-merge-that-waits-at-a-gate).
@@ -694,6 +703,42 @@ The mark ends when:
 
 While the mark counts, the item counts as left to run: `queue wait` doesn't return
 `nothing_to_run` and `queue.empty` doesn't fire.
+
+### Holding a merge until another ticket merges
+
+Two PRs on the same base can be fine apart and break together: once the first merges, the second
+no longer builds. **`conductor queue hold <ticket> --after <other>`** (MCP: `conductor_queue_hold`)
+holds `<ticket>`'s merge until `<other>` merges or is closed as fixed (#3933). It is for an item
+that is `pending`, `ready`, `running`, `gated` or `approved`; a parked, failed, merging or finished
+item is refused.
+
+- The item keeps its state, its PR and its run: a ticket run already going keeps going, and only
+  its `verify-and-merge` waits. The approved items behind it in the queue may merge first.
+- `queue status` shows it with WAITS ON `merge held until <other> merges`, and the JSON has
+  `waiting_after` with `hold: true` and `action: merge_again`. It needs no person while it holds,
+  and `queue wait` doesn't return for it.
+- When `<other>` is done, the runner clears the hold at its next poll and the item merges at its
+  turn. `verify-and-merge` brings the new base in itself.
+- When `<other>` fails, needs a person (a sign-off, already fixed or not ready) or leaves the
+  queue, the hold ends with a reason such as `<other>, which its merge waited on, failed: <its
+  reason>`. An `approved` item is then parked as a failed merge at once, with a
+  `queue.item_parked` notification, and `queue retry` runs its merge again (`merge_again`, which
+  may ask for a sign-off again, as any merge can). An item that hasn't reached `approved` goes on
+  with its run and parks the same way once it does.
+- `conductor queue hold <ticket> --clear` ends the hold, and an ended one that hasn't parked the
+  item yet. Holding an item again replaces its hold.
+- `queue remove` and `queue clear` take out an `approved` item that only holds; they still refuse
+  one whose merge is in flight.
+
+It is refused, like `retry --after`, for a ticket that isn't queued, the item itself, a ticket that
+can't merge before the item (a cycle through `blocks` edges, `retry --after` waits and other
+holds) and a ticket that needs a person now. A ticket that already merged is accepted, and the
+hold is released at the next poll.
+
+How it differs from `queue retry --after`: that one is for a *failed* item, which becomes
+`pending` and has a retry applied once the other ticket merges. A hold changes no state and applies
+nothing; it only keeps the merge from starting. The two are stored apart, so an item may have
+both.
 
 ### Already fixed
 

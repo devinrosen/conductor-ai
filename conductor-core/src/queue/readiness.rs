@@ -324,7 +324,9 @@ impl From<&QueueItem> for WaitingForMerge {
 /// base branch that is `merging`, else the first `approved` one in queue order (#3806). A
 /// worktree cut before that merge would lack its changes. Where the two are in the queue
 /// doesn't matter. A merge that waits for a person (in `lanes`) holds nothing: that can take
-/// days (#3855). The runner and `queue status` both ask this, so they agree.
+/// days (#3855). Nor does an `approved` item whose merge is held (`queue hold`, #3933): it
+/// merges only after another item, which may be the one held here. The runner and `queue
+/// status` both ask this, so they agree.
 pub(crate) fn merge_ahead<'a>(
     items: &'a [QueueItem],
     item: &QueueItem,
@@ -337,6 +339,7 @@ pub(crate) fn merge_ahead<'a>(
                 && i.repo_id == item.repo_id
                 && i.base_branch == item.base_branch
                 && !lanes.is_at_gate(&i.id)
+                && i.may_finish()
         })
     };
     in_state(QueueState::Merging).or_else(|| in_state(QueueState::Approved))
