@@ -3,8 +3,9 @@
 # made by scripts/release/bump.sh in the worktree; release's push-release pushes it.
 #
 # Idempotent: when HEAD's subject is already `release: X.Y.Z` (a resume, or a second run after the
-# commit was pushed), nothing happens. bump.sh's refusals (a min_conductor that must go up first,
-# files already at the version after a late change) stop the run with its message. With DRY_RUN it
+# commit was pushed), nothing happens. bump.sh raises min_conductor itself when base.toml asks
+# for it. Its refusals (a min_conductor above the version, files already at the version after a
+# late change) stop the run with its message. With DRY_RUN it
 # runs `bump.sh --no-commit`, then restores the files. Not in the pipeline base.
 #
 # Env: VERSION, DRY_RUN.

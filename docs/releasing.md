@@ -64,7 +64,7 @@ It bumps the version in three places and refreshes the lockfile:
 
 - `[workspace.package] version` in `Cargo.toml`;
 - `version` in `plugin/.claude-plugin/plugin.json`, so the plugin and binary of one release agree on the hook contract (`conductor-cli/tests/plugin_tests.rs` fails when the two differ);
-- `version` in `pipeline/base.toml`, the [pipeline base](../pipeline/README.md#release)'s version;
+- `version` in `pipeline/base.toml`, the [pipeline base](../pipeline/README.md#release)'s version, and `min_conductor` with its comment line when the file asks for a raise (below);
 - `Cargo.lock`, through `cargo update -w --offline`. The script fails if the lockfile changes anything beyond the workspace crates' own versions.
 
 It then commits only those four files as `release: X.Y.Z`, checks the commit's subject and files, and prints `git push origin HEAD:release/X.Y.Z` without running it. It refuses to start when anything is staged, or when one of the files it edits has uncommitted changes. When a check fails, the edits stay in place for inspection and it prints the undo command.
@@ -79,7 +79,7 @@ It then commits only those four files as `release: X.Y.Z`, checks the commit's s
   ```
 
   There is no empty re-stamp commit (`--remake` was removed in #3885). GitHub's rebase-merge drops empty commits, so `main` would end with the change and the Release workflow would skip.
-- **`min_conductor`:** when the base's scripts start calling a `conductor` subcommand that only this release has, `pipeline/base.toml` carries a comment line `Raise it to "X.Y.Z" with the X.Y.Z release`. `bump.sh X.Y.Z` refuses until `min_conductor` is X.Y.Z, so set it and reword the comment before the bump.
+- **`min_conductor`:** when the base's scripts start calling a `conductor` subcommand that only this release has, `pipeline/base.toml` carries a comment line `Raise it to "X.Y.Z" with the X.Y.Z release: <reason>`. `bump.sh X.Y.Z` makes the raise in the release commit: it sets `min_conductor = "X.Y.Z"` and rewords the phrase to `Set to "X.Y.Z" since the X.Y.Z release`, keeping the reason. Don't raise it by hand before the bump: the release tests package the base before the bump, and `package-base.sh` refuses a `min_conductor` above the base's `version`. A line naming another version is left as it is. `bump.sh` refuses a `min_conductor` already above X.Y.Z.
 - **If the release commit isn't `main`'s head after the merge anyway,** the Release workflow skips. Run it by hand on `main`'s head: `gh workflow run release.yml -f version=X.Y.Z -f commit=<sha>`. `finish.sh` accepts a tag on a commit after the release commit, as long as no other `release:` commit lies between them.
 
 When you need a worktree for the release commit, name it `chore-bump-XYZ`: a worktree named `release-X.Y.Z` maps to the `release/X.Y.Z` branch and collides with it.

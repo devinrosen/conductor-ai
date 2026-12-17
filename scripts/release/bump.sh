@@ -32,9 +32,13 @@
 # would not run (#3885).
 #
 # pipeline/base.toml can ask for `min_conductor` to go up with a release, with a comment
-# line `Raise it to "X.Y.Z" with the X.Y.Z release`. While that line is there and
-# min_conductor isn't X.Y.Z, a bump to X.Y.Z refuses: set min_conductor first and reword
-# the comment.
+# line `Raise it to "X.Y.Z" with the X.Y.Z release` (the phrase on one line). A bump to X.Y.Z
+# then makes the raise in the release commit: it sets `min_conductor = "X.Y.Z"` and rewords
+# the phrase to `Set to "X.Y.Z" since the X.Y.Z release`, keeping the rest of the line (the
+# reason). Raising it in an earlier commit would fail the release tests, which package the
+# base before the bump, since package-base.sh refuses a min_conductor above `version` (#4013).
+# A line naming another version is left as it is. A min_conductor above X.Y.Z refuses, with
+# or without the line.
 # Ported from runkon/runkon's scripts/release/bump.sh.
 set -euo pipefail
 
@@ -100,12 +104,40 @@ if [[ $base_old != "$old" ]]; then
   exit 1
 fi
 
-# A note in base.toml that min_conductor must go up with this release (#3885).
+# min_conductor: never above the new version (package-base.sh refuses that), and raised by
+# this commit when base.toml asks for it (#3885, #4013). Read-only; nothing is edited yet.
 min_now=$(sed -n 's/^min_conductor = "\(.*\)"[[:space:]]*$/\1/p' "$base" | head -1)
-if grep -qF "Raise it to \"$new\" with the $new release" "$base" && [[ $min_now != "$new" ]]; then
-  echo "error: $base says to raise min_conductor to $new with this release, and it is at '${min_now:-unset}'." >&2
-  echo "       Set min_conductor = \"$new\", reword that comment, commit, then bump." >&2
-  exit 1
+if [[ -n $min_now ]]; then
+  if [[ ! $min_now =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "error: invalid min_conductor '$min_now' in $base: expected X.Y.Z" >&2
+    exit 1
+  fi
+  # Numeric, per-component comparison with the X.Y.Z core of the new version, as in
+  # package-base.sh (sort -V differs between GNU and BSD).
+  IFS=. read -r min_a min_b min_c <<< "$min_now"
+  IFS=. read -r new_a new_b new_c <<< "${new%%-*}"
+  above=
+  if (( 10#$min_a != 10#$new_a )); then
+    (( 10#$min_a > 10#$new_a )) && above=1
+  elif (( 10#$min_b != 10#$new_b )); then
+    (( 10#$min_b > 10#$new_b )) && above=1
+  elif (( 10#$min_c > 10#$new_c )); then
+    above=1
+  fi
+  if [[ -n $above ]]; then
+    echo "error: $base's min_conductor $min_now is above $new; lower it or bump to a later version" >&2
+    exit 1
+  fi
+fi
+raise_phrase="Raise it to \"$new\" with the $new release"
+raised_phrase="Set to \"$new\" since the $new release"
+raise=0
+if grep -qF "$raise_phrase" "$base"; then
+  if [[ -z $min_now ]]; then
+    echo "error: $base says to raise min_conductor to $new with this release, but has no min_conductor = \"X.Y.Z\" line; add one first" >&2
+    exit 1
+  fi
+  raise=1
 fi
 
 files=(Cargo.toml Cargo.lock "$plugin" "$base")
@@ -161,6 +193,29 @@ if ! grep -qxF "version = \"$new\"" "$base"; then
   echo "error: failed to rewrite version in $base" >&2
   echo "undo: $undo" >&2
   exit 1
+fi
+
+# pipeline/base.toml, when it asks for the raise: the top-level min_conductor line, and the
+# phrase reworded in place (index/substr, since the version's dots would be regex wildcards).
+if [[ $raise -eq 1 ]]; then
+  awk -v new="$new" -v from="$raise_phrase" -v to="$raised_phrase" '
+    !done && /^min_conductor = "/ { $0 = "min_conductor = \"" new "\""; done = 1 }
+    {
+      out = ""; rest = $0
+      while ((i = index(rest, from)) > 0) {
+        out = out substr(rest, 1, i - 1) to
+        rest = substr(rest, i + length(from))
+      }
+      print out rest
+    }
+  ' "$base" > "$tmp/out"
+  cat "$tmp/out" > "$base"
+  if ! grep -qxF "min_conductor = \"$new\"" "$base" || grep -qF "$raise_phrase" "$base"; then
+    echo "error: failed to raise min_conductor to $new in $base" >&2
+    echo "undo: $undo" >&2
+    exit 1
+  fi
+  echo "raised min_conductor $min_now -> $new"
 fi
 
 if ! cargo update -w --offline > "$tmp/cargo.log" 2>&1; then
