@@ -32,13 +32,15 @@ A missing test is a `warning` when it leaves untested:
 - new decision logic: a branch, filter or ordering rule whose result a caller depends on;
 - a bug fix's regression case.
 
+A weakened test is also a `warning`: the diff deletes or skips an existing test, loosens an assertion or changes an expected value to make it pass, and nothing shows that the test's own assumption was wrong (an intended behaviour change in the diff, or a reason in the commit body). Read the commit bodies with `git log` over the diff's range before flagging. This matters most for a fix made after a failed verification.
+
 Flag anything else under "Focus exclusively on" only when it is cheap to test and plausible to regress. When in doubt, leave it out: this review's output has no non-blocking severity, so every finding holds the PR for another round.
 
 Pipeline scripts are tested by fixture cases under `.conductor/tests/` (run by `.conductor/tests/run.sh`). Flag new decision logic in a `.conductor/scripts/*.sh` diff (a new branch, marker or exit path) when the same diff adds no matching case under `.conductor/tests/`.
 
 ## Scope constraint
 
-Work from the git diff. Run the `git diff` command from the diff scope rules to get it; don't open source files or run `cargo`, `npm`, `find` or any other command, with one exception below.
+Work from the git diff. Run the `git diff` command from the diff scope rules to get it; don't open source files or run `cargo`, `npm`, `find` or any other command, with the exceptions of `git log` for a weakened test (above) and the search below.
 
 If a new public function, type or enum appears in `+` lines but no test marker of the diff's language (for example Rust `#[test]` or `#[cfg(test)]`, Python `def test_`, JS `it(` or `test(`, Go `func Test`) appears anywhere in the same diff, it may be missing a test — unless it meets the "Do NOT flag" criteria above.
 

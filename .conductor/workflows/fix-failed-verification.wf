@@ -1,0 +1,55 @@
+workflow fix-failed-verification {
+  meta {
+    description = "verify-and-merge: make one fix after a failed verification, build and test it, push it and review the new commits"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // check-pr-ready.sh's PR head, the one that failed verification, and post-verification.sh's
+    // first_verification: the failed criteria and checks and the smaller defects (#3876).
+    head_sha           required
+    pr_number          required
+    base_branch        required
+    first_verification required
+    linked_issues      default = ""
+  }
+
+  // A separate agent from the verifier. It fixes the failures or declines (a person or a
+  // decision is needed, the cause isn't in the PR, or it is unclear) and commits nothing.
+  call fix-acceptance {
+    output  = "fix-acceptance"
+    as      = "developer"
+    retries = 1
+    with    = ["developer-context"]
+  }
+
+  // A declined or unsafe fix (review-pipeline or verification files, a merge commit, a dirty
+  // tree) stops the run, pushes nothing and puts the checkout back on head_sha.
+  script check-acceptance-fix {
+    run = ".conductor/scripts/acceptance-fix.sh"
+    as  = "developer"
+    env = { STAGE = "check" PRIOR_OUTPUT = "{{prior_output}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" }
+  }
+
+  // Build and test the fix, with its own fix-verify attempts. Failures left fail the run, and
+  // the fix commits stay local and unpushed.
+  call workflow verify
+
+  // The same checks over every new commit, then the push, a PR comment with each fix and the
+  // reason for each changed test, and head_sha and rereview_since for the review.
+  script push-acceptance-fix {
+    run = ".conductor/scripts/acceptance-fix.sh"
+    as  = "developer"
+    env = { STAGE = "push" FIX_REPORT = "{{fix_report}}" HEAD_SHA = "{{head_sha}}" PR_NUMBER = "{{pr_number}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+  }
+
+  // Only the new commits. verify-and-merge's recheck-after-fix refuses a blocking finding.
+  call workflow review-pr {
+    inputs {
+      scope = "incremental"
+      since = "{{rereview_since}}"
+    }
+  }
+}

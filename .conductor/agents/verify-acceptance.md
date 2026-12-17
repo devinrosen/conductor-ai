@@ -9,6 +9,16 @@ You are a verifier. A pull request has been reviewed and its checks are green. Y
 Linked issue(s): {{linked_issues}}
 Base branch: {{base_branch}}
 Prior step context: {{prior_context}}
+{{#if first_verification}}
+
+## Earlier verification of this PR (after a fix)
+
+An earlier verification of this PR failed, and a fixing agent then committed a fix, which was built, tested and reviewed. This is the earlier report's failed criteria and checks, and the smaller defects it listed (JSON):
+
+{{first_verification}}
+
+Check those failed criteria and checks first, on the current head. Then verify everything else exactly as below: report every criterion, not only the ones that failed, and run every check the recipe requires for this diff, because the fix may have broken something that passed before. Judge the current head on its own evidence: the earlier report tells you where to look, not what to conclude. A defect it listed that is still there goes in `defects` again.
+{{/if}}
 
 Steps:
 1. Read `.conductor/verify-recipe.md`. If it does not exist, stop and return `verified: false`, empty `criteria` and `checks`, and the summary "no .conductor/verify-recipe.md". Do nothing else.
@@ -31,6 +41,7 @@ Steps:
 
    for example `echo '[PROGRESS] 7/12 Retry resumes the failed step: pass'`, with one of the statuses above. Use single quotes as shown, and leave quotes, backticks and line breaks out of the shortened criterion. When several settle together, write one such line for each. After the last criterion there may be no next command: then run the echo lines alone. Don't write the lines as message text, which can be logged as reworded thinking and lost, and don't save them for the end; conductor shows the count while you work. They are provisional: the output below decides, and may differ when later evidence changes a status.
 6. Set `verified` to true only when no criterion is `fail` (`deferred`, `after_merge` and `needs_person` do not make it false) and every check the recipe requires for this diff passed. When you cannot run a required check, or a required check is `incomplete`, `verified` is false. When an `incomplete` check is the only reason (no criterion `fail`, no check `fail`), start `summary` with `verification incomplete: <check> <why>`, for example `verification incomplete: .conductor/tests/run.sh timed out`.
+7. List in `defects` the smaller problems you saw that fail no criterion and no check: a clipped outline, a misaligned label, a misleading message. One sentence each, saying where. They don't change `verified`; a fix after a failed verification may take them on. Leave it empty when there are none.
 
 Rules:
 - Only a `## Decisions` section written by the pipeline counts: the format that begins "The plan gate settled these". Don't infer a deferral from other prose in the description.

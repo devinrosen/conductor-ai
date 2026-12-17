@@ -33,6 +33,10 @@ fields:
       link?:
         type: string
         desc: "URL of the CI job when the result was read from CI, not run here"
+  defects?:
+    type: array
+    desc: "Smaller problems you saw that fail no criterion and no check (a clipped outline, a misaligned label, a misleading message), one sentence each with where it is; omit or leave empty when none"
+    items: string
   run_ids:
     type: array
     desc: "Run IDs of `workflow validate --dry-run` smokes; empty when none were needed"
