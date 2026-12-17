@@ -12,6 +12,7 @@ Commands:
   list                List all repositories
   discover            Discover repos from your GitHub account or an org (requires gh CLI). Omit <owner> to list orgs; pass an org name to list its repos
   unregister          Unregister a repository
+  update              Change a registered repo's slug, paths or remote URL in place, keeping its id, tickets, worktrees, runs and queue items
   set-model           Set (or clear) the per-repo default model for agent runs
   sources             Manage issue sources for a repository
   allow-agent-issues  Allow or disallow agents to create issues for a repository
@@ -89,6 +90,54 @@ Arguments:
 Options:
   -h, --help
           Print help
+```
+
+## conductor repo update
+
+```text
+Change a registered repo's slug, paths or remote URL in place, keeping its id, tickets, worktrees, runs and queue items
+
+Usage: conductor repo update <--slug <NEW_SLUG>|--remote-url <REMOTE_URL>|--local-path <LOCAL_PATH>|--workspace <WORKSPACE>> <SLUG>
+
+Arguments:
+  <SLUG>
+          Slug of the repo to change
+
+Options:
+      --slug <NEW_SLUG>
+          New slug; refused when another repo has it
+
+      --remote-url <REMOTE_URL>
+          New remote URL; refused when another registered repo has the same GitHub owner/repo
+
+      --local-path <LOCAL_PATH>
+          New path of the main checkout, already moved there; it must be the same repo
+
+      --workspace <WORKSPACE>
+          New workspace directory for worktrees, already moved there
+
+  -h, --help
+          Print help
+
+Each flag works on its own. Conductor moves no folders: move the checkout and workspace
+first, then pass their new paths. The new --local-path must be the same repo (its top level,
+with an origin naming the same owner/repo). Worktree paths are rewritten and
+`git worktree repair` relinks them; a worktree whose folder isn't at its new path is reported.
+When only --workspace is given and the main checkout sits inside the old workspace, its path
+moves with it.
+
+--remote-url also repoints a GitHub issue source that named the old remote, and is allowed at
+any time. --slug, --local-path and --workspace are refused while a workflow run (pending,
+running or waiting) or a queue item (running, gated, approved or merging) of the repo is
+active. After --slug, the keys in ~/.conductor/config.toml that still name the old slug are
+listed for you to rename; the workspace directory keeps its path unless --workspace is given.
+
+Example:
+  conductor repo update old-name \
+    --remote-url https://github.com/acme/new-name \
+    --slug new-name \
+    --local-path ~/src/new-name \
+    --workspace ~/.conductor/workspaces/new-name
 ```
 
 ## conductor repo set-model

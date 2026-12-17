@@ -817,6 +817,31 @@ pub enum RepoCommands {
         /// Repo slug
         slug: String,
     },
+    /// Change a registered repo's slug, paths or remote URL in place, keeping its id, tickets,
+    /// worktrees, runs and queue items
+    #[command(
+        group = clap::ArgGroup::new("changes")
+            .required(true)
+            .multiple(true)
+            .args(["new_slug", "remote_url", "local_path", "workspace"]),
+        after_help = "Each flag works on its own. Conductor moves no folders: move the checkout and workspace\nfirst, then pass their new paths. The new --local-path must be the same repo (its top level,\nwith an origin naming the same owner/repo). Worktree paths are rewritten and\n`git worktree repair` relinks them; a worktree whose folder isn't at its new path is reported.\nWhen only --workspace is given and the main checkout sits inside the old workspace, its path\nmoves with it.\n\n--remote-url also repoints a GitHub issue source that named the old remote, and is allowed at\nany time. --slug, --local-path and --workspace are refused while a workflow run (pending,\nrunning or waiting) or a queue item (running, gated, approved or merging) of the repo is\nactive. After --slug, the keys in ~/.conductor/config.toml that still name the old slug are\nlisted for you to rename; the workspace directory keeps its path unless --workspace is given.\n\nExample:\n  conductor repo update old-name \\\n    --remote-url https://github.com/acme/new-name \\\n    --slug new-name \\\n    --local-path ~/src/new-name \\\n    --workspace ~/.conductor/workspaces/new-name"
+    )]
+    Update {
+        /// Slug of the repo to change
+        slug: String,
+        /// New slug; refused when another repo has it
+        #[arg(long = "slug", value_name = "NEW_SLUG")]
+        new_slug: Option<String>,
+        /// New remote URL; refused when another registered repo has the same GitHub owner/repo
+        #[arg(long)]
+        remote_url: Option<String>,
+        /// New path of the main checkout, already moved there; it must be the same repo
+        #[arg(long)]
+        local_path: Option<String>,
+        /// New workspace directory for worktrees, already moved there
+        #[arg(long)]
+        workspace: Option<String>,
+    },
     /// Set (or clear) the per-repo default model for agent runs
     SetModel {
         /// Repo slug
