@@ -1039,15 +1039,60 @@ async fn contract_resume_failed_run() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    // A completed run can't be resumed.
-    let (status, body) = post_json(format!("{runs}/{run_id}/resume"), json!({})).await;
-    assert_eq!(status, 500);
-    assert!(
-        body["error"].as_str().unwrap().contains("completed"),
-        "{body}"
-    );
+    // A completed run is final: resuming or restarting it is refused with 409 (#3993).
+    for req in [json!({}), json!({"restart": true})] {
+        let (status, body) = post_json(format!("{runs}/{run_id}/resume"), req.clone()).await;
+        assert_eq!(status, 409, "{req}: {body}");
+        assert_eq!(body["code"], "run_not_resumable", "{body}");
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("completed"), "{body}");
+        assert!(error.contains("Start a new run"), "{body}");
+    }
     let (status, _) = post_json(format!("{runs}/nope/resume"), json!({})).await;
     assert_eq!(status, 404);
+}
+
+/// A cancelled run is final too: resuming it is refused with 409 and leaves it cancelled.
+#[tokio::test]
+async fn contract_resume_cancelled_run_is_refused() {
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "cancelled");
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=cancelled")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let (status, body) = post_json(format!("{runs}/{run_id}/resume"), json!({})).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": "Cannot resume a cancelled workflow run.",
+            "code": "run_not_resumable",
+        })
+    );
+    assert_eq!(stored_run_status(&server.conn(), run_id), "cancelled");
+}
+
+/// A running run is not final, so its refusal keeps its 500.
+#[tokio::test]
+async fn contract_resume_running_run_keeps_500() {
+    let server = TestServer::spawn(|conn| {
+        seed_check_run(conn, "running");
+    })
+    .await;
+    let runs = format!("{}/api/workflows/runs", server.base);
+    let (_, list) = get_json(format!("{runs}?status=running")).await;
+    let run_id = list[0]["id"].as_str().unwrap();
+
+    let (status, body) = post_json(format!("{runs}/{run_id}/resume"), json!({})).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.get("code").is_none(), "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("already running"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -1977,7 +2022,7 @@ async fn documented_errors_match_the_server() {
         (CANCEL, &["nope"], JSON, "", 404, JSON),
         (CANCEL, &[run], JSON, "", 500, JSON),
         (RESUME, &["nope"], JSON, "{}", 404, JSON),
-        (RESUME, &[run], JSON, "{}", 500, JSON),
+        (RESUME, &[run], JSON, "{}", 409, JSON),
         (RESUME, &[run], JSON, "{", 400, TEXT),
         (RESUME, &[run], JSON, r#"{"restart":"yes"}"#, 422, TEXT),
         (RESUME, &[run], TEXT, "{}", 415, TEXT),
@@ -2042,7 +2087,7 @@ async fn documented_errors_match_the_server() {
             let refused_answer = path == APPROVE || path == REJECT;
             if refused_answer && body.get("code").is_some() {
                 assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
-            } else if path == RETRY && status != 422 {
+            } else if (path == RETRY && status != 422) || (path == RESUME && status == 409) {
                 assert_keys(&body, &[&["error", "code"]]);
             } else {
                 assert_keys(&body, &[&["error"]]);

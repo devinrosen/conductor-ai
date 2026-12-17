@@ -1889,6 +1889,21 @@ pub const COMPLETED_RUN_IS_FINAL: &str =
     "Cannot resume a completed workflow run: a completed run is final and can't be restarted. \
      Start a new run of the same workflow instead.";
 
+/// Why a cancelled run can't be resumed.
+pub const CANCELLED_RUN_IS_FINAL: &str = "Cannot resume a cancelled workflow run.";
+
+/// The refusal for a run whose status is final (completed or cancelled), which no resume or
+/// restart reopens. `None` for every other status.
+///
+/// The web resume route uses it to answer such a run with 409 rather than 500.
+pub fn final_run_refusal(status: &WorkflowRunStatus) -> Option<&'static str> {
+    match status {
+        WorkflowRunStatus::Completed => Some(COMPLETED_RUN_IS_FINAL),
+        WorkflowRunStatus::Cancelled => Some(CANCELLED_RUN_IS_FINAL),
+        _ => None,
+    }
+}
+
 /// Validate resume preconditions that can be checked from status alone.
 ///
 /// Shared by the core `resume_workflow` function and the web endpoint so that
@@ -1899,17 +1914,12 @@ pub fn validate_resume_preconditions(
     from_step: Option<&str>,
 ) -> Result<()> {
     // runkon 0.16+ never reopens a completed run, so `restart` doesn't change this (#3982).
-    if matches!(status, WorkflowRunStatus::Completed) {
-        return Err(ConductorError::Workflow(COMPLETED_RUN_IS_FINAL.to_string()));
+    if let Some(refusal) = final_run_refusal(status) {
+        return Err(ConductorError::Workflow(refusal.to_string()));
     }
     if matches!(status, WorkflowRunStatus::Running) {
         return Err(ConductorError::Workflow(
             "Cannot resume a workflow run that is already running.".to_string(),
-        ));
-    }
-    if matches!(status, WorkflowRunStatus::Cancelled) {
-        return Err(ConductorError::Workflow(
-            "Cannot resume a cancelled workflow run.".to_string(),
         ));
     }
     if restart && from_step.is_some() {
@@ -3144,6 +3154,27 @@ mod tests {
         // Waiting falls through to Ok(()) — it is an explicitly resumable status.
         validate_resume_preconditions(&WorkflowRunStatus::Waiting, false, None)
             .expect("Waiting should be resumable");
+    }
+
+    #[test]
+    fn final_run_refusal_only_for_completed_and_cancelled() {
+        assert_eq!(
+            final_run_refusal(&WorkflowRunStatus::Completed),
+            Some(COMPLETED_RUN_IS_FINAL)
+        );
+        assert_eq!(
+            final_run_refusal(&WorkflowRunStatus::Cancelled),
+            Some(CANCELLED_RUN_IS_FINAL)
+        );
+        for status in [
+            WorkflowRunStatus::Failed,
+            WorkflowRunStatus::Stopped,
+            WorkflowRunStatus::Running,
+            WorkflowRunStatus::Waiting,
+            WorkflowRunStatus::NeedsResume,
+        ] {
+            assert_eq!(final_run_refusal(&status), None, "{status:?}");
+        }
     }
 
     // -------------------------------------------------------------------------
