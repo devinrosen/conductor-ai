@@ -47,6 +47,7 @@ use super::review_state::model::tostring;
 use super::text_scrub::{
     input_lines, is_word_char, names_local_path, scrub_lines, split_sentences,
 };
+use super::verify_plan::TEST_WHEN_CHECK_PREFIX;
 
 /// Which text to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -344,10 +345,6 @@ fn structured(entry: &serde_json::Map<String, Value>) -> Value {
         Some(other) => other.clone(),
     }
 }
-
-/// The name prefix of verify's `[[test_when]]` checks (#3785), whose skips the
-/// `## Verification` section lists.
-const TEST_WHEN_CHECK_PREFIX: &str = "test_when: ";
 
 /// `- <name>`, then `: <summary>` when the summary isn't empty.
 fn check_line(check: &Value) -> Res<String> {

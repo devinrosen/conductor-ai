@@ -32,6 +32,9 @@ const WORKFLOWS_DIR: &str = ".conductor/workflows";
 pub const SKIP_CARGO: &str = "no Rust or pipeline changes; checks skipped.";
 /// The skip message of a command-mode plan with nothing to check.
 pub const SKIP_COMMANDS: &str = "no code or pipeline changes; checks skipped.";
+/// The name prefix of verify's `[[test_when]]` checks (#3785). `pr_body` finds their skips
+/// by it.
+pub(crate) const TEST_WHEN_CHECK_PREFIX: &str = "test_when: ";
 
 /// A cargo workspace member verify can check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -284,7 +287,7 @@ fn test_when_label(run: &str) -> String {
         c.push('…');
         c
     };
-    format!("test_when: {cut}")
+    format!("{TEST_WHEN_CHECK_PREFIX}{cut}")
 }
 
 /// The config's `[[test_when]]` entries with unique check names, each matched when
