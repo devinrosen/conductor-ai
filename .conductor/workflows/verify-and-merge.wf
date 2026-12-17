@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.12.0
+// Generated from template: verify-and-merge v1.13.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -20,6 +20,8 @@ workflow verify-and-merge {
     // "true" asks about a withheld approval at the human_review gate instead of refusing. The
     // milestone queue passes it to every merge when this input exists (#3846).
     ask_sign_off default = "false"
+    // "false" restores the stop after a failed verification, with no fix attempt (#3876).
+    auto_fix default = "true"
   }
 
   script check-pr-ready {
@@ -130,7 +132,46 @@ workflow verify-and-merge {
   script post-verification {
     run = ".conductor/scripts/post-verification.sh"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
+  }
+
+  // Verification failed, not incomplete, and auto_fix is on (#3876): one fix attempt.
+  // fix-failed-verification has a separate agent fix it or decline, refuses a declined or unsafe
+  // fix without pushing, builds and tests it, pushes it and reviews the new commits. Then the
+  // run waits for the checks and rechecks with AUTO_REREVIEW off, so a blocking finding on the
+  // fix refuses, and DEFER_BASE on, so a base that moved is left to sync-base. Last, every
+  // criterion is verified again: a second failure stops the run, with both reports on the PR.
+  if post-verification.try_fix {
+    call workflow fix-failed-verification {
+      inputs {
+        head_sha           = "{{head_sha}}"
+        pr_number          = "{{pr_number}}"
+        base_branch        = "{{base_branch}}"
+        linked_issues      = "{{linked_issues}}"
+        first_verification = "{{first_verification}}"
+      }
+    }
+
+    script wait-for-fix-checks {
+      run     = ".conductor/scripts/wait-for-pr-checks.sh"
+      env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
+      timeout = 3000
+    }
+
+    script recheck-after-fix {
+      run = ".conductor/scripts/check-pr-ready.sh"
+      env = { CONFIRM = "{{confirm}}" SIGNED_OFF = "{{sign_off}}" ASK_SIGN_OFF = "{{ask_sign_off}}" DRY_RUN = "{{dry_run}}" TICKET_SOURCE_ID = "{{ticket_source_id}}" WORKFLOW_RUN_ID = "{{workflow_run_id}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_REREVIEW = "false" WAIT_FOR_CHECKS = "false" DEFER_BASE = "true" EMPTY_CHECKS_POLLS = "0" }
+    }
+
+    call workflow reverify-acceptance-fix {
+      inputs {
+        first_verification = "{{first_verification}}"
+        pr_number          = "{{pr_number}}"
+        head_sha           = "{{head_sha}}"
+        base_branch        = "{{base_branch}}"
+        linked_issues      = "{{linked_issues}}"
+      }
+    }
   }
 
   script check-summary {

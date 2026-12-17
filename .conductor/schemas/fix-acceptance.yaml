@@ -1,0 +1,37 @@
+fields:
+  fixed:
+    type: boolean
+    desc: "true when you committed a fix for every failed criterion and check; false when you declined and committed nothing"
+  reason?:
+    type: enum(needs_person, decision, not_in_pr, unclear)
+    desc: "Set only when fixed is false: needs_person (a person has to check or do something), decision (fixing it means choosing between behaviours), not_in_pr (the cause is outside the PR: a test that fails at random, the base branch, the environment) or unclear (the evidence doesn't show the cause)"
+  fixes:
+    type: array
+    desc: "One entry per failed criterion, failed check or smaller defect you fixed; empty when fixed is false"
+    items:
+      criterion:
+        type: string
+        desc: "The failed criterion, check command or defect, as the report words it"
+      change:
+        type: string
+        desc: "What you changed, and in which file"
+  test_changes:
+    type: array
+    desc: "One entry per test you changed; empty when none"
+    items:
+      file:
+        type: string
+        desc: "The test file, and the test's name"
+      why:
+        type: string
+        desc: "Why the test's own assumption was wrong. The same reason is in the commit body"
+  summary:
+    type: string
+    desc: "One or two sentences: what you fixed, or why you made no fix"
+  context:
+    type: string
+    desc: "One sentence: fixed N failures, or no fix and why"
+
+markers:
+  fixed: "fixed == true"
+  no_fix: "fixed == false"
