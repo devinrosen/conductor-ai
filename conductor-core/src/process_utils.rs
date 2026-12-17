@@ -307,10 +307,7 @@ mod tests {
             cmd.args(["-c", script]);
             output_within(&mut cmd, std::time::Duration::from_millis(300)).unwrap_err()
         };
-        assert!(matches!(
-            run("/nonexistent/sh", ""),
-            BoundedError::Spawn(_)
-        ));
+        assert!(matches!(run("/nonexistent/sh", ""), BoundedError::Spawn(_)));
         assert!(matches!(run("sh", "sleep 5"), BoundedError::TimedOut(_)));
         assert!(matches!(run("sh", "sleep 5 &"), BoundedError::PipesOpen(_)));
     }
