@@ -488,7 +488,7 @@ fn drive_detached(
         // The parent never learns the run ID and would otherwise wait on this
         // process for the whole workflow. Fail the run and exit now.
         if let (false, Some(id)) = (is_error, run_id.as_deref()) {
-            let _ = cleanup_failed_run(
+            cleanup_failed_run_or_log(
                 db_path.as_deref(),
                 id,
                 &format!("could not report the run ID to the CLI: {e}"),
@@ -536,10 +536,9 @@ fn drive_detached(
     if let Some(error_msg) = error_msg {
         if let Some(run_id) = run_id {
             // Best-effort cleanup: open a fresh DB connection and mark the
-            // workflow run + parent agent run as failed. Errors here are
-            // silently ignored -- we cannot do anything useful with them in
-            // a detached background process.
-            let _ = cleanup_failed_run(db_path.as_deref(), &run_id, &error_msg);
+            // workflow run + parent agent run as failed. Errors go to the
+            // run's log file.
+            cleanup_failed_run_or_log(db_path.as_deref(), &run_id, &error_msg);
         }
 
         std::process::exit(1);
@@ -566,17 +565,40 @@ fn lease_lost_exit_code() -> i32 {
 
 /// Best-effort: append why this process stopped to the run's log file.
 fn log_lease_lost(run_id: Option<&str>, msg: &str) {
+    if let Some(run_id) = run_id {
+        append_run_log(
+            run_id,
+            &format!("run stopped: {msg}; another process owns it"),
+        );
+    }
+}
+
+/// Best-effort: append a line to the run's log file, which outlives this process.
+fn append_run_log(run_id: &str, line: &str) {
     use std::io::Write;
-    let Some(path) = run_id.and_then(|id| conductor_core::config::workflow_log_path(id).ok())
-    else {
+    let Ok(path) = conductor_core::config::workflow_log_path(run_id) else {
         return;
     };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(path)
     {
-        let _ = writeln!(f, "run stopped: {msg}; another process owns it");
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Run [`cleanup_failed_run`]; record a failure in the run's log file, since stdio may
+/// already be `/dev/null` and nothing else can act on it.
+fn cleanup_failed_run_or_log(db_path: Option<&Path>, workflow_run_id: &str, error_msg: &str) {
+    if let Err(e) = cleanup_failed_run(db_path, workflow_run_id, error_msg) {
+        append_run_log(
+            workflow_run_id,
+            &format!("failed to end workflow run {workflow_run_id}: {e}"),
+        );
     }
 }
 
@@ -584,25 +606,40 @@ fn log_lease_lost(run_id: Option<&str>, msg: &str) {
 /// was already sent to the parent process.
 ///
 /// Opens a fresh DB connection (the exec thread's connection may be in an
-/// inconsistent state) and marks both the workflow run and its parent agent
-/// run as failed. `db_path` is the database the run uses; `None` is the default one.
+/// inconsistent state) and ends the workflow run with [`fail_workflow_run`]'s guard:
+/// a live run becomes `failed`, a `cancelling` run becomes `cancelled`, and a run that
+/// already ended keeps its status. The parent agent run is marked failed when the
+/// workflow run is `failed` (written or kept) and cancelled when `cancelled` was written;
+/// otherwise it is left untouched. `db_path` is the database the run uses; `None` is the
+/// default one.
+///
+/// [`fail_workflow_run`]: conductor_core::workflow::fail_workflow_run
 fn cleanup_failed_run(
     db_path: Option<&Path>,
     workflow_run_id: &str,
     error_msg: &str,
-) -> std::result::Result<(), ()> {
+) -> conductor_core::error::Result<()> {
+    use conductor_core::workflow::{FailedRunWrite, WorkflowRunStatus};
+
     let db_path = db_path
         .map(Path::to_path_buf)
         .unwrap_or_else(conductor_core::config::db_path);
-    let conn = conductor_core::db::open_database(&db_path).map_err(|_| ())?;
+    let conn = conductor_core::db::open_database(&db_path)?;
 
-    // Fail the workflow run and get the parent run ID
-    if let Ok(parent_run_id) =
-        conductor_core::workflow::fail_workflow_run(&conn, workflow_run_id, error_msg)
-    {
-        // Best-effort: update the parent agent run
-        let agent_mgr = AgentManager::new(&conn);
-        let _ = agent_mgr.update_run_failed(&parent_run_id, error_msg);
+    let FailedRunWrite {
+        parent_run_id,
+        status,
+        written,
+    } = conductor_core::workflow::fail_workflow_run(&conn, workflow_run_id, error_msg)?;
+
+    // Bring the parent agent run in line with the workflow run.
+    let agent_mgr = AgentManager::new(&conn);
+    match status {
+        WorkflowRunStatus::Failed => agent_mgr.update_run_failed(&parent_run_id, error_msg)?,
+        WorkflowRunStatus::Cancelled if written => {
+            agent_mgr.update_run_cancelled(&parent_run_id)?
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -960,6 +997,91 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(agent.status.to_string(), "failed");
+    }
+
+    /// A tempdir database holding a parent agent run and a workflow run set to `status`.
+    fn cleanup_fixture(
+        status: conductor_core::workflow::WorkflowRunStatus,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("scratch.db");
+        let conn = conductor_core::db::open_database(&db).unwrap();
+        let parent = AgentManager::new(&conn)
+            .create_run(None, "workflow", None)
+            .unwrap();
+        let run = conductor_core::workflow::create_workflow_run(
+            &conn, "wf", None, &parent.id, false, "manual", None,
+        )
+        .unwrap();
+        conductor_core::workflow::update_workflow_status(&conn, &run.id, status, None, None)
+            .unwrap();
+        (dir, db, parent.id, run.id.clone())
+    }
+
+    /// Run `cleanup_failed_run` on a workflow run that starts as `start`; return the
+    /// workflow run's and the agent run's statuses afterwards.
+    fn cleanup_from(start: conductor_core::workflow::WorkflowRunStatus) -> (String, String) {
+        let (_dir, db, parent_id, run_id) = cleanup_fixture(start);
+
+        cleanup_failed_run(Some(&db), &run_id, "process ended").unwrap();
+
+        let conn = conductor_core::db::open_database(&db).unwrap();
+        let wf = conductor_core::workflow::get_workflow_run_status(&conn, &run_id)
+            .unwrap()
+            .unwrap();
+        let agent = AgentManager::new(&conn)
+            .get_run(&parent_id)
+            .unwrap()
+            .unwrap();
+        (wf, agent.status.to_string())
+    }
+
+    #[test]
+    fn cleanup_failed_run_leaves_the_agent_run_of_a_kept_completed_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Completed);
+        assert_eq!(wf, "completed");
+        assert_eq!(agent, "running");
+    }
+
+    #[test]
+    fn cleanup_failed_run_leaves_the_agent_run_of_a_kept_cancelled_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Cancelled);
+        assert_eq!(wf, "cancelled");
+        assert_eq!(agent, "running");
+    }
+
+    #[test]
+    fn cleanup_failed_run_fails_the_agent_run_of_a_kept_failed_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Failed);
+        assert_eq!(wf, "failed");
+        assert_eq!(agent, "failed");
+    }
+
+    #[test]
+    fn cleanup_failed_run_fails_the_agent_run_of_a_running_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Running);
+        assert_eq!(wf, "failed");
+        assert_eq!(agent, "failed");
+    }
+
+    #[test]
+    fn cleanup_failed_run_cancels_the_agent_run_of_a_cancelling_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Cancelling);
+        assert_eq!(wf, "cancelled");
+        assert_eq!(agent, "cancelled");
+    }
+
+    #[test]
+    fn cleanup_failed_run_or_log_records_the_error_in_the_run_log() {
+        // A directory can't be opened as a database.
+        let dir = tempfile::tempdir().unwrap();
+        let run_id = conductor_core::new_id();
+
+        cleanup_failed_run_or_log(Some(dir.path()), &run_id, "process ended");
+
+        let path = conductor_core::config::workflow_log_path(&run_id).unwrap();
+        let content = std::fs::read_to_string(path).unwrap();
+        assert!(content.starts_with(&format!("failed to end workflow run {run_id}: ")));
     }
 
     #[test]
