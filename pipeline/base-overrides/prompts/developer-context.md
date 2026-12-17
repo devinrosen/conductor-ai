@@ -12,7 +12,7 @@ A repo gives its commit-subject convention, including any ticket reference. Unti
 
 ### Commands not to run
 
-A repo lists the build, test, lint and format commands its agents must not run. Until then: don't run the build, tests, linters or formatters. The verify step runs them as a script, which keeps their output out of your context window. If a plan or ticket lists such commands as a "definition of done", ignore them; verify owns that work.
+A repo lists the build, test, lint and format commands its agents must not run. Until then: don't run the build, tests, linters or formatters. The verify step runs them as a script, which keeps their output out of your context window. If a plan or ticket lists such commands as a "definition of done", ignore them; verify owns that work. Exception: the fix-verify brief may list check commands from `.conductor/verify.toml`; that agent runs those, as its brief says.
 
 ### Formatting and lint
 

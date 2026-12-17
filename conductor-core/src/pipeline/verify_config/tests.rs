@@ -1095,6 +1095,55 @@ fn test_when_rejections() {
     rejects("test_when = [\"x\"]", Some(1), "must be an array of tables");
 }
 
+// --- [fix] (#3990) ---------------------------------------------------------------------
+
+#[test]
+fn fix_run_checks_defaults_to_true() {
+    assert!(VerifyConfig::default().fix.run_checks);
+    assert!(ok("").fix.run_checks);
+    assert!(ok("[fix]").fix.run_checks);
+    assert!(ok("[fix]\nrun_checks = true").fix.run_checks);
+}
+
+#[test]
+fn fix_run_checks_false_turns_it_off() {
+    let c = ok("[fix]\nrun_checks = false  # slow build");
+    assert_eq!(c.fix, FixSettings { run_checks: false });
+    let sh = c.to_shell();
+    assert!(
+        sh.contains("\nVC_CMD_FIX=''\nVC_FIX_RUN_CHECKS='0'\n"),
+        "in:\n{sh}"
+    );
+}
+
+#[test]
+fn fix_is_mode_neutral() {
+    let c = ok("[commands]\nbuild = \"make\"\n[fix]\nrun_checks = false");
+    assert!(c.commands.is_some());
+    assert!(!c.fix.run_checks);
+    let c = ok("crates = [\"alpha\"]\n[fix]\nrun_checks = false");
+    assert_eq!(c.crates, Some(v(&["alpha"])));
+    assert!(!c.fix.run_checks);
+    let c = ok("[fix]\nrun_checks = false\n[commands]");
+    assert!(c.commands.is_some());
+}
+
+#[test]
+fn fix_rejections() {
+    rejects(
+        "[fix]\nrun_checks = \"no\"",
+        Some(2),
+        "`run_checks` must be true or false (unquoted)",
+    );
+    rejects("[fix]\nrun_checks = 0", Some(2), "must be true or false");
+    rejects(
+        "[fix]\nrun_checks = false\nbuild = \"make\"",
+        Some(3),
+        "unknown key `build` in [fix]",
+    );
+    rejects("fix = 1", Some(1), "`fix` must be a [fix] table");
+}
+
 // --- shell output ------------------------------------------------------------------------
 
 #[test]
@@ -1127,6 +1176,7 @@ VC_CMD_BUILD=''
 VC_CMD_TEST=''
 VC_CMD_LINT=''
 VC_CMD_FIX=''
+VC_FIX_RUN_CHECKS='1'
 _VC_CFG_CRATES=''
 _VC_CFG_CRATES_SET='0'
 "

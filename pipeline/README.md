@@ -1098,6 +1098,9 @@ include_conductor = true        # default: false. Classify .conductor/ files lik
 # code = "all-except"           # default: "listed" (the two lists above). Deny-list mode (base 0.27.2+):
 # not_code_extensions = ["md"]  #   every file is code unless these extensions or globs exclude it;
 # not_code_globs = ["docs/**"]  #   can't be combined with code_extensions or code_names
+
+[fix]                           # the fix-verify agent, in either mode (conductor 0.34.0+)
+run_checks = false              # default: true. false: fix-verify runs no build, lint or test command
 ```
 
 A repo that isn't built with cargo declares its commands instead (#3625):
@@ -1180,6 +1183,43 @@ repeat = 3                      # default 1
 turns on command mode. It needs conductor 0.33.3 or later, whose `pipeline verify-config` and
 `verify-plan` know it. A merge of the base branch that changes the suite's paths, and a cached
 result for a head that already passed, are left to #3980.
+
+#### Checks the fixer runs: `[fix]`
+
+When verify fails, `fix-verify` fixes the failures and verify runs again. By default the fixer
+also runs, once after its edits and before it commits, the narrowest command that reproduces
+each failure it fixed, and fixes what that shows (#3990). A fix that breaks the build or misses
+a lint error is then caught by the fixer, not by another full verify round that can stop the run.
+`verify.sh` builds the list from this file and emits it as `fix_checks`, which fix-verify's
+brief shows the agent as the commands it may run:
+
+- **Command mode:** the `build` command for a compile error; each `lint` command for a lint
+  error, limited to the changed files where the tool allows it; each `test` command for a failing
+  test, narrowed to that one test, and skipped when the runner can't select one. A key that is
+  not set lists nothing.
+- **Cargo mode:** `cargo build`; the clippy command verify runs,
+  `cargo clippy -p <crate> --all-targets [clippy_args] -- -D warnings`; and
+  `cargo nextest run -p <crate> <features> <test name>`, with each `[features]` crate's
+  `--features` listed.
+
+The full test suite, formatters (`fmt-fix` runs after the fixer), `[[test_when]]` suites,
+workflow validation, the smokes and the pipeline script tests are never listed: verify still
+runs every check after the fixer. The listed commands are an exception to the developer
+context's *Commands not to run*. A command holding a double-brace placeholder would be
+substituted again in the brief, so avoid one there.
+
+The table is mode-neutral. To turn the checks off, for a build too slow to run in each fix
+round, set:
+
+```toml
+[fix]
+run_checks = false
+```
+
+The fixer then runs nothing, as before. A repo without `[fix]` gets the default with any
+conductor, but writing the table needs conductor 0.34.0 or later: an older
+`pipeline verify-config` rejects it as an unknown table, so add it after upgrading. A repo whose
+own `verify.sh` or `verify.wf` emits no `fix_checks` keeps the old behaviour.
 
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
 flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy
@@ -1526,7 +1566,9 @@ below. A child sees only the inputs it is passed and the host variables
   attempts (the second only when `verify-progress.sh` sees the failures shrink) with `fmt-fix`
   between them, then `fail-verify.sh`. Optionally a step named `verify` whose structured output
   has verify.sh's shape (`passed`, `checks`, `smokes`) fills the PR body's `## Verification` and
-  `## Smokes`; without one those sections are left out. Fix steps run `as = "developer"` and
+  `## Smokes`; without one those sections are left out. That step may also emit `fix_checks`, the
+  commands `fix-verify` may run to check its fix (base `verify.sh` builds it from
+  [`[fix]`](#checks-the-fixer-runs-fix)); without it fix-verify runs no checks. Fix steps run `as = "developer"` and
   commit conventional-commit subjects. `precheck-tests` stays in the callers. Resume after a
   stop with `--from-step workflow:verify`, which restarts the child fresh.
 - **`lint-fix`.** No marker is read. It fails after `max_iterations` (3) rounds of
