@@ -990,6 +990,111 @@ fn commands_with_a_cargo_only_key_or_table() {
     );
 }
 
+// --- [[test_when]] (#3785) -------------------------------------------------------------
+
+const TEST_WHEN: &str = r#"[[test_when]]
+paths = ["ConductorUITests/**", ".conductor/scripts/ios-ui-test.sh"]
+run = ".conductor/scripts/ios-ui-test.sh"
+repeat = 3
+
+[[test_when]]
+paths = ["docs/"]
+run = "make docs-check"
+"#;
+
+#[test]
+fn test_when_entries_parse_in_order_with_repeat_defaulting_to_1() {
+    let c = ok(TEST_WHEN);
+    assert_eq!(
+        c.test_when,
+        vec![
+            TestWhen {
+                paths: v(&["ConductorUITests/**", ".conductor/scripts/ios-ui-test.sh"]),
+                run: ".conductor/scripts/ios-ui-test.sh".to_string(),
+                repeat: 3,
+            },
+            TestWhen {
+                paths: v(&["docs/"]),
+                run: "make docs-check".to_string(),
+                repeat: 1,
+            },
+        ]
+    );
+    // Mode-neutral: cargo mode stays cargo mode.
+    assert!(c.commands.is_none());
+    assert!(ok("").test_when.is_empty());
+}
+
+#[test]
+fn test_when_works_with_commands_and_with_crates() {
+    let c = ok(&format!("{TEST_WHEN}\n[commands]\ntest = [\"make test\"]"));
+    assert!(c.commands.is_some());
+    assert_eq!(c.test_when.len(), 2);
+    let c = ok(&format!("crates = [\"alpha\"]\n{TEST_WHEN}"));
+    assert_eq!(c.crates, Some(v(&["alpha"])));
+    assert_eq!(c.test_when.len(), 2);
+}
+
+#[test]
+fn test_when_rejections() {
+    // Line 1 is another key, so the entry's header is line 2.
+    let entry = |body: &str| format!("templates = \"t\"\n[[test_when]]\n{body}");
+    // A missing or empty `paths`, a missing or blank `run`: at the entry's header.
+    rejects(&entry("run = \"x\""), Some(2), "needs `paths`");
+    rejects(&entry("paths = []\nrun = \"x\""), Some(2), "needs `paths`");
+    rejects(&entry("paths = [\"a/**\"]"), Some(2), "needs `run`");
+    rejects(
+        &entry("paths = [\"a/**\"]\nrun = \"  \""),
+        Some(4),
+        "`run` must not hold an empty command",
+    );
+    // `repeat` must be an unquoted whole number from 1 to 100.
+    for bad in ["0", "-1", "\"3\"", "1.5", "101", "true"] {
+        rejects(
+            &entry(&format!("paths = [\"a/**\"]\nrun = \"x\"\nrepeat = {bad}")),
+            Some(5),
+            "`repeat` must be a whole number from 1 to 100",
+        );
+    }
+    let c = ok(&entry("paths = [\"a/**\"]\nrun = \"x\"\nrepeat = 100"));
+    assert_eq!(c.test_when[0].repeat, 100);
+    // Value types and rules.
+    rejects(
+        &entry("paths = \"a/**\"\nrun = \"x\""),
+        Some(3),
+        "`paths` must be an array of strings",
+    );
+    rejects(
+        &entry("paths = [\"a/**\"]\nrun = [\"x\"]"),
+        Some(4),
+        "`run` must be a string",
+    );
+    rejects(
+        &entry("paths = [\"/abs/**\"]\nrun = \"x\""),
+        Some(3),
+        "test_when paths are globs on the repo-relative path, not empty or absolute",
+    );
+    rejects(
+        &entry("paths = [\"\"]\nrun = \"x\""),
+        Some(3),
+        "not empty or absolute",
+    );
+    // An unknown key.
+    rejects(
+        &entry("paths = [\"a/**\"]\nrun = \"x\"\ntimes = 2"),
+        Some(5),
+        "unknown key `times` in [test_when]",
+    );
+    // A plain table or a value is not an array of tables.
+    rejects(
+        "[test_when]\npaths = [\"a/**\"]\nrun = \"x\"",
+        Some(1),
+        "`test_when` must be an array of tables, written [[test_when]]",
+    );
+    rejects("test_when = \"x\"", Some(1), "must be an array of tables");
+    rejects("test_when = [\"x\"]", Some(1), "must be an array of tables");
+}
+
 // --- shell output ------------------------------------------------------------------------
 
 #[test]

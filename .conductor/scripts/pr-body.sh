@@ -19,7 +19,9 @@
 #                      the literal {{human_review.feedback}} (the gate never ran) omits it.
 #   ## Verification    what the last verify entry ran, when it passed. "Last" skips the summary
 #                      entry (context only, no structured output) that `call workflow verify`
-#                      appends under the child's name after the child's own entries
+#                      appends under the child's name after the child's own entries. It lists
+#                      the passing checks, then the skipped `test_when: ` checks with their
+#                      reason (#3785); other skipped checks are not listed
 #   ## Smokes          the last verify entry's `smokes` (#3453): each workflow whose dry-run smoke
 #                      verify ran (changed, or calling a changed child), its result and run ID.
 #                      A failing smoke is listed as FAIL, never dropped. Omitted when verify ran

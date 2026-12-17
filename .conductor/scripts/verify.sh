@@ -43,6 +43,18 @@
 # in cargo mode, except that validate and the smokes don't wait on a build. VERIFY_CRATES
 # is ignored.
 #
+# Conditional suites (#3785): each [[test_when]] entry of verify.toml whose `paths` globs
+# match a changed file (the plan matches them, so an unknown diff runs them all) runs in
+# either mode after the mode's own checks, as check `test_when: <run>` (cut to 60
+# characters), with bash -c from the repo root and FEATURE_BASE_BRANCH exported. It runs
+# up to `repeat` times and stops at the first failure, which fails the check with that
+# run's `Command:` and error lines; the signature entry is the check name. It is skipped
+# after a failed build. In command mode a PR that changes only .conductor/ or Markdown
+# runs no build, so a matched suite that needs one builds it itself. An entry that
+# matches nothing is recorded as skipped (`skipped: no change under <paths>`), also when
+# the plan skips every other check, and pr-body.sh lists those skips. Off under
+# VERIFY_CRATES.
+#
 # The branch build must not migrate the real conductor database (#3469): the static
 # validate opens the database read-only and never migrates it (#3470), so it needs
 # no isolation, the smokes go through lib-branch-home.sh (a copy when this branch adds a migration), and a tripwire reads
@@ -82,7 +94,7 @@
 # else `conductor`, never the config's `conductor` key). A conductor without the subcommand
 # (older than 0.29.0) gets a warning and every check, as for an unknown diff.
 #
-# Env: FEATURE_BASE_BRANCH (default main). VERIFY_CRATES overrides the crate
+# Env: FEATURE_BASE_BRANCH (default main; passed on to [[test_when]] commands). VERIFY_CRATES overrides the crate
 # list (space-separated), for testing. VERIFY_CONFIG overrides the config path. VERIFY_RERUNS (default 5),
 # VERIFY_RERUN_MAX_TESTS (default 50) and VERIFY_RERUN_BUDGET (default 120, seconds)
 # bound the flaky-test rerun.
@@ -228,6 +240,14 @@ run_cmds=0
 all_changed=""
 merge_base=""
 plan_skip=""
+# The plan's [[test_when]] entries (#3785), as parallel arrays (bash 3.2 has no
+# associative arrays): check name, 1 when matched, repeat, command, paths joined by ", ".
+tw_count=0
+tw_names=()
+tw_matched=()
+tw_repeat=()
+tw_run=()
+tw_paths=()
 verify_crates_override=0
 plan_args=(--base "${base}")
 if [ "${cmd_mode}" -eq 0 ] && [ -n "${VERIFY_CRATES:-}" ]; then
@@ -243,7 +263,13 @@ if vc_plan "${plan_args[@]}"; then
       "smoke_workflows=\(if .smoke then 1 else 0 end)",
       "smoke_unknown=\(if .unknown_diff then 1 else 0 end)",
       "run_cmds=\(if .commands then 1 else 0 end)",
-      @sh "crates=(\(.crates))"' <<< "${VC_PLAN}" 2>&1); then
+      @sh "crates=(\(.crates))",
+      "tw_count=\(.test_when // [] | length)",
+      @sh "tw_names=(\(.test_when // [] | map(.name)))",
+      @sh "tw_matched=(\(.test_when // [] | map(if .matched then 1 else 0 end)))",
+      @sh "tw_repeat=(\(.test_when // [] | map(.repeat)))",
+      @sh "tw_run=(\(.test_when // [] | map(.run)))",
+      @sh "tw_paths=(\(.test_when // [] | map(.paths | join(", "))))"' <<< "${VC_PLAN}" 2>&1); then
     record "verify config" fail "verify-plan printed an unreadable plan" "${plan_vars}"
     emit '["has_failures"]' "FAIL:${fail_details}" false
     exit 0
@@ -277,8 +303,23 @@ if [ "${verify_crates_override}" -eq 1 ]; then
   all_changed=""
   merge_base=""
   plan_skip=""
+  # No diff was read, so no [[test_when]] entry can match: none is run or recorded.
+  tw_count=0
 fi
+
+# record_test_when_skip I — record [[test_when]] entry I, which no changed file matched,
+# as skipped with its paths (#3785).
+record_test_when_skip() {
+  record "${tw_names[$1]}" skipped "skipped: no change under ${tw_paths[$1]}"
+}
+
 if [ -n "${plan_skip}" ]; then
+  # Nothing matched (a match clears the plan's skip), but the skips are still reported.
+  tw_i=0
+  while [ "${tw_i}" -lt "${tw_count}" ]; do
+    record_test_when_skip "${tw_i}"
+    tw_i=$((tw_i + 1))
+  done
   emit '[]' "PASS: ${plan_skip}" true
   exit 0
 fi
@@ -363,6 +404,32 @@ run_cmd_check() {
 $(cmd_errors "${log}")"
   fi
   return "${status}"
+}
+
+# run_test_when NAME COMMAND REPEAT N — run a [[test_when]] command (#3785) with bash -c
+# and FEATURE_BASE_BRANCH set, up to REPEAT times, stopping at the first failure, and
+# record it as check NAME. Each run has its own log (N numbers the entry), so a failure's
+# detail is the failing run's. A failure's signature entry is NAME alone.
+run_test_when() {
+  local name="$1" cmd="$2" repeat="$3" n="$4" i=1 log status
+  while [ "${i}" -le "${repeat}" ]; do
+    log="${logs}/test-when-${n}-${i}.log"
+    status=0
+    FEATURE_BASE_BRANCH="${base}" bash -c "${cmd}" > "${log}" 2>&1 < /dev/null || status=$?
+    if [ "${status}" -ne 0 ]; then
+      local summary="exited ${status}"
+      [ "${repeat}" -eq 1 ] || summary="failed run ${i} of ${repeat} (exited ${status})"
+      record "${name}" fail "${summary}" "Command: ${cmd}
+$(cmd_errors "${log}")"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  if [ "${repeat}" -eq 1 ]; then
+    record "${name}" pass "ok"
+  else
+    record "${name}" pass "passed ${repeat} of ${repeat} runs"
+  fi
 }
 
 # --- configured commands (command mode, #3625) ---------------------------------
@@ -536,6 +603,27 @@ ${rerun_fail_detail}" "${rerun_fail_names}"
     fi
   done
 fi
+
+# --- [[test_when]] suites (#3785) ------------------------------------------------
+# After the mode's own checks, in either mode, and not behind a failed nextest or clippy:
+# a separate suite, whose failure the fixer should see too. A failed build skips it. In
+# command mode build_ok is 1 when no build ran (none configured, or only .conductor/ or
+# Markdown changed), so a suite that needs a build builds it itself.
+tw_i=0
+while [ "${tw_i}" -lt "${tw_count}" ]; do
+  if [ "${tw_matched[${tw_i}]}" -ne 1 ]; then
+    record_test_when_skip "${tw_i}"
+  elif [ "${build_ok}" -eq 0 ]; then
+    if [ "${cmd_mode}" -eq 1 ]; then
+      record "${tw_names[${tw_i}]}" skipped "not run: build failed"
+    else
+      record "${tw_names[${tw_i}]}" skipped "not run: cargo build failed"
+    fi
+  else
+    run_test_when "${tw_names[${tw_i}]}" "${tw_run[${tw_i}]}" "${tw_repeat[${tw_i}]}" "$((tw_i + 1))"
+  fi
+  tw_i=$((tw_i + 1))
+done
 
 # --- conductor workflow validate ------------------------------------------------
 # Uses the conductor built above from this worktree, so a change to the
