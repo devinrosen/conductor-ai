@@ -5,15 +5,15 @@ use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::types::{WaitingOn, WorkflowRun};
 use serde::{Deserialize, Serialize};
 
+// The run serializes through `ApiWorkflowRun`, runkon 0.15's field list, so `/api` keeps
+// `blocked_on` in its old shape and never shows runkon's `waiting_on` (#3982). Not part of the
+// doc comment below, which is the schema's description in docs/api/.
 /// Conductor-specific metadata alongside a harness-neutral WorkflowRun.
 ///
 /// `#[serde(flatten)]` preserves the JSON wire shape — all fields appear at the
 /// top level of the serialised object, identical to the old `WorkflowRun` layout.
 /// `Deref` lets call sites read harness-neutral fields (`run.id`, `run.status`, …)
 /// without changing anything.
-///
-/// The run serializes through [`ApiWorkflowRun`], runkon 0.15's field list, so `/api` keeps
-/// `blocked_on` in its old shape and never shows runkon's `waiting_on` (#3982).
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ConductorWorkflowRun {

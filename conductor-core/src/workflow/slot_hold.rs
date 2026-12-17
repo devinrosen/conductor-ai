@@ -649,11 +649,45 @@ mod tests {
 mod store_conformance {
     use std::sync::{Arc, Mutex};
 
+    use rusqlite::Connection;
+
     use super::SlotHoldPersistence;
     use crate::config::Config;
 
+    /// The CHECKs of conductor's schema that refuse the suite's made-up values: its runs have
+    /// the trigger `conformance` and its fan-out items the type `t`, which conductor never
+    /// writes. Every other constraint, the status CHECKs among them, stays in force.
+    const SUITE_REFUSED_CHECKS: [(&str, &str); 2] = [
+        (
+            "workflow_runs",
+            "CHECK (trigger IN ('manual','pr','scheduled','hook'))",
+        ),
+        (
+            "workflow_run_step_fan_out_items",
+            "CHECK (item_type IN ('ticket', 'repo', 'workflow_run', 'worktree'))",
+        ),
+    ];
+
+    fn drop_refused_checks(conn: &Connection) {
+        conn.execute_batch("PRAGMA writable_schema = ON;").unwrap();
+        for (table, check) in SUITE_REFUSED_CHECKS {
+            let changed = conn
+                .execute(
+                    "UPDATE sqlite_master SET sql = replace(sql, ?2, '') \
+                     WHERE type = 'table' AND name = ?1 AND instr(sql, ?2) > 0",
+                    [table, check],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "{table} no longer has `{check}`");
+        }
+        // Reloads the schema, so the connection sees the edit.
+        conn.execute_batch("PRAGMA writable_schema = RESET;")
+            .unwrap();
+    }
+
     fn make_slot_hold_store() -> SlotHoldPersistence {
         let conn = crate::test_helpers::setup_db();
+        drop_refused_checks(&conn);
         // The suite's runs have no agent run behind `parent_run_id`, which conductor's schema
         // references.
         conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
