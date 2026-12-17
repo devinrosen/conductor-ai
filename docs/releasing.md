@@ -12,7 +12,7 @@ The rule for a minor (0.X.0) or patch (0.X.Y) release is in [CLAUDE.md](../CLAUD
 
 Per-issue PRs target the release branch and are squash-merged, one issue per PR, with a written commit message (not the default list of commits). The `verify-and-merge` workflow verifies a reviewed PR against its issue and squash-merges it ([workflow/verify-and-merge.md](workflow/verify-and-merge.md)).
 
-**Parallel PRs can conflict without a textual conflict.** GitHub's mergeability check doesn't compile anything. After one PR merges into the release branch, merge the release branch into the next PR, build and test it, and let CI run again before merging. Two examples that both show as cleanly mergeable:
+**Parallel PRs can conflict without a textual conflict.** GitHub's mergeability check doesn't compile anything. After one PR merges into the release branch, merge the release branch into the next PR, build and test it, and let CI run again before merging. For PRs in the milestone queue, the queue does the merge and the build itself, and parks a PR that conflicts or no longer builds ([docs/queue.md](queue.md#bringing-the-new-base-into-the-next-prs)); `verify-and-merge` still runs the tests at each PR's turn. Two examples that both show as cleanly mergeable:
 
 - two PRs that each add the same constant;
 - one PR that adds a struct field, and another whose test builds that struct without it.

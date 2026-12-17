@@ -234,8 +234,11 @@ queue_check = false  # don't check this repo's tickets before they start (defaul
    Then gives free slots to the answered runs that wait for one, first answered first (see
    [Gates and slots](#gates-and-slots)), unless a check is in flight.
 6. Resumes the runs of its items whose engine died (see [After a restart](#after-a-restart)).
+   Then acts on the base check in flight, and starts the next one when no merge uses the lane
+   (see [Bringing the new base into the next PRs](#bringing-the-new-base-into-the-next-prs)).
 7. Starts the next merge (see [Merging](#merging)), before any start, because a merged item
-   unblocks its dependents. Not while a check is in flight.
+   unblocks its dependents. Not while a ticket check or a base check is in flight, and not for an
+   item whose base still has base checks pending.
 8. Starts the next ticket check, when one is due and no item is `running` or `merging`. Once no
    check is due or in flight and some tickets are held, announces them all in one
    `queue.items_not_ready`.
@@ -339,6 +342,56 @@ nobody merges PRs by hand and the dependents that waited on the merge get going.
   workflow runs agents), with the same limits. It is checked even while a refused ticket run
   holds starts: a merge is much smaller and often still fits (#3875). A refused merge holds
   merges and ticket runs until the window resets, and the item stays `approved`.
+
+### Bringing the new base into the next PRs
+
+Two PRs on the same base can each pass on their own and break together: one removes a helper the
+other's tests call. GitHub's mergeability check compiles nothing. So after a merge into a base,
+the runner checks the other PRs on that base before their turn (#3934).
+
+- **When.** After every merge into a base that the queue sees: its own `verify-and-merge`
+  completing, and an item's PR merged outside the queue (noticed at most once a minute). A merge
+  of a PR that isn't queued isn't seen.
+- **Which items.** Every other `approved` item on the same repo and base, in queue order. Not an
+  item held for a person to merge (`[[queue.hold_merge]]`), one with a live `verify-and-merge`
+  run, or one with no worktree; and not a gated, failed or waiting item.
+- **What.** In the item's worktree: fetch `origin/<base>` and the PR branch, merge the base in
+  (`git merge --no-edit`), run the build, and push the merge to the PR's branch. Nothing is done
+  when the branch already has the base. The check skips an item whose worktree has uncommitted
+  changes or a head that differs from the PR's, and leaves it to `verify-and-merge`.
+- **The build** comes from the worktree's `.conductor/verify.toml`, read after the merge:
+
+  | `verify.toml` | The build |
+  |---|---|
+  | none | none: the merge is pushed when it is clean |
+  | `[commands]` with a `build` | `bash -c "<build>"` from the worktree root |
+  | `[commands]` with no `build` | none |
+  | no `[commands]` (cargo mode) | `[prebuild]` as `verify.sh` runs it, then `cargo test --workspace --no-run`, with `[features]` as `--features <crate>/<feature>` |
+
+  Only the build: test code that calls something the base removed fails it, and it costs a
+  fraction of a test run. `verify-and-merge` still runs everything at the item's turn. The log
+  is `queue-base-check.log` in the worktree's git directory. There is no time limit: a cold
+  `target/` takes a while, and only that base's merges wait meanwhile.
+- **A conflict or a failed build** resets the merge (nothing is pushed) and fails the item from
+  the merge, with the conflicting files or the first compiler errors, before its turn:
+  `after a merge into <base>: merging origin/<base> conflicts in a.rs`. Its dependents wait, and
+  `queue retry` runs its `verify-and-merge`, which resolves a conflict and tries one fix.
+- **Passed:** the PR is current and the item keeps its place. At its turn `check-pr-ready.sh`
+  sees a head that differs from the review only by a base merge, and `verify-and-merge`
+  re-reviews it as for any base merge. A sign-off given before the pushed merge still covers it.
+- **Limits.** One check at a time, on a thread of the runner. No agent call, no usage
+  admission, no `max_concurrent` slot. A check starts only while no merge uses the merge lane,
+  and holds the lane while it runs; the base's next merge waits until its checks are done. Merges
+  into other bases go on while none is in flight. The hold is the runner's own: a merge whose
+  gate a person answers during a check continues alongside it. When that merge completes, its
+  base's items are checked again, including the one being checked.
+- **A check that can't run** (the fetch, the build's launch or the push fails) parks nothing.
+  The runner reports it as its error (`queue status`), and `verify-and-merge` brings the base in
+  at the item's turn. A dirty worktree, or a head that differs from the PR's, is skipped
+  quietly. If an unpushed merge can't be reset, the item fails from the merge.
+- **In memory.** The pending checks live in the runner. A restart drops them (the item's
+  `verify-and-merge` still brings the base in). `queue stop` waits for the check in flight, so
+  no unpushed merge is left in a worktree.
 
 ### Merges held for a person
 
