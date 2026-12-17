@@ -90,11 +90,13 @@ pub fn handle_pipeline(command: PipelineCommands) -> Result<i32> {
             section,
             replace_in,
             section_file,
+            head,
         } => handle_pr_body(
             input.as_deref(),
             section,
             replace_in.as_deref(),
             section_file.as_deref(),
+            head.as_deref(),
         ),
         PipelineCommands::RemovedTests {
             base,
@@ -933,18 +935,27 @@ pub fn handle_commit_message(
     Ok(0)
 }
 
-/// Print the PR description, one section of it, or a PR body with its `## Smokes` section
-/// replaced (#3708). Exit codes as pr-body.sh documents them. Needs no database and no config.
+/// Print the PR description, one section of it, or a PR body with its `## Smokes` (#3708) or
+/// `## Verification` (#4022) section replaced. Exit codes as pr-body.sh documents them. Needs
+/// no database and no config.
 pub fn handle_pr_body(
     input: Option<&Path>,
     section: Option<PrBodySectionArg>,
     replace_in: Option<&Path>,
     section_file: Option<&Path>,
+    head: Option<&str>,
 ) -> Result<i32> {
+    // `--head`, else $PR_BODY_HEAD (pr-body.sh sets it from git, #4022); empty means none.
+    let env_head = std::env::var("PR_BODY_HEAD").ok();
+    let head = head
+        .or(env_head.as_deref())
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
     let section = match section {
         Some(PrBodySectionArg::Full) => pipeline::PrBodySection::Full,
         Some(PrBodySectionArg::Smokes) => pipeline::PrBodySection::Smokes,
         Some(PrBodySectionArg::Decisions) => pipeline::PrBodySection::Decisions,
+        Some(PrBodySectionArg::Verification) => pipeline::PrBodySection::Verification,
         Some(PrBodySectionArg::RemovedTests) => pipeline::PrBodySection::RemovedTests,
         None => pipeline::PrBodySection::from_env_value(
             &std::env::var("PR_BODY_SECTION").unwrap_or_default(),
@@ -967,14 +978,20 @@ pub fn handle_pr_body(
     }
 
     if let Some(body_file) = replace_in {
-        if section != pipeline::PrBodySection::Smokes {
-            eprintln!("pr-body: --replace-in needs --section smokes or removed-tests");
-            return Ok(1);
-        }
+        let what = match section {
+            pipeline::PrBodySection::Smokes => "the Smokes section",
+            pipeline::PrBodySection::Verification => "the Verification section",
+            _ => {
+                eprintln!(
+                    "pr-body: --replace-in needs --section smokes, verification or removed-tests"
+                );
+                return Ok(1);
+            }
+        };
         let body = read_input(body_file, "the PR body")?;
         let rendered = match section_file {
-            Some(f) => read_input(f, "the Smokes section")?,
-            None => match build_pr_body(input, section)? {
+            Some(f) => read_input(f, what)?,
+            None => match build_pr_body(input, section, head)? {
                 Ok(text) => text.unwrap_or_default(),
                 Err(code) => return Ok(code),
             },
@@ -982,13 +999,15 @@ pub fn handle_pr_body(
         let rendered = rendered.trim_end_matches('\n');
         if rendered.is_empty() {
             println!("{}", body.trim_end_matches('\n'));
+        } else if section == pipeline::PrBodySection::Verification {
+            print!("{}", pipeline::replace_verification_section(&body, rendered));
         } else {
             print!("{}", pipeline::replace_smokes_section(&body, rendered));
         }
         return Ok(0);
     }
 
-    match build_pr_body(input, section)? {
+    match build_pr_body(input, section, head)? {
         Ok(Some(text)) => println!("{text}"),
         Ok(None) => {}
         Err(code) => return Ok(code),
@@ -1001,6 +1020,7 @@ pub fn handle_pr_body(
 fn build_pr_body(
     input: Option<&Path>,
     section: pipeline::PrBodySection,
+    head: Option<&str>,
 ) -> Result<std::result::Result<Option<String>, i32>> {
     let prior = read_prior_contexts(input)?;
     // Unset and the literal placeholder both mean the plan gate never ran; set but empty means
@@ -1008,7 +1028,7 @@ fn build_pr_body(
     let feedback = std::env::var_os("PLAN_GATE_FEEDBACK")
         .map(|v| v.to_string_lossy().into_owned())
         .filter(|v| v != "{{human_review.feedback}}");
-    let built = match pipeline::pr_body(&prior, feedback.as_deref(), section) {
+    let built = match pipeline::pr_body_at(&prior, feedback.as_deref(), section, head) {
         Ok(text) => Ok(text),
         Err(pipeline::PrBodyError::Unusable) => Err(1),
         Err(pipeline::PrBodyError::Parse(m)) => {

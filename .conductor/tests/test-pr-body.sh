@@ -107,6 +107,34 @@ assert_exit_nonzero
 [ -n "$STDERR" ] || fail "expected a parse error on stderr"
 assert_eq "" "$STDOUT" "stdout"
 
+# --- The tested commit (#4022) ----------------------------------------------------------
+SHA_REPO=$(scratch_repo)
+SHA_HEAD=$(git -C "$SHA_REPO" rev-parse HEAD)
+TESTED=0123456789abcdef0123456789abcdef01234567
+VERIFY_SHA=$(jq -c --arg sha "$TESTED" '. + {tested_sha: $sha}' <<< "$VERIFY_PASS")
+SHA_CTX=$(contexts "$(entry plan x "$PLAN")" "$(entry verify PASS "$VERIFY_SHA")")
+
+case_begin "PR_BODY_HEAD defaults to the checkout's HEAD, flagged when verify tested another commit"
+STDOUT=$(cd "$SHA_REPO" && env PR_BODY_HEAD= "PRIOR_CONTEXTS=$SHA_CTX" bash "$SCRIPTS/pr-body.sh" 2>/dev/null)
+EXIT=$?
+assert_exit 0
+assert_stdout_contains "The verify step passed at \`$TESTED\`:"
+assert_stdout_contains "Commits followed it: \`$SHA_HEAD\`"
+assert_stdout_contains "<!-- conductor:verified-sha $TESTED -->"
+
+case_begin "a PR_BODY_HEAD equal to the tested commit adds no flag"
+body "$SHA_CTX" "PR_BODY_HEAD=$TESTED"
+assert_exit 0
+assert_stdout_contains "<!-- conductor:verified-sha $TESTED -->"
+assert_stdout_not_contains "Commits followed it"
+
+case_begin "PR_BODY_SECTION=verification prints only that section"
+body "$SHA_CTX" "PR_BODY_HEAD=$TESTED" PR_BODY_SECTION=verification
+assert_exit 0
+case "$STDOUT" in "## Verification"*) ;; *) fail "expected the section alone: $STDOUT" ;; esac
+assert_stdout_not_contains "## Summary"
+assert_stdout_contains '<!-- conductor:verified-passed ["cargo nextest -p conductor-core","cargo clippy"] -->'
+
 # A conductor that predates the subcommand, as clap reports it.
 OLD_DIR=$(scratch_dir)
 cat > "$OLD_DIR/conductor" <<'STUB'

@@ -54,8 +54,8 @@ pub use pin::{
     ReviewConfig, ReviewDelivery,
 };
 pub use pr_body::{
-    pr_body, replace_section, replace_smokes_section, PrBodyError, Section as PrBodySection,
-    REMOVED_TESTS_HEADING,
+    pr_body, pr_body_at, replace_section, replace_smokes_section, replace_verification_section,
+    PrBodyError, Section as PrBodySection, REMOVED_TESTS_HEADING, VERIFICATION_HEADING,
 };
 pub use queue_config::{read_hold_merge_rules, HoldMergeRule, QueueConfig};
 pub use removed_tests::{removed_tests, RemovedTestsReport};

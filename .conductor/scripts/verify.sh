@@ -77,6 +77,12 @@
 # `3 passed (1 leaky: conductor-cli tests::foo)` (at most 5, then `+K more`), and all
 # of them are listed in a top-level `leaky` array of `<check>: <test>`. A leak stays a
 # pass; it is a warning, not a failure.
+# Tested commit (#4022): every output also carries `tested_sha`, the HEAD verify ran on,
+# so the PR body's `## Verification` can name it and a merge step can skip a suite that
+# already passed on the head being merged (verified-sha.sh). It is that SHA only when the
+# tracked files were clean at the start (untracked files are ignored, as fmt-fix.sh does)
+# and HEAD hasn't moved by the time the output is written; otherwise it is "", so the
+# record never claims a commit verify didn't test.
 # Skipped checks add nothing, and a pass emits [] and 0. verify-progress.sh reads
 # the last two verifies' signatures to decide whether ticket-to-pr gets one more
 # fix attempt.
@@ -134,6 +140,15 @@ while IFS= read -r var; do
   unset "${var}"
 done < <(compgen -e | grep -E '^(CONDUCTOR|FLOW)_' | grep -vxE 'CONDUCTOR_(HOME|DB_PATH)')
 
+# The commit under test (#4022): HEAD, when the tracked files are clean. emit() checks
+# that HEAD hasn't moved before it records it as `tested_sha`.
+start_sha=$(git rev-parse HEAD 2>/dev/null || true)
+start_clean=""
+if [ -n "${start_sha}" ] && st=$(git status --porcelain --untracked-files=no 2>/dev/null) \
+  && [ -z "${st}" ]; then
+  start_clean=1
+fi
+
 max_context=6000
 
 checks_json='[]'
@@ -147,10 +162,14 @@ fix_checks=""
 
 emit() {
   # $1 = markers JSON, $2 = context, $3 = passed (true/false)
+  local tested_sha=""
+  if [ -n "${start_clean}" ] && [ "$(git rev-parse HEAD 2>/dev/null)" = "${start_sha}" ]; then
+    tested_sha="${start_sha}"
+  fi
   echo "<<<FLOW_OUTPUT>>>"
-  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" --arg fix_checks "${fix_checks}" \
+  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" --arg fix_checks "${fix_checks}" --arg tested_sha "${tested_sha}" \
     '($sig | split("\n") | map(select(. != "")) | unique) as $f
-     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique), fix_checks: $fix_checks}'
+     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique), fix_checks: $fix_checks, tested_sha: $tested_sha}'
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 

@@ -21,7 +21,11 @@
 #                      entry (context only, no structured output) that `call workflow verify`
 #                      appends under the child's name after the child's own entries. It lists
 #                      the passing checks, then the skipped `test_when: ` checks with their
-#                      reason (#3785); other skipped checks are not listed
+#                      reason (#3785); other skipped checks are not listed. When verify
+#                      recorded the commit it tested (`tested_sha`, #4022), the intro names it,
+#                      a line says so when PR_BODY_HEAD differs (commits followed it), and two
+#                      HTML comments carry the SHA and the passing check names for
+#                      verified-sha.sh
 #   ## Smokes          the last verify entry's `smokes` (#3453): each workflow whose dry-run smoke
 #                      verify ran (changed, or calling a changed child), its result and run ID.
 #                      A failing smoke is listed as FAIL, never dropped. Omitted when verify ran
@@ -29,7 +33,9 @@
 #                      database (the branch adds a migration, #3469), a closing line says so
 #   ## Risks and open questions
 # PR_BODY_SECTION=smokes prints only the ## Smokes section (empty when there is none), for
-# update-pr-smokes.sh. PR_BODY_SECTION=decisions prints the body of the ## Decisions section
+# update-pr-smokes.sh, and PR_BODY_SECTION=verification only the ## Verification section
+# (#4022, conductor 0.34.1 or later). PR_BODY_HEAD is the commit the body is written for;
+# unset, it is this checkout's HEAD. PR_BODY_SECTION=decisions prints the body of the ## Decisions section
 # without its heading (empty when there is none), for push-and-pr.sh's plan_decisions export,
 # which reaches the reviewers (#3484). Output is empty (exit 0) when there is no plan or implement summary, so the caller falls
 # back to the commit bodies. Exit 1 with no stderr when PRIOR_CONTEXTS is unset, empty or
@@ -59,6 +65,10 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
   || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-pipeline-conductor.sh
 source "$(lib_path lib-pipeline-conductor.sh)"
+
+# The commit being pushed (#4022): ## Verification flags it when verify tested an earlier one.
+PR_BODY_HEAD="${PR_BODY_HEAD:-$(git rev-parse HEAD 2>/dev/null)}"
+export PR_BODY_HEAD
 
 if pipeline_conductor pipeline pr-body; then
   [ -z "${PC_ERR}" ] || printf '%s\n' "${PC_ERR}" >&2
