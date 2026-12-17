@@ -5441,6 +5441,25 @@ fn test_fail_workflow_run_fails_a_live_run() {
 }
 
 #[test]
+fn test_fail_workflow_run_reports_a_query_error_as_itself() {
+    let conn = setup_db();
+    let (_parent, run) = make_workflow_run(&conn);
+    // The status write succeeds, but reading the row back can't decode `dry_run`.
+    conn.execute(
+        "UPDATE workflow_runs SET dry_run = 'garbled' WHERE id = ?1",
+        [&run.id],
+    )
+    .unwrap();
+
+    let err = crate::workflow::fail_workflow_run(&conn, &run.id, "process ended").unwrap_err();
+
+    assert!(
+        matches!(err, crate::error::ConductorError::Database(_)),
+        "got {err:?}"
+    );
+}
+
+#[test]
 fn test_fail_workflow_run_cancels_a_cancelling_run() {
     let conn = setup_db();
     let (parent, run) = make_workflow_run(&conn);

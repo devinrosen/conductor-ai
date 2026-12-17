@@ -639,14 +639,12 @@ pub fn fail_workflow_run(
         },
         RunStatusWrite::Kept { status } => (status, false),
     };
-    match super::queries::get_workflow_run(conn, workflow_run_id) {
-        Ok(Some(run)) => Ok(FailedRunWrite {
-            parent_run_id: run.parent_run_id.clone(),
-            status,
-            written,
-        }),
-        _ => Err(ConductorError::InvalidInput(format!(
-            "Workflow run not found: {workflow_run_id}"
-        ))),
-    }
+    let run = super::queries::get_workflow_run(conn, workflow_run_id)?.ok_or_else(|| {
+        ConductorError::InvalidInput(format!("Workflow run not found: {workflow_run_id}"))
+    })?;
+    Ok(FailedRunWrite {
+        parent_run_id: run.parent_run_id,
+        status,
+        written,
+    })
 }
