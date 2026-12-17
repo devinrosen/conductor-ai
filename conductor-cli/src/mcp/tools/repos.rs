@@ -424,8 +424,13 @@ mod tests {
     fn register_two(conductor: &Conductor) {
         use conductor_core::repo::RepoManager;
         let mgr = RepoManager::new(&conductor.conn, &conductor.config);
-        mgr.register("old-name", "/tmp/old-name", "https://github.com/acme/old-name", None)
-            .expect("register");
+        mgr.register(
+            "old-name",
+            "/tmp/old-name",
+            "https://github.com/acme/old-name",
+            None,
+        )
+        .expect("register");
         mgr.register("taken", "/tmp/taken", "https://github.com/acme/taken", None)
             .expect("register");
     }

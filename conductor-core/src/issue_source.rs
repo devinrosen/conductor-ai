@@ -149,7 +149,11 @@ pub(crate) fn retarget_github_sources(
 ) -> Result<usize> {
     let mgr = IssueSourceManager::new(conn);
     let mut updated = 0usize;
-    for source in mgr.list(repo_id)?.iter().filter(|s| s.source_type == "github") {
+    for source in mgr
+        .list(repo_id)?
+        .iter()
+        .filter(|s| s.source_type == "github")
+    {
         let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&source.config_json) else {
             continue;
         };

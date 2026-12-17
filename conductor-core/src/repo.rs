@@ -417,8 +417,7 @@ impl<'a> RepoManager<'a> {
             }
         }
 
-        if new_remote.is_none() && new_slug.is_none() && new_local.is_none() && new_ws.is_none()
-        {
+        if new_remote.is_none() && new_slug.is_none() && new_local.is_none() && new_ws.is_none() {
             return Err(ConductorError::InvalidInput(format!(
                 "nothing to change for repo {slug}: pass at least one of --remote-url, \
                  --slug, --local-path or --workspace with a value different from the current one"
@@ -536,7 +535,8 @@ impl<'a> RepoManager<'a> {
                 },
             )?;
             for (id, path, status) in rows {
-                let new_path = rewrite_path_prefix(&path, &prefixes).unwrap_or_else(|| path.clone());
+                let new_path =
+                    rewrite_path_prefix(&path, &prefixes).unwrap_or_else(|| path.clone());
                 if new_path != path {
                     tx.execute(
                         "UPDATE worktrees SET path = :path WHERE id = :id",
@@ -741,10 +741,7 @@ impl RepoUpdateReport {
             }
         }
         if self.changed.iter().any(|c| c == "remote_url") {
-            out.push(format!(
-                "Issue sources repointed: {}",
-                self.sources_updated
-            ));
+            out.push(format!("Issue sources repointed: {}", self.sources_updated));
         }
         if self
             .changed
@@ -1648,12 +1645,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(report.repo.id, "r1");
-        assert_eq!(report.repo.remote_url, "https://github.com/test/renamed.git");
+        assert_eq!(
+            report.repo.remote_url,
+            "https://github.com/test/renamed.git"
+        );
         assert_eq!(report.changed, vec!["remote_url"]);
         assert_eq!(report.sources_updated, 1);
         assert_eq!(source_config(&conn, "s1")["repo"], "renamed");
         assert_eq!(source_config(&conn, "s1")["owner"], "test");
-        assert_eq!(source_config(&conn, "s2")["repo"], "repo", "other repo's source");
+        assert_eq!(
+            source_config(&conn, "s2")["repo"],
+            "repo",
+            "other repo's source"
+        );
         assert!(report.stale_config_keys.is_empty());
     }
 
@@ -1742,9 +1746,10 @@ mod tests {
     fn update_slug_lists_stale_config_keys() {
         let conn = crate::test_helpers::setup_db();
         let mut config = Config::default();
-        config
-            .repos
-            .insert("test-repo".into(), crate::config::RepoUserSettings::default());
+        config.repos.insert(
+            "test-repo".into(),
+            crate::config::RepoUserSettings::default(),
+        );
         config.repos.insert(
             "unrelated".into(),
             crate::config::RepoUserSettings::default(),
@@ -1874,7 +1879,10 @@ mod tests {
 
     #[test]
     fn rewrite_path_prefix_longest_component_match_wins() {
-        let prefixes = [("/ws/proj", "/new/proj"), ("/ws/proj/main", "/elsewhere/main")];
+        let prefixes = [
+            ("/ws/proj", "/new/proj"),
+            ("/ws/proj/main", "/elsewhere/main"),
+        ];
         assert_eq!(
             rewrite_path_prefix("/ws/proj/feat-a", &prefixes).as_deref(),
             Some("/new/proj/feat-a")
