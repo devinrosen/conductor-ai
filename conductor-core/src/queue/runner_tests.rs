@@ -6,12 +6,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection};
 
+use super::follow_up::{CheckOutcome, PendingCheck};
 use super::runner::{
     claim, release, request_stop, run_loop, runner_status_with, tick, Claim, LaunchRequest,
     LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MAX_START_FAILURES,
     MERGE_WORKFLOW,
 };
-use super::follow_up::{CheckOutcome, PendingCheck};
 use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
@@ -6596,7 +6596,10 @@ fn a_failed_base_check_parks_the_item_from_the_merge_and_never_merges_it() {
     assert_eq!(parked.len(), 1, "{parked:?}");
     assert_eq!(parked[0].0, "alpha#2");
     assert_eq!(parked[0].1, expected);
-    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#3".to_string()]);
+    assert_eq!(
+        f.host.park_details.borrow()[0].2,
+        vec!["alpha#3".to_string()]
+    );
     assert_eq!(f.item(3).state, QueueState::Parked);
 
     f.tick();

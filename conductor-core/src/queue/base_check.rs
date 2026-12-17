@@ -216,7 +216,10 @@ impl DbHost<'_> {
             }
         }
         // Rules that can't be read are `start_merge`'s to report: it parks the item.
-        Ok(matches!(merge_hold(self.conn, self.config, &item), Ok(None)))
+        Ok(matches!(
+            merge_hold(self.conn, self.config, &item),
+            Ok(None)
+        ))
     }
 
     fn park_item(&self, item_id: &str, reason: &str) -> Result<()> {
@@ -353,8 +356,7 @@ pub fn build_plan(config: Option<&VerifyConfig>) -> BuildPlan {
         Some(commands) if commands.build.trim().is_empty() => BuildPlan::None,
         Some(commands) => BuildPlan::Command(commands.build.clone()),
         None => BuildPlan::Cargo {
-            prebuild: (!config.prebuild.command.trim().is_empty())
-                .then(|| config.prebuild.clone()),
+            prebuild: (!config.prebuild.command.trim().is_empty()).then(|| config.prebuild.clone()),
             features: config
                 .features
                 .iter()
@@ -417,9 +419,7 @@ pub fn check_base(dir: &Path, base: &str, branch: &str) -> CheckOutcome {
     }
     match check_output(git_in(dir).args(["status", "--porcelain"])) {
         Ok(o) if String::from_utf8_lossy(&o.stdout).trim().is_empty() => {}
-        Ok(_) => {
-            return CheckOutcome::Skipped("the worktree has uncommitted changes".to_string())
-        }
+        Ok(_) => return CheckOutcome::Skipped("the worktree has uncommitted changes".to_string()),
         Err(e) => return CheckOutcome::Skipped(format!("reading the worktree's status: {e}")),
     }
     match merge_base(dir, base) {
@@ -504,10 +504,9 @@ struct Build {
 
 /// Run `plan`'s build in `dir`, its output to a log in the worktree's git directory.
 fn run_build(dir: &Path, plan: &BuildPlan) -> std::io::Result<Build> {
-    let git_dir = crate::git::check_output(
-        crate::git::git_in(dir).args(["rev-parse", "--absolute-git-dir"]),
-    )
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let git_dir =
+        crate::git::check_output(crate::git::git_in(dir).args(["rev-parse", "--absolute-git-dir"]))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
     let log_path = PathBuf::from(String::from_utf8_lossy(&git_dir.stdout).trim()).join(BUILD_LOG);
     let log = File::create(&log_path)?;
 
@@ -557,7 +556,10 @@ fn run_prebuild(dir: &Path, pre: &PrebuildSettings, log: &File) -> std::io::Resu
         let on_path = Command::new("bash")
             .args([
                 "-c",
-                &format!("command -v {} >/dev/null 2>&1", shell_quote(&pre.requires_tool)),
+                &format!(
+                    "command -v {} >/dev/null 2>&1",
+                    shell_quote(&pre.requires_tool)
+                ),
             ])
             .status()
             .is_ok_and(|s| s.success());
@@ -678,7 +680,10 @@ mod tests {
             configure(&seed);
             commit(&seed, "a.txt", "a\n", "base");
             git(&seed, &["branch", "-M", "main"]);
-            git(&seed, &["remote", "add", "origin", origin.to_str().unwrap()]);
+            git(
+                &seed,
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+            );
             git(&seed, &["push", "-q", "origin", "main"]);
             git(&seed, &["checkout", "-q", "-b", "feat"]);
             commit(&seed, "f.txt", "feature\n", "feature");
@@ -725,7 +730,12 @@ mod tests {
 
         fn has_base(&self) -> bool {
             Command::new("git")
-                .args(["merge-base", "--is-ancestor", "refs/heads/main", "refs/heads/feat"])
+                .args([
+                    "merge-base",
+                    "--is-ancestor",
+                    "refs/heads/main",
+                    "refs/heads/feat",
+                ])
                 .current_dir(&self.origin)
                 .status()
                 .unwrap()
@@ -799,10 +809,16 @@ mod tests {
     fn a_passing_build_runs_on_the_merge_and_is_pushed() {
         let r = Repos::new();
         // The build only passes with the base's file in the tree.
-        r.commit_feat(VERIFY_CONFIG_PATH, "[commands]\nbuild = \"test -f b.txt\"\n");
+        r.commit_feat(
+            VERIFY_CONFIG_PATH,
+            "[commands]\nbuild = \"test -f b.txt\"\n",
+        );
         r.advance_base("b.txt", "b\n");
         let outcome = r.check();
-        assert!(matches!(outcome, CheckOutcome::Passed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, CheckOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
         assert!(r.has_base());
         assert_eq!(r.origin_feat(), r.head());
     }
@@ -813,7 +829,10 @@ mod tests {
         r.commit_feat(VERIFY_CONFIG_PATH, "[commands]\n");
         r.advance_base("b.txt", "b\n");
         let outcome = r.check();
-        assert!(matches!(outcome, CheckOutcome::Passed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, CheckOutcome::Passed { .. }),
+            "{outcome:?}"
+        );
         assert!(r.has_base());
     }
 
@@ -838,7 +857,9 @@ mod tests {
     }
 
     fn plan_of(text: &str) -> BuildPlan {
-        build_plan(Some(&parse_verify_config(text, VERIFY_CONFIG_PATH).unwrap()))
+        build_plan(Some(
+            &parse_verify_config(text, VERIFY_CONFIG_PATH).unwrap(),
+        ))
     }
 
     #[test]
@@ -878,10 +899,7 @@ mod tests {
             cargo_args(&["a/x".into(), "b/y".into()], &["web".into()]).join(" "),
             "test --workspace --no-run --exclude web --features a/x,b/y"
         );
-        assert_eq!(
-            cargo_args(&[], &[]).join(" "),
-            "test --workspace --no-run"
-        );
+        assert_eq!(cargo_args(&[], &[]).join(" "), "test --workspace --no-run");
     }
 
     #[test]
