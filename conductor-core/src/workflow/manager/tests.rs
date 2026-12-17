@@ -2242,8 +2242,10 @@ fn test_fail_workflow_run_returns_parent_id() {
     )
     .unwrap();
 
-    let returned_parent_id =
-        crate::workflow::fail_workflow_run(&conn, &wf_run.id, "engine panic").unwrap();
+    let write = crate::workflow::fail_workflow_run(&conn, &wf_run.id, "engine panic").unwrap();
+    assert_eq!(write.status, WorkflowRunStatus::Failed);
+    assert!(write.written);
+    let returned_parent_id = write.parent_run_id;
     assert_eq!(returned_parent_id, parent_run.id);
 
     // Workflow run should be marked as failed

@@ -584,25 +584,43 @@ fn log_lease_lost(run_id: Option<&str>, msg: &str) {
 /// was already sent to the parent process.
 ///
 /// Opens a fresh DB connection (the exec thread's connection may be in an
-/// inconsistent state) and marks both the workflow run and its parent agent
-/// run as failed. `db_path` is the database the run uses; `None` is the default one.
+/// inconsistent state) and ends the workflow run with [`fail_workflow_run`]'s guard:
+/// a live run becomes `failed`, a `cancelling` run becomes `cancelled`, and a run that
+/// already ended keeps its status. The parent agent run is marked failed when the
+/// workflow run is `failed` (written or kept) and cancelled when `cancelled` was written;
+/// otherwise it is left untouched. `db_path` is the database the run uses; `None` is the
+/// default one.
+///
+/// [`fail_workflow_run`]: conductor_core::workflow::fail_workflow_run
 fn cleanup_failed_run(
     db_path: Option<&Path>,
     workflow_run_id: &str,
     error_msg: &str,
 ) -> std::result::Result<(), ()> {
+    use conductor_core::workflow::{FailedRunWrite, WorkflowRunStatus};
+
     let db_path = db_path
         .map(Path::to_path_buf)
         .unwrap_or_else(conductor_core::config::db_path);
     let conn = conductor_core::db::open_database(&db_path).map_err(|_| ())?;
 
-    // Fail the workflow run and get the parent run ID
-    if let Ok(parent_run_id) =
-        conductor_core::workflow::fail_workflow_run(&conn, workflow_run_id, error_msg)
+    if let Ok(FailedRunWrite {
+        parent_run_id,
+        status,
+        written,
+    }) = conductor_core::workflow::fail_workflow_run(&conn, workflow_run_id, error_msg)
     {
-        // Best-effort: update the parent agent run
+        // Best-effort: bring the parent agent run in line with the workflow run.
         let agent_mgr = AgentManager::new(&conn);
-        let _ = agent_mgr.update_run_failed(&parent_run_id, error_msg);
+        match status {
+            WorkflowRunStatus::Failed => {
+                let _ = agent_mgr.update_run_failed(&parent_run_id, error_msg);
+            }
+            WorkflowRunStatus::Cancelled if written => {
+                let _ = agent_mgr.update_run_cancelled(&parent_run_id);
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -960,6 +978,78 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(agent.status.to_string(), "failed");
+    }
+
+    /// A tempdir database holding a parent agent run and a workflow run set to `status`.
+    fn cleanup_fixture(
+        status: conductor_core::workflow::WorkflowRunStatus,
+    ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("scratch.db");
+        let conn = conductor_core::db::open_database(&db).unwrap();
+        let parent = AgentManager::new(&conn)
+            .create_run(None, "workflow", None)
+            .unwrap();
+        let run = conductor_core::workflow::create_workflow_run(
+            &conn, "wf", None, &parent.id, false, "manual", None,
+        )
+        .unwrap();
+        conductor_core::workflow::update_workflow_status(&conn, &run.id, status, None, None)
+            .unwrap();
+        (dir, db, parent.id, run.id)
+    }
+
+    /// Run `cleanup_failed_run` on a workflow run that starts as `start`; return the
+    /// workflow run's and the agent run's statuses afterwards.
+    fn cleanup_from(start: conductor_core::workflow::WorkflowRunStatus) -> (String, String) {
+        let (_dir, db, parent_id, run_id) = cleanup_fixture(start);
+
+        cleanup_failed_run(Some(&db), &run_id, "process ended").unwrap();
+
+        let conn = conductor_core::db::open_database(&db).unwrap();
+        let wf = conductor_core::workflow::get_workflow_run_status(&conn, &run_id)
+            .unwrap()
+            .unwrap();
+        let agent = AgentManager::new(&conn)
+            .get_run(&parent_id)
+            .unwrap()
+            .unwrap();
+        (wf, agent.status.to_string())
+    }
+
+    #[test]
+    fn cleanup_failed_run_leaves_the_agent_run_of_a_kept_completed_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Completed);
+        assert_eq!(wf, "completed");
+        assert_eq!(agent, "running");
+    }
+
+    #[test]
+    fn cleanup_failed_run_leaves_the_agent_run_of_a_kept_cancelled_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Cancelled);
+        assert_eq!(wf, "cancelled");
+        assert_eq!(agent, "running");
+    }
+
+    #[test]
+    fn cleanup_failed_run_fails_the_agent_run_of_a_kept_failed_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Failed);
+        assert_eq!(wf, "failed");
+        assert_eq!(agent, "failed");
+    }
+
+    #[test]
+    fn cleanup_failed_run_fails_the_agent_run_of_a_running_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Running);
+        assert_eq!(wf, "failed");
+        assert_eq!(agent, "failed");
+    }
+
+    #[test]
+    fn cleanup_failed_run_cancels_the_agent_run_of_a_cancelling_run() {
+        let (wf, agent) = cleanup_from(conductor_core::workflow::WorkflowRunStatus::Cancelling);
+        assert_eq!(wf, "cancelled");
+        assert_eq!(agent, "cancelled");
     }
 
     #[test]

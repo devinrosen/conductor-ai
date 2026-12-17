@@ -5356,6 +5356,109 @@ fn test_guarded_status_write_lets_a_cancelling_run_only_become_cancelled() {
 }
 
 #[test]
+fn test_fail_workflow_run_keeps_an_ended_run() {
+    for status in [
+        WorkflowRunStatus::Completed,
+        WorkflowRunStatus::Cancelled,
+        WorkflowRunStatus::Failed,
+    ] {
+        let conn = setup_db();
+        let (parent, run) = make_workflow_run(&conn);
+        crate::workflow::update_workflow_status(
+            &conn,
+            &run.id,
+            status.clone(),
+            Some("orig"),
+            Some("orig err"),
+        )
+        .unwrap();
+        let before = status_and_ended_at(&conn, &run.id);
+
+        let write = crate::workflow::fail_workflow_run(&conn, &run.id, "process ended").unwrap();
+
+        assert_eq!(
+            write,
+            crate::workflow::FailedRunWrite {
+                parent_run_id: parent.id.clone(),
+                status: status.clone(),
+                written: false,
+            },
+            "{status}"
+        );
+        assert_eq!(status_and_ended_at(&conn, &run.id), before, "{status}");
+        let row = crate::workflow::get_workflow_run(&conn, &run.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.result_summary.as_deref(), Some("orig"), "{status}");
+        assert_eq!(row.error.as_deref(), Some("orig err"), "{status}");
+    }
+}
+
+#[test]
+fn test_fail_workflow_run_fails_a_live_run() {
+    for start in [
+        WorkflowRunStatus::Pending,
+        WorkflowRunStatus::Running,
+        WorkflowRunStatus::Waiting,
+    ] {
+        let conn = setup_db();
+        let (parent, run) = make_workflow_run(&conn);
+        match start {
+            WorkflowRunStatus::Pending => {}
+            WorkflowRunStatus::Waiting => crate::workflow::set_waiting_on(
+                &conn,
+                &run.id,
+                &gate_wait(&run.id, "human-gate", GateKind::HumanApproval, None),
+            )
+            .unwrap(),
+            _ => set_status(&conn, &run.id, start.clone()),
+        }
+        assert_eq!(status_and_ended_at(&conn, &run.id).0, start);
+
+        let write = crate::workflow::fail_workflow_run(&conn, &run.id, "process ended").unwrap();
+
+        assert_eq!(
+            write,
+            crate::workflow::FailedRunWrite {
+                parent_run_id: parent.id.clone(),
+                status: WorkflowRunStatus::Failed,
+                written: true,
+            },
+            "{start}"
+        );
+        let row = crate::workflow::get_workflow_run(&conn, &run.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, WorkflowRunStatus::Failed, "{start}");
+        assert_eq!(row.result_summary.as_deref(), Some("process ended"), "{start}");
+        assert_eq!(row.error.as_deref(), Some("process ended"), "{start}");
+        assert!(row.ended_at.is_some(), "{start}");
+    }
+}
+
+#[test]
+fn test_fail_workflow_run_cancels_a_cancelling_run() {
+    let conn = setup_db();
+    let (parent, run) = make_workflow_run(&conn);
+    set_status(&conn, &run.id, WorkflowRunStatus::Cancelling);
+
+    let write = crate::workflow::fail_workflow_run(&conn, &run.id, "process ended").unwrap();
+
+    assert_eq!(
+        write,
+        crate::workflow::FailedRunWrite {
+            parent_run_id: parent.id,
+            status: WorkflowRunStatus::Cancelled,
+            written: true,
+        }
+    );
+    assert_eq!(
+        status_and_ended_at(&conn, &run.id).0,
+        WorkflowRunStatus::Cancelled
+    );
+}
+
+#[test]
 fn test_mark_run_resuming_refuses_a_final_run() {
     for status in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
         let conn = setup_db();
