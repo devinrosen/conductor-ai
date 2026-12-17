@@ -14,22 +14,18 @@ Prior step context (ticket details, codebase scan results): {{prior_context}}
 The following clarifications were provided in response to a previous assessment:
 
 {{gate_feedback}}
-
-Before re-assessing, fetch the ticket again (for a GitHub ticket: `gh issue view {{ticket_source_id}} --json title,body,comments`). The person may have attached pictures, added a comment or edited the criteria since the context above was gathered, and the context above is not refreshed between assessments.
-
-Those are only the answers given at the latest gate. Answers given at earlier gates are in the earlier assessments, among the earlier steps of this run below.
+{{/if}}
 
 Earlier steps of this run, every iteration, as JSON:
 
 {{prior_contexts}}
 
-In that list:
-- Take the "Clarifications accepted" section of every earlier `assess-ticket-readiness` entry. Those are the answers given at earlier gates, and they stay settled.
-- Treat them, together with the new answers above, as the clarifications. Don't ask again a question one of them answers, unless the ticket as it reads now contradicts the answer.
+If that list has no `assess-ticket-readiness` entry, this is the first assessment and you can skip the rest of this section. If it has one, this is a re-assessment, whether or not new clarifications are given above:
+- Before re-assessing, fetch the ticket again (for a GitHub ticket: `gh issue view {{ticket_source_id}} --json title,body,comments`). The person may have attached pictures, added a comment or edited the criteria since the ticket details were gathered, and those are not refreshed between assessments.
+- The clarifications above, if any, are only the answers given at the latest gate. Take the "Clarifications accepted" section of every earlier `assess-ticket-readiness` entry. Those are the answers given at earlier gates, and they stay settled.
+- Treat them, together with any new answers above, as the clarifications. Don't ask again a question one of them answers, unless the ticket as it reads now contradicts the answer.
 - Use the `fetch-ticket-context` entry for the ticket details and the codebase scan. On a re-assessment, the "Prior step context" line above holds only the label step's message.
-
-Re-assess the ticket in light of these answers and the ticket as it reads now.
-{{/if}}
+- Re-assess the ticket in light of these answers and the ticket as it reads now.
 
 {{#if queue_blockers}}
 This ticket is being checked by the milestone queue before it starts. The queue's view of the ticket's blockers:

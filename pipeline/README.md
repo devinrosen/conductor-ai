@@ -1694,8 +1694,9 @@ issue again, so pictures or edits added in answer are seen. Each assessment ends
 `Clarifications accepted` section, and a re-assessment reads the earlier assessments' sections from
 `prior_contexts`, so an answer given at any earlier gate, not only the last one, stays settled
 (#4007). The gate also asks the person to add lasting answers to the issue. A repo that overrides
-`assess-ticket-readiness.md` should copy that section and the `prior_contexts` part of the
-re-assessment block into its version. The markers (`ticket_ready`,
+`assess-ticket-readiness.md` should copy that section and the earlier-steps section
+(`prior_contexts`, kept outside `{{#if gate_feedback}}`, because a gate approved without feedback
+clears it) into its version. The markers (`ticket_ready`,
 `has_open_questions`, `should_close`) are unchanged, so the label and comment scripts are too. A
 repo can change the criteria by overriding `.conductor/agents/assess-ticket-readiness.md` (see
 [Layered resolution](#layered-resolution)).
