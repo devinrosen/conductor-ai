@@ -14,10 +14,11 @@ pub struct ErrorResponse {
     /// The usage check that refused the run. Only on the 409 of a refused resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<AdmissionDecision>,
-    /// Why a gate answer or a queue retry was refused. Only on those refusals. A gate answer:
-    /// `gate_step_id_required`, `gate_already_answered` or `gate_not_waiting`. A queue retry:
-    /// `queue_item_not_found`, `queue_item_not_failed`, `queue_item_waiting`,
-    /// `queue_item_needs_sign_off`, `queue_retry_unavailable` or `queue_item_changed`.
+    /// Why a gate answer, a queue retry or a resume was refused. Only on those refusals. A gate
+    /// answer: `gate_step_id_required`, `gate_already_answered` or `gate_not_waiting`. A queue
+    /// retry: `queue_item_not_found`, `queue_item_not_failed`, `queue_item_waiting`,
+    /// `queue_item_needs_sign_off`, `queue_retry_unavailable` or `queue_item_changed`. A resume:
+    /// `run_not_resumable` (the run is completed or cancelled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<&'static str>,
     /// The gates waiting now in the run and its child runs, maybe none. Only on a refused gate
@@ -76,7 +77,8 @@ fn retry_refusal_response(refusal: RetryRefusal) -> Response {
 pub enum ApiError {
     Core(ConductorError),
     Internal(String),
-    /// A 409 Conflict with its whole body (a usage admission refusal).
+    /// A 409 Conflict with its whole body (a usage admission refusal, or a refused resume of a
+    /// final run).
     Conflict(Box<ErrorResponse>),
     /// 404 Not Found for cases not covered by ConductorError variants.
     NotFound(String),

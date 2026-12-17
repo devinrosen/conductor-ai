@@ -63,7 +63,7 @@ pub fn injected_variable_keys() -> &'static [&'static str] {
 
 pub use coordinator::{
     apply_workflow_input_defaults, check_required_workflow_inputs, execute_workflow_standalone,
-    fill_ticket_id_input, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
+    fill_ticket_id_input, final_run_refusal, missing_required_workflow_inputs, refuse_mismatched_ticket_input,
     resolve_ticket_input, resume_workflow, resume_workflow_standalone, spawn_claimed_runs,
     spawn_heartbeat_resume, spawn_workflow_resume, validate_resume_preconditions,
 };
