@@ -1,4 +1,4 @@
-%% Entity-relationship diagram for conductor.db (101 migrations)
+%% Entity-relationship diagram for conductor.db (102 migrations)
 erDiagram
 
     _conductor_meta {
@@ -136,6 +136,9 @@ erDiagram
         text check_run_id
         text check_note
         text check_fingerprint
+        text hold_item_id
+        text hold_ticket_id
+        text hold_ended
     }
 
     queue_runner {
