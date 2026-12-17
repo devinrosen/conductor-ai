@@ -74,6 +74,11 @@
 #                                  # code; not empty, not absolute
 #   include_conductor = true       # classify .conductor/ files like any others, in either
 #                                  # mode (a bare TOML bool). Default false: only *.sh there
+#   [fix]                          # the fix-verify agent (#3990), in either mode
+#   run_checks = false             # a bare TOML bool. Default true: after its edits it may
+#                                  # run once the build, lint or single-test command
+#                                  # (vc_fix_checks) that reproduces each failure it fixed.
+#                                  # false: it runs nothing (for a slow build)
 #
 # The file is TOML, parsed and validated by `conductor pipeline verify-config` (#3705;
 # conductor-core's pipeline::verify_config), whose `--format sh` output vc_load evals. An
@@ -113,6 +118,8 @@
 #   VC_CMD_BUILD          the build command, may be empty
 #   VC_CMD_TEST, VC_CMD_LINT, VC_CMD_FIX  newline lists of commands; vc_cmd_checks KIND
 #                         prints `label<TAB>command` lines with unique check labels
+#   VC_FIX_RUN_CHECKS     1 unless [fix] run_checks = false, then 0; vc_fix_checks prints
+#                         the commands fix-verify may run
 # vc_resolve_crates (verify.sh and analyze-lint.sh only, it runs cargo; a no-op setting
 # VC_CRATES empty in command mode) then sets
 #   VC_CRATES             lines `name<TAB>dir` (dir relative to the repo root, `.` for a
@@ -181,6 +188,7 @@ vc_load() {
   VC_CMD_TEST=""
   VC_CMD_LINT=""
   VC_CMD_FIX=""
+  VC_FIX_RUN_CHECKS=1
   _VC_CFG_CRATES=""
   _VC_CFG_CRATES_SET=0
 
@@ -400,6 +408,43 @@ vc_cmd_checks() {
 ${label}"
     printf '%s\t%s\n' "${label}" "${cmd}"
   done <<< "${list}"
+}
+
+# vc_fix_checks — print the commands the fix-verify agent may run once after its edits
+# (#3990), as Markdown bullet lines, one per kind of failure: the narrowest command that
+# reproduces it. verify.sh emits them as `fix_checks`, which fix-verify reads as
+# {{fix_checks}}. Prints nothing when [fix] run_checks = false. Command mode: the `build`
+# command, each `lint` command and each `test` command (narrowed by the agent). Cargo
+# mode: the build, clippy and nextest commands verify runs, with clippy_args and a line per
+# crate with [features]. Reads only VC_* variables (no cargo); call after a successful
+# vc_load. fmt, [[test_when]] suites, validation and smokes are never listed.
+vc_fix_checks() {
+  [ "${VC_FIX_RUN_CHECKS:-1}" = "1" ] || return 0
+  local cmd crates crate args=""
+  if vc_command_mode; then
+    [ -z "${VC_CMD_BUILD}" ] || printf -- '- Compile error: `%s`\n' "${VC_CMD_BUILD}"
+    while IFS= read -r cmd; do
+      [ -n "${cmd}" ] || continue
+      printf -- '- Lint error: `%s` (limit it to the changed files where the tool allows it)\n' "${cmd}"
+    done <<< "${VC_CMD_LINT}"
+    while IFS= read -r cmd; do
+      [ -n "${cmd}" ] || continue
+      printf -- "- Failing test: \`%s\`, narrowed to that one test (skip it when the runner can't select one)\n" "${cmd}"
+    done <<< "${VC_CMD_TEST}"
+    return 0
+  fi
+  for cmd in ${VC_CLIPPY_ARGS[@]+"${VC_CLIPPY_ARGS[@]}"}; do
+    args="${args} $(printf '%q' "${cmd}")"
+  done
+  printf -- '- Compile error: `cargo build`\n'
+  printf -- '- Clippy error: `cargo clippy -p <crate> --all-targets%s -- -D warnings`, for the crate the error is in\n' "${args}"
+  printf -- "- Failing test: \`cargo nextest run -p <crate> <features> <test name>\`, with \`<features>\` the crate's line below (none when it has no line)\n"
+  crates=$(printf '%s\n' "${VC_FEATURES}" | cut -f1 | sed '/^$/d' | awk '!seen[$0]++')
+  while IFS= read -r crate; do
+    [ -n "${crate}" ] || continue
+    printf -- '  - %s: `%s`\n' "${crate}" "$(vc_features "${crate}")"
+  done <<< "${crates}"
+  return 0
 }
 
 # vc_templates_regex — VC_TEMPLATES escaped for use as a regex prefix (empty when unset).

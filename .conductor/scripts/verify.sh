@@ -80,6 +80,10 @@
 # Skipped checks add nothing, and a pass emits [] and 0. verify-progress.sh reads
 # the last two verifies' signatures to decide whether ticket-to-pr gets one more
 # fix attempt.
+# Fixer checks (#3990): every output also carries `fix_checks`, the Markdown list
+# vc_fix_checks builds from verify.toml of the build, lint and single-test commands the
+# fix-verify agent may run once after its edits. fix-verify reads it as {{fix_checks}}.
+# It is empty when [fix] run_checks = false or the config failed to load.
 #
 # Flaky-test rerun (#3485): after the per-crate nextest pass, the test fns the diff
 # adds or changes (#[test]/#[tokio::test] fns whose lines overlap a changed hunk) are
@@ -137,13 +141,14 @@ sig_entries=""
 fail_details=""
 pass_names=""
 leaky_entries=""
+fix_checks=""
 
 emit() {
   # $1 = markers JSON, $2 = context, $3 = passed (true/false)
   echo "<<<FLOW_OUTPUT>>>"
-  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" \
+  jq -cn --argjson markers "$1" --arg ctx "$2" --argjson passed "$3" --argjson checks "${checks_json}" --argjson smokes "${smokes_json}" --arg sig "${sig_entries}" --arg leaky "${leaky_entries}" --arg fix_checks "${fix_checks}" \
     '($sig | split("\n") | map(select(. != "")) | unique) as $f
-     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique)}'
+     | {markers: $markers, context: $ctx, passed: $passed, checks: $checks, smokes: $smokes, failures: $f[0:200], failure_count: ($f | length), leaky: ($leaky | split("\n") | map(select(. != "")) | unique), fix_checks: $fix_checks}'
   echo "<<<END_FLOW_OUTPUT>>>"
 }
 
@@ -218,6 +223,7 @@ if ! vc_load; then
   emit '["has_failures"]' "FAIL:${fail_details}" false
   exit 0
 fi
+fix_checks=$(vc_fix_checks)
 cmd_mode=0
 vc_command_mode && cmd_mode=1
 conductor_cmd=("${VC_CONDUCTOR[@]}")

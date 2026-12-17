@@ -592,4 +592,68 @@ command = "exit 3"
 creates = "out/dist"' 'vc_load; vc_run_prebuild >/dev/null; echo "rc=$?"'
 assert_eq "rc=0" "$STDOUT" "failing prebuild"
 
+# --- vc_fix_checks: the commands fix-verify may run (#3990) -------------------------------
+
+case_begin "vc_fix_checks: command mode lists the build, each lint and each test command"
+lc '[commands]
+build = "make build"
+test = ["make test"]
+lint = ["swiftlint lint", "swiftformat . --lint"]
+fix = ["swiftformat ."]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; vc_fix_checks; echo "rc=$? on=$VC_FIX_RUN_CHECKS"'
+assert_eq "- Compile error: \`make build\`
+- Lint error: \`swiftlint lint\` (limit it to the changed files where the tool allows it)
+- Lint error: \`swiftformat . --lint\` (limit it to the changed files where the tool allows it)
+- Failing test: \`make test\`, narrowed to that one test (skip it when the runner can't select one)
+rc=0 on=1" "$STDOUT" "command mode"
+
+case_begin "vc_fix_checks: command mode without build or lint lists only the tests"
+lc '[commands]
+test = ["npm test"]' 'vc_load; vc_fix_checks'
+assert_eq "- Failing test: \`npm test\`, narrowed to that one test (skip it when the runner can't select one)" "$STDOUT" "tests only"
+lc '[commands]' 'vc_load; echo "[$(vc_fix_checks)]"'
+assert_eq "[]" "$STDOUT" "no commands"
+
+case_begin "vc_fix_checks: cargo mode lists verify's build, clippy and nextest commands with features"
+lc 'clippy_args = ["--all-features", "a b"]
+
+[features]
+alpha = ["x", "y"]
+beta = ["z"]' 'vc_load || { echo "ERR $VC_ERROR"; exit 1; }; vc_fix_checks'
+assert_eq "- Compile error: \`cargo build\`
+- Clippy error: \`cargo clippy -p <crate> --all-targets --all-features a\\ b -- -D warnings\`, for the crate the error is in
+- Failing test: \`cargo nextest run -p <crate> <features> <test name>\`, with \`<features>\` the crate's line below (none when it has no line)
+  - alpha: \`--features x,y\`
+  - beta: \`--features z\`" "$STDOUT" "cargo mode"
+
+case_begin "vc_fix_checks: cargo mode without a file is the plain cargo commands"
+lc NONE 'vc_load; vc_fix_checks; echo "on=$VC_FIX_RUN_CHECKS"'
+assert_eq "- Compile error: \`cargo build\`
+- Clippy error: \`cargo clippy -p <crate> --all-targets -- -D warnings\`, for the crate the error is in
+- Failing test: \`cargo nextest run -p <crate> <features> <test name>\`, with \`<features>\` the crate's line below (none when it has no line)
+on=1" "$STDOUT" "no file"
+
+case_begin "vc_fix_checks: [fix] run_checks = false lists nothing, in either mode"
+lc '[commands]
+build = "make"
+lint = ["swiftlint"]
+
+[fix]
+run_checks = false' 'vc_load; echo "rc=$? on=$VC_FIX_RUN_CHECKS [$(vc_fix_checks)]"'
+assert_eq "rc=0 on=0 []" "$STDOUT" "command mode off"
+lc 'crates = ["alpha"]
+
+[fix]
+run_checks = false' 'vc_load; echo "rc=$? on=$VC_FIX_RUN_CHECKS [$(vc_fix_checks)]"'
+assert_eq "rc=0 on=0 []" "$STDOUT" "cargo mode off"
+lc '[fix]
+run_checks = true' 'vc_load; echo "rc=$? on=$VC_FIX_RUN_CHECKS"; vc_fix_checks | head -n 1'
+assert_eq "rc=0 on=1
+- Compile error: \`cargo build\`" "$STDOUT" "explicitly on"
+
+case_begin "vc_fix_checks: a quoted run_checks is a config error naming the line"
+lc '[fix]
+run_checks = "no"' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq "rc=1
+.conductor/verify.toml:2: \`run_checks\` must be true or false (unquoted)" "$STDOUT" "bad value"
+
 finish
