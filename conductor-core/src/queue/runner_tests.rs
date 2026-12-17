@@ -5655,7 +5655,11 @@ fn a_held_item_shows_the_blockers_it_will_wait_for() {
             .iter()
             .find(|e| e.item.id == held.id)
             .expect("the held item is listed");
-        assert_eq!(entry.item.state, QueueState::Parked, "its state is unchanged");
+        assert_eq!(
+            entry.item.state,
+            QueueState::Parked,
+            "its state is unchanged"
+        );
         entry
             .waiting_on
             .iter()
@@ -5675,7 +5679,11 @@ fn a_held_item_shows_the_blockers_it_will_wait_for() {
 
     let refreshed = readiness::refresh(&f.conn, &f.config, &f.host.lookup).unwrap();
     assert_eq!(blocked(&refreshed), ["alpha#1"]);
-    assert_eq!(f.item(2).state, QueueState::Parked, "refresh leaves it parked");
+    assert_eq!(
+        f.item(2).state,
+        QueueState::Parked,
+        "refresh leaves it parked"
+    );
 }
 
 #[test]

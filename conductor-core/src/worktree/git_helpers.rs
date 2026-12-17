@@ -1438,7 +1438,10 @@ mod tests {
         let warnings = sync_checkout_to_origin(path, "main").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(read_pin(&checkout).unwrap().as_deref(), Some("0.33.1"));
-        assert_eq!(git_rev(&checkout, "HEAD"), git_rev(&checkout, "origin/main"));
+        assert_eq!(
+            git_rev(&checkout, "HEAD"),
+            git_rev(&checkout, "origin/main")
+        );
         // The check now loads origin's definition, with the queue_blockers input.
         let def = crate::workflow::load_def_by_name(path, path, "qualify-ticket-comment").unwrap();
         assert!(def.inputs.iter().any(|i| i.name == "queue_blockers"));
@@ -1460,11 +1463,16 @@ mod tests {
             "{warnings:?}"
         );
         assert_eq!(git_rev(&checkout, "HEAD"), before);
-        assert_eq!(fs::read_to_string(checkout.join("notes.txt")).unwrap(), "edited\n");
+        assert_eq!(
+            fs::read_to_string(checkout.join("notes.txt")).unwrap(),
+            "edited\n"
+        );
         assert_eq!(read_pin(&checkout).unwrap().as_deref(), Some("0.32.0"));
         // The fetch still happened, so the runner can name origin's pin.
         assert_eq!(
-            read_pin_at_ref(&checkout, "origin/main").unwrap().as_deref(),
+            read_pin_at_ref(&checkout, "origin/main")
+                .unwrap()
+                .as_deref(),
             Some("0.33.1")
         );
     }
