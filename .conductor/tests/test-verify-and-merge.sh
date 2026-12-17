@@ -2659,7 +2659,7 @@ assert_comment_has "$FIX_LINE"
 
 case_begin "post-verification: try_fix carries failed checks and defects, cut short; defects render (#3876)"
 new_case
-long=$(printf 'x%.0s' $(seq 1 2000))
+long=$(jq -nr '"x" * 2000')
 run_post "$(jq -nc --arg long "$long" '{verified: false, issues: [1], criteria: [{criterion: "it works", status: "pass", evidence: "ran"}],
   checks: [{command: "make ui-test", result: "FAIL", excerpt: $long}, {command: "make lint", result: "pass", excerpt: "ok"}],
   defects: ["a clipped outline\non the button", "the label is misaligned"], summary: "the UI test fails"}')" AUTO_FIX=true

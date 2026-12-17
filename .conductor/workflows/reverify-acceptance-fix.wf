@@ -22,7 +22,7 @@ workflow reverify-acceptance-fix {
     retries = 1
   }
 
-  // AFTER_FIX: a second failure stops the run, with both reports on the PR. No AUTO_FIX, so
+  // AFTER_FIX: a second failure stops the run, with both reports on the PR. No auto-fix input, so
   // there is never a second fix.
   script post-fixed-verification {
     run = ".conductor/scripts/post-verification.sh"
