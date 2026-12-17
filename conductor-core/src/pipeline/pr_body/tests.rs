@@ -11,8 +11,7 @@ use super::*;
 
 const GOLDEN: &str = include_str!("testdata/pr_body_golden.jsonl");
 const SPLICE_GOLDEN: &str = include_str!("testdata/smokes_splice_golden.jsonl");
-const VERIFICATION_SPLICE_GOLDEN: &str =
-    include_str!("testdata/verification_splice_golden.jsonl");
+const VERIFICATION_SPLICE_GOLDEN: &str = include_str!("testdata/verification_splice_golden.jsonl");
 
 #[test]
 fn every_recorded_pr_body_output_is_reproduced_byte_for_byte() {
@@ -675,7 +674,10 @@ fn the_tested_commit_is_named_and_recorded_in_comments() {
         )),
         "{v}"
     );
-    assert!(v.contains(&format!("<!-- conductor:verified-sha {TESTED} -->")), "{v}");
+    assert!(
+        v.contains(&format!("<!-- conductor:verified-sha {TESTED} -->")),
+        "{v}"
+    );
     assert!(!v.contains("Commits followed it"), "{v}");
     // Only the passing checks, with `>` and `--` escaped so the comment can't end early.
     let passed = v
@@ -724,9 +726,14 @@ fn the_latest_verify_wins_after_a_review_round() {
 
 #[test]
 fn without_a_tested_commit_the_section_is_what_it_was() {
-    let without = pr_body_at(&contexts(&[verify_pass()]), None, Section::Verification, Some(LATER))
-        .unwrap()
-        .unwrap();
+    let without = pr_body_at(
+        &contexts(&[verify_pass()]),
+        None,
+        Section::Verification,
+        Some(LATER),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         without,
         "## Verification\n\nThe verify step passed before this PR was opened:\n\n\
@@ -767,12 +774,12 @@ fn a_refresh_swaps_the_old_record_and_leaves_smokes_alone() {
     assert!(updated.contains(&second), "{updated}");
     assert!(!updated.contains(LATER), "{updated}");
     assert_eq!(updated.matches(VERIFICATION_HEADING).count(), 1);
-    assert!(updated.contains(&format!("{second}\n\n{SECTION}")), "{updated}");
+    assert!(
+        updated.contains(&format!("{second}\n\n{SECTION}")),
+        "{updated}"
+    );
     assert!(updated.ends_with("\n\nCloses #1\n"), "{updated}");
     assert_eq!(replace_verification_section(&updated, &second), updated);
     // An empty section never removes the record.
-    assert_eq!(
-        replace_verification_section(&updated, ""),
-        updated
-    );
+    assert_eq!(replace_verification_section(&updated, ""), updated);
 }

@@ -1000,7 +1000,10 @@ pub fn handle_pr_body(
         if rendered.is_empty() {
             println!("{}", body.trim_end_matches('\n'));
         } else if section == pipeline::PrBodySection::Verification {
-            print!("{}", pipeline::replace_verification_section(&body, rendered));
+            print!(
+                "{}",
+                pipeline::replace_verification_section(&body, rendered)
+            );
         } else {
             print!("{}", pipeline::replace_smokes_section(&body, rendered));
         }
