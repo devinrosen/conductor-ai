@@ -1538,10 +1538,12 @@ and the assessment quotes it and offers the fixes: mark it for a person, reword 
 ("X can't …", "stop doing …", "remove …", or a test it would invert), the assessor finds where the
 behavior came from: `git log -S` on the code, `git log --follow` on the test, and the issues and
 PRs those commits close. If the origin was deliberate (a ticket or PR asked for it, a test asserts
-it, or docs describe it) and the ticket doesn't cite it and say why it is being reversed, the
-ticket is NOT READY, with a question naming the origin. A reversal cited with a reason, or behavior
-with no deliberate origin (an accident, a bug nobody asked for), doesn't hold the ticket. The READY
-summary lists the removals checked and their origins. The example in the brief is runkon#270,
+it, or docs describe it) and neither the ticket nor the clarifications given to an earlier
+assessment cite it and say why it is being reversed, the ticket is NOT READY, with a question naming
+the origin. At `qualify-ticket`'s gate, confirming the reversal with a reason in answer to that
+question counts as citing it. A reversal cited with a reason, or behavior with no deliberate origin
+(an accident, a bug nobody asked for), doesn't hold the ticket. The READY summary lists the removals
+checked and their origins. The example in the brief is runkon#270,
 whose "`Completed`, `Cancelled` and `Stopped` can't be resumed" reversed runkon#256 without citing
 it. A repo that overrides `assess-ticket-readiness.md` should add the criterion to its copy.
 

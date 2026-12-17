@@ -1423,6 +1423,9 @@ mod tests {
             "git log -S",
             "git log --follow",
             "makes the ticket NOT READY",
+            // An answer at qualify-ticket's gate isn't part of the ticket, and still counts.
+            "nor the clarifications above",
+            "counts as citing it",
             "no deliberate origin",
             "#256",
         ] {
