@@ -579,19 +579,15 @@ impl<'a> RepoManager<'a> {
             Vec::new()
         };
 
-        let mut changed = Vec::new();
-        if new_remote.is_some() {
-            changed.push("remote_url".to_string());
-        }
-        if new_slug.is_some() {
-            changed.push("slug".to_string());
-        }
-        if new_local.is_some() {
-            changed.push("local_path".to_string());
-        }
-        if new_ws.is_some() {
-            changed.push("workspace_dir".to_string());
-        }
+        let changed = [
+            (new_remote.is_some(), RepoField::RemoteUrl),
+            (new_slug.is_some(), RepoField::Slug),
+            (new_local.is_some(), RepoField::LocalPath),
+            (new_ws.is_some(), RepoField::WorkspaceDir),
+        ]
+        .into_iter()
+        .filter_map(|(is_changed, field)| is_changed.then_some(field))
+        .collect();
 
         Ok(RepoUpdateReport {
             repo: self.get_by_id(&repo.id)?,
@@ -699,14 +695,35 @@ pub struct RepoUpdate {
     pub workspace_dir: Option<String>,
 }
 
+/// A field [`RepoManager::update`] can change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(into = "&'static str")]
+pub enum RepoField {
+    RemoteUrl,
+    Slug,
+    LocalPath,
+    WorkspaceDir,
+}
+
+impl From<RepoField> for &'static str {
+    fn from(field: RepoField) -> Self {
+        match field {
+            RepoField::RemoteUrl => "remote_url",
+            RepoField::Slug => "slug",
+            RepoField::LocalPath => "local_path",
+            RepoField::WorkspaceDir => "workspace_dir",
+        }
+    }
+}
+
 /// What [`RepoManager::update`] did.
 #[derive(Debug, Clone, Serialize)]
 pub struct RepoUpdateReport {
     /// The repo after the update.
     pub repo: Repo,
     pub old_slug: String,
-    /// The fields that changed: `remote_url`, `slug`, `local_path`, `workspace_dir`.
-    pub changed: Vec<String>,
+    /// The fields that changed.
+    pub changed: Vec<RepoField>,
     /// GitHub issue sources repointed at the new remote.
     pub sources_updated: usize,
     /// `worktrees.path` values rewritten to the new location.
@@ -722,31 +739,30 @@ pub struct RepoUpdateReport {
 impl RepoUpdateReport {
     /// The report as printed by `conductor repo update` and the MCP tool.
     pub fn lines(&self) -> Vec<String> {
+        let names: Vec<&str> = self.changed.iter().map(|&f| f.into()).collect();
         let mut out = vec![format!(
             "Updated repo {}: {}",
             self.repo.slug,
-            self.changed.join(", ")
+            names.join(", ")
         )];
         if self.old_slug != self.repo.slug {
             out.push(format!("  slug: {} → {}", self.old_slug, self.repo.slug));
         }
-        for field in &self.changed {
-            match field.as_str() {
-                "remote_url" => out.push(format!("  remote_url: {}", self.repo.remote_url)),
-                "local_path" => out.push(format!("  local_path: {}", self.repo.local_path)),
-                "workspace_dir" => {
-                    out.push(format!("  workspace_dir: {}", self.repo.workspace_dir))
-                }
-                _ => {}
-            }
+        for &field in &self.changed {
+            let value = match field {
+                RepoField::RemoteUrl => redact_url_userinfo(&self.repo.remote_url),
+                // Printed above, with the old value.
+                RepoField::Slug => continue,
+                RepoField::LocalPath => self.repo.local_path.clone(),
+                RepoField::WorkspaceDir => self.repo.workspace_dir.clone(),
+            };
+            out.push(format!("  {}: {value}", <&str>::from(field)));
         }
-        if self.changed.iter().any(|c| c == "remote_url") {
+        if self.changed.contains(&RepoField::RemoteUrl) {
             out.push(format!("Issue sources repointed: {}", self.sources_updated));
         }
-        if self
-            .changed
-            .iter()
-            .any(|c| c == "local_path" || c == "workspace_dir")
+        if self.changed.contains(&RepoField::LocalPath)
+            || self.changed.contains(&RepoField::WorkspaceDir)
         {
             out.push(format!(
                 "Worktree paths rewritten: {}",
@@ -769,7 +785,7 @@ impl RepoUpdateReport {
                     out.push(format!("  {k}"));
                 }
             }
-            if !self.changed.iter().any(|c| c == "workspace_dir") {
+            if !self.changed.contains(&RepoField::WorkspaceDir) {
                 out.push(format!(
                     "The workspace directory stays at {}; pass --workspace to move it.",
                     self.repo.workspace_dir
@@ -834,10 +850,25 @@ fn check_same_repo(flag: &str, path: &str, remote: &str) -> Result<()> {
         .map_err(|e| refuse(format!("no `origin` remote ({e})")))?;
     if !same_remote(&origin, remote) {
         return Err(refuse(format!(
-            "its origin is {origin}, but the repo's remote is {remote}; not the same repo"
+            "its origin is {}, but the repo's remote is {}; not the same repo",
+            redact_url_userinfo(&origin),
+            redact_url_userinfo(remote)
         )));
     }
     Ok(())
+}
+
+/// `url` without the `user:password@` of a `scheme://` URL, for messages and reports: a
+/// remote can carry a token there. Other forms (`git@host:owner/repo`) are kept as they are.
+fn redact_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
 }
 
 /// Two remote URLs name the same repo: the same GitHub `owner/repo` (ignoring case), or,
@@ -1649,7 +1680,7 @@ mod tests {
             report.repo.remote_url,
             "https://github.com/test/renamed.git"
         );
-        assert_eq!(report.changed, vec!["remote_url"]);
+        assert_eq!(report.changed, vec![RepoField::RemoteUrl]);
         assert_eq!(report.sources_updated, 1);
         assert_eq!(source_config(&conn, "s1")["repo"], "renamed");
         assert_eq!(source_config(&conn, "s1")["owner"], "test");
@@ -2010,7 +2041,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(report.changed, vec!["local_path", "workspace_dir"]);
+        assert_eq!(
+            report.changed,
+            vec![RepoField::LocalPath, RepoField::WorkspaceDir]
+        );
         assert_eq!(report.repo.local_path, new.join("main").to_str().unwrap());
         assert_eq!(report.worktrees_rewritten, 2);
         assert_eq!(
@@ -2050,5 +2084,142 @@ mod tests {
 
         let repo = mgr.get_by_slug("proj").unwrap();
         assert_eq!(repo.local_path, tmp.join("old/main").to_str().unwrap());
+    }
+
+    #[test]
+    fn update_local_path_alone_relinks_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let tmp = moved_repo_fixture(&dir, &conn, &config, &["a"]);
+        let new_main = tmp.join("moved-main");
+        std::fs::rename(tmp.join("old/main"), &new_main).unwrap();
+
+        let report = RepoManager::new(&conn, &config)
+            .update(
+                "proj",
+                &RepoUpdate {
+                    local_path: Some(new_main.to_string_lossy().to_string()),
+                    ..upd()
+                },
+            )
+            .unwrap();
+
+        let a = tmp.join("old/a");
+        assert_eq!(report.changed, vec![RepoField::LocalPath]);
+        assert_eq!(report.repo.local_path, new_main.to_str().unwrap());
+        assert_eq!(report.repo.workspace_dir, tmp.join("old").to_str().unwrap());
+        assert_eq!(report.worktrees_rewritten, 0);
+        assert_eq!(worktree_path(&conn, "wt-a"), a.to_str().unwrap());
+        assert!(report.missing_worktrees.is_empty());
+        assert_eq!(report.repair_warning, None);
+        git_fixture(&a, &["status", "-s"]);
+    }
+
+    #[test]
+    fn update_remote_url_and_local_path_checks_origin_against_new_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let tmp = moved_repo_fixture(&dir, &conn, &config, &[]);
+        let new_main = tmp.join("moved-main");
+        std::fs::rename(tmp.join("old/main"), &new_main).unwrap();
+        let new_url = "https://github.com/acme/renamed.git";
+        git_fixture(&new_main, &["remote", "set-url", "origin", new_url]);
+
+        let report = RepoManager::new(&conn, &config)
+            .update(
+                "proj",
+                &RepoUpdate {
+                    remote_url: Some(new_url.into()),
+                    local_path: Some(new_main.to_string_lossy().to_string()),
+                    ..upd()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            report.changed,
+            vec![RepoField::RemoteUrl, RepoField::LocalPath]
+        );
+        assert_eq!(report.repo.remote_url, new_url);
+        assert_eq!(report.repo.local_path, new_main.to_str().unwrap());
+    }
+
+    #[test]
+    fn same_remote_non_github_ignores_only_git_suffix_and_trailing_slash() {
+        let base = "https://example.com/acme/proj";
+        for other in [
+            "https://example.com/acme/proj.git",
+            "https://example.com/acme/proj/",
+            "https://example.com/acme/proj.git/",
+        ] {
+            assert!(same_remote(base, other), "{other}");
+        }
+        assert!(!same_remote(base, "https://example.com/acme/other.git"));
+    }
+
+    #[test]
+    fn redact_url_userinfo_strips_only_scheme_url_credentials() {
+        for (url, want) in [
+            (
+                "https://x-access-token:tok@github.com/o/r.git",
+                "https://github.com/o/r.git",
+            ),
+            ("https://tok@example.com", "https://example.com"),
+            ("https://u:p@ss@example.com/o/r", "https://example.com/o/r"),
+            ("https://example.com/o/r@v1", "https://example.com/o/r@v1"),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+        ] {
+            assert_eq!(redact_url_userinfo(url), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn update_never_echoes_url_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let tmp = moved_repo_fixture(&dir, &conn, &config, &[]);
+        let mgr = RepoManager::new(&conn, &config);
+        let other = tmp.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        checkout_with_origin(
+            &other,
+            "https://x-access-token:origin-secret@github.com/acme/different.git",
+        );
+        let remote = "https://x-access-token:remote-secret@github.com/acme/renamed.git";
+
+        let e = mgr
+            .update(
+                "proj",
+                &RepoUpdate {
+                    remote_url: Some(remote.into()),
+                    local_path: Some(other.to_string_lossy().to_string()),
+                    ..upd()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("https://github.com/acme/different.git"), "{e}");
+        assert!(e.contains("https://github.com/acme/renamed.git"), "{e}");
+        assert!(!e.contains("secret"), "{e}");
+
+        let lines = mgr
+            .update(
+                "proj",
+                &RepoUpdate {
+                    remote_url: Some(remote.into()),
+                    ..upd()
+                },
+            )
+            .unwrap()
+            .lines()
+            .join("\n");
+        assert!(
+            lines.contains("remote_url: https://github.com/acme/renamed.git"),
+            "{lines}"
+        );
+        assert!(!lines.contains("secret"), "{lines}");
     }
 }
