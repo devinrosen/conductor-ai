@@ -2751,12 +2751,12 @@ mod tests {
         let run = persistence
             .create_run(
                 NewRun {
-                workflow_name: "w".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "test".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
+                    workflow_name: "w".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "test".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
                 },
                 chrono::Utc::now(),
             )

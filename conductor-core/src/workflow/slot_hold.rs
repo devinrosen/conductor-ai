@@ -30,9 +30,9 @@ use chrono::{DateTime, Utc};
 use runkon_flow::cancellation_reason::CancellationReason;
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::persistence::{
-    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, GateAnswer,
-    GateApprovalState, GateDecisionStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore,
-    StepStore, StepUpdate,
+    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, GateAnswer, GateApprovalState,
+    GateDecisionStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore,
+    StepUpdate,
 };
 use runkon_flow::traits::schema::{SchemaStore, SchemaVersions};
 use runkon_flow::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
@@ -99,9 +99,7 @@ impl SlotHoldPersistence {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         match write(&conn) {
             Ok(()) => Ok(GateAnswer::Recorded),
-            Err(crate::error::ConductorError::GateAnswerRefused(_)) => {
-                not_waiting(&conn, step_id)
-            }
+            Err(crate::error::ConductorError::GateAnswerRefused(_)) => not_waiting(&conn, step_id),
             Err(e) => Err(EngineError::Persistence(e.to_string())),
         }
     }

@@ -178,9 +178,9 @@ pub use types::SpawnHeartbeatResumeParams;
 pub use types::UsageAdmission;
 pub use types::{
     resolve_conductor_bin_dir, ActiveWorkflowCounts, AgentRunMetrics, ApiWorkflowRun, BlockedOn,
-    ConductorWorkflowRun,
-    RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput, WorkflowExecStandalone,
-    WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext, WorkflowRunStepWithMetrics,
+    ConductorWorkflowRun, RunIdSlot, SpikeBaseline, UsageLimitState, WorkflowExecInput,
+    WorkflowExecStandalone, WorkflowResumeInput, WorkflowResumeStandalone, WorkflowRunContext,
+    WorkflowRunStepWithMetrics,
 };
 
 // Re-export DSL types and helpers that downstream crates (conductor-web,
@@ -189,9 +189,9 @@ pub use runkon_flow::dsl::{
     collect_agent_names, collect_workflow_refs, default_skills_dir, detect_workflow_cycles,
     make_script_resolver, parse_workflow_str, resolve_script_path, validate_script_steps,
     validate_workflow_semantics, AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition,
-    DoNode, DoWhileNode, GateKind, GateNode, IfNode, InputDecl, InputType, OnChildStop, OnFail, OnMaxIter,
-    ParallelNode, StopNode, UnlessNode, ValidationContext, ValidationError, ValidationReport,
-    WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger, WorkflowWarning,
+    DoNode, DoWhileNode, GateKind, GateNode, IfNode, InputDecl, InputType, OnChildStop, OnFail,
+    OnMaxIter, ParallelNode, StopNode, UnlessNode, ValidationContext, ValidationError,
+    ValidationReport, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger, WorkflowWarning,
     LOOP_OVER_BUDGET_MARKER, MAX_WORKFLOW_DEPTH,
 };
 

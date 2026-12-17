@@ -267,7 +267,8 @@ mod tests {
         }));
         assert_eq!(line, "pr_approval gate 'pr' (2 approval(s) needed)");
         assert!(prompt.is_none());
-        let (line, _) = format_waiting_on(&WaitingOn::Automatic(gate_wait("ci", GateKind::PrChecks)));
+        let (line, _) =
+            format_waiting_on(&WaitingOn::Automatic(gate_wait("ci", GateKind::PrChecks)));
         assert_eq!(line, "pr_checks gate 'ci'");
         let (line, _) = format_waiting_on(&WaitingOn::Person(gate_wait(
             "plan-review",

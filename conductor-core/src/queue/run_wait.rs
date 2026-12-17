@@ -168,7 +168,9 @@ fn automatic_wait(run: &ConductorWorkflowRun) -> Option<ResourceWait> {
         return None;
     }
     match run.waiting_on.as_ref()? {
-        WaitingOn::Automatic(wait) if matches!(wait.kind, GateKind::PrChecks | GateKind::PrApproval) => {
+        WaitingOn::Automatic(wait)
+            if matches!(wait.kind, GateKind::PrChecks | GateKind::PrApproval) =>
+        {
             Some(ResourceWait::PrChecks)
         }
         WaitingOn::Automatic(_) | WaitingOn::Person(_) | WaitingOn::Resource { .. } => None,

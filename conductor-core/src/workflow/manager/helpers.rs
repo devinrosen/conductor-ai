@@ -291,7 +291,10 @@ mod tests {
         let wait = read_waiting_on(Some(json), "parent", "2026-01-01T00:00:00Z").unwrap();
         assert_eq!(wait.run_id(), "child");
         assert_eq!(wait.since(), "2026-02-02T00:00:00Z");
-        assert_eq!(read_waiting_on(Some("{\"type\":\"stale\"}"), "r", "t"), None);
+        assert_eq!(
+            read_waiting_on(Some("{\"type\":\"stale\"}"), "r", "t"),
+            None
+        );
         assert_eq!(read_waiting_on(None, "r", "t"), None);
     }
 }

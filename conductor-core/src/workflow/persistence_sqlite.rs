@@ -193,8 +193,14 @@ mod tests {
         let (p, parent_id) = make_persistence();
         let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
         assert_eq!(
-            p.update_run_status(&run.id, WorkflowRunStatus::Cancelled, None, None, Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Cancelled,
+                None,
+                None,
+                Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         assert!(p.is_run_cancelled(&run.id).unwrap());
@@ -205,8 +211,14 @@ mod tests {
         let (p, parent_id) = make_persistence();
         let run = p.create_run(make_new_run(parent_id), Utc::now()).unwrap();
         assert_eq!(
-            p.update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None, Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         assert!(p.is_run_cancelled(&run.id).unwrap());
