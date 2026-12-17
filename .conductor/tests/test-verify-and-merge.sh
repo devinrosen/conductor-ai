@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh and squash-merge.sh end to end against a stub gh (#3407), and the env of verify-and-merge's block for a conflict at the start (#3869).
+# check-pr-ready.sh, wait-for-pr-checks.sh, post-verification.sh, check-summary.sh, update-pr-summary.sh, merge-gate.sh, record-gate-answer.sh, sync-base.sh, push-base-merge.sh, acceptance-fix.sh and squash-merge.sh end to end against a stub gh (#3407), the env of verify-and-merge's block for a conflict at the start (#3869), and its one fix after a failed verification with its child workflows (#3876).
 #
 # Since #3708 squash-merge.sh's commit message comes from `conductor pipeline commit-message`
 # (conductor-core's pipeline::commit_message), tested in Rust, including the body cases this
@@ -2643,6 +2643,123 @@ for shown in '' '{{shown_criteria}}' '"first"'; do
   assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 done
 
+# --- post-verification.sh: one fix after a failed verification (#3876) ---
+
+FIX_LINE='The run tries one fix; a second report follows.'
+case_begin "post-verification: a failure with AUTO_FIX=true posts, emits try_fix and the failed report, and exits 0 (#3876)"
+new_case
+run_post "$BAD_REPORT" AUTO_FIX=true
+assert_exit 0
+assert_marker try_fix
+assert_no_marker verified
+assert_jq '.first_verification | fromjson | .failed_criteria == [{"criterion": "it works", "evidence": "no"}] and .failed_checks == [] and .defects == [] and .summary == "it does not work"'
+assert_jq ".first_verification | fromjson | .head == \"$head\""
+assert_comment_has 'Verdict: `fail`'
+assert_comment_has "$FIX_LINE"
+
+case_begin "post-verification: try_fix carries failed checks and defects, cut short; defects render (#3876)"
+new_case
+long=$(printf 'x%.0s' $(seq 1 2000))
+run_post "$(jq -nc --arg long "$long" '{verified: false, issues: [1], criteria: [{criterion: "it works", status: "pass", evidence: "ran"}],
+  checks: [{command: "make ui-test", result: "FAIL", excerpt: $long}, {command: "make lint", result: "pass", excerpt: "ok"}],
+  defects: ["a clipped outline\non the button", "the label is misaligned"], summary: "the UI test fails"}')" AUTO_FIX=true
+assert_exit 0
+assert_marker try_fix
+assert_jq '.first_verification | fromjson | (.failed_checks | length) == 1 and .failed_checks[0].command == "make ui-test" and (.failed_checks[0].excerpt | length) < 1600 and (.failed_checks[0].excerpt | endswith(" [...]"))'
+assert_jq '.first_verification | fromjson | .failed_criteria == [] and (.defects | length) == 2'
+assert_comment_has '### Other defects'
+assert_comment_has '- a clipped outline on the button'
+assert_comment_has '- the label is misaligned'
+
+case_begin "post-verification: defects render on a pass too, and an empty list renders nothing (#3876)"
+new_case
+run_post "$(echo "$OK_REPORT" | jq -c '.defects = ["a misleading message"]')"
+assert_exit 0
+assert_marker verified
+assert_comment_has '- a misleading message'
+new_case
+run_post "$(echo "$OK_REPORT" | jq -c '.defects = []')"
+assert_exit 0
+assert_comment_lacks 'Other defects'
+
+case_begin "post-verification: AUTO_FIX off, unset, empty or unfilled refuses as before (#3876)"
+for af in "AUTO_FIX=false" "AUTO_FIX=" "AUTO_FIX={{auto_fix}}" ""; do
+  new_case
+  run_post "$BAD_REPORT" $af
+  assert_exit 1
+  assert_stop_marker
+  assert_stderr_contains "verification failed: it does not work; PR #7 left open"
+  assert_comment_lacks "$FIX_LINE"
+  assert_eq "" "$(flow_output)" "flow output with ${af:-no AUTO_FIX}"
+done
+
+case_begin "post-verification: a dry run with AUTO_FIX=true refuses as before, and posts nothing (#3876)"
+new_case
+run_post "$BAD_REPORT" AUTO_FIX=true DRY_RUN=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification failed: it does not work"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+assert_stdout_not_contains "$FIX_LINE"
+assert_stdout_not_contains "try_fix"
+
+case_begin "post-verification: an incomplete verification with AUTO_FIX=true stops without a fix (#3876)"
+new_case
+run_post "$INCOMPLETE_REPORT" AUTO_FIX=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification incomplete:"
+assert_comment_lacks "$FIX_LINE"
+
+case_begin "post-verification: not verified with nothing failed (no recipe) refuses, with AUTO_FIX=true (#3876)"
+new_case
+run_post '{"verified":false,"issues":[],"criteria":[],"checks":[],"summary":"no .conductor/verify-recipe.md"}' AUTO_FIX=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification failed: no .conductor/verify-recipe.md"
+assert_comment_lacks "$FIX_LINE"
+
+case_begin "post-verification: after a conflicting base merge (SHOWN_CRITERIA) a failure never tries a fix (#3876)"
+new_case
+run_post "$BAD_REPORT" AUTO_FIX=true SHOWN_CRITERIA='[]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification failed: it does not work"
+assert_comment_lacks "$FIX_LINE"
+
+case_begin "post-verification: AFTER_FIX=true, a second failure stops with both reports on the PR (#3876)"
+new_case
+# The first report, at the head before the fix.
+echo '[{"author_association": "MEMBER", "body": "<!-- conductor-verification -->\n## x\n\nHead: `abc1234`. Verdict: `fail`."}]' > "$stub/comments.json"
+run_post "$BAD_REPORT" AFTER_FIX=true AUTO_FIX=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "verification failed after one fix attempt: it does not work; both reports are on PR #7, left open"
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "second report posted"
+assert_comment_has 'This is the second verification, after one fix attempt'
+assert_comment_lacks "$FIX_LINE"
+refusal_names_no_message
+
+case_begin "post-verification: AFTER_FIX=true, a pass emits verified; incomplete keeps its own refusal (#3876)"
+new_case
+run_post "$OK_REPORT" AFTER_FIX=true
+assert_exit 0
+assert_marker verified
+new_case
+run_post "$INCOMPLETE_REPORT" AFTER_FIX=true
+assert_exit 1
+assert_stderr_contains "verification incomplete:"
+
+case_begin "post-verification: a bad AUTO_FIX or AFTER_FIX is an error, without a post (#3876)"
+for e in AUTO_FIX=yes AFTER_FIX=1; do
+  new_case
+  run_post "$BAD_REPORT" "$e"
+  assert_exit 1
+  assert_no_stop_marker
+  assert_stderr_contains "must be true, false or empty"
+  assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+done
+
 # --- merge-gate.sh (#3778) ---
 
 # contexts REPORT... — prior_contexts with a verify-acceptance entry per report, then the
@@ -3370,6 +3487,163 @@ assert_exit 0
 assert_jq ".head_sha == \"$(git rev-parse HEAD)\""
 assert_pushed
 
+# --- acceptance-fix.sh: the one fix after a failed verification (#3876) ---
+
+run_fix() { # STAGE [ENV=VAL...]
+  local stage="$1"
+  shift
+  run_script acceptance-fix.sh PATH="$stub/bin:$PATH" GH_STUB_DIR="$stub" GH_RETRY_DELAYS=0 GIT_PUSH_RETRY_DELAYS= \
+    STAGE="$stage" HEAD_SHA="$head" PR_NUMBER=7 "$@"
+}
+FIXED_OUT='{"fixed":true,"fixes":[{"criterion":"it works","change":"a.txt: keep the button | off the title"}],"test_changes":[{"file":"ui.test","why":"it assumed the old card height"}],"summary":"Moved the button."}'
+# fix_commit [PATH] — what the agent does: one commit on top of the verified head.
+fix_commit() { commit_file "$repo" "${1:-a.txt}" fixed "fix: the button"; }
+# assert_fix_refused — stopped, nothing pushed, the checkout back on $head and clean.
+assert_fix_refused() {
+  assert_refused
+  assert_nothing_merged
+  assert_eq "" "$(git status --porcelain)" "clean tree"
+  assert_stderr_contains "nothing was pushed, PR #7 left open"
+}
+
+case_begin "acceptance-fix check: a declined fix stops, resets and pushes nothing, for each reason (#3876)"
+for reason in needs_person decision not_in_pr unclear; do
+  sync_case
+  fix_commit # committed anyway: still dropped
+  run_fix check PRIOR_OUTPUT="{\"fixed\":false,\"reason\":\"$reason\",\"fixes\":[],\"test_changes\":[],\"summary\":\"the test fails at random\"}"
+  assert_fix_refused
+  assert_stderr_contains "verification failed; the fixing agent made no fix ($reason): the test fails at random"
+done
+
+case_begin "acceptance-fix check: an unreadable report stops and resets (#3876)"
+sync_case
+fix_commit
+run_fix check PRIOR_OUTPUT='{{prior_output}}'
+assert_fix_refused
+assert_stderr_contains "could not be read"
+
+case_begin "acceptance-fix check: a fix with no commit stops (#3876)"
+sync_case
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "reported a fix but made no commit"
+
+case_begin "acceptance-fix check: uncommitted changes stop, and the checkout is cleaned (#3876)"
+sync_case
+fix_commit
+echo x > left.txt
+echo y >> shared.txt
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix left uncommitted changes"
+[ ! -e left.txt ] || fail "an untracked file is left"
+
+case_begin "acceptance-fix check: a merge commit stops (#3876)"
+sync_case
+git checkout -q -b side main && commit_file "$repo" side.txt side "side work" && git checkout -q feature
+fix_commit
+git merge -q --no-edit side >/dev/null
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix includes a merge commit"
+
+case_begin "acceptance-fix check: a review-pipeline file stops; a person must fix it (#3876)"
+sync_case
+fix_commit
+commit_file "$repo" .conductor/scripts/submit-review.sh "echo x" "fix: the review"
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix changes review-pipeline files (.conductor/scripts/submit-review.sh); a person must fix it"
+
+case_begin "acceptance-fix check: a file that verifies or merges the PR stops, also one changed back (#3876)"
+for f in .conductor/verify-recipe.md .conductor/agents/verify-acceptance.md .conductor/schemas/verify-acceptance.yaml \
+  .conductor/scripts/post-verification.sh .conductor/scripts/lib-criteria.sh .conductor/scripts/merge-gate.sh \
+  .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf; do
+  sync_case
+  commit_file "$repo" "$f" weaker "fix: $f"
+  run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+  assert_fix_refused
+  assert_stderr_contains "the fix changes files that verify or merge the PR ($f)"
+done
+sync_case
+commit_file "$repo" .conductor/verify-recipe.md weaker "fix: weaken"
+commit_file "$repo" .conductor/verify-recipe.md recipe "fix: restore"
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "(.conductor/verify-recipe.md)"
+
+case_begin "acceptance-fix check: a good fix emits fix_report and pushes nothing (#3876)"
+sync_case
+fix_commit
+fixed=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_exit 0
+assert_no_markers
+assert_jq '.fix_report | fromjson | .fixes[0].criterion == "it works" and .test_changes[0].why == "it assumed the old card height" and .summary == "Moved the button."'
+assert_eq "$fixed" "$(git rev-parse HEAD)" "the fix is kept"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "acceptance-fix push: pushes, comments with each fix and test reason, and emits the heads; once (#3876)"
+sync_case
+fix_commit
+commit_file "$repo" b.txt more "fix: a fix-verify commit"
+run_fix push FIX_REPORT="$(echo "$FIXED_OUT" | jq -c '{fixes, test_changes, summary}')"
+assert_exit 0
+assert_pushed
+assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .rereview_since == \"$head\""
+assert_comment_has '<!-- conductor-verification-fix -->'
+assert_comment_has "Head: \`$(git rev-parse --short=7 HEAD)\` (was \`${head:0:7}\`)"
+assert_comment_has '| it works | a.txt: keep the button \| off the title |'
+assert_comment_has '| ui.test | it assumed the old card height |'
+assert_comment_has 'fix: a fix-verify commit'
+jq -n --rawfile b "$stub/comment" '[{author_association: "MEMBER", body: $b}]' > "$stub/comments.json"
+rm "$stub/comment"
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "a second comment posted"
+
+case_begin "acceptance-fix push: no fix report still pushes, and says no test changed (#3876)"
+sync_case
+fix_commit
+run_fix push FIX_REPORT='{{fix_report}}'
+assert_exit 0
+assert_pushed
+assert_comment_has 'No test was changed.'
+
+case_begin "acceptance-fix push: a PR head that moved stops before the push (#3876)"
+sync_case
+fix_commit
+set_pr '.headRefOid = "0123456789abcdef0123456789abcdef01234567"'
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "PR #7 changed while the fix was made"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "acceptance-fix push: a review-pipeline file from a later commit stops before the push (#3876)"
+sync_case
+fix_commit
+commit_file "$repo" .conductor/agents/review-security.md "x" "fix: verify's fix"
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "review-pipeline files (.conductor/agents/review-security.md)"
+assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
+
+case_begin "acceptance-fix: a dry run checks and pushes nothing; a bad STAGE is an error (#3876)"
+sync_case
+fix_commit
+fixed=$(git rev-parse HEAD)
+run_fix check DRY_RUN=true PRIOR_OUTPUT='{"fixed":false}'
+assert_exit 0
+run_fix push DRY_RUN=true
+assert_exit 0
+assert_jq ".head_sha == \"$head\""
+assert_eq "$fixed" "$(git rev-parse HEAD)" "local head"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+run_fix fix
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "STAGE must be check or push"
+
 # --- squash-merge.sh ---
 
 run_merge() {
@@ -3763,5 +4037,51 @@ grep -q 'call resolve-base-merge' "$child" || fail "resolve-base-conflict.wf doe
 grep -q 'RESTORE_ON_REFUSE = "true"' "$child" || fail "resolve-base-conflict.wf doesn't pass RESTORE_ON_REFUSE"
 grep -q 'CONFLICT_FILES = "{{conflict_files}}"' "$child" || fail "resolve-base-conflict.wf doesn't pass CONFLICT_FILES"
 grep -q 'scope = "full"' "$child" || fail "resolve-base-conflict.wf doesn't review the whole PR"
+
+case_begin "verify-and-merge: one fix after a failed verification, in its own block (#3876)"
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  grep -qE '^    auto_fix default = "true"$' "$wf" || fail "$wf: no auto_fix input defaulting to true"
+  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  case "$post" in *'AUTO_FIX = "{{auto_fix}}"'*) ;; *) fail "$wf: post-verification doesn't pass AUTO_FIX" ;; esac
+  block=$(awk '/^  if post-verification\.try_fix \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  if [ -z "$block" ]; then
+    fail "$wf has no if post-verification.try_fix block"
+    continue
+  fi
+  order=$(printf '%s\n' "$block" | grep -oE '(call workflow|script) [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "fix-failed-verification wait-for-fix-checks recheck-after-fix reverify-acceptance-fix" "$order" "$wf: the block's steps"
+  for want in 'head_sha           = "{{head_sha}}"' 'first_verification = "{{first_verification}}"'; do
+    grep -qF "$want" <<< "$block" || fail "$wf: the block doesn't pass $want"
+  done
+  # Between post-verification and check-summary.
+  awk '/^  script post-verification \{/ { a = NR } /^  if post-verification\.try_fix \{/ { b = NR } /^  script check-summary \{/ { c = NR }
+    END { exit !(a && b && c && a < b && b < c) }' "$wf" || fail "$wf: the block is not between post-verification and check-summary"
+  recheck=$(printf '%s\n' "$block" | awk '/script recheck-after-fix/ { p = 1 } p && /env *=/ { print; exit }')
+  for want in 'AUTO_REREVIEW = "false"' 'WAIT_FOR_CHECKS = "false"' 'EMPTY_CHECKS_POLLS = "0"' 'DEFER_BASE = "true"' 'SIGNED_OFF = "{{sign_off}}"'; do
+    case "$recheck" in *"$want"*) ;; *) fail "$wf: the recheck env lacks $want" ;; esac
+  done
+  case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
+done
+grep -q 'version: "1.13.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" 2>/dev/null \
+  || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.13.0"
+fix="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
+[ -f "$fix" ] || fail "no fix-failed-verification.wf"
+order=$(grep -oE '^  (call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
+assert_eq "fix-acceptance check-acceptance-fix verify push-acceptance-fix review-pr" "$order" "fix-failed-verification's steps"
+grep -q 'STAGE = "check"' "$fix" || fail "fix-failed-verification.wf doesn't check the fix"
+grep -q 'STAGE = "push"' "$fix" || fail "fix-failed-verification.wf doesn't push the fix"
+grep -q 'FIX_REPORT = "{{fix_report}}"' "$fix" || fail "fix-failed-verification.wf doesn't pass the fix report"
+grep -q 'scope = "incremental"' "$fix" || fail "fix-failed-verification.wf doesn't review only the new commits"
+grep -q 'since = "{{rereview_since}}"' "$fix" || fail "fix-failed-verification.wf doesn't review since the old head"
+rev="$REPO_ROOT/.conductor/workflows/reverify-acceptance-fix.wf"
+[ -f "$rev" ] || fail "no reverify-acceptance-fix.wf"
+grep -q 'call verify-acceptance' "$rev" || fail "reverify-acceptance-fix.wf doesn't verify"
+grep -q 'AFTER_FIX = "true"' "$rev" || fail "reverify-acceptance-fix.wf doesn't pass AFTER_FIX"
+for f in "$rev" "$REPO_ROOT/.conductor/workflows/reverify-resolved-base.wf"; do
+  if grep -q 'AUTO_FIX' "$f"; then fail "$(basename "$f") passes AUTO_FIX: a second fix, or one after the gate"; fi
+done
+grep -q '{{#if first_verification}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
+  || fail "the verify-acceptance brief has no earlier-report section"
 
 finish

@@ -1,0 +1,32 @@
+workflow reverify-acceptance-fix {
+  meta {
+    description = "verify-and-merge: verify every acceptance criterion again after the one fix of a failed verification"
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Development"
+  }
+
+  inputs {
+    // post-verification.sh's: the first report's failed criteria and checks, which the verifier
+    // looks at first. Its verdict still covers every criterion and every required check (#3876).
+    first_verification required
+    pr_number          required
+    head_sha           required
+    base_branch        required
+    linked_issues      default = ""
+  }
+
+  call verify-acceptance {
+    output  = "verify-acceptance"
+    as      = "developer"
+    retries = 1
+  }
+
+  // AFTER_FIX: a second failure stops the run, with both reports on the PR. No AUTO_FIX, so
+  // there is never a second fix.
+  script post-fixed-verification {
+    run = ".conductor/scripts/post-verification.sh"
+    as  = "reviewer"
+    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" AFTER_FIX = "true" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+  }
+}

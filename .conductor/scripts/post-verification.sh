@@ -16,6 +16,18 @@
 # command timeout). Incomplete still stops the run and never merges, but its report and stop
 # reason say that nothing failed, so a resume or a hand merge is safe.
 #
+# One fix after a failed verification (#3876):
+# AUTO_FIX: true, false or empty (an unfilled placeholder counts as empty, which is off). With
+# true, a failed verification (verdict fail, with a failed criterion or check) that is not a dry
+# run and not the check after a conflicting base merge (no SHOWN_CRITERIA) posts the report with
+# a line saying a fix follows, then emits try_fix and first_verification (a compact JSON string
+# with the failed criteria and checks and the smaller defects) instead of refusing.
+# fix-failed-verification makes the fix; an incomplete verification still refuses.
+# AFTER_FIX: true, false or empty, as AUTO_FIX. With true (reverify-acceptance-fix, the second
+# check), a failure refuses with "verification failed after one fix attempt", and never tries
+# another fix.
+# The report renders the verifier's optional `defects` (smaller problems that fail nothing).
+#
 # A criterion's status is read through lib-criteria.sh. The report marks the criteria that need
 # a person before the merge and those that can only be checked after it (#3778); neither stops
 # the first check. merge-gate.sh opens the gate for the first kind.
@@ -44,6 +56,15 @@ fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" 
 [[ "${HEAD_SHA:-}" =~ ^[0-9a-f]{7,40}$ ]] || fail "no valid head SHA"
 # dry_run is an engine built-in, always set.
 DRY_RUN="${DRY_RUN:-}"
+# flag NAME: a true/false/empty input; an unfilled `{{...}}` placeholder (a workflow copy older
+# than the input) counts as empty, so the behaviour stays as before.
+flag() {
+  local v="${!1:-}"
+  [[ "${v}" == *"{{"* ]] && v=""
+  case "${v}" in true | false | "") printf '%s' "${v}" ;; *) fail "$1 must be true, false or empty, got '${v}'" ;; esac
+}
+AUTO_FIX=$(flag AUTO_FIX)
+AFTER_FIX=$(flag AFTER_FIX)
 # Fails closed: a merge-gate.sh that doesn't emit it leaves the placeholder here.
 if [ -n "${SHOWN_CRITERIA+set}" ]; then
   echo "${SHOWN_CRITERIA}" | jq -e 'type == "array"' >/dev/null 2>&1 \
@@ -70,11 +91,21 @@ VERDICT=$(echo "${PRIOR_OUTPUT}" | jq -r "${CRITERIA_JQ_DEFS}"'
        and ([(.checks // [])[] | select(type == "object") | select((.result // "") | lc == "incomplete")] | length) > 0
   then "incomplete"
   else "fail" end')
+# One fix attempt: only for a real failure (a criterion or a check failed), never in a dry run,
+# after a fix, or after a conflicting base merge (SHOWN_CRITERIA).
+TRY_FIX=false
+if [ "${VERDICT}" = "fail" ] && [ "${AUTO_FIX}" = "true" ] && [ "${AFTER_FIX}" != "true" ] \
+  && [ "${DRY_RUN}" != "true" ] && [ -z "${SHOWN_CRITERIA+set}" ] \
+  && echo "${PRIOR_OUTPUT}" | jq -e "${CRITERIA_JQ_DEFS}"'
+    ([.criteria[] | select(crit_status == "fail")] | length)
+    + ([(.checks // [])[] | select(type == "object") | select((.result // "") | tostring | ascii_downcase == "fail")] | length) > 0' >/dev/null 2>&1; then
+  TRY_FIX=true
+fi
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verify_report.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
-echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" "${CRITERIA_JQ_DEFS}"'
+echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" "${CRITERIA_JQ_DEFS}"'
   def cell: tostring | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
   # A check read from CI links its job (#3684). The link is agent text, so only a plain
   # https URL (no quotes, angle brackets or whitespace) is rendered; anything else is dropped.
@@ -88,8 +119,10 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "",
   "Head: `\($sha[0:7])`. Verdict: `\($verdict)`. Issues: \((.issues // []) | map("#\(.)") | join(", ") | if . == "" then "none" else . end).",
   "",
+  (if $after_fix == "true" then "This is the second verification, after one fix attempt; the first report is above.", "" else empty end),
   (.summary // ""),
   "",
+  (if $try_fix == "true" then "The run tries one fix; a second report follows.", "" else empty end),
   count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
   count_line("after_merge"; "can only be checked after the merge."; "can only be checked after the merge."),
   "### Acceptance criteria",
@@ -98,6 +131,8 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "| --- | --- | --- |",
   (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
   "",
+  ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | tostring | gsub("\r?\n"; " ")) | select(length > 0)
+   | "### Other defects", "", (.[] | "- \(.)"), ""),
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",
      ((.checks)[] | "<details><summary>\(.result | ascii_upcase): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "")\n```\n\n</details>")
@@ -130,7 +165,27 @@ if [ "${VERDICT}" = "incomplete" ]; then
   # The brief starts such a summary with "verification incomplete:"; don't say it twice.
   refuse "verification incomplete: $(echo "${PRIOR_OUTPUT}" | jq -r '(.summary // "see the report") | tostring | sub("^verification incomplete:\\s*"; ""; "i")'); nothing failed, so a resume or a hand merge is safe once the cut-short check passes; PR #${PR_NUMBER} left open"
 fi
+if [ "${TRY_FIX}" = "true" ]; then
+  # Evidence and excerpts are cut short, so the report fits in a workflow input and a prompt.
+  FIRST=$(echo "${PRIOR_OUTPUT}" | jq -c --arg sha "${HEAD_SHA}" "${CRITERIA_JQ_DEFS}"'
+    def short($n): tostring | if length > $n then .[0:$n] + " [...]" else . end;
+    { head: $sha, issues: (.issues // []), summary: ((.summary // "") | short(1500)),
+      failed_criteria: [ .criteria[] | select(crit_status == "fail")
+        | {criterion: (.criterion | short(500)), evidence: ((.evidence // "") | short(1500))} ],
+      failed_checks: [ (.checks // [])[] | select(type == "object")
+        | select((.result // "") | tostring | ascii_downcase == "fail")
+        | {command: ((.command // "") | short(500)), excerpt: ((.excerpt // "") | short(1500))} ],
+      defects: [ (.defects // []) | if type == "array" then .[] else empty end | select(. != null) | short(500) ] }') \
+    || fail "could not summarise the failed report for the fix"
+  jq -n --arg n "${PR_NUMBER}" --arg first "${FIRST}" \
+    '{markers: ["try_fix"], context: "Verification failed; the report is on PR #\($n), and the run tries one fix.", first_verification: $first}' \
+    | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+  exit 0
+fi
 if [ "${VERIFIED}" != "true" ]; then
+  if [ "${AFTER_FIX}" = "true" ]; then
+    refuse "verification failed after one fix attempt: $(echo "${PRIOR_OUTPUT}" | jq -r '.summary // "see the report"'); both reports are on PR #${PR_NUMBER}, left open"
+  fi
   refuse "verification failed: $(echo "${PRIOR_OUTPUT}" | jq -r '.summary // "see the report"'); PR #${PR_NUMBER} left open"
 fi
 
