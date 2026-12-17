@@ -1177,6 +1177,7 @@ VC_CMD_TEST=''
 VC_CMD_LINT=''
 VC_CMD_FIX=''
 VC_FIX_RUN_CHECKS='1'
+VC_TEST_PATTERNS=''
 _VC_CFG_CRATES=''
 _VC_CFG_CRATES_SET='0'
 "
@@ -1351,4 +1352,103 @@ detect_diff = "full"
     ] {
         assert!(sh.contains(line), "missing {line:?} in:\n{sh}");
     }
+}
+
+// --- [[test_pattern]] (#3986) ------------------------------------------------------------
+
+#[test]
+fn test_pattern_entries_are_read_in_order() {
+    let c = ok(r#"[[test_pattern]]
+paths = ["**/*.kt", "android/"]
+pattern = '^\s*@Test\s+fun\s+(\w+)'
+
+[[test_pattern]]
+paths = ["**/*_spec.rb"]
+pattern = '^\s*it\s+"([^"]+)"'
+"#);
+    assert_eq!(
+        c.test_patterns,
+        vec![
+            TestPattern {
+                paths: v(&["**/*.kt", "android/"]),
+                pattern: r"^\s*@Test\s+fun\s+(\w+)".to_string(),
+            },
+            TestPattern {
+                paths: v(&["**/*_spec.rb"]),
+                pattern: r#"^\s*it\s+"([^"]+)""#.to_string(),
+            },
+        ]
+    );
+    let sh = c.to_shell();
+    assert!(
+        sh.contains("\nVC_TEST_PATTERNS='**/*.kt\t^\\s*@Test\\s+fun\\s+(\\w+)\nandroid/\t^\\s*@Test\\s+fun\\s+(\\w+)\n**/*_spec.rb\t^\\s*it\\s+\"([^\"]+)\"'\n"),
+        "{sh}"
+    );
+}
+
+#[test]
+fn test_pattern_works_with_commands() {
+    let c = ok(r#"[commands]
+test = ["make test"]
+
+[[test_pattern]]
+paths = ["**/*.kt"]
+pattern = 'fun (test\w+)'
+"#);
+    assert!(c.commands.is_some());
+    assert_eq!(c.test_patterns.len(), 1);
+}
+
+#[test]
+fn test_pattern_rejects_bad_entries() {
+    rejects(
+        "test_pattern = \"x\"\n",
+        Some(1),
+        "must be an array of tables, written [[test_pattern]]",
+    );
+    rejects(
+        "[[test_pattern]]\npattern = '(x)'\n",
+        Some(1),
+        "needs `paths`, a non-empty array of globs",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = []\npattern = '(x)'\n",
+        Some(1),
+        "needs `paths`, a non-empty array of globs",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"**/*.kt\"]\n",
+        Some(1),
+        "needs `pattern`",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"/abs/*.kt\"]\npattern = '(x)'\n",
+        Some(2),
+        "not empty or absolute",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"**/*.kt\"]\npattern = 'fun \\w+'\n",
+        Some(3),
+        "needs a capture group",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"**/*.kt\"]\npattern = 'fun (\\w+'\n",
+        Some(3),
+        "is not a valid regex",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"**/*.kt\"]\npattern = ''\n",
+        Some(3),
+        "must not be empty",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"**/*.kt\"]\npattern = '(x)'\nrun = \"y\"\n",
+        Some(4),
+        "unknown key `run` in [test_pattern]",
+    );
+    rejects(
+        "[[test_pattern]]\npaths = [\"**/*.kt\"]\npattern = 1\n",
+        Some(3),
+        "`pattern` must be a string",
+    );
 }

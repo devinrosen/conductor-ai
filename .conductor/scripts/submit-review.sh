@@ -44,6 +44,12 @@
 # REVIEW_DATA_FILE (the final aggregate JSON). Its stdout goes in the body before the
 # findings; a failing hook is only a warning.
 #
+# Sign-off findings (#3986): when the review doesn't approve and a posted blocking finding has
+# `sign_off: true` (an uncited removed or flipped test, which only a person can clear), the review
+# gets a "Needs a person's sign-off" section listing them and the ways to clear them. When every
+# posted blocking finding is one, it is posted as a COMMENT, not REQUEST_CHANGES; other blocking
+# findings keep the usual event. The payload stays not approved.
+#
 # Any "<!--" in the visible text (findings, replies, reasons, hook output) is defused to
 # "&lt;!--", so that text can't plant a conductor marker; the real markers come after it (#3787).
 #
@@ -793,6 +799,32 @@ ${HOOK_OUT}"
   rm -f "${REVIEW_DATA_FILE}"
 fi
 
+# Findings only a person can clear (#3986): an uncited removed or flipped test. This section says
+# how to clear them; when nothing else blocks, the review is a COMMENT (step 6).
+SIGN_OFF_COUNT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'(open_blocking | map(select(is_sign_off))) | length' 2>/dev/null || echo 0)
+[[ "${SIGN_OFF_COUNT}" =~ ^[0-9]+$ ]] || SIGN_OFF_COUNT=0
+NEEDS_SIGN_OFF="false"  # true when only sign-off findings block
+if [ "${OVERALL_APPROVED}" != "true" ] && [ "${SIGN_OFF_COUNT}" -gt 0 ]; then
+  OTHER_COUNT=$(echo "${PRIOR_OUTPUT}" | jq "${FINDINGS_JQ_DEFS}"'(open_blocking | map(select(is_sign_off | not))) | length' 2>/dev/null || echo 1)
+  if [ "${OTHER_COUNT}" = "0" ]; then
+    NEEDS_SIGN_OFF="true"
+    SIGN_OFF_NOTE="This is a decision for a person, not a defect, so the review is a comment, not a change request."
+  else
+    SIGN_OFF_NOTE="This is a decision for a person; the other blocking findings are separate and still need fixing."
+  fi
+  SIGN_OFF_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r --arg note "${SIGN_OFF_NOTE}" "${FINDINGS_JQ_DEFS}"'
+    "\n### Needs a person'"'"'s sign-off (\((open_blocking | map(select(is_sign_off))) | length))\n",
+    "This PR removes or flips these tests, and nothing cites the decision that the behaviour they pinned goes. \($note) Agents do not add citations.\n",
+    ((open_blocking | map(select(is_sign_off)))[] | "- \(where): \(.message // "" | short)"),
+    "\nTo clear them, a person either:",
+    "- cites, in the PR description, the issue or commit that decided each behaviour goes, then re-runs review-pr;",
+    "- replies on the PR naming the test file, to accept the removal;",
+    "- or approves at iterate-pr'"'"'s review gate, which accepts these findings at this commit."
+  ')
+  REVIEW_BODY="${REVIEW_BODY}
+${SIGN_OFF_SECTION}"
+fi
+
 # Append blocking findings section if any
 if [ "${HAS_BLOCKING_CHECK}" = "true" ]; then
   BLOCKING_SECTION=$(echo "${PRIOR_OUTPUT}" | jq -r '
@@ -1029,6 +1061,12 @@ else
     echo "Submitting APPROVE review for PR #${PR_NUMBER}…"
     EVENT="APPROVE"
     post_formal_review APPROVE
+  elif [ "${NEEDS_SIGN_OFF}" = "true" ]; then
+    # An uncited removed or flipped test (#3986): a decision for a person, not a change for the
+    # author, so a COMMENT; the review stays not approved.
+    echo "${SIGN_OFF_COUNT} finding(s) need a person's sign-off (removed or flipped tests) — submitting a COMMENT review, not REQUEST_CHANGES…"
+    EVENT="COMMENT"
+    post_formal_review COMMENT
   elif [ "${IS_OWN_PR}" = "true" ]; then
     echo "PR author matches current user — submitting COMMENT review (GitHub disallows REQUEST_CHANGES on own PRs)…"
     EVENT="COMMENT"

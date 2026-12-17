@@ -16,8 +16,10 @@
 //!   (crate names, relative paths), `[features]` (feature names), `[review]` (extensions,
 //!   file names, globs, `code` and `detect_diff` values), `[commands]` (no empty command)
 //!   and `[[test_when]]` (#3785: non-empty `paths` of relative globs, a non-blank `run`,
-//!   `repeat` a whole number from 1 to 100, no other key) and `[fix]` (#3990: `run_checks`,
-//!   true or false, the only key; mode-neutral);
+//!   `repeat` a whole number from 1 to 100, no other key), `[fix]` (#3990: `run_checks`,
+//!   true or false, the only key; mode-neutral) and `[[test_pattern]]` (#3986: non-empty
+//!   `paths` of relative globs, a `pattern` regex that compiles and has a capture group, no
+//!   other key);
 //! - the whole-file rules: an empty `conductor`, `[commands]` with a cargo-only key or
 //!   table, the `[review]` deny-list keys without `code = "all-except"` and the allow-list
 //!   keys with it, an incomplete `[prebuild]`, and a `[path_crates]` crate missing from
@@ -142,6 +144,18 @@ pub struct TestWhen {
 /// The largest `repeat` accepted, to catch typos such as `1000`.
 pub const TEST_WHEN_MAX_REPEAT: i64 = 100;
 
+/// One `[[test_pattern]]` entry (#3986): a test declaration review-pr's detect-removed-tests
+/// step recognises, in addition to the built-in Rust, Swift and JS/TS ones, in the files
+/// matching one of `paths`. Mode-neutral. `conductor pipeline removed-tests` reads it from the
+/// base branch's verify.toml, never the PR's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestPattern {
+    /// `**`-style globs on the repo-relative path, as in `[[test_when]]`.
+    pub paths: Vec<String>,
+    /// A one-line regex (`regex_lite` syntax) whose first capture group is the test name.
+    pub pattern: String,
+}
+
 /// A loaded `verify.toml` with the defaults applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyConfig {
@@ -165,6 +179,8 @@ pub struct VerifyConfig {
     /// (`verify_plan::TestWhenPlan`), not from `to_shell`.
     pub test_when: Vec<TestWhen>,
     pub fix: FixSettings,
+    /// `[[test_pattern]]`, in document order.
+    pub test_patterns: Vec<TestPattern>,
 }
 
 impl Default for VerifyConfig {
@@ -183,6 +199,7 @@ impl Default for VerifyConfig {
             commands: None,
             test_when: Vec::new(),
             fix: FixSettings::default(),
+            test_patterns: Vec::new(),
         }
     }
 }
@@ -241,6 +258,7 @@ impl VerifyConfig {
     /// `VC_CLIPPY_ARGS` are arrays. `VC_CRATES` is empty (`vc_resolve_crates` sets it), and
     /// `_VC_CFG_CRATES` / `_VC_CFG_CRATES_SET` carry `crates` to it. `[[test_when]]` has no
     /// variable: verify.sh reads the entries, already matched, from `verify-plan`.
+    /// `VC_TEST_PATTERNS` lists `[[test_pattern]]` as `path<TAB>pattern` lines, one per glob.
     pub fn to_shell(&self) -> String {
         let flag = |b: bool| String::from(if b { "1" } else { "0" });
         let pairs = |lists: &[KeyList]| {
@@ -312,6 +330,14 @@ impl VerifyConfig {
             ("VC_CMD_LINT", cmd_list(|c| &c.lint)),
             ("VC_CMD_FIX", cmd_list(|c| &c.fix)),
             ("VC_FIX_RUN_CHECKS", flag(self.fix.run_checks)),
+            (
+                "VC_TEST_PATTERNS",
+                self.test_patterns
+                    .iter()
+                    .flat_map(|t| t.paths.iter().map(move |p| format!("{p}\t{}", t.pattern)))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
             (
                 "_VC_CFG_CRATES",
                 self.crates.as_deref().unwrap_or_default().join("\n"),
@@ -510,6 +536,7 @@ impl Builder<'_> {
                 }
             }
             "test_when" => self.test_when(value, at)?,
+            "test_pattern" => self.test_pattern(value, at)?,
             t if TABLES.contains(&t) => {
                 let Raw::Table(entries) = value else {
                     return Err(self
@@ -694,6 +721,55 @@ impl Builder<'_> {
                     .err_at(entry_at, "[[test_when]] needs `run`, the command to run"));
             };
             self.cfg.test_when.push(TestWhen { paths, run, repeat });
+        }
+        Ok(())
+    }
+
+    /// `[[test_pattern]]` (#3986): an array of tables, each with `paths` and `pattern`. Errors
+    /// name the entry's line when a key is missing, else the key's line.
+    fn test_pattern(&mut self, value: Raw, at: usize) -> R<()> {
+        let src = self.src;
+        let not_tables = || {
+            src.err_at(
+                at,
+                "`test_pattern` must be an array of tables, written [[test_pattern]]",
+            )
+        };
+        let Raw::Array(items) = value else {
+            return Err(not_tables());
+        };
+        for item in items {
+            let entry_at = item.span().start;
+            let Raw::Table(entries) = item.into_inner() else {
+                return Err(not_tables());
+            };
+            let mut paths: Option<Vec<String>> = None;
+            let mut pattern: Option<String> = None;
+            for (key, value) in entries {
+                let at = key.span().start;
+                let name = key.into_inner();
+                match name.as_str() {
+                    "paths" => paths = Some(self.list("test_pattern", &name, value, at)?),
+                    "pattern" => pattern = Some(self.scalar("test_pattern", &name, value, at)?),
+                    _ => return Err(self.unknown_key(at, &name, "test_pattern")),
+                }
+            }
+            let paths = match paths {
+                Some(p) if !p.is_empty() => p,
+                _ => {
+                    return Err(self.src.err_at(
+                        entry_at,
+                        "[[test_pattern]] needs `paths`, a non-empty array of globs",
+                    ))
+                }
+            };
+            let Some(pattern) = pattern else {
+                return Err(self.src.err_at(
+                    entry_at,
+                    "[[test_pattern]] needs `pattern`, a regex whose first capture group is the test name",
+                ));
+            };
+            self.cfg.test_patterns.push(TestPattern { paths, pattern });
         }
         Ok(())
     }
@@ -929,9 +1005,31 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
         ("test_when", "run") if v.trim().is_empty() => {
             "[[test_when]] `run` must not hold an empty command".to_string()
         }
+        ("test_pattern", "paths") if v.is_empty() || v.starts_with('/') => format!(
+            "test_pattern paths are globs on the repo-relative path, not empty or absolute, got `{v}`"
+        ),
+        ("test_pattern", "pattern") => return test_pattern_rule(v),
         _ => return None,
     };
     Some(broken)
+}
+
+/// Why a `[[test_pattern]]` regex can't be used: empty, not a valid `regex_lite` regex, or
+/// without a capture group for the test name.
+fn test_pattern_rule(v: &str) -> Option<String> {
+    if v.trim().is_empty() {
+        return Some("[[test_pattern]] `pattern` must not be empty".to_string());
+    }
+    match regex_lite::Regex::new(v) {
+        Err(e) => Some(format!(
+            "[[test_pattern]] `pattern` is not a valid regex: {}",
+            e.to_string().lines().last().unwrap_or("").trim()
+        )),
+        Ok(re) if re.captures_len() < 2 => Some(
+            "[[test_pattern]] `pattern` needs a capture group, the test name: (...)".to_string(),
+        ),
+        Ok(_) => None,
+    }
 }
 
 #[cfg(test)]

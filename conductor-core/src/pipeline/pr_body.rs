@@ -39,6 +39,9 @@ use std::sync::LazyLock;
 const SMOKES_HEADING: &str = "## Smokes";
 /// The `## Risks and open questions` heading, where a new Smokes section is inserted before.
 const RISKS_HEADING: &str = "## Risks and open questions";
+/// The `## Removed or changed tests` heading review-pr's detect-removed-tests step keeps in the
+/// PR body (#3986), through [`replace_section`].
+pub const REMOVED_TESTS_HEADING: &str = "## Removed or changed tests";
 
 use regex_lite::Regex;
 use serde_json::Value;
@@ -59,6 +62,9 @@ pub enum Section {
     Smokes,
     /// Only the Decisions text, without its heading.
     Decisions,
+    /// The `## Removed or changed tests` section (#3986). Only with `--replace-in`: the text
+    /// comes from `--section-file`, and nothing is built from the prior contexts.
+    RemovedTests,
 }
 
 impl Section {
@@ -143,6 +149,7 @@ pub fn pr_body(
             (!d.is_empty()).then_some(d)
         }
         Section::Full => ctx.full()?,
+        Section::RemovedTests => None,
     };
     Ok(text)
 }
@@ -631,13 +638,24 @@ impl<'a> Ctx<'a> {
 
 /// Put `section` (a rendered `## Smokes` section) in the PR body `body`, as update-pr-smokes.sh
 /// did after a push (#3453): an existing `## Smokes` section (its heading to the next `## `
-/// heading) is dropped and runs of empty lines are squeezed to one (`cat -s`), then the
+/// heading or `Closes #N` line) is dropped and runs of empty lines are squeezed to one (`cat -s`), then the
 /// section goes before `## Risks and open questions`, else before a trailing
 /// `Closes|Fixes|Resolves #N` line, else at the end. Every other line is kept as it was.
 ///
 /// `body` is the PR body as gh prints it (trailing newlines don't matter); the result is the
 /// body file's contents, ending in one newline.
 pub fn replace_smokes_section(body: &str, section: &str) -> String {
+    replace_section(body, SMOKES_HEADING, section)
+}
+
+/// Put `section` (rendered, starting with `heading`) in the PR body `body`, by the rule
+/// [`replace_smokes_section`] gives for `## Smokes`: an existing `heading` section (to the
+/// next `## ` heading or `Closes|Fixes|Resolves #N` line) is dropped and runs of empty lines are squeezed to one, then the
+/// section goes before `## Risks and open questions`, else before a trailing
+/// `Closes|Fixes|Resolves #N` line, else at the end. An empty `section` only removes the
+/// existing one (#3986: the `## Removed or changed tests` section goes when the list is
+/// empty). The result ends in one newline.
+pub fn replace_section(body: &str, heading: &str, section: &str) -> String {
     let section = section.trim_end_matches('\n');
     let body = body.trim_end_matches('\n');
 
@@ -647,13 +665,13 @@ pub fn replace_smokes_section(body: &str, section: &str) -> String {
     let mut skip = false;
     for line in input_lines(&with) {
         if line
-            .strip_prefix(SMOKES_HEADING)
+            .strip_prefix(heading)
             .is_some_and(|r| r.chars().all(char::is_whitespace))
         {
             skip = true;
             continue;
         }
-        if skip && line.starts_with("## ") {
+        if skip && (line.starts_with("## ") || closes_line(line)) {
             skip = false;
         }
         if !skip {
@@ -672,6 +690,9 @@ pub fn replace_smokes_section(body: &str, section: &str) -> String {
         squeezed.push(line);
     }
     let rest = super::text_scrub::capture(&squeezed);
+    if section.is_empty() {
+        return format!("{rest}\n");
+    }
 
     // Insert. A here-string adds the newline, so "" is one empty line.
     let lines: Vec<&str> = rest.split('\n').collect();

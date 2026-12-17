@@ -1042,4 +1042,42 @@ assert_exit 0
 assert_jq '.review_id == 6100'
 assert_jq '.review_url | endswith("pullrequestreview-6100")'
 
+case_begin "a sign-off finding (an uncited removed test) posts a COMMENT, not approved, with the sign-off section (#3986)"
+new_case
+OLD_PRIOR="$PRIOR"
+PRIOR='{"overall_approved":false,"reviewed_by":"Test Coverage","summary":"s","off_diff_findings":[],
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Test Coverage","sign_off":true,
+    "message":"Removed test `gone` has no cited decision."}]}'
+run_submit
+assert_exit 0
+assert_jq '.event == "COMMENT"'
+assert_jq '.overall_approved == false'
+assert_eq "--comment" "$(tail -n 1 "$stub/posted" 2>/dev/null)" "posted event"
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in
+  *"### Needs a person's sign-off (1)"*'- `src/a.txt:1`: Removed test `gone` has no cited decision.'*"cites, in the PR description"*"### Blocking findings (1)"*) ;;
+  *) fail "sign-off section missing or out of place: $posted_body" ;;
+esac
+payload=$(printf '%s' "$posted_body" | sed -n 's/.*conductor-review-data:v1 \([A-Za-z0-9+\/=]*\) -->.*/\1/p' | base64 -d 2>/dev/null)
+assert_eq "false" "$(printf '%s' "$payload" | jq '.overall_approved' 2>/dev/null)" "approved in the payload"
+assert_eq "true" "$(printf '%s' "$payload" | jq '.blocking_findings[0].sign_off' 2>/dev/null)" "sign_off in the payload"
+
+case_begin "a sign-off finding next to another blocking finding is REQUEST_CHANGES with the sign-off section; so is a review without one (#3986)"
+new_case
+PRIOR='{"overall_approved":false,"reviewed_by":"Test Coverage, Correctness","summary":"s","off_diff_findings":[],
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Test Coverage","sign_off":true,"message":"t"},
+    {"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Correctness","message":"m"}]}'
+run_submit
+assert_jq '.event == "REQUEST_CHANGES"'
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in *"Needs a person's sign-off"*"still need fixing"*) ;; *) fail "no sign-off section beside another finding: $posted_body" ;; esac
+new_case
+PRIOR='{"overall_approved":false,"reviewed_by":"Test Coverage","summary":"s","off_diff_findings":[],
+  "blocking_findings":[{"file":"src/a.txt","line":1,"severity":"critical","reviewer":"Test Coverage","sign_off":false,"message":"t"}]}'
+run_submit
+PRIOR="$OLD_PRIOR"
+assert_jq '.event == "REQUEST_CHANGES"'
+posted_body=$(jq -r '.[-1].body' "$stub/reviews.json" 2>/dev/null || jq -r '.[-1][-1].body' "$stub/reviews.json")
+case "$posted_body" in *"sign-off"*) fail "sign-off section without a sign-off finding: $posted_body" ;; esac
+
 finish

@@ -19,6 +19,10 @@ version = "0.33.3"
 # conductor no findings are accepted). To ask for a raise with a later release, add a line
 # `Raise it to "X.Y.Z" with the X.Y.Z release`: scripts/release/bump.sh X.Y.Z refuses
 # until min_conductor is X.Y.Z.
+# Raise it to "0.34.0" with the 0.34.0 release: detect-removed-tests.sh calls `conductor
+# pipeline removed-tests` and `pr-body --section removed-tests` (#3986; an older conductor lists
+# no removed or flipped tests), and review-state reads `sign_off` (an older conductor drops the
+# flag, so a sign-off finding is posted as REQUEST_CHANGES and never stops iterate-pr for a person).
 min_conductor = "0.31.0"
 
 # Paths relative to .conductor/ that are specific to conductor-ai and stay out of the base.

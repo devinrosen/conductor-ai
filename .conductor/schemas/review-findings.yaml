@@ -12,6 +12,9 @@ fields:
       decision?:
         type: number
         desc: "The number of the user's decision this finding only disputes; see Decided by the user"
+      sign_off?:
+        type: boolean
+        desc: "Only a person can clear this finding (an uncited removed or flipped test, #3986); the review is posted as a COMMENT"
   off_diff_findings?:
     type: array
     desc: "Issues found in unchanged/removed code — filed as separate issues, do not affect approval"
