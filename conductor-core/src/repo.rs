@@ -370,6 +370,240 @@ impl<'a> RepoManager<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// Change a registered repo in place, keeping its `id` so its tickets, worktrees, runs
+    /// and queue items stay attached (#3962). Each field of `upd` is optional; a field equal
+    /// to the current value is ignored, and an update that changes nothing is refused.
+    ///
+    /// - `remote_url`: saved, and each GitHub issue source that pointed at the old
+    ///   `owner/repo` is repointed. Refused when another registered repo has that remote.
+    /// - `slug`: validated and refused when taken. Config keys that still name the old slug
+    ///   are reported, not edited.
+    /// - `local_path` / `workspace_dir`: the folders must already be at the new location.
+    ///   The new main checkout must be the same repo. `worktrees.path` is rewritten by the
+    ///   longest matching old prefix and `git worktree repair` relinks the worktrees. When
+    ///   only the workspace moves and the main checkout sits inside it, the main checkout's
+    ///   path follows it.
+    ///
+    /// `slug`, `local_path` and `workspace_dir` are refused while a workflow run or queue
+    /// item of the repo is active. Every check runs before any write, and the writes happen
+    /// in one transaction.
+    pub fn update(&self, slug: &str, upd: &RepoUpdate) -> Result<RepoUpdateReport> {
+        let repo = self.get_by_slug(slug)?;
+
+        let new_remote = non_empty("remote_url", upd.remote_url.as_deref())?
+            .filter(|u| *u != repo.remote_url)
+            .map(str::to_string);
+        let new_slug = non_empty("slug", upd.slug.as_deref())?
+            .filter(|s| *s != repo.slug)
+            .map(str::to_string);
+        let mut new_local = non_empty("local_path", upd.local_path.as_deref())?
+            .map(normalize_path)
+            .transpose()?
+            .filter(|p| *p != trim_trailing_slash(&repo.local_path));
+        let new_ws = non_empty("workspace_dir", upd.workspace_dir.as_deref())?
+            .map(normalize_path)
+            .transpose()?
+            .filter(|p| *p != trim_trailing_slash(&repo.workspace_dir));
+
+        // The default main checkout `<ws>/main` moves with its workspace.
+        let mut local_followed_ws = false;
+        if let (Some(ws), None) = (&new_ws, &upd.local_path) {
+            if let Ok(rel) = Path::new(&repo.local_path).strip_prefix(&repo.workspace_dir) {
+                if !rel.as_os_str().is_empty() {
+                    new_local = Some(Path::new(ws).join(rel).to_string_lossy().to_string());
+                    local_followed_ws = true;
+                }
+            }
+        }
+
+        if new_remote.is_none() && new_slug.is_none() && new_local.is_none() && new_ws.is_none()
+        {
+            return Err(ConductorError::InvalidInput(format!(
+                "nothing to change for repo {slug}: pass at least one of --remote-url, \
+                 --slug, --local-path or --workspace with a value different from the current one"
+            )));
+        }
+
+        // ── Checks: all before any write ──
+        if new_slug.is_some() || new_local.is_some() || new_ws.is_some() {
+            let active = active_work_for_repo(self.conn, &repo.id)?;
+            if !active.is_empty() {
+                return Err(ConductorError::InvalidInput(format!(
+                    "repo {slug} is busy, so its slug and paths can't change now; wait for or \
+                     cancel: {}. (--remote-url alone is allowed while it is busy.)",
+                    active.join("; ")
+                )));
+            }
+        }
+
+        if let Some(s) = &new_slug {
+            validate_slug(s)?;
+            self.ensure_slug_free(s)?;
+        }
+
+        if let Some(url) = &new_remote {
+            if let Some((owner, name)) = crate::github::parse_github_remote(url) {
+                if let Some(other) = crate::tickets::find_other_repo_by_remote(
+                    self.conn,
+                    &owner,
+                    &name,
+                    Some(&repo.id),
+                )? {
+                    let other_slug = slug_by_id(self.conn, &other)?;
+                    return Err(ConductorError::InvalidInput(format!(
+                        "registered repo {other_slug} already has the remote {owner}/{name}; \
+                         two repos can't share one remote"
+                    )));
+                }
+            }
+        }
+
+        if let Some(ws) = &new_ws {
+            if !Path::new(ws).is_dir() {
+                return Err(ConductorError::InvalidInput(format!(
+                    "--workspace {ws} is not a directory; move the workspace folder there first"
+                )));
+            }
+        }
+
+        let effective_remote = new_remote.as_deref().unwrap_or(&repo.remote_url);
+        if let Some(lp) = &new_local {
+            let flag = if local_followed_ws {
+                "--local-path (the main checkout inside the moved workspace)"
+            } else {
+                "--local-path"
+            };
+            check_same_repo(flag, lp, effective_remote)?;
+        }
+
+        // ── Writes: one transaction ──
+        let old_local = repo.local_path.clone();
+        let old_ws = repo.workspace_dir.clone();
+        let final_slug = new_slug.clone().unwrap_or_else(|| repo.slug.clone());
+        let final_local = new_local.clone().unwrap_or_else(|| old_local.clone());
+        let final_ws = new_ws.clone().unwrap_or_else(|| old_ws.clone());
+        let final_remote = effective_remote.to_string();
+        let paths_changed = new_local.is_some() || new_ws.is_some();
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE repos SET slug = :slug, local_path = :local_path, remote_url = :remote_url, \
+             workspace_dir = :workspace_dir WHERE id = :id",
+            named_params! {
+                ":slug": final_slug,
+                ":local_path": final_local,
+                ":remote_url": final_remote,
+                ":workspace_dir": final_ws,
+                ":id": repo.id,
+            },
+        )?;
+
+        let mut sources_updated = 0usize;
+        if new_remote.is_some() {
+            if let (Some(old), Some(new)) = (
+                crate::github::parse_github_remote(&repo.remote_url),
+                crate::github::parse_github_remote(&final_remote),
+            ) {
+                sources_updated = crate::issue_source::retarget_github_sources(
+                    &tx,
+                    &repo.id,
+                    (&old.0, &old.1),
+                    (&new.0, &new.1),
+                )?;
+            }
+        }
+
+        // (old prefix, new prefix); unchanged ones are candidates too, so the longest
+        // matching prefix decides.
+        let prefixes = [
+            (old_ws.as_str(), final_ws.as_str()),
+            (old_local.as_str(), final_local.as_str()),
+        ];
+        let mut active_paths: Vec<String> = Vec::new();
+        let mut worktrees_rewritten = 0usize;
+        if paths_changed {
+            let rows = query_collect(
+                &tx,
+                "SELECT id, path, status FROM worktrees WHERE repo_id = :repo_id ORDER BY created_at",
+                named_params! { ":repo_id": repo.id },
+                |row| {
+                    Ok((
+                        row.get::<_, String>("id")?,
+                        row.get::<_, String>("path")?,
+                        row.get::<_, String>("status")?,
+                    ))
+                },
+            )?;
+            for (id, path, status) in rows {
+                let new_path = rewrite_path_prefix(&path, &prefixes).unwrap_or_else(|| path.clone());
+                if new_path != path {
+                    tx.execute(
+                        "UPDATE worktrees SET path = :path WHERE id = :id",
+                        named_params! { ":path": new_path, ":id": id },
+                    )?;
+                    worktrees_rewritten += 1;
+                }
+                if status == "active" {
+                    active_paths.push(new_path);
+                }
+            }
+        }
+        tx.commit()?;
+
+        // ── After the commit: report and repair ──
+        let mut missing_worktrees = Vec::new();
+        let mut repair_warning = None;
+        if paths_changed {
+            let mut present = Vec::new();
+            for p in active_paths {
+                if Path::new(&p).exists() {
+                    present.push(p);
+                } else {
+                    missing_worktrees.push(p);
+                }
+            }
+            let mut cmd = crate::git::git_in(&final_local);
+            cmd.args(["worktree", "repair"]).args(&present);
+            if let Err(e) = crate::git::check_output(&mut cmd) {
+                repair_warning = Some(format!(
+                    "`git worktree repair` failed in {final_local}: {e}. The new paths are saved; \
+                     run `git -C {final_local} worktree repair <worktree paths>` yourself."
+                ));
+            }
+        }
+
+        let stale_config_keys = if new_slug.is_some() {
+            stale_slug_keys(self.config, &repo.slug)
+        } else {
+            Vec::new()
+        };
+
+        let mut changed = Vec::new();
+        if new_remote.is_some() {
+            changed.push("remote_url".to_string());
+        }
+        if new_slug.is_some() {
+            changed.push("slug".to_string());
+        }
+        if new_local.is_some() {
+            changed.push("local_path".to_string());
+        }
+        if new_ws.is_some() {
+            changed.push("workspace_dir".to_string());
+        }
+
+        Ok(RepoUpdateReport {
+            repo: self.get_by_id(&repo.id)?,
+            old_slug: repo.slug,
+            changed,
+            sources_updated,
+            worktrees_rewritten,
+            missing_worktrees,
+            repair_warning,
+            stale_config_keys,
+        })
+    }
 }
 
 /// True when `dir` is `stored` or inside it. Compares the raw paths first, then
@@ -454,6 +688,283 @@ fn validate_slug(slug: &str) -> Result<()> {
              (and not `.` or `..`); pass --slug to choose one"
         )))
     }
+}
+
+/// The fields [`RepoManager::update`] changes; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoUpdate {
+    pub remote_url: Option<String>,
+    pub slug: Option<String>,
+    pub local_path: Option<String>,
+    pub workspace_dir: Option<String>,
+}
+
+/// What [`RepoManager::update`] did.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepoUpdateReport {
+    /// The repo after the update.
+    pub repo: Repo,
+    pub old_slug: String,
+    /// The fields that changed: `remote_url`, `slug`, `local_path`, `workspace_dir`.
+    pub changed: Vec<String>,
+    /// GitHub issue sources repointed at the new remote.
+    pub sources_updated: usize,
+    /// `worktrees.path` values rewritten to the new location.
+    pub worktrees_rewritten: usize,
+    /// Active worktrees whose folder isn't at its new path.
+    pub missing_worktrees: Vec<String>,
+    /// Why `git worktree repair` failed, when it did. The database is already updated.
+    pub repair_warning: Option<String>,
+    /// Keys in `~/.conductor/config.toml` that still name the old slug.
+    pub stale_config_keys: Vec<String>,
+}
+
+impl RepoUpdateReport {
+    /// The report as printed by `conductor repo update` and the MCP tool.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!(
+            "Updated repo {}: {}",
+            self.repo.slug,
+            self.changed.join(", ")
+        )];
+        if self.old_slug != self.repo.slug {
+            out.push(format!("  slug: {} → {}", self.old_slug, self.repo.slug));
+        }
+        for field in &self.changed {
+            match field.as_str() {
+                "remote_url" => out.push(format!("  remote_url: {}", self.repo.remote_url)),
+                "local_path" => out.push(format!("  local_path: {}", self.repo.local_path)),
+                "workspace_dir" => {
+                    out.push(format!("  workspace_dir: {}", self.repo.workspace_dir))
+                }
+                _ => {}
+            }
+        }
+        if self.changed.iter().any(|c| c == "remote_url") {
+            out.push(format!(
+                "Issue sources repointed: {}",
+                self.sources_updated
+            ));
+        }
+        if self
+            .changed
+            .iter()
+            .any(|c| c == "local_path" || c == "workspace_dir")
+        {
+            out.push(format!(
+                "Worktree paths rewritten: {}",
+                self.worktrees_rewritten
+            ));
+        }
+        for p in &self.missing_worktrees {
+            out.push(format!("Worktree folder not found at {p}"));
+        }
+        if let Some(w) = &self.repair_warning {
+            out.push(format!("Warning: {w}"));
+        }
+        if self.old_slug != self.repo.slug {
+            if !self.stale_config_keys.is_empty() {
+                out.push(format!(
+                    "These keys in ~/.conductor/config.toml still name {}; rename them yourself:",
+                    self.old_slug
+                ));
+                for k in &self.stale_config_keys {
+                    out.push(format!("  {k}"));
+                }
+            }
+            if !self.changed.iter().any(|c| c == "workspace_dir") {
+                out.push(format!(
+                    "The workspace directory stays at {}; pass --workspace to move it.",
+                    self.repo.workspace_dir
+                ));
+            }
+        }
+        out
+    }
+}
+
+/// `value` when set; an empty or blank value is refused.
+fn non_empty<'v>(field: &str, value: Option<&'v str>) -> Result<Option<&'v str>> {
+    match value.map(str::trim) {
+        Some("") => Err(ConductorError::InvalidInput(format!(
+            "{field} can't be empty"
+        ))),
+        v => Ok(v),
+    }
+}
+
+fn trim_trailing_slash(p: &str) -> String {
+    let t = p.trim_end_matches('/');
+    if t.is_empty() && p.starts_with('/') {
+        "/".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// Expand a leading `~`, make the path absolute against the cwd, and strip a trailing `/`.
+/// Symlinks are kept, so the stored path is what the person typed.
+fn normalize_path(p: &str) -> Result<String> {
+    let expanded = crate::text_util::expand_tilde(p).map_err(ConductorError::InvalidInput)?;
+    let abs = std::path::absolute(&expanded).map_err(|e| {
+        ConductorError::InvalidInput(format!("can't make {p} an absolute path: {e}"))
+    })?;
+    Ok(trim_trailing_slash(&abs.to_string_lossy()))
+}
+
+/// Canonical form for comparing paths (macOS `/var` vs `/private/var`); the path itself
+/// when it can't be canonicalized.
+fn canonical(p: &Path) -> std::path::PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Refuse `path` unless it is the top level of a git checkout whose `origin` is `remote`.
+fn check_same_repo(flag: &str, path: &str, remote: &str) -> Result<()> {
+    let refuse = |why: String| ConductorError::InvalidInput(format!("{flag} {path}: {why}"));
+    if !Path::new(path).is_dir() {
+        return Err(refuse(
+            "not a directory; move the checkout there first".to_string(),
+        ));
+    }
+    let top = git_stdout(path, &["rev-parse", "--show-toplevel"])
+        .map_err(|e| refuse(format!("not a git checkout ({e})")))?;
+    if canonical(Path::new(&top)) != canonical(Path::new(path)) {
+        return Err(refuse(format!(
+            "not the top of a git checkout (its top level is {top})"
+        )));
+    }
+    let origin = git_stdout(path, &["remote", "get-url", "origin"])
+        .map_err(|e| refuse(format!("no `origin` remote ({e})")))?;
+    if !same_remote(&origin, remote) {
+        return Err(refuse(format!(
+            "its origin is {origin}, but the repo's remote is {remote}; not the same repo"
+        )));
+    }
+    Ok(())
+}
+
+/// Two remote URLs name the same repo: the same GitHub `owner/repo` (ignoring case), or,
+/// for other hosts, equal after trimming a trailing `/` and `.git`.
+fn same_remote(a: &str, b: &str) -> bool {
+    use crate::github::parse_github_remote;
+    match (parse_github_remote(a), parse_github_remote(b)) {
+        (Some((ao, ar)), Some((bo, br))) => {
+            ao.eq_ignore_ascii_case(&bo) && ar.eq_ignore_ascii_case(&br)
+        }
+        _ => {
+            let norm = |u: &str| {
+                let u = u.trim().trim_end_matches('/');
+                u.strip_suffix(".git").unwrap_or(u).to_string()
+            };
+            norm(a) == norm(b)
+        }
+    }
+}
+
+/// `path` with its longest matching old prefix (compared on path components) replaced by
+/// the new one; `None` when no prefix matches.
+fn rewrite_path_prefix(path: &str, prefixes: &[(&str, &str)]) -> Option<String> {
+    prefixes
+        .iter()
+        .filter_map(|(old, new)| {
+            Path::new(path)
+                .strip_prefix(old)
+                .ok()
+                .map(|rest| (Path::new(old).components().count(), new, rest))
+        })
+        .max_by_key(|(len, _, _)| *len)
+        .map(|(_, new, rest)| {
+            if rest.as_os_str().is_empty() {
+                new.to_string()
+            } else {
+                Path::new(new).join(rest).to_string_lossy().to_string()
+            }
+        })
+}
+
+/// The workflow runs and queue items of `repo_id` that are in flight, labelled for an error.
+fn active_work_for_repo(conn: &Connection, repo_id: &str) -> Result<Vec<String>> {
+    use crate::queue::QueueState;
+    use crate::workflow::WorkflowRunStatus;
+
+    let numbered = |n: usize| {
+        (0..n)
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let run_statuses = WorkflowRunStatus::active_strings();
+    let mut params: Vec<String> = vec![repo_id.to_string()];
+    params.extend(run_statuses.iter().map(|s| s.to_string()));
+    let sql = format!(
+        "SELECT id, workflow_name, status FROM workflow_runs \
+         WHERE (repo_id = ?1 OR worktree_id IN (SELECT id FROM worktrees WHERE repo_id = ?1)) \
+           AND status IN ({}) ORDER BY started_at",
+        numbered(run_statuses.len())
+    );
+    let mut out = query_collect(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(params.iter()),
+        |row| {
+            Ok(format!(
+                "workflow run {} ({}, {})",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?
+            ))
+        },
+    )?;
+
+    let item_states: Vec<&str> = QueueState::ALL
+        .iter()
+        .filter(|s| s.is_active())
+        .map(|s| s.as_str())
+        .collect();
+    let mut params: Vec<String> = vec![repo_id.to_string()];
+    params.extend(item_states.iter().map(|s| s.to_string()));
+    let sql = format!(
+        "SELECT q.id, q.state, t.source_id, r.slug FROM queue_items q \
+         JOIN repos r ON r.id = q.repo_id \
+         LEFT JOIN tickets t ON t.id = q.ticket_id \
+         WHERE q.repo_id = ?1 AND q.state IN ({}) ORDER BY q.position",
+        numbered(item_states.len())
+    );
+    out.extend(query_collect(
+        conn,
+        &sql,
+        rusqlite::params_from_iter(params.iter()),
+        |row| {
+            let id: String = row.get(0)?;
+            let state: String = row.get(1)?;
+            let source_id: Option<String> = row.get(2)?;
+            let slug: String = row.get(3)?;
+            Ok(match source_id {
+                Some(n) => format!("queue item {slug}#{n} ({state})"),
+                None => format!("queue item {id} ({state})"),
+            })
+        },
+    )?);
+    Ok(out)
+}
+
+/// The `~/.conductor/config.toml` keys that name the repo slug `old`: `[repos.<old>]` and
+/// each `[[notify.hooks]]` filtered on `repo = "<old>"`.
+fn stale_slug_keys(config: &Config, old: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    if config.repos.contains_key(old) {
+        keys.push(format!("[repos.{old}]"));
+    }
+    for hook in &config.notify.hooks {
+        if hook.repo.as_deref() == Some(old) {
+            keys.push(format!(
+                "[[notify.hooks]] on = \"{}\" repo = \"{old}\"",
+                hook.on
+            ));
+        }
+    }
+    keys
 }
 
 /// Derive a default local path for a repo from the config workspace root and slug.
@@ -1071,5 +1582,465 @@ mod tests {
 
         let found = mgr.find_by_path(real.path()).unwrap();
         assert_eq!(found.map(|r| r.slug).as_deref(), Some("linked"));
+    }
+
+    // ── update (#3962) ────────────────────────────────────────────────
+
+    fn upd() -> RepoUpdate {
+        RepoUpdate::default()
+    }
+
+    fn add_github_source(conn: &Connection, id: &str, repo_id: &str, owner: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO repo_issue_sources (id, repo_id, source_type, config_json) \
+             VALUES (?1, ?2, 'github', ?3)",
+            rusqlite::params![
+                id,
+                repo_id,
+                serde_json::json!({ "owner": owner, "repo": name }).to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    fn source_config(conn: &Connection, id: &str) -> serde_json::Value {
+        let json: String = conn
+            .query_row(
+                "SELECT config_json FROM repo_issue_sources WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    fn count_for_repo(conn: &Connection, table: &str, repo_id: &str) -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE repo_id = ?1"),
+            [repo_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn update_remote_url_keeps_id_and_retargets_matching_github_source() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        conn.execute(
+            "UPDATE repos SET remote_url = 'https://github.com/acme/other.git' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+        add_github_source(&conn, "s1", "r1", "Test", "Repo");
+        add_github_source(&conn, "s2", "r2", "test", "repo");
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+
+        let report = mgr
+            .update(
+                "test-repo",
+                &RepoUpdate {
+                    remote_url: Some("https://github.com/test/renamed.git".into()),
+                    ..upd()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(report.repo.id, "r1");
+        assert_eq!(report.repo.remote_url, "https://github.com/test/renamed.git");
+        assert_eq!(report.changed, vec!["remote_url"]);
+        assert_eq!(report.sources_updated, 1);
+        assert_eq!(source_config(&conn, "s1")["repo"], "renamed");
+        assert_eq!(source_config(&conn, "s1")["owner"], "test");
+        assert_eq!(source_config(&conn, "s2")["repo"], "repo", "other repo's source");
+        assert!(report.stale_config_keys.is_empty());
+    }
+
+    #[test]
+    fn update_remote_url_refused_when_another_repo_has_it() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        conn.execute(
+            "UPDATE repos SET remote_url = 'https://github.com/acme/other.git' WHERE id = 'r2'",
+            [],
+        )
+        .unwrap();
+        let config = Config::default();
+        let e = RepoManager::new(&conn, &config)
+            .update(
+                "test-repo",
+                &RepoUpdate {
+                    remote_url: Some("git@github.com:Acme/Other.git".into()),
+                    ..upd()
+                },
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("other already has"), "{e}");
+        assert_eq!(slug_by_id(&conn, "r1").unwrap(), "test-repo");
+    }
+
+    #[test]
+    fn update_slug_keeps_children_attached() {
+        let conn = crate::test_helpers::setup_db();
+        let syncer = crate::tickets::TicketSyncer::new(&conn);
+        syncer
+            .upsert_tickets("r1", &[crate::test_helpers::make_ticket("7", "t")])
+            .unwrap();
+        crate::test_helpers::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "completed", None);
+        conn.execute(
+            "UPDATE workflow_runs SET repo_id = 'r1', worktree_id = 'w1' WHERE id = 'run1'",
+            [],
+        )
+        .unwrap();
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+        let repo = mgr.get_by_id("r1").unwrap();
+        let ticket = syncer.get_by_source_id("r1", "7").unwrap();
+        crate::queue::add_items(&conn, &repo, &[ticket], "main", "ticket-to-pr").unwrap();
+
+        let report = mgr
+            .update(
+                "test-repo",
+                &RepoUpdate {
+                    slug: Some("renamed".into()),
+                    ..upd()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(report.old_slug, "test-repo");
+        assert_eq!(mgr.get_by_slug("renamed").unwrap().id, "r1");
+        assert!(mgr.get_by_slug("test-repo").is_err());
+        for table in ["tickets", "worktrees", "workflow_runs", "queue_items"] {
+            assert_eq!(count_for_repo(&conn, table, "r1"), 1, "{table}");
+        }
+        let lines = report.lines().join("\n");
+        assert!(lines.contains("test-repo → renamed"), "{lines}");
+        assert!(lines.contains("workspace directory stays"), "{lines}");
+    }
+
+    #[test]
+    fn update_slug_refused_when_taken_or_invalid() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::insert_test_repo(&conn, "r2", "other", "/tmp/other");
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+        let slug = |s: &str| RepoUpdate {
+            slug: Some(s.into()),
+            ..upd()
+        };
+
+        let e = mgr.update("test-repo", &slug("other")).unwrap_err();
+        assert!(matches!(e, ConductorError::RepoAlreadyExists { .. }), "{e}");
+        let e = mgr.update("test-repo", &slug("a/b")).unwrap_err();
+        assert!(e.to_string().contains("invalid repo slug"), "{e}");
+        assert_eq!(slug_by_id(&conn, "r1").unwrap(), "test-repo");
+    }
+
+    #[test]
+    fn update_slug_lists_stale_config_keys() {
+        let conn = crate::test_helpers::setup_db();
+        let mut config = Config::default();
+        config
+            .repos
+            .insert("test-repo".into(), crate::config::RepoUserSettings::default());
+        config.repos.insert(
+            "unrelated".into(),
+            crate::config::RepoUserSettings::default(),
+        );
+        config.notify.hooks.push(crate::config::HookConfig {
+            on: "*".into(),
+            repo: Some("test-repo".into()),
+            ..Default::default()
+        });
+        config.notify.hooks.push(crate::config::HookConfig {
+            on: "gate.waiting".into(),
+            repo: Some("unrelated".into()),
+            ..Default::default()
+        });
+
+        let report = RepoManager::new(&conn, &config)
+            .update(
+                "test-repo",
+                &RepoUpdate {
+                    slug: Some("renamed".into()),
+                    ..upd()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            report.stale_config_keys,
+            vec![
+                "[repos.test-repo]".to_string(),
+                "[[notify.hooks]] on = \"*\" repo = \"test-repo\"".to_string(),
+            ]
+        );
+        let lines = report.lines().join("\n");
+        assert!(lines.contains("still name test-repo"), "{lines}");
+    }
+
+    #[test]
+    fn update_refused_while_workflow_run_active() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::insert_test_wf_run(&conn, "run1", "ticket-to-pr", "running", None);
+        // Linked only through the repo's worktree.
+        conn.execute(
+            "UPDATE workflow_runs SET worktree_id = 'w1' WHERE id = 'run1'",
+            [],
+        )
+        .unwrap();
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+
+        for u in [
+            RepoUpdate {
+                slug: Some("renamed".into()),
+                ..upd()
+            },
+            RepoUpdate {
+                workspace_dir: Some("/tmp/nonexistent-3962-ws".into()),
+                ..upd()
+            },
+        ] {
+            let e = mgr.update("test-repo", &u).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains("workflow run run1 (ticket-to-pr, running)"),
+                "{e}"
+            );
+        }
+        assert_eq!(slug_by_id(&conn, "r1").unwrap(), "test-repo");
+
+        // --remote-url alone is allowed while busy.
+        mgr.update(
+            "test-repo",
+            &RepoUpdate {
+                remote_url: Some("https://github.com/test/renamed.git".into()),
+                ..upd()
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn update_refused_while_queue_item_active() {
+        let conn = crate::test_helpers::setup_db();
+        crate::test_helpers::insert_test_wf_run(&conn, "done", "ticket-to-pr", "completed", None);
+        crate::test_helpers::seed_full_queue(&conn, "r1", "done");
+        let config = Config::default();
+        let e = RepoManager::new(&conn, &config)
+            .update(
+                "test-repo",
+                &RepoUpdate {
+                    slug: Some("renamed".into()),
+                    ..upd()
+                },
+            )
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("queue item test-repo#901 (gated)"), "{msg}");
+        assert!(msg.contains("queue item test-repo#902 (running)"), "{msg}");
+        assert!(!msg.contains("workflow run done"), "{msg}");
+    }
+
+    #[test]
+    fn update_nothing_to_change_errors() {
+        let conn = crate::test_helpers::setup_db();
+        let config = Config::default();
+        let mgr = RepoManager::new(&conn, &config);
+        for u in [
+            upd(),
+            RepoUpdate {
+                slug: Some("test-repo".into()),
+                local_path: Some("/tmp/repo/".into()),
+                ..upd()
+            },
+        ] {
+            let e = mgr.update("test-repo", &u).unwrap_err();
+            assert!(e.to_string().contains("nothing to change"), "{e}");
+        }
+        let e = mgr
+            .update(
+                "test-repo",
+                &RepoUpdate {
+                    slug: Some("  ".into()),
+                    ..upd()
+                },
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("can't be empty"), "{e}");
+    }
+
+    #[test]
+    fn rewrite_path_prefix_longest_component_match_wins() {
+        let prefixes = [("/ws/proj", "/new/proj"), ("/ws/proj/main", "/elsewhere/main")];
+        assert_eq!(
+            rewrite_path_prefix("/ws/proj/feat-a", &prefixes).as_deref(),
+            Some("/new/proj/feat-a")
+        );
+        assert_eq!(
+            rewrite_path_prefix("/ws/proj/main/sub", &prefixes).as_deref(),
+            Some("/elsewhere/main/sub")
+        );
+        assert_eq!(
+            rewrite_path_prefix("/ws/proj", &prefixes).as_deref(),
+            Some("/new/proj")
+        );
+        // A string prefix that isn't a path-component prefix doesn't match.
+        assert_eq!(rewrite_path_prefix("/ws/project-b/x", &prefixes), None);
+    }
+
+    const MOVE_URL: &str = "https://github.com/acme/proj.git";
+
+    /// `<tmp>/old/main` (a checkout of MOVE_URL with one commit) with linked worktrees
+    /// `<tmp>/old/<name>`, registered as `proj` (workspace `<tmp>/old`) with a worktree row
+    /// per name. Returns the canonical temp root.
+    fn moved_repo_fixture(
+        dir: &tempfile::TempDir,
+        conn: &Connection,
+        config: &Config,
+        worktrees: &[&str],
+    ) -> std::path::PathBuf {
+        let tmp = dir.path().canonicalize().unwrap();
+        let old = tmp.join("old");
+        let main = old.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        checkout_with_origin(&main, MOVE_URL);
+        git_fixture(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        let repo = RepoManager::new(conn, config)
+            .register(
+                "proj",
+                main.to_str().unwrap(),
+                MOVE_URL,
+                Some(old.to_str().unwrap()),
+            )
+            .unwrap();
+        for name in worktrees {
+            let wt = old.join(name);
+            git_fixture(
+                &main,
+                &["worktree", "add", "-q", "-b", name, wt.to_str().unwrap()],
+            );
+            crate::test_helpers::insert_test_worktree(
+                conn,
+                &format!("wt-{name}"),
+                &repo.id,
+                name,
+                wt.to_str().unwrap(),
+            );
+        }
+        tmp
+    }
+
+    fn worktree_path(conn: &Connection, id: &str) -> String {
+        conn.query_row("SELECT path FROM worktrees WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn update_moves_checkout_and_workspace_with_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let tmp = moved_repo_fixture(&dir, &conn, &config, &["a"]);
+        let new = tmp.join("new");
+        std::fs::rename(tmp.join("old"), &new).unwrap();
+
+        let report = RepoManager::new(&conn, &config)
+            .update(
+                "proj",
+                &RepoUpdate {
+                    local_path: Some(new.join("main").to_string_lossy().to_string()),
+                    workspace_dir: Some(format!("{}/", new.display())),
+                    ..upd()
+                },
+            )
+            .unwrap();
+
+        let new_a = new.join("a");
+        assert_eq!(report.repo.local_path, new.join("main").to_str().unwrap());
+        assert_eq!(report.repo.workspace_dir, new.to_str().unwrap());
+        assert_eq!(report.worktrees_rewritten, 1);
+        assert_eq!(worktree_path(&conn, "wt-a"), new_a.to_str().unwrap());
+        assert!(report.missing_worktrees.is_empty());
+        assert_eq!(report.repair_warning, None);
+
+        // The links are repaired in both directions.
+        git_fixture(&new_a, &["status", "-s"]);
+        let list = git_stdout(
+            new.join("main").to_str().unwrap(),
+            &["worktree", "list", "--porcelain"],
+        )
+        .unwrap();
+        assert!(
+            list.contains(&format!("worktree {}", new_a.display())),
+            "{list}"
+        );
+        assert!(!list.contains("prunable"), "{list}");
+    }
+
+    #[test]
+    fn update_workspace_only_moves_main_and_reports_missing_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let tmp = moved_repo_fixture(&dir, &conn, &config, &["a", "b"]);
+        let new = tmp.join("new");
+        std::fs::rename(tmp.join("old"), &new).unwrap();
+        std::fs::rename(new.join("b"), tmp.join("b-elsewhere")).unwrap();
+
+        let report = RepoManager::new(&conn, &config)
+            .update(
+                "proj",
+                &RepoUpdate {
+                    workspace_dir: Some(new.to_string_lossy().to_string()),
+                    ..upd()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(report.changed, vec!["local_path", "workspace_dir"]);
+        assert_eq!(report.repo.local_path, new.join("main").to_str().unwrap());
+        assert_eq!(report.worktrees_rewritten, 2);
+        assert_eq!(
+            report.missing_worktrees,
+            vec![new.join("b").to_string_lossy().to_string()]
+        );
+        let lines = report.lines().join("\n");
+        assert!(lines.contains("Worktree folder not found at"), "{lines}");
+        git_fixture(&new.join("a"), &["status", "-s"]);
+    }
+
+    #[test]
+    fn update_local_path_refuses_other_repo_or_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = setup_db();
+        let config = config_in(dir.path());
+        let tmp = moved_repo_fixture(&dir, &conn, &config, &[]);
+        let mgr = RepoManager::new(&conn, &config);
+        let local = |p: &Path| RepoUpdate {
+            local_path: Some(p.to_string_lossy().to_string()),
+            ..upd()
+        };
+
+        let other = tmp.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        checkout_with_origin(&other, "https://github.com/acme/different.git");
+        let e = mgr.update("proj", &local(&other)).unwrap_err();
+        assert!(e.to_string().contains("not the same repo"), "{e}");
+
+        let sub = tmp.join("old/main/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let e = mgr.update("proj", &local(&sub)).unwrap_err();
+        assert!(e.to_string().contains("not the top"), "{e}");
+
+        let e = mgr.update("proj", &local(&tmp.join("absent"))).unwrap_err();
+        assert!(e.to_string().contains("not a directory"), "{e}");
+
+        let repo = mgr.get_by_slug("proj").unwrap();
+        assert_eq!(repo.local_path, tmp.join("old/main").to_str().unwrap());
     }
 }

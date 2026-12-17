@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::Result;
 use crate::github::{parse_github_remote, rewrite_github_remote};
-use crate::issue_source::IssueSourceManager;
+use crate::issue_source::{retarget_github_sources, IssueSourceManager};
 use crate::repo;
 
 use super::syncer::find_repo_by_remote;
@@ -122,30 +122,12 @@ pub fn heal_github_rename_with(
 
     let tx = conn.unchecked_transaction()?;
     repo::set_remote_url(&tx, repo_id, &new_url)?;
-    let source_mgr = IssueSourceManager::new(&tx);
-    let mut sources_updated = 0usize;
-    for source in sources.iter().filter(|s| s.source_type == "github") {
-        let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&source.config_json) else {
-            continue;
-        };
-        let field = |cfg: &serde_json::Value, k: &str| {
-            cfg.get(k)
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .unwrap_or_default()
-        };
-        if !(field(&cfg, "owner").eq_ignore_ascii_case(&old_owner)
-            && field(&cfg, "repo").eq_ignore_ascii_case(&old_repo))
-        {
-            continue;
-        }
-        if let Some(obj) = cfg.as_object_mut() {
-            obj.insert("owner".into(), serde_json::Value::String(new_owner.clone()));
-            obj.insert("repo".into(), serde_json::Value::String(new_repo.clone()));
-        }
-        source_mgr.update_config(&source.id, &cfg.to_string())?;
-        sources_updated += 1;
-    }
+    let sources_updated = retarget_github_sources(
+        &tx,
+        repo_id,
+        (&old_owner, &old_repo),
+        (&new_owner, &new_repo),
+    )?;
     tx.commit()?;
 
     let what = if sources_updated > 0 {

@@ -72,6 +72,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_validate_workflow",
     "conductor_register_repo",
     "conductor_unregister_repo",
+    // Shells out to git (`rev-parse`, `worktree repair`) when paths change.
+    "conductor_update_repo",
     "conductor_delete_ticket",
     "conductor_upsert_ticket",
     "conductor_instantiate_template",
@@ -1252,6 +1254,33 @@ fn all_tools() -> Vec<Tool> {
         )
         .with_annotations(ToolAnnotations::new().destructive(false).read_only(false)),
         Tool::new(
+            "conductor_update_repo",
+            "Change a registered repo's slug, paths or remote URL in place, keeping its id so \
+             its tickets, worktrees, runs and queue items stay attached. Pass at least one of \
+             remote_url, slug, local_path or workspace_dir. Conductor moves no folders: move \
+             the checkout and workspace first. remote_url also repoints a GitHub issue source \
+             that named the old remote and is allowed at any time; slug, local_path and \
+             workspace_dir are refused while a workflow run or queue item of the repo is \
+             active. Path changes rewrite the worktree paths and run `git worktree repair`. \
+             After a slug change, the config.toml keys that still name the old slug are listed.",
+            schema(&[
+                ("repo", "Slug of the repo to change (e.g. my-repo)", true),
+                ("remote_url", "New remote URL", false),
+                ("slug", "New slug; refused when another repo has it", false),
+                (
+                    "local_path",
+                    "New path of the main checkout, already moved there; must be the same repo",
+                    false,
+                ),
+                (
+                    "workspace_dir",
+                    "New workspace directory for worktrees, already moved there",
+                    false,
+                ),
+            ]),
+        )
+        .with_annotations(ToolAnnotations::new().destructive(false).read_only(false)),
+        Tool::new(
             "conductor_delete_ticket",
             "Delete a ticket from conductor by its source key (repo, source_type, source_id). \
              Cleans up associated workflow run links before deleting.",
@@ -1411,6 +1440,7 @@ pub(super) fn dispatch_tool(
         "conductor_pipeline_bump" => pipeline::tool_pipeline_bump(conductor, args),
         "conductor_register_repo" => repos::tool_register_repo(conductor, args),
         "conductor_unregister_repo" => repos::tool_unregister_repo(conductor, args),
+        "conductor_update_repo" => repos::tool_update_repo(conductor, args),
         "conductor_delete_ticket" => tickets::tool_delete_ticket(conductor, args),
         "conductor_upsert_ticket" => tickets::tool_upsert_ticket(conductor, args),
         "conductor_get_ready_tickets" => tickets::tool_get_ready_tickets(conductor, args),

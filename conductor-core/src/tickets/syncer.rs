@@ -65,10 +65,21 @@ fn resolve_dep_ticket_id(
 }
 
 /// Find the registered repo whose remote is `owner/name` (case-insensitive).
-pub(super) fn find_repo_by_remote(
+pub(crate) fn find_repo_by_remote(
     tx: &rusqlite::Connection,
     owner: &str,
     name: &str,
+) -> Result<Option<String>> {
+    find_other_repo_by_remote(tx, owner, name, None)
+}
+
+/// [`find_repo_by_remote`], skipping the repo with id `exclude` (`repo update` checks
+/// whether another repo already has the new remote).
+pub(crate) fn find_other_repo_by_remote(
+    tx: &rusqlite::Connection,
+    owner: &str,
+    name: &str,
+    exclude: Option<&str>,
 ) -> Result<Option<String>> {
     let mut stmt = tx.prepare("SELECT id, remote_url FROM repos")?;
     let rows = stmt.query_map([], |row| {
@@ -79,6 +90,9 @@ pub(super) fn find_repo_by_remote(
     })?;
     for row in rows {
         let (id, remote) = row?;
+        if exclude == Some(id.as_str()) {
+            continue;
+        }
         if let Some((o, n)) = crate::github::parse_github_remote(&remote) {
             if o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name) {
                 return Ok(Some(id));

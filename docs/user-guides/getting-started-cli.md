@@ -61,7 +61,27 @@ This pulls the repo's issues (and their dependency links) into conductor. The MC
 - updates the repo's GitHub issue source, but only when it pointed at the old name (a source that points at another repo is left alone);
 - logs one info line, for example `repo your-repo was renamed on GitHub: your-org/old-name → your-org/new-name; updated its remote URL and issue source`.
 
-The sync then runs as usual, so dependency links GitHub reports under the new name resolve on that same sync. If the lookup fails (offline, a `gh` error, a deleted repo), or another registered repo already has the new name, nothing changes and the sync goes on; in the second case conductor warns that both repos claim the name. The repo's slug, local path and workspace directory stay as they were (see #3962). A Jira-only repo skips the lookup, and a single-ticket refresh doesn't check for a rename.
+The sync then runs as usual, so dependency links GitHub reports under the new name resolve on that same sync. If the lookup fails (offline, a `gh` error, a deleted repo), or another registered repo already has the new name, nothing changes and the sync goes on; in the second case conductor warns that both repos claim the name. The repo's slug, local path and workspace directory stay as they were; change them with [`conductor repo update`](#renaming-or-moving-a-registered-repo). A Jira-only repo skips the lookup, and a single-ticket refresh doesn't check for a rename.
+
+### Renaming or moving a registered repo
+
+`conductor repo update <slug>` changes a registered repo in place (MCP: `conductor_update_repo`). The repo keeps its id, so its tickets, worktrees, workflow and agent runs, and queue items stay attached. Unregistering and registering again would cut them off.
+
+```bash
+conductor repo update old-name \
+  --remote-url https://github.com/your-org/new-name \
+  --slug new-name \
+  --local-path ~/src/new-name \
+  --workspace ~/.conductor/workspaces/new-name
+```
+
+Each flag works on its own:
+
+- **`--remote-url`** saves the new URL and repoints the repo's GitHub issue source when it named the old `owner/repo`. This is the manual form of the rename fix that ticket sync applies. It is allowed at any time, and refused when another registered repo already has that `owner/repo`.
+- **`--slug`** is refused when another repo has the new slug. Conductor doesn't edit `~/.conductor/config.toml`: afterwards it lists the keys that still name the old slug, the `[repos.<old>]` tables and the `[[notify.hooks]]` with `repo = "<old>"`, for you to rename. The workspace directory keeps its path unless you also pass `--workspace`. Old runs keep the label they were started with.
+- **`--local-path`** and **`--workspace`**: conductor moves no folders. Move the main checkout and the workspace yourself first, then pass the new paths. The new `--local-path` must be the top level of a checkout whose `origin` names the same `owner/repo`. Conductor rewrites the saved worktree paths and runs `git worktree repair` from the main checkout, so the main checkout and each worktree find each other again. A worktree whose folder isn't at its new location is reported. When you pass only `--workspace` and the main checkout sits inside the old workspace (the default `<workspace>/main`), its path moves with it.
+
+`--slug`, `--local-path` and `--workspace` are refused while any of the repo's workflow runs is pending, running or waiting at a gate, or any of its queue items is running, gated, approved or merging; the refusal names each one. Every check runs before anything is written, so a refused update changes nothing.
 
 ## Running workflows
 

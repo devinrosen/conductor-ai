@@ -138,6 +138,42 @@ impl<'a> IssueSourceManager<'a> {
     }
 }
 
+/// Point each GitHub issue source of `repo_id` whose `owner`/`repo` is `old` (ignoring case)
+/// at `new`. Returns how many sources changed. Used when a repo's GitHub name changes: by
+/// the rename check during ticket sync (#3959) and by `repo update --remote-url` (#3962).
+pub(crate) fn retarget_github_sources(
+    conn: &Connection,
+    repo_id: &str,
+    old: (&str, &str),
+    new: (&str, &str),
+) -> Result<usize> {
+    let mgr = IssueSourceManager::new(conn);
+    let mut updated = 0usize;
+    for source in mgr.list(repo_id)?.iter().filter(|s| s.source_type == "github") {
+        let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&source.config_json) else {
+            continue;
+        };
+        let field = |cfg: &serde_json::Value, k: &str| {
+            cfg.get(k)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_default()
+        };
+        if !(field(&cfg, "owner").eq_ignore_ascii_case(old.0)
+            && field(&cfg, "repo").eq_ignore_ascii_case(old.1))
+        {
+            continue;
+        }
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("owner".into(), serde_json::Value::String(new.0.to_string()));
+            obj.insert("repo".into(), serde_json::Value::String(new.1.to_string()));
+        }
+        mgr.update_config(&source.id, &cfg.to_string())?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
