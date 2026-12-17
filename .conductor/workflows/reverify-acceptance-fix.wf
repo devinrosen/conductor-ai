@@ -14,7 +14,7 @@ workflow reverify-acceptance-fix {
     head_sha           required
     base_branch        required
     linked_issues      default = ""
-    // verify-and-merge's merged_from: the head before this run's base merge (#3980). Empty, or
+    // verify-and-merge's merged_from: the head before the branch's first base merge (#3980). Empty, or
     // an unfilled placeholder, when the run made none: then no suite runs here.
     suites_from        default = ""
   }

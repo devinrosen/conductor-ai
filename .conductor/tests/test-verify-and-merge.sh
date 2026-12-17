@@ -764,6 +764,25 @@ run_ready AUTO_REREVIEW=false
 assert_exit 1
 assert_stderr_contains "merged release/0.22.2 into the branch"
 
+case_begin "a later run on a reviewed head that holds a base merge still emits merged_from (#3980)"
+new_case
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+run_ready AUTO_REREVIEW=true
+assert_marker base_merged
+merged=$(git rev-parse HEAD)
+# The merged head is reviewed, then a suite fails and stops the run; this is the next run.
+jq -c --arg h "$merged" '.headRefOid = $h' "$stub/pr.json" > "$stub/pr.tmp" && mv "$stub/pr.tmp" "$stub/pr.json"
+jq -c --arg h "$merged" '.[].commit_id = $h' "$stub/reviews.json" > "$stub/reviews.tmp" && mv "$stub/reviews.tmp" "$stub/reviews.json"
+run_ready
+assert_exit 0
+assert_marker pr_ready
+assert_jq ".merged_from == \"$head\""
+# A second base merge keeps the head before the first one.
+git checkout -q main && commit_file "$repo" base2.txt newest "newest base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+run_ready AUTO_REREVIEW=true
+assert_marker base_merged
+assert_jq ".merged_from == \"$head\""
+
 case_begin "AUTO_REREVIEW or CONFIRM empty or an unresolved placeholder: refused up front (#3454)"
 new_case
 run_ready AUTO_REREVIEW=
@@ -2832,6 +2851,16 @@ for v in "" '{{suite_report}}'; do
   assert_marker verified
   assert_comment_lacks "$SUITE_LINE"
 done
+
+case_begin "post-verification: a suite report whose test output holds {{ is still the report (#3980)"
+new_case
+braces='expected {{x}}'
+run_post "$OK_REPORT" SUITE_REPORT="${SUITE_REPORT_JSON/exited 65/$braces}" AUTO_FIX=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a path-triggered suite failed on ${head:0:7}"
+assert_comment_has "$SUITE_LINE"
+assert_comment_has "expected {{x}}"
 
 case_begin "post-verification: an unreadable SUITE_REPORT fails with no stop marker (#3980)"
 new_case

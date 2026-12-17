@@ -7,7 +7,7 @@
 # verify never runs, and the failure used to surface deep inside verify-acceptance.
 #
 # Does nothing (empty outputs, no marker) when MERGED_FROM is empty or an unfilled `{{...}}`
-# placeholder (no base merge this run), in a dry run, or when the repo has no verify.toml.
+# placeholder (no base merge on the branch), in a dry run, or when the repo has no verify.toml.
 # Otherwise:
 #   - refuses a working tree with changes, and fails when HEAD is not HEAD_SHA;
 #   - lists the changed paths: the PR's own diff (from its merge base with origin/BASE_BRANCH
@@ -66,13 +66,15 @@ BASE="${BASE_BRANCH:-}"
 
 # emit MARKERS(JSON) CONTEXT REPORT PASSED SUITES_HEAD
 emit() {
-  jq -n --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
-    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head}' \
-    | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
+  local out
+  out=$(jq -n --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
+    '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head}') \
+    || fail "could not write the suites result"
+  printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"
   exit 0
 }
 
-[ -n "${FROM}" ] || emit '[]' "No base merge this run, so no path-triggered suite runs here." "" "" ""
+[ -n "${FROM}" ] || emit '[]' "No base merge to check, so no path-triggered suite runs here." "" "" ""
 [ "${DRY_RUN:-}" != "true" ] || emit '[]' "dry run: would run the [[test_when]] suites that match the PR or the base merge since ${FROM:0:7}" "" "" ""
 [ -f "${VERIFY_CONFIG:-.conductor/verify.toml}" ] \
   || emit '[]' "No .conductor/verify.toml, so there are no [[test_when]] suites to run." "" "" ""
@@ -98,22 +100,26 @@ trap 'rm -rf "${logs}"' EXIT
 listed=1
 list_err=""
 : > "${logs}/paths"
-if mb=$(git merge-base HEAD "origin/${BASE}" 2>&1) \
-  && git diff --name-only --no-renames "${mb}" HEAD >> "${logs}/paths" 2> "${logs}/diff.err"; then
+: > "${logs}/diff.err" # git's own errors, printed with the warning
+if mb=$(git merge-base HEAD "origin/${BASE}" 2>> "${logs}/diff.err") \
+  && git diff --name-only --no-renames "${mb}" HEAD >> "${logs}/paths" 2>> "${logs}/diff.err"; then
   :
 else
   listed=0
   list_err="the PR's diff against origin/${BASE}"
 fi
-if git cat-file -e "${FROM}^{commit}" 2>/dev/null \
-  && git diff --name-only --no-renames "${FROM}" HEAD >> "${logs}/paths" 2> "${logs}/diff.err"; then
+if git cat-file -e "${FROM}^{commit}" 2>> "${logs}/diff.err" \
+  && git diff --name-only --no-renames "${FROM}" HEAD >> "${logs}/paths" 2>> "${logs}/diff.err"; then
   :
 else
   listed=0
   list_err="${list_err:+${list_err} and }the changes since ${FROM:0:7}"
 fi
 sort -u -o "${logs}/paths" "${logs}/paths"
-[ "${listed}" -eq 1 ] || echo "WARNING: could not list ${list_err}; running every [[test_when]] suite" >&2
+if [ "${listed}" -ne 1 ]; then
+  echo "WARNING: could not list ${list_err}; running every [[test_when]] suite" >&2
+  cat "${logs}/diff.err" >&2
+fi
 
 if ! vc_plan --paths "${logs}/paths"; then
   fail "could not decide which suites to run: ${VC_ERROR}"
@@ -158,13 +164,15 @@ while [ "${i}" -lt "${tw_count}" ]; do
     passed_md="${passed_md:+${passed_md}
 }- \`${name}\`: \`${cmd}\` (${TW_SUMMARY})"
     checks=$(jq -c --arg c "${name}" --arg e "${TW_SUMMARY} on ${HEAD:0:7} after the base merge" \
-      '. + [{command: $c, result: "pass", excerpt: $e}]' <<< "${checks}")
+      '. + [{command: $c, result: "pass", excerpt: $e}]' <<< "${checks}") \
+      || fail "could not build the suite report for ${name}"
   else
     failed_n=$((failed_n + 1))
     ran="${ran:+${ran}; }${name}: ${TW_SUMMARY}"
     fail_lines="${fail_lines:+${fail_lines}; }${name} ${TW_SUMMARY}, failing tests: ${TW_TESTS:-not recognised in the output}"
     checks=$(jq -c --arg c "${name}" --arg t "${TW_TESTS}" --arg e "${TW_SUMMARY}
-${TW_DETAIL}" '. + [{command: $c, result: "fail", tests: $t, excerpt: ($e | if length > 4000 then .[0:4000] + " [...]" else . end)}]' <<< "${checks}")
+${TW_DETAIL}" '. + [{command: $c, result: "fail", tests: $t, excerpt: ($e | if length > 4000 then .[0:4000] + " [...]" else . end)}]' <<< "${checks}") \
+      || fail "could not build the suite report for ${name}"
     # The step log keeps the whole detail; the stop reason or the report has the short form.
     printf '%s failed on %s:\n%s\n' "${name}" "${HEAD:0:7}" "${TW_DETAIL}" >&2
   fi
@@ -188,5 +196,6 @@ fi
 
 summary="A path-triggered test suite failed on ${HEAD:0:7} after the merge of ${BASE}, so the acceptance criteria weren't checked: ${fail_lines}."
 report=$(jq -c -n --arg s "${summary}" --argjson checks "${checks}" \
-  '{verified: false, suite_failure: true, issues: [], criteria: [], checks: $checks, summary: $s, defects: []}')
+  '{verified: false, suite_failure: true, issues: [], criteria: [], checks: $checks, summary: $s, defects: []}') \
+  || fail "could not build the suite report"
 emit '["suites_failed"]' "${context} FAILED: ${fail_lines}." "${report}" "${passed_md}" "${suites_head}"

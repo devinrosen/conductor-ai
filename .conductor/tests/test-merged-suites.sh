@@ -85,7 +85,7 @@ new_repo
 base_moves ui/NewTests.swift
 run_suites report MERGED_FROM=
 assert_noop
-assert_context_contains "No base merge this run"
+assert_context_contains "No base merge to check"
 
 case_begin "an unfilled {{merged_from}} counts as no base merge"
 new_repo
@@ -183,6 +183,17 @@ assert_exit 0
 assert_eq "main" "$(calls)" "suite runs"
 assert_context_contains "Every suite ran: could not list the changes since 0123456"
 assert_stderr_contains "running every [[test_when]] suite"
+assert_stderr_contains "Not a valid object name"
+
+case_begin "a base that git doesn't know: every suite runs and git's error is printed"
+new_repo
+base_moves docs/notes.md
+run_suites report BASE_BRANCH=nope
+assert_exit 0
+assert_eq "nope" "$(calls)" "suite runs"
+assert_stderr_contains "could not list the PR's diff against origin/nope"
+assert_stderr_contains "origin/nope"
+assert_stderr_contains "fatal:"
 
 case_begin "a verify.toml error fails the step with no stop marker"
 new_repo '[commands]
@@ -218,5 +229,62 @@ base_moves ui/NewTests.swift
 run_suites maybe
 assert_exit 1
 assert_stderr_contains "ON_FAIL must be report or stop"
+
+# A jq that fails when an argument contains $JQ_FAIL_ON, and is the real one otherwise.
+REAL_JQ=$(command -v jq) || die "no jq"
+export REAL_JQ
+cat > "$STUB_DIR/bin/jq" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in *"${JQ_FAIL_ON:-no-such-text}"*) echo "jq stub: failed" >&2; exit 5 ;; esac
+done
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$STUB_DIR/bin/jq"
+
+# jq_fails TEXT SUITE_FAILS(run number or "") MESSAGE
+jq_fails() {
+  new_repo
+  base_moves ui/NewTests.swift
+  [ -z "$2" ] || echo "$2" > "$STUB_DIR/fail_on"
+  run_suites report "JQ_FAIL_ON=$1"
+  assert_exit 1
+  assert_stderr_contains "verify-and-merge: $3"
+  case "$STDOUT" in *FLOW_OUTPUT*) fail "a result was emitted: $STDOUT" ;; esac
+}
+
+case_begin "a jq failure on the result fails the step"
+jq_fails 'suites_head: $head' 1 "could not write the suites result"
+
+case_begin "a jq failure on a passing suite's check fails the step"
+jq_fails 'result: "pass"' "" "could not build the suite report for test_when: tw-suite"
+
+case_begin "a jq failure on a failing suite's check fails the step"
+jq_fails 'result: "fail"' 1 "could not build the suite report for test_when: tw-suite"
+
+case_begin "a jq failure on the report fails the step"
+jq_fails 'suite_failure: true' 1 "could not build the suite report"
+rm "$STUB_DIR/bin/jq"
+
+case_begin "failing test names are read from every runner format, sorted and unique"
+log="$STUB_DIR/runners.log"
+cat > "$log" <<'LOG'
+Test Case '-[App.LoginTests testSignIn]' failed (1.2 seconds).
+✘ Test signIn() failed after 0.1 seconds with 1 issue.
+test tests::cargo_case ... FAILED
+test tests::cargo_ok ... ok
+        FAIL [   0.1s] (1/3) crate tests::nextest_case
+FAILED tests/t.py::test_y - AssertionError: msg
+  ✕ renders the card (12 ms)
+  × renders the list
+  ● Suite › renders the title
+FAILED tests/t.py::test_y - AssertionError: msg
+LOG
+expected=$(printf '%s\n' 'App.LoginTests testSignIn' 'signIn()' 'tests::cargo_case' 'crate tests::nextest_case' \
+  'tests/t.py::test_y' 'renders the card' 'renders the list' 'Suite › renders the title' | LC_ALL=C sort)
+for locale in C en_US.UTF-8; do
+  names=$(LC_ALL=$locale bash -c 'source "$1"; tw_failing_tests "$2"' _ "$SCRIPTS/lib-test-when.sh" "$log" | LC_ALL=C sort)
+  assert_eq "$expected" "$names" "failing tests ($locale)"
+done
 
 finish

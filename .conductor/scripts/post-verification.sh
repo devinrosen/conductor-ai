@@ -30,7 +30,8 @@
 #
 # A path-triggered suite that failed after a base merge (#3980):
 # SUITE_REPORT: merged-suites.sh's suite_report. When it is non-empty and not an unfilled
-# `{{...}}` placeholder (a workflow copy without the step), it is the report, used instead of
+# `{{...}}` placeholder (a workflow copy without the step; only a value that starts with `{{`,
+# since a real report holds raw test output that may contain it), it is the report, used instead of
 # PRIOR_OUTPUT: verified false, no criteria, a failed check per failing suite and
 # suite_failure true (verify-acceptance was skipped). The comment says the criteria weren't
 # checked because the suite failed first, and the stop reason and the try_fix context name the
@@ -81,7 +82,7 @@ if [ -n "${SHOWN_CRITERIA+set}" ]; then
 fi
 
 SUITE_FAILED=""
-if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != *"{{"* ]]; then
+if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != "{{"* ]]; then
   echo "${SUITE_REPORT}" | jq -e '.suite_failure == true and .verified == false' >/dev/null 2>&1 \
     || fail "the path-triggered suite report is unreadable; nothing was merged"
   PRIOR_OUTPUT="${SUITE_REPORT}"

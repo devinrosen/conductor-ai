@@ -1256,8 +1256,8 @@ repeat = 3                      # default 1
 
 `[[test_when]]` is a top-level table, not part of `[commands]`, because any `[commands]` table
 turns on command mode. It needs conductor 0.33.3 or later, whose `pipeline verify-config` and
-`verify-plan` know it. With an older conductor the plan has no `test_when`, so no suite runs,
-here or after a base merge.
+`verify-plan` know it. An older conductor rejects a `verify.toml` with the table as unknown, so a
+repo with entries has to upgrade: after a base merge `merged-suites` fails the run.
 
 #### After a base merge
 
@@ -1266,15 +1266,16 @@ neither PR wrong on its own. A review of the merged head finds nothing to fix, s
 runs, and the failure used to surface only in `verify-acceptance`. So `verify-and-merge` runs
 the matching suites on the merged head itself (#3980, `merged-suites.sh`):
 
-- **When.** After every base merge the run makes or finds, before the acceptance criteria are
+- **When.** Whenever the branch holds a merge of its base, before the acceptance criteria are
   checked: the merge at the start (`base_merged`, an earlier run's merge, the merge with accepted
   findings, and the merge an agent resolves after a conflict), again on the fixed head before the
   second verification after a fix, after `sync-base`'s clean merge that follows the merge gate
   (before the squash-merge), and in the second verification after a merge with hand-made changes.
-  A run that merges nothing runs nothing here.
+  A later run on the same branch runs them again; a branch with no base merge runs nothing here.
 - **What matches.** A suite runs when the PR's own diff touches its `paths`, **or** when the
-  merge brought in changes under them: the diff from the last reviewed or verified head to the
-  merged head (check-pr-ready's `merged_from`, sync-base's `synced_from`). The globs and check
+  merge brought in changes under them: the diff to the merged head from the head before the
+  branch's first base merge (check-pr-ready's `merged_from`, read from the history) or from the
+  verified head (sync-base's `synced_from`). The globs and check
   names are verify's (`conductor pipeline verify-plan --paths`). When a listing fails, every
   suite runs. An entry that doesn't match is named as skipped in the step's context.
 - **A failure** names the failing tests (the `Failing tests:` line above). Before the criteria,

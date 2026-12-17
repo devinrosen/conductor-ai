@@ -50,7 +50,7 @@ tw_failing_tests() {
     # pytest: FAILED tests/test_x.py::test_y - AssertionError
     sed -n -E 's/^FAILED ([^ ]+::[^ ]+).*/\1/p' "$1"
     # jest/vitest: ✕ renders the card (12 ms) / × renders, and ● Suite › renders the card
-    sed -n -E 's/^[[:space:]]*[✕×] (.+[^ ])( \([0-9.]+ ?m?s\))?$/\1/p' "$1" | sed -E 's/ \([0-9.]+ ?m?s\)$//'
+    sed -n -E 's/^[[:space:]]*(✕|×) (.+[^ ])( \([0-9.]+ ?m?s\))?$/\2/p' "$1" | sed -E 's/ \([0-9.]+ ?m?s\)$//'
     sed -n -E 's/^[[:space:]]*● (.+ › .+[^ ])[[:space:]]*$/\1/p' "$1"
   } 2>/dev/null | sed -E 's/[[:space:]]+$//' | grep . | sort -u | head -n 20 || true
 }
