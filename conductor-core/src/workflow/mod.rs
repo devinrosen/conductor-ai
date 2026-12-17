@@ -96,7 +96,7 @@ pub use manager::lifecycle::{
     record_followed_workflow_run_pipeline, set_dismissed, set_waiting_on,
     set_workflow_run_default_bot_name, set_workflow_run_inputs, set_workflow_run_iteration,
     set_workflow_run_pipeline, update_workflow_status, update_workflow_status_guarded,
-    RecordedPipeline, StatusWrite,
+    RecordedPipeline,
 };
 pub use manager::queries::{
     active_run_counts_by_repo, find_step_by_name_and_iteration, find_waiting_gate,
@@ -155,8 +155,8 @@ pub use output_excerpt::{
     step_has_output_error, step_output_error_excerpt, STDERR_EXCERPT_LINES,
 };
 pub use runkon_flow::traits::persistence::{
-    FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, StepUpdate,
-    WorkflowPersistence,
+    FanOutItemStatus, FanOutItemUpdate, GateApprovalState, NewRun, NewStep, RunStatusWrite,
+    StepUpdate, WorkflowPersistence,
 };
 pub use runkon_flow::types::FanOutItemRow;
 pub(crate) use smoke::find_failed_step;

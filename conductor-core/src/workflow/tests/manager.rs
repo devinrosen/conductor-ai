@@ -5287,3 +5287,130 @@ fn test_reap_stale_skips_run_with_fresh_lease() {
     );
     assert_eq!(get_run_status(&conn, "live-stale"), "running");
 }
+
+/// A run's stored status and `ended_at`.
+fn status_and_ended_at(conn: &Connection, run_id: &str) -> (WorkflowRunStatus, Option<String>) {
+    let run = crate::workflow::get_workflow_run(conn, run_id)
+        .unwrap()
+        .unwrap();
+    (run.status.clone(), run.ended_at.clone())
+}
+
+fn set_status(conn: &Connection, run_id: &str, status: WorkflowRunStatus) {
+    crate::workflow::update_workflow_status(conn, run_id, status, None, None).unwrap();
+}
+
+#[test]
+fn test_guarded_status_write_keeps_an_ended_run() {
+    let conn = setup_db();
+    let (_parent, run) = make_workflow_run(&conn);
+    set_status(&conn, &run.id, WorkflowRunStatus::Completed);
+    let before = status_and_ended_at(&conn, &run.id);
+
+    let write = crate::workflow::update_workflow_status_guarded(
+        &conn,
+        &run.id,
+        WorkflowRunStatus::Cancelled,
+        Some("too late"),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        write,
+        crate::workflow::RunStatusWrite::Kept {
+            status: WorkflowRunStatus::Completed
+        }
+    );
+    assert_eq!(status_and_ended_at(&conn, &run.id), before);
+}
+
+#[test]
+fn test_guarded_status_write_lets_a_cancelling_run_only_become_cancelled() {
+    let conn = setup_db();
+    let (_parent, run) = make_workflow_run(&conn);
+    set_status(&conn, &run.id, WorkflowRunStatus::Cancelling);
+    let write = |status| {
+        crate::workflow::update_workflow_status_guarded(&conn, &run.id, status, None, None).unwrap()
+    };
+
+    assert_eq!(
+        write(WorkflowRunStatus::Completed),
+        crate::workflow::RunStatusWrite::Kept {
+            status: WorkflowRunStatus::Cancelling
+        }
+    );
+    assert_eq!(
+        status_and_ended_at(&conn, &run.id),
+        (WorkflowRunStatus::Cancelling, None)
+    );
+
+    assert_eq!(
+        write(WorkflowRunStatus::Cancelled),
+        crate::workflow::RunStatusWrite::Applied
+    );
+    assert_eq!(
+        status_and_ended_at(&conn, &run.id).0,
+        WorkflowRunStatus::Cancelled
+    );
+}
+
+#[test]
+fn test_mark_run_resuming_refuses_a_final_run() {
+    for status in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
+        let conn = setup_db();
+        let (_parent, run) = make_workflow_run(&conn);
+        set_status(&conn, &run.id, status.clone());
+        let before = status_and_ended_at(&conn, &run.id);
+
+        let err = crate::workflow::mark_run_resuming(&conn, &run.id).unwrap_err();
+
+        assert!(err.to_string().contains("which is final"), "got: {err}");
+        assert_eq!(status_and_ended_at(&conn, &run.id), before, "{status}");
+    }
+}
+
+#[test]
+fn test_mark_run_resuming_reports_a_missing_run() {
+    let conn = setup_db();
+
+    let err = crate::workflow::mark_run_resuming(&conn, "no-such-run").unwrap_err();
+
+    assert!(
+        err.to_string().contains("Workflow run not found"),
+        "got: {err}"
+    );
+}
+
+/// `cancel_run` on a run that another writer ends as `ended` while its steps are cancelled.
+fn cancel_run_ended_meanwhile(ended: &str) -> crate::error::Result<()> {
+    let conn = setup_db();
+    let (_parent, run) = make_workflow_run(&conn);
+    set_status(&conn, &run.id, WorkflowRunStatus::Running);
+    crate::workflow::insert_step(&conn, &run.id, "build", "actor", false, 0, 0).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TEMP TRIGGER end_run_meanwhile AFTER UPDATE ON workflow_run_steps \
+         BEGIN UPDATE workflow_runs SET status = '{ended}' WHERE id = NEW.workflow_run_id; END;"
+    ))
+    .unwrap();
+
+    let result = crate::workflow::cancel_run(&conn, &run.id, "abort");
+
+    assert_eq!(get_run_status(&conn, &run.id), ended);
+    result
+}
+
+#[test]
+fn test_cancel_run_succeeds_when_the_run_was_cancelled_meanwhile() {
+    cancel_run_ended_meanwhile("cancelled").unwrap();
+}
+
+#[test]
+fn test_cancel_run_fails_when_the_run_completed_meanwhile() {
+    let err = cancel_run_ended_meanwhile("completed").unwrap_err();
+
+    assert!(
+        err.to_string().contains("it was not cancelled"),
+        "got: {err}"
+    );
+}

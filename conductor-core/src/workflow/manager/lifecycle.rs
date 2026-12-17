@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
+use runkon_flow::traits::persistence::RunStatusWrite;
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde_json;
 
@@ -292,6 +293,17 @@ pub fn mark_run_resuming(conn: &Connection, workflow_run_id: &str) -> Result<()>
     Ok(())
 }
 
+/// `Waiting` is only entered through [`set_waiting_on`], which also records what the run
+/// waits for.
+fn reject_waiting_status(status: &WorkflowRunStatus) -> Result<()> {
+    if matches!(status, WorkflowRunStatus::Waiting) {
+        return Err(ConductorError::InvalidInput(
+            "Use set_waiting_on() to transition to Waiting status".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn update_workflow_status(
     conn: &Connection,
     workflow_run_id: &str,
@@ -299,11 +311,7 @@ pub fn update_workflow_status(
     result_summary: Option<&str>,
     error: Option<&str>,
 ) -> Result<()> {
-    if matches!(status, WorkflowRunStatus::Waiting) {
-        return Err(ConductorError::InvalidInput(
-            "Use set_waiting_on() to transition to Waiting status".into(),
-        ));
-    }
+    reject_waiting_status(&status)?;
     write_status(conn, workflow_run_id, &status, result_summary, error, None)?;
     Ok(())
 }
@@ -338,16 +346,6 @@ fn write_status(
     )?)
 }
 
-/// Outcome of [`update_workflow_status_guarded`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StatusWrite {
-    /// The run now has the requested status.
-    Applied,
-    /// The transition was refused (`WorkflowRunStatus::can_transition_to`): the run already
-    /// ended, or is `cancelling` and can only become `cancelled`. Nothing changed.
-    Kept { status: WorkflowRunStatus },
-}
-
 /// [`update_workflow_status`], guarded like runkon's run-status writes: a run that already
 /// ended keeps its status, and a `cancelling` run can only become `cancelled`. The write is a
 /// compare-and-set on the status it read, so an engine that ends the run meanwhile wins.
@@ -357,12 +355,8 @@ pub fn update_workflow_status_guarded(
     status: WorkflowRunStatus,
     result_summary: Option<&str>,
     error: Option<&str>,
-) -> Result<StatusWrite> {
-    if matches!(status, WorkflowRunStatus::Waiting) {
-        return Err(ConductorError::InvalidInput(
-            "Use set_waiting_on() to transition to Waiting status".into(),
-        ));
-    }
+) -> Result<RunStatusWrite> {
+    reject_waiting_status(&status)?;
     // A few tries, in case another writer changes the status between the read and the write.
     for _ in 0..3 {
         let current: WorkflowRunStatus = conn
@@ -376,7 +370,7 @@ pub fn update_workflow_status_guarded(
                 ConductorError::Workflow(format!("Workflow run not found: {workflow_run_id}"))
             })?;
         if !current.can_transition_to(&status) {
-            return Ok(StatusWrite::Kept { status: current });
+            return Ok(RunStatusWrite::Kept { status: current });
         }
         let changed = write_status(
             conn,
@@ -387,7 +381,7 @@ pub fn update_workflow_status_guarded(
             Some(&current),
         )?;
         if changed > 0 {
-            return Ok(StatusWrite::Applied);
+            return Ok(RunStatusWrite::Applied);
         }
     }
     Err(ConductorError::Workflow(format!(
@@ -529,8 +523,8 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         }
     }
 
-    // The engine may have ended the run while its steps were cancelled: its status stands, and
-    // the person hears that the cancel came too late.
+    // The run may have ended while its steps were cancelled: its status stands. If it ended
+    // `cancelled` the cancel took effect; otherwise the person hears that it came too late.
     match update_workflow_status_guarded(
         conn,
         run_id,
@@ -538,8 +532,11 @@ pub fn cancel_run(conn: &Connection, run_id: &str, reason: &str) -> Result<()> {
         Some(reason),
         None,
     )? {
-        StatusWrite::Applied => Ok(()),
-        StatusWrite::Kept { status } => Err(ConductorError::Workflow(format!(
+        RunStatusWrite::Applied
+        | RunStatusWrite::Kept {
+            status: WorkflowRunStatus::Cancelled,
+        } => Ok(()),
+        RunStatusWrite::Kept { status } => Err(ConductorError::Workflow(format!(
             "Run {run_id} already ended {status}; it was not cancelled"
         ))),
     }

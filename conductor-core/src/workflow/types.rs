@@ -548,3 +548,58 @@ pub struct SpikeBaseline {
     pub p75_duration_ms: f64,
     pub run_count: i64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use runkon_flow::types::{GateWait, PoolKey};
+    use serde_json::{json, Value};
+
+    fn old_shape(kind: &str, approvals_needed: Option<u32>) -> Value {
+        let waiting_on = WaitingOn::for_gate(GateWait {
+            run_id: "run-1".into(),
+            gate_name: "review".into(),
+            kind: GateKind::parse(kind),
+            prompt: Some("ok?".into()),
+            options: vec!["a".into()],
+            approvals_needed,
+            since: "2026-01-01T00:00:00Z".into(),
+        });
+        serde_json::to_value(BlockedOn::from_waiting_on(&waiting_on)).unwrap()
+    }
+
+    #[test]
+    fn blocked_on_keeps_the_0_33_api_shape() {
+        let person = |kind: &str| json!({"type": kind, "gate_name": "review", "prompt": "ok?", "options": ["a"]});
+        let custom = |gate_type: &str| {
+            json!({"type": "gate", "gate_name": "review", "gate_type": gate_type,
+                   "prompt": "ok?", "options": ["a"]})
+        };
+        let pr_approval =
+            |n: u32| json!({"type": "pr_approval", "gate_name": "review", "approvals_needed": n});
+        let cases = [
+            ("human_approval", None, person("human_approval")),
+            ("human_review", None, person("human_review")),
+            ("pr_approval", Some(2), pr_approval(2)),
+            ("pr_approval", None, pr_approval(1)),
+            (
+                "pr_checks",
+                None,
+                json!({"type": "pr_checks", "gate_name": "review"}),
+            ),
+            ("quality_gate", None, custom("quality_gate")),
+            ("my_gate", None, custom("my_gate")),
+        ];
+        for (kind, approvals_needed, expected) in cases {
+            assert_eq!(old_shape(kind, approvals_needed), expected, "{kind}");
+        }
+
+        let resource = WaitingOn::Resource {
+            run_id: "run-1".into(),
+            pool: PoolKey::new("merge"),
+            step: "merge".into(),
+            since: "2026-01-01T00:00:00Z".into(),
+        };
+        assert_eq!(BlockedOn::from_waiting_on(&resource), None);
+    }
+}
