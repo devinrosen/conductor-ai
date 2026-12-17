@@ -67,11 +67,13 @@ FROM="${MERGED_FROM:-}"
 unfilled "${FROM}" && FROM=""
 BASE="${BASE_BRANCH:-}"
 
+# Resolved here: the unset loop below removes the pipeline layer variables lib_path searches.
+VERIFIED_SHA_SCRIPT=$(lib_path verified-sha.sh 2>/dev/null) || VERIFIED_SHA_SCRIPT=""
+
 # emit MARKERS(JSON) CONTEXT REPORT PASSED SUITES_HEAD
 emit() {
-  local out helper
-  helper=$(lib_path verified-sha.sh 2>/dev/null) || helper=""
-  out=$(jq -n --arg helper "${helper}" --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
+  local out
+  out=$(jq -n --arg helper "${VERIFIED_SHA_SCRIPT}" --argjson markers "$1" --arg ctx "$2" --arg report "$3" --arg passed "$4" --arg head "$5" \
     '{markers: $markers, context: $ctx, suite_report: $report, suites_passed: $passed, suites_head: $head, verified_sha_script: $helper}') \
     || fail "could not write the suites result"
   printf '<<<FLOW_OUTPUT>>>\n%s\n<<<END_FLOW_OUTPUT>>>\n' "${out}"

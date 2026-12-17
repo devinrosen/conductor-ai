@@ -93,6 +93,23 @@ case "$helper" in /*/verified-sha.sh) ;; *) fail "verified_sha_script: $helper" 
 printf '## Summary\n' | env -u CONDUCTOR_PIPELINE_BASE -u CONDUCTOR_PIPELINE_REPO bash "$helper" --body-file - --head "$FROM" >/dev/null 2>&1
 assert_eq 1 "$?" "helper exit on a body without a record"
 
+case_begin "verified_sha_script follows the pipeline layers after a suite runs"
+# merged-suites.sh alone in a folder, as a pinned repo's override of it: the helper comes from a layer.
+alone=$(scratch_dir)
+cp "$SCRIPTS/merged-suites.sh" "$alone/"
+base=$(dirname "$SCRIPTS")
+override=$(scratch_dir)
+mkdir -p "$override/scripts"
+cp "$SCRIPTS/verified-sha.sh" "$override/scripts/"
+for layer in "" "$override"; do
+  new_repo
+  base_moves ui/NewTests.swift
+  SCRIPTS="$alone" run_suites report CONDUCTOR_PIPELINE_BASE="$base" CONDUCTOR_PIPELINE_REPO="$layer"
+  assert_exit 0
+  assert_eq "main" "$(calls)" "suite runs"
+  assert_jq ".verified_sha_script == \"${layer:-$base}/scripts/verified-sha.sh\""
+done
+
 case_begin "an unfilled {{merged_from}} counts as no base merge"
 new_repo
 base_moves ui/NewTests.swift
