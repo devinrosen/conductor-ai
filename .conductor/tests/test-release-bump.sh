@@ -132,21 +132,106 @@ assert_exit 1
 assert_stderr_contains "already at 0.2.0"
 case "$STDERR" in *"git rebase"*) fail "stderr has redo steps: $STDERR" ;; esac
 
-case_begin "base.toml asks for min_conductor at this version: exit 1 until it is set"
+RAISE_LINE='# Raise it to "0.2.0" with the 0.2.0 release: a script calls a new subcommand.'
+RAISED_LINE='# Set to "0.2.0" since the 0.2.0 release: a script calls a new subcommand.'
+
+case_begin "base.toml asks for min_conductor at this version: the release commit raises it and rewords the line"
 new_workspace
-printf '# Raise it to "0.2.0" with the 0.2.0 release: a script calls a new subcommand.\nmin_conductor = "0.1.0"\n' >> "$BASE"
+printf '%s\nmin_conductor = "0.1.0"\n' "$RAISE_LINE" >> "$BASE"
+git commit -q -am "note"
+count=$(git rev-list --count HEAD)
+run_bump 0.2.0
+assert_exit 0
+assert_eq "$((count + 1))" "$(git rev-list --count HEAD)" "one new commit"
+assert_eq "release: 0.2.0" "$(git log -1 --format=%s)" "subject"
+assert_eq "$EXPECTED_FILES" "$(git diff-tree --no-commit-id --name-only -r HEAD | LC_ALL=C sort)" "files"
+assert_eq "" "$(git status --porcelain)" "tree status"
+assert_eq 'version = "0.2.0"' "$(grep '^version' "$BASE")" "pipeline base version"
+assert_eq 'min_conductor = "0.2.0"' "$(grep '^min_conductor' "$BASE")" "min_conductor"
+assert_eq "$RAISED_LINE" "$(grep 'since the 0.2.0 release' "$BASE")" "reworded line"
+assert_eq "0" "$(grep -c 'Raise it to' "$BASE")" "no raise line left"
+assert_stdout_contains "raised min_conductor 0.1.0 -> 0.2.0"
+
+case_begin "--no-commit with a raise: the edits land in the tree, HEAD stays"
+new_workspace
+printf '%s\nmin_conductor = "0.1.0"\n' "$RAISE_LINE" >> "$BASE"
+git commit -q -am "note"
+head=$(git rev-parse HEAD)
+run_bump --no-commit 0.2.0
+assert_exit 0
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "$EXPECTED_FILES" "$(git diff --name-only | LC_ALL=C sort)" "modified files"
+assert_eq 'min_conductor = "0.2.0"' "$(grep '^min_conductor' "$BASE")" "min_conductor"
+assert_eq "$RAISED_LINE" "$(grep 'since the 0.2.0 release' "$BASE")" "reworded line"
+
+case_begin "min_conductor already at the new version with the line: exit 0, the line is reworded"
+new_workspace
+printf '%s\nmin_conductor = "0.2.0"\n' "$RAISE_LINE" >> "$BASE"
+git commit -q -am "note"
+run_bump 0.2.0
+assert_exit 0
+assert_eq "release: 0.2.0" "$(git log -1 --format=%s)" "subject"
+assert_eq 'min_conductor = "0.2.0"' "$(grep '^min_conductor' "$BASE")" "min_conductor"
+assert_eq "$RAISED_LINE" "$(grep 'since the 0.2.0 release' "$BASE")" "reworded line"
+assert_eq "" "$(git status --porcelain)" "tree status"
+
+case_begin "min_conductor above the new version, no line: exit 1, nothing edited"
+new_workspace
+printf 'min_conductor = "0.3.0"\n' >> "$BASE"
+git commit -q -am "min"
+head=$(git rev-parse HEAD)
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "min_conductor 0.3.0 is above 0.2.0"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "" "$(git status --porcelain)" "tree status"
+
+case_begin "min_conductor above the new version, with its own raise line: exit 1, nothing edited"
+new_workspace
+printf '# Raise it to "0.3.0" with the 0.3.0 release.\nmin_conductor = "0.3.0"\n' >> "$BASE"
+git commit -q -am "min"
+head=$(git rev-parse HEAD)
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "min_conductor 0.3.0 is above 0.2.0"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "" "$(git status --porcelain)" "tree status"
+
+case_begin "min_conductor compares per component: 0.10.0 is above 0.9.0"
+new_workspace
+printf 'min_conductor = "0.10.0"\n' >> "$BASE"
+git commit -q -am "min"
+head=$(git rev-parse HEAD)
+run_bump 0.9.0
+assert_exit 1
+assert_stderr_contains "min_conductor 0.10.0 is above 0.9.0"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "" "$(git status --porcelain)" "tree status"
+
+case_begin "a raise line with an uncommitted base.toml edit: exit 1, nothing else changes"
+new_workspace
+printf '%s\nmin_conductor = "0.1.0"\n' "$RAISE_LINE" >> "$BASE"
+git commit -q -am "note"
+head=$(git rev-parse HEAD)
+echo '# local edit' >> "$BASE"
+before=$(cat "$BASE")
+run_bump 0.2.0
+assert_exit 1
+assert_stderr_contains "uncommitted changes"
+assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+assert_eq "$before" "$(cat "$BASE")" "base.toml untouched"
+assert_eq " M $BASE" "$(git status --porcelain)" "tree status"
+
+case_begin "a raise line with no min_conductor: exit 1, nothing edited"
+new_workspace
+printf '%s\n' "$RAISE_LINE" >> "$BASE"
 git commit -q -am "note"
 head=$(git rev-parse HEAD)
 run_bump 0.2.0
 assert_exit 1
-assert_stderr_contains "raise min_conductor to 0.2.0"
+assert_stderr_contains "no min_conductor"
 assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
 assert_eq "" "$(git status --porcelain)" "tree status"
-sed -i.bak 's/^min_conductor = "0.1.0"/min_conductor = "0.2.0"/' "$BASE" && rm -f "$BASE.bak"
-git commit -q -am "raise min_conductor"
-run_bump 0.2.0
-assert_exit 0
-assert_eq "release: 0.2.0" "$(git log -1 --format=%s)" "subject"
 
 case_begin "a min_conductor note for another version doesn't stop the bump"
 new_workspace
@@ -154,6 +239,8 @@ printf '# Raise it to "0.3.0" with the 0.3.0 release.\nmin_conductor = "0.1.0"\n
 git commit -q -am "note"
 run_bump 0.2.0
 assert_exit 0
+assert_eq '# Raise it to "0.3.0" with the 0.3.0 release.' "$(grep 'Raise it to' "$BASE")" "line unchanged"
+assert_eq 'min_conductor = "0.1.0"' "$(grep '^min_conductor' "$BASE")" "min_conductor unchanged"
 
 case_begin "bad flag: exit 2"
 new_workspace

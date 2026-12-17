@@ -97,6 +97,13 @@ release), then retry
 
 There is no bash fallback for a subcommand the binary lacks: the refusal is the contract.
 
+To ask for a raise with a release, add a comment line `Raise it to "X.Y.Z" with the X.Y.Z
+release: <reason>` to `pipeline/base.toml` (the phrase on one line) and leave `min_conductor` as
+it is. `scripts/release/bump.sh X.Y.Z` makes the raise in the release commit: it sets
+`min_conductor = "X.Y.Z"` and rewords the phrase to `Set to "X.Y.Z" since the X.Y.Z release`,
+keeping the reason. Raising it earlier would fail the release tests, which package the base
+before the bump. `bump.sh` refuses a `min_conductor` above the release it bumps to (#4013).
+
 `scripts/release/bump.sh` bumps `version` here with the crates, and the Release workflow
 packages the base before it tags and attaches both files to the GitHub release. It fails, with no
 tag pushed, when `version` in `pipeline/base.toml` isn't the release's X.Y.Z.
@@ -920,8 +927,8 @@ for the same output: a multi-paragraph Summary loses its blank lines in the squa
 subcommand is missing (an older conductor, or none), so it can fail closed or fall back as
 described above. The exception is `lib-pin-change.sh`, which runs `conductor pipeline fetch`
 directly with the installed `conductor`, so `VERIFY_CONFIG_CONDUCTOR` doesn't apply to it. A base
-script that starts calling a new subcommand also needs `min_conductor` raised
-([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
+script that starts calling a new subcommand also needs `min_conductor` raised with the next
+release: add the `Raise it to` line ([above](#the-oldest-conductor-a-base-runs-on-min_conductor)).
 
 **Disputed-only re-review (#3720).** After a pushback-only cycle (triage pushed back on every
 remaining finding, nothing to address), `iterate-pr` and `quick-fix-pr` re-run `review-pr` so the
