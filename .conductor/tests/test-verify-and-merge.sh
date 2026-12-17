@@ -1896,6 +1896,23 @@ assert_stderr_contains "$PIPELINE_FILE"
 assert_stderr_contains "run verify-and-merge again to be asked"
 assert_no_sign_off_phrase
 
+case_begin "a sign-off given before the queue pushed a base merge still covers it: base_merged, no new sign-off (#3934)"
+withheld_case
+# What the queue's base check does after another PR merges: merge the new base and push it.
+git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git push -q origin main:release/0.22.2 && git checkout -q feature
+git fetch -q origin && git merge -q --no-edit origin/release/0.22.2 >/dev/null 2>&1
+git push -q origin feature
+merged=$(git rev-parse HEAD)
+set_pr ".headRefOid = \"$merged\""
+for asked in ASK_SIGN_OFF=true ASK_SIGN_OFF=false; do
+  run_ready AUTO_REREVIEW=true SIGNED_OFF=true "$asked"
+  assert_exit 0
+  assert_marker base_merged
+  assert_no_sign_off_phrase
+  assert_jq ".head_sha == \"$merged\""
+  assert_eq "$merged" "$(git rev-parse HEAD)" "local head unchanged"
+done
+
 # resolved_case FILE TEXT — a signed-off head ($signed), then a merge of the base that conflicts in
 # FILE and gets TEXT there, with a withheld review on the merge.
 resolved_case() {

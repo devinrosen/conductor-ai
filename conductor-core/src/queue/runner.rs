@@ -79,6 +79,13 @@
 //! slot while a check is due or in flight; a ticket that isn't ready is parked as not ready, and
 //! the held tickets are announced together once every check is done.
 //!
+//! After a merge into a base that the runner sees (its own `verify-and-merge` completing, or an
+//! adopted outside merge), each other `approved` item on that base gets a base check before its
+//! turn ([`super::base_check`], #3934): the new base is merged into its PR branch, built and
+//! pushed, or the item is parked with the conflict or the compiler errors. The checks run one at
+//! a time on a thread, take no slot and no usage admission, start only while no merge uses the
+//! lane, and hold it while they run; the base's next merge waits for its checks.
+//!
 //! The side effects (admission, worktree, launch, GitHub, the clock) sit behind [`QueueHost`]
 //! so the tick is driven in tests with a fake host over an in-memory database.
 
@@ -90,6 +97,8 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use super::already_fixed::AlreadyFixed;
+use super::base_check;
+use super::follow_up::{FollowUps, PendingCheck};
 use super::lane::{claim_merge, Lane, Lanes};
 use super::parking::reconcile_parked;
 use super::person::{park_notice_kind, person_request};
@@ -308,6 +317,18 @@ pub trait QueueHost {
         worktree: &Worktree,
     ) -> Result<()> {
         super::after::merge_remote_base(item, worktree)
+    }
+    /// Start the base check of the `approved` `item` in its `worktree` after a merge into its
+    /// base (#3934): merge the new `origin/<base>` in, build it and push it. It runs on its own
+    /// thread and is polled by the runner; it makes no agent call.
+    fn start_base_check(
+        &self,
+        _conn: &Connection,
+        _config: &Config,
+        item: &QueueItem,
+        worktree: &Worktree,
+    ) -> Result<Box<dyn PendingCheck>> {
+        Ok(Box::new(base_check::ThreadCheck::spawn(item, worktree)?))
     }
     /// Fetch `origin` and fast-forward `repo`'s checkout to `origin/<default branch>` before a
     /// ready check runs from it, so the check loads the pipeline base `origin` pins (#3979).
@@ -607,6 +628,9 @@ pub struct RunnerState {
     reopening: HashMap<String, DateTime<Utc>>,
     /// A refused merge's hold (#3875). In memory: it ends when the runner restarts.
     merge_hold: Option<MergeHold>,
+    /// The base checks after a merge, pending and in flight, per lane (#3934). In memory: a
+    /// restart drops them, and `verify-and-merge` still brings the base in at an item's turn.
+    pub(super) follow_ups: FollowUps,
     /// When each held (not ready) item's ticket was last re-read for a change, and its
     /// `synced_at` then (#3872).
     pub(super) held_refreshed: HashMap<String, (DateTime<Utc>, Option<String>)>,
@@ -762,6 +786,8 @@ pub struct TickReport {
     pub merges_started: Vec<String>,
     /// Ids of the items this tick moved to another state.
     pub moved: Vec<String>,
+    /// Ids of the items whose base check this tick started (#3934).
+    pub base_checks: Vec<String>,
     /// The first error that stopped something this tick (also stored for `queue status`).
     pub error: Option<String>,
 }
@@ -770,7 +796,8 @@ pub struct TickReport {
 /// parked at merge whose PR a person merged outside the queue (#3880), retry the items whose
 /// `retry --after` wait is over and end being-fixed marks that ran out (#3877), watch the ticket
 /// checks and re-read the held tickets (#3872), give free slots to the answered runs that wait
-/// for one, resume the runs whose engine died, start the next merge, start the next ticket
+/// for one, resume the runs whose engine died, run the base checks after a merge (#3934), start
+/// the next merge, start the next ticket
 /// check, then (once no check is due or in flight) start ready items while fewer
 /// than `[queue] max_concurrent` are running. Merges go first because a merged item unblocks
 /// its dependents, and an approved or merging one holds the ready items for the same repo and
@@ -890,6 +917,10 @@ pub fn tick(
         &mut report,
     )?;
 
+    // After the recoveries (a resumed merge takes the lane first) and before the merges, which
+    // wait for the checks of their base (#3934).
+    base_check::run_base_checks(conn, config, host, state, &mut report);
+
     start_merge(conn, config, host, pid, state, &mut report)?;
     if report.lost {
         return Ok(report);
@@ -988,6 +1019,15 @@ fn adopt_outside_merges(
             set_state(conn, &item.id, QueueState::Merged, None)?;
             Ok(Outside::Merged(n))
         })();
+        // The other approved items on its base get the new base before their turn (#3934).
+        if matches!(adopted, Ok(Outside::Merged(_))) {
+            if let Err(e) = base_check::on_merged(conn, state, item) {
+                note_error(
+                    report,
+                    format!("queueing the base checks after {label} merged: {e}"),
+                );
+            }
+        }
         match adopted {
             Ok(Outside::Merged(n)) => {
                 tracing::info!(
@@ -1645,6 +1685,13 @@ fn watch_merging(
         }
         RunClass::Completed => {
             set_state(conn, &item.id, QueueState::Merged, None)?;
+            // The other approved items on its base get the new base before their turn (#3934).
+            if let Err(e) = base_check::on_merged(conn, state, item) {
+                tracing::warn!(
+                    "queue runner: queueing the base checks after {} merged: {e}",
+                    item.label()
+                );
+            }
             Ok(true)
         }
         // A usage-limit failure with a resume pending is the #3492 waiter's.
@@ -1823,8 +1870,9 @@ fn recover_run(
     Ok(false)
 }
 
-/// Start the next merge: when the merge lane is free ([`super::lane`]), the first `approved`
-/// item in queue order. One at a time, so each merge sees the previous one's base; the lane is
+/// Start the next merge: when the merge lane is free ([`super::lane`]) and no base check is in
+/// flight, the first `approved` item in queue order whose base has no base check pending
+/// (#3934). One at a time, so each merge sees the previous one's base; the lane is
 /// outside `max_concurrent`. A merge that can't start parks its item like a start that can't
 /// ([`RunnerState::park_reason`]); left `approved`, it would hold its base forever.
 fn start_merge(
@@ -1854,11 +1902,17 @@ fn start_merge(
             ),
         }
     }
+    // A base check in flight holds the lane (#3934).
+    if state.follow_ups.busy() {
+        return Ok(());
+    }
     let items = list_items(conn)?;
-    let Some(item) = items
-        .iter()
-        .find(|i| i.state == QueueState::Approved && cleared.contains(&i.id.as_str()))
-    else {
+    // An item whose base still has checks pending waits for them; another base's goes.
+    let Some(item) = items.iter().find(|i| {
+        i.state == QueueState::Approved
+            && cleared.contains(&i.id.as_str())
+            && !state.follow_ups.blocks(&base_check::lane_key(i))
+    }) else {
         return Ok(());
     };
     // Never next to a ticket check (#3872).
@@ -2337,6 +2391,15 @@ pub fn run_loop(
         }
         host.sleep(poll);
     };
+    // A base check in flight is waited for, so no half-done merge is left in a worktree (#3934).
+    if state.follow_ups.busy() {
+        tracing::info!("queue runner: waiting for the base check in flight before exiting");
+        let mut report = TickReport::default();
+        while state.follow_ups.busy() {
+            host.sleep(Duration::from_secs(1));
+            base_check::finish_in_flight(conn, config, host, &mut state, &mut report);
+        }
+    }
     release(conn, pid)?;
     Ok(end)
 }

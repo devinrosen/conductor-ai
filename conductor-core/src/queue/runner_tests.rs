@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -10,6 +11,7 @@ use super::runner::{
     LoopEnd, ParkNotice, QueueEmptySummary, QueueHost, RunnerState, TickReport, MAX_START_FAILURES,
     MERGE_WORKFLOW,
 };
+use super::follow_up::{CheckOutcome, PendingCheck};
 use super::slots::{answer_gate_with, mark_gated};
 use super::*;
 use crate::test_helpers::{
@@ -207,7 +209,20 @@ struct FakeHost {
     /// Each `sync_checkout` call: the repo's id and how many checks had launched before it
     /// (#3979).
     checkout_syncs: RefCell<Vec<(String, usize)>>,
+    /// Ids of the items whose base check started (#3934).
+    base_checks: RefCell<Vec<String>>,
+    /// What every base check gives when polled; `None` keeps it running.
+    base_check_outcome: Rc<RefCell<Option<CheckOutcome>>>,
     lookup: HostLookup,
+}
+
+/// A base check whose outcome the test sets through the host (#3934).
+struct FakeBaseCheck(Rc<RefCell<Option<CheckOutcome>>>);
+
+impl PendingCheck for FakeBaseCheck {
+    fn poll(&mut self) -> Option<CheckOutcome> {
+        self.0.borrow().clone()
+    }
 }
 
 impl FakeHost {
@@ -245,6 +260,8 @@ impl FakeHost {
             check_launch_fails: Cell::new(false),
             not_ready: RefCell::default(),
             checkout_syncs: RefCell::default(),
+            base_checks: RefCell::default(),
+            base_check_outcome: Rc::new(RefCell::new(Some(CheckOutcome::Passed { note: None }))),
             lookup: HostLookup::default(),
         }
     }
@@ -540,6 +557,17 @@ impl QueueHost for FakeHost {
         }
         self.base_syncs.borrow_mut().push(item.id.clone());
         Ok(())
+    }
+
+    fn start_base_check(
+        &self,
+        _: &Connection,
+        _: &Config,
+        item: &QueueItem,
+        _: &Worktree,
+    ) -> Result<Box<dyn PendingCheck>> {
+        self.base_checks.borrow_mut().push(item.id.clone());
+        Ok(Box::new(FakeBaseCheck(self.base_check_outcome.clone())))
     }
 
     fn sync_checkout(&self, _: &Connection, _: &Config, repo: &Repo) -> Vec<String> {
@@ -6420,4 +6448,208 @@ fn a_held_pr_closed_without_merging_fails_the_item_and_parks_its_dependent() {
     assert_eq!(two.state, QueueState::Parked);
     assert_eq!(two.parked_from, Some(ParkedFrom::Dependency));
     assert!(f.host.merge_launches.borrow().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Bringing the new base into the next PRs (#3934)
+// ---------------------------------------------------------------------------------------
+
+impl Fixture {
+    /// Make the item `label` names `approved`, with a worktree, as a finished ticket run leaves it.
+    fn approved_with_worktree(&self, label: &str) {
+        let item = resolve_item(&self.conn, label).unwrap();
+        let wt = format!("w-{}-{}", item.repo_slug, item.ticket_source_id);
+        insert_test_worktree(
+            &self.conn,
+            &wt,
+            &item.repo_id,
+            &format!("feat-{}-{}", item.repo_slug, item.ticket_source_id),
+            &format!("/tmp/queue-runner-test/{wt}"),
+        );
+        set_worktree(&self.conn, &item.id, &wt).unwrap();
+        set_state(&self.conn, &item.id, QueueState::Approved, None).unwrap();
+    }
+
+    /// Make alpha#`n` `merging`, with a live `verify-and-merge` run. Returns the run.
+    fn merging_now(&self, n: usize) -> String {
+        self.approved_with_worktree(&format!("alpha#{n}"));
+        let item = self.item(n);
+        let run = seed_workflow_run_on_worktree(
+            &self.conn,
+            item.worktree_id.as_deref().unwrap(),
+            MERGE_WORKFLOW,
+            WorkflowRunStatus::Running,
+            None,
+            None,
+        );
+        set_state(&self.conn, &item.id, QueueState::Merging, None).unwrap();
+        set_merge_run(&self.conn, &item.id, Some(&run)).unwrap();
+        run
+    }
+
+    fn set_base_check(&self, outcome: Option<CheckOutcome>) {
+        *self.host.base_check_outcome.borrow_mut() = outcome;
+    }
+
+    fn merges_of(&self, id: &str) -> usize {
+        self.host
+            .merge_launches
+            .borrow()
+            .iter()
+            .filter(|(i, _)| i == id)
+            .count()
+    }
+}
+
+#[test]
+fn after_a_merge_the_next_item_on_its_base_is_checked_before_its_merge() {
+    let f = Fixture::new(3);
+    f.add_beta(1);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    // Another base, and another repo: not checked.
+    f.approved_with_worktree("alpha#3");
+    f.conn
+        .execute(
+            "UPDATE queue_items SET base_branch = 'release/1.0' WHERE id = ?1",
+            [f.item(3).id],
+        )
+        .unwrap();
+    f.approved_with_worktree("beta#1");
+    f.set_base_check(None);
+
+    let admits = f.host.admit_calls.get();
+    f.set_run_status(&merge, "completed");
+    let report = f.tick();
+    let two = f.item(2).id;
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    assert_eq!(report.base_checks, vec![two.clone()]);
+    assert_eq!(*f.host.base_checks.borrow(), vec![two.clone()]);
+    // The check holds the lane: no merge starts, of its base or any other, and it was not
+    // admitted.
+    assert!(report.merges_started.is_empty(), "{report:?}");
+    assert_eq!(f.host.merge_launches.borrow().len(), 0);
+    assert_eq!(f.host.admit_calls.get(), admits);
+    assert_eq!(f.item(2).state, QueueState::Approved);
+
+    // Still running: nothing changes.
+    let report = f.tick();
+    assert!(report.merges_started.is_empty());
+    assert!(report.base_checks.is_empty());
+
+    f.set_base_check(Some(CheckOutcome::Passed { note: None }));
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![two.clone()]);
+    assert_eq!(f.item(2).state, QueueState::Merging);
+    assert_eq!(*f.host.base_checks.borrow(), vec![two]);
+}
+
+#[test]
+fn a_merge_checks_no_parked_gated_or_held_item() {
+    let f = Fixture::new(4);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    park_item(
+        &f.conn,
+        &f.item(2).id,
+        "failed at plan",
+        ParkedFrom::Run,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    f.approved_with_worktree("alpha#3");
+    set_state(&f.conn, &f.item(3).id, QueueState::Gated, None).unwrap();
+    f.approved_with_worktree("alpha#4");
+    f.pipeline_toml(HOLD_MAIN);
+
+    f.set_run_status(&merge, "completed");
+    let report = f.tick();
+    assert!(report.base_checks.is_empty(), "{report:?}");
+    assert!(f.host.base_checks.borrow().is_empty());
+    f.assert_held(4);
+    assert_eq!(f.item(2).state, QueueState::Parked);
+    assert_eq!(f.item(3).state, QueueState::Gated);
+}
+
+#[test]
+fn a_failed_base_check_parks_the_item_from_the_merge_and_never_merges_it() {
+    let f = Fixture::new(3);
+    f.block("alpha#2", "alpha#3");
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    let reason = "the build (`cargo test --workspace --no-run`) fails after merging origin/main:\n\
+                  error[E0425]: cannot find function `gone`";
+    f.set_base_check(Some(CheckOutcome::Failed(reason.to_string())));
+
+    f.set_run_status(&merge, "completed");
+    let report = f.tick();
+    let two = f.item(2);
+    assert_eq!(two.state, QueueState::Parked);
+    assert_eq!(two.parked_from, Some(ParkedFrom::Merge));
+    assert_eq!(two.merge_run_id, None);
+    let expected = format!("after a merge into main: {reason}");
+    assert_eq!(two.parked_reason.as_deref(), Some(expected.as_str()));
+    assert!(report.moved.contains(&two.id));
+    let parked = f.host.parked.borrow().clone();
+    assert_eq!(parked.len(), 1, "{parked:?}");
+    assert_eq!(parked[0].0, "alpha#2");
+    assert_eq!(parked[0].1, expected);
+    assert_eq!(f.host.park_details.borrow()[0].2, vec!["alpha#3".to_string()]);
+    assert_eq!(f.item(3).state, QueueState::Parked);
+
+    f.tick();
+    assert_eq!(f.merges_of(&two.id), 0);
+    assert_eq!(f.host.base_checks.borrow().len(), 1);
+}
+
+#[test]
+fn a_merge_outside_the_queue_checks_the_next_item_on_its_base() {
+    let f = Fixture::new(2);
+    let one = f.item(1).id;
+    set_pr_number(&f.conn, &one, 5).unwrap();
+    park_item(
+        &f.conn,
+        &one,
+        "verify-and-merge refused",
+        ParkedFrom::Merge,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    f.approved_with_worktree("alpha#2");
+    f.host.lookup.merged_prs.borrow_mut().insert(5);
+    f.set_base_check(None);
+
+    let report = f.tick();
+    let two = f.item(2).id;
+    assert_eq!(f.item(1).state, QueueState::Merged);
+    assert_eq!(report.base_checks, vec![two.clone()]);
+    assert_eq!(f.merges_of(&two), 0);
+
+    f.set_base_check(Some(CheckOutcome::Passed { note: None }));
+    let report = f.tick();
+    assert_eq!(report.merges_started, vec![two]);
+}
+
+#[test]
+fn the_check_in_flight_is_finished_without_starting_another() {
+    let f = Fixture::new(2);
+    let merge = f.merging_now(1);
+    f.approved_with_worktree("alpha#2");
+    f.set_base_check(None);
+    f.set_run_status(&merge, "completed");
+    f.tick();
+    assert!(f.state.borrow().follow_ups.busy());
+
+    // The check ends while a stopping runner waits for it; its failure is still recorded.
+    let outcome = f.host.base_check_outcome.clone();
+    let mut state = f.state.take();
+    *outcome.borrow_mut() = Some(CheckOutcome::Failed("conflicts in a.rs".into()));
+    let mut report = TickReport::default();
+    super::base_check::finish_in_flight(&f.conn, &f.config, &f.host, &mut state, &mut report);
+    assert!(!state.follow_ups.busy());
+    assert_eq!(f.item(2).state, QueueState::Parked);
 }

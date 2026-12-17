@@ -31,6 +31,11 @@
 //! ticket that isn't is parked as not ready with its questions, until it changes or a person
 //! starts it anyway ([`approve_item`]).
 //!
+//! After a merge into a base, the other `approved` items on that base get the new base merged
+//! in and built before their turn ([`base_check`], #3934), and one that conflicts or no longer
+//! builds is parked. Which items wait for which checks is generic lane logic ([`follow_up`]),
+//! kept apart from conductor's check (git, `verify.toml`'s build, the push).
+//!
 //! [`wait`] blocks until an item needs a person or nothing is left to run (#3794). It only
 //! reads.
 //!
@@ -60,7 +65,9 @@ use crate::workflow::{WaitGateSummary, WorkflowRunStatus};
 
 pub mod after;
 pub mod already_fixed;
+pub mod base_check;
 pub mod check;
+pub mod follow_up;
 pub mod item_wait;
 pub(crate) mod lane;
 pub mod parking;

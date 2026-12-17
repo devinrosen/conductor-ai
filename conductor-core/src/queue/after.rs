@@ -563,25 +563,52 @@ pub(super) fn expire_fixing_marks(
 /// branch already has it. Refuses a worktree with uncommitted changes; a conflict is aborted and
 /// reported with the conflicted paths. When the item has a PR, the merge is pushed to it.
 pub fn merge_remote_base(item: &QueueItem, worktree: &Worktree) -> Result<()> {
+    let dir = Path::new(&worktree.path);
+    fetch_base(dir, &item.base_branch)?;
+    if merge_base(dir, &item.base_branch)? == MergeOutcome::UpToDate {
+        return Ok(());
+    }
+    if item.pr_number.is_some() {
+        push_head(dir)?;
+    }
+    Ok(())
+}
+
+/// What [`merge_base`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeOutcome {
+    /// The branch already has `origin/<base>`: nothing was merged.
+    UpToDate,
+    /// `origin/<base>` was merged into the branch (a merge commit or a fast-forward).
+    Merged,
+}
+
+/// `git fetch origin <base>` in `dir`.
+pub(crate) fn fetch_base(dir: &Path, base: &str) -> Result<()> {
+    crate::git::check_output(crate::git::git_in(dir).args(["fetch", "origin", base]))?;
+    Ok(())
+}
+
+/// Merge the already fetched `origin/<base>` into the branch checked out in `dir`. Does nothing
+/// when the branch already has it. Refuses a worktree with uncommitted changes; a conflict is
+/// aborted and reported with the conflicted paths, leaving the branch as it was.
+pub(crate) fn merge_base(dir: &Path, base: &str) -> Result<MergeOutcome> {
     use crate::git::{check_output, git_in};
 
-    let dir = Path::new(&worktree.path);
-    let base = &item.base_branch;
     let remote = format!("origin/{base}");
-    check_output(git_in(dir).args(["fetch", "origin", base.as_str()]))?;
     let has_base = git_in(dir)
         .args(["merge-base", "--is-ancestor", remote.as_str(), "HEAD"])
         .status()
         .map_err(|e| ConductorError::InvalidInput(format!("running git: {e}")))?
         .success();
     if has_base {
-        return Ok(());
+        return Ok(MergeOutcome::UpToDate);
     }
     let status = check_output(git_in(dir).args(["status", "--porcelain"]))?;
     if !String::from_utf8_lossy(&status.stdout).trim().is_empty() {
         return Err(ConductorError::InvalidInput(format!(
             "{} has uncommitted changes",
-            worktree.path
+            dir.display()
         )));
     }
     if let Err(e) = check_output(git_in(dir).args(["merge", "--no-edit", remote.as_str()])) {
@@ -600,9 +627,12 @@ pub fn merge_remote_base(item: &QueueItem, worktree: &Worktree) -> Result<()> {
             ConductorError::InvalidInput(format!("merging {remote} conflicts in {conflicted}"))
         });
     }
-    if item.pr_number.is_some() {
-        check_output(git_in(dir).args(["push", "origin", "HEAD"]))?;
-    }
+    Ok(MergeOutcome::Merged)
+}
+
+/// `git push origin HEAD` in `dir`.
+pub(crate) fn push_head(dir: &Path) -> Result<()> {
+    crate::git::check_output(crate::git::git_in(dir).args(["push", "origin", "HEAD"]))?;
     Ok(())
 }
 
