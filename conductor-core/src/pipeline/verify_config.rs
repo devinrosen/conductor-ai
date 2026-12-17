@@ -14,7 +14,9 @@
 //!   corrupt the newline and tab separated shell lists);
 //! - the entry rules of `clippy_args` (no `--`), `[smoke_inputs]` (`k=v`), `[path_crates]`
 //!   (crate names, relative paths), `[features]` (feature names), `[review]` (extensions,
-//!   file names, globs, `code` and `detect_diff` values) and `[commands]` (no empty command);
+//!   file names, globs, `code` and `detect_diff` values), `[commands]` (no empty command)
+//!   and `[[test_when]]` (#3785: non-empty `paths` of relative globs, a non-blank `run`,
+//!   `repeat` a whole number from 1 to 100, no other key);
 //! - the whole-file rules: an empty `conductor`, `[commands]` with a cargo-only key or
 //!   table, the `[review]` deny-list keys without `code = "all-except"` and the allow-list
 //!   keys with it, an incomplete `[prebuild]`, and a `[path_crates]` crate missing from
@@ -109,6 +111,21 @@ pub struct CommandSettings {
     pub fix: Vec<String>,
 }
 
+/// One `[[test_when]]` entry (#3785): a command verify runs, up to `repeat` times, when the
+/// PR changes a path matching one of `paths`. Mode-neutral: it works with and without
+/// `[commands]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestWhen {
+    /// `**`-style globs on the repo-relative path.
+    pub paths: Vec<String>,
+    pub run: String,
+    /// 1 to 100; default 1.
+    pub repeat: u32,
+}
+
+/// The largest `repeat` accepted, to catch typos such as `1000`.
+pub const TEST_WHEN_MAX_REPEAT: i64 = 100;
+
 /// A loaded `verify.toml` with the defaults applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyConfig {
@@ -128,6 +145,9 @@ pub struct VerifyConfig {
     pub path_crates: Vec<KeyList>,
     pub review: ReviewSettings,
     pub commands: Option<CommandSettings>,
+    /// `[[test_when]]`, in document order. verify.sh reads them from the plan
+    /// (`verify_plan::TestWhenPlan`), not from `to_shell`.
+    pub test_when: Vec<TestWhen>,
 }
 
 impl Default for VerifyConfig {
@@ -144,6 +164,7 @@ impl Default for VerifyConfig {
             path_crates: Vec::new(),
             review: ReviewSettings::default(),
             commands: None,
+            test_when: Vec::new(),
         }
     }
 }
@@ -200,7 +221,8 @@ impl VerifyConfig {
     /// The `VC_*` assignments `vc_load` sets, one per line, every value single-quoted.
     /// Newline lists are one quoted literal with real newlines; `VC_CONDUCTOR` and
     /// `VC_CLIPPY_ARGS` are arrays. `VC_CRATES` is empty (`vc_resolve_crates` sets it), and
-    /// `_VC_CFG_CRATES` / `_VC_CFG_CRATES_SET` carry `crates` to it.
+    /// `_VC_CFG_CRATES` / `_VC_CFG_CRATES_SET` carry `crates` to it. `[[test_when]]` has no
+    /// variable: verify.sh reads the entries, already matched, from `verify-plan`.
     pub fn to_shell(&self) -> String {
         let flag = |b: bool| String::from(if b { "1" } else { "0" });
         let pairs = |lists: &[KeyList]| {
@@ -303,9 +325,11 @@ pub fn shell_quote(s: &str) -> String {
 enum Raw {
     Str(String),
     Bool(bool),
+    /// An integer (`repeat`).
+    Int(i64),
     Array(Vec<Spanned<Raw>>),
     Table(Vec<(Spanned<String>, Raw)>),
-    /// A number or a date-time: never valid here.
+    /// A float, an integer too large for i64 or a date-time: never valid here.
     Other,
 }
 
@@ -336,12 +360,12 @@ impl<'de> Visitor<'de> for RawVisitor {
         Ok(Raw::Bool(v))
     }
 
-    fn visit_i64<E>(self, _: i64) -> std::result::Result<Raw, E> {
-        Ok(Raw::Other)
+    fn visit_i64<E>(self, v: i64) -> std::result::Result<Raw, E> {
+        Ok(Raw::Int(v))
     }
 
-    fn visit_u64<E>(self, _: u64) -> std::result::Result<Raw, E> {
-        Ok(Raw::Other)
+    fn visit_u64<E>(self, v: u64) -> std::result::Result<Raw, E> {
+        Ok(i64::try_from(v).map_or(Raw::Other, Raw::Int))
     }
 
     fn visit_f64<E>(self, _: f64) -> std::result::Result<Raw, E> {
@@ -465,6 +489,7 @@ impl Builder<'_> {
                     self.cfg.clippy_args = values;
                 }
             }
+            "test_when" => self.test_when(value, at)?,
             t if TABLES.contains(&t) => {
                 let Raw::Table(entries) = value else {
                     return Err(self
@@ -566,6 +591,69 @@ impl Builder<'_> {
             }
         }
         self.cfg.commands = Some(c);
+        Ok(())
+    }
+
+    /// `[[test_when]]` (#3785): an array of tables, each with `paths`, `run` and an optional
+    /// `repeat`. Errors name the entry's line (its `[[test_when]]` header) when a key is
+    /// missing, else the key's line.
+    fn test_when(&mut self, value: Raw, at: usize) -> R<()> {
+        let src = self.src;
+        let not_tables = || {
+            src.err_at(
+                at,
+                "`test_when` must be an array of tables, written [[test_when]]",
+            )
+        };
+        let Raw::Array(items) = value else {
+            return Err(not_tables());
+        };
+        for item in items {
+            let entry_at = item.span().start;
+            let Raw::Table(entries) = item.into_inner() else {
+                return Err(not_tables());
+            };
+            let mut paths: Option<Vec<String>> = None;
+            let mut run: Option<String> = None;
+            let mut repeat: u32 = 1;
+            for (key, value) in entries {
+                let at = key.span().start;
+                let name = key.into_inner();
+                match name.as_str() {
+                    "paths" => paths = Some(self.list("test_when", &name, value, at)?),
+                    "run" => run = Some(self.scalar("test_when", &name, value, at)?),
+                    "repeat" => match value {
+                        Raw::Int(n) if (1..=TEST_WHEN_MAX_REPEAT).contains(&n) => {
+                            repeat = n as u32
+                        }
+                        _ => {
+                            return Err(self.src.err_at(
+                                at,
+                                format!(
+                                    "`repeat` must be a whole number from 1 to {TEST_WHEN_MAX_REPEAT} (unquoted)"
+                                ),
+                            ))
+                        }
+                    },
+                    _ => return Err(self.unknown_key(at, &name, "test_when")),
+                }
+            }
+            let paths = match paths {
+                Some(p) if !p.is_empty() => p,
+                _ => {
+                    return Err(self.src.err_at(
+                        entry_at,
+                        "[[test_when]] needs `paths`, a non-empty array of globs",
+                    ))
+                }
+            };
+            let Some(run) = run else {
+                return Err(self
+                    .src
+                    .err_at(entry_at, "[[test_when]] needs `run`, the command to run"));
+            };
+            self.cfg.test_when.push(TestWhen { paths, run, repeat });
+        }
         Ok(())
     }
 
@@ -793,6 +881,12 @@ fn value_rule(table: &str, key: &str, v: &str) -> Option<String> {
         }
         ("commands", _) if v.trim().is_empty() => {
             format!("[commands] `{key}` must not hold an empty command")
+        }
+        ("test_when", "paths") if v.is_empty() || v.starts_with('/') => format!(
+            "test_when paths are globs on the repo-relative path, not empty or absolute, got `{v}`"
+        ),
+        ("test_when", "run") if v.trim().is_empty() => {
+            "[[test_when]] `run` must not hold an empty command".to_string()
         }
         _ => return None,
     };

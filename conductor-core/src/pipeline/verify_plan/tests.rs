@@ -2,7 +2,7 @@
 //! before #3706, over plain path lists.
 
 use super::*;
-use crate::pipeline::verify_config::{CommandSettings, KeyList};
+use crate::pipeline::verify_config::{CommandSettings, KeyList, TestWhen};
 
 fn paths(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -390,6 +390,164 @@ fn a_failed_diff_checks_everything() {
     let p = decide(None, &cmd_cfg(), &[], &index());
     assert!(p.unknown_diff && p.commands && p.validate && p.script_tests);
     assert!(!p.build);
+}
+
+// --- [[test_when]] (#3785) -------------------------------------------------------------
+
+fn tw(paths_: &[&str], run: &str, repeat: u32) -> TestWhen {
+    TestWhen {
+        paths: paths(paths_),
+        run: run.to_string(),
+        repeat,
+    }
+}
+
+fn with_tw(base: VerifyConfig, entries: Vec<TestWhen>) -> VerifyConfig {
+    VerifyConfig {
+        test_when: entries,
+        ..base
+    }
+}
+
+fn matched(p: &VerifyPlan) -> Vec<bool> {
+    p.test_when.iter().map(|t| t.matched).collect()
+}
+
+#[test]
+fn path_globs_match_by_segment() {
+    let yes = |g: &str, p: &str| assert!(path_glob_matches(g, p), "{g} should match {p}");
+    let no = |g: &str, p: &str| assert!(!path_glob_matches(g, p), "{g} should not match {p}");
+    // `a/**` is everything under a/, at any depth, but not a/ itself or a sibling.
+    yes("ui/**", "ui/x.swift");
+    yes("ui/**", "ui/deep/er/x.swift");
+    no("ui/**", "uiX/x.swift");
+    no("ConductorUITests/**", "ConductorUITestsX/a.swift");
+    no("ui/**", "other/ui/x.swift");
+    // `**/x` at any depth, including the root.
+    yes("**/*.swift", "a.swift");
+    yes("**/*.swift", "a/b/c.swift");
+    no("**/*.swift", "a/b/c.swiftx");
+    // `a/**/b` matches a/b and deeper.
+    yes("a/**/b", "a/b");
+    yes("a/**/b", "a/x/y/b");
+    no("a/**/b", "a/x/bb");
+    // `*` stays within a segment.
+    yes("src/*.rs", "src/lib.rs");
+    no("src/*.rs", "src/a/lib.rs");
+    yes("*", "README.md");
+    no("*", "docs/README.md");
+    // `?` is one character, never `/`.
+    yes("a?.txt", "ab.txt");
+    no("a?.txt", "a.txt");
+    no("a?b", "a/b");
+    // An exact path, and a trailing slash as `/**`.
+    yes(".conductor/scripts/ios-ui-test.sh", ".conductor/scripts/ios-ui-test.sh");
+    no(".conductor/scripts/ios-ui-test.sh", ".conductor/scripts/ios-ui-test.shx");
+    yes("ui/", "ui/x/y.swift");
+    no("ui/", "uix/y.swift");
+    // Case-sensitive and literal otherwise.
+    no("UI/**", "ui/x");
+    yes("a.b/**", "a.b/c");
+    no("a.b/**", "axb/c");
+}
+
+#[test]
+fn test_when_matches_in_command_mode() {
+    let cfg = with_tw(
+        cmd_cfg(),
+        vec![
+            tw(&["UITests/**"], "./ui-test.sh", 3),
+            tw(&["Other/**"], "./other.sh", 1),
+        ],
+    );
+    let p = plan(&["UITests/A.swift"], &cfg);
+    assert_eq!(matched(&p), [true, false]);
+    assert_eq!(p.test_when[0].name, "test_when: ./ui-test.sh");
+    assert_eq!(p.test_when[0].repeat, 3);
+    assert_eq!(p.test_when[0].paths, paths(&["UITests/**"]));
+    assert_eq!(p.test_when[1].run, "./other.sh");
+    assert_eq!(p.skip, None);
+}
+
+#[test]
+fn test_when_matches_in_cargo_mode() {
+    let cfg = with_tw(cfg(), vec![tw(&["conductor-core/**"], "make slow", 1)]);
+    let p = plan(&["conductor-core/src/lib.rs"], &cfg);
+    assert_eq!(matched(&p), [true]);
+    assert_eq!(p.crates, paths(&["conductor-core"]));
+}
+
+#[test]
+fn an_unmatched_test_when_is_listed_and_the_skip_stays() {
+    let cfg_ = with_tw(cfg(), vec![tw(&["ui/**"], "make ui", 2)]);
+    let p = plan(&["README.md"], &cfg_);
+    assert_eq!(p.skip.as_deref(), Some(SKIP_CARGO));
+    assert_eq!(matched(&p), [false]);
+    assert_eq!(p.test_when[0].name, "test_when: make ui");
+
+    let cfg_ = with_tw(cmd_cfg(), vec![tw(&["ui/**"], "make ui", 2)]);
+    let p = plan(&["README.md"], &cfg_);
+    assert_eq!(p.skip.as_deref(), Some(SKIP_COMMANDS));
+    assert_eq!(matched(&p), [false]);
+
+    // Without the setting the list is empty.
+    assert!(plan(&["README.md"], &cfg()).test_when.is_empty());
+}
+
+#[test]
+fn a_test_when_match_clears_the_skip_in_both_modes() {
+    // Command mode: a .conductor/ script or a .md file the globs name still runs the suite.
+    let c = with_tw(
+        cmd_cfg(),
+        vec![tw(&[".conductor/scripts/ui.sh", "docs/**"], "x", 1)],
+    );
+    let p = plan(&["docs/a.md"], &c);
+    assert_eq!(p.skip, None);
+    assert!(!p.commands && !p.validate);
+    assert_eq!(matched(&p), [true]);
+
+    // Cargo mode: no Rust change, so cargo builds and no crate is tested.
+    let c = with_tw(cfg(), vec![tw(&["docs/**"], "x", 1)]);
+    let p = plan(&["docs/a.md"], &c);
+    assert_eq!(p.skip, None);
+    assert!(p.build && !p.validate);
+    assert!(p.crates.is_empty());
+}
+
+#[test]
+fn an_unknown_diff_matches_every_test_when() {
+    let c = with_tw(
+        cmd_cfg(),
+        vec![tw(&["a/**"], "x", 1), tw(&["b/**"], "y", 1)],
+    );
+    let p = decide(None, &c, &[], &index());
+    assert!(p.unknown_diff);
+    assert_eq!(matched(&p), [true, true]);
+}
+
+#[test]
+fn test_when_names_are_cut_and_unique() {
+    let long = "a".repeat(70);
+    let c = with_tw(
+        cfg(),
+        vec![
+            tw(&["x"], "make ui", 1),
+            tw(&["y"], "make ui", 1),
+            tw(&["z"], "make ui", 1),
+            tw(&["x"], &long, 1),
+            tw(&["x"], &"a".repeat(60), 1),
+        ],
+    );
+    let p = plan(&[], &c);
+    let names: Vec<&str> = p.test_when.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names[0], "test_when: make ui");
+    assert_eq!(names[1], "test_when: make ui (2)");
+    assert_eq!(names[2], "test_when: make ui (3)");
+    assert_eq!(names[3], format!("test_when: {}…", "a".repeat(59)));
+    // Exactly 60 characters is not cut.
+    assert_eq!(names[4], format!("test_when: {}", "a".repeat(60)));
+    // The command itself is kept whole.
+    assert_eq!(p.test_when[3].run, long);
 }
 
 // --- smoke targets -----------------------------------------------------------------------

@@ -542,6 +542,23 @@ $expected_base (2)
 test: make
 test: make (2)" "$STDOUT" "labels"
 
+# --- [[test_when]] (#3785) -------------------------------------------------------------
+
+case_begin "test_when: a valid entry loads in cargo mode and sets no command mode"
+lc '[[test_when]]
+paths = ["ui/**"]
+run = "make ui"
+repeat = 3' 'vc_load; echo "rc=$? mode=$VC_COMMAND_MODE"'
+assert_eq "rc=0 mode=0" "$STDOUT" "test_when"
+
+case_begin "test_when: repeat = 0 is a config error at its line"
+lc '[[test_when]]
+paths = ["ui/**"]
+run = "make ui"
+repeat = 0' 'vc_load; echo "rc=$?"; echo "$VC_ERROR"'
+assert_eq "rc=1
+.conductor/verify.toml:4: \`repeat\` must be a whole number from 1 to 100 (unquoted)" "$STDOUT" "error"
+
 # --- the pre-build ---------------------------------------------------------------------
 
 PRE='[prebuild]

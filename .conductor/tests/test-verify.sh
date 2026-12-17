@@ -904,4 +904,140 @@ assert_jq '.checks[0].name == "verify config" and (.checks | length) == 1'
 assert_context_contains "[commands] replaces cargo; remove \`crates\`"
 assert_eq "" "$(cmds_run)" "commands run"
 
+
+# --- [[test_when]]: a suite that runs only when the PR changes it (#3785) -----------------
+# tw-cmd appends $FEATURE_BASE_BRANCH to $CARGO_STUB_DIR/tw_calls and fails on the call
+# numbered in $CARGO_STUB_DIR/tw_fail_on.
+cat > "$STUB_DIR/bin/tw-cmd" <<'STUB'
+#!/usr/bin/env bash
+echo "${FEATURE_BASE_BRANCH:-unset}" >> "$CARGO_STUB_DIR/tw_calls"
+n=$(grep -c . "$CARGO_STUB_DIR/tw_calls")
+if [ -f "$CARGO_STUB_DIR/tw_fail_on" ] && [ "$(cat "$CARGO_STUB_DIR/tw_fail_on")" = "$n" ]; then
+  echo "setup noise-line"
+  echo "error: ui test failed on run $n"
+  exit 1
+fi
+echo "ui tests passed"
+STUB
+chmod +x "$STUB_DIR/bin/tw-cmd"
+tw_reset() { rm -f "$STUB_DIR/tw_calls" "$STUB_DIR/tw_fail_on"; }
+tw_calls() { paste -sd, - < "$STUB_DIR/tw_calls" 2>/dev/null; }
+
+TW_CMD_CONFIG='[commands]
+test = ["cmd-ok unit"]
+
+[[test_when]]
+paths = ["ui/**", "scripts/ui.sh"]
+run = "tw-cmd"
+repeat = 3'
+
+case_begin "test_when: a matching change runs the command repeat times with FEATURE_BASE_BRANCH"
+cmd_repo "$TW_CMD_CONFIG"
+tw_reset
+commit_file "$repo" ui/LoginTests.swift "let t = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_eq '["test: cmd-ok unit","test_when: tw-cmd"]' "$(check_names)" "checks"
+assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "pass" and .summary == "passed 3 of 3 runs"'
+assert_eq "main,main,main" "$(tw_calls)" "test_when runs"
+no_cargo_calls
+
+case_begin "test_when: a failure on run 2 of 3 stops there and fails verify with the check name"
+cmd_repo "$TW_CMD_CONFIG"
+tw_reset
+echo 2 > "$STUB_DIR/tw_fail_on"
+commit_file "$repo" ui/LoginTests.swift "let t = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_marker has_failures
+assert_jq '.passed == false'
+assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "fail" and (.summary | startswith("failed run 2 of 3"))'
+assert_context_contains "[test_when: tw-cmd] failed run 2 of 3"
+assert_context_contains "Command: tw-cmd"
+assert_context_contains "error: ui test failed on run 2"
+assert_jq '.failures == ["test_when: tw-cmd"] and .failure_count == 1'
+assert_eq "main,main" "$(tw_calls)" "test_when runs"
+
+case_begin "test_when: a change that matches no path records it as skipped with the paths"
+cmd_repo "$TW_CMD_CONFIG"
+tw_reset
+commit_file "$repo" Sources/App.swift "let x = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "skipped" and .summary == "skipped: no change under ui/**, scripts/ui.sh"'
+assert_eq "" "$(tw_calls)" "test_when runs"
+
+case_begin "test_when: a docs-only change (the plan skips) still records the skip"
+cmd_repo "$TW_CMD_CONFIG"
+tw_reset
+commit_file "$repo" docs/notes.md "notes" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_context_contains "checks skipped"
+assert_eq '["test_when: tw-cmd"]' "$(check_names)" "checks"
+assert_jq '.checks[0].status == "skipped" and .checks[0].summary == "skipped: no change under ui/**, scripts/ui.sh"'
+assert_eq "" "$(tw_calls)" "test_when runs"
+
+case_begin "test_when: a Markdown file the globs name runs the suite without the build"
+cmd_repo '[commands]
+build = "cmd-fail build"
+
+[[test_when]]
+paths = ["docs/**"]
+run = "tw-cmd"'
+tw_reset
+commit_file "$repo" docs/notes.md "notes" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_eq '["test_when: tw-cmd"]' "$(check_names)" "checks"
+assert_jq '.checks[0].status == "pass" and .checks[0].summary == "ok"'
+assert_eq "main" "$(tw_calls)" "test_when runs"
+
+case_begin "test_when: without the setting no test_when check is recorded"
+cmd_repo "$CMD_CONFIG"
+tw_reset
+commit_file "$repo" ui/LoginTests.swift "let t = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_no_markers
+assert_jq '[.checks[].name | select(startswith("test_when"))] == []'
+assert_eq "" "$(tw_calls)" "test_when runs"
+
+TW_CARGO_CONFIG='crates = ["alpha"]
+
+[[test_when]]
+paths = ["ui/**"]
+run = "tw-cmd"'
+
+case_begin "test_when: cargo mode runs a matching entry after cargo build"
+REPO_CONFIG="$TW_CARGO_CONFIG"
+new_repo "$PASSING"
+unset REPO_CONFIG
+echo "alpha alpha" > "$STUB_DIR/crates"
+tw_reset
+commit_file "$repo" ui/LoginTests.swift "let t = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_exit 0
+assert_no_markers
+assert_eq "pass" "$(build_status)" "build status"
+assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "pass" and .summary == "ok"'
+assert_eq "main" "$(tw_calls)" "test_when runs"
+
+case_begin "test_when: cargo mode skips a matching entry when cargo build fails"
+REPO_CONFIG="$TW_CARGO_CONFIG"
+new_repo "$PASSING"
+unset REPO_CONFIG
+echo "alpha alpha" > "$STUB_DIR/crates"
+touch "$STUB_DIR/fail_build"
+tw_reset
+commit_file "$repo" ui/LoginTests.swift "let t = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_eq "fail" "$(build_status)" "build status"
+assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "skipped" and .summary == "not run: cargo build failed"'
+assert_eq "" "$(tw_calls)" "test_when runs"
+
 finish

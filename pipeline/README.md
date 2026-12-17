@@ -1136,7 +1136,50 @@ from the repo root, so a report-only check is written `… || true`. Every key i
 `crates`, `clippy_args`, `[prebuild]`, `[features]` and `[path_crates]` are cargo-only:
 combining one with `[commands]` is an error naming the key. `conductor`, `templates` and
 `[smoke_inputs]` apply in both modes. A repo with no `[commands]` keeps the cargo behaviour
-above exactly; there is no mode that adds commands on top of cargo.
+above exactly; the only commands that run on top of cargo are the `[[test_when]]` suites below.
+
+#### A slow suite that runs only when the PR changes it: `[[test_when]]`
+
+A suite too slow to run on every PR, such as iOS UI tests, can still run in verify whenever the
+PR changes it (#3785). Each `[[test_when]]` entry names the paths that trigger it and the
+command to run:
+
+```toml
+[[test_when]]
+paths = ["ConductorUITests/**", ".conductor/scripts/ios-ui-test.sh"]
+run = ".conductor/scripts/ios-ui-test.sh"
+repeat = 3                      # default 1
+```
+
+- **When it runs.** The `paths` are globs matched against every file the PR changes: the diff
+  from the merge base with `FEATURE_BASE_BRANCH` to the worktree, plus the untracked files.
+  `**` as a whole segment matches any number of directories (`a/**` is everything under `a/`,
+  `**/*.swift` any Swift file), `*` matches within one segment and `?` one character other
+  than `/`, a trailing `/` means `/**`, and anything else is literal and case-sensitive. The
+  whole PR diff counts, so the suite also runs in a verify after a review round that changed
+  something else. A matching entry also keeps verify from skipping a PR that changes nothing
+  else it checks (a `.md` file or a script under `.conductor/` the globs name). When the
+  changed files can't be listed, every entry runs.
+- **How it runs.** In both modes, after the mode's own checks (the `test` and `lint` commands,
+  or nextest and clippy) and before `workflow validate`, as check `test_when: <run>` (cut to 60
+  characters and numbered like the command checks). It runs with `bash -c` from the repo root,
+  with `FEATURE_BASE_BRANCH` in its environment so a script can scope its own run, up to
+  `repeat` times, and stops at the first failure. A failure in any run fails verify like any
+  other check, with that run's `Command:` and error lines and the check name as its failure
+  signature entry, so it reaches the fixing agent. A failed build (`build`, or `cargo build`)
+  skips it. In command mode a PR that changes only `.conductor/` or Markdown runs no `build`,
+  so a suite that needs a build does it itself (`xcodebuild test` builds).
+- **When it doesn't match,** the entry is recorded as skipped with
+  `skipped: no change under <paths>`, and the PR body's `## Verification` section lists it, so a
+  skip doesn't read as a pass.
+- **Errors.** An entry without `paths` (or with an empty array), without `run` or with a blank
+  `run`, a `repeat` that isn't a whole number from 1 to 100, an unknown key, an empty or absolute
+  path, and `[test_when]` written as a plain table are config errors naming the line.
+
+`[[test_when]]` is a top-level table, not part of `[commands]`, because any `[commands]` table
+turns on command mode. It needs conductor 0.33.3 or later, whose `pipeline verify-config` and
+`verify-plan` know it. A merge of the base branch that changes the suite's paths, and a cached
+result for a head that already passed, are left to #3980.
 
 `clippy_args` matches a CI that runs clippy with features (runkon's runs `--all-features`): the
 flags go to clippy only, because `[features]` is what reaches nextest. Without it every clippy

@@ -12,6 +12,10 @@
 //! untracked files), [`resolve_crates`] (`cargo metadata`, through a runner the caller passes)
 //! and [`workflow_index`] (the top-level `.conductor/workflows/*.wf` files). verify.sh and
 //! smoke-workflows.sh still run every check themselves.
+//!
+//! `[[test_when]]` entries (#3785) are matched here too, with [`path_glob_matches`], and
+//! listed in the plan as [`TestWhenPlan`]s, so verify.sh runs the matched ones and records
+//! the others as skipped. A match keeps the plan from skipping.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -84,6 +88,19 @@ pub struct SmokeSkip {
     pub detail: String,
 }
 
+/// A `[[test_when]]` entry (#3785) with its check name and whether the change matched it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TestWhenPlan {
+    /// The check name: `test_when: <run>`, cut to 60 characters like `vc_cmd_label`, with
+    /// ` (2)`, ` (3)`… when it repeats an earlier entry's.
+    pub name: String,
+    pub run: String,
+    pub repeat: u32,
+    pub paths: Vec<String>,
+    /// A changed path matches one of `paths`, or the diff is unknown.
+    pub matched: bool,
+}
+
 /// What verify runs for a change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VerifyPlan {
@@ -116,6 +133,8 @@ pub struct VerifyPlan {
     pub changed: Vec<String>,
     /// Warnings for stderr, without a `WARNING: ` prefix.
     pub warnings: Vec<String>,
+    /// The `[[test_when]]` entries in config order, matched or not (#3785).
+    pub test_when: Vec<TestWhenPlan>,
 }
 
 /// The smoke targets alone (`verify-plan --smokes-only`, for smoke-workflows.sh).
@@ -213,8 +232,95 @@ pub fn path_crates_of<'a>(path: &str, cfg: &'a VerifyConfig) -> Vec<&'a str> {
         .collect()
 }
 
+/// `path` matches the `**`-style glob `pattern` (#3785). A `**` segment matches zero or more
+/// whole segments; `*` matches any run of characters within one segment and `?` one
+/// character other than `/`; everything else is literal and case-sensitive. A trailing `/`
+/// means `/**`, so `ui/` matches everything under `ui`.
+pub fn path_glob_matches(pattern: &str, path: &str) -> bool {
+    let owned;
+    let pattern = if pattern.ends_with('/') {
+        owned = format!("{pattern}**");
+        owned.as_str()
+    } else {
+        pattern
+    };
+    let pat: Vec<&str> = pattern.split('/').collect();
+    let segs: Vec<&str> = path.split('/').collect();
+    segments_match(&pat, &segs)
+}
+
+fn segments_match(pat: &[&str], segs: &[&str]) -> bool {
+    match pat.split_first() {
+        None => segs.is_empty(),
+        Some((&"**", rest)) => (0..=segs.len()).any(|i| segments_match(rest, &segs[i..])),
+        Some((p, rest)) => match segs.split_first() {
+            Some((s, srest)) => {
+                let p: Vec<char> = p.chars().collect();
+                let s: Vec<char> = s.chars().collect();
+                segment_matches(&p, &s) && segments_match(rest, srest)
+            }
+            None => false,
+        },
+    }
+}
+
+/// One segment against one glob segment: `*` any run, `?` one character.
+fn segment_matches(p: &[char], s: &[char]) -> bool {
+    match p.split_first() {
+        None => s.is_empty(),
+        Some(('*', rest)) => (0..=s.len()).any(|i| segment_matches(rest, &s[i..])),
+        Some(('?', rest)) => !s.is_empty() && segment_matches(rest, &s[1..]),
+        Some((c, rest)) => s.first() == Some(c) && segment_matches(rest, &s[1..]),
+    }
+}
+
+/// `test_when: <run>` with `run` cut to 60 characters (59 and `…`), as `vc_cmd_label`
+/// in lib-verify-config.sh cuts a command check's name.
+fn test_when_label(run: &str) -> String {
+    let cut = if run.chars().count() <= 60 {
+        run.to_string()
+    } else {
+        let mut c: String = run.chars().take(59).collect();
+        c.push('…');
+        c
+    };
+    format!("test_when: {cut}")
+}
+
+/// The config's `[[test_when]]` entries with unique check names, each matched when
+/// `changed` is `None` (an unknown diff runs them all) or a changed path matches.
+fn test_when_plans(cfg: &VerifyConfig, changed: Option<&[String]>) -> Vec<TestWhenPlan> {
+    let mut used: HashSet<String> = HashSet::new();
+    cfg.test_when
+        .iter()
+        .map(|t| {
+            let base = test_when_label(&t.run);
+            let mut name = base.clone();
+            let mut n = 2;
+            while used.contains(&name) {
+                name = format!("{base} ({n})");
+                n += 1;
+            }
+            used.insert(name.clone());
+            let matched = changed.is_none_or(|changed| {
+                changed
+                    .iter()
+                    .any(|p| t.paths.iter().any(|g| path_glob_matches(g, p)))
+            });
+            TestWhenPlan {
+                name,
+                run: t.run.clone(),
+                repeat: t.repeat,
+                paths: t.paths.clone(),
+                matched,
+            }
+        })
+        .collect()
+}
+
 /// Decide the plan. `changed` is `None` when the diff failed: the fail-safe plan, every
-/// crate, validate, the script tests and the commands, with `unknown_diff`.
+/// crate, validate, the script tests, the commands and every `[[test_when]]` entry, with
+/// `unknown_diff`. A matched `[[test_when]]` entry keeps the plan from skipping.
 pub fn decide(
     changed: Option<&[String]>,
     cfg: &VerifyConfig,
@@ -239,8 +345,10 @@ pub fn decide(
         merge_base: None,
         changed: Vec::new(),
         warnings: Vec::new(),
+        test_when: Vec::new(),
     };
     let Some(changed) = changed else {
+        plan.test_when = test_when_plans(cfg, None);
         plan.unknown_diff = true;
         plan.crates = all_crates;
         plan.validate = true;
@@ -250,6 +358,8 @@ pub fn decide(
     };
     let changed = normalize_paths(changed);
     let templates = cfg.templates.as_str();
+    plan.test_when = test_when_plans(cfg, Some(changed.as_slice()));
+    let test_when_matched = plan.test_when.iter().any(|t| t.matched);
 
     plan.validate = changed.iter().any(|p| is_pipeline_file(p, templates));
     plan.smoke = changed.iter().any(|p| is_smoke_trigger(p, templates));
@@ -264,7 +374,7 @@ pub fn decide(
         plan.commands = changed
             .iter()
             .any(|p| !p.starts_with(".conductor/") && !p.ends_with(".md"));
-        if !plan.commands && !plan.validate {
+        if !plan.commands && !plan.validate && !test_when_matched {
             plan.skip = Some(SKIP_COMMANDS.to_string());
         }
         plan.changed = changed;
@@ -280,7 +390,7 @@ pub fn decide(
         .map(String::as_str)
         .filter(|p| is_rust_file(p))
         .collect();
-    if rust.is_empty() && !plan.validate && hits.is_empty() {
+    if rust.is_empty() && !plan.validate && hits.is_empty() && !test_when_matched {
         plan.skip = Some(SKIP_CARGO.to_string());
         plan.build = false;
         plan.changed = changed;
@@ -299,7 +409,8 @@ pub fn decide(
             .filter(|c| selected.contains(c.as_str()))
             .collect();
     }
-    // Otherwise pipeline files only: build conductor and validate, no per-crate checks.
+    // Otherwise pipeline files or a matched [[test_when]] only: build, validate when a
+    // pipeline file changed, no per-crate checks.
     plan.changed = changed;
     plan
 }
