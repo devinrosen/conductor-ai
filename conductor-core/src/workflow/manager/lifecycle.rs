@@ -596,23 +596,55 @@ pub fn set_dismissed(conn: &Connection, run_id: &str, dismissed: bool) -> Result
     Ok(())
 }
 
+/// What [`fail_workflow_run`] did to the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedRunWrite {
+    pub parent_run_id: String,
+    /// The run's status after the call.
+    pub status: WorkflowRunStatus,
+    /// Whether this call wrote `status`. `false` means the run had already ended and kept it.
+    pub written: bool,
+}
+
+/// Mark a run failed after its process ended badly, guarded like
+/// [`update_workflow_status_guarded`]:
+///
+/// - A `pending`, `running` or `waiting` run becomes `failed`.
+/// - A `cancelling` run becomes `cancelled`: its process has ended, so the cancel is done.
+/// - A run that already ended (`completed`, `cancelled`, `failed`, `stopped`) keeps its
+///   status, summary and error.
+///
+/// The written status carries `error_msg` as both summary and error.
 pub fn fail_workflow_run(
     conn: &Connection,
     workflow_run_id: &str,
     error_msg: &str,
-) -> Result<String> {
-    update_workflow_status(
-        conn,
-        workflow_run_id,
-        WorkflowRunStatus::Failed,
-        Some(error_msg),
-        Some(error_msg),
-    )?;
-    if let Ok(Some(run)) = super::queries::get_workflow_run(conn, workflow_run_id) {
-        Ok(run.parent_run_id.clone())
-    } else {
-        Err(ConductorError::InvalidInput(format!(
-            "Workflow run not found: {workflow_run_id}"
-        )))
-    }
+) -> Result<FailedRunWrite> {
+    let write = |status| {
+        update_workflow_status_guarded(
+            conn,
+            workflow_run_id,
+            status,
+            Some(error_msg),
+            Some(error_msg),
+        )
+    };
+    let (status, written) = match write(WorkflowRunStatus::Failed)? {
+        RunStatusWrite::Applied => (WorkflowRunStatus::Failed, true),
+        RunStatusWrite::Kept {
+            status: WorkflowRunStatus::Cancelling,
+        } => match write(WorkflowRunStatus::Cancelled)? {
+            RunStatusWrite::Applied => (WorkflowRunStatus::Cancelled, true),
+            RunStatusWrite::Kept { status } => (status, false),
+        },
+        RunStatusWrite::Kept { status } => (status, false),
+    };
+    let run = super::queries::get_workflow_run(conn, workflow_run_id)?.ok_or_else(|| {
+        ConductorError::InvalidInput(format!("Workflow run not found: {workflow_run_id}"))
+    })?;
+    Ok(FailedRunWrite {
+        parent_run_id: run.parent_run_id.clone(),
+        status,
+        written,
+    })
 }
