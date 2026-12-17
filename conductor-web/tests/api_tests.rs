@@ -2022,7 +2022,7 @@ async fn documented_errors_match_the_server() {
         (CANCEL, &["nope"], JSON, "", 404, JSON),
         (CANCEL, &[run], JSON, "", 500, JSON),
         (RESUME, &["nope"], JSON, "{}", 404, JSON),
-        (RESUME, &[run], JSON, "{}", 500, JSON),
+        (RESUME, &[run], JSON, "{}", 409, JSON),
         (RESUME, &[run], JSON, "{", 400, TEXT),
         (RESUME, &[run], JSON, r#"{"restart":"yes"}"#, 422, TEXT),
         (RESUME, &[run], TEXT, "{}", 415, TEXT),
@@ -2087,7 +2087,7 @@ async fn documented_errors_match_the_server() {
             let refused_answer = path == APPROVE || path == REJECT;
             if refused_answer && body.get("code").is_some() {
                 assert_keys(&body, &[&["error", "code", "waiting_gates"]]);
-            } else if path == RETRY && status != 422 {
+            } else if (path == RETRY && status != 422) || (path == RESUME && status == 409) {
                 assert_keys(&body, &[&["error", "code"]]);
             } else {
                 assert_keys(&body, &[&["error"]]);
