@@ -1,8 +1,9 @@
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
-use crate::git::{check_gh_output, check_output, git_in};
+use crate::git::{check_gh_output, check_output, git_in, output_within};
 use crate::github::MergedPr;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
@@ -207,18 +208,42 @@ pub(super) fn resolve_base_branch(repo_path: &str, configured_default: &str) -> 
     configured_default.to_string()
 }
 
+/// How long the queue's checkout sync waits for its fetch. It runs inline in the runner tick, so
+/// this stays well under the runner's stale-heartbeat limit.
+const CHECKOUT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Fetch `origin` and fast-forward the checkout at `repo_path`'s default branch to
 /// `origin/<default>`, as worktree creation does to its base (#3979). The queue runs its ready
 /// check from the checkout, so this makes the check load the pipeline base `origin` pins.
 ///
 /// A dirty checkout is never touched (only a warning says so); a checkout on another branch has
-/// only its local default branch fast-forwarded; a diverged one is left with a warning. A failed
-/// fetch is a warning, not an error. Returns the warnings.
+/// only its local default branch fast-forwarded; a diverged one is left with a warning. Only the
+/// default branch is fetched, for at most [`CHECKOUT_FETCH_TIMEOUT`]; a failed or timed-out fetch
+/// skips the update with a warning, not an error. Returns the warnings.
 pub(crate) fn sync_checkout_to_origin(
     repo_path: &str,
     configured_default: &str,
 ) -> Result<Vec<String>> {
+    sync_checkout_within(repo_path, configured_default, CHECKOUT_FETCH_TIMEOUT)
+}
+
+fn sync_checkout_within(
+    repo_path: &str,
+    configured_default: &str,
+    fetch_timeout: Duration,
+) -> Result<Vec<String>> {
     let base_branch = resolve_base_branch(repo_path, configured_default);
+    // A full refspec, so a branch name can't be read as an option.
+    let refspec = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
+    let fetch = output_within(
+        git_in(repo_path).args(["fetch", "--no-tags", "origin", &refspec]),
+        fetch_timeout,
+    );
+    if let Some(reason) = fetch_failure(fetch) {
+        return Ok(vec![format!(
+            "could not fetch '{base_branch}' from origin, so the checkout wasn't updated: {reason}"
+        )]);
+    }
     let update = ensure_base_up_to_date_with_fetch_control(
         repo_path,
         &base_branch,
@@ -227,7 +252,7 @@ pub(crate) fn sync_checkout_to_origin(
             pre_verified_clean: false,
             require_remote_base: false,
         },
-        true,
+        false,
     )?;
     Ok(update.warnings)
 }
@@ -1475,5 +1500,36 @@ mod tests {
                 .as_deref(),
             Some("0.33.1")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_checkout_gives_up_on_a_hung_remote() {
+        use crate::test_helpers::{git_fixture, git_rev, lagging_checkout};
+        let dir = TempDir::new().unwrap();
+        let checkout = lagging_checkout(dir.path());
+        git_fixture(
+            &checkout,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                "sleep 30; git-upload-pack",
+            ],
+        );
+        let before = git_rev(&checkout, "HEAD");
+
+        let started = std::time::Instant::now();
+        let warnings = sync_checkout_within(
+            checkout.to_str().unwrap(),
+            "main",
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            warnings.iter().any(|w| w.contains("timed out")),
+            "{warnings:?}"
+        );
+        assert_eq!(git_rev(&checkout, "HEAD"), before);
     }
 }

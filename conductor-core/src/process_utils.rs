@@ -3,6 +3,19 @@
 // Re-export moved functions from runkon-runtimes
 pub use runkon_runtimes::process_utils::{cancel_subprocess, pid_is_alive};
 
+/// Kill the whole process group led by `pid` (best effort).
+#[cfg(unix)]
+pub(crate) fn kill_process_group(pid: u32) {
+    // SAFETY: plain syscall; a negative pid targets the process group. ESRCH
+    // (group already gone) is harmless and ignored.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_process_group(_pid: u32) {}
+
 /// Returns the OS-recorded start time of the given process, or `None` if the
 /// information is unavailable (sysctl error, process not found, or non-macOS).
 ///

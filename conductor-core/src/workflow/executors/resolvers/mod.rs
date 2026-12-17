@@ -6,6 +6,7 @@ pub(in crate::workflow) use human_approval::{HumanApprovalGateResolver, HumanGat
 pub(in crate::workflow) use pr_approval::PrApprovalGateResolver;
 pub(in crate::workflow) use pr_checks::PrChecksGateResolver;
 
+use crate::process_utils::kill_process_group;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -162,19 +163,6 @@ pub(super) fn run_gh_json(
     }
     run_json_command(cmd, GH_TIMEOUT)
 }
-
-/// Kill the whole process group led by `pid` (best effort).
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // SAFETY: plain syscall; a negative pid targets the process group. ESRCH
-    // (group already gone) is harmless and ignored.
-    unsafe {
-        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
 
 /// Kill the child's process group, then the child itself, and reap it.
 fn kill_and_reap(child: &mut std::process::Child) {
