@@ -1364,7 +1364,10 @@ fn a_sign_off_finding_is_never_a_plan_decision() {
 
 #[test]
 fn a_previous_sign_off_finding_is_carried_with_its_flag_when_test_coverage_did_not_run() {
-    let a = agg(vec![rev("review-architecture", true, json!([])), prev_sign_off()]);
+    let a = agg(vec![
+        rev("review-architecture", true, json!([])),
+        prev_sign_off(),
+    ]);
     assert!(!a.overall_approved);
     let f = &a.blocking_findings[0];
     assert_eq!(f.sign_off, Some(true));
@@ -1386,7 +1389,10 @@ fn a_previous_sign_off_finding_is_carried_when_test_coverage_output_is_unreadabl
 
 #[test]
 fn a_previous_sign_off_finding_is_set_aside_when_test_coverage_ran_and_did_not_raise_it() {
-    let a = agg(vec![rev("review-test-coverage", true, json!([])), prev_sign_off()]);
+    let a = agg(vec![
+        rev("review-test-coverage", true, json!([])),
+        prev_sign_off(),
+    ]);
     assert!(a.overall_approved, "{a:?}");
     assert!(a.blocking_findings.is_empty());
     assert!(a

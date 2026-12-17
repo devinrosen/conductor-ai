@@ -113,7 +113,11 @@ func handlesLongInput() async throws {}
 "#;
     assert_eq!(
         names("Tests/TokenTests.swift", src),
-        vec!["testAcceptsValidToken", "parsesEmptyInput", "handlesLongInput"]
+        vec![
+            "testAcceptsValidToken",
+            "parsesEmptyInput",
+            "handlesLongInput"
+        ]
     );
 }
 
@@ -148,7 +152,10 @@ fn configured_patterns_add_to_the_built_ins_in_matching_files_only() {
     let found = extract_tests("app/src/FooTest.kt", src, std::slice::from_ref(&kt));
     assert_eq!(found, vec![("returnsOk".to_string(), 1)]);
     assert!(extract_tests("app/src/Foo.java", src, std::slice::from_ref(&kt)).is_empty());
-    assert!(is_candidate("app/src/FooTest.kt", std::slice::from_ref(&kt)));
+    assert!(is_candidate(
+        "app/src/FooTest.kt",
+        std::slice::from_ref(&kt)
+    ));
     assert!(!is_candidate("app/src/Foo.java", std::slice::from_ref(&kt)));
     // A pattern matching what a built-in finds doesn't count it twice.
     let rs = pattern(&["**/*.rs"], r"fn\s+(\w+)");
@@ -194,7 +201,10 @@ fn runkon_274s_renames_pair_and_read_as_flipped() {
 
     let old = "#[test]\nfn resume_re_runs_the_stopping_script_step() {}\n\n#[test]\nfn resume_re_runs_a_call_workflow_step_whose_child_stopped() {}\n";
     let new = "#[test]\nfn resume_refuses_a_run_whose_call_workflow_child_stopped() {}\n\n#[test]\nfn resume_refuses_a_run_a_script_step_stopped() {}\n";
-    let r = classify(&[modified("runkon-flow/src/engine/tests.rs", old, new)], &[]);
+    let r = classify(
+        &[modified("runkon-flow/src/engine/tests.rs", old, new)],
+        &[],
+    );
     assert!(r.removed.is_empty() && r.renamed.is_empty() && r.moved.is_empty());
     assert_eq!(
         r.flipped,
@@ -218,14 +228,20 @@ fn runkon_274s_renames_pair_and_read_as_flipped() {
 #[test]
 fn opposite_words_and_one_sided_negation_flip_and_others_do_not() {
     assert!(is_flip("testAcceptsValidToken", "testRejectsValidToken"));
-    assert!(is_flip("allows access for admins", "denies access for admins"));
+    assert!(is_flip(
+        "allows access for admins",
+        "denies access for admins"
+    ));
     assert!(is_flip("returns_ok_for_empty", "returns_err_for_empty"));
     assert!(is_flip("build_succeeds", "build_fails"));
     assert!(is_flip("shows_the_banner", "does_not_show_the_banner"));
     assert!(is_flip("retries on timeout", "never retries on timeout"));
     assert!(is_flip("it doesn't retry", "it retries"));
     // A rename that keeps the expectation.
-    assert!(!is_flip("parses_empty_input", "parses_an_empty_input_string"));
+    assert!(!is_flip(
+        "parses_empty_input",
+        "parses_an_empty_input_string"
+    ));
     // Both sides negated, or the same word on both sides.
     assert!(!is_flip("does_not_retry_twice", "never_retries_twice"));
     assert!(!is_flip("rejects_bad_token", "rejects_a_bad_token"));
@@ -236,7 +252,8 @@ fn opposite_words_and_one_sided_negation_flip_and_others_do_not() {
 #[test]
 fn a_body_only_edit_and_an_added_test_report_nothing() {
     let old = "#[test]\nfn keeps_order() {\n    assert!(true);\n}\n";
-    let new = "#[test]\nfn keeps_order() {\n    assert_eq!(1, 1);\n}\n\n#[test]\nfn handles_empty() {}\n";
+    let new =
+        "#[test]\nfn keeps_order() {\n    assert_eq!(1, 1);\n}\n\n#[test]\nfn handles_empty() {}\n";
     let r = classify(&[modified("src/a.rs", old, new)], &[]);
     assert!(r.is_empty(), "{r:?}");
     assert_eq!(r.section(), "");

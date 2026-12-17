@@ -521,10 +521,16 @@ fn a_removed_tests_section_is_inserted_before_risks_else_before_closes_else_at_t
             REMOVED_TESTS_HEADING,
             REMOVED
         ),
-        format!("## Summary\n\ns\n\n{REMOVED}\n\n## Risks and open questions\n\n- r\n\nCloses #2\n")
+        format!(
+            "## Summary\n\ns\n\n{REMOVED}\n\n## Risks and open questions\n\n- r\n\nCloses #2\n"
+        )
     );
     assert_eq!(
-        replace_section("## Summary\n\ns\n\nCloses #7", REMOVED_TESTS_HEADING, REMOVED),
+        replace_section(
+            "## Summary\n\ns\n\nCloses #7",
+            REMOVED_TESTS_HEADING,
+            REMOVED
+        ),
         format!("## Summary\n\ns\n\n{REMOVED}\n\nCloses #7\n")
     );
     assert_eq!(

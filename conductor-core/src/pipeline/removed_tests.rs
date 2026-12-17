@@ -404,7 +404,9 @@ fn js_tests(content: &str) -> Vec<(String, usize)> {
 
 // --- classification ----------------------------------------------------------------------
 
-const STOP_WORDS: &[&str] = &["a", "an", "the", "of", "to", "when", "is", "it", "should", "test"];
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "of", "to", "when", "is", "it", "should", "test",
+];
 
 const NEGATIONS: &[&str] = &[
     "not", "never", "no", "doesnt", "cannot", "without", "dont", "isnt", "wont", "cant",
