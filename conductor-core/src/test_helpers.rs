@@ -1141,6 +1141,52 @@ pub fn write_fixture(root: &Path, rel: &str, content: impl AsRef<[u8]>) {
     std::fs::write(p, content).unwrap();
 }
 
+/// A checkout at `<root>/checkout` that lags its bare origin `<root>/origin.git` (#3979): the
+/// checkout's `main` pins pipeline base `0.32.0` and has a `qualify-ticket-comment` without the
+/// `queue_blockers` input; a later commit on origin (pushed from `<root>/other`) pins `0.33.1`
+/// and adds the input. The checkout also tracks `notes.txt`, for a test to dirty. Returns the
+/// checkout's path.
+pub fn lagging_checkout(root: &Path) -> PathBuf {
+    let def = |blockers: &str| {
+        format!(
+            "workflow qualify-ticket-comment {{\n  meta {{\n    description = \"test\"\n    \
+             trigger = \"manual\"\n    targets = [\"ticket\"]\n  }}\n  inputs {{\n    \
+             ticket_id required{blockers}\n  }}\n  script check {{\n    run = \"true.sh\"\n  }}\n}}\n"
+        )
+    };
+    let def_path = ".conductor/workflows/qualify-ticket-comment.wf";
+    let bare = bare_remote_with_commit(root, "origin");
+    git_fixture(root, &["clone", "-q", &bare, "checkout"]);
+    let checkout = root.join("checkout");
+    write_fixture(&checkout, ".conductor/pipeline.toml", "base = \"0.32.0\"\n");
+    write_fixture(&checkout, def_path, def(""));
+    write_fixture(&checkout, "notes.txt", "notes\n");
+    git_fixture(&checkout, &["add", "-A"]);
+    git_fixture(&checkout, &["commit", "-q", "-m", "pin 0.32.0"]);
+    git_fixture(&checkout, &["push", "-q", "origin", "HEAD:main"]);
+
+    git_fixture(root, &["clone", "-q", &bare, "other"]);
+    let other = root.join("other");
+    write_fixture(&other, ".conductor/pipeline.toml", "base = \"0.33.1\"\n");
+    write_fixture(&other, def_path, def("\n    queue_blockers default = \"\""));
+    git_fixture(&other, &["add", "-A"]);
+    git_fixture(&other, &["commit", "-q", "-m", "pin 0.33.1"]);
+    git_fixture(&other, &["push", "-q", "origin", "HEAD:main"]);
+    checkout
+}
+
+/// The commit `rev` names in the repo at `dir`.
+pub fn git_rev(dir: &Path, rev: &str) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git rev-parse {rev}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 /// The worktree repo-layer scenarios (#3568), shared by every artifact loader. `write` puts
 /// one artifact whose content is the given marker under `<root>/.conductor/<subdir>`, and
 /// `load(worktree, checkout, base)` returns the marker of the copy a lookup finds.

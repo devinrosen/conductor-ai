@@ -25,7 +25,7 @@
 //! An item's check is in `queue_items.check_*` ([`ItemCheck`]): `NULL` when the item isn't
 //! checked at all (the check was turned off, or the item predates it).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -60,6 +60,9 @@ pub const BLOCKERS_INPUT: &str = "queue_blockers";
 /// How often a held ticket is re-read for a change when no sync showed one. The sync doesn't
 /// fetch comments, so this is what catches an answer given in a comment.
 pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often the runner brings a repo's checkout up to date with `origin` before a ready check
+/// (#3979): the checks of one tick fetch once.
+pub const CHECKOUT_SYNC_EVERY: Duration = Duration::from_secs(60);
 /// The most held tickets re-read from GitHub in one tick; the others wait for the next.
 const MAX_REREADS_PER_TICK: usize = 2;
 /// The longest park reason a held ticket gets; its full questions are in `check.questions`.
@@ -923,7 +926,8 @@ fn check_item(
         None,
         Some(&fingerprint),
     )?;
-    let inputs = check_inputs(conn, config, host, item, &repo);
+    sync_checkout_before_check(conn, config, host, state, &repo);
+    let inputs = check_inputs(conn, config, host, state, item, &repo);
     match host.launch_check(conn, config, item, &repo, &admitted, &inputs) {
         Ok(run_id) => {
             set_check(
@@ -950,13 +954,88 @@ fn check_item(
     Ok(true)
 }
 
+/// Bring `repo`'s checkout up to date with `origin/<default branch>` before a check runs from
+/// it ([`QueueHost::sync_checkout`]), at most once per [`CHECKOUT_SYNC_EVERY`] per repo, so the
+/// check loads the base `origin` pins rather than a lagging checkout's (#3979). Logs each warning,
+/// and a checkout whose pin still differs from `origin`'s. Returns whether it synced.
+pub(super) fn sync_checkout_before_check(
+    conn: &Connection,
+    config: &Config,
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    repo: &crate::repo::Repo,
+) -> bool {
+    let now = host.now();
+    let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
+    if state
+        .checkout_synced
+        .get(&repo.id)
+        .is_some_and(|at| now - *at < every)
+    {
+        return false;
+    }
+    state.checkout_synced.insert(repo.id.clone(), now);
+    for w in host.sync_checkout(conn, config, repo) {
+        tracing::warn!("queue: checkout of {}: {w}", repo.slug);
+    }
+    if let Some(msg) = pin_lag_warning(repo) {
+        tracing::warn!("queue: {msg}");
+    }
+    true
+}
+
+/// A warning when `repo`'s checkout pins another pipeline base than `origin/<default branch>`
+/// does, after the checkout couldn't be fast-forwarded. `None` when they match or either can't be
+/// read: this is best effort.
+pub(super) fn pin_lag_warning(repo: &crate::repo::Repo) -> Option<String> {
+    let root = std::path::Path::new(&repo.local_path);
+    let remote_ref = format!("origin/{}", repo.default_branch);
+    let local = crate::pipeline::pin::read_pin(root).ok()?;
+    let remote = crate::pipeline::pin::read_pin_at_ref(root, &remote_ref).ok()?;
+    if local == remote {
+        return None;
+    }
+    let show = |p: &Option<String>| p.clone().unwrap_or_else(|| "none".to_string());
+    Some(format!(
+        "the ready check of {} runs on the checkout's base {}, but {remote_ref} pins {}; the \
+         checkout couldn't be fast-forwarded, so the check may lack inputs the newer base has",
+        repo.slug,
+        show(&local),
+        show(&remote)
+    ))
+}
+
+/// Log, once per runner and repo, that `repo`'s [`CHECK_WORKFLOW`] doesn't declare
+/// [`BLOCKERS_INPUT`], naming the base it loaded (#3979). Returns whether it logged.
+pub(super) fn note_blockers_input_missing(
+    logged: &mut HashSet<String>,
+    repo: &crate::repo::Repo,
+) -> bool {
+    if !logged.insert(repo.id.clone()) {
+        return false;
+    }
+    let base = match crate::pipeline::pin::read_pin(std::path::Path::new(&repo.local_path)) {
+        Ok(Some(v)) => v,
+        Ok(None) => "unpinned".to_string(),
+        Err(_) => "unknown".to_string(),
+    };
+    tracing::warn!(
+        "the ready check of {} predates {BLOCKERS_INPUT} (base {base}); blockers the queue waits \
+         for can hold tickets",
+        repo.slug
+    );
+    true
+}
+
 /// The extra inputs of `item`'s check: [`BLOCKERS_INPUT`] when the repo's [`CHECK_WORKFLOW`]
 /// declares it. Never fails: a definition that doesn't load, or blockers that can't be read, are
-/// logged and leave the input out, so the check runs as it did before #3921.
+/// logged and leave the input out, so the check runs as it did before #3921. A definition without
+/// the input is logged once per repo ([`note_blockers_input_missing`]).
 fn check_inputs(
     conn: &Connection,
     config: &Config,
     host: &dyn QueueHost,
+    state: &mut RunnerState,
     item: &QueueItem,
     repo: &crate::repo::Repo,
 ) -> HashMap<String, String> {
@@ -973,7 +1052,9 @@ fn check_inputs(
                 ),
             }
         }
-        Ok(_) => {}
+        Ok(_) => {
+            note_blockers_input_missing(&mut state.blockers_input_missing_logged, repo);
+        }
         // The launch reports a definition it can't load.
         Err(e) => tracing::warn!(
             "{label}: couldn't load {CHECK_WORKFLOW} to see whether it has the \
@@ -1155,6 +1236,44 @@ pub fn held_questions(items: &[QueueItem]) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn repo_at(path: &std::path::Path) -> crate::repo::Repo {
+        crate::repo::Repo {
+            id: "r1".into(),
+            slug: "alpha".into(),
+            local_path: path.to_string_lossy().to_string(),
+            remote_url: String::new(),
+            default_branch: "main".into(),
+            workspace_dir: String::new(),
+            created_at: String::new(),
+            model: None,
+            allow_agent_issue_creation: false,
+            runtime_overrides: None,
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_couldnt_be_fast_forwarded_is_named_with_both_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = crate::test_helpers::lagging_checkout(dir.path());
+        std::fs::write(checkout.join("notes.txt"), "edited\n").unwrap();
+        let repo = repo_at(&checkout);
+        crate::worktree::sync_checkout_to_origin(&repo.local_path, "main").unwrap();
+        let warning = pin_lag_warning(&repo).expect("the pins differ");
+        assert!(warning.contains("checkout's base 0.32.0"), "{warning}");
+        assert!(warning.contains("origin/main pins 0.33.1"), "{warning}");
+
+        // Once the checkout is clean, the sync fast-forwards it and the pins agree.
+        crate::test_helpers::git_fixture(&checkout, &["checkout", "--", "notes.txt"]);
+        crate::worktree::sync_checkout_to_origin(&repo.local_path, "main").unwrap();
+        assert_eq!(pin_lag_warning(&repo), None);
+    }
+
+    #[test]
+    fn a_checkout_that_isnt_a_git_repo_gets_no_pin_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(pin_lag_warning(&repo_at(dir.path())), None);
+    }
 
     const BOT: &str = "conductor-ai-reviewer[bot]";
 

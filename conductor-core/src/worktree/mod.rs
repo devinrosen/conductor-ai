@@ -7,7 +7,7 @@ mod tests;
 
 pub(crate) use git_helpers::{
     clone_repo, lookup_merged, merged_prs_by_remote, skip_for_live_run, skip_for_local_work,
-    tracked_changes,
+    sync_checkout_to_origin, tracked_changes,
 };
 pub use git_helpers::{list_remote_branches, MainHealthStatus};
 pub use manager::{

@@ -691,6 +691,12 @@ verdict.
   holds it, and ticket runs, until the window resets (see [Admission holds](#admission-holds)). A
   check run that hits the usage limit isn't a failure: its waiter resumes it, or, when no resume
   is coming, the check is due again after the reset.
+- **A current base.** The check runs from the repo's registered checkout, so it loads the
+  pipeline base that checkout pins. Before a check, the runner fetches `origin` and fast-forwards
+  the checkout's default branch to `origin/<default>`, as `worktree create` does, at most once a
+  minute per repo (#3979). A checkout with uncommitted changes is left alone, as is one that has
+  diverged; the runner logs why, and logs a warning naming both pins when the checkout's still
+  differs from `origin`'s.
 - **The verdict** is *ready*, or *not ready* with the assessment's questions (`has_open_questions`
   or `should_close`, as `apply-qualification-label.sh` reads them). It is stored per ticket with
   a fingerprint of the ticket's title, body and comments, leaving out the check's own comment
@@ -707,13 +713,14 @@ verdict.
   planned, and questions that can't be answered until the blocker's code exists (each names the
   blocker). Other open questions hold the ticket for themselves, not for its blocker. A repo
   whose `qualify-ticket-comment` predates the input isn't given it and gets the old rule: any
-  open blocker holds the ticket. A held ticket isn't checked again by itself when its blocker
+  open blocker holds the ticket, and the runner logs that once per repo, naming the base. A held ticket isn't checked again by itself when its blocker
   merges; edit or comment on it, or approve it.
 - **Not ready.** The item is held: parked as *not-ready*, with the reason
   `not ready: <its first question>` and every question in `check.questions`. It needs a person
   (`needs_person` true, `queue wait` returns `parked` with the cause `not_ready`). The items
   that depend on it wait behind it; the others go on. `queue status` shows a few lines of the
-  questions under the item.
+  questions under the item, and its `waiting_on` lists the blockers it will wait for once it is
+  started, as for a pending item (#3979).
 - **All together.** Once no check is due or in flight, one `queue.items_not_ready` notification
   lists every held ticket with its first question ([notification hooks](notification-hooks.md)).
   Held tickets get no `queue.item_parked`. The same set isn't announced twice; a ticket held
