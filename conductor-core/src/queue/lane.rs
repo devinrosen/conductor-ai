@@ -182,11 +182,9 @@ fn at_human_gate(conn: &Connection, run_id: &str) -> Result<bool> {
 pub(super) fn claim_merge(conn: &Connection, item_id: &str) -> Result<bool> {
     let tx = immediate(conn)?;
     let items = list_items(&tx)?;
-    let approved = items.iter().any(|i| {
-        i.id == item_id
-            && i.state == QueueState::Approved
-            && i.may_finish()
-    });
+    let approved = items
+        .iter()
+        .any(|i| i.id == item_id && i.state == QueueState::Approved && i.may_finish());
     if !approved || Lanes::read(&tx, &items, false)?.blocker(item_id).is_some() {
         return Ok(false);
     }

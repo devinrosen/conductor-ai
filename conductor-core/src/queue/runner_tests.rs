@@ -7161,7 +7161,12 @@ fn a_held_item_that_fails_shows_its_failure_not_the_hold() {
 
 #[test]
 fn a_hold_keeps_waiting_while_the_other_item_is_still_on_its_way() {
-    for case in ["being fixed", "retry after", "dependency", "held for a person"] {
+    for case in [
+        "being fixed",
+        "retry after",
+        "dependency",
+        "held for a person",
+    ] {
         let f = Fixture::new(3);
         f.hold("alpha#1", "alpha#2").unwrap();
         let two = f.item(2).id;
