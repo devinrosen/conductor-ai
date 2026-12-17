@@ -126,15 +126,7 @@ mod tests {
         claim: Option<Claim>,
     ) -> NeedsYouEntry {
         NeedsYouEntry {
-            request: PersonRequest {
-                asks: kind.asks(),
-                kind,
-                subject,
-                asker: None,
-                since: since.into(),
-                actions: vec![],
-                claim,
-            },
+            request: PersonRequest::new(kind, subject, None, since.into(), vec![], claim),
             about,
         }
     }

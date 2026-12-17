@@ -899,6 +899,15 @@
         ],
         "type": "string"
       },
+      "Eligible": {
+        "description": "Who may act on a request: only a person, only an agent, or either. Generic: it names no\nconductor type. Nothing claims an `Agent` or `Either` request yet (#3941).",
+        "enum": [
+          "person",
+          "agent",
+          "either"
+        ],
+        "type": "string"
+      },
       "ErrorResponse": {
         "description": "The JSON body of every error a handler answers.",
         "properties": {
@@ -1464,18 +1473,23 @@
               "subject": {
                 "$ref": "#/components/schemas/Subject",
                 "description": "The work that waits."
+              },
+              "who": {
+                "$ref": "#/components/schemas/Eligible",
+                "description": "Who may act: `person`, `agent` or `either`. Set only from `kind`, by `who_may_act`."
               }
             },
             "required": [
               "subject",
               "asks",
+              "who",
               "since",
               "actions"
             ],
             "type": "object"
           }
         ],
-        "description": "A request for a person to act."
+        "description": "A request for a person to act. Built with `PersonRequest::new`, which sets `who`."
       },
       "PersonRequestKind": {
         "description": "What a person is asked to do. Serialized as a top-level string `kind`, with any data\n(such as `criteria_count`) beside it.",

@@ -5314,6 +5314,7 @@ fn needs_you_lists_every_open_request() {
     let requests = got["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 2, "{got:#}");
     assert_eq!(requests[0]["request"]["kind"], "failed");
+    assert_eq!(requests[0]["request"]["who"], "person");
     assert_eq!(requests[0]["request"]["claim"]["note"], "lint");
     assert_eq!(requests[0]["about"]["ticket"], "8");
     assert_eq!(requests[1]["request"]["kind"], "question");

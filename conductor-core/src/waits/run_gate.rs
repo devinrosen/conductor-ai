@@ -106,15 +106,14 @@ pub(super) fn gate_request(
         Some(at) => at.clone(),
         None => run_started_at(conn, &step.workflow_run_id)?.unwrap_or_default(),
     };
-    Ok(Some(PersonRequest {
-        asks: kind.asks(),
+    Ok(Some(PersonRequest::new(
         kind,
         subject,
         asker,
         since,
-        actions: gate_actions(&step.workflow_run_id, &step.id),
-        claim: None,
-    }))
+        gate_actions(&step.workflow_run_id, &step.id),
+        None,
+    )))
 }
 
 fn run_started_at(conn: &Connection, run_id: &str) -> Result<Option<String>> {
