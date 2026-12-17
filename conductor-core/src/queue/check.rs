@@ -1435,6 +1435,38 @@ mod tests {
         assert!(output.contains("Removals checked"), "{output}");
     }
 
+    /// A gate overwrites `gate_feedback` and adds nothing to `prior_contexts`, so a
+    /// re-assessment keeps an earlier gate's answer only through the earlier assessments'
+    /// "Clarifications accepted" sections (#4007).
+    #[test]
+    fn the_brief_carries_earlier_gate_answers_forward() {
+        let prompt = include_str!("../../../.conductor/agents/assess-ticket-readiness.md");
+        let reassessment = prompt
+            .split("{{#if gate_feedback}}")
+            .nth(1)
+            .and_then(|rest| rest.split("{{/if}}").next())
+            .expect("gate_feedback block");
+        for needed in ["{{prior_contexts}}", "Clarifications accepted"] {
+            assert!(reassessment.contains(needed), "{needed}: {reassessment}");
+        }
+        let output = prompt.split("**Output:**").nth(1).expect("output");
+        assert!(output.contains("Clarifications accepted"), "{output}");
+
+        fn gate_prompt(wf: &str) -> &str {
+            wf.split("gate human_review")
+                .nth(1)
+                .and_then(|rest| rest.split("prompt").nth(1))
+                .and_then(|rest| rest.split('"').nth(1))
+                .expect("human_review gate prompt")
+        }
+        let wf = gate_prompt(include_str!(
+            "../../../.conductor/workflows/qualify-ticket.wf"
+        ));
+        let wft = gate_prompt(include_str!("../../templates/qualify-ticket.wft"));
+        assert!(wf.contains("add it to the issue"), "{wf}");
+        assert_eq!(wf, wft);
+    }
+
     #[test]
     fn check_states_round_trip() {
         for state in CheckState::ALL {
