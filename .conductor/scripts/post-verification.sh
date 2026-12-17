@@ -107,7 +107,7 @@ trap 'rm -f "${BODY_FILE}"' EXIT
 # Evidence is agent text: keep table cells to one line and escape the separator.
 echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" "${CRITERIA_JQ_DEFS}"'
   # No HTML comment opener from agent text: the comment is posted as a trusted author, so one
-  # could forge a pipeline marker.
+  # could forge a pipeline marker. Every agent-written field goes through it (#3989).
   def inert: tostring | gsub("<!--"; "&lt;!--");
   def cell: inert | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
   # A check read from CI links its job (#3684). The link is agent text, so only a plain
@@ -138,9 +138,9 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
    | "### Other defects", "", (.[] | "- \(.)"), ""),
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",
-     ((.checks)[] | "<details><summary>\(.result | ascii_upcase): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "" | inert)\n```\n\n</details>")
+     ((.checks)[] | "<details><summary>\(.result | ascii_upcase | inert): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "" | inert)\n```\n\n</details>")
    else empty end),
-  (if ((.run_ids // []) | length) > 0 then "", "Dry-run smoke runs: " + ((.run_ids) | map("`\(.)`") | join(", ")) else empty end)
+  (if ((.run_ids // []) | length) > 0 then "", "Dry-run smoke runs: " + ((.run_ids) | map("`\(inert)`") | join(", ")) else empty end)
 ' > "${BODY_FILE}"
 
 if [ "${DRY_RUN:-}" = "true" ]; then
