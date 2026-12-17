@@ -5430,7 +5430,11 @@ fn test_fail_workflow_run_fails_a_live_run() {
             .unwrap()
             .unwrap();
         assert_eq!(row.status, WorkflowRunStatus::Failed, "{start}");
-        assert_eq!(row.result_summary.as_deref(), Some("process ended"), "{start}");
+        assert_eq!(
+            row.result_summary.as_deref(),
+            Some("process ended"),
+            "{start}"
+        );
         assert_eq!(row.error.as_deref(), Some("process ended"), "{start}");
         assert!(row.ended_at.is_some(), "{start}");
     }
