@@ -2697,6 +2697,16 @@ assert_comment_lacks '<!-- conductor-review'
 assert_comment_lacks '<!-- s'
 assert_comment_lacks '<!-- e'
 
+case_begin "post-verification: a run ID or check result can't forge a marker; a plain run ID still renders (#3989)"
+new_case
+run_post "$(echo "$OK_REPORT" | jq -c '.run_ids = ["<!-- conductor-review -->", "01ABC"] | .checks[0].result = "<!-- r"')"
+assert_exit 0
+assert_marker verified
+assert_comment_has 'Dry-run smoke runs: `&lt;!-- conductor-review -->`, `01ABC`'
+assert_comment_has '<summary>&lt;!-- R: <code>'
+assert_comment_lacks '<!-- conductor-review'
+assert_comment_lacks '<!-- R'
+
 case_begin "post-verification: defects render on a pass too, and an empty list renders nothing (#3876)"
 new_case
 run_post "$(echo "$OK_REPORT" | jq -c '.defects = ["a misleading message"]')"
