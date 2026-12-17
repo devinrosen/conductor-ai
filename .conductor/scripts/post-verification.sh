@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # post-verification.sh — posts verify-and-merge's report on the PR (#3407), and stops
 # the run when verification failed or was incomplete.
-# Env vars: PRIOR_OUTPUT (verify-acceptance's structured output), PR_NUMBER, HEAD_SHA
+# Env vars: PRIOR_OUTPUT (verify-acceptance's structured output), SUITE_REPORT (below), PR_NUMBER, HEAD_SHA
 # (from check-pr-ready), DRY_RUN (print the comment instead of posting it).
 #
 # Fails closed: an unreadable report, a verified report with a failed criterion, a head that moved, or a working tree the agent
@@ -27,6 +27,16 @@
 # check), a failure refuses with "verification failed after one fix attempt", and never tries
 # another fix.
 # The report renders the verifier's optional `defects` (smaller problems that fail nothing).
+#
+# A path-triggered suite that failed after a base merge (#3980):
+# SUITE_REPORT: merged-suites.sh's suite_report. When it is non-empty and not an unfilled
+# `{{...}}` placeholder (a workflow copy without the step; only a value that starts with `{{`,
+# since a real report holds raw test output that may contain it), it is the report, used instead of
+# PRIOR_OUTPUT: verified false, no criteria, a failed check per failing suite and
+# suite_failure true (verify-acceptance was skipped). The comment says the criteria weren't
+# checked because the suite failed first, and the stop reason and the try_fix context name the
+# suite and its failing tests. AUTO_FIX, AFTER_FIX and SHOWN_CRITERIA apply as to any failed
+# verification. An empty value is the old behaviour.
 #
 # A criterion's status is read through lib-criteria.sh. The report marks the criteria that need
 # a person before the merge and those that can only be checked after it (#3778); neither stops
@@ -69,6 +79,14 @@ AFTER_FIX=$(flag AFTER_FIX)
 if [ -n "${SHOWN_CRITERIA+set}" ]; then
   echo "${SHOWN_CRITERIA}" | jq -e 'type == "array"' >/dev/null 2>&1 \
     || fail "could not read the criteria shown at human_review; nothing was merged"
+fi
+
+SUITE_FAILED=""
+if [ -n "${SUITE_REPORT:-}" ] && [[ "${SUITE_REPORT}" != "{{"* ]]; then
+  echo "${SUITE_REPORT}" | jq -e '.suite_failure == true and .verified == false' >/dev/null 2>&1 \
+    || fail "the path-triggered suite report is unreadable; nothing was merged"
+  PRIOR_OUTPUT="${SUITE_REPORT}"
+  SUITE_FAILED=1
 fi
 
 echo "${PRIOR_OUTPUT:-}" | jq -e '(.verified | type) == "boolean" and (.criteria | type) == "array" and all(.criteria[]; type == "object")' >/dev/null 2>&1 \
@@ -125,15 +143,17 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   (if $after_fix == "true" then "This is the second verification, after one fix attempt; the first report is above.", "" else empty end),
   (.summary // "" | inert),
   "",
+  (if .suite_failure == true then "A path-triggered test suite failed on this head after the base merge, so verify-acceptance didn\u0027t run and the acceptance criteria weren\u0027t checked.", "" else empty end),
   (if $try_fix == "true" then "The run tries one fix; a second report follows.", "" else empty end),
   count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
   count_line("after_merge"; "can only be checked after the merge."; "can only be checked after the merge."),
-  "### Acceptance criteria",
-  "",
-  "| Criterion | Status | Evidence |",
-  "| --- | --- | --- |",
-  (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
-  "",
+  (if .suite_failure == true and (.criteria | length) == 0 then empty else
+    "### Acceptance criteria",
+    "",
+    "| Criterion | Status | Evidence |",
+    "| --- | --- | --- |",
+    (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
+    "" end),
   ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | inert | gsub("\r?\n"; " ")) | select(length > 0)
    | "### Other defects", "", (.[] | "- \(.)"), ""),
   (if ((.checks // []) | length) > 0 then
@@ -168,6 +188,12 @@ if [ "${VERDICT}" = "incomplete" ]; then
   # The brief starts such a summary with "verification incomplete:"; don't say it twice.
   refuse "verification incomplete: $(echo "${PRIOR_OUTPUT}" | jq -r '(.summary // "see the report") | tostring | sub("^verification incomplete:\\s*"; ""; "i")'); nothing failed, so a resume or a hand merge is safe once the cut-short check passes; PR #${PR_NUMBER} left open"
 fi
+# SUITES: for a suite report, the failing suites as `<check> (failing tests: a, b)`.
+SUITES=""
+if [ -n "${SUITE_FAILED}" ]; then
+  SUITES=$(echo "${PRIOR_OUTPUT}" | jq -r '[ (.checks // [])[] | select(type == "object") | select((.result // "") == "fail")
+    | "\(.command // "a suite") (failing tests: \(if (.tests // "") == "" then "not recognised in the output" else .tests end))" ] | join("; ")')
+fi
 if [ "${TRY_FIX}" = "true" ]; then
   # Evidence and excerpts are cut short, so the report fits in a workflow input and a prompt.
   FIRST=$(echo "${PRIOR_OUTPUT}" | jq -c --arg sha "${HEAD_SHA}" "${CRITERIA_JQ_DEFS}"'
@@ -180,12 +206,19 @@ if [ "${TRY_FIX}" = "true" ]; then
         | {command: ((.command // "") | short(500)), excerpt: ((.excerpt // "") | short(1500))} ],
       defects: [ (.defects // []) | if type == "array" then .[] else empty end | select(. != null) | short(500) ] }') \
     || fail "could not summarise the failed report for the fix"
-  jq -n --arg n "${PR_NUMBER}" --arg first "${FIRST}" \
-    '{markers: ["try_fix"], context: "Verification failed; the report is on PR #\($n), and the run tries one fix.", first_verification: $first}' \
+  WHAT="Verification failed"
+  [ -z "${SUITE_FAILED}" ] || WHAT="A path-triggered suite failed on ${HEAD_SHA:0:7} after the base merge: ${SUITES}"
+  jq -n --arg n "${PR_NUMBER}" --arg first "${FIRST}" --arg what "${WHAT}" \
+    '{markers: ["try_fix"], context: "\($what); the report is on PR #\($n), and the run tries one fix.", first_verification: $first}' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
   exit 0
 fi
 if [ "${VERIFIED}" != "true" ]; then
+  if [ -n "${SUITE_FAILED}" ]; then
+    AFTER=""
+    [ "${AFTER_FIX}" != "true" ] || AFTER=" after one fix attempt"
+    refuse "a path-triggered suite failed on ${HEAD_SHA:0:7} after the base merge${AFTER}: ${SUITES}; the acceptance criteria weren't checked; PR #${PR_NUMBER} left open"
+  fi
   if [ "${AFTER_FIX}" = "true" ]; then
     refuse "verification failed after one fix attempt: $(echo "${PRIOR_OUTPUT}" | jq -r '.summary // "see the report"'); both reports are on PR #${PR_NUMBER}, left open"
   fi

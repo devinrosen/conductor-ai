@@ -117,6 +117,8 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-branch-home.sh)" || exit 1
 # shellcheck source=lib-verify-config.sh
 source "$(lib_path lib-verify-config.sh)" || exit 1
+# shellcheck source=lib-test-when.sh
+source "$(lib_path lib-test-when.sh)" || exit 1
 
 base="${FEATURE_BASE_BRANCH:-main}"
 
@@ -248,11 +250,12 @@ merge_base=""
 plan_skip=""
 # The plan's [[test_when]] entries (#3785), as parallel arrays (bash 3.2 has no
 # associative arrays): check name, 1 when matched, repeat, command, paths joined by ", ".
+# (The command array isn't named tw_run: that is lib-test-when.sh's runner.)
 tw_count=0
 tw_names=()
 tw_matched=()
 tw_repeat=()
-tw_run=()
+tw_cmds=()
 tw_paths=()
 verify_crates_override=0
 plan_args=(--base "${base}")
@@ -274,7 +277,7 @@ if vc_plan "${plan_args[@]}"; then
       @sh "tw_names=(\(.test_when // [] | map(.name)))",
       @sh "tw_matched=(\(.test_when // [] | map(if .matched then 1 else 0 end)))",
       @sh "tw_repeat=(\(.test_when // [] | map(.repeat)))",
-      @sh "tw_run=(\(.test_when // [] | map(.run)))",
+      @sh "tw_cmds=(\(.test_when // [] | map(.run)))",
       @sh "tw_paths=(\(.test_when // [] | map(.paths | join(", "))))"' <<< "${VC_PLAN}" 2>&1); then
     record "verify config" fail "verify-plan printed an unreadable plan" "${plan_vars}"
     emit '["has_failures"]' "FAIL:${fail_details}" false
@@ -387,14 +390,6 @@ changed_tests() {
   done <<< "${all_changed}" | sort -u
 }
 
-# cmd_errors LOG — the first error-like lines of a configured command's log, else its tail.
-cmd_errors() {
-  local out
-  out=$(grep -iE '(^|[^a-z])(error|fail(ed|ure)?)[: ]' "$1" | head -n 40)
-  [ -n "${out}" ] || out=$(tail -n 30 "$1")
-  printf '%s' "${out}"
-}
-
 # run_cmd_check NAME COMMAND — run a configured command (#3625) with bash -c and record
 # it as check NAME; a failure's signature entry is NAME alone. Returns its exit status.
 cmd_log_n=0
@@ -412,29 +407,17 @@ $(cmd_errors "${log}")"
   return "${status}"
 }
 
-# run_test_when NAME COMMAND REPEAT N — run a [[test_when]] command (#3785) with bash -c
-# and FEATURE_BASE_BRANCH set, up to REPEAT times, stopping at the first failure, and
-# record it as check NAME. Each run has its own log (N numbers the entry), so a failure's
-# detail is the failing run's. A failure's signature entry is NAME alone.
+# run_test_when NAME COMMAND REPEAT N — run a [[test_when]] command (#3785) with
+# lib-test-when.sh's tw_run (FEATURE_BASE_BRANCH set, up to REPEAT times, stopping at the
+# first failure) and record it as check NAME. Each run has its own log (N numbers the
+# entry), so a failure's detail is the failing run's, with the failing tests it names. A
+# failure's signature entry is NAME alone.
 run_test_when() {
-  local name="$1" cmd="$2" repeat="$3" n="$4" i=1 log status
-  while [ "${i}" -le "${repeat}" ]; do
-    log="${logs}/test-when-${n}-${i}.log"
-    status=0
-    FEATURE_BASE_BRANCH="${base}" bash -c "${cmd}" > "${log}" 2>&1 < /dev/null || status=$?
-    if [ "${status}" -ne 0 ]; then
-      local summary="exited ${status}"
-      [ "${repeat}" -eq 1 ] || summary="failed run ${i} of ${repeat} (exited ${status})"
-      record "${name}" fail "${summary}" "Command: ${cmd}
-$(cmd_errors "${log}")"
-      return 0
-    fi
-    i=$((i + 1))
-  done
-  if [ "${repeat}" -eq 1 ]; then
-    record "${name}" pass "ok"
+  FEATURE_BASE_BRANCH="${base}" tw_run "$1" "$2" "$3" "${logs}" "$4"
+  if [ "${TW_STATUS}" = "pass" ]; then
+    record "$1" pass "${TW_SUMMARY}"
   else
-    record "${name}" pass "passed ${repeat} of ${repeat} runs"
+    record "$1" fail "${TW_SUMMARY}" "${TW_DETAIL}"
   fi
 }
 
@@ -626,7 +609,7 @@ while [ "${tw_i}" -lt "${tw_count}" ]; do
       record "${tw_names[${tw_i}]}" skipped "not run: cargo build failed"
     fi
   else
-    run_test_when "${tw_names[${tw_i}]}" "${tw_run[${tw_i}]}" "${tw_repeat[${tw_i}]}" "$((tw_i + 1))"
+    run_test_when "${tw_names[${tw_i}]}" "${tw_cmds[${tw_i}]}" "${tw_repeat[${tw_i}]}" "$((tw_i + 1))"
   fi
   tw_i=$((tw_i + 1))
 done

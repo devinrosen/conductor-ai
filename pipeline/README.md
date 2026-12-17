@@ -1240,8 +1240,11 @@ repeat = 3                      # default 1
   characters and numbered like the command checks). It runs with `bash -c` from the repo root,
   with `FEATURE_BASE_BRANCH` in its environment so a script can scope its own run, up to
   `repeat` times, and stops at the first failure. A failure in any run fails verify like any
-  other check, with that run's `Command:` and error lines and the check name as its failure
-  signature entry, so it reaches the fixing agent. A failed build (`build`, or `cargo build`)
+  other check, with that run's `Command:`, a `Failing tests:` line and its error lines, and the
+  check name as its failure signature entry, so it reaches the fixing agent. The failing tests
+  are picked out of the output when it has a known format (xcodebuild/XCTest, Swift Testing,
+  `cargo test`, nextest, pytest, jest/vitest); otherwise the line says they weren't recognised,
+  and the error lines still show the failure. A failed build (`build`, or `cargo build`)
   skips it. In command mode a PR that changes only `.conductor/` or Markdown runs no `build`,
   so a suite that needs a build does it itself (`xcodebuild test` builds).
 - **When it doesn't match,** the entry is recorded as skipped with
@@ -1253,8 +1256,41 @@ repeat = 3                      # default 1
 
 `[[test_when]]` is a top-level table, not part of `[commands]`, because any `[commands]` table
 turns on command mode. It needs conductor 0.33.3 or later, whose `pipeline verify-config` and
-`verify-plan` know it. A merge of the base branch that changes the suite's paths, and a cached
-result for a head that already passed, are left to #3980.
+`verify-plan` know it. An older conductor rejects a `verify.toml` with the table as unknown, so a
+repo with entries has to upgrade: after a base merge `merged-suites` fails the run.
+
+#### After a base merge
+
+A merge of the base can bring in a test from another PR that fails against this one, with
+neither PR wrong on its own. A review of the merged head finds nothing to fix, so verify never
+runs, and the failure used to surface only in `verify-acceptance`. So `verify-and-merge` runs
+the matching suites on the merged head itself (#3980, `merged-suites.sh`):
+
+- **When.** Whenever the branch holds a merge of its base, before the acceptance criteria are
+  checked: the merge at the start (`base_merged`, an earlier run's merge, the merge with accepted
+  findings, and the merge an agent resolves after a conflict), again on the fixed head before the
+  second verification after a fix, after `sync-base`'s clean merge that follows the merge gate
+  (before the squash-merge), and in the second verification after a merge with hand-made changes.
+  A later run on the same branch runs them again; a branch with no base merge runs nothing here.
+- **What matches.** A suite runs when the PR's own diff touches its `paths`, **or** when the
+  merge brought in changes under them: the diff to the merged head from the head before the
+  branch's first base merge (check-pr-ready's `merged_from`, read from the history) or from the
+  verified head (sync-base's `synced_from`). The globs and check
+  names are verify's (`conductor pipeline verify-plan --paths`). When a listing fails, every
+  suite runs. An entry that doesn't match is named as skipped in the step's context.
+- **A failure** names the failing tests (the `Failing tests:` line above). Before the criteria,
+  `verify-acceptance` is skipped and the failure is posted on the PR as a failed verification:
+  with `auto_fix` on the run makes its one fix attempt ([One fix after a failed
+  verification](../docs/workflow/verify-and-merge.md)), and it stops when `auto_fix` is off or
+  the attempt fails. After `sync-base`'s merge it stops the run before the squash-merge, with no
+  fix attempt, since the person's answer at the gate was for the earlier head. A config error
+  fails the step.
+- **A pass** goes to `verify-acceptance`: on the same head it records each suite as a passed
+  check (`passed on <sha> after the base merge`) and doesn't run it again; on any other head it
+  runs every check the recipe requires.
+- **Time.** The step blocks the run while the suites run, `repeat` times each. Its `timeout` is
+  5400 seconds; a repo whose suites take longer raises it in its copy of the workflow. A step that
+  times out fails the run.
 
 #### More test declarations for the removed-tests check: `[[test_pattern]]`
 

@@ -14,12 +14,27 @@ workflow reverify-acceptance-fix {
     head_sha           required
     base_branch        required
     linked_issues      default = ""
+    // verify-and-merge's merged_from: the head before the branch's first base merge (#3980). Empty, or
+    // an unfilled placeholder, when the run made none: then no suite runs here.
+    suites_from        default = ""
   }
 
-  call verify-acceptance {
-    output  = "verify-acceptance"
-    as      = "developer"
-    retries = 1
+  // The [[test_when]] suites that the PR or the base merge touches, on this head, before the
+  // criteria (#3980): suites_from is the head before the merge, empty when the run made none.
+  // A failure skips verify-acceptance, and post-fixed-verification reports it as a failed
+  // verification.
+  script fixed-suites {
+    run     = ".conductor/scripts/merged-suites.sh"
+    env     = { MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+
+  unless fixed-suites.suites_failed {
+    call verify-acceptance {
+      output  = "verify-acceptance"
+      as      = "developer"
+      retries = 1
+    }
   }
 
   // AFTER_FIX: a second failure stops the run, with both reports on the PR. No auto-fix input, so
@@ -27,6 +42,6 @@ workflow reverify-acceptance-fix {
   script post-fixed-verification {
     run = ".conductor/scripts/post-verification.sh"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" AFTER_FIX = "true" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" AFTER_FIX = "true" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
   }
 }
