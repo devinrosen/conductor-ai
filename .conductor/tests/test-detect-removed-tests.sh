@@ -301,6 +301,7 @@ assert_marker has_removed_tests
 assert_list_contains '`gone_test`'
 assert_list_contains "entries were not used"
 assert_stderr_contains "needs a capture group"
+assert_jq '.removed_tests_listed == "false"'
 
 # --- the PR body -----------------------------------------------------------------------------
 

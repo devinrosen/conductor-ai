@@ -1512,3 +1512,42 @@ fn a_previous_sign_off_finding_raised_again_is_covered_by_the_fresh_one() {
     assert!(a.blocking_findings[0].carried_from.is_none());
     assert_eq!(a.blocking_findings[0].sign_off, Some(true));
 }
+
+#[test]
+fn a_fixed_reply_check_does_not_settle_a_previous_sign_off_finding() {
+    let mut previous = prev_sign_off();
+    let mut output: Value =
+        serde_json::from_str(previous["structured_output"].as_str().unwrap()).unwrap();
+    output["previous_blocking"][0]["file_changed"] = json!(true);
+    previous["structured_output"] = json!(output.to_string());
+    let a = agg(vec![
+        rev("review-test-coverage", true, json!([])),
+        previous,
+        entry(
+            "review-reply-check",
+            json!({"previous": [{"reviewer": "Test Coverage", "file": "src/t.rs", "line": 4,
+                                 "status": "fixed"}]}),
+        ),
+    ]);
+    assert!(!a.overall_approved, "{a:?}");
+    assert_eq!(a.blocking_findings.len(), 1);
+    assert_eq!(a.blocking_findings[0].sign_off, Some(true));
+}
+
+#[test]
+fn only_a_persons_reply_answers_a_previous_sign_off_finding() {
+    for (author, assoc, kind, answers) in [
+        ("owner", "OWNER", "User", true),
+        ("triage[bot]", "NONE", "Bot", false),
+    ] {
+        let a = agg(vec![
+            rev("review-test-coverage", true, json!([])),
+            prev_sign_off(),
+            replies(json!([reply(author, assoc, kind, "src/t.rs", "accepted")])),
+            answered("Test Coverage", "src/t.rs", 4, author),
+        ]);
+        assert_eq!(a.overall_approved, answers, "{author}: {a:?}");
+        assert_eq!(a.answered_findings.len(), usize::from(answers), "{author}");
+        assert_eq!(a.blocking_findings.len(), usize::from(!answers), "{author}");
+    }
+}
