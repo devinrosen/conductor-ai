@@ -164,7 +164,12 @@ pub(super) fn ticket_label(conn: &Connection, ticket_id: &str) -> Result<String>
 pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusAfter> {
     let (item_id, ticket_id, action, hold) = match (&item.after, &item.hold) {
         (Some(after), _) => (&after.item_id, &after.ticket_id, after.action, false),
-        (None, Some(hold)) => (&hold.item_id, &hold.ticket_id, RetryAction::MergeAgain, true),
+        (None, Some(hold)) => (
+            &hold.item_id,
+            &hold.ticket_id,
+            RetryAction::MergeAgain,
+            true,
+        ),
         (None, None) => return None,
     };
     let looked_up = (|| -> Result<QueueStatusAfter> {

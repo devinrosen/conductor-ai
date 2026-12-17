@@ -7033,7 +7033,9 @@ fn hold_refuses_what_it_cannot_hold_and_changes_nothing() {
         .contains("only an item that hasn't failed"));
 
     assert!(f.hold_refused("alpha#4", "alpha#4").contains("itself"));
-    assert!(f.hold_refused("alpha#4", "alpha#9").contains("queue it first"));
+    assert!(f
+        .hold_refused("alpha#4", "alpha#9")
+        .contains("queue it first"));
     // A target that needs a person now.
     let message = f.hold_refused("alpha#4", "alpha#1");
     assert!(
@@ -7054,10 +7056,7 @@ fn hold_refuses_what_it_cannot_hold_and_changes_nothing() {
     // A second hold replaces the first.
     let outcome = f.hold("alpha#5", "alpha#4").unwrap();
     assert_eq!(outcome.replaced.as_deref(), Some("alpha#6"));
-    assert_eq!(
-        f.item(5).hold.map(|h| h.item_id),
-        Some(f.item(4).id)
-    );
+    assert_eq!(f.item(5).hold.map(|h| h.item_id), Some(f.item(4).id));
 }
 
 #[test]
@@ -7085,9 +7084,7 @@ fn remove_takes_out_a_held_approved_item_but_not_an_unheld_or_merging_one() {
     assert!(!removable.contains(&"alpha#3".to_string()), "{removable:?}");
 
     for n in [3, 4] {
-        let err = remove_item(&f.conn, &f.item(n).id)
-            .unwrap_err()
-            .to_string();
+        let err = remove_item(&f.conn, &f.item(n).id).unwrap_err().to_string();
         assert!(err.contains("cancel its run"), "alpha#{n}: {err}");
     }
     let one = f.item(1).id;

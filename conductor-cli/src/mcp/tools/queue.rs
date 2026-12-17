@@ -841,19 +841,13 @@ mod tests {
             &args(json!({"ticket": "alpha#1", "after": "alpha#2", "clear": true})),
         );
         assert_eq!(both.is_error, Some(true));
-        let failed = tool_queue_hold(
-            &c,
-            &args(json!({"ticket": "alpha#3", "after": "alpha#2"})),
-        );
+        let failed = tool_queue_hold(&c, &args(json!({"ticket": "alpha#3", "after": "alpha#2"})));
         assert!(
             err_text(&failed).contains("retry alpha#3 --after"),
             "{}",
             err_text(&failed)
         );
-        let itself = tool_queue_hold(
-            &c,
-            &args(json!({"ticket": "alpha#1", "after": "alpha#1"})),
-        );
+        let itself = tool_queue_hold(&c, &args(json!({"ticket": "alpha#1", "after": "alpha#1"})));
         assert!(
             err_text(&itself).contains("itself"),
             "{}",
@@ -864,7 +858,10 @@ mod tests {
             &c,
             &args(json!({"ticket": "alpha#1", "after": "alpha#2"})),
         ));
-        assert!(msg.contains("Held alpha#1's merge until alpha#2 merges"), "{msg}");
+        assert!(
+            msg.contains("Held alpha#1's merge until alpha#2 merges"),
+            "{msg}"
+        );
         let status = status_json(&c, false);
         let one = &status["items"][0];
         assert_eq!(one["needs_person"], false);
@@ -879,11 +876,7 @@ mod tests {
         assert!(msg.contains("Ended the hold"), "{msg}");
         assert!(status_json(&c, false)["items"][0]["waiting_after"].is_null());
         let again = tool_queue_hold(&c, &args(json!({"ticket": "alpha#1", "clear": true})));
-        assert!(
-            err_text(&again).contains("no hold"),
-            "{}",
-            err_text(&again)
-        );
+        assert!(err_text(&again).contains("no hold"), "{}", err_text(&again));
     }
 
     #[test]
