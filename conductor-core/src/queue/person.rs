@@ -35,20 +35,20 @@ pub fn person_request(
     };
     if let Some(gate) = waiting_gate {
         let kind = gate_kind.unwrap_or(PersonRequestKind::Gate);
-        return Some(PersonRequest {
-            asks: kind.asks(),
+        let since = gate
+            .waiting_since
+            .clone()
+            .unwrap_or_else(|| item.updated_at.clone());
+        return Some(PersonRequest::new(
             kind,
             subject,
-            asker: Some(Subject::Run {
+            Some(Subject::Run {
                 id: gate.run_id.clone(),
             }),
-            since: gate
-                .waiting_since
-                .clone()
-                .unwrap_or_else(|| item.updated_at.clone()),
-            actions: gate_actions(gate),
-            claim: None,
-        });
+            since,
+            gate_actions(gate),
+            None,
+        ));
     }
     let label = item.label();
     let (kind, actions, claim) = match park_kind_at(item, now)? {
@@ -115,15 +115,14 @@ pub fn person_request(
         // A person merges its PR (#3920), which needs nothing from the queue: no request.
         ParkKind::Waiting | ParkKind::Held => return None,
     };
-    Some(PersonRequest {
-        asks: kind.asks(),
+    Some(PersonRequest::new(
         kind,
         subject,
-        asker: None,
-        since: item.updated_at.clone(),
+        None,
+        item.updated_at.clone(),
         actions,
         claim,
-    })
+    ))
 }
 
 /// The kind of the request a just-parked `item` puts to a person at `now`, for its

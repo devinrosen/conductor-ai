@@ -971,6 +971,7 @@ async fn contract_workflow_run_detail_names_its_waiting_gates() {
     // stay.
     let request = &run["person_request"];
     assert_eq!(request["kind"], "gate", "{run}");
+    assert_eq!(request["who"], "person", "{request}");
     assert_eq!(request["subject"], json!({"type": "run", "id": run_id}));
     assert!(request["asker"].is_null(), "{request}");
     assert_eq!(request["since"], "2026-01-01T00:00:01Z");
@@ -1307,6 +1308,7 @@ async fn contract_queue_lists_unfinished_items() {
     assert_eq!(needs, [&json!(true), &json!(false), &json!(false)]);
     // The failed #2's request is there beside `needs_person`; the others have none.
     assert_eq!(items[0]["person_request"]["kind"], "failed", "{}", items[0]);
+    assert_eq!(items[0]["person_request"]["who"], "person", "{}", items[0]);
     assert_eq!(
         items[0]["person_request"]["subject"],
         json!({"type": "queue_item", "id": items[0]["id"]})
@@ -1414,6 +1416,8 @@ async fn contract_needs_you_lists_what_collect_waits_lists() {
     assert_eq!(requests, people);
     let kinds: Vec<&Value> = requests.iter().map(|r| &r["kind"]).collect();
     assert_eq!(kinds, ["gate", "failed", "not_ready", "question"]);
+    // Every request today is a person's.
+    assert!(requests.iter().all(|r| r["who"] == "person"), "{requests:?}");
 
     for entry in entries {
         assert_keys(entry, &[&["request", "about"]]);

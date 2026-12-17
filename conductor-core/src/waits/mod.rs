@@ -19,6 +19,10 @@
 //! (`usage_hold`'s two rules, `run_request`, the gate and question sources) depend on other
 //! conductor types, so only `types`, `gate_kind` and `source` are candidates to move into a
 //! runkon crate.
+//!
+//! Who may act on a request (#3941): [`Eligible`] (person, agent or either) is generic, and
+//! each [`PersonRequest`] carries one in `who`. [`who_may_act`], in `who`, is conductor's: the
+//! one function that sets it from the request's kind, with every kind `Person` for now.
 
 mod agent_question;
 mod gate_kind;
@@ -27,6 +31,7 @@ mod run_request;
 mod source;
 mod types;
 mod usage_hold;
+mod who;
 
 pub use agent_question::AgentQuestionSource;
 pub use gate_kind::{
@@ -41,7 +46,8 @@ pub(crate) use run_request::live_queue_item_of;
 pub use run_request::person_request_for_run;
 pub use source::{collect_waits, WaitSource};
 pub use types::{
-    parse_since, run_wait, waited_for, ActionKind, Claim, Claimant, PersonRequest,
+    parse_since, run_wait, waited_for, ActionKind, Claim, Claimant, Eligible, PersonRequest,
     PersonRequestKind, RequestAction, ResourceWait, Subject, Wait,
 };
 pub use usage_hold::{admission_hold, run_usage_limit};
+pub use who::who_may_act;

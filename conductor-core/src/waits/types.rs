@@ -3,6 +3,8 @@
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::who::who_may_act;
+
 /// What a piece of work waits on, by who has to act.
 ///
 /// Externally tagged: `{"person": {...}}` or `{"resource": {...}}`.
@@ -135,7 +137,21 @@ impl PersonRequestKind {
     }
 }
 
-/// A request for a person to act.
+/// Who may act on a request: only a person, only an agent, or either. Generic: it names no
+/// conductor type. Nothing claims an `Agent` or `Either` request yet (#3941).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Eligible {
+    /// Only a person may act.
+    Person,
+    /// Only an agent may act.
+    Agent,
+    /// A person or an agent may act.
+    Either,
+}
+
+/// A request for a person to act. Built with `PersonRequest::new`, which sets `who`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonRequest {
@@ -148,6 +164,8 @@ pub struct PersonRequest {
     pub asker: Option<Subject>,
     /// One line saying what the person is asked to do.
     pub asks: String,
+    /// Who may act: `person`, `agent` or `either`. Set only from `kind`, by `who_may_act`.
+    who: Eligible,
     /// When the wait began, RFC 3339 or `YYYY-MM-DD HH:MM:SS` UTC.
     pub since: String,
     /// The answers the person can give.
@@ -157,10 +175,38 @@ pub struct PersonRequest {
 }
 
 impl PersonRequest {
+    /// Build a request. `asks` comes from `kind`, and `who` from [`who_may_act`], so a
+    /// source never chooses who may act.
+    pub fn new(
+        kind: PersonRequestKind,
+        subject: Subject,
+        asker: Option<Subject>,
+        since: String,
+        actions: Vec<RequestAction>,
+        claim: Option<Claim>,
+    ) -> Self {
+        Self {
+            asks: kind.asks(),
+            who: who_may_act(&kind),
+            kind,
+            subject,
+            asker,
+            since,
+            actions,
+            claim,
+        }
+    }
+
+    /// Who may act on the request.
+    pub fn who(&self) -> Eligible {
+        self.who
+    }
+
     /// Whether the request needs a person at `now`. A claimed request doesn't, until its
     /// `until` passes. A claim with no `until` holds until it is released. An `until` that
     /// can't be read counts as run out, so the request is shown.
     pub fn needs_person_at(&self, now: DateTime<Utc>) -> bool {
+        // `who` isn't read here: nothing claims an `Agent` or `Either` request yet (#3941).
         let Some(claim) = &self.claim else {
             return true;
         };
@@ -354,18 +400,17 @@ mod tests {
     use serde_json::json;
 
     fn request(kind: PersonRequestKind, claim: Option<Claim>) -> PersonRequest {
-        PersonRequest {
-            asks: kind.asks(),
+        PersonRequest::new(
             kind,
-            subject: Subject::Run { id: "r1".into() },
-            asker: None,
-            since: "2026-12-15T10:00:00Z".into(),
-            actions: vec![RequestAction {
+            Subject::Run { id: "r1".into() },
+            None,
+            "2026-12-15T10:00:00Z".into(),
+            vec![RequestAction {
                 action: ActionKind::Approve,
                 does: "Merges the PR.".into(),
             }],
             claim,
-        }
+        )
     }
 
     fn claim_until(until: Option<&str>) -> Claim {
@@ -408,12 +453,27 @@ mod tests {
         assert_eq!(v["subject"], json!({"type": "run", "id": "r1"}));
         assert_eq!(v["asker"], json!(null));
         assert_eq!(v["claim"], json!(null));
+        assert_eq!(v["who"], "person");
         assert_eq!(
             v["actions"],
             json!([{"action": "approve", "does": "Merges the PR."}])
         );
         let back: PersonRequest = serde_json::from_value(v).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn eligible_serializes_lowercase_and_round_trips() {
+        for (who, name) in [
+            (Eligible::Person, "person"),
+            (Eligible::Agent, "agent"),
+            (Eligible::Either, "either"),
+        ] {
+            let v = serde_json::to_value(who).unwrap();
+            assert_eq!(v, json!(name));
+            let back: Eligible = serde_json::from_value(v).unwrap();
+            assert_eq!(back, who);
+        }
     }
 
     #[test]
