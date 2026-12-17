@@ -49,6 +49,13 @@
 #                                  # fmt-fix runs. Every key is optional. crates, clippy_args,
 #                                  # [prebuild], [features] and [path_crates] are cargo-only:
 #                                  # combining one with [commands] is an error
+#   [[test_when]]                  # verify only (#3785), in either mode: when a changed file
+#   paths = ["ui/**"]              # matches one of the `**`-style globs, run `run` (bash -c,
+#   run = "./ui-test.sh"           # FEATURE_BASE_BRANCH exported) up to `repeat` times (1 to
+#   repeat = 3                     # 100, default 1) after the other checks, stopping at the
+#                                  # first failure; else record it as skipped. Repeatable;
+#                                  # top-level, not under [commands]. verify.sh reads the
+#                                  # entries, matched, from vc_plan; vc_load sets no variable
 #   [review]                       # detect-file-types.sh only (#3628)
 #   code_extensions = ["swift"]    # extensions without the dot that count as code; replaces
 #                                  # the default rs ts tsx js css. An empty array: none

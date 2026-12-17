@@ -185,6 +185,55 @@ fn verification_lists_the_passing_checks_of_the_last_verify_with_output() {
 }
 
 #[test]
+fn verification_lists_skipped_test_when_checks_after_the_passing_ones() {
+    let v = entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "checks": [
+            {"name": "build", "status": "pass", "summary": "ok"},
+            {"name": "test_when: ./ui.sh", "status": "skipped", "summary": "skipped: no change under ui/**"},
+            {"name": "flaky tests", "status": "skipped", "summary": "not run: 60 tests changed (limit 50)"},
+            {"name": "test_when: ./slow.sh", "status": "pass", "summary": "passed 3 of 3 runs"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - build: ok\n- test_when: ./slow.sh: passed 3 of 3 runs\n\
+         - test_when: ./ui.sh: skipped: no change under ui/**"
+    );
+}
+
+#[test]
+fn verification_with_only_test_when_skips_prints_the_context_then_the_skips() {
+    let v = entry(
+        "verify",
+        "PASS: no code or pipeline changes; checks skipped.",
+        Some(json!({"passed": true, "checks": [
+            {"name": "test_when: ./ui.sh", "status": "skipped", "summary": "skipped: no change under ui/**, a.sh"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(
+        body,
+        "## Summary\n\nS.\n\n## Verification\n\nPASS: no code or pipeline changes; checks skipped.\n\n\
+         - test_when: ./ui.sh: skipped: no change under ui/**, a.sh"
+    );
+
+    // Other skipped checks alone leave the context as it was.
+    let v = entry(
+        "verify",
+        "PASS: x.",
+        Some(json!({"passed": true, "checks": [
+            {"name": "flaky tests", "status": "skipped", "summary": "not run"}
+        ]})),
+    );
+    let body = full(&[plan(json!({"summary": "S."})), v], None);
+    assert_eq!(body, "## Summary\n\nS.\n\n## Verification\n\nPASS: x.");
+}
+
+#[test]
 fn without_a_plan_the_implement_summary_is_the_summary() {
     let body = full(
         &[

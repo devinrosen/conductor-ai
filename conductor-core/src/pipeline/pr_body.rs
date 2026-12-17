@@ -15,7 +15,9 @@
 //!   quoted), #3423.
 //! - `## Verification`: what the last verify entry ran, when it passed. The last verify entry
 //!   **with structured output** counts, so the summary entry `call workflow verify` appends
-//!   doesn't hide the checks.
+//!   doesn't hide the checks. The passing checks are listed, then the skipped `test_when: `
+//!   checks with their reason (#3785: a `[[test_when]]` suite the PR didn't change); other
+//!   skipped checks are not listed.
 //! - `## Smokes`: verify's dry-run smokes (#3453), FAIL never dropped, with a closing line when
 //!   they ran against a copy of the database (#3469).
 //! - `## Risks and open questions`.
@@ -45,6 +47,7 @@ use super::review_state::model::tostring;
 use super::text_scrub::{
     input_lines, is_word_char, names_local_path, scrub_lines, split_sentences,
 };
+use super::verify_plan::TEST_WHEN_CHECK_PREFIX;
 
 /// Which text to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -343,6 +346,16 @@ fn structured(entry: &serde_json::Map<String, Value>) -> Value {
     }
 }
 
+/// `- <name>`, then `: <summary>` when the summary isn't empty.
+fn check_line(check: &Value) -> Res<String> {
+    let line = concat("- ", index(check, "name")?, "a check's name")?;
+    let summary = index(check, "summary")?;
+    if non_empty(summary)? {
+        return concat(&format!("{line}: "), summary, "a check's summary");
+    }
+    Ok(line)
+}
+
 struct Ctx<'a> {
     entries: Vec<&'a serde_json::Map<String, Value>>,
     gate: bool,
@@ -400,25 +413,38 @@ impl<'a> Ctx<'a> {
                 Some(c) => iterate(c)?,
             };
             let mut ok = Vec::new();
+            let mut skipped = Vec::new();
             for check in checks {
-                if index(check, "status")?.and_then(Value::as_str) == Some("pass") {
-                    ok.push(check);
+                match index(check, "status")?.and_then(Value::as_str) {
+                    Some("pass") => ok.push(check),
+                    Some("skipped")
+                        if index(check, "name")?
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.starts_with(TEST_WHEN_CHECK_PREFIX)) =>
+                    {
+                        skipped.push(check)
+                    }
+                    _ => {}
                 }
+            }
+            let mut skip_lines = Vec::new();
+            for check in skipped {
+                skip_lines.push(check_line(check)?);
             }
             if !ok.is_empty() {
                 let mut lines = Vec::new();
                 for check in ok {
-                    let mut line = concat("- ", index(check, "name")?, "a check's name")?;
-                    let summary = index(check, "summary")?;
-                    if non_empty(summary)? {
-                        line = concat(&format!("{line}: "), summary, "a check's summary")?;
-                    }
-                    lines.push(line);
+                    lines.push(check_line(check)?);
                 }
+                lines.extend(skip_lines);
                 return Ok(format!(
                     "The verify step passed before this PR was opened:\n\n{}",
                     lines.join("\n")
                 ));
+            }
+            if !skip_lines.is_empty() {
+                // Nothing else ran (the plan skipped): verify's own line, then the skips.
+                return Ok(format!("{c}\n\n{}", skip_lines.join("\n")));
             }
             return Ok(c);
         }
