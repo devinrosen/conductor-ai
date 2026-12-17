@@ -1332,25 +1332,44 @@ fn a_reviewers_sign_off_flag_is_kept_and_only_true_counts() {
 }
 
 fn listed(value: &str) -> Value {
-    entry("detect-removed-tests", json!({"removed_tests_listed": value}))
+    entry(
+        "detect-removed-tests",
+        json!({"removed_tests_listed": value}),
+    )
 }
 
 #[test]
 fn a_sign_off_finding_never_merges_with_an_ordinary_one() {
-    for other in ["review-architecture", "review-security", "review-test-coverage"] {
-        let ordinary = json!({"file": "src/t.rs", "line": 4, "severity": "warning", "message": "a"});
+    for other in [
+        "review-architecture",
+        "review-security",
+        "review-test-coverage",
+    ] {
+        let ordinary =
+            json!({"file": "src/t.rs", "line": 4, "severity": "warning", "message": "a"});
         let reviewers = if other == "review-test-coverage" {
-            vec![rev(other, false, json!([ordinary, sign_off_finding("src/t.rs", 4)]))]
+            vec![rev(
+                other,
+                false,
+                json!([ordinary, sign_off_finding("src/t.rs", 4)]),
+            )]
         } else {
             vec![
                 rev(other, false, json!([ordinary])),
-                rev("review-test-coverage", false, json!([sign_off_finding("src/t.rs", 4)])),
+                rev(
+                    "review-test-coverage",
+                    false,
+                    json!([sign_off_finding("src/t.rs", 4)]),
+                ),
             ]
         };
         let a = agg(reviewers);
         let flags: Vec<Option<bool>> = a.blocking_findings.iter().map(|f| f.sign_off).collect();
         assert_eq!(flags, vec![None, Some(true)], "{other}");
-        assert!(a.blocking_findings.iter().all(|f| f.also_raised_by.is_none()));
+        assert!(a
+            .blocking_findings
+            .iter()
+            .all(|f| f.also_raised_by.is_none()));
     }
 }
 

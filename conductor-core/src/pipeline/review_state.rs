@@ -399,8 +399,9 @@ pub fn aggregate(
         _ => Vec::new(),
     };
     // Whether detect-removed-tests made a complete list this round (#3986).
-    let removed_tests_listed = parsed_of("detect-removed-tests")
-        .is_some_and(|p| field(&p, "removed_tests_listed").map(tostring).as_deref() == Some("true"));
+    let removed_tests_listed = parsed_of("detect-removed-tests").is_some_and(|p| {
+        field(&p, "removed_tests_listed").map(tostring).as_deref() == Some("true")
+    });
     let prev_sha = prefix_chars(&text(&pf, "previous_head"), 8);
     let mut prev_classified = Vec::new();
     for p in prev {
@@ -466,14 +467,11 @@ pub fn aggregate(
             Some(QuoteCheck::Unknown(e)) => Some(e),
             _ => None,
         };
-        let state = if reviewer_findings
-            .iter()
-            .any(|w| {
-                w.f.reviewer == f.reviewer
-                    && w.f.is_sign_off() == f.is_sign_off()
-                    && same_place(&w.f.file, &w.f.line, &f)
-            })
-        {
+        let state = if reviewer_findings.iter().any(|w| {
+            w.f.reviewer == f.reviewer
+                && w.f.is_sign_off() == f.is_sign_off()
+                && same_place(&w.f.file, &w.f.line, &f)
+        }) {
             PrevState::Covered
         } else if f.is_sign_off() {
             // Only a person's reply or a fresh judgement of the list settles it.
