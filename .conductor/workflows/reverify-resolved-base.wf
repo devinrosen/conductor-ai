@@ -13,17 +13,31 @@ workflow reverify-resolved-base {
     head_sha      required
     base_branch   required
     linked_issues default = ""
+    // verify-and-merge's synced_from: the head before sync-base's merge (#3980).
+    suites_from   default = ""
   }
 
-  call verify-acceptance {
-    output  = "verify-acceptance"
-    as      = "developer"
-    retries = 1
+  // The [[test_when]] suites that the PR or the base merge touches, on this head, before the
+  // criteria (#3980): suites_from is the head before the merge, empty when the run made none.
+  // A failure skips verify-acceptance, and post-resolved-verification reports it as a failed
+  // verification.
+  script resolved-suites {
+    run     = ".conductor/scripts/merged-suites.sh"
+    env     = { MERGED_FROM = "{{suites_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+
+  unless resolved-suites.suites_failed {
+    call verify-acceptance {
+      output  = "verify-acceptance"
+      as      = "developer"
+      retries = 1
+    }
   }
 
   script post-resolved-verification {
     run = ".conductor/scripts/post-verification.sh"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" SHOWN_CRITERIA = "{{shown_criteria}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" SHOWN_CRITERIA = "{{shown_criteria}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" }
   }
 }

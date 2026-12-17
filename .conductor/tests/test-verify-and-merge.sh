@@ -221,6 +221,8 @@ new_case
 run_ready
 assert_exit 0
 assert_marker pr_ready
+# No base merge: no merged_from, so a recheck never overrides the first check's (#3980).
+assert_jq 'has("merged_from") | not'
 assert_jq ".head_sha == \"$head\" and .pr_number == \"7\" and .base_branch == \"release/0.22.2\""
 assert_jq '.linked_issues == "1 2"'
 assert_jq '.pr_title == "fix: a thing"'
@@ -749,6 +751,8 @@ git checkout -q main && commit_file "$repo" base.txt newer "newer base" && git p
 run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_marker base_merged
+# The head before the merge, for merged-suites.sh (#3980).
+assert_jq ".merged_from == \"$head\""
 assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$head\" and .pr_number == \"7\""
 assert_jq '.required_checks == "Clippy,Test,Docs" and .linked_issues == "1 2"'
 assert_eq "$(git rev-parse HEAD)" "$(git -C "$origin" rev-parse feature)" "pushed head"
@@ -846,6 +850,8 @@ merged_head_case
 run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_marker base_merged
+# The last reviewed commit, for merged-suites.sh (#3980).
+assert_jq ".merged_from == \"$head\""
 assert_jq ".head_sha == \"$merged\" and .head_sha != \"$head\" and .pr_number == \"7\""
 assert_jq '.required_checks == "Clippy,Test,Docs" and .linked_issues == "1 2"'
 assert_eq "$merged" "$(git rev-parse HEAD)" "local head unchanged"
@@ -1280,6 +1286,7 @@ start_conflict_case
 run_ready AUTO_REREVIEW=true
 assert_exit 0
 assert_jq '.markers == ["base_conflicts"]'
+assert_jq ".merged_from == \"$head\""
 assert_jq ".head_sha == \"$head\" and .conflict_files == \"$START_FILES\" and .base_branch == \"release/0.22.2\""
 assert_jq '.pr_number == "7" and .base_deferred == "false" and .rereview_since == ""'
 assert_context_contains "shared.txt"
@@ -1716,6 +1723,7 @@ base_commit base.txt
 run_accepted AUTO_REREVIEW=true
 assert_exit 0
 assert_marker checks_pending
+assert_jq ".merged_from == \"$head\""
 assert_no_marker base_merged
 now=$(git rev-parse HEAD)
 assert_jq ".head_sha == \"$now\" and .head_sha != \"$head\" and .required_checks == \"Clippy,Test,Docs\""
@@ -2776,6 +2784,62 @@ assert_comment_has 'This is the second verification, after one fix attempt'
 assert_comment_lacks "$FIX_LINE"
 refusal_names_no_message
 
+# --- post-verification.sh: a path-triggered suite that failed after a base merge (#3980) ---
+SUITE_REPORT_JSON='{"verified":false,"suite_failure":true,"issues":[],"criteria":[],"checks":[{"command":"test_when: ./ui-test.sh","result":"fail","tests":"AppUITests.CardTests testCardHeight","excerpt":"exited 65\nCommand: ./ui-test.sh\nFailing tests: AppUITests.CardTests testCardHeight"}],"summary":"A path-triggered test suite failed on abc1234 after the merge of main, so the acceptance criteria weren'"'"'t checked: test_when: ./ui-test.sh exited 65.","defects":[]}'
+SUITE_LINE="A path-triggered test suite failed on this head after the base merge"
+
+case_begin "post-verification: a suite report with AUTO_FIX=true posts it and tries one fix with the failed check (#3980)"
+new_case
+run_post "$OK_REPORT" SUITE_REPORT="$SUITE_REPORT_JSON" AUTO_FIX=true
+assert_exit 0
+assert_marker try_fix
+assert_jq '.first_verification | fromjson | .failed_criteria == [] and (.failed_checks | length) == 1 and .failed_checks[0].command == "test_when: ./ui-test.sh"'
+assert_context_contains "A path-triggered suite failed on ${head:0:7} after the base merge: test_when: ./ui-test.sh (failing tests: AppUITests.CardTests testCardHeight)"
+assert_comment_has "$SUITE_LINE"
+assert_comment_has "$FIX_LINE"
+assert_comment_lacks "### Acceptance criteria"
+
+case_begin "post-verification: a suite report with AUTO_FIX=false stops naming the tests (#3980)"
+new_case
+run_post "$OK_REPORT" SUITE_REPORT="$SUITE_REPORT_JSON" AUTO_FIX=false
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a path-triggered suite failed on ${head:0:7} after the base merge: test_when: ./ui-test.sh (failing tests: AppUITests.CardTests testCardHeight); the acceptance criteria weren't checked; PR #7 left open"
+assert_comment_has "$SUITE_LINE"
+assert_comment_lacks "$FIX_LINE"
+
+case_begin "post-verification: a suite report with AFTER_FIX=true stops after one fix attempt (#3980)"
+new_case
+run_post "$OK_REPORT" SUITE_REPORT="$SUITE_REPORT_JSON" AFTER_FIX=true AUTO_FIX=true
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "after the base merge after one fix attempt: test_when: ./ui-test.sh"
+assert_comment_lacks "$FIX_LINE"
+
+case_begin "post-verification: a suite report after a conflicting base merge (SHOWN_CRITERIA) stops (#3980)"
+new_case
+run_post "$OK_REPORT" SUITE_REPORT="$SUITE_REPORT_JSON" AUTO_FIX=true SHOWN_CRITERIA='[]'
+assert_exit 1
+assert_stop_marker
+assert_stderr_contains "a path-triggered suite failed on ${head:0:7}"
+assert_comment_lacks "$FIX_LINE"
+
+case_begin "post-verification: an empty or unfilled SUITE_REPORT reads PRIOR_OUTPUT as before (#3980)"
+for v in "" '{{suite_report}}'; do
+  new_case
+  run_post "$OK_REPORT" SUITE_REPORT="$v"
+  assert_exit 0
+  assert_marker verified
+  assert_comment_lacks "$SUITE_LINE"
+done
+
+case_begin "post-verification: an unreadable SUITE_REPORT fails with no stop marker (#3980)"
+new_case
+run_post "$OK_REPORT" SUITE_REPORT='{"verified":true}'
+assert_exit 1
+assert_no_stop_marker
+assert_stderr_contains "the path-triggered suite report is unreadable"
+
 case_begin "post-verification: AFTER_FIX=true, a pass emits verified; incomplete keeps its own refusal (#3876)"
 new_case
 run_post "$OK_REPORT" AFTER_FIX=true
@@ -3186,6 +3250,7 @@ sync_case
 run_sync
 assert_exit 0
 assert_no_markers
+assert_jq 'has("synced_from") | not'
 assert_jq ".head_sha == \"$head\""
 assert_nothing_merged
 
@@ -3197,6 +3262,7 @@ for e in ASKED=true "ASKED=false BASE_DEFERRED=true"; do
   run_sync $e
   assert_exit 0
   assert_jq '.markers == ["base_synced"]'
+  assert_jq ".synced_from == \"$head\""
   assert_jq ".head_sha == \"$(git rev-parse HEAD)\" and .head_sha != \"$head\""
   assert_pushed
   git merge-base --is-ancestor "origin/$BASE" HEAD || fail "the base isn't merged"
@@ -3220,6 +3286,7 @@ base_commit shared.txt
 run_sync
 assert_exit 0
 assert_jq ".markers == [\"base_conflicts\", \"base_unresolved\"] and .head_sha == \"$head\""
+assert_jq ".synced_from == \"$head\""
 assert_context_contains "shared.txt"
 assert_nothing_merged
 assert_eq "" "$(git status --porcelain)" "clean tree after the aborted merge"
@@ -4155,8 +4222,8 @@ for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/cond
   done
   case "$recheck" in *AFTER_GATE*) fail "$wf: the recheck env passes AFTER_GATE" ;; esac
 done
-grep -q 'version: "1.13.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" 2>/dev/null \
-  || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.13.0"
+grep -q 'version: "1.14.0"' "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" 2>/dev/null \
+  || [ ! -f "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft" ] || fail "the template is not 1.14.0"
 fix="$REPO_ROOT/.conductor/workflows/fix-failed-verification.wf"
 [ -f "$fix" ] || fail "no fix-failed-verification.wf"
 order=$(grep -oE '^  (call workflow|call|script) [a-z-]+' "$fix" | awk '{ print $NF }' | paste -sd ' ' -)
@@ -4175,5 +4242,42 @@ for f in "$rev" "$REPO_ROOT/.conductor/workflows/reverify-resolved-base.wf"; do
 done
 grep -q '{{#if first_verification}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
   || fail "the verify-acceptance brief has no earlier-report section"
+
+case_begin "verify-and-merge: path-triggered suites after a base merge (#3980)"
+for wf in "$REPO_ROOT/.conductor/workflows/verify-and-merge.wf" "$REPO_ROOT/conductor-core/templates/verify-and-merge.wft"; do
+  [ -f "$wf" ] || continue
+  step=$(awk '/^  script merged-suites \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  for want in 'MERGED_FROM = "{{merged_from}}"' 'HEAD_SHA = "{{head_sha}}"' 'ON_FAIL = "report"' 'timeout = '; do
+    grep -qF "$want" <<< "$step" || fail "$wf: merged-suites lacks $want"
+  done
+  # merged-suites, then verify-acceptance inside the unless, then post-verification.
+  awk '/^  script merged-suites \{/ { a = NR } /^  unless merged-suites\.suites_failed \{/ { b = NR }
+    /^    call verify-acceptance \{/ && !c { c = NR } /^  script post-verification \{/ { d = NR }
+    END { exit !(a && b && c && d && a < b && b < c && c < d) }' "$wf" \
+    || fail "$wf: merged-suites and the unless around verify-acceptance are not before post-verification"
+  if grep -qE '^  call verify-acceptance' "$wf"; then fail "$wf: verify-acceptance runs outside the unless"; fi
+  post=$(awk '/^  script post-verification \{/ { p = 1 } p && /env *=/ { print; exit }' "$wf")
+  case "$post" in *'SUITE_REPORT = "{{suite_report}}"'*) ;; *) fail "$wf: post-verification doesn't pass SUITE_REPORT" ;; esac
+  synced=$(awk '/^  if sync-base\.base_synced \{/ { p = 1 } p { print } p && /^  \}/ { exit }' "$wf")
+  order=$(printf '%s\n' "$synced" | grep -oE 'script [a-z-]+' | awk '{ print $NF }' | paste -sd ' ' -)
+  assert_eq "wait-for-synced-checks synced-suites" "$order" "$wf: the base_synced block's steps"
+  for want in 'MERGED_FROM = "{{synced_from}}"' 'ON_FAIL = "stop"'; do
+    grep -qF "$want" <<< "$synced" || fail "$wf: synced-suites lacks $want"
+  done
+  grep -qE '^        suites_from        = "\{\{merged_from\}\}"$' "$wf" || fail "$wf: reverify-acceptance-fix doesn't get suites_from"
+  grep -qE '^        suites_from   = "\{\{synced_from\}\}"$' "$wf" || fail "$wf: reverify-resolved-base doesn't get suites_from"
+done
+for pair in "reverify-acceptance-fix fixed-suites post-fixed-verification" "reverify-resolved-base resolved-suites post-resolved-verification"; do
+  set -- $pair
+  f="$REPO_ROOT/.conductor/workflows/$1.wf"
+  grep -qE '^    suites_from +default = ""$' "$f" || fail "$1.wf has no suites_from input"
+  grep -qF 'MERGED_FROM = "{{suites_from}}"' "$f" || fail "$1.wf doesn't pass suites_from to $2"
+  grep -qF 'ON_FAIL = "report"' "$f" || fail "$1.wf: $2 doesn't report"
+  grep -qE "^  unless $2\.suites_failed \{" "$f" || fail "$1.wf: verify-acceptance isn't skipped on a suite failure"
+  post=$(awk -v s="$3" '$0 ~ "^  script " s " \\{" { p = 1 } p && /env *=/ { print; exit }' "$f")
+  case "$post" in *'SUITE_REPORT = "{{suite_report}}"'*) ;; *) fail "$1.wf: $3 doesn't pass SUITE_REPORT" ;; esac
+done
+grep -q '{{#if suites_passed}}' "$REPO_ROOT/.conductor/agents/verify-acceptance.md" \
+  || fail "the verify-acceptance brief has no section for the suites that passed"
 
 finish

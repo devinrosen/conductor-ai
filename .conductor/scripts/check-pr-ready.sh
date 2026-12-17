@@ -117,6 +117,12 @@
 # check for them), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
 # conflict_files (empty unless base_conflicts).
+# merged_from (#3980): the head before a base merge, only on the paths that made or found one:
+# the pre-merge PR head for a fresh merge (base_merged, and checks_pending after a merge with
+# accepted findings) and for base_conflicts (resolve-base-conflict makes the merge), and the last
+# reviewed commit for a stale base merge. Every other path leaves the key out, so a recheck,
+# which never merges, keeps the value: merged-suites.sh runs the [[test_when]] suites that the
+# PR or the changes since it touch, before verify-acceptance.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -283,14 +289,17 @@ blocking_list() {
 }
 
 # emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES]: the base_merged / base_conflicts /
-# needs_rereview / checks_pending result (see the header).
+# needs_rereview / checks_pending result (see the header). MERGED_FROM, when set, adds
+# merged_from.
+MERGED_FROM=""
 emit() {
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
     --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
-    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
+    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
      pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req,
-     conflict_files: $conflicts}' \
+     conflict_files: $conflicts}
+    + (if $from != "" then {merged_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -658,6 +667,7 @@ else
     if [ -n "${CONFLICTED}" ]; then
       if [ -n "${AGENT_RESOLVES}" ]; then
         # Nothing was committed or pushed: the workflow resolves it on PR_HEAD (#3869).
+        MERGED_FROM="${PR_HEAD}"
         emit base_conflicts "${PR_HEAD}" "${BASE_BRANCH} conflicts with the branch in: ${CONFLICT_FILES}; resolving it with an agent, then a full review" "" "${CONFLICT_FILES}"
         exit 0
       fi
@@ -671,6 +681,7 @@ else
     # The acceptance covers the merge, so only the new head's checks are missing (#3853).
     # recheck-after-checks then checks that it is a plain merge.
     if is_true "${AUTO_REREVIEW}" && is_true "${WAIT_FOR_CHECKS}"; then
+      MERGED_FROM="${PR_HEAD}"
       emit checks_pending "${NEW_HEAD}" "merged ${BASE_BRANCH} into the branch (new head ${NEW_HEAD:0:7}); the findings accepted at ${REVIEW_COMMIT:0:7} still cover it, waiting for its checks"
       exit 0
     fi
@@ -679,6 +690,7 @@ else
   if is_true "${AUTO_REREVIEW}"; then
     # Every other check passed: the merge is the only thing wrong. The workflow re-reviews
     # the new head, waits for its checks and checks again (#3436).
+    MERGED_FROM="${PR_HEAD}"
     emit base_merged "${NEW_HEAD}" "merged ${BASE_BRANCH} into the branch (new head ${NEW_HEAD:0:7}); re-reviewing with iterate-pr"
     exit 0
   fi
@@ -686,6 +698,7 @@ else
 fi
 
 if [ -n "${STALE_BASE_MERGE}" ]; then
+  MERGED_FROM="${REVIEW_COMMIT}"
   emit base_merged "${PR_HEAD}" "head ${PR_HEAD:0:7} differs from the last review (${REVIEW_COMMIT:0:7}) only by merges of ${BASE_BRANCH}; re-reviewing with iterate-pr"
   exit 0
 fi

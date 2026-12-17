@@ -19,6 +19,16 @@ An earlier verification of this PR failed, and a fixing agent then committed a f
 
 Check those failed criteria and checks first, on the current head. Then verify everything else exactly as below: report every criterion, not only the ones that failed, and run every check the recipe requires for this diff, because the fix may have broken something that passed before. Judge the current head on its own evidence: the earlier report tells you where to look, not what to conclude. A defect it listed that is still there goes in `defects` again.
 {{/if}}
+{{#if suites_passed}}
+
+## Suites the pipeline already ran on this head
+
+After the base merge, the pipeline ran these path-triggered test suites (verify.toml's `[[test_when]]`) on commit {{suites_head}}, and they passed:
+
+{{suites_passed}}
+
+First run `git rev-parse HEAD`. When it prints {{suites_head}}, this overrides the recipe: do not run these commands again, and do not run a recipe check that runs the same command or the same test suite. Record each one in `checks` with `result` `pass`, its command (the second code span on its line above) as `command`, and the excerpt `passed on <the first 7 characters of {{suites_head}}> after the base merge (merged-suites)`, and count it as the recipe's check for that suite. When HEAD is any other commit, ignore this section and run every check the recipe requires.
+{{/if}}
 
 Steps:
 1. Read `.conductor/verify-recipe.md`. If it does not exist, stop and return `verified: false`, empty `criteria` and `checks`, and the summary "no .conductor/verify-recipe.md". Do nothing else.
