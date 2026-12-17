@@ -3,8 +3,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
-use crate::git::{check_gh_output, check_output, git_in, output_within};
+use crate::git::{check_gh_output, check_output, git_in};
 use crate::github::MergedPr;
+use crate::process_utils::output_within;
 use crate::workflow::constants::TERMINAL_RUN_STATUSES_SQL;
 
 /// Structured result of a pre-creation health check on the base branch.
@@ -363,7 +364,9 @@ pub(super) fn ensure_base_up_to_date(
 }
 
 /// Why `git fetch origin` failed, or `None` when it succeeded.
-fn fetch_failure(fetch: std::io::Result<std::process::Output>) -> Option<String> {
+fn fetch_failure<E: std::fmt::Display>(
+    fetch: std::result::Result<std::process::Output, E>,
+) -> Option<String> {
     match fetch {
         Ok(o) if o.status.success() => None,
         Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),

@@ -1,6 +1,4 @@
-use std::io::Read;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use crate::error::{ConductorError, Result, SubprocessFailure};
 
@@ -13,61 +11,6 @@ pub(crate) fn git_in(dir: impl AsRef<std::path::Path>) -> Command {
     cmd.current_dir(dir);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd
-}
-
-/// Run `cmd` for at most `timeout`, returning its exit status and stderr (stdout is discarded).
-/// On expiry the child's whole process group is killed, so a transport helper (`ssh`,
-/// `git-remote-https`) doesn't outlive it, and the error is [`std::io::ErrorKind::TimedOut`].
-pub(crate) fn output_within(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(cmd, 0);
-    let deadline = Instant::now() + timeout;
-    let mut child = cmd.spawn()?;
-    // Drain on a thread so a chatty child can't fill the pipe and look hung.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let pipe = child.stderr.take();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        let _ = tx.send(buf);
-    });
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            Ok(None) => break Err(timed_out(timeout)),
-            Err(e) => break Err(e),
-        }
-    };
-    // A grandchild may hold the pipe open after the child exits, so the read is bounded too.
-    let result = status.and_then(|status| {
-        let stderr = rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| timed_out(timeout))?;
-        Ok(Output {
-            status,
-            stdout: Vec::new(),
-            stderr,
-        })
-    });
-    if result.is_err() {
-        crate::process_utils::kill_process_group(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result
-}
-
-fn timed_out(timeout: Duration) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        format!("timed out after {timeout:?}"),
-    )
 }
 
 /// Run `cmd`, returning its `Output` on success or a `ConductorError::Git` on non-zero exit.

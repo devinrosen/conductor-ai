@@ -6,10 +6,9 @@ pub(in crate::workflow) use human_approval::{HumanApprovalGateResolver, HumanGat
 pub(in crate::workflow) use pr_approval::PrApprovalGateResolver;
 pub(in crate::workflow) use pr_checks::PrChecksGateResolver;
 
-use crate::process_utils::kill_process_group;
-use std::io::Read;
+use crate::process_utils::{output_within, BoundedError};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -164,85 +163,26 @@ pub(super) fn run_gh_json(
     run_json_command(cmd, GH_TIMEOUT)
 }
 
-/// Kill the child's process group, then the child itself, and reap it.
-fn kill_and_reap(child: &mut std::process::Child) {
-    kill_process_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// Run `cmd`, bounded by `timeout`, and parse stdout as JSON.
+/// Run `cmd`, bounded by `timeout` ([`output_within`]), and parse stdout as JSON.
 ///
-/// stdout and stderr are drained on helper threads so a large response can't
-/// fill the pipe and look like a hang. On timeout the child is killed and
-/// `None` is returned (callers treat that as `Pending`).
+/// Returns `None` on any failure; callers treat that as `Pending`.
 fn run_json_command(mut cmd: Command, timeout: Duration) -> Option<serde_json::Value> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Put the child in its own process group so a timeout can kill any
-    // grandchildren that inherited the pipes; otherwise they would keep the
-    // drain threads and pipe fds alive on every timed-out poll.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    match output_within(&mut cmd, timeout) {
+        Ok(o) => process_gh_output(o.status.success(), &o.stdout, &o.stderr),
         Err(e) => {
-            tracing::warn!("gh command failed: {e}");
-            return None;
-        }
-    };
-    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            match e {
+                BoundedError::Spawn(e) => tracing::warn!("gh command failed: {e}"),
+                BoundedError::Wait(e) => tracing::warn!("gh command wait failed: {e}"),
+                BoundedError::TimedOut(_) => tracing::warn!(
+                    "gh command timed out after {timeout:?}; treating gate as pending"
+                ),
+                BoundedError::PipesOpen(_) => tracing::warn!(
+                    "gh output pipes still open {timeout:?} after start; treating gate as pending"
+                ),
             }
-            let _ = tx.send(buf);
-        });
-        rx
+            None
+        }
     }
-    let out_reader = drain(child.stdout.take());
-    let err_reader = drain(child.stderr.take());
-
-    let pid = child.id();
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    kill_and_reap(&mut child);
-                    tracing::warn!(
-                        "gh command timed out after {timeout:?}; treating gate as pending"
-                    );
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                tracing::warn!("gh command wait failed: {e}");
-                kill_and_reap(&mut child);
-                return None;
-            }
-        }
-    };
-    // The child has exited, but a grandchild may have inherited the pipes and
-    // kept them open. Bound the drain by the same deadline; on expiry kill the
-    // process group so the pipes close and the reader threads terminate.
-    let remaining = |d: Instant| d.saturating_duration_since(Instant::now());
-    let (Ok(stdout), Ok(stderr)) = (
-        out_reader.recv_timeout(remaining(deadline)),
-        err_reader.recv_timeout(remaining(deadline)),
-    ) else {
-        kill_process_group(pid);
-        tracing::warn!(
-            "gh output pipes still open {timeout:?} after start; treating gate as pending"
-        );
-        return None;
-    };
-    process_gh_output(status.success(), &stdout, &stderr)
 }
 
 /// Parse `gh` subprocess output into a JSON value.
