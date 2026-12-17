@@ -78,18 +78,16 @@ mod tests {
     }
 
     fn person(id: &str, since: &str) -> (Subject, Wait) {
-        let kind = PersonRequestKind::Gate;
         (
             run(id),
-            Wait::Person(PersonRequest {
-                asks: kind.asks(),
-                kind,
-                subject: run(id),
-                asker: None,
-                since: since.into(),
-                actions: Vec::new(),
-                claim: None,
-            }),
+            Wait::Person(PersonRequest::new(
+                PersonRequestKind::Gate,
+                run(id),
+                None,
+                since.into(),
+                Vec::new(),
+                None,
+            )),
         )
     }
 

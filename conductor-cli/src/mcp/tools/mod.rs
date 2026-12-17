@@ -1088,7 +1088,8 @@ fn all_tools() -> Vec<Tool> {
              runs outside the queue, queue items at a gate, failed, held for sign-off, not \
              ready or already fixed, and agent questions. Claimed requests are included, with \
              `request.claim` set. Each entry has the `request` (kind, subject, asker, asks, \
-             since, actions, claim) and `about` (repo, ticket, title, url, workflow, run_id, \
+             who, since, actions, claim; `who` is who may act: person, agent or either, \
+             always person today) and `about` (repo, ticket, title, url, workflow, run_id, \
              pr_number). Same JSON as `conductor needs-you --json` and `GET /api/needs-you`. \
              Answer a request with `conductor_approve_gate` / `conductor_reject_gate`, \
              `conductor_queue_approve`, `conductor_queue_retry` or \

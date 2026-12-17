@@ -252,15 +252,14 @@ mod tests {
         claim: Option<Claim>,
     ) -> NeedsYouEntry {
         NeedsYouEntry {
-            request: PersonRequest {
-                asks: kind.asks(),
+            request: PersonRequest::new(
                 kind,
                 subject,
-                asker: None,
-                since: "2026-12-16T10:00:00Z".into(),
-                actions: vec![],
+                None,
+                "2026-12-16T10:00:00Z".into(),
+                vec![],
                 claim,
-            },
+            ),
             about,
         }
     }

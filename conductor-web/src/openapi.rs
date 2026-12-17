@@ -1,6 +1,6 @@
 use utoipa::OpenApi;
 
-use conductor_core::waits::{ActionKind, PersonRequestKind, ResourceWait, Wait};
+use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
     ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, UsageLimitState, WorkflowRunStatus,
     WorkflowRunStep, WorkflowStepStatus,
@@ -80,6 +80,7 @@ with an empty body.";
         Worktree,
         WorktreeStatus,
         PersonRequestKind,
+        Eligible,
         ActionKind,
         Wait,
         ResourceWait,
@@ -438,9 +439,16 @@ mod tests {
             "PersonRequestKind",
             "Subject",
             "ActionKind",
+            "Eligible",
         ] {
             assert!(schemas.get(schema).is_some(), "{schema} has no schema");
         }
+        // `kind` is flattened into the request, so its own fields sit in an `allOf` part.
+        let request = schemas["PersonRequest"].to_string();
+        assert!(
+            request.contains("\"who\"") && request.contains("#/components/schemas/Eligible"),
+            "PersonRequest has no who: {request}"
+        );
     }
 
     #[test]

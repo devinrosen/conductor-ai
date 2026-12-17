@@ -78,22 +78,21 @@ pub(super) fn pending_questions(
 }
 
 fn question(subject: Subject, agent_run_id: String, since: String) -> PersonRequest {
-    let kind = PersonRequestKind::Question;
-    PersonRequest {
-        asks: kind.asks(),
-        kind,
+    let actions = vec![RequestAction {
+        action: ActionKind::Reply,
+        does: format!(
+            "Replies to the agent's question, and the agent goes on: \
+             `conductor_submit_agent_feedback` with run_id `{agent_run_id}`."
+        ),
+    }];
+    PersonRequest::new(
+        PersonRequestKind::Question,
         subject,
-        actions: vec![RequestAction {
-            action: ActionKind::Reply,
-            does: format!(
-                "Replies to the agent's question, and the agent goes on: \
-                 `conductor_submit_agent_feedback` with run_id `{agent_run_id}`."
-            ),
-        }],
-        asker: Some(Subject::AgentRun { id: agent_run_id }),
+        Some(Subject::AgentRun { id: agent_run_id }),
         since,
-        claim: None,
-    }
+        actions,
+        None,
+    )
 }
 
 #[cfg(test)]

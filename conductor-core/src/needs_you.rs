@@ -399,18 +399,17 @@ mod tests {
     }
 
     fn request(subject: Subject, asker: Option<Subject>) -> PersonRequest {
-        PersonRequest {
-            asks: PersonRequestKind::Gate.asks(),
-            kind: PersonRequestKind::Gate,
+        PersonRequest::new(
+            PersonRequestKind::Gate,
             subject,
             asker,
-            since: "2026-12-16T10:00:00Z".into(),
-            actions: vec![RequestAction {
+            "2026-12-16T10:00:00Z".into(),
+            vec![RequestAction {
                 action: ActionKind::Approve,
                 does: "d".into(),
             }],
-            claim: None,
-        }
+            None,
+        )
     }
 
     /// A gate on a hand-started run (10:00), a failed queue item (11:00), an agent question
