@@ -643,7 +643,7 @@ pub fn fail_workflow_run(
         ConductorError::InvalidInput(format!("Workflow run not found: {workflow_run_id}"))
     })?;
     Ok(FailedRunWrite {
-        parent_run_id: run.parent_run_id,
+        parent_run_id: run.parent_run_id.clone(),
         status,
         written,
     })
