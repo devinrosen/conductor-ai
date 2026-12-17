@@ -823,6 +823,9 @@ mod tests {
     #[test]
     fn hold_holds_an_item_after_another_and_clear_ends_it() {
         let (_f, c) = seeded();
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets("r1", &[make_ticket("3", "three")])
+            .unwrap();
         queue_add(
             &c,
             &args(json!({"repo": "alpha", "tickets": "1,2,3"})),

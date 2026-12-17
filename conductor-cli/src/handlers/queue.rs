@@ -781,6 +781,7 @@ mod tests {
                 "state": "running",
                 "action": "resume",
                 "from_step": "verify",
+                "hold": false,
             })
         );
         assert!(after["being_fixed"].is_null());
