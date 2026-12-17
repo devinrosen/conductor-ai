@@ -160,17 +160,19 @@ pub(super) fn ticket_label(conn: &Connection, ticket_id: &str) -> Result<String>
 
 /// What `item`'s `retry --after` waits for, or else what its merge is held after (`queue hold
 /// --after`, #3933, with `hold` true and the merge as its action); `None` when it waits for
-/// neither. A failed lookup is logged and gives `None`: `queue status` must not fail on it.
+/// neither. A hold counts only on an item that may be held ([`super::hold::may_hold`]): a park
+/// keeps the stored hold, but a parked or failed item shows what it needs instead, and the hold
+/// shows again after its retry. A failed lookup is logged and gives `None`: `queue status` must not fail on it.
 pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusAfter> {
     let (item_id, ticket_id, action, hold) = match (&item.after, &item.hold) {
         (Some(after), _) => (&after.item_id, &after.ticket_id, after.action, false),
-        (None, Some(hold)) => (
+        (None, Some(hold)) if super::hold::may_hold(item.state).is_ok() => (
             &hold.item_id,
             &hold.ticket_id,
             RetryAction::MergeAgain,
             true,
         ),
-        (None, None) => return None,
+        (None, _) => return None,
     };
     let looked_up = (|| -> Result<QueueStatusAfter> {
         let (repo, ticket) =

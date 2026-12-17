@@ -498,22 +498,28 @@ fn park_ended(
 mod tests {
     use super::*;
 
+    const HOLDABLE: [QueueState; 5] = [
+        QueueState::Pending,
+        QueueState::Ready,
+        QueueState::Running,
+        QueueState::Gated,
+        QueueState::Approved,
+    ];
+
     #[test]
     fn may_hold_allows_only_an_item_that_has_not_started_its_finish_step() {
-        for state in QueueState::ALL {
-            let want = match state {
-                QueueState::Pending
-                | QueueState::Ready
-                | QueueState::Running
-                | QueueState::Gated
-                | QueueState::Approved => Ok(()),
-                QueueState::Merging => Err(HoldRefusal::FinishStarted),
-                QueueState::Parked | QueueState::Failed => Err(HoldRefusal::Parked),
-                QueueState::Merged | QueueState::Closed | QueueState::Cancelled => {
-                    Err(HoldRefusal::Finished)
-                }
-            };
-            assert_eq!(may_hold(state), want, "{state}");
+        for state in HOLDABLE {
+            assert_eq!(may_hold(state), Ok(()), "{state}");
+        }
+        for (state, refusal) in [
+            (QueueState::Merging, HoldRefusal::FinishStarted),
+            (QueueState::Parked, HoldRefusal::Parked),
+            (QueueState::Failed, HoldRefusal::Parked),
+            (QueueState::Merged, HoldRefusal::Finished),
+            (QueueState::Closed, HoldRefusal::Finished),
+            (QueueState::Cancelled, HoldRefusal::Finished),
+        ] {
+            assert_eq!(may_hold(state), Err(refusal), "{state}");
         }
         assert_eq!(
             holdable_states_sql(),
@@ -551,13 +557,20 @@ mod tests {
 
     #[test]
     fn on_end_parks_now_only_an_approved_item() {
-        for state in QueueState::ALL {
-            let want = if state == QueueState::Approved {
-                EndAction::ParkNow
-            } else {
-                EndAction::ParkWhenFinishReady
-            };
-            assert_eq!(on_end(state), want, "{state}");
+        assert_eq!(on_end(QueueState::Approved), EndAction::ParkNow);
+        for state in [
+            QueueState::Pending,
+            QueueState::Ready,
+            QueueState::Running,
+            QueueState::Gated,
+            QueueState::Merging,
+            QueueState::Parked,
+            QueueState::Failed,
+            QueueState::Merged,
+            QueueState::Closed,
+            QueueState::Cancelled,
+        ] {
+            assert_eq!(on_end(state), EndAction::ParkWhenFinishReady, "{state}");
         }
     }
 

@@ -806,6 +806,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn status_text_shows_a_held_merge_with_nothing_after_it() {
+        let mut held = waiting_after();
+        held.item.state = QueueState::Approved;
+        let after = held.waiting_after.as_mut().unwrap();
+        after.action = RetryAction::MergeAgain;
+        after.from_step = None;
+        after.hold = true;
+        let text = plain_text(&[held]);
+        assert!(text.contains("merge held until alpha#3 merges"), "{text}");
+        assert!(!text.contains(", then"), "{text}");
+    }
+
     /// The default rendering, without color.
     fn plain_text(entries: &[StatusEntry]) -> String {
         render_status_text(entries, false, Painter::new(false))

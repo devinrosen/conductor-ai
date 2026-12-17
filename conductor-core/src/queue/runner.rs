@@ -1877,7 +1877,7 @@ fn recover_run(
 
 /// Start the next merge: when the merge lane is free ([`super::lane`]) and no base check is in
 /// flight, the first `approved` item in queue order whose base has no base check pending
-/// (#3934) and whose merge isn't held ([`super::hold::may_finish`], #3933): a held item lets
+/// (#3934) and whose merge isn't held ([`QueueItem::may_finish`], #3933): a held item lets
 /// the items behind it go. One at a time, so each merge sees the previous one's base; the lane is
 /// outside `max_concurrent`. A merge that can't start parks its item like a start that can't
 /// ([`RunnerState::park_reason`]); left `approved`, it would hold its base forever.
@@ -1917,7 +1917,7 @@ fn start_merge(
     let Some(item) = items.iter().find(|i| {
         i.state == QueueState::Approved
             && cleared.contains(&i.id.as_str())
-            && super::hold::may_finish(i.hold.is_some(), i.hold_ended.is_some())
+            && i.may_finish()
             && !state.follow_ups.blocks(&base_check::lane_key(i))
     }) else {
         return Ok(());

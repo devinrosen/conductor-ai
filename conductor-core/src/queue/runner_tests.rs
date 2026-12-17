@@ -7134,3 +7134,142 @@ fn a_held_item_shows_its_hold_and_needs_no_person() {
         .to_string();
     assert!(err.contains("not failed"), "{err}");
 }
+
+#[test]
+fn a_held_item_that_fails_shows_its_failure_not_the_hold() {
+    let f = Fixture::new(2);
+    f.tick();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    let run = f.item(1).workflow_run_id.unwrap();
+    f.fail_step(&run, "verify", "boom", 0);
+    f.tick();
+    let one = f.item(1);
+    assert_eq!(one.state, QueueState::Parked);
+    // The park keeps the hold, which `queue status` leaves out while the item is parked.
+    assert!(one.hold.is_some());
+    let entries = readiness::snapshot(&f.conn, &f.config).unwrap();
+    assert!(entries[0].needs_person());
+    assert_eq!(entries[0].waiting_after, None);
+    let status = QueueStatusItem::from(&entries[0]);
+    assert!(status.needs_person);
+    assert_eq!(status.waiting_after, None);
+
+    retry_spec(&f.conn, "alpha#1", None).unwrap();
+    let entries = readiness::snapshot(&f.conn, &f.config).unwrap();
+    assert!(entries[0].waiting_after.as_ref().is_some_and(|a| a.hold));
+}
+
+#[test]
+fn a_hold_keeps_waiting_while_the_other_item_is_still_on_its_way() {
+    for case in ["being fixed", "retry after", "dependency", "held for a person"] {
+        let f = Fixture::new(3);
+        f.hold("alpha#1", "alpha#2").unwrap();
+        let two = f.item(2).id;
+        match case {
+            "being fixed" => {
+                f.fail("alpha#2");
+                f.mark("alpha#2", "on it", f.host.now()).unwrap();
+            }
+            "retry after" => {
+                f.fail("alpha#2");
+                f.retry_after("alpha#2", RetryRequest::Default, "alpha#3")
+                    .unwrap();
+            }
+            "dependency" => park_item(
+                &f.conn,
+                &two,
+                "waiting on alpha#3",
+                ParkedFrom::Dependency,
+                Some(&f.item(3).id),
+                None,
+                None,
+            )
+            .unwrap(),
+            _ => park_item(
+                &f.conn,
+                &two,
+                &format!("{MERGE_HOLD_PREFIX}QA merges this PR"),
+                ParkedFrom::Merge,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        }
+        // Only the hold pass, so nothing else moves alpha#2 first.
+        super::hold::release_holds(&f.conn, &f.config, &f.host, &mut TickReport::default())
+            .unwrap();
+        let one = f.item(1);
+        assert_eq!(one.hold.map(|h| h.item_id), Some(two), "{case}");
+        assert_eq!(one.hold_ended, None, "{case}");
+    }
+}
+
+#[test]
+fn a_hold_ends_when_the_other_item_is_already_fixed_or_not_ready() {
+    for case in ["already fixed", "not ready"] {
+        let f = Fixture::new(2);
+        let one = f.item(1).id;
+        set_state(&f.conn, &one, QueueState::Approved, None).unwrap();
+        f.hold("alpha#1", "alpha#2").unwrap();
+        let two = f.item(2).id;
+        let found = AlreadyFixed {
+            run_id: "run2".into(),
+            base: "main".into(),
+            fixed_by: None,
+            comment_url: None,
+        };
+        let already_fixed = (case == "already fixed").then_some(&found);
+        park_item(
+            &f.conn,
+            &two,
+            case,
+            ParkedFrom::Run,
+            None,
+            None,
+            already_fixed,
+        )
+        .unwrap();
+        if already_fixed.is_none() {
+            f.conn
+                .execute(
+                    "UPDATE queue_items SET check_state = 'held' WHERE id = ?1",
+                    [&two],
+                )
+                .unwrap();
+        }
+        super::hold::release_holds(&f.conn, &f.config, &f.host, &mut TickReport::default())
+            .unwrap();
+        let item = f.item(1);
+        assert_eq!(item.state, QueueState::Parked, "{case}");
+        assert_eq!(item.parked_from, Some(ParkedFrom::Merge), "{case}");
+        let want = if case == "already fixed" {
+            "alpha#2, which its merge waited on, was found already fixed"
+        } else {
+            "alpha#2, which its merge waited on, isn't ready"
+        };
+        assert_eq!(item.parked_reason.as_deref(), Some(want), "{case}");
+    }
+}
+
+#[test]
+fn claim_merge_refuses_a_held_item_and_one_whose_hold_ended() {
+    let f = Fixture::new(2);
+    let one = f.item(1).id;
+    set_state(&f.conn, &one, QueueState::Approved, None).unwrap();
+    f.hold("alpha#1", "alpha#2").unwrap();
+    assert!(!lane::claim_merge(&f.conn, &one).unwrap());
+
+    f.conn
+        .execute(
+            "UPDATE queue_items SET hold_item_id = NULL, hold_ticket_id = NULL, \
+             hold_ended = 'alpha#2 failed' WHERE id = ?1",
+            [&one],
+        )
+        .unwrap();
+    assert!(!lane::claim_merge(&f.conn, &one).unwrap());
+    assert_eq!(f.item(1).state, QueueState::Approved);
+
+    clear_hold(&f.conn, "alpha#1").unwrap();
+    assert!(lane::claim_merge(&f.conn, &one).unwrap());
+}

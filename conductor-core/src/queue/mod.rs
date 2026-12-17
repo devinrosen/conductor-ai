@@ -362,6 +362,11 @@ pub struct QueueItem {
 }
 
 impl QueueItem {
+    /// Whether its merge may start as far as holds go ([`hold::may_finish`], #3933).
+    pub fn may_finish(&self) -> bool {
+        hold::may_finish(self.hold.is_some(), self.hold_ended.is_some())
+    }
+
     /// The item's being-fixed mark, when it still counts: the item is failed and the mark
     /// hasn't run out.
     pub fn being_fixed_now(&self) -> Option<&BeingFixed> {
@@ -715,9 +720,7 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
 /// An `approved` item whose merge is held (#3933) isn't: its merge can't start until the hold
 /// ends, and [`lane::claim_merge`] checks that in its own transaction.
 fn in_flight(conn: &Connection, item: &QueueItem) -> Result<bool> {
-    if item.state == QueueState::Approved
-        && !hold::may_finish(item.hold.is_some(), item.hold_ended.is_some())
-    {
+    if item.state == QueueState::Approved && !item.may_finish() {
         return Ok(false);
     }
     Ok(item.state.is_active() && !own_run_ended(conn, item)?)

@@ -339,7 +339,7 @@ pub(crate) fn merge_ahead<'a>(
                 && i.repo_id == item.repo_id
                 && i.base_branch == item.base_branch
                 && !lanes.is_at_gate(&i.id)
-                && super::hold::may_finish(i.hold.is_some(), i.hold_ended.is_some())
+                && i.may_finish()
         })
     };
     in_state(QueueState::Merging).or_else(|| in_state(QueueState::Approved))
