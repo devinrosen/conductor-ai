@@ -27,6 +27,9 @@
 //! --after` makes it wait for another item to merge and then retries it, and `queue fixing`
 //! marks it as being fixed for a few hours ([`after`]). Neither needs a person while it waits.
 //!
+//! `queue hold <ticket> --after <other>` holds an unfinished item's merge until another item is
+//! done ([`hold`], #3933). Its ticket run goes on; only the start of its merge waits.
+//!
 //! Before the runner starts new tickets it checks that each one is ready ([`check`], #3872): a
 //! ticket that isn't is parked as not ready with its questions, until it changes or a person
 //! starts it anyway ([`approve_item`]).
@@ -68,6 +71,7 @@ pub mod already_fixed;
 pub mod base_check;
 pub mod check;
 pub mod follow_up;
+pub mod hold;
 pub mod item_wait;
 pub(crate) mod lane;
 pub mod parking;
@@ -90,6 +94,7 @@ pub use after::{
 };
 pub use already_fixed::AlreadyFixed;
 pub use check::{CheckState, ItemCheck, Verdict, CHECK_WORKFLOW};
+pub use hold::{clear_hold, hold_item, HoldOutcome, ItemHold};
 pub use item_wait::QueueItemSource;
 pub use parking::{hold_reason, park_kind, park_kind_at, ParkKind, MERGE_HOLD_PREFIX};
 pub use person::{
@@ -348,6 +353,12 @@ pub struct QueueItem {
     /// The check that the ticket is ready before it starts (#3872); `None` when it isn't
     /// checked.
     pub check: Option<ItemCheck>,
+    /// Set by `queue hold --after` (#3933): the item's merge doesn't start until another item
+    /// is done. Its ticket run, if any, goes on.
+    pub hold: Option<ItemHold>,
+    /// Why a hold ended without the other item being done. The item parks as a failed merge
+    /// once it is `approved`, and its merge doesn't start meanwhile.
+    pub hold_ended: Option<String>,
 }
 
 impl QueueItem {
@@ -381,6 +392,7 @@ const ITEM_SELECT: &str = "SELECT q.id, q.repo_id, r.slug AS repo_slug, q.ticket
      q.parked_from, q.parked_on, q.resume_from_step, q.already_fixed, q.after_item_id, \
      q.after_ticket_id, q.after_action, q.fixing_note, q.fixing_since, q.fixing_until, \
      q.check_state, q.check_run_id, q.check_note, q.check_fingerprint, \
+     q.hold_item_id, q.hold_ticket_id, q.hold_ended, \
      tc.verdict AS check_verdict, tc.questions AS check_questions, \
      tc.checked_at AS check_checked_at \
      FROM queue_items q \
@@ -425,6 +437,8 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<QueueItem> {
             row.get("fixing_until")?,
         ),
         check: check::item_check(row)?,
+        hold: hold::parse_hold(row.get("hold_item_id")?, row.get("hold_ticket_id")?),
+        hold_ended: row.get("hold_ended")?,
     })
 }
 
@@ -698,7 +712,14 @@ fn own_run_ended(conn: &Connection, item: &QueueItem) -> Result<bool> {
 
 /// A run, gate or merge is in flight for `item`: it is active and its own run hasn't ended
 /// (see [`own_run_ended`]). `queue remove` refuses such an item and `queue clear` keeps it.
+/// An `approved` item whose merge is held (#3933) isn't: its merge can't start until the hold
+/// ends, and [`lane::claim_merge`] checks that in its own transaction.
 fn in_flight(conn: &Connection, item: &QueueItem) -> Result<bool> {
+    if item.state == QueueState::Approved
+        && !hold::may_finish(item.hold.is_some(), item.hold_ended.is_some())
+    {
+        return Ok(false);
+    }
     Ok(item.state.is_active() && !own_run_ended(conn, item)?)
 }
 
@@ -911,6 +932,11 @@ const CLEAR_PARK_SQL: &str = concat!(
 
 /// The assignments that end a being-fixed mark; part of [`CLEAR_PARK_SQL`].
 const CLEAR_FIXING_SQL: &str = clear_fixing_sql!();
+
+/// The assignments that end a merge hold (#3933), and any reason a hold ended with. Not part of
+/// [`CLEAR_PARK_SQL`] or [`park_item`]: a park and its retry keep the hold, and only the hold
+/// pass and `queue hold --clear` remove it.
+const CLEAR_HOLD_SQL: &str = "hold_item_id = NULL, hold_ticket_id = NULL, hold_ended = NULL";
 
 /// Set an item's state (and its parked reason: cleared when `None`). Any state but `parked`
 /// also clears the park lane and root, so a stale lane never outlives the park. Parking goes
@@ -1518,7 +1544,10 @@ pub struct QueueStatusItem {
     /// The answered gate of a `gated` item whose run waits for a free slot.
     pub waiting_for_slot: Option<QueueStatusSlot>,
     /// The item a `pending` item waits for after `conductor queue retry --after`, and the retry
-    /// the runner applies once it merges.
+    /// the runner applies once it merges. Also set for an item whose merge is held after
+    /// another (`conductor queue hold --after`, #3933): `hold` is then true and `action` is
+    /// `merge_again`, the merge that starts once the other item merges. A held item keeps its
+    /// state and its ticket run goes on; it needs no person while it holds.
     pub waiting_after: Option<QueueStatusAfter>,
     /// The mark of a failed item that a person is fixing (`conductor queue fixing`). Set only
     /// while it counts: once `until` passes the item is failed again.
@@ -1531,7 +1560,8 @@ pub struct QueueStatusItem {
     pub check: Option<ItemCheck>,
 }
 
-/// The item a `retry --after` waits for.
+/// The item a `retry --after` waits for, or that an item's merge is held after (`queue hold
+/// --after`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueStatusAfter {
@@ -1542,10 +1572,15 @@ pub struct QueueStatusAfter {
     /// Its state; `null` once it left the queue (the waiting item is then failed again at the
     /// runner's next poll).
     pub state: Option<QueueState>,
-    /// The retry applied once it merges: `start_over`, `resume` or `merge_again`.
+    /// The retry applied once it merges: `start_over`, `resume` or `merge_again`. For a hold
+    /// (`hold` is true) it is always `merge_again`: the item's merge starts once it is approved.
     pub action: RetryAction,
     /// The step `resume` resumes from.
     pub from_step: Option<String>,
+    /// True for a merge hold (`conductor queue hold --after`, #3933), false for a retry that
+    /// waits. A hold only keeps the item's merge from starting; if the other item fails, needs a
+    /// person or leaves the queue, the held item parks as a failed merge once it is approved.
+    pub hold: bool,
 }
 
 /// A ticket an item waits on.
@@ -1657,6 +1692,9 @@ impl From<&StatusEntry> for QueueStatusItem {
             after: _,
             being_fixed: _,
             check,
+            // Shown as `waiting_after` with `hold: true`. A hold that ended parks the item.
+            hold: _,
+            hold_ended: _,
         } = item.clone();
         QueueStatusItem {
             id,

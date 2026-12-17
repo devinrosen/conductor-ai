@@ -92,6 +92,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_retry",
     // Writes the being-fixed mark.
     "conductor_queue_fixing",
+    // Writes the merge hold.
+    "conductor_queue_hold",
     // Starts the detached queue runner (waits up to 10 s for it to claim the queue).
     "conductor_queue_run",
     "conductor_queue_stop",
@@ -735,9 +737,12 @@ fn all_tools() -> Vec<Tool> {
              fixed (conductor_queue_fixing) has `being_fixed` set (`note`, `since`, `until`): \
              show it as waiting with the note; it needs a person again once `until` passes. A \
              `pending` item with `waiting_after` set (`item_id`, `repo`, `ticket`, `state`, \
-             `action`, `from_step`) waits for that item to merge after conductor_queue_retry with \
-             `after`, then the runner retries it; `state` is null once that item left the queue. \
-             `needs_person` is false for both, and for a held item. `retry` is null for any item that didn't \
+             `action`, `from_step`, `hold`) waits for that item to merge after \
+             conductor_queue_retry with `after`, then the runner retries it; `state` is null once \
+             that item left the queue. An item whose merge is held after another \
+             (conductor_queue_hold) also has `waiting_after`, with `hold` true and `action` \
+             `merge_again`: it keeps its state, its run goes on, and its merge starts once that \
+             item merged. `needs_person` is false for all of these, and for a held item. `retry` is null for any item that didn't \
              fail or wasn't found already fixed. `run_status` is the status of a `running`, \
              `merging` or `gated` item's own run (its verify-and-merge run while merging), null \
              for other states. Only the queue runner changes `state`: a terminal `run_status` \
@@ -1000,6 +1005,40 @@ fn all_tools() -> Vec<Tool> {
                     "clear",
                     "boolean",
                     "Remove the mark instead: the item is failed again and needs a person",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_hold",
+            "Hold a queue item's merge until another queued ticket merges (or is closed as \
+             fixed). For a `pending`, `ready`, `running`, `gated` or `approved` item; refused for \
+             one that is parked, failed, merging or finished (use conductor_queue_retry with \
+             `after` for a failed item). The item keeps its state and its run goes on; only its \
+             verify-and-merge waits, and approved items behind it may merge first. It needs no \
+             person while it holds, and conductor_queue_status shows the hold as `waiting_after` \
+             with `hold` true. If the other ticket fails, needs a person or leaves the queue, the \
+             hold ends and the item is parked as a failed merge with the reason once it is \
+             approved; conductor_queue_retry then runs its merge again. `clear` ends the hold. \
+             Holding it again replaces the hold. Same as `conductor queue hold`.",
+            schema_typed(&[
+                (
+                    "ticket",
+                    "string",
+                    "The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id",
+                    true,
+                ),
+                (
+                    "after",
+                    "string",
+                    "The queued ticket whose merge it waits for (`<repo>#<n>`, a bare number, a \
+                     ticket ULID or a queue item id); required unless clear",
+                    false,
+                ),
+                (
+                    "clear",
+                    "boolean",
+                    "End the hold instead: the item merges at its turn",
                     false,
                 ),
             ]),
@@ -1431,6 +1470,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
         "conductor_queue_fixing" => queue::tool_queue_fixing(conductor, args),
+        "conductor_queue_hold" => queue::tool_queue_hold(conductor, args),
         "conductor_queue_run" => queue::tool_queue_run(conductor),
         "conductor_queue_stop" => queue::tool_queue_stop(conductor),
         "conductor_get_review" => runs::tool_get_review(conductor, args),

@@ -361,6 +361,28 @@ pub enum QueueCommands {
         #[arg(long)]
         clear: bool,
     },
+    /// Hold an item's merge until another queued ticket merges (or is closed as fixed). The
+    /// item keeps its state and its ticket run goes on; only its verify-and-merge waits, and the
+    /// approved items behind it may merge first. If the other ticket fails, needs a person or
+    /// leaves the queue, the hold ends and the item is parked as a failed merge with the reason
+    /// once it is approved (`queue retry` then runs the merge again). For a pending, ready,
+    /// running, gated or approved item; to have a failed item wait, use `queue retry --after`.
+    /// Running it again replaces the hold
+    Hold {
+        /// The ticket: `<repo>#<n>`, a bare number, a ticket ULID or a queue item id
+        ticket: String,
+        /// The queued ticket whose merge the item's merge waits for
+        #[arg(
+            long,
+            value_name = "TICKET",
+            required_unless_present = "clear",
+            conflicts_with = "clear"
+        )]
+        after: Option<String>,
+        /// End the hold: the item merges at its turn
+        #[arg(long)]
+        clear: bool,
+    },
     /// Start the queue runner: one detached process per machine that starts ready items
     /// (up to `[queue] max_concurrent` at a time), watches their runs, merges approved PRs
     /// one at a time with verify-and-merge and moves each item along. Reports the runner
@@ -1354,6 +1376,35 @@ mod tests {
             &["fixing", "7", "--clear", "--note", "x"][..],
             &["fixing", "7", "--clear", "--for", "2"][..],
             &["fixing", "--note", "x"][..],
+        ] {
+            let mut argv = vec!["conductor", "queue"];
+            argv.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(argv).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_queue_hold_parses() {
+        match queue_command(&["hold", "alpha#7", "--after", "alpha#3"]) {
+            QueueCommands::Hold {
+                ticket,
+                after,
+                clear,
+            } => {
+                assert_eq!(ticket, "alpha#7");
+                assert_eq!(after.as_deref(), Some("alpha#3"));
+                assert!(!clear);
+            }
+            _ => panic!("expected hold"),
+        }
+        match queue_command(&["hold", "7", "--clear"]) {
+            QueueCommands::Hold { after, clear, .. } => assert!(clear && after.is_none()),
+            _ => panic!("expected hold"),
+        }
+        for bad in [
+            &["hold", "7"][..],
+            &["hold", "7", "--clear", "--after", "3"][..],
+            &["hold", "--after", "3"][..],
         ] {
             let mut argv = vec!["conductor", "queue"];
             argv.extend_from_slice(bad);

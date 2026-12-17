@@ -73,6 +73,12 @@
 //! being-fixed mark that ran out is cleared and the item announced again
 //! ([`super::after::expire_fixing_marks`]).
 //!
+//! An item whose merge is held after another (`queue hold --after`, #3933) keeps its state, and
+//! its ticket run goes on; the merge lane skips it while it holds. Each tick, right after the
+//! `retry --after` waits, [`super::hold::release_holds`] clears a hold whose other item is done
+//! and ends one whose other item failed, needs a person or left the queue: the held item is
+//! parked as a failed merge with that reason once it is `approved`.
+//!
 //! Before it starts new tickets, the runner checks that each is ready ([`super::check`], #3872):
 //! one `qualify-ticket-comment` run at a time, only while no queue run or merge is in flight and
 //! through usage admission. No ready item starts, no merge launches and no answered run gets a
@@ -877,6 +883,14 @@ pub fn tick(
     }
     if report.lost {
         return Ok(report);
+    }
+    // After the retry waits and before the merges: a released hold lets its merge start in
+    // this tick, and one that ended parks its item before the lane can take it (#3933).
+    if let Err(e) = super::hold::release_holds(conn, config, host, &mut report) {
+        note_error(
+            &mut report,
+            format!("checking the items whose merge is held: {e}"),
+        );
     }
     if let Err(e) = super::after::expire_fixing_marks(conn, config, host, &mut report) {
         note_error(&mut report, format!("ending being-fixed marks: {e}"));
@@ -1863,7 +1877,8 @@ fn recover_run(
 
 /// Start the next merge: when the merge lane is free ([`super::lane`]) and no base check is in
 /// flight, the first `approved` item in queue order whose base has no base check pending
-/// (#3934). One at a time, so each merge sees the previous one's base; the lane is
+/// (#3934) and whose merge isn't held ([`super::hold::may_finish`], #3933): a held item lets
+/// the items behind it go. One at a time, so each merge sees the previous one's base; the lane is
 /// outside `max_concurrent`. A merge that can't start parks its item like a start that can't
 /// ([`RunnerState::park_reason`]); left `approved`, it would hold its base forever.
 fn start_merge(
@@ -1902,6 +1917,7 @@ fn start_merge(
     let Some(item) = items.iter().find(|i| {
         i.state == QueueState::Approved
             && cleared.contains(&i.id.as_str())
+            && super::hold::may_finish(i.hold.is_some(), i.hold_ended.is_some())
             && !state.follow_ups.blocks(&base_check::lane_key(i))
     }) else {
         return Ok(());

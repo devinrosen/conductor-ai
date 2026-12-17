@@ -266,6 +266,28 @@ pub(super) fn tool_queue_fixing(
     }
 }
 
+/// Hold an item's merge until another queued ticket merges, or with `clear` end the hold. Same
+/// path as `conductor queue hold`.
+pub(super) fn tool_queue_hold(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let ticket = require_arg!(args, "ticket");
+    let clear = get_bool_arg(args, "clear");
+    let after = get_arg(args, "after")
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (clear, after.is_some()) {
+        (true, true) => return tool_err("clear ends the hold: don't pass after with it"),
+        (false, false) => return tool_err("Missing required argument: after (or pass clear)"),
+        _ => {}
+    }
+    match crate::queue_host::hold(&conductor.conn, ticket, after, clear) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +818,72 @@ mod tests {
         let status = status_json(&c, false);
         assert_eq!(status["items"][0]["needs_person"], true);
         assert!(status["items"][0]["being_fixed"].is_null());
+    }
+
+    #[test]
+    fn hold_holds_an_item_after_another_and_clear_ends_it() {
+        let (_f, c) = seeded();
+        queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2,3"})),
+            &NothingMerged,
+        );
+        park(&c, "alpha#3", queue::ParkedFrom::Run, None);
+
+        let missing = tool_queue_hold(&c, &args(json!({"ticket": "alpha#1"})));
+        assert!(
+            err_text(&missing).contains("after"),
+            "{}",
+            err_text(&missing)
+        );
+        let both = tool_queue_hold(
+            &c,
+            &args(json!({"ticket": "alpha#1", "after": "alpha#2", "clear": true})),
+        );
+        assert_eq!(both.is_error, Some(true));
+        let failed = tool_queue_hold(
+            &c,
+            &args(json!({"ticket": "alpha#3", "after": "alpha#2"})),
+        );
+        assert!(
+            err_text(&failed).contains("retry alpha#3 --after"),
+            "{}",
+            err_text(&failed)
+        );
+        let itself = tool_queue_hold(
+            &c,
+            &args(json!({"ticket": "alpha#1", "after": "alpha#1"})),
+        );
+        assert!(
+            err_text(&itself).contains("itself"),
+            "{}",
+            err_text(&itself)
+        );
+
+        let msg = text(&tool_queue_hold(
+            &c,
+            &args(json!({"ticket": "alpha#1", "after": "alpha#2"})),
+        ));
+        assert!(msg.contains("Held alpha#1's merge until alpha#2 merges"), "{msg}");
+        let status = status_json(&c, false);
+        let one = &status["items"][0];
+        assert_eq!(one["needs_person"], false);
+        assert_eq!(one["waiting_after"]["ticket"], "2");
+        assert_eq!(one["waiting_after"]["hold"], true);
+        assert_eq!(one["waiting_after"]["action"], "merge_again");
+
+        let msg = text(&tool_queue_hold(
+            &c,
+            &args(json!({"ticket": "alpha#1", "clear": true})),
+        ));
+        assert!(msg.contains("Ended the hold"), "{msg}");
+        assert!(status_json(&c, false)["items"][0]["waiting_after"].is_null());
+        let again = tool_queue_hold(&c, &args(json!({"ticket": "alpha#1", "clear": true})));
+        assert!(
+            err_text(&again).contains("no hold"),
+            "{}",
+            err_text(&again)
+        );
     }
 
     #[test]

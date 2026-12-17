@@ -177,13 +177,16 @@ fn at_human_gate(conn: &Connection, run_id: &str) -> Result<bool> {
 }
 
 /// Mark an `approved` item `merging` if the lane is free. False when it isn't, or the item
-/// moved on: a person can answer another merge's gate while this one is being admitted.
+/// moved on: a person can answer another merge's gate while this one is being admitted, or
+/// hold its merge after another item (`queue hold`, #3933), which this transaction re-reads.
 pub(super) fn claim_merge(conn: &Connection, item_id: &str) -> Result<bool> {
     let tx = immediate(conn)?;
     let items = list_items(&tx)?;
-    let approved = items
-        .iter()
-        .any(|i| i.id == item_id && i.state == QueueState::Approved);
+    let approved = items.iter().any(|i| {
+        i.id == item_id
+            && i.state == QueueState::Approved
+            && super::hold::may_finish(i.hold.is_some(), i.hold_ended.is_some())
+    });
     if !approved || Lanes::read(&tx, &items, false)?.blocker(item_id).is_some() {
         return Ok(false);
     }

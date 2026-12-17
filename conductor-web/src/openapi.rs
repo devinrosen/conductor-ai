@@ -367,7 +367,7 @@ mod tests {
             ),
             (
                 "QueueStatusAfter",
-                &["item_id", "repo", "ticket", "state", "action", "from_step"],
+                &["item_id", "repo", "ticket", "state", "action", "from_step", "hold"],
             ),
             ("BeingFixed", &["note", "since", "until"]),
             ("QueueStatusBlocker", &["repo", "ticket", "reason"]),

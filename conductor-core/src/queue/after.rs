@@ -17,8 +17,11 @@
 //!
 //! Neither needs a person while it waits, and neither adds a state: the items are `pending` and
 //! `parked`.
+//!
+//! A merge hold (`queue hold --after`, #3933) is the same kind of wait for an unfinished item's
+//! merge; it lives in [`super::hold`] and shares [`waiting_after`] and the cycle check here.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -90,6 +93,9 @@ impl QueueStatusAfter {
 
     /// What happens once it is done, in words for a person.
     pub fn then(&self) -> String {
+        if self.hold {
+            return "merge".to_string();
+        }
         match (self.action, &self.from_step) {
             (RetryAction::StartOver, _) => "start over".to_string(),
             (RetryAction::Resume, Some(step)) => format!("resume from step {step}"),
@@ -146,31 +152,37 @@ fn ticket_names(conn: &Connection, ticket_id: &str) -> Result<Option<(String, St
 }
 
 /// `<repo>#<n>` of a ticket, or its id when its row is gone.
-fn ticket_label(conn: &Connection, ticket_id: &str) -> Result<String> {
+pub(super) fn ticket_label(conn: &Connection, ticket_id: &str) -> Result<String> {
     Ok(ticket_names(conn, ticket_id)?
         .map(|(slug, n)| format!("{slug}#{n}"))
         .unwrap_or_else(|| ticket_id.to_string()))
 }
 
-/// What `item`'s `retry --after` waits for, or `None` when it waits for nothing. A failed lookup
-/// is logged and gives `None`: `queue status` must not fail on it.
+/// What `item`'s `retry --after` waits for, or else what its merge is held after (`queue hold
+/// --after`, #3933, with `hold` true and the merge as its action); `None` when it waits for
+/// neither. A failed lookup is logged and gives `None`: `queue status` must not fail on it.
 pub fn waiting_after(conn: &Connection, item: &QueueItem) -> Option<QueueStatusAfter> {
-    let after = item.after.as_ref()?;
+    let (item_id, ticket_id, action, hold) = match (&item.after, &item.hold) {
+        (Some(after), _) => (&after.item_id, &after.ticket_id, after.action, false),
+        (None, Some(hold)) => (&hold.item_id, &hold.ticket_id, RetryAction::MergeAgain, true),
+        (None, None) => return None,
+    };
     let looked_up = (|| -> Result<QueueStatusAfter> {
-        let (repo, ticket) = ticket_names(conn, &after.ticket_id)?
-            .unwrap_or_else(|| (String::new(), after.ticket_id.clone()));
-        let state = find_item(conn, &after.item_id)?
+        let (repo, ticket) =
+            ticket_names(conn, ticket_id)?.unwrap_or_else(|| (String::new(), ticket_id.clone()));
+        let state = find_item(conn, item_id)?
             .map(|t| t.state)
             .filter(|s| *s != QueueState::Cancelled);
         Ok(QueueStatusAfter {
-            item_id: after.item_id.clone(),
+            item_id: item_id.clone(),
             repo,
             ticket,
             state,
-            action: after.action,
-            from_step: (after.action == RetryAction::Resume)
+            action,
+            from_step: (action == RetryAction::Resume)
                 .then(|| item.resume_from_step.clone())
                 .flatten(),
+            hold,
         })
     })();
     looked_up
@@ -298,44 +310,35 @@ pub(super) fn retry_after(
 }
 
 /// The tickets through which `item` comes before `target`, when `target` can't merge before
-/// `item`: a chain of `blocks` edges and other `retry --after` waits from `item`'s ticket to
-/// `target`'s. `None` when there is none, so `item` may wait for `target`.
-fn cycle(conn: &Connection, item: &QueueItem, target: &QueueItem) -> Result<Option<Vec<String>>> {
+/// `item`: a chain of `blocks` edges, other `retry --after` waits and merge holds (`queue hold
+/// --after`, #3933) from `item`'s ticket to `target`'s. `None` when there is none, so `item` may
+/// wait for `target`. The search is [`super::hold::wait_path`].
+pub(super) fn cycle(
+    conn: &Connection,
+    item: &QueueItem,
+    target: &QueueItem,
+) -> Result<Option<Vec<String>>> {
     // ticket -> the tickets that can't merge before it.
     let mut edges: HashMap<String, Vec<String>> = parking::blocks_edges(conn)?;
     for waiter in list_items(conn)? {
-        if let Some(after) = &waiter.after {
+        let waited_for = [
+            waiter.after.as_ref().map(|a| &a.ticket_id),
+            waiter.hold.as_ref().map(|h| &h.ticket_id),
+        ];
+        for ticket_id in waited_for.into_iter().flatten() {
             edges
-                .entry(after.ticket_id.clone())
+                .entry(ticket_id.clone())
                 .or_default()
                 .push(waiter.ticket_id.clone());
         }
     }
-    let start = item.ticket_id.as_str();
-    let mut parent: HashMap<&str, &str> = HashMap::new();
-    let mut seen: HashSet<&str> = HashSet::from([start]);
-    let mut queue: VecDeque<&str> = VecDeque::from([start]);
-    while let Some(ticket) = queue.pop_front() {
-        if ticket == target.ticket_id {
-            let mut path = vec![ticket];
-            while let Some(&prev) = parent.get(path[path.len() - 1]) {
-                path.push(prev);
-            }
-            path.reverse();
-            return path
-                .into_iter()
+    super::hold::wait_path(&edges, &item.ticket_id, &target.ticket_id)
+        .map(|path| {
+            path.iter()
                 .map(|t| ticket_label(conn, t))
                 .collect::<Result<Vec<_>>>()
-                .map(Some);
-        }
-        for next in edges.get(ticket).into_iter().flatten() {
-            if seen.insert(next.as_str()) {
-                parent.insert(next.as_str(), ticket);
-                queue.push_back(next.as_str());
-            }
-        }
-    }
-    Ok(None)
+        })
+        .transpose()
 }
 
 // ---------------------------------------------------------------------------------------
@@ -690,7 +693,7 @@ pub fn mark_fixing(
             "{label} wasn't started: its check found it not ready. Answer on the ticket, or run \
              `conductor queue approve {label}` to start it anyway"
         )),
-        None => Some(match waiting_after(conn, &item) {
+        None => Some(match waiting_after(conn, &item).filter(|a| !a.hold) {
             Some(after) => format!("{label} already waits for {} to merge", after.label()),
             None => format!(
                 "{label} is {}, not failed; only a failed item can be marked as being fixed",
