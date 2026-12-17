@@ -1412,6 +1412,27 @@ mod tests {
     }
 
     #[test]
+    fn the_brief_holds_a_ticket_that_reverses_deliberate_behavior_without_citing_it() {
+        let prompt = include_str!("../../../.conductor/agents/assess-ticket-readiness.md");
+        let point11 = prompt
+            .split("11. **Reversed behavior**")
+            .nth(1)
+            .and_then(|rest| rest.split("**Output:**").next())
+            .expect("point 11");
+        for rule in [
+            "git log -S",
+            "git log --follow",
+            "makes the ticket NOT READY",
+            "no deliberate origin",
+            "#256",
+        ] {
+            assert!(point11.contains(rule), "{rule}: {point11}");
+        }
+        let output = prompt.split("**Output:**").nth(1).expect("output");
+        assert!(output.contains("Removals checked"), "{output}");
+    }
+
+    #[test]
     fn check_states_round_trip() {
         for state in CheckState::ALL {
             assert_eq!(state.as_str().parse::<CheckState>(), Ok(state));
