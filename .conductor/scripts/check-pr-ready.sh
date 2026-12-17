@@ -117,6 +117,11 @@
 # check for them), rereview_since (empty unless needs_rereview), linked_issues (space-separated same-repo issue numbers from
 # Closes/Fixes/Resolves), required_checks (comma-separated names seen before a merge) and
 # conflict_files (empty unless base_conflicts).
+# merged_from (#3980): the head before the branch's first merge of the base, read from its
+# history, so a later run still has it after a suite failed or a run stopped on the merged head.
+# With base_conflicts and no earlier merge it is the PR head (resolve-base-conflict makes the
+# merge). Left out when the branch has no base merge. merged-suites.sh runs the [[test_when]]
+# suites that the PR or the changes since it touch, before verify-acceptance.
 set -euo pipefail
 
 # shellcheck source=lib-path.sh
@@ -282,15 +287,40 @@ blocking_list() {
       else "" end' 2>/dev/null || true
 }
 
+# find_merged_from: sets MERGED_FROM to the first parent of the oldest merge of the base on the
+# branch's own line (see the header), and leaves it as it is when there is none.
+MERGED_FROM=""
+find_merged_from() {
+  local out line p rc from_base
+  out=$(git rev-list --topo-order --first-parent --merges --parents "origin/${BASE_BRANCH}..HEAD" 2>&1) \
+    || fail "could not list the merges of ${BASE_BRANCH} into the branch: ${out}"
+  while read -r -a line; do
+    [ "${#line[@]}" -ge 3 ] || continue
+    from_base=1
+    for p in "${line[@]:2}"; do
+      rc=0
+      is_ancestor "${p}" "origin/${BASE_BRANCH}" || rc=$?
+      case "${rc}" in
+        0) ;;
+        1) from_base="" ;;
+        *) fail "could not tell whether ${p:0:7} is on ${BASE_BRANCH}: ${BASE_MERGE_ERROR}" ;;
+      esac
+    done
+    [ -z "${from_base}" ] || MERGED_FROM="${line[1]}"
+  done <<<"${out}"
+}
+
 # emit MARKER SHA CONTEXT [REREVIEW_SINCE] [CONFLICT_FILES]: the base_merged / base_conflicts /
 # needs_rereview / checks_pending result (see the header).
 emit() {
+  find_merged_from
   jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
     --arg marker "$1" --arg sha "$2" --arg ctx "$3" --arg since "${4:-}" --arg conflicts "${5:-}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" \
-    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
+    --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" --arg from "${MERGED_FROM}" '
     {markers: [$marker], context: $ctx, pr_url: $url, review_withheld: $withheld, withheld_files: $files,
      pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, base_deferred: "false", rereview_since: $since, linked_issues: $issues, required_checks: $req,
-     conflict_files: $conflicts}' \
+     conflict_files: $conflicts}
+    + (if $from != "" then {merged_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
 }
 
@@ -658,6 +688,7 @@ else
     if [ -n "${CONFLICTED}" ]; then
       if [ -n "${AGENT_RESOLVES}" ]; then
         # Nothing was committed or pushed: the workflow resolves it on PR_HEAD (#3869).
+        MERGED_FROM="${PR_HEAD}" # unless an earlier merge is in the history
         emit base_conflicts "${PR_HEAD}" "${BASE_BRANCH} conflicts with the branch in: ${CONFLICT_FILES}; resolving it with an agent, then a full review" "" "${CONFLICT_FILES}"
         exit 0
       fi
@@ -707,12 +738,14 @@ if [ -n "${CHECKS_PENDING}" ]; then
   exit 0
 fi
 
-jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" \
+find_merged_from
+jq -n --arg n "${PR_NUMBER}" --arg title "${PR_TITLE}" --arg base "${BASE_BRANCH}" --arg from "${MERGED_FROM}" \
   --arg sha "${PR_HEAD}" --arg issues "${LINKED}" --arg req "${REQUIRED_NAMES}" --arg how "${REVIEWED_HOW}" \
   --arg deferred "${BASE_DEFERRED}" --arg url "${PR_URL}" --arg withheld "${REVIEW_WITHHELD}" --arg files "${WITHHELD_FILES}" '
   {markers: ["pr_ready"], rereview_since: "", base_deferred: $deferred,
    pr_url: $url, review_withheld: $withheld, withheld_files: $files,
    context: "PR #\($n) is ready to verify: \($how), required checks green, base \($base).",
    pr_number: $n, pr_title: $title, base_branch: $base, head_sha: $sha, linked_issues: $issues, required_checks: $req,
-   conflict_files: ""}' \
+   conflict_files: ""}
+  + (if $from != "" then {merged_from: $from} else {} end)' \
   | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }

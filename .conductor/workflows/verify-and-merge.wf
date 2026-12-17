@@ -1,4 +1,4 @@
-// Generated from template: verify-and-merge v1.13.0
+// Generated from template: verify-and-merge v1.14.0
 workflow verify-and-merge {
   meta {
     description = "Check a reviewed PR is ready, verify it live against its issue's acceptance criteria, post the evidence, then squash-merge"
@@ -123,16 +123,33 @@ workflow verify-and-merge {
     }
   }
 
-  call verify-acceptance {
-    output  = "verify-acceptance"
-    as      = "developer"
-    retries = 1
+  // After a base merge (#3980), run the [[test_when]] suites of verify.toml that the PR or the
+  // merge touches on the merged head, before the criteria: a test the base brought in can fail
+  // against this PR when neither is wrong on its own. merged_from is the head before the
+  // branch's first merge of the base (check-pr-ready reads it from the history, so a new run
+  // after a failure still has it), and a branch without one does nothing here. A failure skips
+  // verify-acceptance, and post-verification acts on its report as on any failed verification:
+  // one fix with auto_fix, otherwise a stop with the failing tests named. A pass is passed to
+  // verify-acceptance, which records it and doesn't run the suite again on the same head. The
+  // timeout (seconds) must fit the slowest suite's repeats.
+  script merged-suites {
+    run     = ".conductor/scripts/merged-suites.sh"
+    env     = { MERGED_FROM = "{{merged_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "report" DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+
+  unless merged-suites.suites_failed {
+    call verify-acceptance {
+      output  = "verify-acceptance"
+      as      = "developer"
+      retries = 1
+    }
   }
 
   script post-verification {
     run = ".conductor/scripts/post-verification.sh"
     as  = "reviewer"
-    env = { PRIOR_OUTPUT = "{{prior_output}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
+    env = { PRIOR_OUTPUT = "{{prior_output}}" SUITE_REPORT = "{{suite_report}}" PR_NUMBER = "{{pr_number}}" HEAD_SHA = "{{head_sha}}" DRY_RUN = "{{dry_run}}" TRUSTED_REVIEW_BOTS = "conductor-ai-reviewer[bot]" AUTO_FIX = "{{auto_fix}}" }
   }
 
   // Verification failed, not incomplete, and auto_fix is on (#3876): one fix attempt.
@@ -170,6 +187,7 @@ workflow verify-and-merge {
         head_sha           = "{{head_sha}}"
         base_branch        = "{{base_branch}}"
         linked_issues      = "{{linked_issues}}"
+        suites_from        = "{{merged_from}}"
       }
     }
   }
@@ -246,6 +264,15 @@ workflow verify-and-merge {
       env     = { PR_NUMBER = "{{pr_number}}" REQUIRED_CHECKS = "{{required_checks}}" DRY_RUN = "{{dry_run}}" }
       timeout = 3000
     }
+
+    // The suites that the PR or this merge touches, on the new head (#3980). A failure stops the
+    // run with the failing tests named: no fix attempt, since the person answered for the
+    // earlier head.
+    script synced-suites {
+      run     = ".conductor/scripts/merged-suites.sh"
+      env     = { MERGED_FROM = "{{synced_from}}" HEAD_SHA = "{{head_sha}}" BASE_BRANCH = "{{base_branch}}" ON_FAIL = "stop" DRY_RUN = "{{dry_run}}" }
+      timeout = 5400
+    }
   }
 
   // The merge has changes that neither side had, so the new head is reviewed and verified again.
@@ -288,6 +315,7 @@ workflow verify-and-merge {
         head_sha      = "{{head_sha}}"
         base_branch   = "{{base_branch}}"
         linked_issues = "{{linked_issues}}"
+        suites_from   = "{{synced_from}}"
       }
     }
   }

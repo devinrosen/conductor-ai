@@ -981,6 +981,7 @@ assert_jq '.passed == false'
 assert_jq '[.checks[] | select(.name == "test_when: tw-cmd")][0] | .status == "fail" and (.summary | startswith("failed run 2 of 3"))'
 assert_context_contains "[test_when: tw-cmd] failed run 2 of 3"
 assert_context_contains "Command: tw-cmd"
+assert_context_contains "Failing tests: not recognised in the output"
 assert_context_contains "error: ui test failed on run 2"
 assert_jq '.failures == ["test_when: tw-cmd"] and .failure_count == 1'
 assert_eq "main,main" "$(tw_calls)" "test_when runs"
@@ -1031,6 +1032,31 @@ run_script verify.sh FEATURE_BASE_BRANCH=main
 assert_no_markers
 assert_jq '[.checks[].name | select(startswith("test_when"))] == []'
 assert_eq "" "$(tw_calls)" "test_when runs"
+
+case_begin "test_when: a failure names the failing tests from xcodebuild output (#3980)"
+cat > "$STUB_DIR/bin/tw-xc" <<'STUB'
+#!/usr/bin/env bash
+echo "Test Case '-[AppUITests.LoginTests testSignIn]' started."
+echo "/src/LoginTests.swift:12: error: -[AppUITests.LoginTests testSignIn] : XCTAssertTrue failed"
+echo "Test Case '-[AppUITests.LoginTests testSignIn]' failed (1.234 seconds)."
+echo "Test Case '-[AppUITests.CardTests testCardHeight]' failed (0.5 seconds)."
+echo "Test Case '-[AppUITests.CardTests testCardWidth]' passed (0.1 seconds)."
+echo "** TEST FAILED **"
+exit 65
+STUB
+chmod +x "$STUB_DIR/bin/tw-xc"
+cmd_repo '[commands]
+
+[[test_when]]
+paths = ["ui/**"]
+run = "tw-xc"'
+commit_file "$repo" ui/LoginTests.swift "let t = 1" change
+run_script verify.sh FEATURE_BASE_BRANCH=main
+assert_marker has_failures
+assert_jq '[.checks[] | select(.name == "test_when: tw-xc")][0] | .status == "fail" and .summary == "exited 65"'
+assert_context_contains "Command: tw-xc
+Failing tests: AppUITests.CardTests testCardHeight, AppUITests.LoginTests testSignIn"
+assert_jq '.failures == ["test_when: tw-xc"]'
 
 TW_CARGO_CONFIG='crates = ["alpha"]
 

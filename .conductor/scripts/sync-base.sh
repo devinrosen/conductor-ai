@@ -22,6 +22,9 @@
 #   base_conflicts  the merge needs, or has, hand-made changes: it is reviewed and verified
 #                   again. With base_unresolved too when there is no merge commit yet, so an
 #                   agent has to make it.
+# With either, synced_from is HEAD_SHA, the verified head before the merge (#3980): the
+# synced-suites step runs the [[test_when]] suites that the PR or the merge touches on the new
+# head before squash-merge, and reverify-resolved-base runs them before verify-acceptance.
 # Safe to run twice: a merge that an interrupted run already made or pushed is found again.
 #
 # No refusal here may contain "a person must approve": the queue reads that as a sign-off
@@ -48,10 +51,12 @@ case "${BASE_BRANCH:-}" in "" | *"{{"*) fail "no base branch" ;; esac
 case "${ASKED:-}" in true | false) ;; *) fail "ASKED must be true or false, got '${ASKED:-}'" ;; esac
 case "${BASE_DEFERRED:-}" in true | false) ;; *) fail "BASE_DEFERRED must be true or false, got '${BASE_DEFERRED:-}'" ;; esac
 
-# emit MARKERS(JSON array) SHA CONTEXT
+# emit MARKERS(JSON array) SHA CONTEXT: adds synced_from (HEAD_SHA) with base_synced or
+# base_conflicts.
 emit() {
-  jq -n --argjson markers "$1" --arg sha "$2" --arg ctx "$3" \
-    '{markers: $markers, context: $ctx, head_sha: $sha}' \
+  jq -n --argjson markers "$1" --arg sha "$2" --arg ctx "$3" --arg from "${HEAD_SHA}" \
+    '{markers: $markers, context: $ctx, head_sha: $sha}
+     + (if ($markers | any(. == "base_synced" or . == "base_conflicts")) then {synced_from: $from} else {} end)' \
     | { printf '<<<FLOW_OUTPUT>>>\n'; cat; printf '<<<END_FLOW_OUTPUT>>>\n'; }
   exit 0
 }
