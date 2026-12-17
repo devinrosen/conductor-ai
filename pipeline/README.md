@@ -1488,7 +1488,7 @@ last step's context, which `conductor workflow wait` and the run's step list sho
 ticket) ask whether a ticket can go to an agent with no person in the loop until the PR. Both run
 `fetch-ticket-context` and then `assess-ticket-readiness`. The fetch always reads the issue's
 comments and lists every link, image and file path in the body and comments verbatim. The
-assessment checks ten criteria:
+assessment checks eleven criteria:
 
 1. The acceptance criteria are specific and testable.
 2. The scope is bounded.
@@ -1500,6 +1500,7 @@ assessment checks ten criteria:
 8. The ticket is valid (otherwise SHOULD CLOSE).
 9. An agent can open everything the work depends on (#3871).
 10. The pipeline can meet and check each acceptance criterion (#3871).
+11. A ticket that reverses deliberate behavior cites where it came from and why (#3987).
 
 **Criterion 5.** When the milestone queue runs `qualify-ticket-comment` as its ready check, it
 passes the `queue_blockers` input: the queue's view of each unmerged blocker, its state, whether it
@@ -1533,9 +1534,22 @@ fine: `verify-and-merge` asks about it at its gate (see
 A criterion the pipeline can't meet and that isn't marked for a person makes the ticket NOT READY,
 and the assessment quotes it and offers the fixes: mark it for a person, reword it, or drop it.
 
+**Criterion 11.** When a ticket removes, forbids, refuses or narrows something the code does today
+("X can't …", "stop doing …", "remove …", or a test it would invert), the assessor finds where the
+behavior came from: `git log -S` on the code, `git log --follow` on the test, and the issues and
+PRs those commits close. If the origin was deliberate (a ticket or PR asked for it, a test asserts
+it, or docs describe it) and neither the ticket nor the clarifications given to an earlier
+assessment cite it and say why it is being reversed, the ticket is NOT READY, with a question naming
+the origin. At `qualify-ticket`'s gate, confirming the reversal with a reason in answer to that
+question counts as citing it. A reversal cited with a reason, or behavior with no deliberate origin
+(an accident, a bug nobody asked for), doesn't hold the ticket. The READY summary lists the removals
+checked and their origins. The example in the brief is runkon#270,
+whose "`Completed`, `Cancelled` and `Stopped` can't be resumed" reversed runkon#256 without citing
+it. A repo that overrides `assess-ticket-readiness.md` should add the criterion to its copy.
+
 Each problem becomes a request a person can act on, such as "Attach pictures of the five screens
-to this issue". A ticket with no visual change, no link the work needs and checkable criteria gets
-the verdict criteria 1–8 give it. In `qualify-ticket`, a re-assessment after the gate fetches the
+to this issue". A ticket with no visual change, no link the work needs and checkable criteria, and
+that removes nothing, gets the verdict criteria 1–8 give it. In `qualify-ticket`, a re-assessment after the gate fetches the
 issue again, so pictures or edits added in answer are seen. The markers (`ticket_ready`,
 `has_open_questions`, `should_close`) are unchanged, so the label and comment scripts are too. A
 repo can change the criteria by overriding `.conductor/agents/assess-ticket-readiness.md` (see
