@@ -1690,7 +1690,13 @@ it. A repo that overrides `assess-ticket-readiness.md` should add the criterion 
 Each problem becomes a request a person can act on, such as "Attach pictures of the five screens
 to this issue". A ticket with no visual change, no link the work needs and checkable criteria, and
 that removes nothing, gets the verdict criteria 1–8 give it. In `qualify-ticket`, a re-assessment after the gate fetches the
-issue again, so pictures or edits added in answer are seen. The markers (`ticket_ready`,
+issue again, so pictures or edits added in answer are seen. Each assessment ends its context with a
+`Clarifications accepted` section, and a re-assessment reads the earlier assessments' sections from
+`prior_contexts`, so an answer given at any earlier gate, not only the last one, stays settled
+(#4007). The gate also asks the person to add lasting answers to the issue. A repo that overrides
+`assess-ticket-readiness.md` should copy that section and the earlier-steps section
+(`prior_contexts`, kept outside `{{#if gate_feedback}}`, because a gate approved without feedback
+clears it) into its version. The markers (`ticket_ready`,
 `has_open_questions`, `should_close`) are unchanged, so the label and comment scripts are too. A
 repo can change the criteria by overriding `.conductor/agents/assess-ticket-readiness.md` (see
 [Layered resolution](#layered-resolution)).
