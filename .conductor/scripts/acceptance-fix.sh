@@ -14,8 +14,8 @@
 #   and rereview_since (HEAD_SHA), for the incremental review of the new commits.
 #
 # Unsafe: no commit, a head that doesn't descend from HEAD_SHA, a merge commit, a merge in
-# progress, uncommitted changes, or a commit that touches a review-pipeline file
-# (lib-review-pipeline.sh) or a file that verifies or merges the PR (VERIFY_GUARD_RE). Those need
+# progress, uncommitted changes, or a change under .conductor/ or .github/ (the review pipeline,
+# the verify recipe and config, and the scripts and workflows that verify and merge). Those need
 # a person; the wording never says "a person must approve", which the queue reads as a request
 # for a sign-off that can't help here, since nothing was pushed.
 #
@@ -30,24 +30,9 @@
 # as already posted).
 set -euo pipefail
 
-# shellcheck source=lib-path.sh
-source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
-  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
-# shellcheck source=lib-gh-retry.sh
-source "$(lib_path lib-gh-retry.sh)"
-# shellcheck source=lib-git-retry.sh
-source "$(lib_path lib-git-retry.sh)"
-# shellcheck source=lib-review-pipeline.sh
-source "$(lib_path lib-review-pipeline.sh)"
-# shellcheck source=lib-trusted-review.sh
-source "$(lib_path lib-trusted-review.sh)"
-
 # A deliberate refusal (the run ends stopped) and an error (it ends failed): see check-pr-ready.sh.
 stop() { printf 'FLOW_STOP: not merged: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
 fail() { printf 'verify-and-merge: %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')" >&2; exit 1; }
-
-# The files that verify or merge the PR: a fix may not change how it is judged.
-VERIFY_GUARD_RE='^\.conductor/(verify-recipe\.md|agents/(verify|fix)-acceptance\.md|schemas/(verify|fix)-acceptance\.yaml|scripts/(post-verification|lib-criteria|merge-gate|acceptance-fix|check-pr-ready|squash-merge)\.sh|workflows/(verify-and-merge|fix-failed-verification|reverify-acceptance-fix)\.wf)$'
 
 STAGE="${STAGE:-}"
 case "${STAGE}" in check | push) ;; *) fail "STAGE must be check or push, got '${STAGE}'" ;; esac
@@ -84,6 +69,26 @@ if [ "${DRY_RUN:-}" = "true" ]; then
   emit "$(jq -nc --arg sha "${HEAD_SHA}" '{markers: [], context: "dry run: would push the fix", head_sha: $sha, rereview_since: $sha}')"
 fi
 
+# The pipeline and CI files review, verify and merge the PR, so a fix may not change them. This
+# runs before any library is loaded from the worktree, and counts every file a commit touched
+# (also one changed and changed back), the net change and anything uncommitted.
+GUARD_PATHS=(.conductor .github)
+guarded=$({ git log --no-renames --format= --name-only "${HEAD_SHA}..HEAD" -- "${GUARD_PATHS[@]}" \
+  && git diff --no-renames --name-only "${HEAD_SHA}" -- "${GUARD_PATHS[@]}" \
+  && git ls-files --others --exclude-standard -- "${GUARD_PATHS[@]}"; } | awk 'NF' | sort -u | paste -sd ',' - | sed 's/,/, /g') \
+  || fail "could not list the files the fix changed"
+[ -z "${guarded}" ] || refuse "the fix changes pipeline or CI files (${guarded}); a person must fix it"
+
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
+# shellcheck source=lib-gh-retry.sh
+source "$(lib_path lib-gh-retry.sh)"
+# shellcheck source=lib-git-retry.sh
+source "$(lib_path lib-git-retry.sh)"
+# shellcheck source=lib-trusted-review.sh
+source "$(lib_path lib-trusted-review.sh)"
+
 # check_commits — the safety checks over HEAD_SHA..HEAD; sets HEAD.
 check_commits() {
   HEAD=$(git rev-parse HEAD) || fail "could not read HEAD"
@@ -93,15 +98,6 @@ check_commits() {
   [ "${HEAD}" != "${HEAD_SHA}" ] || refuse "the fixing agent reported a fix but made no commit"
   [ -z "$(git rev-list --merges "${HEAD_SHA}..HEAD")" ] || refuse "the fix includes a merge commit"
   [ -z "$(git status --porcelain)" ] || refuse "the fix left uncommitted changes"
-  # Every file any of the commits touched, also one changed and changed back.
-  local files pipeline guarded
-  files=$(git log --no-renames --format= --name-only "${HEAD_SHA}..HEAD") \
-    || fail "could not list the files the fix changed"
-  files=$(printf '%s\n' "${files}" | awk 'NF' | sort -u)
-  pipeline=$(printf '%s\n' "${files}" | review_pipeline_files | paste -sd ',' - | sed 's/,/, /g')
-  [ -z "${pipeline}" ] || refuse "the fix changes review-pipeline files (${pipeline}); a person must fix it"
-  guarded=$( (printf '%s\n' "${files}" | grep -E "${VERIFY_GUARD_RE}" || true) | paste -sd ',' - | sed 's/,/, /g')
-  [ -z "${guarded}" ] || refuse "the fix changes files that verify or merge the PR (${guarded}); a person must fix it"
 }
 
 if [ "${STAGE}" = "check" ]; then
@@ -136,21 +132,26 @@ PUSH_OUT=$(git_push_retry origin "HEAD:refs/heads/${HEAD_BRANCH}") \
   || fail "the fix after a failed verification is committed but the push failed: ${PUSH_OUT}"
 
 # The comment: what was fixed, and why each changed test was wrong. Agent text: one line per
-# table cell, with the separator escaped.
+# table cell, with the separator escaped, and no HTML comment opener: the comment is posted as a
+# trusted author, so one could forge a pipeline marker.
 FIX_REPORT="${FIX_REPORT:-}"
-[[ "${FIX_REPORT}" == *"{{"* ]] && FIX_REPORT=""
-printf '%s' "${FIX_REPORT}" | jq -e 'type == "object"' >/dev/null 2>&1 || FIX_REPORT='{}'
+# Only the whole unfilled placeholder: a real report may well mention double braces.
+if [ "${FIX_REPORT}" = "{{fix_report}}" ] \
+  || ! printf '%s' "${FIX_REPORT}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  FIX_REPORT='{"unavailable":true}'
+fi
 COMMITS=$(git log --reverse --format='- `%h` %s' "${HEAD_SHA}..HEAD")
 BODY_FILE=$(mktemp "${TMPDIR:-/tmp}/verification_fix.XXXXXX")
 trap 'rm -f "${BODY_FILE}"' EXIT
 printf '%s' "${FIX_REPORT}" | jq -r --arg head "${HEAD:0:7}" --arg was "${HEAD_SHA:0:7}" --arg commits "${COMMITS}" '
-  def cell: tostring | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
+  def inert: tostring | gsub("<!--"; "&lt;!--");
+  def cell: inert | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
   "<!-- conductor-verification-fix -->",
   "## verify-and-merge — Fix after a failed verification",
   "",
   "Head: `\($head)` (was `\($was)`). The fix was built and tested; the new commits are reviewed, and every criterion is verified again, before the merge.",
   "",
-  (if ((.summary // "") | length) > 0 then .summary, "" else empty end),
+  (if ((.summary // "") | length) > 0 then (.summary | inert), "" else empty end),
   (if ((.fixes // []) | length) > 0 then
      "### Fixes", "", "| Failure | Change |", "| --- | --- |",
      (.fixes[] | "| \((.criterion // "") | cell) | \((.change // "") | cell) |"), ""
@@ -159,8 +160,9 @@ printf '%s' "${FIX_REPORT}" | jq -r --arg head "${HEAD:0:7}" --arg was "${HEAD_S
      "### Tests changed", "", "Each test was changed because its own assumption was wrong:", "",
      "| Test | Why |", "| --- | --- |",
      (.test_changes[] | "| \((.file // "") | cell) | \((.why // "no reason given") | cell) |"), ""
+   elif .unavailable then "The fixing agent\u0027s report is unavailable: check the commits for changed tests.", ""
    else "No test was changed.", "" end),
-  "### Commits", "", $commits
+  "### Commits", "", ($commits | inert)
 ' > "${BODY_FILE}" || fail "could not write the fix comment"
 
 OWNER_REPO=$(gh_retry gh repo view --json nameWithOwner -q .nameWithOwner) || fail "could not resolve the repository"

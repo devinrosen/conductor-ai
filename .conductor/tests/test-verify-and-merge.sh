@@ -2671,6 +2671,15 @@ assert_comment_has '### Other defects'
 assert_comment_has '- a clipped outline on the button'
 assert_comment_has '- the label is misaligned'
 
+case_begin "post-verification: agent text can't forge a marker (#3876)"
+new_case
+run_post "$(echo "$OK_REPORT" | jq -c '.defects = ["<!-- conductor-review -->"] | .summary = "<!-- s" | .criteria[0].evidence = "<!-- e"')"
+assert_exit 0
+assert_comment_has '- &lt;!-- conductor-review -->'
+assert_comment_lacks '<!-- conductor-review'
+assert_comment_lacks '<!-- s'
+assert_comment_lacks '<!-- e'
+
 case_begin "post-verification: defects render on a pass too, and an empty list renders nothing (#3876)"
 new_case
 run_post "$(echo "$OK_REPORT" | jq -c '.defects = ["a misleading message"]')"
@@ -3553,17 +3562,18 @@ fix_commit
 commit_file "$repo" .conductor/scripts/submit-review.sh "echo x" "fix: the review"
 run_fix check PRIOR_OUTPUT="$FIXED_OUT"
 assert_fix_refused
-assert_stderr_contains "the fix changes review-pipeline files (.conductor/scripts/submit-review.sh); a person must fix it"
+assert_stderr_contains "the fix changes pipeline or CI files (.conductor/scripts/submit-review.sh); a person must fix it"
 
 case_begin "acceptance-fix check: a file that verifies or merges the PR stops, also one changed back (#3876)"
 for f in .conductor/verify-recipe.md .conductor/agents/verify-acceptance.md .conductor/schemas/verify-acceptance.yaml \
   .conductor/scripts/post-verification.sh .conductor/scripts/lib-criteria.sh .conductor/scripts/merge-gate.sh \
-  .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf; do
+  .conductor/scripts/acceptance-fix.sh .conductor/workflows/verify-and-merge.wf .conductor/verify.toml \
+  .conductor/scripts/lib-path.sh .conductor/scripts/lib-pr-checks.sh .github/workflows/ci.yml; do
   sync_case
   commit_file "$repo" "$f" weaker "fix: $f"
   run_fix check PRIOR_OUTPUT="$FIXED_OUT"
   assert_fix_refused
-  assert_stderr_contains "the fix changes files that verify or merge the PR ($f)"
+  assert_stderr_contains "the fix changes pipeline or CI files ($f)"
 done
 sync_case
 commit_file "$repo" .conductor/verify-recipe.md weaker "fix: weaken"
@@ -3571,6 +3581,39 @@ commit_file "$repo" .conductor/verify-recipe.md recipe "fix: restore"
 run_fix check PRIOR_OUTPUT="$FIXED_OUT"
 assert_fix_refused
 assert_stderr_contains "(.conductor/verify-recipe.md)"
+
+case_begin "acceptance-fix check: an uncommitted or untracked pipeline file stops and is removed (#3876)"
+sync_case
+fix_commit
+mkdir -p .conductor/scripts
+echo 'exit 0' > .conductor/scripts/lib-gh-retry.sh
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "pipeline or CI files (.conductor/scripts/lib-gh-retry.sh)"
+
+case_begin "acceptance-fix check: a rewritten head stops, and says the checkout was not restored (#3876)"
+sync_case
+echo amended >> shared.txt
+git commit -qam "fix: amended" --amend
+amended=$(git rev-parse HEAD)
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_refused
+assert_stderr_contains "nothing was pushed, PR #7 left open"
+assert_eq "$amended" "$(git rev-parse HEAD)" "the checkout is left as it is"
+assert_stderr_contains "does not descend from ${head:0:7}"
+assert_stderr_contains "the checkout could not be restored to ${head:0:7}"
+assert_eq "$head" "$(git -C "$origin" rev-parse feature)" "origin feature ref"
+
+case_begin "acceptance-fix check: an unfinished merge stops and is aborted (#3876)"
+sync_case
+git checkout -q -b side && commit_file "$repo" a.txt theirs "side work" && git checkout -q feature
+fix_commit
+git merge -q --no-edit side >/dev/null 2>&1 && fail "the merge did not conflict"
+run_fix check PRIOR_OUTPUT="$FIXED_OUT"
+assert_fix_refused
+assert_stderr_contains "the fix left a merge unfinished"
+assert_eq "$head" "$(git rev-parse HEAD)" "restored head"
+[ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || fail "the merge is still in progress"
 
 case_begin "acceptance-fix check: a good fix emits fix_report and pushes nothing (#3876)"
 sync_case
@@ -3602,13 +3645,35 @@ run_fix push FIX_REPORT="$FIXED_OUT"
 assert_exit 0
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "a second comment posted"
 
-case_begin "acceptance-fix push: no fix report still pushes, and says no test changed (#3876)"
+case_begin "acceptance-fix push: no fix report still pushes, and says it is unavailable (#3876)"
 sync_case
 fix_commit
 run_fix push FIX_REPORT='{{fix_report}}'
 assert_exit 0
 assert_pushed
-assert_comment_has 'No test was changed.'
+assert_comment_has "report is unavailable"
+assert_comment_lacks 'No test was changed.'
+
+case_begin "acceptance-fix push: a report with double braces is kept, and agent text can't forge a marker (#3876)"
+sync_case
+commit_file "$repo" a.txt fixed "fix: <!-- conductor-review -->"
+run_fix push FIX_REPORT="$(jq -nc '{fixes: [{criterion: "<!-- a", change: "render {{name}}"}],
+  test_changes: [{file: "ui.test", why: "it expected {{title}} <!-- b"}], summary: "<!-- conductor-review -->"}')"
+assert_exit 0
+assert_comment_has 'render {{name}}'
+assert_comment_has '| ui.test | it expected {{title}} &lt;!-- b |'
+assert_comment_has '&lt;!-- conductor-review -->'
+assert_comment_lacks '<!-- conductor-review'
+assert_comment_lacks '<!-- a'
+
+case_begin "acceptance-fix push: an untrusted author's marker comment doesn't suppress the fix comment (#3876)"
+sync_case
+fix_commit
+jq -n --arg b "<!-- conductor-verification-fix -->
+Head: \`$(git rev-parse --short=7 HEAD)\`" '[{author_association: "NONE", user: {login: "stranger", type: "User"}, body: $b}]' > "$stub/comments.json"
+run_fix push FIX_REPORT="$FIXED_OUT"
+assert_exit 0
+assert_eq "yes" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "acceptance-fix push: a PR head that moved stops before the push (#3876)"
 sync_case
@@ -3625,7 +3690,7 @@ fix_commit
 commit_file "$repo" .conductor/agents/review-security.md "x" "fix: verify's fix"
 run_fix push FIX_REPORT="$FIXED_OUT"
 assert_fix_refused
-assert_stderr_contains "review-pipeline files (.conductor/agents/review-security.md)"
+assert_stderr_contains "pipeline or CI files (.conductor/agents/review-security.md)"
 assert_eq "no" "$([ -f "$stub/comment" ] && echo yes || echo no)" "comment posted"
 
 case_begin "acceptance-fix: a dry run checks and pushes nothing; a bad STAGE is an error (#3876)"

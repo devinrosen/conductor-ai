@@ -13,5 +13,5 @@
 set -uo pipefail
 
 echo "verify still reports failures after its fix attempts (a second fix-verify ran when the failures shrank); stopping before lint-fix and push-and-pr. ${VERIFY_CONTEXT:-(verify gave no context)}" >&2
-echo "To continue: fix the failures in the worktree, then resume the run with --from-step workflow:verify (conductor_resume_run from_step = \"workflow:verify\"). A plain resume fails again here." >&2
+echo "To continue: fix the failures in the worktree, then resume the run with --from-step workflow:verify (conductor_resume_run from_step = \"workflow:verify\"). A plain resume fails again here. If verify ran inside another child workflow (verify-and-merge's fix attempt), that step is not found: push the finished commits and start a new run instead." >&2
 exit 1

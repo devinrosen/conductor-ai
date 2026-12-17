@@ -38,7 +38,7 @@ Also decline when the fix would have to change a file in the list under "Never".
 
 ## Never
 
-- Edit `.conductor/verify-recipe.md`, the verify and fix briefs and schemas (`.conductor/agents/verify-acceptance.md`, `.conductor/agents/fix-acceptance.md`, `.conductor/schemas/verify-acceptance.yaml`, `.conductor/schemas/fix-acceptance.yaml`), the scripts and workflows that verify and merge the PR (`post-verification.sh`, `lib-criteria.sh`, `merge-gate.sh`, `acceptance-fix.sh`, `check-pr-ready.sh`, `squash-merge.sh`, `verify-and-merge.wf`, `fix-failed-verification.wf`, `reverify-acceptance-fix.wf`), or the review pipeline (`.conductor/agents/review-*.md`, `.conductor/schemas/review-*.yaml`, `review-pr.wf`, `.conductor/pipeline.toml` and the review scripts listed in `.conductor/scripts/lib-review-pipeline.sh`). A fix that touches one of them is refused, and nothing is pushed.
+- Edit anything under `.conductor/` or `.github/`: the verify recipe and config, the review pipeline, CI, and the scripts, workflows and briefs that verify and merge the PR. A fix that touches one of them is refused, and nothing is pushed.
 - Edit, comment on or close the issue, or comment on, push, merge or close the PR. The next steps push the fix and post what you changed.
 - Install binaries over the user's own, or touch real data: follow the recipe's data-safety rules.
 

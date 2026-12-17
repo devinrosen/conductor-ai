@@ -115,15 +115,15 @@ When `verify-acceptance` fails, the run makes one fix attempt before it stops (t
 Limits:
 
 - **One attempt per run.** A second failure stops the run with `verification failed after one fix attempt`, and both reports stay on the PR. In the queue the item then parks like any stopped run.
-- **The verifier never edits anything,** and the fixing agent can't change the verdict, the criteria or the recipe: a fix that touches `.conductor/verify-recipe.md`, the verify or fix brief or schema, `post-verification.sh`, `lib-criteria.sh`, `merge-gate.sh`, `acceptance-fix.sh`, `check-pr-ready.sh`, `squash-merge.sh` or the three workflows refuses. So does a fix to a review-pipeline file (`lib-review-pipeline.sh`): those still need a person. The refusals say `a person must fix it`, never `a person must approve`, because a sign-off can't help a fix that was never pushed.
+- **The verifier never edits anything,** and the fixing agent can't change the verdict, the criteria or the recipe: a fix that touches anything under `.conductor/` or `.github/` (the recipe and `verify.toml`, the review pipeline, CI, and the scripts, workflows and briefs that verify and merge) refuses, so those need a person. The refusals say `a person must fix it`, never `a person must approve`, because a sign-off can't help a fix that was never pushed.
 - **No fix by weakening a test.** The agent changes a test only when the test's own assumption is wrong, and says why in the commit body; the PR comment lists it, and the review of the new commits checks it.
 - **Stops without pushing** when the verification was incomplete (no fix is tried), when the agent declines, and when the fix is unsafe (also a merge commit or uncommitted changes).
-- **`verify` still failing after the fix** fails the run, as `verify` does everywhere, and the fix commits stay local and unpushed. Finish them and resume with `--from-step workflow:verify`, or drop them (`git reset --hard <PR head>`): until then a new run refuses with "the local branch is not the PR head".
+- **`verify` still failing after the fix** fails the run, as `verify` does everywhere, and the fix commits stay local and unpushed. Finish them, push them and start a new run, which reviews the new commits, or drop them (`git reset --hard <PR head>`): until then a new run refuses with "the local branch is not the PR head".
 - **Not after the gate.** The second check after a conflicting base merge (`reverify-resolved-base`) refuses on a failure as before.
 - **Accepted findings don't help:** the incremental review carries a review's accepted findings over as blocking, so after a review whose findings a person accepted, `recheck-after-fix` refuses.
 - **Cost:** one agent run (Sonnet), `verify`, an incremental review and a second `verify-acceptance`, which costs about as much as a new run's. It saves the wait for a person and a new start.
 
-With `auto_fix=false`, and in a dry run, the behaviour is as before: `post-verification` refuses. A copy of the workflow without the input behaves the same, because an unfilled `AUTO_FIX` counts as off. A workflow dry run skips script steps, so `try_fix` is never set; the block is covered by the fixture tests and static validation, and the two child workflows' smokes are skipped for their required inputs.
+With `auto_fix=false`, `post-verification` refuses a failed verification as before. A copy of the workflow without the input behaves the same, because an unfilled `AUTO_FIX` counts as off. A workflow dry run skips script steps, so `post-verification` neither refuses nor sets `try_fix`; the block is covered by the fixture tests and static validation, and the two child workflows' smokes are skipped for their required inputs.
 
 ## The Summary
 

@@ -106,7 +106,10 @@ trap 'rm -f "${BODY_FILE}"' EXIT
 
 # Evidence is agent text: keep table cells to one line and escape the separator.
 echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}" --arg try_fix "${TRY_FIX}" --arg after_fix "${AFTER_FIX}" "${CRITERIA_JQ_DEFS}"'
-  def cell: tostring | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
+  # No HTML comment opener from agent text: the comment is posted as a trusted author, so one
+  # could forge a pipeline marker.
+  def inert: tostring | gsub("<!--"; "&lt;!--");
+  def cell: inert | gsub("\r?\n"; " ") | gsub("\\|"; "\\|");
   # A check read from CI links its job (#3684). The link is agent text, so only a plain
   # https URL (no quotes, angle brackets or whitespace) is rendered; anything else is dropped.
   def ci_link: if type == "string" and test("\\Ahttps://[^\"<>\\s]+\\z") then " — <a href=\"\(.)\">CI run</a>" else "" end;
@@ -120,7 +123,7 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "Head: `\($sha[0:7])`. Verdict: `\($verdict)`. Issues: \((.issues // []) | map("#\(.)") | join(", ") | if . == "" then "none" else . end).",
   "",
   (if $after_fix == "true" then "This is the second verification, after one fix attempt; the first report is above.", "" else empty end),
-  (.summary // ""),
+  (.summary // "" | inert),
   "",
   (if $try_fix == "true" then "The run tries one fix; a second report follows.", "" else empty end),
   count_line("needs_person"; "needs a person to check it before the merge."; "need a person to check them before the merge."),
@@ -131,11 +134,11 @@ echo "${PRIOR_OUTPUT}" | jq -r --arg sha "${HEAD_SHA}" --arg verdict "${VERDICT}
   "| --- | --- | --- |",
   (.criteria[] | "| \(.criterion | cell) | \(crit_label) | \(.evidence | cell) |"),
   "",
-  ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | tostring | gsub("\r?\n"; " ")) | select(length > 0)
+  ((.defects // []) | if type == "array" then . else [] end | map(select(. != null) | inert | gsub("\r?\n"; " ")) | select(length > 0)
    | "### Other defects", "", (.[] | "- \(.)"), ""),
   (if ((.checks // []) | length) > 0 then
      "### Checks run", "",
-     ((.checks)[] | "<details><summary>\(.result | ascii_upcase): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "")\n```\n\n</details>")
+     ((.checks)[] | "<details><summary>\(.result | ascii_upcase): <code>\(.command | cell)</code>\(.link | ci_link)</summary>\n\n```\n\(.excerpt // "" | inert)\n```\n\n</details>")
    else empty end),
   (if ((.run_ids // []) | length) > 0 then "", "Dry-run smoke runs: " + ((.run_ids) | map("`\(.)`") | join(", ")) else empty end)
 ' > "${BODY_FILE}"
