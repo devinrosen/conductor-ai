@@ -29,7 +29,7 @@ workflow qualify-ticket {
 
     if assess-ticket-readiness.has_open_questions {
       gate human_review {
-        prompt     = "The ticket has open questions or ambiguities that must be resolved before autonomous execution is safe. Review the assessment above and provide answers or clarifications below."
+        prompt     = "The ticket has open questions or ambiguities that must be resolved before autonomous execution is safe. Review the assessment above and provide answers or clarifications below. Later assessments in this run keep your answers. To keep an answer with the ticket for good, also add it to the issue (edit the body or add a comment)."
         timeout    = "72h"
         on_timeout = fail
       }
