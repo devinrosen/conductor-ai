@@ -179,8 +179,9 @@ pub struct QueueMoveRequest {
     tag = "queue",
     extensions(("x-localhost-only" = json!(true))),
 )]
-/// Move a milestone queue item directly before or after another, first (ahead of every item not
-/// yet started) or last, and renumber the queue.
+/// Move a milestone queue item before or after another, first or last, and renumber the queue.
+///
+/// `first` means ahead of every item not yet started, not ahead of the whole queue.
 ///
 /// Only requests from localhost are accepted. Order matters only for items not yet started:
 /// moving a running, gated or merging item changes nothing until it is retried, and the queue

@@ -4203,7 +4203,7 @@
     },
     "/api/queue/{item_id}/move": {
       "post": {
-        "description": "Only requests from localhost are accepted. Order matters only for items not yet started:\nmoving a running, gated or merging item changes nothing until it is retried, and the queue\nrunner's ready check still runs before any start. Same as `conductor queue move`.",
+        "description": "`first` means ahead of every item not yet started, not ahead of the whole queue.\n\nOnly requests from localhost are accepted. Order matters only for items not yet started:\nmoving a running, gated or merging item changes nothing until it is retried, and the queue\nrunner's ready check still runs before any start. Same as `conductor queue move`.",
         "operationId": "move_queue_item",
         "parameters": [
           {
@@ -4269,7 +4269,7 @@
             "description": "Internal error"
           }
         },
-        "summary": "Move a milestone queue item directly before or after another, first (ahead of every item not\nyet started) or last, and renumber the queue.",
+        "summary": "Move a milestone queue item before or after another, first or last, and renumber the queue.",
         "tags": [
           "queue"
         ],
