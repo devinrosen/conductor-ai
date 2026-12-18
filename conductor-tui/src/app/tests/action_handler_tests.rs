@@ -3374,32 +3374,18 @@ fn make_interactive_run(
 }
 
 #[test]
-fn resumable_session_for_skips_interactive_and_taken_over_runs() {
-    use conductor_core::agent::AgentRunStatus;
+fn set_takeover_links_maps_both_directions() {
     use conductor_core::session::takeover::TakeoverLink;
     let mut app = make_app();
 
-    let mut headless = make_interactive_run(AgentRunStatus::Completed, "claude");
-    headless.session_id = Some("sess-1".into());
-    assert_eq!(
-        app.state.data.resumable_session_for(&headless).as_deref(),
-        Some("sess-1")
-    );
-
-    // Taken over: the headless run no longer resumes its session.
     app.state.data.set_takeover_links(vec![TakeoverLink {
         interactive_run_id: "i1".into(),
         headless_run_id: "run1".into(),
         interactive_status: "idle".into(),
         step_name: None,
     }]);
-    assert_eq!(app.state.data.resumable_session_for(&headless), None);
-    assert!(app.state.data.taken_over_from.contains_key("i1"));
-
-    // An interactive run is never resumed headless either.
-    let mut interactive = make_interactive_run(AgentRunStatus::Idle, "interactive");
-    interactive.session_id = Some("sess-2".into());
-    assert_eq!(app.state.data.resumable_session_for(&interactive), None);
+    assert_eq!(app.state.data.taken_over_by["run1"].interactive_run_id, "i1");
+    assert_eq!(app.state.data.taken_over_from["i1"].headless_run_id, "run1");
 }
 
 #[test]

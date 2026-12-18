@@ -1161,7 +1161,7 @@ mod tests {
                     repo_id: None,
                     session_id: None,
                     prompt: String::new(),
-                    status: status.clone(),
+                    status,
                     result_text: None,
                     cost_usd: None,
                     num_turns: None,
