@@ -9,9 +9,15 @@
 //! held tickets.
 //!
 //! The verdict is stored per ticket (`ticket_checks`) with a [`fingerprint`] of the ticket's
-//! title, body and comments, leaving out the check's own assessment comment. A verdict whose
+//! title, body, labels and comments, leaving out the check's own assessment comment and labels,
+//! and of the repo's own rules ([`RULES_FILE`]) at the item's base branch. A verdict whose
 //! fingerprint still matches is reused, also after a runner restart or a remove and re-add. A
-//! held ticket whose fingerprint changes (an edit or a comment) is checked again.
+//! held ticket whose fingerprint changes (an edit, a comment, a label or a change to the rules)
+//! is checked again.
+//!
+//! A repo adds rules of its own to the check in [`RULES_FILE`] (#4011). The check's agent reads
+//! the file from `origin/<base branch>`, named by [`BASE_BRANCH_INPUT`], and applies its rules
+//! after the shared criteria. The runner fetches that branch before it reads a fingerprint.
 //!
 //! The check is told the queue's view of the ticket's blockers ([`BLOCKERS_INPUT`], #3921): each
 //! one that hasn't merged, its state, whether it is queued and whether the queue waits for it,
@@ -42,7 +48,7 @@ use super::{
     list_items, park_item, parking, ParkKind, ParkedFrom, QueueItem, QueueState, CLEAR_PARK_SQL,
 };
 use crate::config::Config;
-use crate::error::Result;
+use crate::error::{ConductorError, Result};
 use crate::repo::RepoManager;
 
 /// The workflow that checks a ticket: it assesses the ticket and posts (or updates) one marked
@@ -57,11 +63,21 @@ pub const ASSESSMENT_MARKER: &str = "<!-- conductor:assessment -->";
 /// The [`CHECK_WORKFLOW`] input that carries the queue's view of the ticket's blockers (#3921).
 /// Passed only when the workflow declares it.
 pub const BLOCKERS_INPUT: &str = "queue_blockers";
+/// The [`CHECK_WORKFLOW`] input that names the item's base branch, where the check reads
+/// [`RULES_FILE`] (#4011). Passed only when the workflow declares it.
+pub const BASE_BRANCH_INPUT: &str = "queue_base_branch";
+/// A repo's own rules for the check, applied after the shared criteria (#4011). Read from
+/// `origin/<the item's base branch>`, never from a working tree.
+pub const RULES_FILE: &str = ".conductor/ready-check.md";
+/// The labels `comment-ticket-assessment.sh` puts on a ticket after a check. They are left out of
+/// the fingerprint, so labelling the verdict doesn't count as a change to the ticket.
+pub const CHECK_LABELS: [&str; 3] = ["qualified", "needs-work", "pending-close"];
 /// How often a held ticket is re-read for a change when no sync showed one. The sync doesn't
 /// fetch comments, so this is what catches an answer given in a comment.
 pub const CHECK_REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often the runner brings a repo's checkout up to date with `origin` before a ready check
-/// (#3979): the checks of one tick fetch once.
+/// (#3979), and fetches a base branch before a fingerprint read (#4011): the checks of one tick
+/// fetch once.
 pub const CHECKOUT_SYNC_EVERY: Duration = Duration::from_secs(60);
 /// The most held tickets re-read from GitHub in one tick; the others wait for the next.
 const MAX_REREADS_PER_TICK: usize = 2;
@@ -180,7 +196,7 @@ pub struct ItemCheck {
     pub note: Option<String>,
     /// The check's `qualify-ticket-comment` run.
     pub run_id: Option<String>,
-    /// The fingerprint of the ticket's title, body and comments when it was checked.
+    /// The fingerprint of the ticket's title, body, labels and comments, and of the repo's ready-check rules, when it was checked.
     pub fingerprint: Option<String>,
     /// The ticket's stored verdict, when it has one.
     pub verdict: Option<Verdict>,
@@ -221,21 +237,58 @@ pub struct TicketComment {
     pub body: String,
 }
 
-/// The sha256 (hex) of a ticket's title, body and comments in order. A comment that starts with
-/// [`ASSESSMENT_MARKER`] and was written by `own_login` (the identity that posts the check's
-/// comment) is the check's own and is left out. Anyone else's comment counts, marker or not. Each part is length-prefixed, so
-/// text moved from one part to the next still changes it.
-pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment], own_login: &str) -> String {
+/// What [`fingerprint`] covers of a ticket and of its repo.
+#[derive(Debug, Clone, Copy)]
+pub struct FingerprintParts<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    /// The names of the ticket's labels, in any order.
+    pub labels: &'a [String],
+    /// The ticket's comments, oldest first.
+    pub comments: &'a [TicketComment],
+    /// The content of the repo's [`RULES_FILE`]; `None` when it has none.
+    pub rules: Option<&'a str>,
+}
+
+/// The sha256 (hex) of a ticket's title, body, labels and comments, and of its repo's rules file
+/// (#4011). The labels are sorted, so their order doesn't matter, and [`CHECK_LABELS`] are left
+/// out. A comment that starts with [`ASSESSMENT_MARKER`] and was written by `own_login` (the
+/// identity that posts the check's comment) is the check's own and is left out. Anyone else's
+/// comment counts, marker or not. Each part is length-prefixed, the labels are counted and the
+/// rules are tagged as present or absent, so text moved from one part to the next still changes
+/// it.
+pub fn fingerprint(parts: &FingerprintParts<'_>, own_login: &str) -> String {
     use sha2::{Digest, Sha256};
+
+    let mut labels: Vec<&str> = parts
+        .labels
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !CHECK_LABELS.iter().any(|own| own.eq_ignore_ascii_case(l)))
+        .collect();
+    labels.sort_unstable();
+    labels.dedup();
 
     let mut hasher = Sha256::new();
     let mut part = |s: &str| {
         hasher.update((s.len() as u64).to_le_bytes());
         hasher.update(s.as_bytes());
     };
-    part(title);
-    part(body);
-    for c in comments
+    part(parts.title);
+    part(parts.body);
+    part(&labels.len().to_string());
+    for label in labels {
+        part(label);
+    }
+    match parts.rules {
+        Some(rules) => {
+            part("rules");
+            part(rules);
+        }
+        None => part("no rules"),
+    }
+    for c in parts
+        .comments
         .iter()
         .filter(|c| !(c.author == own_login && c.body.trim_start().starts_with(ASSESSMENT_MARKER)))
     {
@@ -249,15 +302,39 @@ pub fn fingerprint(title: &str, body: &str, comments: &[TicketComment], own_logi
         .collect()
 }
 
+/// The content of `repo`'s [`RULES_FILE`] at `origin/<base_branch>`, as last fetched. `None` when
+/// the branch has no such file, and, with a logged warning, when `origin` has no such branch.
+fn repo_rules(repo: &crate::repo::Repo, base_branch: &str) -> Result<Option<String>> {
+    let git_ref = format!("origin/{base_branch}");
+    let root = std::path::Path::new(&repo.local_path);
+    match crate::git::file_at_ref(root, &git_ref, RULES_FILE) {
+        // `rev-parse --verify --quiet` exits 1 only for a ref that doesn't exist.
+        Err(ConductorError::Git(f)) if f.exit_code == Some(1) => {
+            tracing::warn!(
+                "queue: {} has no {git_ref}, so its ready check has no {RULES_FILE}",
+                repo.slug
+            );
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
 /// The fingerprint of GitHub issue `issue_number` of `repo` as GitHub has it now: its title,
-/// body and comments, read with `gh` ([`crate::github::fetch_issue_text`]).
-pub fn github_fingerprint(repo: &crate::repo::Repo, issue_number: &str) -> Result<String> {
+/// body, labels and comments, read with `gh` ([`crate::github::fetch_issue_text`]), and the
+/// repo's [`RULES_FILE`] at `origin/<base_branch>`.
+pub fn github_fingerprint(
+    repo: &crate::repo::Repo,
+    issue_number: &str,
+    base_branch: &str,
+) -> Result<String> {
     let (owner, name) = crate::github::parse_github_remote(&repo.remote_url).ok_or_else(|| {
-        crate::error::ConductorError::InvalidInput(format!(
+        ConductorError::InvalidInput(format!(
             "{} has no GitHub remote, so its tickets can't be checked",
             repo.slug
         ))
     })?;
+    let rules = repo_rules(repo, base_branch)?;
     let issue = crate::github::fetch_issue_text(&owner, &name, issue_number)?;
     let comments: Vec<TicketComment> = issue
         .comments
@@ -269,9 +346,13 @@ pub fn github_fingerprint(repo: &crate::repo::Repo, issue_number: &str) -> Resul
         .collect();
     let own_login = crate::github::current_user_login()?;
     Ok(fingerprint(
-        &issue.title,
-        &issue.body,
-        &comments,
+        &FingerprintParts {
+            title: &issue.title,
+            body: &issue.body,
+            labels: &issue.labels,
+            comments: &comments,
+            rules: rules.as_deref(),
+        },
         &own_login,
     ))
 }
@@ -720,7 +801,10 @@ pub(super) fn refresh_held(
                 repo_cache.insert(item.repo_id.clone(), repo.clone());
             }),
         };
-        let current = repo.and_then(|repo| host.ticket_fingerprint(conn, &repo, item));
+        let current = repo.and_then(|repo| {
+            fetch_base_before_read(host, state, &repo, &item.base_branch);
+            host.ticket_fingerprint(conn, &repo, item)
+        });
         let check = item.check.as_ref().expect("a held item has a check");
         let fingerprint = match current {
             Ok(f) => f,
@@ -876,6 +960,7 @@ fn check_item(
     } else {
         state.check_read_during_hold.remove(&item.id);
     }
+    fetch_base_before_read(host, state, &repo, &item.base_branch);
     let fingerprint = match host.ticket_fingerprint(conn, &repo, item) {
         Ok(f) => f,
         Err(e) => {
@@ -954,6 +1039,32 @@ fn check_item(
     Ok(true)
 }
 
+/// Fetch `repo`'s `base_branch` before a fingerprint is read from it ([`QueueHost::fetch_base`]),
+/// at most once per [`CHECKOUT_SYNC_EVERY`] per repo and branch (#4011). A failed fetch is only
+/// logged: the read then uses the last fetched `origin/<base_branch>`, so being offline neither
+/// releases a held ticket nor starts a due one unchecked.
+fn fetch_base_before_read(
+    host: &dyn QueueHost,
+    state: &mut RunnerState,
+    repo: &crate::repo::Repo,
+    base_branch: &str,
+) {
+    let now = host.now();
+    let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
+    let key = (repo.id.clone(), base_branch.to_string());
+    if state
+        .base_fetched
+        .get(&key)
+        .is_some_and(|at| now - *at < every)
+    {
+        return;
+    }
+    state.base_fetched.insert(key, now);
+    if let Some(w) = host.fetch_base(repo, base_branch) {
+        tracing::warn!("queue: {RULES_FILE} of {} may be out of date: {w}", repo.slug);
+    }
+}
+
 /// Bring `repo`'s checkout up to date with `origin/<default branch>` before a check runs from
 /// it ([`QueueHost::sync_checkout`]), at most once per [`CHECKOUT_SYNC_EVERY`] per repo, so the
 /// check loads the base `origin` pins rather than a lagging checkout's (#3979). Logs each warning,
@@ -1027,10 +1138,11 @@ pub(super) fn note_blockers_input_missing(
     true
 }
 
-/// The extra inputs of `item`'s check: [`BLOCKERS_INPUT`] when the repo's [`CHECK_WORKFLOW`]
-/// declares it. Never fails: a definition that doesn't load, or blockers that can't be read, are
-/// logged and leave the input out, so the check runs as it did before #3921. A definition without
-/// the input is logged once per repo ([`note_blockers_input_missing`]).
+/// The extra inputs of `item`'s check, each only when the repo's [`CHECK_WORKFLOW`] declares it:
+/// [`BLOCKERS_INPUT`] and [`BASE_BRANCH_INPUT`]. Never fails: a definition that doesn't load, or
+/// blockers that can't be read, are logged and leave the input out, so the check runs as it did
+/// before #3921. A definition without [`BLOCKERS_INPUT`] is logged once per repo
+/// ([`note_blockers_input_missing`]).
 fn check_inputs(
     conn: &Connection,
     config: &Config,
@@ -1041,25 +1153,35 @@ fn check_inputs(
 ) -> HashMap<String, String> {
     let mut inputs = HashMap::new();
     let label = item.label();
-    match crate::workflow::load_def_by_name(&repo.local_path, &repo.local_path, CHECK_WORKFLOW) {
-        Ok(def) if def.inputs.iter().any(|i| i.name == BLOCKERS_INPUT) => {
-            match blockers_input(conn, config, item, host.lookup()) {
-                Ok(text) => {
-                    inputs.insert(BLOCKERS_INPUT.to_string(), text);
-                }
-                Err(e) => tracing::warn!(
-                    "{label}: couldn't read the blockers for the {BLOCKERS_INPUT} input: {e}"
-                ),
-            }
-        }
-        Ok(_) => {
-            note_blockers_input_missing(&mut state.blockers_input_missing_logged, repo);
-        }
+    let def = match crate::workflow::load_def_by_name(
+        &repo.local_path,
+        &repo.local_path,
+        CHECK_WORKFLOW,
+    ) {
+        Ok(def) => def,
         // The launch reports a definition it can't load.
-        Err(e) => tracing::warn!(
-            "{label}: couldn't load {CHECK_WORKFLOW} to see whether it has the \
-             {BLOCKERS_INPUT} input: {e}"
-        ),
+        Err(e) => {
+            tracing::warn!(
+                "{label}: couldn't load {CHECK_WORKFLOW} to see which inputs it has: {e}"
+            );
+            return inputs;
+        }
+    };
+    let declares = |name: &str| def.inputs.iter().any(|i| i.name == name);
+    if declares(BASE_BRANCH_INPUT) {
+        inputs.insert(BASE_BRANCH_INPUT.to_string(), item.base_branch.clone());
+    }
+    if declares(BLOCKERS_INPUT) {
+        match blockers_input(conn, config, item, host.lookup()) {
+            Ok(text) => {
+                inputs.insert(BLOCKERS_INPUT.to_string(), text);
+            }
+            Err(e) => tracing::warn!(
+                "{label}: couldn't read the blockers for the {BLOCKERS_INPUT} input: {e}"
+            ),
+        }
+    } else {
+        note_blockers_input_missing(&mut state.blockers_input_missing_logged, repo);
     }
     inputs
 }
@@ -1284,10 +1406,111 @@ mod tests {
         }
     }
 
+    /// The fingerprint of a ticket with no labels in a repo with no rules.
+    fn hash_ticket(title: &str, body: &str, comments: &[TicketComment], own: &str) -> String {
+        let parts = FingerprintParts {
+            title,
+            body,
+            labels: &[],
+            comments,
+            rules: None,
+        };
+        fingerprint(&parts, own)
+    }
+
+    /// The fingerprint of one ticket with `labels`, in a repo with `rules`.
+    fn hash_with(labels: &[&str], rules: Option<&str>) -> String {
+        let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+        let parts = FingerprintParts {
+            title: "Title",
+            body: "Body",
+            labels: &labels,
+            comments: &[],
+            rules,
+        };
+        fingerprint(&parts, BOT)
+    }
+
+    #[test]
+    fn the_fingerprint_covers_the_labels_in_any_order() {
+        let base = hash_with(&["ui", "design-ok"], None);
+        assert_eq!(base, hash_with(&["design-ok", "ui"], None));
+        assert_eq!(base, hash_with(&["ui", "design-ok", "ui"], None));
+        assert_ne!(base, hash_with(&["ui"], None), "a label removed");
+        assert_ne!(base, hash_with(&["ui", "design-ok", "bug"], None), "added");
+        assert_ne!(hash_with(&["ab"], None), hash_with(&["a", "b"], None));
+    }
+
+    #[test]
+    fn the_fingerprint_ignores_the_checks_own_labels() {
+        let base = hash_with(&["ui"], None);
+        for own in CHECK_LABELS {
+            assert_eq!(base, hash_with(&["ui", own], None), "{own}");
+        }
+        let script = include_str!("../../../.conductor/scripts/comment-ticket-assessment.sh");
+        let mut set: Vec<&str> = script
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("LABEL=\"")?.strip_suffix('"'))
+            .collect();
+        set.sort_unstable();
+        let mut own = CHECK_LABELS;
+        own.sort_unstable();
+        assert_eq!(set, own, "the labels the script sets are the ones left out");
+    }
+
+    #[test]
+    fn the_fingerprint_covers_the_rules_file() {
+        let none = hash_with(&[], None);
+        let empty = hash_with(&[], Some(""));
+        let rules = hash_with(&[], Some("- A rule."));
+        let edited = hash_with(&[], Some("- Another rule."));
+        let all = HashSet::from([&none, &empty, &rules, &edited]);
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn labels_cant_pass_as_a_comment() {
+        let labelled = hash_with(&["a", "b"], None);
+        assert_ne!(
+            labelled,
+            hash_ticket("Title", "Body", &[comment("a", "b")], BOT)
+        );
+    }
+
+    #[test]
+    fn the_rules_are_read_from_the_base_branch_on_origin() {
+        use crate::test_helpers::{git_fixture, lagging_checkout, write_fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = lagging_checkout(dir.path());
+        let other = dir.path().join("other");
+        git_fixture(&other, &["checkout", "-q", "-b", "release/1.0.0"]);
+        write_fixture(&other, RULES_FILE, "- A rule.\n");
+        git_fixture(&other, &["add", "-A"]);
+        git_fixture(&other, &["commit", "-q", "-m", "rules"]);
+        git_fixture(&other, &["push", "-q", "origin", "release/1.0.0"]);
+        // An uncommitted copy in the checkout doesn't count.
+        write_fixture(&checkout, RULES_FILE, "- Not reviewed.\n");
+        let repo = repo_at(&checkout);
+
+        assert_eq!(repo_rules(&repo, "main").unwrap(), None);
+        assert_eq!(
+            repo_rules(&repo, "release/1.0.0").unwrap(),
+            None,
+            "no such ref before the fetch: no rules, not an error"
+        );
+        crate::worktree::fetch_base_branch(&repo.local_path, "release/1.0.0");
+        assert_eq!(
+            repo_rules(&repo, "release/1.0.0").unwrap().as_deref(),
+            Some("- A rule.\n")
+        );
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(repo_rules(&repo_at(not_a_repo.path()), "main").is_err());
+    }
+
     #[test]
     fn the_fingerprint_ignores_the_checks_own_comment() {
-        let base = fingerprint("Title", "Body", &[comment("a", "question?")], BOT);
-        let with_assessment = fingerprint(
+        let base = hash_ticket("Title", "Body", &[comment("a", "question?")], BOT);
+        let with_assessment = hash_ticket(
             "Title",
             "Body",
             &[
@@ -1305,8 +1528,8 @@ mod tests {
 
     #[test]
     fn a_marker_in_someone_elses_comment_still_counts() {
-        let base = fingerprint("Title", "Body", &[comment("a", "question?")], BOT);
-        let spoofed = fingerprint(
+        let base = hash_ticket("Title", "Body", &[comment("a", "question?")], BOT);
+        let spoofed = hash_ticket(
             "Title",
             "Body",
             &[
@@ -1317,7 +1540,7 @@ mod tests {
         );
         assert_ne!(base, spoofed);
         // The marker mid-comment, even from the check's own login, is not the check's comment.
-        let quoted = fingerprint(
+        let quoted = hash_ticket(
             "Title",
             "Body",
             &[
@@ -1340,18 +1563,18 @@ mod tests {
 
     #[test]
     fn the_fingerprint_changes_with_the_title_the_body_or_another_comment() {
-        let base = fingerprint("Title", "Body", &[comment("a", "question?")], BOT);
+        let base = hash_ticket("Title", "Body", &[comment("a", "question?")], BOT);
         assert_ne!(
             base,
-            fingerprint("Title 2", "Body", &[comment("a", "question?")], BOT)
+            hash_ticket("Title 2", "Body", &[comment("a", "question?")], BOT)
         );
         assert_ne!(
             base,
-            fingerprint("Title", "Body 2", &[comment("a", "question?")], BOT)
+            hash_ticket("Title", "Body 2", &[comment("a", "question?")], BOT)
         );
         assert_ne!(
             base,
-            fingerprint(
+            hash_ticket(
                 "Title",
                 "Body",
                 &[comment("a", "question?"), comment("b", "answer")],
@@ -1360,16 +1583,16 @@ mod tests {
         );
         assert_ne!(
             base,
-            fingerprint("Title", "Body", &[comment("b", "question?")], BOT)
+            hash_ticket("Title", "Body", &[comment("b", "question?")], BOT)
         );
         // Text moved from the title into the body is a change too.
         assert_ne!(
-            fingerprint("ab", "", &[], BOT),
-            fingerprint("a", "b", &[], BOT)
+            hash_ticket("ab", "", &[], BOT),
+            hash_ticket("a", "b", &[], BOT)
         );
         assert_eq!(
             base,
-            fingerprint("Title", "Body", &[comment("a", "question?")], BOT)
+            hash_ticket("Title", "Body", &[comment("a", "question?")], BOT)
         );
     }
 
@@ -1408,6 +1631,41 @@ mod tests {
         assert!(point5.contains(BLOCKERS_INPUT), "{point5}");
         for still_holds in ["only in the text", "not planned", "blocker's code"] {
             assert!(point5.contains(still_holds), "{still_holds}: {point5}");
+        }
+    }
+
+    /// The check's agent reads and applies the repo's rules itself, so the prompt is the only
+    /// place that keeps them from loosening a shared criterion (#4011).
+    #[test]
+    fn the_check_declares_the_base_branch_input_and_the_prompt_applies_the_repos_rules() {
+        let wf = include_str!("../../../.conductor/workflows/qualify-ticket-comment.wf");
+        let def = crate::workflow::parse_workflow_str(wf, "<test>").unwrap();
+        let input = def.inputs.iter().find(|i| i.name == BASE_BRANCH_INPUT);
+        assert!(!input.expect("the input is declared").required);
+
+        let prompt = include_str!("../../../.conductor/agents/assess-ticket-readiness.md");
+        let (before, output) = prompt.split_once("**Output:**").expect("output");
+        let (criteria, rules) = before
+            .split_once("**Repository rules**")
+            .expect("the section comes before the output");
+        assert!(criteria.contains("11. **Reversed behavior**"));
+        for needed in [
+            RULES_FILE,
+            "{{#if queue_base_branch}}",
+            "{{queue_base_branch}}",
+            "never from the working tree",
+            "no extra rules",
+            "every shared criterion (1–11) first",
+            "only add a reason for NOT READY",
+            "is ignored on that point",
+            "the assessment says which rule was ignored",
+            "changes nothing",
+            "issues/<n>/events",
+        ] {
+            assert!(rules.contains(needed), "{needed}: {rules}");
+        }
+        for needed in ["Repository rules:", "quote the rule"] {
+            assert!(output.contains(needed), "{needed}: {output}");
         }
     }
 

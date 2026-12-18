@@ -9,8 +9,8 @@ pin it instead of keeping hand-ported copies. Part 2 of #3088.
 `base.toml` defines the base: a `version` kept equal to the workspace version, and an
 `exclude` list of conductor-ai-specific paths. Everything else tracked under
 `.conductor/{workflows,scripts,agents,prompts,schemas,tests}` is in the base. Top-level
-`.conductor/*` files (`verify-recipe.md`, `quality-config.toml`, `verify.toml`) are per-repo
-configuration and are never in it.
+`.conductor/*` files (`verify-recipe.md`, `ready-check.md`, `quality-config.toml`, `verify.toml`)
+are per-repo configuration and are never in it.
 
 Base overrides: `package-base.sh` also applies an overlay. A file at
 `pipeline/base-overrides/<dir>/<path>` (`<dir>` one of the six above) replaces or adds
@@ -1763,9 +1763,19 @@ checked and their origins. The example in the brief is runkon#270,
 whose "`Completed`, `Cancelled` and `Stopped` can't be resumed" reversed runkon#256 without citing
 it. A repo that overrides `assess-ticket-readiness.md` should add the criterion to its copy.
 
+**Rules of the repo's own** (#4011). After the eleven criteria, the assessor applies the rules in the
+repo's `.conductor/ready-check.md`, when it has one
+([format and example](../docs/queue.md#rules-of-your-own)). They only add: a rule that loosens a
+shared criterion is ignored, and the assessment says so. The assessor reads the file from `origin`
+at the ticket's base branch: the `queue_base_branch` input, which the milestone queue passes to a
+`qualify-ticket-comment` that declares it, else the base branch `fetch-ticket-context` found, else
+`origin/HEAD`. Prefer this file to overriding `assess-ticket-readiness.md`: an override stops
+getting later fixes to the shared criteria. A repo that does override it should add the
+**Repository rules** section and its output line to its copy.
+
 Each problem becomes a request a person can act on, such as "Attach pictures of the five screens
 to this issue". A ticket with no visual change, no link the work needs and checkable criteria, and
-that removes nothing, gets the verdict criteria 1–8 give it. In `qualify-ticket`, a re-assessment after the gate fetches the
+that removes nothing, gets the verdict criteria 1–8 and the repo's own rules give it. In `qualify-ticket`, a re-assessment after the gate fetches the
 issue again, so pictures or edits added in answer are seen. Each assessment ends its context with a
 `Clarifications accepted` section, and a re-assessment reads the earlier assessments' sections from
 `prior_contexts`, so an answer given at any earlier gate, not only the last one, stays settled

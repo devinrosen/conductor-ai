@@ -10,6 +10,7 @@ workflow qualify-ticket-comment {
   inputs {
     ticket_id required
     queue_blockers default = ""
+    queue_base_branch default = ""
   }
 
   call fetch-ticket-context

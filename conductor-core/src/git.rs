@@ -24,6 +24,34 @@ pub(crate) fn check_output(cmd: &mut Command) -> Result<std::process::Output> {
     run_command(cmd, ConductorError::Git)
 }
 
+/// The content of `path` at `git_ref` in the repo at `root`. `Ok(None)` when the ref doesn't
+/// have the file; a `ConductorError::Git` when the ref doesn't exist (exit code 1) or git fails.
+pub(crate) fn file_at_ref(
+    root: &std::path::Path,
+    git_ref: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    let spec = format!("{git_ref}:{path}");
+    let exists = git_in(root)
+        .args(["cat-file", "-e", &spec])
+        .output()
+        .map_err(ConductorError::Io)?
+        .status
+        .success();
+    if !exists {
+        // Distinguish a missing ref from a missing file.
+        check_output(git_in(root).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{git_ref}^{{commit}}"),
+        ]))?;
+        return Ok(None);
+    }
+    let out = check_output(git_in(root).args(["show", &spec]))?;
+    Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
 /// Run `cmd`, returning its `Output` on success or a `ConductorError::GhCli` on non-zero exit.
 pub(crate) fn check_gh_output(cmd: &mut Command) -> Result<std::process::Output> {
     run_command(cmd, ConductorError::GhCli)
@@ -140,6 +168,34 @@ pub(crate) fn is_branch_merged_local(repo_path: &str, branch: &str, default_bran
 mod tests {
     use super::*;
     use crate::error::ConductorError;
+
+    #[test]
+    fn file_at_ref_tells_a_missing_file_from_a_missing_ref() {
+        use crate::test_helpers::{git_fixture, write_fixture};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_fixture(root, &["init", "-q", "-b", "main"]);
+        write_fixture(root, "docs/a.md", "one\n");
+        git_fixture(root, &["add", "-A"]);
+        git_fixture(root, &["commit", "-q", "-m", "a"]);
+        // The working tree's copy isn't what is read.
+        write_fixture(root, "docs/a.md", "edited\n");
+
+        assert_eq!(
+            file_at_ref(root, "main", "docs/a.md").unwrap().as_deref(),
+            Some("one\n")
+        );
+        assert_eq!(file_at_ref(root, "main", "docs/b.md").unwrap(), None);
+        match file_at_ref(root, "origin/nope", "docs/a.md").unwrap_err() {
+            ConductorError::Git(f) => assert_eq!(f.exit_code, Some(1)),
+            other => panic!("unexpected error: {other}"),
+        }
+        let not_a_repo = tempfile::tempdir().unwrap();
+        match file_at_ref(not_a_repo.path(), "main", "docs/a.md").unwrap_err() {
+            ConductorError::Git(f) => assert_ne!(f.exit_code, Some(1)),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
 
     #[test]
     fn check_output_success() {
