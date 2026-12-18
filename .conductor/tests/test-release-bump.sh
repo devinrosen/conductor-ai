@@ -242,6 +242,91 @@ assert_exit 0
 assert_eq '# Raise it to "0.3.0" with the 0.3.0 release.' "$(grep 'Raise it to' "$BASE")" "line unchanged"
 assert_eq 'min_conductor = "0.1.0"' "$(grep '^min_conductor' "$BASE")" "min_conductor unchanged"
 
+# expect_unpublished ENTRY... — commit the fixture, bump, and check the refusal: every ENTRY on the
+# one `error:` line, and nothing committed or edited.
+expect_unpublished() {
+  local head entry line
+  git add -A
+  git commit -q -m "fixture"
+  head=$(git rev-parse HEAD)
+  run_bump 0.2.0
+  assert_exit 1
+  assert_eq "1" "$(printf '%s\n' "$STDERR" | grep -c '^error:')" "error lines"
+  line=$(printf '%s\n' "$STDERR" | grep '^error:')
+  for entry in "$@" "Move onto published crates first"; do
+    case "$line" in
+      *"$entry"*) ;;
+      *) fail "the error line does not contain [$entry]; stderr: $STDERR" ;;
+    esac
+  done
+  assert_eq "$head" "$(git rev-parse HEAD)" "HEAD"
+  assert_eq "" "$(git status --porcelain)" "tree status"
+}
+
+# Nothing is fetched before the refusal, so the URL needn't resolve.
+GIT_URL=https://example.invalid/runkon
+
+case_begin "a [patch.crates-io] in Cargo.toml: exit 1, names the entry, nothing edited"
+new_workspace
+printf '\n[patch.crates-io]\nrunkon-flow = { git = "%s", branch = "next", features = [\n  "x",\n] }\n' "$GIT_URL" >> Cargo.toml
+expect_unpublished "[patch.crates-io] runkon-flow in Cargo.toml"
+
+case_begin "a [patch.crates-io.NAME] table in Cargo.toml: exit 1, names the table"
+new_workspace
+printf '\n[patch.crates-io.runkon-flow]\ngit = "%s"\nbranch = "next"\n' "$GIT_URL" >> Cargo.toml
+expect_unpublished "[patch.crates-io.runkon-flow] in Cargo.toml"
+
+case_begin "a [patch.crates-io] in .cargo/config.toml: exit 1, names the entry, nothing edited"
+new_workspace
+mkdir -p .cargo
+printf '[patch.crates-io]\nrunkon-flow = { git = "%s", branch = "next" }\n' "$GIT_URL" > .cargo/config.toml
+expect_unpublished "[patch.crates-io] runkon-flow in .cargo/config.toml"
+
+case_begin "a git dependency on a branch, in a table over several lines: exit 1, names it"
+new_workspace
+printf '\n[dependencies.runkon-flow]\ngit = "%s"\ndefault-features = false\nbranch = "release/next"\n' "$GIT_URL" >> a/Cargo.toml
+expect_unpublished "runkon-flow (git $GIT_URL, branch release/next) in a/Cargo.toml"
+
+case_begin "a git dependency with no pin: exit 1, names it, nothing edited"
+new_workspace
+printf '\n[dev-dependencies]\nrunkon-flow = { git = "%s" }\n' "$GIT_URL" >> a/Cargo.toml
+expect_unpublished "runkon-flow (git $GIT_URL, no tag or rev, so its default branch) in a/Cargo.toml"
+
+case_begin "several unpublished crates: all on one error line, without the pinned one"
+new_workspace
+mkdir -p .cargo
+printf '\n[patch.crates-io]\np1 = { git = "%s" }\n' "$GIT_URL" >> Cargo.toml
+printf '[patch.crates-io]\np2 = { git = "%s" }\n' "$GIT_URL" > .cargo/config.toml
+printf '\n[dependencies]\nd1 = { git = "%s", branch = "next" }\nd2 = { git = "%s" }\npinned = { git = "%s", tag = "v1" }\n' \
+  "$GIT_URL" "$GIT_URL" "$GIT_URL" >> a/Cargo.toml
+expect_unpublished "[patch.crates-io] p1 in Cargo.toml" "[patch.crates-io] p2 in .cargo/config.toml" \
+  "d1 (git $GIT_URL, branch next) in a/Cargo.toml" \
+  "d2 (git $GIT_URL, no tag or rev, so its default branch) in a/Cargo.toml"
+case "$STDERR" in *pinned\ \(git*) fail "the tag-pinned dependency is refused: $STDERR" ;; esac
+
+# The bump goes on to refresh the lockfile for a pinned dependency, so this one must resolve: a
+# crate in a local git repo, fetched into a scratch CARGO_HOME.
+PIN_REPO=$(scratch_repo)
+mkdir -p "$PIN_REPO/src"
+: > "$PIN_REPO/src/lib.rs"
+commit_file "$PIN_REPO" Cargo.toml "$(printf '[package]\nname = "pinned"\nversion = "1.0.0"\nedition = "2021"')" "init"
+git -C "$PIN_REPO" tag --no-sign v1 || die "git tag failed"
+PIN_REV=$(git -C "$PIN_REPO" rev-parse HEAD)
+PIN_CARGO_HOME=$(scratch_dir)
+
+for pin in "tag = \"v1\"" "rev = \"$PIN_REV\""; do
+  case_begin "a git dependency pinned with ${pin%% *}: the bump goes through"
+  new_workspace
+  printf '\n[dependencies]\npinned = { git = "file://%s", %s }\n' "$PIN_REPO" "$pin" >> a/Cargo.toml
+  CARGO_HOME="$PIN_CARGO_HOME" cargo generate-lockfile >/dev/null 2>&1 || die "cargo generate-lockfile failed"
+  git add -A
+  git commit -q -m "pinned dependency"
+  CARGO_HOME="$PIN_CARGO_HOME" run_bump 0.2.0
+  assert_exit 0
+  assert_eq "release: 0.2.0" "$(git log -1 --format=%s)" "subject"
+  assert_eq "" "$(git status --porcelain)" "tree status"
+done
+
 case_begin "bad flag: exit 2"
 new_workspace
 run_bump --bogus 0.2.0

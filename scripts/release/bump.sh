@@ -25,6 +25,11 @@
 # Unstaged changes to other files are fine; they stay out of the commit. If a check fails
 # the edits are left in place for inspection and the undo command is printed.
 #
+# Also refuses, before any edit, a workspace that doesn't build from published crates (#4068):
+# a [patch] in the root Cargo.toml or .cargo/config.toml, or a workspace crate's git dependency
+# that follows a branch or has no pin. A moving branch can't be rebuilt later. A git dependency
+# pinned with `tag` or `rev` is allowed.
+#
 # A change that must land after the release commit: drop the release commit (keeping the
 # change), then run this script again, and force-push the release branch before its PR
 # merges. A plain run at the version the files already have says how. There is no empty
@@ -155,6 +160,85 @@ fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+
+# A release builds from published crates (#4068). Read-only; nothing is edited yet.
+#
+# patch_entries FILE: one line per [patch] entry in a TOML file. cargo metadata doesn't report
+# patches, but a TOML table header is always on one line, so scanning for headers finds every
+# one. An entry that can't be named is reported by its table.
+patch_entries() {
+  awk '
+    function flush() {
+      if (tbl != "" && !named) print "[" tbl "] in " FILENAME
+      tbl = ""; named = 0
+    }
+    function segs(s,   i, c, q, n) {   # dotted key segments, ignoring dots inside quotes
+      n = 1; q = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") { if (c == q) q = "" }
+        else if (c == "\"" || c == sq) q = c
+        else if (c == ".") n++
+      }
+      return n
+    }
+    BEGIN { sq = sprintf("%c", 39); patch = "^(patch|\"patch\"|" sq "patch" sq ")[ \t]*([.=]|$)" }
+    { sub(/\r$/, "") }
+    /^[ \t]*\[/ {
+      flush(); top = 1
+      h = $0; sub(/^[ \t]*\[+[ \t]*/, "", h); sub(/[ \t]*\].*$/, "", h)
+      if (h ~ patch) { tbl = h; deep = (segs(h) > 2) }   # [patch.crates-io.foo] names its own entry
+      next
+    }
+    /^[ \t]*(#|$)/ { next }
+    !top {
+      k = $0; sub(/^[ \t]+/, "", k)
+      if (k ~ patch) { sub(/[ \t]*=.*$/, "", k); print k " in " FILENAME }
+      next
+    }
+    tbl != "" && !deep && /^[ \t]*["A-Za-z0-9_-][^=]*=/ {
+      k = $0; sub(/^[ \t]+/, "", k); sub(/[ \t]*=.*$/, "", k)
+      print "[" tbl "] " k " in " FILENAME; named = 1
+    }
+    END { flush() }
+  ' "$1"
+}
+# .cargo/config is the older name, which cargo still reads.
+for f in Cargo.toml .cargo/config.toml .cargo/config; do
+  [[ ! -f $f ]] || patch_entries "$f"
+done > "$tmp/unpublished"
+
+if ! cargo metadata --format-version 1 --no-deps > "$tmp/metadata.json" 2> "$tmp/cargo.log"; then
+  cat "$tmp/cargo.log" >&2
+  echo "error: cargo metadata failed, so the workspace's git dependencies can't be checked" >&2
+  exit 1
+fi
+if ! jq -r '
+  (.workspace_root + "/") as $root
+  | .packages[]
+  | (.manifest_path | ltrimstr($root)) as $file
+  | .dependencies[]
+  | (.source // "") as $source
+  | select($source | startswith("git+"))
+  | ($source | ltrimstr("git+") | sub("\\?.*$"; "")) as $url
+  | (if ($source | test("[?&]branch=")) then
+       "branch " + ($source | capture("[?&]branch=(?<b>[^&#]*)").b)
+     elif ($source | test("[?&](tag|rev)=")) then empty
+     else "no tag or rev, so its default branch" end) as $why
+  | "\(.rename // .name) (git \($url), \($why)) in \($file)"
+' "$tmp/metadata.json" >> "$tmp/unpublished"; then
+  echo "error: could not read the git dependencies from cargo metadata" >&2
+  exit 1
+fi
+
+# One `error:` line for all of them: release-bump.sh puts only the first few `error` lines in
+# the release run's stop reason.
+if [[ -s $tmp/unpublished ]]; then
+  entries=$(awk '!seen[$0]++ { printf "%s%s", sep, $0; sep = "; " }' "$tmp/unpublished")
+  printf 'error: a release must build from published crates, but this workspace uses: %s. Move onto published crates first (a git dependency may stay when pinned with tag or rev)\n' "$entries" >&2
+  exit 1
+fi
+
 cp Cargo.lock "$tmp/Cargo.lock.orig"
 undo="git checkout -- ${files[*]}"
 undo_staged="git reset -q -- ${files[*]} && git checkout -- ${files[*]}"
