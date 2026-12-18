@@ -574,11 +574,12 @@ pub struct AddReport {
 }
 
 /// Where a placed add put its items: `before` or `after` the queue item `anchor`
-/// (`<repo>#<n>`).
+/// (`<repo>#<n>`), or `first` / `last`, which have no anchor (#4036).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AddPlacement {
     pub placement: Placement,
-    pub anchor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
 }
 
 /// Append `tickets` (all in `repo`) to the queue as `pending` items.
@@ -622,6 +623,24 @@ pub fn add_items_placed(
     check: bool,
     at: Option<&QueueAnchor>,
 ) -> Result<AddReport> {
+    let at = at.cloned().map(QueuePlace::Anchor);
+    add_items_at(conn, repo, tickets, base_branch, workflow, check, at.as_ref())
+}
+
+/// [`add_items_checked`], with `at`: the new items go, as one block in the order given, where
+/// `at` says ([`QueuePlace`]) instead of at the end. The move happens in the add's
+/// transaction, so an anchor that is no longer queued fails the add and adds nothing. A
+/// placement is reported in [`AddReport::placed`], `last` included, though the end is where
+/// an add puts its items anyway.
+pub fn add_items_at(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+    check: bool,
+    at: Option<&QueuePlace>,
+) -> Result<AddReport> {
     let tx = conn.unchecked_transaction()?;
     let mut report = AddReport::default();
     let mut next: i64 = tx.query_row(
@@ -654,10 +673,10 @@ pub fn add_items_placed(
         new_ids.push(id);
     }
     if let (Some(at), false) = (at, new_ids.is_empty()) {
-        reorder_block(&tx, &new_ids, at.placement, &at.item_id)?;
+        reorder_block(&tx, &new_ids, at.target())?;
         report.placed = Some(AddPlacement {
-            placement: at.placement,
-            anchor: at.label.clone(),
+            placement: at.placement(),
+            anchor: at.anchor_label().map(str::to_string),
         });
     }
     tx.commit()?;
@@ -908,12 +927,16 @@ fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> 
     })
 }
 
-/// Which side of the anchor [`move_item`] puts the item on. Serialized as `before` / `after`.
+/// Where a placed add or a move puts its items. `Before` / `After` are relative to an anchor
+/// item ([`QueueAnchor`]); `First` and `Last` need none (#4036): see [`QueuePlace`].
+/// Serialized as `before` / `after` / `first` / `last`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Placement {
     Before,
     After,
+    First,
+    Last,
 }
 
 impl Placement {
@@ -921,6 +944,8 @@ impl Placement {
         match self {
             Placement::Before => "before",
             Placement::After => "after",
+            Placement::First => "first",
+            Placement::Last => "last",
         }
     }
 }
@@ -934,8 +959,86 @@ pub struct QueueAnchor {
     pub label: String,
 }
 
-/// The refusal of a move given neither `before` nor `after`.
-pub const NO_ANCHOR: &str = "give exactly one of before and after";
+/// Where a placed add or a move puts its items (#4036).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuePlace {
+    /// Directly before or after an anchor item.
+    Anchor(QueueAnchor),
+    /// Directly ahead of the first item not yet started (`pending` or `ready`) that isn't
+    /// itself moved. Items already started (running, gated, approved, merging), parked,
+    /// failed or finished keep their places. With no such item left, at the end.
+    First,
+    /// Behind every item.
+    Last,
+}
+
+impl QueuePlace {
+    pub fn placement(&self) -> Placement {
+        match self {
+            QueuePlace::Anchor(a) => a.placement,
+            QueuePlace::First => Placement::First,
+            QueuePlace::Last => Placement::Last,
+        }
+    }
+
+    /// The anchor's `<repo>#<n>`; `None` for first and last.
+    pub fn anchor_label(&self) -> Option<&str> {
+        match self {
+            QueuePlace::Anchor(a) => Some(&a.label),
+            QueuePlace::First | QueuePlace::Last => None,
+        }
+    }
+
+    fn target(&self) -> Target<'_> {
+        match self {
+            QueuePlace::Anchor(a) => match a.placement {
+                Placement::Before => Target::Before(&a.item_id),
+                Placement::After => Target::After(&a.item_id),
+                Placement::First => Target::First,
+                Placement::Last => Target::Last,
+            },
+            QueuePlace::First => Target::First,
+            QueuePlace::Last => Target::Last,
+        }
+    }
+}
+
+/// The refusal of a move given no placement.
+pub const NO_ANCHOR: &str = "give exactly one of before, after, first and last";
+
+/// The placement a caller gives, unresolved: [`place_spec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceSpec<'a> {
+    /// `before` or `after`, with the trimmed anchor value.
+    Anchor(Placement, &'a str),
+    First,
+    Last,
+}
+
+/// The one placement among `before`, `after`, `first` and `last` a caller gives. `None` when
+/// none is given (an empty or blank anchor value and a `false` flag count as absent). Before
+/// and after together keep [`anchor_spec`]'s refusal; any other two are refused too, before
+/// anything is written.
+pub fn place_spec<'a>(
+    before: Option<&'a str>,
+    after: Option<&'a str>,
+    first: bool,
+    last: bool,
+) -> Result<Option<PlaceSpec<'a>>> {
+    let anchor = anchor_spec(before, after)?;
+    let given = usize::from(anchor.is_some()) + usize::from(first) + usize::from(last);
+    if given > 1 {
+        return Err(ConductorError::InvalidInput(
+            "give only one of before, after, first and last".into(),
+        ));
+    }
+    Ok(match anchor {
+        Some((placement, spec)) => Some(PlaceSpec::Anchor(placement, spec)),
+        None if first => Some(PlaceSpec::First),
+        None if last => Some(PlaceSpec::Last),
+        None => None,
+    })
+}
 
 /// The placement and trimmed value of the `before` / `after` pair a caller gives. `None` when
 /// neither is given (an empty or blank value counts as absent). Both given is an error.
@@ -974,37 +1077,75 @@ pub fn resolve_anchor(
     }))
 }
 
-/// Take `ids` out of the queue order and put them back, as one block in the order given,
-/// directly before or after `anchor_id`; then renumber every position `0..n`. The caller
-/// guarantees `ids` has no duplicates and doesn't contain `anchor_id`.
-fn reorder_block(
+/// [`resolve_anchor`] for all four placements: [`place_spec`], with the anchor resolved to
+/// the queue item it names. A value that matches no queue item ([`resolve_item`]) is an error.
+pub fn resolve_place(
     conn: &Connection,
-    ids: &[String],
-    placement: Placement,
-    anchor_id: &str,
-) -> Result<()> {
-    let mut order: Vec<String> = query_collect(
+    before: Option<&str>,
+    after: Option<&str>,
+    first: bool,
+    last: bool,
+) -> Result<Option<QueuePlace>> {
+    Ok(match place_spec(before, after, first, last)? {
+        None => None,
+        Some(PlaceSpec::First) => Some(QueuePlace::First),
+        Some(PlaceSpec::Last) => Some(QueuePlace::Last),
+        Some(PlaceSpec::Anchor(placement, spec)) => {
+            let item = resolve_item(conn, spec)?;
+            Some(QueuePlace::Anchor(QueueAnchor {
+                placement,
+                label: item.label(),
+                item_id: item.id,
+            }))
+        }
+    })
+}
+
+/// Where [`reorder_block`] puts the block.
+#[derive(Debug, Clone, Copy)]
+enum Target<'a> {
+    Before(&'a str),
+    After(&'a str),
+    First,
+    Last,
+}
+
+/// Take `ids` out of the queue order and put them back, as one block in the order given, at
+/// `target` (see [`QueuePlace`]); then renumber every position `0..n`. The caller guarantees
+/// `ids` has no duplicates and doesn't contain the anchor.
+fn reorder_block(conn: &Connection, ids: &[String], target: Target<'_>) -> Result<()> {
+    let mut order: Vec<(String, String)> = query_collect(
         conn,
-        "SELECT id FROM queue_items ORDER BY position, id",
+        "SELECT id, state FROM queue_items ORDER BY position, id",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     for id in ids {
-        if !order.contains(id) {
+        if !order.iter().any(|(i, _)| i == id) {
             return Err(ConductorError::InvalidInput(format!(
                 "queue item {id} not found"
             )));
         }
     }
-    order.retain(|i| !ids.contains(i));
-    let anchor = order
-        .iter()
-        .position(|i| i == anchor_id)
-        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {anchor_id} not found")))?;
-    let at = match placement {
-        Placement::Before => anchor,
-        Placement::After => anchor + 1,
+    order.retain(|(i, _)| !ids.contains(i));
+    let anchor = |anchor_id: &str| {
+        order
+            .iter()
+            .position(|(i, _)| i == anchor_id)
+            .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {anchor_id} not found")))
     };
+    let at = match target {
+        Target::Before(a) => anchor(a)?,
+        Target::After(a) => anchor(a)? + 1,
+        Target::First => order
+            .iter()
+            .position(|(_, s)| {
+                s == QueueState::Pending.as_str() || s == QueueState::Ready.as_str()
+            })
+            .unwrap_or(order.len()),
+        Target::Last => order.len(),
+    };
+    let mut order: Vec<String> = order.into_iter().map(|(i, _)| i).collect();
     order.splice(at..at, ids.iter().cloned());
     for (pos, id) in order.iter().enumerate() {
         conn.execute(
@@ -1026,14 +1167,30 @@ pub fn move_item(
 }
 
 /// Move `item_ids`, as one block in the order given, directly before or after `anchor_id`,
-/// and renumber every position `0..n`. A repeated id counts once. Refused when the anchor is
-/// one of the moved items or an id isn't queued. Order matters only for items not yet started.
+/// and renumber every position `0..n`. `First` and `Last` ignore `anchor_id`: see
+/// [`move_items_to`].
 pub fn move_items(
     conn: &Connection,
     item_ids: &[String],
     placement: Placement,
     anchor_id: &str,
 ) -> Result<()> {
+    let place = match placement {
+        Placement::Before | Placement::After => QueuePlace::Anchor(QueueAnchor {
+            placement,
+            item_id: anchor_id.to_string(),
+            label: anchor_id.to_string(),
+        }),
+        Placement::First => QueuePlace::First,
+        Placement::Last => QueuePlace::Last,
+    };
+    move_items_to(conn, item_ids, &place)
+}
+
+/// Move `item_ids`, as one block in the order given, to `place` ([`QueuePlace`]), and
+/// renumber every position `0..n`. A repeated id counts once. Refused when the anchor is one
+/// of the moved items or an id isn't queued. Order matters only for items not yet started.
+pub fn move_items_to(conn: &Connection, item_ids: &[String], place: &QueuePlace) -> Result<()> {
     let mut block: Vec<String> = Vec::with_capacity(item_ids.len());
     for id in item_ids {
         if !block.contains(id) {
@@ -1045,13 +1202,15 @@ pub fn move_items(
             "name at least one queue item to move".into(),
         ));
     }
-    if block.iter().any(|i| i == anchor_id) {
-        return Err(ConductorError::InvalidInput(
-            "cannot move a queue item relative to itself".into(),
-        ));
+    if let QueuePlace::Anchor(a) = place {
+        if block.contains(&a.item_id) {
+            return Err(ConductorError::InvalidInput(
+                "cannot move a queue item relative to itself".into(),
+            ));
+        }
     }
     let tx = conn.unchecked_transaction()?;
-    reorder_block(&tx, &block, placement, anchor_id)?;
+    reorder_block(&tx, &block, place.target())?;
     tx.commit()?;
     Ok(())
 }
@@ -1425,8 +1584,9 @@ pub enum AddSource<'a> {
 /// ticket already queued, or whose PR already merged into `base`, is skipped with a reason. With
 /// `check`, the runner checks each new ticket is ready before it starts it (#3872); callers pass
 /// `queue add`'s choice combined with the repo's `queue_check` setting
-/// ([`Config::queue_check_enabled`]). With `at` ([`resolve_anchor`]), the added tickets go
-/// as one block directly before or after the anchor instead of at the end.
+/// ([`Config::queue_check_enabled`]). With `at` ([`resolve_place`]), the added tickets go
+/// as one block before or after the anchor, first or last ([`QueuePlace`]) instead of at the
+/// end.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue(
     conn: &Connection,
@@ -1437,7 +1597,7 @@ pub fn enqueue(
     force: bool,
     lookup: &dyn MergeLookup,
     check: bool,
-    at: Option<&QueueAnchor>,
+    at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
     let syncer = TicketSyncer::new(conn);
     let tickets: Vec<Ticket> = match source {
@@ -1507,7 +1667,7 @@ pub fn add_resolved(
     )
 }
 
-/// [`add_resolved`], with `at`: see [`add_items_placed`].
+/// [`add_resolved`], with `at`: see [`add_items_at`].
 #[allow(clippy::too_many_arguments)]
 pub fn add_resolved_placed(
     conn: &Connection,
@@ -1518,7 +1678,7 @@ pub fn add_resolved_placed(
     umbrellas: UmbrellaRule,
     lookup: &dyn MergeLookup,
     check: bool,
-    at: Option<&QueueAnchor>,
+    at: Option<&QueuePlace>,
 ) -> Result<AddReport> {
     let umbrella_map = if umbrellas == UmbrellaRule::Allow {
         HashMap::new()
@@ -1582,7 +1742,7 @@ pub fn add_resolved_placed(
         }
         to_add.push(ticket.clone());
     }
-    let mut report = add_items_placed(conn, repo, &to_add, base, workflow, check, at)?;
+    let mut report = add_items_at(conn, repo, &to_add, base, workflow, check, at)?;
     skipped.extend(report.skipped);
     report.skipped = skipped;
     report.lookup_failed = lookup_failed;

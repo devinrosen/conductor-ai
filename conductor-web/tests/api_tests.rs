@@ -1948,6 +1948,68 @@ async fn contract_queue_move_bad_body_is_400() {
     }
 }
 
+#[tokio::test]
+async fn contract_queue_move_first_and_last() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let ids: Vec<String> = queue::list_items(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    // A started item keeps its place under `first`.
+    queue::set_state(&conn, &ids[0], queue::QueueState::Running, None).unwrap();
+    let shown = |v: &Value| -> Vec<Value> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["ticket"].clone())
+            .collect()
+    };
+
+    let (status, body) =
+        post_move(&server.base, &ids[2], &json!({"first": true}).to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shown(&body), [json!("1"), json!("3"), json!("2")]);
+    assert_eq!(queued_tickets(&conn), ["1", "3", "2"]);
+
+    let (status, body) =
+        post_move(&server.base, &ids[0], &json!({"last": true}).to_string()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shown(&body), [json!("3"), json!("2"), json!("1")]);
+    assert_eq!(queued_tickets(&conn), ["3", "2", "1"]);
+}
+
+#[tokio::test]
+async fn contract_queue_move_two_placements_is_400() {
+    let server = TestServer::spawn(|conn| {
+        seed_three_queued(conn);
+    })
+    .await;
+    let conn = server.conn();
+    let ids: Vec<String> = queue::list_items(&conn)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    let bodies = [
+        json!({"first": true, "last": true}).to_string(),
+        json!({"first": true, "after": ids[0]}).to_string(),
+        json!({"last": true, "before": ids[0]}).to_string(),
+        json!({"first": "yes"}).to_string(),
+    ];
+    for body in bodies {
+        let (status, reply) = post_move(&server.base, &ids[2], &body).await;
+        assert_eq!(status, 400, "{body}: {reply}");
+        assert!(reply["error"].is_string(), "{body}: {reply}");
+        assert_eq!(queued_tickets(&conn), ["1", "2", "3"], "{body}");
+    }
+}
+
 /// Like a retry, a move from another machine is refused with a 400.
 #[tokio::test]
 async fn contract_queue_move_from_another_machine_changes_nothing() {

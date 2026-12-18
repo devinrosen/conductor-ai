@@ -5136,6 +5136,85 @@ fn queue_add_placement_refusals_and_block_move() {
         .stderr(predicate::str::contains("relative to itself"));
 }
 
+/// `queue add --first` puts the new tickets ahead of every item not yet started, `queue move
+/// --last` puts them behind every item, and two placements or none are refused, changing
+/// nothing (#4036).
+#[test]
+fn queue_first_and_last_placements() {
+    use conductor_core::test_helpers as th;
+    let home = tempfile::tempdir().unwrap();
+    let conn = th::open_test_db_file(&home.path().join("conductor.db"));
+    th::insert_test_repo(&conn, "r1", "alpha", "/tmp/queue-first-alpha");
+    let config = conductor_core::config::Config::default();
+    let repo = conductor_core::queue::find_repo(&conn, &config, "alpha").unwrap();
+    let syncer = conductor_core::tickets::TicketSyncer::new(&conn);
+    let tickets: Vec<_> = ["1", "2", "3", "4"]
+        .iter()
+        .map(|n| {
+            syncer
+                .upsert_tickets("r1", &[th::make_ticket(n, "queued")])
+                .unwrap();
+            syncer.get_by_source_id("r1", n).unwrap()
+        })
+        .collect();
+    let added =
+        conductor_core::queue::add_items(&conn, &repo, &tickets[..3], "main", "ticket-to-pr")
+            .unwrap();
+    conductor_core::queue::set_state(
+        &conn,
+        &added.added[0].id,
+        conductor_core::queue::QueueState::Running,
+        None,
+    )
+    .unwrap();
+    let order = || -> Vec<String> {
+        conductor_core::queue::list_items(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.label())
+            .collect()
+    };
+
+    conductor_cmd(home.path())
+        .args(["queue", "add", "alpha", "4", "--first", "--no-check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Placed first"));
+    assert_eq!(order(), ["alpha#1", "alpha#4", "alpha#2", "alpha#3"]);
+
+    conductor_cmd(home.path())
+        .args(["queue", "move", "alpha#4", "--last"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Moved alpha#4 last"));
+    assert_eq!(order(), ["alpha#1", "alpha#2", "alpha#3", "alpha#4"]);
+
+    conductor_cmd(home.path())
+        .args(["queue", "move", "alpha#3", "--first"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Moved alpha#3 first, ahead of every item not yet started",
+        ));
+    assert_eq!(order(), ["alpha#1", "alpha#3", "alpha#2", "alpha#4"]);
+
+    conductor_cmd(home.path())
+        .args(["queue", "move", "alpha#2", "--first", "--last"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    conductor_cmd(home.path())
+        .args(["queue", "add", "alpha", "4", "--first", "--before", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+    conductor_cmd(home.path())
+        .args(["queue", "move", "alpha#2"])
+        .assert()
+        .failure();
+    assert_eq!(order(), ["alpha#1", "alpha#3", "alpha#2", "alpha#4"]);
+}
+
 /// Two registered repos, `alpha` and `beta`, that both have issue #305 (#3781). `alpha`
 /// also has #7 and a worktree.
 struct SharedNumber {

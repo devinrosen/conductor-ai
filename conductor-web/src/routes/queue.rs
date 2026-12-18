@@ -142,7 +142,7 @@ pub async fn retry_queue_item(
     Ok(Json(response))
 }
 
-/// Where to move the item: give exactly one of `before` and `after`.
+/// Where to move the item: give exactly one of `before`, `after`, `first` and `last`.
 #[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueueMoveRequest {
@@ -150,6 +150,13 @@ pub struct QueueMoveRequest {
     pub before: Option<String>,
     /// Put the item directly after this queue item (`id` in `/api/queue`).
     pub after: Option<String>,
+    /// Put the item ahead of every item not yet started (`pending` or `ready`); running, gated,
+    /// approved and merging items keep their places. `false` counts as absent.
+    #[serde(default)]
+    pub first: bool,
+    /// Put the item behind every item. `false` counts as absent.
+    #[serde(default)]
+    pub last: bool,
 }
 
 #[utoipa::path(
@@ -161,18 +168,19 @@ pub struct QueueMoveRequest {
     request_body(
         content = QueueMoveRequest,
         content_type = "application/json",
-        description = "`{\"before\": \"<item_id>\"}` or `{\"after\": \"<item_id>\"}`",
+        description = "`{\"before\": \"<item_id>\"}`, `{\"after\": \"<item_id>\"}`, `{\"first\": true}` or `{\"last\": true}`",
     ),
     responses(
         (status = 200, description = "The item moved; the new queue, as `GET /api/queue` returns it", body = QueueStatus),
-        (status = 400, description = "Nothing moved: a malformed body, an unknown field, both or neither of `before` and `after`, an anchor that isn't queued or is the item itself, or not called from localhost", body = ErrorResponse),
+        (status = 400, description = "Nothing moved: a malformed body, an unknown field, more or fewer than one of `before`, `after`, `first` and `last`, an anchor that isn't queued or is the item itself, or not called from localhost", body = ErrorResponse),
         (status = 404, description = "No queue item has this ID", body = ErrorResponse),
         (status = 500, description = "Internal error", body = ErrorResponse),
     ),
     tag = "queue",
     extensions(("x-localhost-only" = json!(true))),
 )]
-/// Move a milestone queue item directly before or after another, and renumber the queue.
+/// Move a milestone queue item directly before or after another, first (ahead of every item not
+/// yet started) or last, and renumber the queue.
 ///
 /// Only requests from localhost are accepted. Order matters only for items not yet started:
 /// moving a running, gated or merging item changes nothing until it is retried, and the queue
@@ -190,10 +198,23 @@ pub async fn move_queue_item(
         )))
     };
     let req = serde_json::from_slice::<QueueMoveRequest>(&body).map_err(invalid)?;
-    // Not `resolve_anchor`: it also takes ticket specs, and this route takes item IDs only.
-    let (placement, anchor) = queue::anchor_spec(req.before.as_deref(), req.after.as_deref())?
-        .ok_or_else(|| ConductorError::InvalidInput(queue::NO_ANCHOR.into()))?;
-    let anchor = anchor.to_string();
+    // Not `resolve_place`: it also takes ticket specs, and this route takes item IDs only.
+    let place = match queue::place_spec(
+        req.before.as_deref(),
+        req.after.as_deref(),
+        req.first,
+        req.last,
+    )?
+    .ok_or_else(|| ConductorError::InvalidInput(queue::NO_ANCHOR.into()))?
+    {
+        queue::PlaceSpec::Anchor(placement, anchor) => queue::QueuePlace::Anchor(queue::QueueAnchor {
+            placement,
+            item_id: anchor.to_string(),
+            label: anchor.to_string(),
+        }),
+        queue::PlaceSpec::First => queue::QueuePlace::First,
+        queue::PlaceSpec::Last => queue::QueuePlace::Last,
+    };
 
     let config = state.config.read().await.clone();
     // Its own connection, as in `get_queue`.
@@ -209,7 +230,7 @@ pub async fn move_queue_item(
                 other => other.into(),
             });
         }
-        queue::move_items(&conn, &[item_id], placement, &anchor)?;
+        queue::move_items_to(&conn, &[item_id], &place)?;
         let entries = queue::snapshot(&conn, &config)?;
         Ok(QueueStatus::new(
             &entries,

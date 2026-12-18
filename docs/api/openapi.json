@@ -1705,7 +1705,7 @@
       },
       "QueueMoveRequest": {
         "additionalProperties": false,
-        "description": "Where to move the item: give exactly one of `before` and `after`.",
+        "description": "Where to move the item: give exactly one of `before`, `after`, `first` and `last`.",
         "properties": {
           "after": {
             "description": "Put the item directly after this queue item (`id` in `/api/queue`).",
@@ -1720,6 +1720,14 @@
               "string",
               "null"
             ]
+          },
+          "first": {
+            "description": "Put the item ahead of every item not yet started (`pending` or `ready`); running, gated,\napproved and merging items keep their places. `false` counts as absent.",
+            "type": "boolean"
+          },
+          "last": {
+            "description": "Put the item behind every item. `false` counts as absent.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -4216,7 +4224,7 @@
               }
             }
           },
-          "description": "`{\"before\": \"<item_id>\"}` or `{\"after\": \"<item_id>\"}`",
+          "description": "`{\"before\": \"<item_id>\"}`, `{\"after\": \"<item_id>\"}`, `{\"first\": true}` or `{\"last\": true}`",
           "required": true
         },
         "responses": {
@@ -4238,7 +4246,7 @@
                 }
               }
             },
-            "description": "Nothing moved: a malformed body, an unknown field, both or neither of `before` and `after`, an anchor that isn't queued or is the item itself, or not called from localhost"
+            "description": "Nothing moved: a malformed body, an unknown field, more or fewer than one of `before`, `after`, `first` and `last`, an anchor that isn't queued or is the item itself, or not called from localhost"
           },
           "404": {
             "content": {
@@ -4261,7 +4269,7 @@
             "description": "Internal error"
           }
         },
-        "summary": "Move a milestone queue item directly before or after another, and renumber the queue.",
+        "summary": "Move a milestone queue item directly before or after another, first (ahead of every item not\nyet started) or last, and renumber the queue.",
         "tags": [
           "queue"
         ],

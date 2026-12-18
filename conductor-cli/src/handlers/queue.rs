@@ -28,10 +28,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             no_check,
             before,
             after,
+            first,
+            last,
         } => {
             let repo = queue::find_repo(conn, config, &repo)?;
-            // A bad anchor refuses before any milestone or GitHub work.
-            let at = queue::resolve_anchor(conn, before.as_deref(), after.as_deref())?;
+            // A bad anchor, or two placements, refuses before any milestone or GitHub work.
+            let at = queue::resolve_place(conn, before.as_deref(), after.as_deref(), first, last)?;
             let check = !no_check && config.queue_check_enabled(&repo.slug);
             let source = match milestone.as_deref() {
                 Some(title) => AddSource::Milestone(title),
@@ -109,9 +111,18 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             tickets,
             before,
             after,
+            first,
+            last,
         } => println!(
             "{}",
-            crate::queue_host::move_tickets(conn, &tickets, before.as_deref(), after.as_deref())?
+            crate::queue_host::move_tickets(
+                conn,
+                &tickets,
+                before.as_deref(),
+                after.as_deref(),
+                first,
+                last
+            )?
         ),
         QueueCommands::Approve { ticket } => {
             println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
@@ -312,11 +323,10 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
         ));
     }
     if let Some(placed) = &report.placed {
-        lines.push(format!(
-            "Placed {} {}",
-            placed.placement.as_str(),
-            placed.anchor
-        ));
+        lines.push(match &placed.anchor {
+            Some(anchor) => format!("Placed {} {anchor}", placed.placement.as_str()),
+            None => format!("Placed {}", placed.placement.as_str()),
+        });
     }
     for s in &report.skipped {
         lines.push(format!("Skipped {}: {}", s.ticket, s.reason));

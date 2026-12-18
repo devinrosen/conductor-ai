@@ -232,10 +232,14 @@ pub enum SetupCommands {
 #[derive(Subcommand)]
 pub enum QueueCommands {
     /// Queue a milestone's open tickets, or the tickets given, behind what is already queued, or
-    /// with --before or --after as one block next to a queued ticket. Tickets already queued, or
-    /// with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues
-    /// name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless
-    /// `--force`. Order matters only for items not yet started
+    /// with --before or --after as one block next to a queued ticket, or with --first ahead of
+    /// every ticket not yet started. Give at most one of --before, --after, --first and --last.
+    /// Tickets already queued, or with a merged PR into the base, are skipped, and so are
+    /// umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an umbrella
+    /// explicitly is refused unless `--force`. Order matters only for items not yet started
+    #[command(group = clap::ArgGroup::new("place")
+        .multiple(false)
+        .args(["before", "after", "first", "last"]))]
     Add {
         /// Repo slug
         repo: String,
@@ -268,6 +272,14 @@ pub enum QueueCommands {
         /// end; refused, adding nothing, when it isn't queued
         #[arg(long, value_name = "TICKET")]
         after: Option<String>,
+        /// Put the new tickets, in order, ahead of every ticket not yet started (pending or
+        /// ready); started items keep their places. They still get their ready check and still
+        /// wait on their blockers
+        #[arg(long)]
+        first: bool,
+        /// Put the new tickets behind every item (the default; makes it explicit)
+        #[arg(long)]
+        last: bool,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
@@ -321,19 +333,31 @@ pub enum QueueCommands {
         json: bool,
     },
     /// Move one or several tickets, as a block in the order given, before or after another in the
-    /// queue. Order matters only for items not yet started: moving a running, gated or merging
-    /// item changes nothing until it is retried, and the runner's ready check still runs before
-    /// any start
+    /// queue, first (ahead of every ticket not yet started) or last. Give exactly one of
+    /// --before, --after, --first and --last. Order matters only for items not yet started:
+    /// moving a running, gated or merging item changes nothing until it is retried, and the
+    /// runner's ready check still runs before any start
+    #[command(group = clap::ArgGroup::new("place")
+        .required(true)
+        .multiple(false)
+        .args(["before", "after", "first", "last"]))]
     Move {
         /// The tickets to move, as a block in the order given
         #[arg(required = true)]
         tickets: Vec<String>,
         /// Place them directly before this ticket
-        #[arg(long, conflicts_with = "after", required_unless_present = "after")]
+        #[arg(long, conflicts_with = "after")]
         before: Option<String>,
         /// Place them directly after this ticket
         #[arg(long)]
         after: Option<String>,
+        /// Place them ahead of every ticket not yet started (pending or ready); running, gated,
+        /// approved and merging items keep their places
+        #[arg(long)]
+        first: bool,
+        /// Place them behind every item
+        #[arg(long)]
+        last: bool,
     },
     /// Sign off on an item that `queue status` shows as `sign-off`: its PR's review was posted as a
     /// COMMENT, and the repo's verify-and-merge is too old to ask at its gate (pipeline base before

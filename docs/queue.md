@@ -100,7 +100,7 @@ already fixed is `closed`: finished, with no PR merged.
   `POST /api/queue/{item_id}/retry` retries a failed item, or closes an already-fixed one (see
   [Failures and retry](#failures-and-retry)). `POST /api/queue/{item_id}/move` moves an item (see
   the order bullet below).
-- **Order** (#4023). `conductor queue add ... --before <ticket>` or `--after <ticket>` (MCP
+- **Order** (#4023, #4036). `conductor queue add ... --before <ticket>` or `--after <ticket>` (MCP
   `conductor_queue_add` with `before` or `after`) puts the added tickets, as one block in the
   order given (a milestone in issue order), directly before or after a queued ticket instead of at
   the end. It is refused, adding nothing, when that ticket isn't queued or both are given; the
@@ -117,6 +117,21 @@ already fixed is `closed`: finished, with no PR merged.
   watcher sends `queue_changed` for the new order. Order matters only for items not yet started:
   moving a running, gated or merging item changes nothing until it is retried, and the runner's
   ready check still runs before any start.
+
+  Two more placements need no anchor ticket (#4036). `--first` (MCP `first: true`, route
+  `{"first": true}`) puts the tickets, as one block in the order given, directly ahead of the
+  first item not yet started, which means `pending` or `ready`. Items that have started (running,
+  gated, approved, merging) keep their places, and so do parked, failed and finished ones; a
+  parked item ahead of that point stays ahead after its retry. When no other pending or ready
+  item is left, the block goes at the end. `--last` (MCP `last: true`, route `{"last": true}`)
+  puts the block behind every item; for `queue add` that is the default, so `--last` only makes
+  it explicit. Both work with `queue add` and `queue move`, the MCP tools and, for `move`, the
+  route. Exactly one of `before`, `after`, `first` and `last` may be given (at most one for an
+  add): more is refused before anything is written, so nothing changes. The result says where
+  the tickets went: `Moved alpha#3 first, ahead of every item not yet started`, `Moved alpha#3
+  last`, `Placed first`, and in the add report `placed` is `{"placement": "first"}` or
+  `{"placement": "last"}`, with no `anchor`. A ticket placed first still gets its ready check
+  before it starts and still waits on its blockers (`waits on` in `queue status`).
 - `conductor queue remove <ticket>...` removes items, all or none. It is refused while an item's
   run, gate or merge is in flight (cancel the run first). An item whose own run has ended
   (cancelled, failed with no resume coming, completed, stopped) can be removed at once, even with

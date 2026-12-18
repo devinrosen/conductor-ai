@@ -821,8 +821,12 @@ fn all_tools() -> Vec<Tool> {
             "Queue a milestone's open tickets (milestone, in issue order) or the given tickets \
              (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue, or as one \
              block directly before or after a queued ticket with `before` or `after` (refused, \
-             adding nothing, when it isn't queued or both are given); `placed` in the result \
-             says where they went. Order matters only for items not yet started. Skips a \
+             adding nothing, when it isn't queued), or with `first: true` ahead of every ticket \
+             not yet started (pending or ready; running, gated, approved and merging items keep \
+             their places). `last: true` makes the default end explicit. Give at most one of \
+             `before`, `after`, `first` and `last`; more is refused, adding nothing. `placed` in \
+             the result says where they went. Order matters only for items not yet started; a \
+             ticket placed first still gets its ready check and waits on its blockers. Skips a \
              ticket already queued or with a PR already merged into the base, and (on a milestone \
              add) umbrella issues that other issues name in a `Part k/M of #U` header; a named \
              umbrella is refused unless `force` is true. By default the queue runner then checks \
@@ -874,7 +878,7 @@ fn all_tools() -> Vec<Tool> {
                     "string",
                     "Put the new tickets, in order, directly before this queued ticket \
                      (`<repo>#<n>`, a bare number, a ticket ULID or a queue item id) instead of \
-                     at the end",
+                     at the end; give at most one of before, after, first and last",
                     false,
                 ),
                 (
@@ -882,7 +886,20 @@ fn all_tools() -> Vec<Tool> {
                     "string",
                     "Put the new tickets, in order, directly after this queued ticket \
                      (`<repo>#<n>`, a bare number, a ticket ULID or a queue item id) instead of \
-                     at the end",
+                     at the end; give at most one of before, after, first and last",
+                    false,
+                ),
+                (
+                    "first",
+                    "boolean",
+                    "Put the new tickets, in order, ahead of every ticket not yet started \
+                     (pending or ready); started items keep their places",
+                    false,
+                ),
+                (
+                    "last",
+                    "boolean",
+                    "Put the new tickets behind every item (the default; makes it explicit)",
                     false,
                 ),
             ]),
@@ -926,10 +943,13 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_move",
             "Move one or several queued tickets, as a block in the order given, directly before \
-             or after another queued ticket, and renumber the queue. Each is `<repo>#<n>`, a bare \
-             number, a ticket ULID or a queue item id. Refused when a ticket isn't queued, when \
-             the anchor is one of the moved tickets, and unless exactly one of `before` and \
-             `after` is given. Order matters only for items not yet started: moving a running, \
+             or after another queued ticket, first (`first: true`: ahead of every ticket not yet \
+             started, pending or ready, while running, gated, approved and merging items keep \
+             their places) or last (`last: true`: behind every item), and renumber the queue. \
+             Each is `<repo>#<n>`, a bare number, a ticket ULID or a queue item id. Refused, \
+             changing nothing, when a ticket isn't queued, when the anchor is one of the moved \
+             tickets, and unless exactly one of `before`, `after`, `first` and `last` is given. \
+             Order matters only for items not yet started: moving a running, \
              gated or merging item changes nothing until it is retried, and the runner's ready \
              check still runs before any start. Same as `conductor queue move`.",
             schema_typed(&[
@@ -943,13 +963,28 @@ fn all_tools() -> Vec<Tool> {
                 (
                     "before",
                     "string",
-                    "Place them directly before this queued ticket; give this or after",
+                    "Place them directly before this queued ticket; give exactly one of before, \
+                     after, first and last",
                     false,
                 ),
                 (
                     "after",
                     "string",
-                    "Place them directly after this queued ticket; give this or before",
+                    "Place them directly after this queued ticket; give exactly one of before, \
+                     after, first and last",
+                    false,
+                ),
+                (
+                    "first",
+                    "boolean",
+                    "Place them ahead of every ticket not yet started (pending or ready); \
+                     running, gated, approved and merging items keep their places",
+                    false,
+                ),
+                (
+                    "last",
+                    "boolean",
+                    "Place them behind every item",
                     false,
                 ),
             ]),
