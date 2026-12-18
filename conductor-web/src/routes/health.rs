@@ -16,6 +16,7 @@ pub struct HealthResponse {
         (status = 200, description = "Service is healthy", body = HealthResponse),
     ),
     tag = "health",
+    security(()),
 )]
 pub async fn health() -> Json<HealthResponse> {
     let info = conductor_core::build_info::get();

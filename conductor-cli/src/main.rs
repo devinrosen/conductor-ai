@@ -85,6 +85,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // `web token` reads and writes only the token file: no database.
+    if let Commands::Web { command } = cli.command {
+        return handlers::web::handle_web(command);
+    }
+
     init_tracing();
 
     // When this process is the child started by `workflow run --background`, a
@@ -204,6 +209,7 @@ fn run(cli: Cli) -> Result<()> {
             &conductor.conn,
             &conductor.config,
         )?,
+        Commands::Web { .. } => unreachable!("web is dispatched in main()"),
         Commands::Session { command } => match command {
             SessionCommands::Hook => unreachable!("session hook is dispatched in main()"),
             SessionCommands::Open {
