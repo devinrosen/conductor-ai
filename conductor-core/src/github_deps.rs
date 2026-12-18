@@ -63,8 +63,43 @@ static ISSUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:([\w.-]+)/([\w.-]+))?#(\d+)").unwrap());
 static PART_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bparts?\s+(\d+)(?:\s*(?:–|—|-|to|and)\s*(\d+))?").unwrap());
-static PAREN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
-static CODE_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`[^`]*`").unwrap());
+/// A parenthesized aside, including one left unclosed because the clause ended inside it.
+static PAREN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^)]*\)?").unwrap());
+
+/// Remove inline code spans. A run of n backticks opens a span that the next run of exactly
+/// n closes; runs of another length inside it are content. A run with no match is literal.
+fn strip_code_spans(text: &str) -> String {
+    /// The next run of backticks at or after `from`, as `(start, end)`.
+    fn next_run(text: &str, from: usize) -> Option<(usize, usize)> {
+        let start = from + text[from..].find('`')?;
+        let len = text[start..].bytes().take_while(|&b| b == b'`').count();
+        Some((start, start + len))
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while let Some((start, end)) = next_run(text, pos) {
+        let mut close = next_run(text, end);
+        while let Some((s, e)) = close {
+            if e - s == end - start {
+                break;
+            }
+            close = next_run(text, e);
+        }
+        match close {
+            Some((_, close_end)) => {
+                out.push_str(&text[pos..start]);
+                pos = close_end;
+            }
+            None => {
+                out.push_str(&text[pos..end]);
+                pos = end;
+            }
+        }
+    }
+    out.push_str(&text[pos..]);
+    out
+}
 
 /// Remove fenced code blocks, blockquote lines and inline code spans, so that a ticket
 /// quoting `Depends on #N` doesn't create an edge.
@@ -93,7 +128,7 @@ fn strip_code_and_quotes(body: &str) -> String {
         out.push_str(line);
         out.push('\n');
     }
-    CODE_SPAN_RE.replace_all(&out, "").into_owned()
+    strip_code_spans(&out)
 }
 
 fn repo_ref(
@@ -106,14 +141,18 @@ fn repo_ref(
     }
 }
 
-/// The text of a clause: up to the first `;`, newline, or `.` followed by whitespace or
-/// the end of the text.
+/// The text of a clause: up to the first `;`, newline, or `.` followed by whitespace,
+/// closing markdown (`*`, `_`, a backtick, `)` or `]`) or the end of the text. A `.` inside
+/// a version or a domain doesn't end it.
 fn clause_text(rest: &str) -> &str {
     let bytes = rest.as_bytes();
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b';' | b'\n' => return &rest[..i],
-            b'.' if bytes.get(i + 1).is_none_or(|n| n.is_ascii_whitespace()) => {
+            b'.' if bytes.get(i + 1).is_none_or(|n| {
+                n.is_ascii_whitespace() || matches!(n, b'*' | b'_' | b'`' | b')' | b']')
+            }) =>
+            {
                 return &rest[..i];
             }
             _ => {}
@@ -142,6 +181,27 @@ fn inside_quote_or_paren(text: &str, at: usize) -> bool {
     parens > 0 || straight % 2 == 1 || curly_open > curly_close
 }
 
+/// Whether a ref names the umbrella in the ticket's own `Part k/M of #U` header. A bare
+/// `#U` always does. `owner/repo#U` does when it names the header's repo, or `own_repo`
+/// (the ticket's repo) when the header names none. Repos compare ignoring ASCII case.
+fn is_own_umbrella(dep: &DepRef, header: &PartHeader, own_repo: Option<(&str, &str)>) -> bool {
+    let DepRef::Issue { repo, number } = dep else {
+        return false;
+    };
+    if *number != header.umbrella {
+        return false;
+    }
+    let Some((owner, name)) = repo else {
+        return true;
+    };
+    header
+        .umbrella_repo
+        .as_ref()
+        .map(|(o, n)| (o.as_str(), n.as_str()))
+        .or(own_repo)
+        .is_some_and(|(o, n)| o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name))
+}
+
 /// Parse an issue body into its `Part k/M of #U` header and the refs named by its
 /// `Depends on` / `Blocked by` clauses, in first-seen order without duplicates.
 ///
@@ -150,7 +210,19 @@ fn inside_quote_or_paren(text: &str, at: usize) -> bool {
 /// prose is preferred to an invented one, because a false edge stalls the queue. For the
 /// same reason, a clause inside double quotes or parentheses is example text and is
 /// ignored (see `inside_quote_or_paren`).
+///
+/// A part never depends on its own umbrella, which stays open until every part is done, so
+/// a ref to the header's `#U` is dropped (see `is_own_umbrella`).
 pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
+    parse_body_in(body, None)
+}
+
+/// [`parse_body`] for a ticket in `own_repo`, so that the umbrella is also recognised when
+/// a clause writes the ticket's own repo in full.
+fn parse_body_in(
+    body: &str,
+    own_repo: Option<(&str, &str)>,
+) -> (Option<PartHeader>, Vec<DepRef>) {
     let text = strip_code_and_quotes(body);
 
     let header = HEADER_RE.captures(&text).and_then(|c| {
@@ -165,7 +237,10 @@ pub fn parse_body(body: &str) -> (Option<PartHeader>, Vec<DepRef>) {
 
     let mut refs: Vec<DepRef> = Vec::new();
     let mut push = |r: DepRef| {
-        if !refs.contains(&r) {
+        let own_umbrella = header
+            .as_ref()
+            .is_some_and(|h| is_own_umbrella(&r, h, own_repo));
+        if !own_umbrella && !refs.contains(&r) {
             refs.push(r);
         }
     };
@@ -360,7 +435,7 @@ pub fn attach_github_deps(
         let Ok(n) = t.source_id.parse::<u64>() else {
             continue;
         };
-        let (header, body) = parse_body(&t.body);
+        let (header, body) = parse_body_in(&t.body, Some((owner, repo)));
         t.github_deps = Some(GithubDeps {
             header,
             body,
@@ -476,6 +551,91 @@ mod tests {
         assert_eq!(
             parse_body("Part 2/4 of #1 (x). Depends on part 1").1,
             vec![part(1)]
+        );
+    }
+
+    fn repo_issue(owner: &str, repo: &str, n: u64) -> DepRef {
+        DepRef::Issue {
+            repo: Some((owner.into(), repo.into())),
+            number: n,
+        }
+    }
+
+    #[test]
+    fn clause_ends_at_a_period_before_closing_markdown() {
+        let (h, refs) = parse_body("**Depends on #4018.** **Part 3/5 of #3915.** Adds code");
+        let h = h.unwrap();
+        assert_eq!((h.part, h.of, h.umbrella), (3, 5, 3915));
+        assert_eq!(refs, vec![issue(4018)]);
+
+        for body in [
+            "_Depends on #12._ Part 2/3 of #10.",
+            "Depends on #12.) More text #13",
+            "Depends on #12.] More text #13",
+            "Depends on #12.` More text #13",
+            // The later ref isn't an umbrella, so only the clause's end keeps it out.
+            "**Depends on #12.** **See #13.**",
+            "Depends on #12.",
+            "Depends on #12.**",
+            "Depends on #12",
+        ] {
+            assert_eq!(parse_body(body).1, vec![issue(12)], "{body}");
+        }
+    }
+
+    #[test]
+    fn period_inside_a_version_does_not_end_a_clause() {
+        let body = "Depends on #12, and on runkon 0.19.0-alpha being published";
+        assert_eq!(parse_body(body).1, vec![issue(12)]);
+        assert_eq!(
+            parse_body(&format!("{body}, and owner/repo#5")).1,
+            vec![issue(12), repo_issue("owner", "repo", 5)]
+        );
+    }
+
+    #[test]
+    fn aside_cut_off_by_the_clause_end_is_ignored() {
+        assert_eq!(
+            parse_body("Depends on #1 (see #2.) and more").1,
+            vec![issue(1)]
+        );
+    }
+
+    #[test]
+    fn own_umbrella_is_never_a_blocker() {
+        assert!(parse_body("Depends on #10. Part 2/3 of #10.").1.is_empty());
+        assert_eq!(
+            parse_body("Depends on #10 and #11. Part 2/3 of #10.").1,
+            vec![issue(11)]
+        );
+        assert!(parse_body("Depends on O/R#10. Part 2/3 of o/r#10.")
+            .1
+            .is_empty());
+
+        // The same number in another repo is a different issue.
+        let other = "Depends on other/lib#10. Part 2/3 of #10.";
+        let kept = vec![repo_issue("other", "lib", 10)];
+        assert_eq!(parse_body(other).1, kept);
+        assert_eq!(parse_body_in(other, Some(("owner", "repo"))).1, kept);
+
+        // The ticket's own repo, written in full.
+        let full = "Depends on owner/repo#10. Part 2/3 of #10.";
+        assert!(parse_body_in(full, Some(("Owner", "repo"))).1.is_empty());
+    }
+
+    #[test]
+    fn code_spans_of_any_fence_length_are_ignored() {
+        assert!(parse_body("Use ``Depends on #7`` here").1.is_empty());
+        assert!(parse_body("Use ``a ` Depends on #7`` here").1.is_empty());
+        assert!(parse_body("Use ```Depends on #7``` here").1.is_empty());
+        assert_eq!(
+            parse_body("Use ``é ` Depends on #7`` here. Depends on #8").1,
+            vec![issue(8)]
+        );
+        // An unmatched run is literal text.
+        assert_eq!(
+            parse_body("A stray `` mark and `code`. Depends on #8").1,
+            vec![issue(8)]
         );
     }
 

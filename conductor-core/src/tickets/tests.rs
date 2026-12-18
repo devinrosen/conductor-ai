@@ -3250,6 +3250,23 @@ mod github_deps_upsert {
     }
 
     #[test]
+    fn bold_clause_before_the_part_header_records_only_the_blocker() {
+        let conn = setup_db();
+        let syncer = TicketSyncer::new(&conn);
+        let batch = vec![
+            make_ticket("3915", "umbrella"),
+            make_ticket("4018", "blocker"),
+            gh_ticket(
+                "4019",
+                "**Depends on #4018.** **Part 3/5 of #3915.** Adds code and tests.",
+                Some(vec![]),
+            ),
+        ];
+        syncer.upsert_tickets("r1", &batch).unwrap();
+        assert_eq!(blockers(&conn, "4019"), vec![pair("4018", "github_body")]);
+    }
+
+    #[test]
     fn declared_edges_survive_and_take_over() {
         let conn = setup_db();
         let syncer = TicketSyncer::new(&conn);
