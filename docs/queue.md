@@ -885,14 +885,20 @@ verdict.
   the checkout's default branch to `origin/<default>`, as `worktree create` does, at most once a
   minute per repo (#3979). A checkout with uncommitted changes is left alone, as is one that has
   diverged; the runner logs why, and logs a warning naming both pins when the checkout's still
-  differs from `origin`'s.
+  differs from `origin`'s. The runner also fetches the item's base branch, at most once a minute
+  per repo and branch, so a change to the [repo's own rules](#rules-of-your-own) there is seen
+  (#4011). When that fetch fails it logs a warning and uses the branch as last fetched.
 - **The verdict** is *ready*, or *not ready* with the assessment's questions (`has_open_questions`
   or `should_close`, as `apply-qualification-label.sh` reads them). It is stored per ticket with
-  a fingerprint of the ticket's title, body and comments, leaving out the check's own comment
-  (the one with `<!-- conductor:assessment -->`), so posting the verdict doesn't count as a
-  change. Labels aren't used: they don't say which version of the ticket was checked. A ticket
+  a fingerprint of the ticket's title, body, label names and comments, and of the repo's
+  `.conductor/ready-check.md` at the item's base branch (#4011). The check's own comment (the
+  one with `<!-- conductor:assessment -->`) and the labels it sets (`qualified`, `needs-work` and
+  `pending-close`) are left out, so posting the verdict doesn't count as a change. A label never
+  stands in for a verdict: it doesn't say which version of the ticket was checked. A ticket
   whose fingerprint still matches its verdict isn't checked again: not after a runner restart,
   and not when it is removed from the queue and added again.
+- **Rules of your own.** A repo adds rules to the check in `.conductor/ready-check.md`: see
+  [Rules of your own](#rules-of-your-own).
 - **Blockers.** The check is told the queue's view of the ticket's blockers, in the
   `queue_blockers` input (#3921): each blocker that hasn't merged (what `queue status` shows as
   `waiting_on`), its state, whether it is queued and whether the queue waits for it. A blocker
@@ -914,9 +920,10 @@ verdict.
   lists every held ticket with its first question ([notification hooks](notification-hooks.md)).
   Held tickets get no `queue.item_parked`. The same set isn't announced twice; a ticket held
   again after it changed is.
-- **Answering.** Edit the ticket or comment on it. The runner re-reads each held ticket with
+- **Answering.** Edit the ticket, comment on it, or add or remove a label. The runner re-reads each held ticket with
   `gh` when a ticket sync saw it, and otherwise every 5 minutes (the sync doesn't fetch
-  comments). Once its fingerprint changed, the item goes back to `pending`, its check is due
+  comments). A change to the repo's `.conductor/ready-check.md` on the base branch counts too.
+  Once its fingerprint changed, the item goes back to `pending`, its check is due
   again, and it starts once it passes. Its dependents are released meanwhile.
 - **Start it anyway:** `conductor queue approve <ticket>` (`conductor_queue_approve`). The item
   goes back to `pending`, its check shows as `overridden`, and it isn't checked again.
@@ -943,6 +950,38 @@ verdict.
 `skipped` or `overridden`), `note`, `run_id`, `fingerprint`, and the ticket's stored `verdict`,
 `questions` and `checked_at`. `queue status` shows a due or running check in WAITS ON, and a
 failed one's note. `queue add` says how many tickets will be checked.
+
+### Rules of your own
+
+A repo can add rules to the ready check in `.conductor/ready-check.md`, in plain words (#4011).
+Without the file, the check applies only the shared criteria
+([Qualifying a ticket](../pipeline/README.md#qualifying-a-ticket)).
+
+For example, a repo whose screens need a design sign-off before work starts:
+
+```markdown
+# Ready check rules
+
+- **Design sign-off.** A ticket that changes how a screen looks needs the label `design-ok`,
+  added by `octocat`. Check who added it in the issue's events
+  (`gh api --paginate repos/<owner>/<repo>/issues/<n>/events`). A label added by anyone else
+  doesn't count.
+```
+
+- **Where it is read from.** `origin/<the item's base branch>`, so a rule takes effect once it is
+  merged into the branch the queue's PRs target. A copy in the checkout's working tree isn't used.
+- **The rules only add.** The check applies every shared criterion first, then the file's rules. A
+  rule that skips or relaxes a shared criterion ("pictures aren't needed") is ignored, and the
+  assessment says so. The ticket's own text can't change or turn off a rule.
+- **What the assessment says.** It names each rule it applied, and quotes the rule when it holds
+  the ticket.
+- **When tickets are checked again.** A change to the file on the base branch changes the
+  fingerprint of every ticket queued for that branch: held tickets are checked again, and a due
+  ticket's stored verdict isn't reused. A ticket that already passed isn't checked again. Any
+  label change on a held ticket, even an unrelated label, also costs one more check.
+- **An older pipeline base.** A repo whose `qualify-ticket-comment` predates the
+  `queue_base_branch` input, or that overrides `assess-ticket-readiness.md` without the
+  **Repository rules** section, doesn't apply the file.
 
 ## Usage limits
 

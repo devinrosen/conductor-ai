@@ -323,25 +323,10 @@ pub fn read_pin(repo_root: &Path) -> Result<Option<String>> {
 /// The version pinned at git ref `git_ref` of the repo at `repo_root`. `Ok(None)` when the
 /// ref has no pin file; an error when the ref doesn't exist or the file is malformed.
 pub fn read_pin_at_ref(repo_root: &Path, git_ref: &str) -> Result<Option<String>> {
-    let spec = format!("{git_ref}:{PIN_FILE}");
-    let exists = crate::git::git_in(repo_root)
-        .args(["cat-file", "-e", &spec])
-        .output()
-        .map_err(ConductorError::Io)?
-        .status
-        .success();
-    if !exists {
-        // Distinguish a missing ref from a missing file.
-        crate::git::check_output(crate::git::git_in(repo_root).args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{git_ref}^{{commit}}"),
-        ]))?;
-        return Ok(None);
+    match crate::git::file_at_ref(repo_root, git_ref, PIN_FILE)? {
+        Some(text) => parse_pin(&text, &format!("{git_ref}:{PIN_FILE}")),
+        None => Ok(None),
     }
-    let out = crate::git::check_output(crate::git::git_in(repo_root).args(["show", &spec]))?;
-    parse_pin(&String::from_utf8_lossy(&out.stdout), &spec)
 }
 
 /// `text` (the current pin file, if any) with its `base` set to `version`. The `base = ...`

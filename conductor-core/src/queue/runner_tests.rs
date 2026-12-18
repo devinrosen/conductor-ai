@@ -209,6 +209,11 @@ struct FakeHost {
     /// Each `sync_checkout` call: the repo's id and how many checks had launched before it
     /// (#3979).
     checkout_syncs: RefCell<Vec<(String, usize)>>,
+    /// Each `fetch_base` call: the branch and how many fingerprints had been read before it
+    /// (#4011).
+    base_fetches: RefCell<Vec<(String, u32)>>,
+    /// `fetch_base` returns a warning.
+    base_fetch_fails: Cell<bool>,
     /// Ids of the items whose base check started (#3934).
     base_checks: RefCell<Vec<String>>,
     /// What every base check gives when polled; `None` keeps it running.
@@ -264,6 +269,8 @@ impl FakeHost {
             check_launch_fails: Cell::new(false),
             not_ready: RefCell::default(),
             checkout_syncs: RefCell::default(),
+            base_fetches: RefCell::default(),
+            base_fetch_fails: Cell::new(false),
             base_checks: RefCell::default(),
             base_check_outcome: Rc::new(RefCell::new(Some(CheckOutcome::Passed { note: None }))),
             stop_on_base_check: Cell::new(false),
@@ -596,6 +603,15 @@ impl QueueHost for FakeHost {
             .borrow_mut()
             .push((repo.id.clone(), launched));
         Vec::new()
+    }
+
+    fn fetch_base(&self, _: &Repo, branch: &str) -> Option<String> {
+        self.base_fetches
+            .borrow_mut()
+            .push((branch.to_string(), self.fingerprint_calls.get()));
+        self.base_fetch_fails
+            .get()
+            .then(|| format!("could not fetch '{branch}' from origin: offline"))
     }
 }
 
@@ -5528,20 +5544,19 @@ fn should_close_holds_the_ticket_too() {
 }
 
 impl Fixture {
-    /// Write a minimal `qualify-ticket-comment` into alpha's checkout, with or without the
-    /// `queue_blockers` input (#3921).
-    fn write_check_def(&self, with_blockers: bool) {
+    /// Write a minimal `qualify-ticket-comment` into alpha's checkout that declares `inputs`
+    /// besides `ticket_id` (#3921, #4011).
+    fn write_check_def(&self, inputs: &[&str]) {
         let wf_dir = self.alpha_dir.path().join(".conductor").join("workflows");
         std::fs::create_dir_all(&wf_dir).unwrap();
-        let blockers = if with_blockers {
-            format!("\n    {} default = \"\"", check::BLOCKERS_INPUT)
-        } else {
-            String::new()
-        };
+        let extra: String = inputs
+            .iter()
+            .map(|name| format!("\n    {name} default = \"\""))
+            .collect();
         std::fs::write(
             wf_dir.join(format!("{CHECK_WORKFLOW}.wf")),
             format!(
-                "workflow {CHECK_WORKFLOW} {{\n  meta {{\n    description = \"test\"\n    trigger = \"manual\"\n    targets = [\"ticket\"]\n  }}\n  inputs {{\n    ticket_id required{blockers}\n  }}\n  script check {{\n    run = \"true.sh\"\n  }}\n}}\n"
+                "workflow {CHECK_WORKFLOW} {{\n  meta {{\n    description = \"test\"\n    trigger = \"manual\"\n    targets = [\"ticket\"]\n  }}\n  inputs {{\n    ticket_id required{extra}\n  }}\n  script check {{\n    run = \"true.sh\"\n  }}\n}}\n"
             ),
         )
         .unwrap();
@@ -5562,7 +5577,7 @@ impl Fixture {
 #[test]
 fn the_check_is_told_about_a_queued_blocker_the_queue_waits_for() {
     let f = Fixture::new(0);
-    f.write_check_def(true);
+    f.write_check_def(&[check::BLOCKERS_INPUT]);
     f.add_checked(&["1", "2"]);
     let t1 = f.item(1).ticket_id;
     let t2 = f.item(2).ticket_id;
@@ -5588,7 +5603,7 @@ fn the_check_is_told_about_a_queued_blocker_the_queue_waits_for() {
 #[test]
 fn the_check_is_told_a_blocker_that_isnt_queued_cant_be_resolved() {
     let f = Fixture::new(0);
-    f.write_check_def(true);
+    f.write_check_def(&[check::BLOCKERS_INPUT]);
     f.add_checked(&["1"]);
     let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
     let syncer = TicketSyncer::new(&f.conn);
@@ -5642,9 +5657,88 @@ fn a_check_brings_the_checkout_up_to_date_first_once_a_minute() {
 }
 
 #[test]
+fn the_base_is_fetched_before_a_fingerprint_once_a_minute_per_base() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1", "2", "3"]);
+    f.conn
+        .execute(
+            "UPDATE queue_items SET base_branch = 'release/1.0.0' WHERE id = ?1",
+            [f.item(2).id],
+        )
+        .unwrap();
+
+    f.tick();
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(*f.host.base_fetches.borrow(), [("main".to_string(), 0)]);
+
+    // Another base within the minute is fetched too; the first one isn't again.
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["ticket_ready"], "Ready.");
+    f.tick();
+    assert_eq!(f.check_launches(), 3);
+    let both = [("main".to_string(), 0), ("release/1.0.0".to_string(), 1)];
+    assert_eq!(*f.host.base_fetches.borrow(), both);
+}
+
+#[test]
+fn a_held_tickets_base_is_fetched_before_each_reread() {
+    let f = Fixture::new(0);
+    f.add_checked(&["1"]);
+    f.tick();
+    f.finish_check(&f.last_check_run(), &["has_open_questions"], "Which API?");
+    f.tick();
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+    f.tick();
+
+    // A failed fetch leaves the ticket held: the fingerprint is read from the old ref.
+    f.host.base_fetch_fails.set(true);
+    let reads = f.host.fingerprint_calls.get();
+    let fetches = f.host.base_fetches.borrow().len();
+    f.host.advance(301);
+    f.tick();
+    assert_eq!(f.host.fingerprint_calls.get(), reads + 1);
+    assert_eq!(
+        f.host.base_fetches.borrow()[fetches..],
+        [("main".to_string(), reads)],
+        "fetched before the read"
+    );
+    assert_eq!(f.item(1).shown_state(), "not-ready");
+    assert_eq!(f.check_launches(), 1);
+    assert_eq!(f.item(1).check.unwrap().note, None);
+}
+
+#[test]
+fn the_check_gets_the_base_branch_only_when_it_declares_the_input() {
+    let launched_with = |inputs: &[&str]| {
+        let f = Fixture::new(0);
+        f.write_check_def(inputs);
+        f.add_checked(&["1"]);
+        f.conn
+            .execute("UPDATE queue_items SET base_branch = 'release/1.0.0'", [])
+            .unwrap();
+        f.tick();
+        assert_eq!(f.check_launches(), 1);
+        f.host.check_inputs.take().remove(0)
+    };
+    let base = check::BASE_BRANCH_INPUT;
+    let blockers = check::BLOCKERS_INPUT;
+
+    let only_base = launched_with(&[base]);
+    assert_eq!(only_base.len(), 1);
+    assert_eq!(only_base[base], "release/1.0.0");
+    let both = launched_with(&[blockers, base]);
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[base], "release/1.0.0");
+    let only_blockers = launched_with(&[blockers]);
+    assert_eq!(only_blockers.len(), 1);
+    assert!(only_blockers.contains_key(blockers));
+}
+
+#[test]
 fn a_check_without_the_blockers_input_is_noted_once_per_repo() {
     let f = Fixture::new(0);
-    f.write_check_def(false);
+    f.write_check_def(&[]);
     f.add_checked(&["1", "2"]);
     let repo = find_repo(&f.conn, &f.config, "alpha").unwrap();
     f.tick();
@@ -5670,7 +5764,7 @@ fn a_check_without_the_blockers_input_is_noted_once_per_repo() {
 #[test]
 fn a_check_with_the_blockers_input_isnt_noted() {
     let f = Fixture::new(0);
-    f.write_check_def(true);
+    f.write_check_def(&[check::BLOCKERS_INPUT]);
     f.add_checked(&["1"]);
     f.tick();
     assert_eq!(f.check_launches(), 1);
@@ -5737,7 +5831,7 @@ fn a_held_item_shows_the_blockers_it_will_wait_for() {
 #[test]
 fn a_check_without_the_blockers_input_gets_only_the_ticket() {
     let f = Fixture::new(0);
-    f.write_check_def(false);
+    f.write_check_def(&[]);
     f.add_checked(&["1"]);
     f.tick();
     assert_eq!(f.check_launches(), 1);
