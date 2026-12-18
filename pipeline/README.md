@@ -907,10 +907,13 @@ GitHub is built in conductor-core, and the scripts keep every `gh` call:
   pipeline pr-body` (`pipeline::pr_body`), which reads `PRIOR_CONTEXTS`, `PLAN_GATE_FEEDBACK` and
   `PR_BODY_SECTION` from the environment, with the same output and exit status as before. With an
   older conductor it exits 1 with one line on stderr, so `push-and-pr.sh` falls back to `--fill`.
-- `update-pr-smokes.sh` renders the `## Smokes` section through `pr-body.sh` (so an override of
-  it still decides the text) and splices it into the PR body with `conductor pipeline pr-body
-  --section smokes --replace-in <body file> --section-file <section file>`; every other line of
-  the body is kept. A failure warns and leaves the PR alone, as before.
+- `update-pr-smokes.sh` renders the `## Smokes` and `## Verification` sections through
+  `pr-body.sh` (so an override of it still decides the text) and splices them into the PR body
+  with `conductor pipeline pr-body --section smokes|verification --replace-in <body file>
+  --section-file <section file>`, in one `gh pr edit`; every other line of the body is kept. A
+  failure warns and leaves the PR alone, as before; a failed verification splice (a conductor
+  older than 0.34.1) still lets the smokes through. See [The verified
+  SHA](#skipping-a-repeated-suite-at-merge-the-verified-sha).
 - `squash-merge.sh` (verify-and-merge) reads the PR, then gets the subject and body from
   `conductor pipeline commit-message --pr-json <file> --pr-number N --issues "…"`
   (`pipeline::commit_message`) as one line of JSON. When the command can't build it (an older
@@ -1256,7 +1259,9 @@ repeat = 3                      # default 1
   so a suite that needs a build does it itself (`xcodebuild test` builds).
 - **When it doesn't match,** the entry is recorded as skipped with
   `skipped: no change under <paths>`, and the PR body's `## Verification` section lists it, so a
-  skip doesn't read as a pass.
+  skip doesn't read as a pass. A skipped entry is not in the section's passed-checks record
+  ([below](#skipping-a-repeated-suite-at-merge-the-verified-sha)), so a merge step never skips
+  its suite on the strength of it.
 - **Errors.** An entry without `paths` (or with an empty array), without `run` or with a blank
   `run`, a `repeat` that isn't a whole number from 1 to 100, an unknown key, an empty or absolute
   path, and `[test_when]` written as a plain table are config errors naming the line.
@@ -1298,6 +1303,70 @@ the matching suites on the merged head itself (#3980, `merged-suites.sh`):
 - **Time.** The step blocks the run while the suites run, `repeat` times each. Its `timeout` is
   5400 seconds; a repo whose suites take longer raises it in its copy of the workflow. A step that
   times out fails the run.
+
+#### Skipping a repeated suite at merge: the verified SHA
+
+A merge recipe that runs an expensive suite verify already ran (a `[[test_when]]` UI suite, say)
+can skip it when verify ran it on the very commit being merged (#4022).
+
+- **What verify records.** `verify.sh`'s structured output has `tested_sha`: the HEAD it ran on,
+  when the tracked files were clean at the start (untracked files don't count) and HEAD hadn't
+  moved by the end; otherwise `""`, so it never claims a commit it didn't test.
+- **What the PR body shows.** When the last passing verify recorded one, `## Verification` starts
+  ``The verify step passed at `<full sha>`:`` (``Verified at `<sha>`.`` when only skips are
+  listed) and ends with two HTML comments, which GitHub doesn't render:
+
+  ```markdown
+  <!-- conductor:verified-sha 0123456789abcdef0123456789abcdef01234567 -->
+  <!-- conductor:verified-passed ["cargo nextest -p conductor-core","test_when: ui-tests"] -->
+  ```
+
+  The second is the JSON list of the checks that **passed** on that commit (`>` and `--` are
+  written as `\u003e` and `-\u002d`, which any JSON reader turns back). A skipped
+  `[[test_when]]` entry is listed for people in the section but not here. A verify without a
+  `tested_sha` (an older base, a dirty tree) writes the section as before, with no comments.
+- **Commits after verify.** lint-fix, fmt-fix and `hook-before-push` can commit after verify in
+  the same run. The section is written for the head being pushed (`PR_BODY_HEAD`, which
+  `pr-body.sh` sets from git), and when that isn't the tested commit it says so: ``Commits
+  followed it: `<head>`, the head this section was written for, was not verified.`` The record
+  still names the tested commit, so it won't match the pushed head.
+- **When it is refreshed.** `ticket-to-pr` writes it when it opens the PR. After each
+  `iterate-pr` and `quick-fix-pr` push, `update-pr-smokes.sh` rewrites it from the latest verify,
+  in the same body edit as `## Smokes`; a round whose verify recorded no commit leaves it as it
+  was. A base merge (verify-and-merge's `sync-base`, the queue's base check) doesn't rewrite it,
+  and the merge commit never equals the recorded SHA.
+- **Reading it: `verified-sha.sh`.** A base script; needs `jq`, and `gh` for `--pr`. A repo
+  that pins the base has no copy under `.conductor/scripts/`: the script is in the base cache.
+  `verify-and-merge` gives `verify-acceptance` its full path (`merged-suites`'
+  `verified_sha_script`), so a `verify-recipe.md` just names `verified-sha.sh`. Run from this
+  repository, or a repo with its own copy:
+
+  ```bash
+  .conductor/scripts/verified-sha.sh --pr "$PR_NUMBER" --head "$(git rev-parse HEAD)" \
+    --check "test_when: ui-tests"
+  # {"verified_sha":"0123…","head":"0123…","match":true,"checks":{"test_when: ui-tests":true},"skip":true}
+  ```
+
+  `--pr N` reads the body, `headRefOid` and `isCrossRepository` with gh, `--body-file F` (`-`: stdin) reads a saved
+  body. `--head` is the commit being merged (default: the PR's `headRefOid`, else the checkout's
+  HEAD); after a local base merge pass the merge commit, never the PR's head. `--check NAME`
+  (repeatable) names a check as verify does. It reads the comments only from inside
+  `## Verification` (to the next `## ` heading or Closes line), and none when the body has more
+  than one such heading. Exit status: **0** when `skip` is true, **1** when it isn't (no record,
+  a different head, a check not listed as passed, or a PR from a fork), **2** on a usage, gh or
+  git error (reason on stderr, no JSON).
+- **How far to trust it.** The record is not authenticated: anyone who can edit the PR body can
+  write it, so it is only a hint for PRs whose authors you trust. `--pr` never skips on a PR
+  from a fork; `--body-file` can't tell where a body came from. Don't use the skip for a check
+  that has to hold against the PR's author.
+- **The skip rule.** Skip a check only when the recorded SHA equals the head being merged **and**
+  the check is listed as passed. Anything else (no record, a later push, a base merge, a check
+  that was skipped or isn't listed) runs it. In a `verify-recipe.md`: run `verified-sha.sh` with
+  `--pr` and the suite's check name; on exit 0 record the check as passed (`passed on <sha> in verify`)
+  without running it, otherwise run it.
+
+`pr-body --section verification` needs conductor 0.34.1 or later. With an older conductor
+`## Verification` stays as the PR opened it, without a recorded SHA, so the helper never skips.
 
 #### More test declarations for the removed-tests check: `[[test_pattern]]`
 

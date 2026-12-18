@@ -11,6 +11,7 @@ use super::*;
 
 const GOLDEN: &str = include_str!("testdata/pr_body_golden.jsonl");
 const SPLICE_GOLDEN: &str = include_str!("testdata/smokes_splice_golden.jsonl");
+const VERIFICATION_SPLICE_GOLDEN: &str = include_str!("testdata/verification_splice_golden.jsonl");
 
 #[test]
 fn every_recorded_pr_body_output_is_reproduced_byte_for_byte() {
@@ -31,7 +32,9 @@ fn every_recorded_pr_body_output_is_reproduced_byte_for_byte() {
         let want_exit = case["exit"].as_i64().expect("exit");
         let want_stderr = case["stderr_nonempty"].as_bool().expect("stderr_nonempty");
         let want = case["stdout"].as_str().expect("stdout");
-        let got = pr_body(prior, feedback, section);
+        // The head the body is written for (#4022); absent means none.
+        let head = case["head"].as_str();
+        let got = pr_body_at(prior, feedback, section, head);
         let ok = match (&got, want_exit) {
             (Ok(Some(text)), 0) => format!("{text}\n") == want,
             (Ok(None), 0) => want.is_empty(),
@@ -46,7 +49,7 @@ fn every_recorded_pr_body_output_is_reproduced_byte_for_byte() {
             ));
         }
     }
-    assert!(count >= 60, "expected the recorded cases, found {count}");
+    assert!(count >= 70, "expected the recorded cases, found {count}");
     assert!(
         failures.is_empty(),
         "{} of {count} golden cases differ:\n{}",
@@ -605,4 +608,178 @@ fn the_removed_tests_section_is_never_built_from_prior_contexts() {
         .unwrap(),
         None
     );
+}
+
+// --- The commit verify tested (#4022) ----------------------------------------------------
+
+const TESTED: &str = "0123456789abcdef0123456789abcdef01234567";
+const LATER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn every_recorded_verification_splice_is_reproduced_byte_for_byte() {
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for (n, line) in VERIFICATION_SPLICE_GOLDEN.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        count += 1;
+        let case: Value = serde_json::from_str(line).expect("golden line is JSON");
+        let name = case["case"].as_str().unwrap_or("?");
+        let body = case["body"].as_str().expect("body");
+        let section = case["section"].as_str().expect("section");
+        let want = case["output"].as_str().expect("output");
+        let got = replace_verification_section(body, section);
+        if got != want {
+            failures.push(format!(
+                "line {} ({name}):\n  want {want:?}\n  got  {got:?}",
+                n + 1
+            ));
+        }
+    }
+    assert!(count >= 9, "expected the recorded cases, found {count}");
+    assert!(
+        failures.is_empty(),
+        "{} of {count} golden cases differ:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+fn verify_tested(sha: &str) -> Value {
+    entry(
+        "verify",
+        "PASS",
+        Some(json!({"passed": true, "tested_sha": sha, "checks": [
+            {"name": "cargo nextest -p conductor-core", "status": "pass", "summary": "3 passed"},
+            {"name": "cargo clippy --workspace", "status": "pass", "summary": ""},
+            {"name": "test_when: odd>name", "status": "pass", "summary": ""},
+            {"name": "test_when: ui-tests", "status": "skipped", "summary": "skipped: no change"}
+        ]})),
+    )
+}
+
+fn verification_at(entries: &[Value], head: Option<&str>) -> String {
+    pr_body_at(&contexts(entries), None, Section::Verification, head)
+        .expect("builds")
+        .expect("has a section")
+}
+
+#[test]
+fn the_tested_commit_is_named_and_recorded_in_comments() {
+    let v = verification_at(&[verify_tested(TESTED)], None);
+    assert!(
+        v.starts_with(&format!(
+            "{VERIFICATION_HEADING}\n\nThe verify step passed at `{TESTED}`:\n\n"
+        )),
+        "{v}"
+    );
+    assert!(
+        v.contains(&format!("<!-- conductor:verified-sha {TESTED} -->")),
+        "{v}"
+    );
+    assert!(!v.contains("Commits followed it"), "{v}");
+    // Only the passing checks, with `>` and `--` escaped so the comment can't end early.
+    let passed = v
+        .lines()
+        .find_map(|l| l.strip_prefix("<!-- conductor:verified-passed "))
+        .and_then(|l| l.strip_suffix(" -->"))
+        .expect("passed comment");
+    assert!(!passed.contains("--") && !passed.contains('>'), "{passed}");
+    let names: Vec<String> = serde_json::from_str(passed).expect("passed list is JSON");
+    assert_eq!(
+        names,
+        [
+            "cargo nextest -p conductor-core",
+            "cargo clippy --workspace",
+            "test_when: odd>name"
+        ]
+    );
+}
+
+#[test]
+fn a_head_other_than_the_tested_commit_is_flagged() {
+    let same = verification_at(&[verify_tested(TESTED)], Some(TESTED));
+    assert!(!same.contains("Commits followed it"), "{same}");
+    let later = verification_at(&[verify_tested(TESTED)], Some(LATER));
+    assert!(
+        later.contains(&format!(
+            "Commits followed it: `{LATER}`, the head this section was written for, was not \
+             verified."
+        )),
+        "{later}"
+    );
+    // The record still names the tested commit.
+    assert!(later.contains(&format!("<!-- conductor:verified-sha {TESTED} -->")));
+    assert_eq!(
+        verification_at(&[verify_tested(TESTED)], Some("")),
+        verification_at(&[verify_tested(TESTED)], None)
+    );
+}
+
+#[test]
+fn the_latest_verify_wins_after_a_review_round() {
+    let v = verification_at(&[verify_tested(LATER), verify_tested(TESTED)], Some(TESTED));
+    assert!(v.contains(&format!("passed at `{TESTED}`")), "{v}");
+    assert!(!v.contains(LATER), "{v}");
+}
+
+#[test]
+fn without_a_tested_commit_the_section_is_what_it_was() {
+    let without = pr_body_at(
+        &contexts(&[verify_pass()]),
+        None,
+        Section::Verification,
+        Some(LATER),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        without,
+        "## Verification\n\nThe verify step passed before this PR was opened:\n\n\
+         - cargo nextest -p conductor-core: 12 tests run: 12 passed\n- cargo clippy"
+    );
+    let full_with_head = pr_body_at(
+        &contexts(&[plan(json!({"summary": "S."})), verify_pass()]),
+        None,
+        Section::Full,
+        Some(LATER),
+    )
+    .unwrap();
+    let full_without = pr_body(
+        &contexts(&[plan(json!({"summary": "S."})), verify_pass()]),
+        None,
+        Section::Full,
+    )
+    .unwrap();
+    assert_eq!(full_with_head, full_without);
+}
+
+#[test]
+fn the_verification_section_is_read_from_the_env_value() {
+    assert_eq!(
+        Section::from_env_value("verification"),
+        Section::Verification
+    );
+}
+
+#[test]
+fn a_refresh_swaps_the_old_record_and_leaves_smokes_alone() {
+    let first = verification_at(&[verify_tested(LATER)], None);
+    let body = format!(
+        "## Summary\n\ns\n\n{first}\n\n{SECTION}\n\n## Risks and open questions\n\n- r\n\nCloses #1"
+    );
+    let second = verification_at(&[verify_tested(TESTED)], Some(TESTED));
+    let updated = replace_verification_section(&body, &second);
+    assert!(updated.contains(&second), "{updated}");
+    assert!(!updated.contains(LATER), "{updated}");
+    assert_eq!(updated.matches(VERIFICATION_HEADING).count(), 1);
+    assert!(
+        updated.contains(&format!("{second}\n\n{SECTION}")),
+        "{updated}"
+    );
+    assert!(updated.ends_with("\n\nCloses #1\n"), "{updated}");
+    assert_eq!(replace_verification_section(&updated, &second), updated);
+    // An empty section never removes the record.
+    assert_eq!(replace_verification_section(&updated, ""), updated);
 }

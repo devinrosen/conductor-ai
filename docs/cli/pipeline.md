@@ -17,7 +17,7 @@ Commands:
   review-state       Aggregate the review swarm's outputs and print the review-aggregator result as one line of JSON (#3707), as aggregate-reviews.sh's FLOW_OUTPUT
   hook-context       Print the caller values a non-review hook receives as one line of JSON (#3707), as hook-context.sh's FLOW_OUTPUT
   commit-message     Print the squash commit message for a PR (#3708), for verify-and-merge's squash-merge.sh
-  pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` section into an existing PR body
+  pr-body            Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body
   removed-tests      List the tests a PR removes, renames, moves or flips (#3986), for review-pr's detect-removed-tests step
   review-acceptance  Say whether a person accepted a review's blocking findings at iterate-pr's review stop (#3853) or pushback gate (#3865), as one line of JSON
   help               Print this message or the help of the given subcommand(s)
@@ -337,11 +337,13 @@ Options:
 ## conductor pipeline pr-body
 
 ```text
-Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` section into an existing PR body.
+Print the PR description built from the engine's prior_contexts (#3708), for pr-body.sh, or splice a `## Smokes` or `## Verification` section into an existing PR body.
 
 Reads the prior_contexts from `--input` (`-`: stdin), else from the PRIOR_CONTEXTS environment variable, and the plan gate's answer from PLAN_GATE_FEEDBACK (unset, or the literal `{{human_review.feedback}}`, means the gate never ran). The section defaults to PR_BODY_SECTION. The rules are conductor-core's `pipeline::pr_body`. Reads no database and no conductor config.
 
-With `--replace-in FILE` (only with `--section smokes` or `--section removed-tests`), prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks and open questions`, else before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a push. The section is `--section-file`'s text when given, else built from the prior contexts; without one the body is printed unchanged. `--section removed-tests` (#3986) splices the `## Removed or changed tests` section the same way, from `--section-file` only, and an empty file removes the section.
+With `--replace-in FILE` (only with `--section smokes`, `verification` or `removed-tests`), prints that PR body with its `## Smokes` section replaced (or inserted before `## Risks and open questions`, else before a trailing Closes line, else at the end), as update-pr-smokes.sh does after a push. The section is `--section-file`'s text when given, else built from the prior contexts; without one the body is printed unchanged. `--section removed-tests` (#3986) splices the `## Removed or changed tests` section the same way, from `--section-file` only, and an empty file removes the section. `--section verification` (#4022) splices the `## Verification` section, inserted before `## Smokes`, else before `## Removed or changed tests`, else where Smokes would go; an empty section leaves the body unchanged.
+
+When verify recorded the commit it tested, `## Verification` names it and carries `<!-- conductor:verified-sha <sha> -->` and `<!-- conductor:verified-passed [names] -->`. `--head` (default: PR_BODY_HEAD) is the commit the body is written for; when it differs from the tested one, the section says the later commits were not verified.
 
 Exit status: 0 (with no output when there is nothing to write), or 1: with nothing on stderr when the prior contexts are empty or a bare `{{...}}` template, with the reason on stderr when they can't be read.
 
@@ -358,6 +360,7 @@ Options:
           - full:          The whole description
           - smokes:        Only the `## Smokes` section
           - decisions:     Only the Decisions text, without its heading
+          - verification:  Only the `## Verification` section, with the commit verify tested
           - removed-tests: The `## Removed or changed tests` section; only with `--replace-in` and `--section-file`
 
       --replace-in <FILE>
@@ -365,6 +368,9 @@ Options:
 
       --section-file <FILE>
           The rendered section to put in `--replace-in`'s body
+
+      --head <SHA>
+          The commit the body is written for; `## Verification` flags it when it isn't the one verify tested (default: $PR_BODY_HEAD; empty: none)
 
   -h, --help
           Print help (see a summary with '-h')
