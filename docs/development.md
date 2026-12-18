@@ -101,6 +101,12 @@ cargo run --bin gen-api-docs
 
 Other tests fail when a route in the router isn't documented, or lacks a summary or a described response.
 
+### API level
+
+`GET /health` tells a client which server it talks to: `release` is the conductor release version (for example `0.34.2`), and `api` is the API level, an integer the iPhone app compares against the minimum it needs. `version` is the short git SHA of the build, kept for existing readers; it is not the release version.
+
+The level is `API_LEVEL` in `conductor-web/src/routes/health.rs`. Bump it by one in the same PR as any change the app must know about: a new route it depends on, or a changed or removed response field or shape. An additive change the app can ignore needs no bump. The level only ever increases.
+
 ## Generated CLI reference
 
 `docs/cli/` is generated from the clap definitions in `conductor-cli/src/commands.rs`: `README.md` holds the root help and a table of the top-level commands, and each `<command>.md` holds the `--help` text of a top-level command and of every subcommand under it. Never edit them by hand.

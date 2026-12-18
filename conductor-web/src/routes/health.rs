@@ -1,11 +1,27 @@
 use axum::Json;
 use serde::Serialize;
 
+/// The level of the web API, which the iPhone app compares against the minimum it needs.
+///
+/// Bump it by one in the same PR as any change the app must know about: a new route it
+/// depends on, or a changed or removed response field or shape. An additive change the
+/// app can ignore needs no bump. The level only ever increases.
+pub const API_LEVEL: u32 = 1;
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct HealthResponse {
+    /// Always `"ok"`.
     pub status: &'static str,
+    /// The short git SHA of the build, kept for existing readers. It is not the release
+    /// version: read `release` for that.
     pub version: &'static str,
+    /// The commit time of the build (ISO 8601).
     pub built_at: &'static str,
+    /// The conductor release version, for example `0.34.2`.
+    pub release: &'static str,
+    /// The API level, which the app compares against the minimum it needs. It increases
+    /// with each change the app must know about.
+    pub api: u32,
 }
 
 /// Check that the server is up, and which build it is.
@@ -24,5 +40,7 @@ pub async fn health() -> Json<HealthResponse> {
         status: "ok",
         version: info.git_sha,
         built_at: info.commit_time,
+        release: env!("CARGO_PKG_VERSION"),
+        api: API_LEVEL,
     })
 }
