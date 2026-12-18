@@ -3384,7 +3384,10 @@ fn set_takeover_links_maps_both_directions() {
         interactive_status: "idle".into(),
         step_name: None,
     }]);
-    assert_eq!(app.state.data.taken_over_by["run1"].interactive_run_id, "i1");
+    assert_eq!(
+        app.state.data.taken_over_by["run1"].interactive_run_id,
+        "i1"
+    );
     assert_eq!(app.state.data.taken_over_from["i1"].headless_run_id, "run1");
 }
 
