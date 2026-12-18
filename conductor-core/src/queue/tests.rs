@@ -717,6 +717,19 @@ fn resolve_anchor_refuses_both_and_an_unknown_anchor() {
 }
 
 #[test]
+fn anchor_spec_trims_and_counts_a_blank_value_as_absent() {
+    assert_eq!(
+        anchor_spec(Some("  "), Some(" x ")).unwrap(),
+        Some((Placement::After, "x"))
+    );
+    assert_eq!(
+        anchor_spec(Some(" x "), None).unwrap(),
+        Some((Placement::Before, "x"))
+    );
+    assert_eq!(anchor_spec(Some(""), None).unwrap(), None);
+}
+
+#[test]
 fn a_placed_add_whose_anchor_is_gone_adds_nothing() {
     let f = Fixture::new();
     queue_alpha(&f, 2);

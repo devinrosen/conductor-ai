@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::Json;
 use conductor_core::error::{ConductorError, Result as CoreResult};
-use conductor_core::queue::{self, runner, Placement, QueueStatus, RetryAction, RetryRequest};
+use conductor_core::queue::{self, runner, QueueStatus, RetryAction, RetryRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ApiError, ErrorResponse};
@@ -159,19 +159,6 @@ pub struct QueueMoveRequest {
     pub after: Option<String>,
 }
 
-impl QueueMoveRequest {
-    /// The placement and anchor id, or why the body is refused.
-    fn anchor(self) -> Result<(Placement, String), String> {
-        let given = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
-        match (given(self.before), given(self.after)) {
-            (Some(_), Some(_)) => Err("give before or after, not both".into()),
-            (Some(id), None) => Ok((Placement::Before, id.trim().to_string())),
-            (None, Some(id)) => Ok((Placement::After, id.trim().to_string())),
-            (None, None) => Err("give before or after".into()),
-        }
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/api/queue/{item_id}/move",
@@ -204,15 +191,16 @@ pub async fn move_queue_item(
     body: Bytes,
 ) -> Result<Json<QueueStatus>, ApiError> {
     super::ensure_loopback(peer, "queue move")?;
-    let invalid = |e: String| {
+    let invalid = |e: serde_json::Error| {
         ApiError::Core(ConductorError::InvalidInput(format!(
             "invalid request body: {e}"
         )))
     };
-    let (placement, anchor) = serde_json::from_slice::<QueueMoveRequest>(&body)
-        .map_err(|e| invalid(e.to_string()))?
-        .anchor()
-        .map_err(invalid)?;
+    let req = serde_json::from_slice::<QueueMoveRequest>(&body).map_err(invalid)?;
+    // Not `resolve_anchor`: it also takes ticket specs, and this route takes item IDs only.
+    let (placement, anchor) = queue::anchor_spec(req.before.as_deref(), req.after.as_deref())?
+        .ok_or_else(|| ConductorError::InvalidInput(queue::NO_ANCHOR.into()))?;
+    let anchor = anchor.to_string();
 
     let config = state.config.read().await.clone();
     // Its own connection, as in `get_queue`.

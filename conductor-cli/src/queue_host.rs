@@ -381,7 +381,7 @@ pub fn move_tickets(
         .map(|t| queue::resolve_item(conn, t))
         .collect::<CoreResult<Vec<QueueItem>>>()?;
     let anchor = queue::resolve_anchor(conn, before, after)?
-        .ok_or_else(|| anyhow::anyhow!("give exactly one of before and after"))?;
+        .ok_or_else(|| anyhow::anyhow!(queue::NO_ANCHOR))?;
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
     queue::move_items(conn, &ids, anchor.placement, &anchor.item_id)?;
     let mut labels: Vec<String> = Vec::new();

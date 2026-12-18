@@ -926,26 +926,37 @@ pub struct QueueAnchor {
     pub label: String,
 }
 
-/// The `before` / `after` pair a caller gives, resolved to the queue item it names. `None`
-/// when neither is given (an empty or blank value counts as absent). Both given, or a value
-/// that matches no queue item ([`resolve_item`]), is an error.
+/// The refusal of a move given neither `before` nor `after`.
+pub const NO_ANCHOR: &str = "give exactly one of before and after";
+
+/// The placement and trimmed value of the `before` / `after` pair a caller gives. `None` when
+/// neither is given (an empty or blank value counts as absent). Both given is an error.
+pub fn anchor_spec<'a>(
+    before: Option<&'a str>,
+    after: Option<&'a str>,
+) -> Result<Option<(Placement, &'a str)>> {
+    fn given(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    match (given(before), given(after)) {
+        (Some(_), Some(_)) => Err(ConductorError::InvalidInput(
+            "give before or after, not both".into(),
+        )),
+        (Some(b), None) => Ok(Some((Placement::Before, b))),
+        (None, Some(a)) => Ok(Some((Placement::After, a))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// [`anchor_spec`], resolved to the queue item it names. A value that matches no queue item
+/// ([`resolve_item`]) is an error.
 pub fn resolve_anchor(
     conn: &Connection,
     before: Option<&str>,
     after: Option<&str>,
 ) -> Result<Option<QueueAnchor>> {
-    fn given(v: Option<&str>) -> Option<&str> {
-        v.map(str::trim).filter(|v| !v.is_empty())
-    }
-    let (placement, spec) = match (given(before), given(after)) {
-        (Some(_), Some(_)) => {
-            return Err(ConductorError::InvalidInput(
-                "give before or after, not both".into(),
-            ))
-        }
-        (Some(b), None) => (Placement::Before, b),
-        (None, Some(a)) => (Placement::After, a),
-        (None, None) => return Ok(None),
+    let Some((placement, spec)) = anchor_spec(before, after)? else {
+        return Ok(None);
     };
     let item = resolve_item(conn, spec)?;
     Ok(Some(QueueAnchor {
