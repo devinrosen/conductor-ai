@@ -303,7 +303,6 @@ impl App {
             AutoStartAgent::Ask | AutoStartAgent::Always => {}
         }
 
-
         // Look up the repo path for workflow discovery
         let repo_path = match self
             .state

@@ -1150,7 +1150,10 @@ mod tests {
     fn worktree_detail_shift_r_does_nothing_on_a_failed_run() {
         use conductor_core::agent::AgentRunStatus;
         for status in [AgentRunStatus::Failed, AgentRunStatus::Cancelled] {
-            for focus in [WorktreeDetailFocus::InfoPanel, WorktreeDetailFocus::LogPanel] {
+            for focus in [
+                WorktreeDetailFocus::InfoPanel,
+                WorktreeDetailFocus::LogPanel,
+            ] {
                 let mut state = worktree_detail_state_with_focus(focus);
                 let run = conductor_core::agent::AgentRun {
                     id: "run1".into(),

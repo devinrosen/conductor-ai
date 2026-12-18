@@ -1637,8 +1637,8 @@ fn make_post_create_app(
 
 #[test]
 fn post_create_picker_offers_workflows_and_skip_for_ask_and_always() {
-    use conductor_core::config::AutoStartAgent;
     use crate::state::WorkflowPickerItem;
+    use conductor_core::config::AutoStartAgent;
     // `always` is deprecated and treated as `ask`.
     for mode in [AutoStartAgent::Ask, AutoStartAgent::Always] {
         let tmp = tempfile::tempdir().unwrap();
@@ -1684,7 +1684,10 @@ fn post_create_picker_is_skipped_without_workflows_or_with_never() {
     write_wf(&with_wf, "build", &worktree_wf("build"));
 
     // `ask` with no workflow to offer, and `never` even with one.
-    for (mode, wt_path) in [(AutoStartAgent::Ask, &wt), (AutoStartAgent::Never, &with_wf)] {
+    for (mode, wt_path) in [
+        (AutoStartAgent::Ask, &wt),
+        (AutoStartAgent::Never, &with_wf),
+    ] {
         let (mut app, rx) = make_post_create_app(mode, &repo);
         app.maybe_start_agent_for_worktree(
             "wt1".into(),
