@@ -84,7 +84,10 @@ pub fn with_origin_check<S>(router: Router<S>, allowed: Vec<HeaderValue>) -> Rou
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(middleware::from_fn_with_state(Arc::new(allowed), refuse_cross_origin))
+    router.layer(middleware::from_fn_with_state(
+        Arc::new(allowed),
+        refuse_cross_origin,
+    ))
 }
 
 #[cfg(test)]
@@ -125,8 +128,14 @@ mod tests {
 
     #[test]
     fn allowed_origins_pass() {
-        assert!(!refused(Method::POST, &[("origin", "http://localhost:3000")]));
-        assert!(!refused(Method::POST, &[("origin", "http://127.0.0.1:3000")]));
+        assert!(!refused(
+            Method::POST,
+            &[("origin", "http://localhost:3000")]
+        ));
+        assert!(!refused(
+            Method::POST,
+            &[("origin", "http://127.0.0.1:3000")]
+        ));
     }
 
     #[test]
@@ -163,7 +172,10 @@ mod tests {
     #[test]
     fn other_fetch_sites_pass() {
         for site in ["same-origin", "same-site", "none"] {
-            assert!(!refused(Method::POST, &[("sec-fetch-site", site)]), "{site}");
+            assert!(
+                !refused(Method::POST, &[("sec-fetch-site", site)]),
+                "{site}"
+            );
         }
     }
 

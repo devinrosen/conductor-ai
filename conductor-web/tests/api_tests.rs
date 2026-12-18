@@ -2720,7 +2720,6 @@ async fn token_guards_the_openapi_document_and_the_fallback() {
     assert_eq!(resp.status(), 404);
 }
 
-
 // ── Cross-origin browser writes ─────────────────────────────────────────
 
 /// A server whose queue is paused; returns it and the pause.
@@ -2867,7 +2866,10 @@ async fn same_origin_queue_resume_passes() {
         &server,
         "/api/queue/resume",
         json!({}),
-        &[("origin", origin.as_str()), ("sec-fetch-site", "same-origin")],
+        &[
+            ("origin", origin.as_str()),
+            ("sec-fetch-site", "same-origin"),
+        ],
     )
     .await;
     assert_eq!(resp.status(), 200);
