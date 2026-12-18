@@ -228,10 +228,6 @@ fn focused_search_pane_follows_focus() {
     state.column_focus = ColumnFocus::Workflow;
     state.workflows_focus = WorkflowsFocus::Runs;
     assert_eq!(state.focused_search_pane(), Some(SearchPane::WorkflowRuns));
-    state.workflows_focus = WorkflowsFocus::Defs;
-    assert_eq!(state.focused_search_pane(), Some(SearchPane::WorkflowDefs));
-    state.workflow_def_focus = WorkflowDefFocus::Steps;
-    assert_eq!(state.focused_search_pane(), None);
     state.workflows_focus = WorkflowsFocus::Gates;
     assert_eq!(state.focused_search_pane(), None);
 
@@ -332,55 +328,6 @@ fn repo_prs_search_clamps_selection() {
     state.search_mut(SearchPane::RepoPrs).query = "a".to_string();
     state.on_search_changed(SearchPane::RepoPrs);
     assert_eq!(state.detail_pr_index, 0);
-}
-
-fn make_def(name: &str, group: Option<&str>) -> conductor_core::workflow::WorkflowDef {
-    conductor_core::workflow::WorkflowDef {
-        name: name.to_string(),
-        title: None,
-        description: String::new(),
-        trigger: conductor_core::workflow::WorkflowTrigger::Manual,
-        targets: vec![],
-        group: group.map(String::from),
-        inputs: vec![],
-        body: vec![],
-        always: vec![],
-        source_path: String::new(),
-        schedule: None,
-    }
-}
-
-#[test]
-fn workflow_defs_search_selects_from_visible_defs_in_global_mode() {
-    let mut state = AppState::new();
-    state.data.workflow_defs = vec![
-        make_def("ticket-to-pr", Some("pipeline")),
-        make_def("review-pr", Some("pipeline")),
-        make_def("deploy", None),
-    ];
-    state.data.workflow_def_slugs = vec!["repo-a".into(), "repo-a".into(), "repo-b".into()];
-    assert_eq!(state.visible_workflow_def_indices(), vec![0, 1, 2]);
-
-    state.search_mut(SearchPane::WorkflowDefs).query = "review".to_string();
-    state.workflow_def_index = 2;
-    state.on_search_changed(SearchPane::WorkflowDefs);
-    assert_eq!(state.visible_workflow_def_indices(), vec![1]);
-    assert_eq!(state.workflow_def_index, 0);
-    let (idx, def) = state.selected_list_workflow_def().unwrap();
-    assert_eq!(idx, 1);
-    assert_eq!(def.name, "review-pr");
-
-    // Repo slug and group also match.
-    state.search_mut(SearchPane::WorkflowDefs).query = "repo-b".to_string();
-    assert_eq!(state.visible_workflow_def_indices(), vec![2]);
-    state.search_mut(SearchPane::WorkflowDefs).query = "PIPELINE".to_string();
-    assert_eq!(state.visible_workflow_def_indices(), vec![0, 1]);
-    let (_, len) = {
-        state.column_focus = ColumnFocus::Workflow;
-        state.workflows_focus = WorkflowsFocus::Defs;
-        state.focused_index_and_len()
-    };
-    assert_eq!(len, 2);
 }
 
 #[test]

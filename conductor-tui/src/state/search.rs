@@ -18,8 +18,6 @@ pub enum SearchPane {
     RepoTickets,
     /// Repo detail PRs pane.
     RepoPrs,
-    /// Workflow column Definitions pane.
-    WorkflowDefs,
     /// Workflow column Runs pane.
     WorkflowRuns,
     /// A workflow run's Steps pane.

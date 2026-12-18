@@ -220,14 +220,11 @@ workflow my-wf {
 
     app.update(Action::WorkflowDataRefreshed(Box::new(
         crate::action::WorkflowDataPayload {
-            workflow_defs: None,
-            workflow_def_slugs: None,
             workflow_runs: vec![run],
             workflow_steps: vec![],
             workflow_step_attempts: std::collections::HashMap::new(),
             step_agent_events: vec![],
             step_agent_run: None,
-            workflow_parse_warnings: vec![],
             all_run_steps: std::collections::HashMap::new(),
             fan_out_items: std::collections::HashMap::new(),
         },
@@ -341,37 +338,6 @@ fn back_from_worktree_detail_without_repo_goes_to_dashboard() {
     app.update(Action::Back);
     assert_eq!(app.state.view, View::Dashboard);
     assert!(app.state.selected_worktree_id.is_none());
-}
-
-#[test]
-fn back_from_workflow_def_detail_restores_previous_view() {
-    let mut app = make_app();
-    app.state.view = View::WorkflowDefDetail;
-    app.state.previous_view = Some(View::RepoDetail);
-    app.update(Action::Back);
-    assert_eq!(app.state.view, View::RepoDetail);
-    assert!(app.state.selected_workflow_def.is_none());
-    assert_eq!(app.state.column_focus, crate::state::ColumnFocus::Workflow);
-    assert_eq!(
-        app.state.workflows_focus,
-        crate::state::WorkflowsFocus::Defs
-    );
-}
-
-#[test]
-fn back_from_workflow_step_tree_exits_pane_not_view() {
-    let mut app = make_app();
-    app.state.column_focus = crate::state::ColumnFocus::Workflow;
-    app.state.workflows_focus = crate::state::WorkflowsFocus::Defs;
-    app.state.workflow_def_focus = crate::state::WorkflowDefFocus::Steps;
-    app.state.view = View::Dashboard;
-    app.update(Action::Back);
-    // Should exit the step tree pane, not the view
-    assert_eq!(
-        app.state.workflow_def_focus,
-        crate::state::WorkflowDefFocus::List
-    );
-    assert_eq!(app.state.view, View::Dashboard);
 }
 
 #[test]
@@ -1550,6 +1516,7 @@ fn workflow_picker_defs_loaded_repo_target() {
             repo_name: "my-repo".into(),
         },
         defs: vec![make_workflow_def("deploy", "repo")],
+        warnings: vec![],
         error: None,
     });
     assert!(
@@ -1558,43 +1525,214 @@ fn workflow_picker_defs_loaded_repo_target() {
     );
 }
 
-// PickWorkflow with view=WorktreeDetail and a seeded worktree-scoped def should
-// open the WorkflowPicker modal via the synchronous in-memory path.
+// WorkflowPickerDefsLoaded with a Worktree target opens the WorkflowPicker modal.
 #[test]
 fn workflow_picker_defs_loaded_worktree_target() {
     let mut app = make_app();
-    app.state.data.repos = vec![conductor_core::repo::Repo {
-        id: "r1".into(),
-        slug: "my-repo".into(),
-        local_path: "/tmp/my-repo".into(),
-        remote_url: "https://github.com/x/my-repo".into(),
+    app.state.loading_workflow_picker_defs = true;
+    app.update(Action::WorkflowPickerDefsLoaded {
+        target: crate::state::WorkflowPickerTarget::Worktree {
+            worktree_id: "w1".into(),
+            worktree_path: "/tmp/ws/feat-a".into(),
+            repo_path: "/tmp/my-repo".into(),
+        },
+        defs: vec![make_workflow_def("build", "worktree")],
+        warnings: vec![],
+        error: None,
+    });
+    assert!(
+        matches!(app.state.modal, Modal::WorkflowPicker { .. }),
+        "expected WorkflowPicker modal after loading worktree-target defs"
+    );
+}
+
+// ─── workflow picker: loading a worktree's definitions from disk ────────────
+
+fn write_wf(dir: &std::path::Path, name: &str, content: &str) {
+    let wf_dir = dir.join(".conductor").join("workflows");
+    std::fs::create_dir_all(&wf_dir).unwrap();
+    std::fs::write(wf_dir.join(format!("{name}.wf")), content).unwrap();
+}
+
+fn worktree_wf(name: &str) -> String {
+    format!(
+        "workflow {name} {{\n    meta {{ trigger = \"manual\" targets = [\"worktree\"] }}\n    call agent\n}}\n"
+    )
+}
+
+fn picker_repo(id: &str, path: &std::path::Path) -> conductor_core::repo::Repo {
+    conductor_core::repo::Repo {
+        id: id.into(),
+        slug: format!("repo-{id}"),
+        local_path: path.to_string_lossy().into_owned(),
+        remote_url: format!("https://github.com/x/{id}"),
         default_branch: "main".into(),
         workspace_dir: "/tmp".into(),
         created_at: "2024-01-01T00:00:00Z".into(),
         model: None,
         allow_agent_issue_creation: false,
         runtime_overrides: None,
-    }];
-    app.state.data.worktrees = vec![conductor_core::worktree::Worktree {
-        id: "w1".into(),
-        repo_id: "r1".into(),
-        slug: "feat-a".into(),
-        branch: "feat/a".into(),
-        path: "/tmp/ws/feat-a".into(),
+    }
+}
+
+fn picker_worktree(
+    id: &str,
+    repo_id: &str,
+    path: &std::path::Path,
+) -> conductor_core::worktree::Worktree {
+    conductor_core::worktree::Worktree {
+        id: id.into(),
+        repo_id: repo_id.into(),
+        slug: format!("feat-{id}"),
+        branch: format!("feat/{id}"),
+        path: path.to_string_lossy().into_owned(),
         ticket_id: None,
         status: conductor_core::worktree::WorktreeStatus::Active,
         created_at: "2024-01-01T00:00:00Z".into(),
         completed_at: None,
         model: None,
         base_branch: None,
-    }];
-    app.state.selected_worktree_id = Some("w1".into());
-    app.state.view = View::WorktreeDetail;
-    app.state.data.workflow_defs = vec![make_workflow_def("build", "worktree")];
+    }
+}
+
+/// Two repos, each with a repo-level workflow and worktrees holding their own:
+/// repo A (`ra`) with worktree `wa` (`a`) and worktree `wa2` (`a2`), and repo B (`rb`)
+/// with worktree `wb` (`b`). Returns the app, its test channel and the temp dir.
+fn make_picker_app() -> (
+    App,
+    std::sync::mpsc::Receiver<Action>,
+    tempfile::TempDir,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let ra = tmp.path().join("repo-a");
+    let wa = tmp.path().join("wt-a");
+    let wa2 = tmp.path().join("wt-a2");
+    let rb = tmp.path().join("repo-b");
+    let wb = tmp.path().join("wt-b");
+    write_wf(&ra, "ra", &worktree_wf("ra"));
+    write_wf(&wa, "a", &worktree_wf("a"));
+    write_wf(&wa2, "a2", &worktree_wf("a2"));
+    write_wf(&rb, "rb", &worktree_wf("rb"));
+    write_wf(&wb, "b", &worktree_wf("b"));
+
+    let mut app = make_app();
+    let (bg_tx, bg_rx) = crate::event::BackgroundSender::channel_for_test();
+    app.bg_tx = Some(bg_tx);
+    app.state.data.repos = vec![picker_repo("A", &ra), picker_repo("B", &rb)];
+    app.state.data.worktrees = vec![
+        picker_worktree("wa", "A", &wa),
+        picker_worktree("wa2", "A", &wa2),
+        picker_worktree("wb", "B", &wb),
+    ];
+    (app, bg_rx, tmp)
+}
+
+/// Dispatch PickWorkflow, check it loads off the main thread, and return the loaded action.
+fn pick_and_receive(app: &mut App, rx: &std::sync::mpsc::Receiver<Action>) -> Action {
     app.update(Action::PickWorkflow);
     assert!(
+        matches!(app.state.modal, Modal::Progress { .. }),
+        "the picker must show a progress modal while it loads, got {:?}",
+        app.state.modal
+    );
+    assert!(app.state.loading_workflow_picker_defs);
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the picker loader sends its result")
+}
+
+fn loaded_names(action: &Action) -> Vec<String> {
+    match action {
+        Action::WorkflowPickerDefsLoaded {
+            target,
+            defs,
+            error,
+            ..
+        } => {
+            assert!(error.is_none(), "unexpected load error: {error:?}");
+            assert!(
+                matches!(target, crate::state::WorkflowPickerTarget::Worktree { worktree_id, .. } if worktree_id == "wa"),
+                "expected the worktree target for wa, got {target:?}"
+            );
+            let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+            names.sort();
+            names
+        }
+        other => panic!("expected WorkflowPickerDefsLoaded, got {other:?}"),
+    }
+}
+
+#[test]
+fn pick_workflow_from_worktree_detail_loads_only_that_worktree_and_its_repo() {
+    let (mut app, rx, _tmp) = make_picker_app();
+    app.state.view = View::WorktreeDetail;
+    app.state.selected_worktree_id = Some("wa".into());
+    let action = pick_and_receive(&mut app, &rx);
+    assert_eq!(loaded_names(&action), vec!["a", "ra"]);
+    app.update(action);
+    assert!(
         matches!(app.state.modal, Modal::WorkflowPicker { .. }),
-        "expected WorkflowPicker modal after PickWorkflow for Worktree target"
+        "expected the picker to open, got {:?}",
+        app.state.modal
+    );
+}
+
+#[test]
+fn pick_workflow_from_dashboard_worktree_row_loads_only_that_worktree_and_its_repo() {
+    let (mut app, rx, _tmp) = make_picker_app();
+    app.state.view = View::Dashboard;
+    let row = app
+        .state
+        .dashboard_rows()
+        .iter()
+        .position(|r| matches!(r, crate::state::DashboardRow::Worktree { idx: 0, .. }))
+        .expect("the dashboard lists worktree wa");
+    app.state.dashboard_index = row;
+    let action = pick_and_receive(&mut app, &rx);
+    assert_eq!(loaded_names(&action), vec!["a", "ra"]);
+}
+
+#[test]
+fn pick_workflow_from_repo_detail_worktrees_loads_only_that_worktree_and_its_repo() {
+    let (mut app, rx, _tmp) = make_picker_app();
+    app.state.view = View::RepoDetail;
+    app.state.selected_repo_id = Some("A".into());
+    app.state.repo_detail_focus = crate::state::RepoDetailFocus::Worktrees;
+    app.state.detail_worktrees = vec![app.state.data.worktrees[0].clone()];
+    app.state.detail_wt_index = 0;
+    let action = pick_and_receive(&mut app, &rx);
+    assert_eq!(loaded_names(&action), vec!["a", "ra"]);
+}
+
+#[test]
+fn pick_workflow_reports_a_broken_workflow_file_in_the_status_line() {
+    let (mut app, rx, tmp) = make_picker_app();
+    write_wf(
+        &tmp.path().join("wt-a"),
+        "broken",
+        "workflow broken {{{ this is not a workflow",
+    );
+    app.state.view = View::WorktreeDetail;
+    app.state.selected_worktree_id = Some("wa".into());
+    let action = pick_and_receive(&mut app, &rx);
+    match &action {
+        Action::WorkflowPickerDefsLoaded { warnings, .. } => {
+            assert!(
+                warnings.iter().any(|w| w.file.contains("broken")),
+                "expected a warning for broken.wf, got {warnings:?}"
+            );
+        }
+        other => panic!("expected WorkflowPickerDefsLoaded, got {other:?}"),
+    }
+    app.update(action);
+    let status = app.state.status_message.clone().unwrap_or_default();
+    assert!(
+        status.contains("failed to parse") && status.contains("broken"),
+        "expected a parse warning in the status line, got {status:?}"
+    );
+    assert!(
+        matches!(app.state.modal, Modal::WorkflowPicker { .. }),
+        "the valid workflows still open the picker, got {:?}",
+        app.state.modal
     );
 }
 
@@ -1940,14 +2078,12 @@ fn opening_a_search_confirms_another_one_still_being_typed() {
     let mut app = make_app_runs_focused();
     app.update(Action::OpenSearch);
     app.update(Action::SearchInput('x'));
-    app.state.workflows_focus = WorkflowsFocus::Defs;
+    app.state.column_focus = crate::state::ColumnFocus::Content;
+    app.state.view = View::Dashboard;
     app.update(Action::OpenSearch);
     assert!(!app.state.search(SearchPane::WorkflowRuns).editing);
     assert_eq!(app.state.search(SearchPane::WorkflowRuns).query, "x");
-    assert_eq!(
-        app.state.editing_search_pane(),
-        Some(SearchPane::WorkflowDefs)
-    );
+    assert_eq!(app.state.editing_search_pane(), Some(SearchPane::Dashboard));
 }
 
 #[test]

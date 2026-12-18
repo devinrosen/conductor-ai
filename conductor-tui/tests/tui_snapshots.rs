@@ -535,28 +535,6 @@ fn snap_workflow_run_detail_ticket_targeted() {
     insta::assert_snapshot!(render_to_string(&state));
 }
 
-#[test]
-fn snap_workflow_def_detail() {
-    use conductor_core::workflow::WorkflowDef;
-    let mut state = make_state();
-
-    state.selected_workflow_def = Some(WorkflowDef {
-        name: "deploy-pipeline".into(),
-        title: None,
-        description: "Deploy pipeline workflow".into(),
-        trigger: conductor_core::workflow::WorkflowTrigger::Manual,
-        targets: vec!["worktree".into()],
-        group: None,
-        body: vec![],
-        inputs: vec![],
-        always: vec![],
-        source_path: "/home/user/.conductor/workflows/deploy-pipeline.wf".into(),
-        schedule: None,
-    });
-    state.view = View::WorkflowDefDetail;
-    insta::assert_snapshot!(render_to_string(&state));
-}
-
 // ─── Task 9: Remaining modal snapshot tests ───────────────────────────────
 
 #[test]

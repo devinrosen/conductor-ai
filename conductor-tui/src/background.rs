@@ -1007,13 +1007,11 @@ pub fn spawn_ticket_sync_for_repo(
 
 /// Spawn the workflow data poller. Polls workflow runs/steps for the given
 /// worktree and run IDs every `interval` and sends WorkflowDataRefreshed events.
-#[allow(dead_code, clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn spawn_workflow_poller(
     tx: BackgroundSender,
     interval: Duration,
     worktree_id: Option<String>,
-    worktree_path: Option<String>,
-    repo_path: Option<String>,
     repo_id: Option<String>,
     selected_run_id: Option<String>,
     selected_step_child_run_id: Option<String>,
@@ -1022,8 +1020,6 @@ pub fn spawn_workflow_poller(
         thread::sleep(interval);
         if let Some(action) = poll_workflow_data(
             worktree_id.as_deref(),
-            worktree_path.as_deref(),
-            repo_path.as_deref(),
             repo_id.as_deref(),
             selected_run_id.as_deref(),
             selected_step_child_run_id.as_deref(),
@@ -1037,159 +1033,13 @@ pub fn spawn_workflow_poller(
 
 fn poll_workflow_data(
     worktree_id: Option<&str>,
-    worktree_path: Option<&str>,
-    repo_path: Option<&str>,
     repo_id: Option<&str>,
     selected_run_id: Option<&str>,
     selected_step_child_run_id: Option<&str>,
 ) -> Option<Action> {
-    use conductor_core::workflow::{WorkflowDef, WorkflowWarning};
-
     let db = db_path();
     let conn = open_database(&db).ok()?;
 
-    // Skip FS scan when a run is selected — defs don't change during a run.
-    let (defs, def_slugs, parse_warnings): (
-        Option<Vec<_>>,
-        Option<Vec<String>>,
-        Vec<WorkflowWarning>,
-    ) = if selected_run_id.is_some() {
-        (None, None, Vec::new())
-    } else if let Some(wt_path) = worktree_path {
-        // Worktree-scoped: load defs from this worktree's filesystem path.
-        let (mut defs, warnings) =
-            conductor_core::workflow::list_defs(wt_path, repo_path.unwrap_or(""))
-                .unwrap_or_default();
-        defs.sort_by(|a, b| {
-            let ka = (
-                if a.group.is_none() { 1u8 } else { 0u8 },
-                a.group.as_deref().unwrap_or(""),
-                a.name.as_str(),
-            );
-            let kb = (
-                if b.group.is_none() { 1u8 } else { 0u8 },
-                b.group.as_deref().unwrap_or(""),
-                b.name.as_str(),
-            );
-            ka.cmp(&kb)
-        });
-        (Some(defs), Some(Vec::new()), warnings)
-    } else if let Some(rid) = repo_id {
-        // Repo-scoped: scan all active worktrees of this repo, deduplicate by name.
-        let mut all_defs: Vec<WorkflowDef> = Vec::new();
-        let mut all_warnings = Vec::new();
-        if let Ok(config) = conductor_core::config::load_config() {
-            let wt_mgr = conductor_core::worktree::WorktreeManager::new(&conn, &config);
-            let repo_mgr = conductor_core::repo::RepoManager::new(&conn, &config);
-            let rp = repo_mgr
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|r| r.id == rid)
-                .map(|r| r.local_path)
-                .unwrap_or_default();
-            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for wt in wt_mgr.list(None, true).unwrap_or_default() {
-                if wt.repo_id != rid {
-                    continue;
-                }
-                let (mut wt_defs, warnings) =
-                    conductor_core::workflow::list_defs(&wt.path, &rp).unwrap_or_default();
-                all_warnings.extend(warnings);
-                wt_defs.retain(|d| seen.insert(d.name.clone()));
-                all_defs.extend(wt_defs);
-            }
-            // Fallback: no active worktrees → load from repo root
-            if all_defs.is_empty() && !rp.is_empty() {
-                let (repo_defs, warnings) =
-                    conductor_core::workflow::list_defs(&rp, &rp).unwrap_or_default();
-                all_warnings.extend(warnings);
-                all_defs.extend(repo_defs);
-            }
-        }
-        all_defs.sort_by(|a, b| {
-            let ka = (
-                if a.group.is_none() { 1u8 } else { 0u8 },
-                a.group.as_deref().unwrap_or(""),
-                a.name.as_str(),
-            );
-            let kb = (
-                if b.group.is_none() { 1u8 } else { 0u8 },
-                b.group.as_deref().unwrap_or(""),
-                b.name.as_str(),
-            );
-            ka.cmp(&kb)
-        });
-        // def_slugs empty: all defs belong to the same repo, no slug labels needed.
-        (Some(all_defs), Some(Vec::new()), all_warnings)
-    } else {
-        // Global mode: scan every registered worktree for workflow definitions.
-        let mut all_defs = Vec::new();
-        let mut all_slugs = Vec::new();
-        let mut all_warnings = Vec::new();
-        if let Ok(config) = conductor_core::config::load_config() {
-            let wt_mgr = conductor_core::worktree::WorktreeManager::new(&conn, &config);
-            let repo_mgr = conductor_core::repo::RepoManager::new(&conn, &config);
-            let repos: std::collections::HashMap<String, (String, String)> = repo_mgr
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| (r.id, (r.slug, r.local_path)))
-                .collect();
-            let mut seen: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-            let mut tagged: Vec<(String, String, WorkflowDef)> = Vec::new();
-            for wt in wt_mgr.list(None, true).unwrap_or_default() {
-                let (repo_slug, rp) = repos
-                    .get(&wt.repo_id)
-                    .map(|(s, p)| (s.as_str(), p.as_str()))
-                    .unwrap_or(("?", ""));
-                let (mut wt_defs, warnings) =
-                    conductor_core::workflow::list_defs(&wt.path, rp).unwrap_or_default();
-                all_warnings.extend(warnings);
-                // Deduplicate by (repo_id, workflow_name): each worktree has its own
-                // filesystem copy of .conductor/workflows/, so source_path differs per
-                // worktree even for the same logical workflow.
-                wt_defs.retain(|d| seen.insert((wt.repo_id.clone(), d.name.clone())));
-                for d in wt_defs {
-                    tagged.push((wt.repo_id.clone(), repo_slug.to_string(), d));
-                }
-            }
-            // Fallback per repo: if no worktree-sourced defs were seen, load from repo root
-            for (repo_id, (repo_slug, repo_path)) in &repos {
-                if seen.iter().any(|(rid, _)| rid == repo_id) {
-                    continue; // at least one def was found from a worktree
-                }
-                if repo_path.is_empty() {
-                    continue;
-                }
-                let (mut repo_defs, warnings) =
-                    conductor_core::workflow::list_defs(repo_path, repo_path).unwrap_or_default();
-                all_warnings.extend(warnings);
-                repo_defs.retain(|d| seen.insert((repo_id.clone(), d.name.clone())));
-                for d in repo_defs {
-                    tagged.push((repo_id.clone(), repo_slug.clone(), d));
-                }
-            }
-            // Sort by repo_id, then group (named first, ungrouped last), then name.
-            tagged.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| {
-                        let ga = a.2.group.as_deref().unwrap_or("");
-                        let gb = b.2.group.as_deref().unwrap_or("");
-                        let ka: (u8, &str) = (if a.2.group.is_none() { 1 } else { 0 }, ga);
-                        let kb: (u8, &str) = (if b.2.group.is_none() { 1 } else { 0 }, gb);
-                        ka.cmp(&kb)
-                    })
-                    .then_with(|| a.2.name.cmp(&b.2.name))
-            });
-            for (_, slug, d) in tagged {
-                all_slugs.push(slug);
-                all_defs.push(d);
-            }
-        }
-        (Some(all_defs), Some(all_slugs), all_warnings)
-    };
     let runs = if let Some(wt_id) = worktree_id {
         conductor_core::workflow::list_workflow_runs(&conn, wt_id).unwrap_or_default()
     } else if let Some(rid) = repo_id {
@@ -1276,28 +1126,23 @@ fn poll_workflow_data(
 
     Some(Action::WorkflowDataRefreshed(Box::new(
         WorkflowDataPayload {
-            workflow_defs: defs,
-            workflow_def_slugs: def_slugs,
             workflow_runs: runs,
             workflow_steps: steps,
             workflow_step_attempts: step_attempts,
             step_agent_events,
             step_agent_run,
-            workflow_parse_warnings: parse_warnings,
             all_run_steps,
             fan_out_items,
         },
     )))
 }
 
-/// One-shot async workflow data poll. Spawns a thread that loads defs, runs,
+/// One-shot async workflow data poll. Spawns a thread that loads runs
 /// and steps and sends a `WorkflowDataRefreshed` action back.
 #[allow(dead_code)]
 pub fn spawn_workflow_poll_once(
     tx: BackgroundSender,
     worktree_id: Option<String>,
-    worktree_path: Option<String>,
-    repo_path: Option<String>,
     repo_id: Option<String>,
     selected_run_id: Option<String>,
     selected_step_child_run_id: Option<String>,
@@ -1305,8 +1150,6 @@ pub fn spawn_workflow_poll_once(
     thread::spawn(move || {
         if let Some(action) = poll_workflow_data(
             worktree_id.as_deref(),
-            worktree_path.as_deref(),
-            repo_path.as_deref(),
             repo_id.as_deref(),
             selected_run_id.as_deref(),
             selected_step_child_run_id.as_deref(),
@@ -1318,12 +1161,9 @@ pub fn spawn_workflow_poll_once(
 
 /// Like [`spawn_workflow_poll_once`] but clears an `AtomicBool` guard when done,
 /// so the caller can prevent concurrent polls.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_workflow_poll_once_guarded(
     tx: BackgroundSender,
     worktree_id: Option<String>,
-    worktree_path: Option<String>,
-    repo_path: Option<String>,
     repo_id: Option<String>,
     selected_run_id: Option<String>,
     selected_step_child_run_id: Option<String>,
@@ -1332,8 +1172,6 @@ pub fn spawn_workflow_poll_once_guarded(
     thread::spawn(move || {
         let result = poll_workflow_data(
             worktree_id.as_deref(),
-            worktree_path.as_deref(),
-            repo_path.as_deref(),
             repo_id.as_deref(),
             selected_run_id.as_deref(),
             selected_step_child_run_id.as_deref(),

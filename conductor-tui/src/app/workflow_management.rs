@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -143,18 +142,6 @@ impl App {
         } else {
             None
         };
-        let (worktree_path, repo_path) = if let Some(ref id) = wt_id {
-            match self.resolve_worktree_paths(id) {
-                Some((wt_path, rp)) => (Some(wt_path), Some(rp)),
-                None => {
-                    self.workflow_poll_in_flight.store(false, Ordering::SeqCst);
-                    return;
-                }
-            }
-        } else {
-            (None, None)
-        };
-
         let selected_run_id = self.state.selected_workflow_run_id.clone();
         let selected_step_child_run_id = self.selected_step_child_run_id();
 
@@ -162,8 +149,6 @@ impl App {
         crate::background::spawn_workflow_poll_once_guarded(
             tx.clone(),
             wt_id,
-            worktree_path,
-            repo_path,
             repo_id,
             selected_run_id,
             selected_step_child_run_id,
@@ -172,33 +157,6 @@ impl App {
     }
 
     pub(super) fn reload_workflow_data(&mut self) {
-        if let Some(ref wt_id) = self.state.selected_worktree_id.clone() {
-            // Worktree-scoped: load defs from FS in a background thread
-            if let Some((wt_path, rp)) = self.resolve_worktree_paths(wt_id) {
-                if let Some(ref tx) = self.bg_tx {
-                    let tx = tx.clone();
-                    std::thread::spawn(move || {
-                        let (defs, warnings) =
-                            match conductor_core::workflow::list_defs(&wt_path, &rp) {
-                                Ok(result) => result,
-                                Err(e) => {
-                                    tracing::warn!("Failed to load workflow definitions: {e}");
-                                    (vec![], vec![])
-                                }
-                            };
-                        let _ = tx.send(Action::WorkflowDefsReloaded { defs, warnings });
-                    });
-                }
-            }
-        } else if self.state.view == View::RepoDetail {
-            // Repo-scoped: defs cleared here, background poller will repopulate
-            self.state.data.workflow_defs.clear();
-            self.state.data.workflow_def_slugs.clear();
-        } else {
-            // Global mode: defs are cross-worktree, cleared here and populated by background poller
-            self.state.data.workflow_defs.clear();
-            self.state.data.workflow_def_slugs.clear();
-        }
         self.state.data.workflow_runs = if let Some(ref wt_id) =
             self.state.selected_worktree_id.clone()
         {
@@ -254,10 +212,6 @@ impl App {
     }
 
     pub(super) fn clamp_workflow_indices(&mut self) {
-        let def_len = self.state.visible_workflow_def_indices().len();
-        if def_len > 0 && self.state.workflow_def_index >= def_len {
-            self.state.workflow_def_index = def_len - 1;
-        }
         let run_len = self.state.visible_workflow_run_rows_len();
         if run_len > 0 && self.state.workflow_run_index >= run_len {
             self.state.workflow_run_index = run_len - 1;
@@ -282,8 +236,7 @@ impl App {
 
     /// Resolve the workflow target for the current view/focus context.
     ///
-    /// Consolidates the dispatch logic used by both `handle_pick_workflow()` and
-    /// `handle_run_workflow()`. Returns `Ok(target)` or `Err(message)` for the
+    /// Used by `handle_pick_workflow()`. Returns `Ok(target)` or `Err(message)` for the
     /// caller to surface (e.g. via `status_message`).
     pub(super) fn resolve_workflow_target(
         &self,
@@ -452,7 +405,7 @@ impl App {
             }
         };
 
-        // Targets that require background disk I/O: spawn and return early.
+        // Every target loads its definitions from disk off the main thread.
         match &target {
             WorkflowPickerTarget::Ticket {
                 repo_path, repo_id, ..
@@ -461,17 +414,24 @@ impl App {
                 repo_path, repo_id, ..
             } => {
                 let rp = repo_path.clone();
-                let rid = repo_id.clone();
-                let wt_paths: Vec<String> = self
-                    .state
-                    .data
-                    .worktrees
-                    .iter()
-                    .filter(|w| w.repo_id == rid)
-                    .map(|w| w.path.clone())
-                    .collect();
+                let wt_paths = self.repo_worktree_paths(repo_id);
                 self.spawn_load_picker_defs(target, rp, wt_paths);
-                return;
+            }
+            WorkflowPickerTarget::Worktree {
+                worktree_path,
+                repo_path,
+                ..
+            } => {
+                // Only this worktree and its repo, never another worktree's or repo's
+                // workflows. A worktree directory that is gone falls back to the
+                // repo-only load.
+                let rp = repo_path.clone();
+                let wt_paths = if std::path::Path::new(worktree_path).exists() {
+                    vec![worktree_path.clone()]
+                } else {
+                    vec![]
+                };
+                self.spawn_load_picker_defs(target, rp, wt_paths);
             }
             WorkflowPickerTarget::WorkflowRun {
                 repo_path,
@@ -481,49 +441,50 @@ impl App {
                 let rp = repo_path.clone();
                 let wt_paths: Vec<String> = worktree_path.iter().cloned().collect();
                 self.spawn_load_picker_defs(target, rp, wt_paths);
-                return;
             }
-            _ => {}
+            WorkflowPickerTarget::Pr { .. } => {
+                let Some(repo) = self
+                    .state
+                    .selected_repo_id
+                    .as_ref()
+                    .and_then(|id| self.state.data.repos.iter().find(|r| &r.id == id))
+                else {
+                    self.state.status_message = Some("Repo not found for this PR".to_string());
+                    return;
+                };
+                let rp = repo.local_path.clone();
+                let wt_paths = self.repo_worktree_paths(&repo.id);
+                self.spawn_load_picker_defs(target, rp, wt_paths);
+            }
+            WorkflowPickerTarget::PostCreate { .. } => {
+                // `resolve_workflow_target` never produces this target: the
+                // post-create picker is opened by the worktree-created handler.
+                self.state.status_message =
+                    Some("No valid target for workflow in this context".to_string());
+            }
         }
+    }
 
-        // Filter workflow defs based on target type (in-memory, no I/O)
-        let filter = target.target_filter();
-        let defs: Vec<conductor_core::workflow::WorkflowDef> = self
-            .state
+    /// The paths of every registered worktree of `repo_id`.
+    fn repo_worktree_paths(&self, repo_id: &str) -> Vec<String> {
+        self.state
             .data
-            .workflow_defs
+            .worktrees
             .iter()
-            .filter(|d| d.targets.iter().any(|t| t == filter))
-            .cloned()
-            .collect();
-
-        if defs.is_empty() {
-            self.state.modal = Modal::Error {
-                message: format!(
-                    "No {filter}-compatible workflows found.\nAdd targets: [{filter}] to a workflow definition."
-                ),
-            };
-            return;
-        }
-
-        let items = insert_group_headers(defs);
-        let selected = items.iter().position(|i| i.is_selectable()).unwrap_or(0);
-        self.state.modal = Modal::WorkflowPicker {
-            target,
-            items,
-            selected,
-            scroll_offset: 0,
-        };
+            .filter(|w| w.repo_id == repo_id)
+            .map(|w| w.path.clone())
+            .collect()
     }
 
     /// Spawn a background thread to load workflow defs from disk for the picker.
     ///
-    /// `worktree_paths` lists the filesystem paths of all relevant worktrees for
-    /// the target repo. When non-empty the loader applies the same multi-worktree
-    /// scan used by the background poller: iterate worktrees in order, call
-    /// `list_defs(wt_path, repo_path)` per worktree (which merges repo + worktree,
-    /// with worktree winning on conflicts), and deduplicate by name (first-seen
-    /// wins across worktrees). Falls back to a repo-only load when the list is empty.
+    /// `worktree_paths` lists the filesystem paths of the worktrees to load from:
+    /// one for a worktree target, all of the repo's for a repo, ticket or PR target.
+    /// The loader iterates them in order, calls `list_defs(wt_path, repo_path)` per
+    /// worktree (which merges repo + worktree, with worktree winning on conflicts),
+    /// and deduplicates by name (first-seen wins across worktrees). Falls back to a
+    /// repo-only load when the list is empty or none had definitions. Parse warnings
+    /// from every load are sent back with the result.
     fn spawn_load_picker_defs(
         &mut self,
         target: crate::state::WorkflowPickerTarget,
@@ -538,6 +499,7 @@ impl App {
         self.state.loading_workflow_picker_defs = true;
         std::thread::spawn(move || {
             let filter = target.target_filter();
+            let mut warnings: Vec<conductor_core::workflow::WorkflowWarning> = Vec::new();
 
             let load_result: conductor_core::error::Result<
                 Vec<conductor_core::workflow::WorkflowDef>,
@@ -547,8 +509,9 @@ impl App {
                 let mut all_defs = Vec::new();
 
                 for wt_path in &worktree_paths {
-                    let (defs, _warnings) =
+                    let (defs, wt_warnings) =
                         conductor_core::workflow::list_defs(wt_path, &repo_path)?;
+                    warnings.extend(wt_warnings);
                     for def in defs {
                         if seen.insert(def.name.clone()) {
                             all_defs.push(def);
@@ -558,7 +521,9 @@ impl App {
 
                 // Fallback: no worktrees provided (or none had defs) → repo-only load.
                 if all_defs.is_empty() {
-                    let (defs, _warnings) = conductor_core::workflow::list_defs("", &repo_path)?;
+                    let (defs, repo_warnings) =
+                        conductor_core::workflow::list_defs("", &repo_path)?;
+                    warnings.extend(repo_warnings);
                     all_defs = defs;
                 }
 
@@ -574,6 +539,7 @@ impl App {
                     let _ = tx.send(Action::WorkflowPickerDefsLoaded {
                         target,
                         defs,
+                        warnings,
                         error: None,
                     });
                 }
@@ -581,6 +547,7 @@ impl App {
                     let _ = tx.send(Action::WorkflowPickerDefsLoaded {
                         target,
                         defs: vec![],
+                        warnings,
                         error: Some(e.to_string()),
                     });
                 }
@@ -593,6 +560,7 @@ impl App {
         &mut self,
         target: crate::state::WorkflowPickerTarget,
         defs: Vec<conductor_core::workflow::WorkflowDef>,
+        warnings: Vec<conductor_core::workflow::WorkflowWarning>,
         error: Option<String>,
     ) {
         // Guard against race condition: if we're not expecting picker defs
@@ -601,6 +569,11 @@ impl App {
             return;
         }
         self.state.loading_workflow_picker_defs = false;
+
+        // A `.wf` file that failed to parse is reported in the status line.
+        if let Some(msg) = workflow_parse_warning_message(&warnings) {
+            self.state.status_message = Some(msg);
+        }
 
         // Surface I/O errors instead of silently showing "no workflows found".
         if let Some(err_msg) = error {
@@ -635,32 +608,6 @@ impl App {
             selected,
             scroll_offset: 0,
         };
-    }
-
-    /// Handle background result: worktree-scoped workflow defs reloaded.
-    pub(super) fn handle_workflow_defs_reloaded(
-        &mut self,
-        defs: Vec<conductor_core::workflow::WorkflowDef>,
-        warnings: Vec<conductor_core::workflow::WorkflowWarning>,
-    ) {
-        let mut defs = defs;
-        defs.sort_by(|a, b| {
-            let ka = (
-                if a.group.is_none() { 1u8 } else { 0u8 },
-                a.group.as_deref().unwrap_or(""),
-                a.name.as_str(),
-            );
-            let kb = (
-                if b.group.is_none() { 1u8 } else { 0u8 },
-                b.group.as_deref().unwrap_or(""),
-                b.name.as_str(),
-            );
-            ka.cmp(&kb)
-        });
-        self.state.data.workflow_defs = defs;
-        if let Some(msg) = workflow_parse_warning_message(&warnings) {
-            self.state.status_message = Some(msg);
-        }
     }
 
     /// Confirm the workflow selection from the generic WorkflowPicker modal.
@@ -749,104 +696,6 @@ impl App {
                 // No-op — modal already dismissed
             }
         }
-    }
-
-    pub(super) fn handle_run_workflow(&mut self) {
-        use crate::state::WorkflowPickerTarget;
-
-        // Resolve target using the consolidated method
-        let target = match self.resolve_workflow_target() {
-            Ok(t) => t,
-            Err(WorkflowTargetError::Status(msg)) => {
-                self.state.status_message = Some(msg);
-                return;
-            }
-            Err(WorkflowTargetError::Modal(msg)) => {
-                self.state.modal = Modal::Error { message: msg };
-                return;
-            }
-        };
-
-        // For WorkflowRun targets, look up the workflow def by name from the
-        // run rather than using the currently-highlighted index, which may
-        // point to an unrelated workflow.
-        let def = if let WorkflowPickerTarget::WorkflowRun {
-            ref workflow_name, ..
-        } = target
-        {
-            match self
-                .state
-                .data
-                .workflow_defs
-                .iter()
-                .find(|d| &d.name == workflow_name)
-            {
-                Some(d) => d.clone(),
-                None => {
-                    self.state.status_message =
-                        Some(format!("Workflow definition '{}' not found", workflow_name));
-                    return;
-                }
-            }
-        } else {
-            match self.state.selected_list_workflow_def() {
-                Some((_, d)) => d.clone(),
-                None => {
-                    self.state.status_message = Some("No workflow definition selected".to_string());
-                    return;
-                }
-            }
-        };
-
-        // Block if a workflow run is already active on the target worktree
-        if let WorkflowPickerTarget::Worktree {
-            ref worktree_id, ..
-        } = target
-        {
-            match conductor_core::workflow::get_active_run_for_worktree(&self.conn, worktree_id) {
-                Ok(Some(active)) => {
-                    self.state.status_message = Some(format!(
-                        "Workflow '{}' is already running — cancel it before starting another",
-                        active.display_name()
-                    ));
-                    return;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    self.state.status_message =
-                        Some(format!("Failed to check active workflow run: {e}"));
-                    return;
-                }
-            }
-        }
-
-        let mut prefill = std::collections::HashMap::new();
-        if let WorkflowPickerTarget::Worktree {
-            ref worktree_id, ..
-        } = target
-        {
-            if let Some(wt) = self
-                .state
-                .data
-                .worktrees
-                .iter()
-                .find(|w| &w.id == worktree_id)
-            {
-                if let Some(tid) = &wt.ticket_id {
-                    prefill.insert("ticket_id".to_string(), tid.clone());
-                }
-            }
-        } else if let WorkflowPickerTarget::WorkflowRun {
-            ref workflow_run_id,
-            ..
-        } = target
-        {
-            prefill.insert("workflow_run_id".to_string(), workflow_run_id.clone());
-        } else if let WorkflowPickerTarget::Ticket { ref ticket_id, .. } = target {
-            prefill.insert("ticket_id".to_string(), ticket_id.clone());
-        }
-
-        self.show_workflow_inputs_or_run(target, def, prefill);
     }
 
     /// Show the input form if the workflow declares inputs, otherwise dispatch immediately.
@@ -1400,8 +1249,7 @@ impl App {
         };
 
         // Load defs directly from the selected repo's local path so the PR workflow
-        // picker works even when no worktrees are registered (the background poller
-        // only scans worktrees, leaving workflow_defs empty in that case).
+        // picker works even when no worktrees are registered.
         let repo_local_path = self
             .state
             .selected_repo_id
@@ -1409,58 +1257,21 @@ impl App {
             .and_then(|id| self.state.data.repos.iter().find(|r| &r.id == id))
             .map(|r| r.local_path.clone());
 
-        if let Some(rp) = repo_local_path {
-            let target = crate::state::WorkflowPickerTarget::Pr {
-                pr_number: pr.number,
-                pr_title: pr.title.clone(),
-            };
-            let wt_paths: Vec<String> = self
-                .state
-                .selected_repo_id
-                .as_ref()
-                .map(|rid| {
-                    self.state
-                        .data
-                        .worktrees
-                        .iter()
-                        .filter(|w| &w.repo_id == rid)
-                        .map(|w| w.path.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            self.spawn_load_picker_defs(target, rp, wt_paths);
-        } else {
-            let pr_defs: Vec<conductor_core::workflow::WorkflowDef> = self
-                .state
-                .data
-                .workflow_defs
-                .iter()
-                .filter(|d| d.targets.iter().any(|t| t == "pr"))
-                .cloned()
-                .collect();
-
-            if pr_defs.is_empty() {
-                self.state.modal = Modal::Error {
-                    message:
-                        "No PR-compatible workflows found.\nAdd targets: [pr] to a workflow definition."
-                            .to_string(),
-                };
-                return;
-            }
-
-            self.state.modal = Modal::WorkflowPicker {
-                target: crate::state::WorkflowPickerTarget::Pr {
-                    pr_number: pr.number,
-                    pr_title: pr.title.clone(),
-                },
-                items: pr_defs
-                    .into_iter()
-                    .map(crate::state::WorkflowPickerItem::Workflow)
-                    .collect(),
-                selected: 0,
-                scroll_offset: 0,
-            };
-        }
+        let Some(rp) = repo_local_path else {
+            self.state.status_message = Some("Repo not found for this PR".to_string());
+            return;
+        };
+        let target = crate::state::WorkflowPickerTarget::Pr {
+            pr_number: pr.number,
+            pr_title: pr.title.clone(),
+        };
+        let wt_paths = self
+            .state
+            .selected_repo_id
+            .clone()
+            .map(|rid| self.repo_worktree_paths(&rid))
+            .unwrap_or_default();
+        self.spawn_load_picker_defs(target, rp, wt_paths);
     }
 
     /// Spawn an ephemeral PR workflow execution in a background thread.
@@ -1738,62 +1549,6 @@ impl App {
         }
     }
 
-    /// Show the selected workflow definition's source file in a scrollable modal.
-    pub(super) fn handle_view_workflow_def(&mut self) {
-        let Some(def) = self.selected_workflow_def() else {
-            self.state.status_message = Some("No workflow definition selected".to_string());
-            return;
-        };
-
-        let body = match std::fs::read_to_string(&def.source_path) {
-            Ok(s) => s,
-            Err(e) => format!("Could not read {}: {e}", def.source_path),
-        };
-        let line_count = body.lines().count();
-        self.state.modal = Modal::EventDetail {
-            title: format!(" {} ", def.source_path),
-            body,
-            line_count,
-            scroll_offset: 0,
-            horizontal_offset: 0,
-        };
-    }
-
-    /// Open the selected workflow definition's source file in $EDITOR.
-    pub(super) fn handle_edit_workflow_def(&mut self) {
-        let Some(def) = self.selected_workflow_def() else {
-            self.state.status_message = Some("No workflow definition selected".to_string());
-            return;
-        };
-
-        let editor = std::env::var("EDITOR")
-            .or_else(|_| std::env::var("VISUAL"))
-            .unwrap_or_else(|_| "vi".to_string());
-
-        // Suspend the TUI, open the editor, then restore
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
-
-        let status = Command::new(&editor).arg(&def.source_path).status();
-
-        let _ = crossterm::terminal::enable_raw_mode();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen);
-
-        match status {
-            Ok(s) if s.success() => {
-                self.state.status_message = Some(format!("Saved {}", def.source_path));
-                // Reload defs so changes are reflected immediately
-                self.reload_workflow_data();
-            }
-            Ok(_) => {
-                self.state.status_message = Some("Editor exited with non-zero status".to_string());
-            }
-            Err(e) => {
-                self.state.status_message = Some(format!("Could not launch {editor}: {e}"));
-            }
-        }
-    }
-
     /// Return `(worktree_path, repo_local_path)` for the given worktree ID,
     /// or `None` if the worktree (or its repo) is not found in the data cache.
     pub(super) fn resolve_worktree_paths(&self, wt_id: &str) -> Option<(String, String)> {
@@ -1812,13 +1567,6 @@ impl App {
             repo_path.clone()
         };
         Some((effective_path, repo_path))
-    }
-
-    /// Return the currently selected workflow definition, if any.
-    pub(super) fn selected_workflow_def(&self) -> Option<conductor_core::workflow::WorkflowDef> {
-        self.state
-            .selected_list_workflow_def()
-            .map(|(_, d)| d.clone())
     }
 
     /// Resolve a worktree to a `WorkflowPickerTarget::Worktree`, looking up the repo path from
@@ -2358,7 +2106,7 @@ mod tests {
             repo_path: "/tmp".into(),
             repo_name: "test".into(),
         };
-        app.handle_workflow_picker_defs_loaded(target, vec![], None);
+        app.handle_workflow_picker_defs_loaded(target, vec![], vec![], None);
         // Modal should remain None — the result was discarded
         assert!(
             matches!(app.state.modal, Modal::None),
@@ -2378,6 +2126,7 @@ mod tests {
         };
         app.handle_workflow_picker_defs_loaded(
             target,
+            vec![],
             vec![],
             Some("permission denied".to_string()),
         );

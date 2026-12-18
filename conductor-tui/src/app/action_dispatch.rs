@@ -4,9 +4,9 @@ use conductor_core::queue::AfterAnswer;
 use conductor_core::workflow::parse_workflow_str;
 
 use crate::action::Action;
-use crate::state::{model_picker_total, Modal, SearchPane, View, WorkflowDefFocus};
+use crate::state::{model_picker_total, Modal, SearchPane, View};
 
-use super::helpers::{collapse_loop_iterations, max_scroll, workflow_parse_warning_message};
+use super::helpers::{collapse_loop_iterations, max_scroll};
 use super::App;
 
 /// The status line after a gate answer: `done`, plus a note when the run waits for a free
@@ -361,12 +361,10 @@ impl App {
             Action::WorkflowPickerDefsLoaded {
                 target,
                 defs,
+                warnings,
                 error,
             } => {
-                self.handle_workflow_picker_defs_loaded(target, defs, error);
-            }
-            Action::WorkflowDefsReloaded { defs, warnings } => {
-                self.handle_workflow_defs_reloaded(defs, warnings);
+                self.handle_workflow_picker_defs_loaded(target, defs, warnings, error);
             }
             Action::PostCreatePickerReady {
                 items,
@@ -813,7 +811,6 @@ impl App {
                     prompt.len(),
                 ));
             }
-            Action::RunWorkflow => self.handle_run_workflow(),
             Action::RunPrWorkflow => self.handle_run_pr_workflow(),
             Action::ResumeWorkflow => self.handle_resume_workflow(),
             Action::ResumeWorktreeWorkflow => self.handle_resume_worktree_workflow(),
@@ -822,23 +819,6 @@ impl App {
             Action::ApproveGate => self.handle_approve_gate(),
             Action::AnswerNeedsYouQuestion => self.answer_needs_you_question(),
             Action::RejectGate => self.handle_reject_gate(),
-            Action::ViewWorkflowDef => self.handle_view_workflow_def(),
-            Action::EditWorkflowDef => self.handle_edit_workflow_def(),
-            Action::ToggleDefStepTree => {
-                if self.state.workflow_def_focus == WorkflowDefFocus::Steps {
-                    self.state.workflow_def_focus = WorkflowDefFocus::List;
-                } else {
-                    let has_steps = self
-                        .state
-                        .selected_list_workflow_def()
-                        .map(|(_, d)| !d.body.is_empty())
-                        .unwrap_or(false);
-                    if has_steps {
-                        self.state.workflow_def_focus = WorkflowDefFocus::Steps;
-                        self.state.workflow_def_step_index = 0;
-                    }
-                }
-            }
             Action::GateInputChar(c) => {
                 if let Modal::GateAction {
                     ref mut feedback, ..
@@ -871,12 +851,6 @@ impl App {
             Action::GatePromptPageUp => self.page_gate_prompt(false),
             Action::GatePromptPageDown => self.page_gate_prompt(true),
             Action::WorkflowDataRefreshed(payload) => {
-                if let Some(defs) = payload.workflow_defs {
-                    self.state.data.workflow_defs = defs;
-                }
-                if let Some(slugs) = payload.workflow_def_slugs {
-                    self.state.data.workflow_def_slugs = slugs;
-                }
                 self.state.data.workflow_run_declared_inputs = payload
                     .workflow_runs
                     .iter()
@@ -903,10 +877,6 @@ impl App {
                 self.state.data.fan_out_items = payload.fan_out_items;
                 self.state.init_collapse_state();
                 self.state.rebuild_workflow_run_rows();
-                if let Some(msg) = workflow_parse_warning_message(&payload.workflow_parse_warnings)
-                {
-                    self.state.status_message = Some(msg);
-                }
                 self.clamp_workflow_indices();
                 return true; // Always redraw since workflow column is persistent
             }
@@ -984,10 +954,6 @@ impl App {
                 if new_len > 0 && self.state.workflow_run_index >= new_len {
                     self.state.workflow_run_index = new_len - 1;
                 }
-            }
-
-            Action::ToggleWorkflowDefsCollapse => {
-                self.state.workflow_defs_collapsed = !self.state.workflow_defs_collapsed;
             }
 
             Action::ToggleForeachStepExpand => {
