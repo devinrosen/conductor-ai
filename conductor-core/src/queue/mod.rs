@@ -560,6 +560,17 @@ pub struct AddReport {
     pub lookup_failed: Vec<Skipped>,
     /// `<repo>#<n>` of the added items whose ticket is checked before it starts (#3872).
     pub checking: Vec<String>,
+    /// Where a placed add put the added items, as one block; `None` when they went at the end
+    /// or nothing was added.
+    pub placed: Option<AddPlacement>,
+}
+
+/// Where a placed add put its items: `before` or `after` the queue item `anchor`
+/// (`<repo>#<n>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AddPlacement {
+    pub placement: Placement,
+    pub anchor: String,
 }
 
 /// Append `tickets` (all in `repo`) to the queue as `pending` items.
@@ -587,6 +598,21 @@ pub fn add_items_checked(
     base_branch: &str,
     workflow: &str,
     check: bool,
+) -> Result<AddReport> {
+    add_items_placed(conn, repo, tickets, base_branch, workflow, check, None)
+}
+
+/// [`add_items_checked`], with `at`: the new items go, as one block in the order given,
+/// directly before or after the anchor instead of at the end. The move happens in the add's
+/// transaction, so an anchor that is no longer queued fails the add and adds nothing.
+pub fn add_items_placed(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base_branch: &str,
+    workflow: &str,
+    check: bool,
+    at: Option<&QueueAnchor>,
 ) -> Result<AddReport> {
     let tx = conn.unchecked_transaction()?;
     let mut report = AddReport::default();
@@ -618,6 +644,13 @@ pub fn add_items_checked(
         )?;
         next += 1;
         new_ids.push(id);
+    }
+    if let (Some(at), false) = (at, new_ids.is_empty()) {
+        reorder_block(&tx, &new_ids, at.placement, &at.item_id)?;
+        report.placed = Some(AddPlacement {
+            placement: at.placement,
+            anchor: at.label.clone(),
+        });
     }
     tx.commit()?;
     for id in new_ids {
@@ -867,11 +900,111 @@ fn clear_items(conn: &Connection, repo_id: Option<&str>) -> Result<ClearReport> 
     })
 }
 
-/// Which side of the anchor [`move_item`] puts the item on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which side of the anchor [`move_item`] puts the item on. Serialized as `before` / `after`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Placement {
     Before,
     After,
+}
+
+impl Placement {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Placement::Before => "before",
+            Placement::After => "after",
+        }
+    }
+}
+
+/// Where a placed add or a move puts its items: directly before or after the queue item
+/// `item_id` (labelled `label`, `<repo>#<n>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueAnchor {
+    pub placement: Placement,
+    pub item_id: String,
+    pub label: String,
+}
+
+/// The refusal of a move given neither `before` nor `after`.
+pub const NO_ANCHOR: &str = "give exactly one of before and after";
+
+/// The placement and trimmed value of the `before` / `after` pair a caller gives. `None` when
+/// neither is given (an empty or blank value counts as absent). Both given is an error.
+pub fn anchor_spec<'a>(
+    before: Option<&'a str>,
+    after: Option<&'a str>,
+) -> Result<Option<(Placement, &'a str)>> {
+    fn given(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty())
+    }
+    match (given(before), given(after)) {
+        (Some(_), Some(_)) => Err(ConductorError::InvalidInput(
+            "give before or after, not both".into(),
+        )),
+        (Some(b), None) => Ok(Some((Placement::Before, b))),
+        (None, Some(a)) => Ok(Some((Placement::After, a))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// [`anchor_spec`], resolved to the queue item it names. A value that matches no queue item
+/// ([`resolve_item`]) is an error.
+pub fn resolve_anchor(
+    conn: &Connection,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> Result<Option<QueueAnchor>> {
+    let Some((placement, spec)) = anchor_spec(before, after)? else {
+        return Ok(None);
+    };
+    let item = resolve_item(conn, spec)?;
+    Ok(Some(QueueAnchor {
+        placement,
+        label: item.label(),
+        item_id: item.id,
+    }))
+}
+
+/// Take `ids` out of the queue order and put them back, as one block in the order given,
+/// directly before or after `anchor_id`; then renumber every position `0..n`. The caller
+/// guarantees `ids` has no duplicates and doesn't contain `anchor_id`.
+fn reorder_block(
+    conn: &Connection,
+    ids: &[String],
+    placement: Placement,
+    anchor_id: &str,
+) -> Result<()> {
+    let mut order: Vec<String> = query_collect(
+        conn,
+        "SELECT id FROM queue_items ORDER BY position, id",
+        [],
+        |r| r.get(0),
+    )?;
+    for id in ids {
+        if !order.contains(id) {
+            return Err(ConductorError::InvalidInput(format!(
+                "queue item {id} not found"
+            )));
+        }
+    }
+    order.retain(|i| !ids.contains(i));
+    let anchor = order
+        .iter()
+        .position(|i| i == anchor_id)
+        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {anchor_id} not found")))?;
+    let at = match placement {
+        Placement::Before => anchor,
+        Placement::After => anchor + 1,
+    };
+    order.splice(at..at, ids.iter().cloned());
+    for (pos, id) in order.iter().enumerate() {
+        conn.execute(
+            "UPDATE queue_items SET position = :p WHERE id = :id",
+            named_params! { ":p": pos as i64, ":id": id },
+        )?;
+    }
+    Ok(())
 }
 
 /// Move `item_id` directly before or after `anchor_id` and renumber every position `0..n`.
@@ -881,38 +1014,36 @@ pub fn move_item(
     placement: Placement,
     anchor_id: &str,
 ) -> Result<()> {
-    if item_id == anchor_id {
+    move_items(conn, &[item_id.to_string()], placement, anchor_id)
+}
+
+/// Move `item_ids`, as one block in the order given, directly before or after `anchor_id`,
+/// and renumber every position `0..n`. A repeated id counts once. Refused when the anchor is
+/// one of the moved items or an id isn't queued. Order matters only for items not yet started.
+pub fn move_items(
+    conn: &Connection,
+    item_ids: &[String],
+    placement: Placement,
+    anchor_id: &str,
+) -> Result<()> {
+    let mut block: Vec<String> = Vec::with_capacity(item_ids.len());
+    for id in item_ids {
+        if !block.contains(id) {
+            block.push(id.clone());
+        }
+    }
+    if block.is_empty() {
+        return Err(ConductorError::InvalidInput(
+            "name at least one queue item to move".into(),
+        ));
+    }
+    if block.iter().any(|i| i == anchor_id) {
         return Err(ConductorError::InvalidInput(
             "cannot move a queue item relative to itself".into(),
         ));
     }
     let tx = conn.unchecked_transaction()?;
-    let mut ids: Vec<String> = query_collect(
-        &tx,
-        "SELECT id FROM queue_items ORDER BY position, id",
-        [],
-        |r| r.get(0),
-    )?;
-    let from = ids
-        .iter()
-        .position(|i| i == item_id)
-        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {item_id} not found")))?;
-    let moved = ids.remove(from);
-    let anchor = ids
-        .iter()
-        .position(|i| i == anchor_id)
-        .ok_or_else(|| ConductorError::InvalidInput(format!("queue item {anchor_id} not found")))?;
-    let at = match placement {
-        Placement::Before => anchor,
-        Placement::After => anchor + 1,
-    };
-    ids.insert(at, moved);
-    for (pos, id) in ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE queue_items SET position = :p WHERE id = :id",
-            named_params! { ":p": pos as i64, ":id": id },
-        )?;
-    }
+    reorder_block(&tx, &block, placement, anchor_id)?;
     tx.commit()?;
     Ok(())
 }
@@ -1286,7 +1417,8 @@ pub enum AddSource<'a> {
 /// ticket already queued, or whose PR already merged into `base`, is skipped with a reason. With
 /// `check`, the runner checks each new ticket is ready before it starts it (#3872); callers pass
 /// `queue add`'s choice combined with the repo's `queue_check` setting
-/// ([`Config::queue_check_enabled`]).
+/// ([`Config::queue_check_enabled`]). With `at` ([`resolve_anchor`]), the added tickets go
+/// as one block directly before or after the anchor instead of at the end.
 #[allow(clippy::too_many_arguments)]
 pub fn enqueue(
     conn: &Connection,
@@ -1297,6 +1429,7 @@ pub fn enqueue(
     force: bool,
     lookup: &dyn MergeLookup,
     check: bool,
+    at: Option<&QueueAnchor>,
 ) -> Result<AddReport> {
     let syncer = TicketSyncer::new(conn);
     let tickets: Vec<Ticket> = match source {
@@ -1328,8 +1461,8 @@ pub fn enqueue(
         AddSource::Tickets(_) if force => UmbrellaRule::Allow,
         AddSource::Tickets(_) => UmbrellaRule::Refuse,
     };
-    add_resolved(
-        conn, repo, &tickets, base, workflow, umbrellas, lookup, check,
+    add_resolved_placed(
+        conn, repo, &tickets, base, workflow, umbrellas, lookup, check, at,
     )
 }
 
@@ -1360,6 +1493,24 @@ pub fn add_resolved(
     umbrellas: UmbrellaRule,
     lookup: &dyn MergeLookup,
     check: bool,
+) -> Result<AddReport> {
+    add_resolved_placed(
+        conn, repo, tickets, base, workflow, umbrellas, lookup, check, None,
+    )
+}
+
+/// [`add_resolved`], with `at`: see [`add_items_placed`].
+#[allow(clippy::too_many_arguments)]
+pub fn add_resolved_placed(
+    conn: &Connection,
+    repo: &Repo,
+    tickets: &[Ticket],
+    base: Option<&str>,
+    workflow: Option<&str>,
+    umbrellas: UmbrellaRule,
+    lookup: &dyn MergeLookup,
+    check: bool,
+    at: Option<&QueueAnchor>,
 ) -> Result<AddReport> {
     let umbrella_map = if umbrellas == UmbrellaRule::Allow {
         HashMap::new()
@@ -1423,7 +1574,7 @@ pub fn add_resolved(
         }
         to_add.push(ticket.clone());
     }
-    let mut report = add_items_checked(conn, repo, &to_add, base, workflow, check)?;
+    let mut report = add_items_placed(conn, repo, &to_add, base, workflow, check, at)?;
     skipped.extend(report.skipped);
     report.skipped = skipped;
     report.lookup_failed = lookup_failed;

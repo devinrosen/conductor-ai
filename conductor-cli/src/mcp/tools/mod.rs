@@ -86,6 +86,8 @@ const OTHER_TOOLS: &[&str] = &[
     "conductor_queue_add",
     "conductor_queue_remove",
     "conductor_queue_clear",
+    // Writes queue positions.
+    "conductor_queue_move",
     // Writes the sign-off; reads the repo's verify-and-merge definition from disk.
     "conductor_queue_approve",
     // Writes the retry; a --from-step retry reads the failed run's steps.
@@ -808,7 +810,10 @@ fn all_tools() -> Vec<Tool> {
         Tool::new(
             "conductor_queue_add",
             "Queue a milestone's open tickets (milestone, in issue order) or the given tickets \
-             (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue. Skips a \
+             (tickets: source ids, `#n` or ULIDs, in order) at the end of the queue, or as one \
+             block directly before or after a queued ticket with `before` or `after` (refused, \
+             adding nothing, when it isn't queued or both are given); `placed` in the result \
+             says where they went. Order matters only for items not yet started. Skips a \
              ticket already queued or with a PR already merged into the base, and (on a milestone \
              add) umbrella issues that other issues name in a `Part k/M of #U` header; a named \
              umbrella is refused unless `force` is true. By default the queue runner then checks \
@@ -855,6 +860,22 @@ fn all_tools() -> Vec<Tool> {
                     "Check that each ticket is ready before it starts (default true)",
                     false,
                 ),
+                (
+                    "before",
+                    "string",
+                    "Put the new tickets, in order, directly before this queued ticket \
+                     (`<repo>#<n>`, a bare number, a ticket ULID or a queue item id) instead of \
+                     at the end",
+                    false,
+                ),
+                (
+                    "after",
+                    "string",
+                    "Put the new tickets, in order, directly after this queued ticket \
+                     (`<repo>#<n>`, a bare number, a ticket ULID or a queue item id) instead of \
+                     at the end",
+                    false,
+                ),
             ]),
         ),
         Tool::new(
@@ -889,6 +910,37 @@ fn all_tools() -> Vec<Tool> {
                     "dry_run",
                     "boolean",
                     "List what would be removed and remove nothing",
+                    false,
+                ),
+            ]),
+        ),
+        Tool::new(
+            "conductor_queue_move",
+            "Move one or several queued tickets, as a block in the order given, directly before \
+             or after another queued ticket, and renumber the queue. Each is `<repo>#<n>`, a bare \
+             number, a ticket ULID or a queue item id. Refused when a ticket isn't queued, when \
+             the anchor is one of the moved tickets, and unless exactly one of `before` and \
+             `after` is given. Order matters only for items not yet started: moving a running, \
+             gated or merging item changes nothing until it is retried, and the runner's ready \
+             check still runs before any start. Same as `conductor queue move`.",
+            schema_typed(&[
+                (
+                    "ticket",
+                    "string_list",
+                    "The tickets to move, as a block in the order given (array of strings or \
+                     comma-separated)",
+                    true,
+                ),
+                (
+                    "before",
+                    "string",
+                    "Place them directly before this queued ticket; give this or after",
+                    false,
+                ),
+                (
+                    "after",
+                    "string",
+                    "Place them directly after this queued ticket; give this or before",
                     false,
                 ),
             ]),
@@ -1468,6 +1520,7 @@ pub(super) fn dispatch_tool(
         "conductor_queue_add" => queue::tool_queue_add(conductor, args),
         "conductor_queue_remove" => queue::tool_queue_remove(conductor, args),
         "conductor_queue_clear" => queue::tool_queue_clear(conductor, args),
+        "conductor_queue_move" => queue::tool_queue_move(conductor, args),
         "conductor_queue_approve" => queue::tool_queue_approve(conductor, args),
         "conductor_queue_retry" => queue::tool_queue_retry(conductor, args),
         "conductor_queue_fixing" => queue::tool_queue_fixing(conductor, args),

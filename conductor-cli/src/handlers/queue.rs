@@ -6,8 +6,8 @@ use rusqlite::Connection;
 use conductor_core::config::Config;
 use conductor_core::queue::runner::{self, LoopEnd};
 use conductor_core::queue::{
-    self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, Placement,
-    QueueState, RunnerStatus, StatusEntry,
+    self, AddReport, AddSource, CheckState, GhMergeLookup, NeedsPerson, ParkKind, QueueState,
+    RunnerStatus, StatusEntry,
 };
 
 use crate::color::{self, Painter};
@@ -25,8 +25,12 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             workflow,
             force,
             no_check,
+            before,
+            after,
         } => {
             let repo = queue::find_repo(conn, config, &repo)?;
+            // A bad anchor refuses before any milestone or GitHub work.
+            let at = queue::resolve_anchor(conn, before.as_deref(), after.as_deref())?;
             let check = !no_check && config.queue_check_enabled(&repo.slug);
             let source = match milestone.as_deref() {
                 Some(title) => AddSource::Milestone(title),
@@ -41,6 +45,7 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
                 force,
                 &GhMergeLookup::new(),
                 check,
+                at.as_ref(),
             )?;
             println!("{}", render_add_report(&report));
         }
@@ -100,20 +105,13 @@ pub fn handle_queue(command: QueueCommands, conn: &Connection, config: &Config) 
             }
         }
         QueueCommands::Move {
-            ticket,
+            tickets,
             before,
             after,
-        } => {
-            let item = queue::resolve_item(conn, &ticket)?;
-            let (placement, anchor) = match (before, after) {
-                (Some(a), None) => (Placement::Before, a),
-                (None, Some(a)) => (Placement::After, a),
-                _ => bail!("give exactly one of --before and --after"),
-            };
-            let anchor = queue::resolve_item(conn, &anchor)?;
-            queue::move_item(conn, &item.id, placement, &anchor.id)?;
-            println!("Moved {} next to {}", item.label(), anchor.label());
-        }
+        } => println!(
+            "{}",
+            crate::queue_host::move_tickets(conn, &tickets, before.as_deref(), after.as_deref())?
+        ),
         QueueCommands::Approve { ticket } => {
             println!("{}", crate::queue_host::approve(conn, config, &ticket)?)
         }
@@ -278,6 +276,13 @@ pub(crate) fn render_add_report(report: &AddReport) -> String {
             item.position,
             item.base_branch,
             item.workflow
+        ));
+    }
+    if let Some(placed) = &report.placed {
+        lines.push(format!(
+            "Placed {} {}",
+            placed.placement.as_str(),
+            placed.anchor
         ));
     }
     for s in &report.skipped {

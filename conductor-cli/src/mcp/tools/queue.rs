@@ -131,6 +131,15 @@ fn queue_add(
     // On unless `check: false`, or the repo's `queue_check = false` (#3872).
     let check = (!args.contains_key("check") || get_bool_arg(args, "check"))
         && conductor.config.queue_check_enabled(&repo.slug);
+    // A bad anchor refuses before any milestone or GitHub work.
+    let at = match queue::resolve_anchor(
+        &conductor.conn,
+        get_arg(args, "before"),
+        get_arg(args, "after"),
+    ) {
+        Ok(at) => at,
+        Err(e) => return tool_err(e),
+    };
     match queue::enqueue(
         &conductor.conn,
         &repo,
@@ -140,6 +149,7 @@ fn queue_add(
         get_bool_arg(args, "force"),
         lookup,
         check,
+        at.as_ref(),
     ) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => tool_ok(json),
@@ -167,6 +177,27 @@ pub(super) fn tool_queue_remove(
                 .join(", ")
         )),
         Err(e) => tool_err(e),
+    }
+}
+
+/// Move one or several tickets, as a block, before or after another. Same path as
+/// `conductor queue move`.
+pub(super) fn tool_queue_move(
+    conductor: &Conductor,
+    args: &serde_json::Map<String, Value>,
+) -> CallToolResult {
+    let tickets = list_arg!(args, "ticket");
+    if tickets.is_empty() {
+        return tool_err("Missing required argument: ticket");
+    }
+    match crate::queue_host::move_tickets(
+        &conductor.conn,
+        &tickets,
+        get_arg(args, "before"),
+        get_arg(args, "after"),
+    ) {
+        Ok(message) => tool_ok(message),
+        Err(e) => tool_err(format!("{e:#}")),
     }
 }
 
@@ -382,6 +413,125 @@ mod tests {
             &NothingMerged,
         );
         assert_eq!(unknown.is_error, Some(true));
+    }
+
+    /// `alpha#<n>` of every queue item, in queue order.
+    fn order(c: &Conductor) -> Vec<String> {
+        queue::list_items(&c.conn)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.label())
+            .collect()
+    }
+
+    /// Tickets 1 to 5 in alpha, with 1, 2 and 3 queued in that order.
+    fn queued_three() -> (tempfile::NamedTempFile, Conductor) {
+        let (f, c) = seeded();
+        TicketSyncer::new(&c.conn)
+            .upsert_tickets(
+                "r1",
+                &[
+                    make_ticket("3", "three"),
+                    make_ticket("4", "four"),
+                    make_ticket("5", "five"),
+                ],
+            )
+            .unwrap();
+        text(&queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": "1,2,3", "check": false})),
+            &NothingMerged,
+        ));
+        (f, c)
+    }
+
+    #[test]
+    fn a_placed_add_puts_the_block_after_the_anchor() {
+        let (_f, c) = queued_three();
+        let added = queue_add(
+            &c,
+            &args(json!({
+                "repo": "alpha", "tickets": ["5", "4"], "after": "alpha#1", "check": false
+            })),
+            &NothingMerged,
+        );
+        let report: Value = serde_json::from_str(&text(&added)).unwrap();
+        assert_eq!(
+            report["placed"],
+            json!({"placement": "after", "anchor": "alpha#1"})
+        );
+        assert_eq!(
+            order(&c),
+            ["alpha#1", "alpha#5", "alpha#4", "alpha#2", "alpha#3"]
+        );
+    }
+
+    #[test]
+    fn a_placed_add_with_both_or_an_unknown_anchor_adds_nothing() {
+        let (_f, c) = queued_three();
+        let both = queue_add(
+            &c,
+            &args(json!({
+                "repo": "alpha", "tickets": ["4"], "before": "1", "after": "2"
+            })),
+            &NothingMerged,
+        );
+        assert!(err_text(&both).contains("not both"));
+        let unknown = queue_add(
+            &c,
+            &args(json!({"repo": "alpha", "tickets": ["4"], "after": "alpha#99"})),
+            &NothingMerged,
+        );
+        assert!(err_text(&unknown).contains("no queue item matches"));
+        assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
+    }
+
+    #[test]
+    fn move_places_one_or_several_tickets_as_a_block() {
+        let (_f, c) = queued_three();
+        let moved = tool_queue_move(&c, &args(json!({"ticket": "alpha#3", "before": "alpha#1"})));
+        assert_eq!(text(&moved), "Moved alpha#3 before alpha#1");
+        assert_eq!(order(&c), ["alpha#3", "alpha#1", "alpha#2"]);
+        let moved = tool_queue_move(
+            &c,
+            &args(json!({"ticket": ["alpha#1", "alpha#3"], "after": "alpha#2"})),
+        );
+        assert_eq!(text(&moved), "Moved alpha#1, alpha#3 after alpha#2");
+        assert_eq!(order(&c), ["alpha#2", "alpha#1", "alpha#3"]);
+    }
+
+    #[test]
+    fn move_refuses_itself_an_unqueued_ticket_and_a_bad_placement() {
+        let (_f, c) = queued_three();
+        let cases = [
+            (
+                json!({"ticket": "alpha#1", "after": "alpha#1"}),
+                "relative to itself",
+            ),
+            (
+                json!({"ticket": ["alpha#1", "alpha#2"], "before": "2"}),
+                "relative to itself",
+            ),
+            (
+                json!({"ticket": "alpha#4", "after": "alpha#1"}),
+                "no queue item matches",
+            ),
+            (
+                json!({"ticket": "alpha#1", "after": "alpha#4"}),
+                "no queue item matches",
+            ),
+            (
+                json!({"ticket": "alpha#1", "before": "2", "after": "3"}),
+                "not both",
+            ),
+            (json!({"ticket": "alpha#1"}), "exactly one"),
+            (json!({"after": "alpha#1"}), "ticket"),
+        ];
+        for (a, want) in cases {
+            let r = tool_queue_move(&c, &args(a.clone()));
+            assert!(err_text(&r).contains(want), "{a}: {}", err_text(&r));
+        }
+        assert_eq!(order(&c), ["alpha#1", "alpha#2", "alpha#3"]);
     }
 
     #[test]

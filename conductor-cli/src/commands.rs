@@ -215,10 +215,11 @@ pub enum SetupCommands {
 
 #[derive(Subcommand)]
 pub enum QueueCommands {
-    /// Queue a milestone's open tickets, or the tickets given, behind what is already queued.
-    /// Tickets already queued, or with a merged PR into the base, are skipped, and so are
-    /// umbrella issues (ones other issues name in a `Part k/M of #U` header); naming an
-    /// umbrella explicitly is refused unless `--force`
+    /// Queue a milestone's open tickets, or the tickets given, behind what is already queued, or
+    /// with --before or --after as one block next to a queued ticket. Tickets already queued, or
+    /// with a merged PR into the base, are skipped, and so are umbrella issues (ones other issues
+    /// name in a `Part k/M of #U` header); naming an umbrella explicitly is refused unless
+    /// `--force`. Order matters only for items not yet started
     Add {
         /// Repo slug
         repo: String,
@@ -243,6 +244,14 @@ pub enum QueueCommands {
         /// `[repos.<slug>] queue_check = false` turns it off for a repo
         #[arg(long)]
         no_check: bool,
+        /// Put the new tickets, in order, directly before this queued ticket instead of at the
+        /// end; refused, adding nothing, when it isn't queued
+        #[arg(long, value_name = "TICKET", conflicts_with = "after")]
+        before: Option<String>,
+        /// Put the new tickets, in order, directly after this queued ticket instead of at the
+        /// end; refused, adding nothing, when it isn't queued
+        #[arg(long, value_name = "TICKET")]
+        after: Option<String>,
     },
     /// Show the queue items: state, run, PR, the dependencies a waiting item waits on, and the
     /// gate where a run or merge waits for a person. Finished (merged, closed and cancelled) items are
@@ -295,14 +304,18 @@ pub enum QueueCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Move a ticket before or after another in the queue
+    /// Move one or several tickets, as a block in the order given, before or after another in the
+    /// queue. Order matters only for items not yet started: moving a running, gated or merging
+    /// item changes nothing until it is retried, and the runner's ready check still runs before
+    /// any start
     Move {
-        /// The ticket to move
-        ticket: String,
-        /// Place it directly before this ticket
+        /// The tickets to move, as a block in the order given
+        #[arg(required = true)]
+        tickets: Vec<String>,
+        /// Place them directly before this ticket
         #[arg(long, conflicts_with = "after", required_unless_present = "after")]
         before: Option<String>,
-        /// Place it directly after this ticket
+        /// Place them directly after this ticket
         #[arg(long)]
         after: Option<String>,
     },
