@@ -3691,7 +3691,7 @@ fn declared_reviewers_fixture(toml: &str, calls: &str) -> tempfile::TempDir {
     write_fixture(
         dir.path(),
         ".conductor/workflows/hook-reviewers.wf",
-        &format!(
+        format!(
             "workflow hook-reviewers {{\n  meta {{\n    trigger = \"manual\"\n    targets = [\"worktree\"]\n  }}\n  \
              script detect-declared-reviewers {{ run = \"{script}\" }}\n  \
              parallel {{\n    call review-old\n{calls}\n  }}\n}}\n"
