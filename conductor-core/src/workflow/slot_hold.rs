@@ -39,10 +39,11 @@ use runkon_flow::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::persistence_sqlite::SqliteWorkflowPersistence;
+use super::run_figures::{self, WaitKind};
 use super::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::config::Config;
 use crate::queue::runner::SILENT_RUNNER_GRACE;
-use crate::queue::slots::{gate_hold, GateHold};
+use crate::queue::slots::{gate_hold, GateHold, HoldReason};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -129,9 +130,53 @@ impl SlotHoldPersistence {
         }
     }
 
+    /// Record the figures of a run the engine just ended. The inner store has released the
+    /// shared connection by then.
+    fn record_if_ended(&self, run_id: &str, ended: bool, write: &Result<RunStatusWrite>) {
+        if ended && matches!(write, Ok(RunStatusWrite::Applied)) {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            run_figures::record_best_effort(&conn, run_id);
+        }
+    }
+
+    /// Record that `run_id` waits for a slot since its gate `step_id` was answered, so the wait
+    /// follows the gate's own without a gap. Only logs an error: the run must be held anyway.
+    fn record_slot_wait(&self, run_id: &str, step_id: &str) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let answered_at = conn
+            .query_row(
+                "SELECT ended_at FROM workflow_run_steps WHERE id = ?1",
+                [step_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .map_err(crate::error::ConductorError::from);
+        let recorded = answered_at.and_then(|at| {
+            let since = at.unwrap_or_else(|| Utc::now().to_rfc3339());
+            run_figures::open_wait(&conn, run_id, WaitKind::Slot, &since)
+        });
+        if let Err(e) = recorded {
+            tracing::warn!("run {run_id}: could not record its wait for a slot: {e}");
+        }
+    }
+
     /// Block until the run at the answered gate `step_id` may continue. Returns at once for
-    /// any gate the queue doesn't hold.
+    /// any gate the queue doesn't hold. A wait for a slot is recorded, however it ends.
     fn wait_for_slot(&self, step_id: &str) -> Result<()> {
+        let mut slot_waiter = None;
+        let result = self.hold(step_id, &mut slot_waiter);
+        if let Some(run_id) = slot_waiter {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let closed = run_figures::close_waits(&conn, &run_id, Some(WaitKind::Slot), Utc::now());
+            if let Err(e) = closed {
+                tracing::warn!("run {run_id}: could not record the end of its slot wait: {e}");
+            }
+        }
+        result
+    }
+
+    /// [`Self::wait_for_slot`] without the end of the recorded wait. Sets `slot_waiter` to the
+    /// run once it waits for a slot.
+    fn hold(&self, step_id: &str, slot_waiter: &mut Option<String>) -> Result<()> {
         let mut held_run: Option<String> = None;
         let mut silent_since: Option<Instant> = None;
         loop {
@@ -147,8 +192,13 @@ impl SlotHoldPersistence {
                 }
                 Ok(GateHold::Held {
                     run_id,
+                    reason,
                     runner_silent,
                 }) => {
+                    if reason == HoldReason::Slot && slot_waiter.is_none() {
+                        self.record_slot_wait(&run_id, step_id);
+                        *slot_waiter = Some(run_id.clone());
+                    }
                     if held_run.is_none() {
                         tracing::info!(
                             "run {run_id}: gate answered; waiting for a free queue slot or another merge"
@@ -268,8 +318,12 @@ impl RunStore for SlotHoldPersistence {
         error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<RunStatusWrite> {
-        self.inner
-            .update_run_status(run_id, status, result_summary, error, now)
+        let ended = status.is_terminal();
+        let write = self
+            .inner
+            .update_run_status(run_id, status, result_summary, error, now);
+        self.record_if_ended(run_id, ended, &write);
+        write
     }
 
     fn update_run_status_fenced(
@@ -282,7 +336,8 @@ impl RunStore for SlotHoldPersistence {
         error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<RunStatusWrite> {
-        self.inner.update_run_status_fenced(
+        let ended = status.is_terminal();
+        let write = self.inner.update_run_status_fenced(
             run_id,
             token,
             generation,
@@ -290,7 +345,9 @@ impl RunStore for SlotHoldPersistence {
             result_summary,
             error,
             now,
-        )
+        );
+        self.record_if_ended(run_id, ended, &write);
+        write
     }
 
     fn reopen_ended_run(&self, run_id: &str, token: &str, generation: i64) -> Result<bool> {
@@ -497,6 +554,79 @@ mod tests {
         )
         .unwrap();
         assert_approved(reader.join().unwrap());
+    }
+
+    /// The recorded waits of `run1` as `(kind, start, whether it ended)`.
+    fn waits(h: &Held) -> Vec<(String, String, bool)> {
+        crate::db::query_collect(
+            &h.conn.lock().unwrap(),
+            "SELECT kind, started_at, ended_at IS NOT NULL FROM workflow_run_waits \
+             WHERE workflow_run_id = 'run1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_slot_wait_is_recorded_from_the_answer_and_closed_on_every_way_out() {
+        let ways_out = [
+            "UPDATE queue_items SET state = 'running' WHERE state = 'gated'",
+            "UPDATE workflow_runs SET status = 'cancelled' WHERE id = 'run1'",
+            "UPDATE queue_runner SET pid = NULL",
+        ];
+        for way_out in ways_out {
+            let h = Held::new(true, LONG);
+            h.sql("UPDATE workflow_run_steps SET ended_at = '2026-01-01T00:05:00Z'");
+            let reader = h.read_held();
+            let wait = |ended: bool| {
+                let start = "2026-01-01T00:05:00Z".to_string();
+                ("slot".to_string(), start, ended)
+            };
+            assert_eq!(waits(&h), [wait(false)], "{way_out}");
+            h.sql(way_out);
+            let _ = reader.join().unwrap();
+            assert_eq!(waits(&h), [wait(true)], "{way_out}");
+        }
+
+        // A lost lease, and a runner that went silent.
+        let h = Held::new(true, LONG);
+        let reader = h.read_held();
+        h.persistence.lease_lost.store(true, Ordering::SeqCst);
+        assert!(reader.join().unwrap().is_err());
+        assert!(waits(&h)[0].2);
+        let h = Held::new(true, Duration::from_millis(20));
+        h.sql("UPDATE queue_runner SET heartbeat_at = '2026-01-01T00:00:00Z'");
+        assert_approved(h.read().join().unwrap());
+        assert!(waits(&h)[0].2);
+    }
+
+    #[test]
+    fn a_merge_lane_hold_records_no_wait() {
+        let h = Held::new(false, LONG);
+        crate::test_helpers::seed_busy_merge_lane(&h.conn.lock().unwrap(), "r1", "run1");
+        let reader = h.read_held();
+        assert!(waits(&h).is_empty());
+        h.sql("UPDATE workflow_runs SET status = 'cancelled' WHERE id = 'run1'");
+        assert!(reader.join().unwrap().is_err());
+        assert!(waits(&h).is_empty());
+    }
+
+    #[test]
+    fn a_run_the_engine_ends_gets_its_figures() {
+        let h = Held::new(false, LONG);
+        let ended = DateTime::from_timestamp(1_767_225_600 + 600, 0).unwrap();
+        // The run and its gate started at 00:00. The answer came at 00:05, the end at 00:10.
+        h.sql("UPDATE workflow_run_steps SET ended_at = '2026-01-01T00:05:00Z'");
+        let write = h
+            .persistence
+            .update_run_status("run1", WorkflowRunStatus::Completed, None, None, ended)
+            .unwrap();
+        assert!(matches!(write, RunStatusWrite::Applied));
+        let run = crate::workflow::get_workflow_run(&h.conn.lock().unwrap(), "run1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.figures.active_duration_ms, Some(5 * 60_000));
     }
 
     #[test]

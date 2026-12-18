@@ -17,6 +17,7 @@ use crate::workflow::estimation::{
     CompletedRunTimeline, TimelineStep, WorkflowHistory, HISTORY_RUN_LIMIT,
 };
 use crate::workflow::helpers::{gate_step_sql, takes_answer_sql};
+use crate::workflow::run_figures::{current_figures_sql, RANKED_RUN_STATUSES};
 use rusqlite::Connection;
 
 /// SQL for the whole milliseconds from the timestamp `from` to the timestamp `to`.
@@ -674,12 +675,19 @@ fn all_run_statuses_is_exhaustive(s: WorkflowRunStatus) {
     }
 }
 
-/// When `statuses` is empty, returns `WorkflowRunStatus::ACTIVE`; otherwise returns `statuses`.
-fn effective_statuses(statuses: &[WorkflowRunStatus]) -> &[WorkflowRunStatus] {
-    if statuses.is_empty() {
-        &WorkflowRunStatus::ACTIVE
-    } else {
+/// The statuses a run list includes: `statuses`, or when that is empty
+/// `WorkflowRunStatus::ACTIVE`. A search for `outliers` then includes the ranked statuses instead,
+/// because a run in progress has no percentiles.
+pub fn effective_run_statuses(
+    statuses: &[WorkflowRunStatus],
+    outliers: bool,
+) -> &[WorkflowRunStatus] {
+    if !statuses.is_empty() {
         statuses
+    } else if outliers {
+        &RANKED_RUN_STATUSES
+    } else {
+        &WorkflowRunStatus::ACTIVE
     }
 }
 
@@ -698,6 +706,7 @@ pub fn list_active_workflow_runs(
             repo_id: None,
             worktree_id: None,
             ticket: None,
+            min_percentile: None,
             include_inactive: false,
             // This list has never hidden dry runs; a running smoke is active.
             include_dry_run: true,
@@ -736,6 +745,7 @@ pub fn list_all_workflow_runs_filtered_paginated(
             repo_id: None,
             worktree_id: None,
             ticket: None,
+            min_percentile: None,
             include_inactive: flags.include_inactive,
             include_dry_run: flags.include_dry_run,
             top_level_only: flags.top_level_only,
@@ -930,6 +940,7 @@ pub fn list_active_workflow_runs_for_repo(
             repo_id: Some(repo_id),
             worktree_id: None,
             ticket: None,
+            min_percentile: None,
             // A running smoke is genuinely active for its few seconds.
             include_inactive: false,
             include_dry_run: true,
@@ -978,7 +989,8 @@ fn ticket_match(text: &str) -> (&'static str, Vec<String>) {
 
 /// Filter for [`list_workflow_runs_page`].
 pub struct WorkflowRunListFilter<'a> {
-    /// Statuses to include. Empty defaults to `[running, waiting, pending]`.
+    /// Statuses to include. Empty defaults to `[running, waiting, pending]`, or with
+    /// `min_percentile` to `[completed, failed, stopped]` (see [`effective_run_statuses`]).
     pub statuses: &'a [WorkflowRunStatus],
     /// Restrict to a repo (direct `repo_id` or via the run's worktree).
     pub repo_id: Option<&'a str>,
@@ -990,6 +1002,9 @@ pub struct WorkflowRunListFilter<'a> {
     /// or title, ignoring case for ASCII letters only. Blank text doesn't filter (see
     /// [`ticket_search_text`]).
     pub ticket: Option<&'a str>,
+    /// Restrict to finished runs whose cost or duration percentile is at least this
+    /// ([`crate::workflow::RunFigures`]).
+    pub min_percentile: Option<f64>,
     /// Include runs on merged and abandoned worktrees.
     pub include_inactive: bool,
     /// Include dry-run runs and their child runs.
@@ -1014,7 +1029,7 @@ pub fn list_workflow_runs_page(
 ) -> Result<Vec<ConductorWorkflowRun>> {
     let mut params: Vec<rusqlite::types::Value> = Vec::new();
     let mut clauses: Vec<String> = Vec::new();
-    let statuses = effective_statuses(f.statuses);
+    let statuses = effective_run_statuses(f.statuses, f.min_percentile.is_some());
     clauses.push(format!(
         "workflow_runs.status IN ({})",
         sql_placeholders(statuses.len())
@@ -1041,6 +1056,15 @@ pub fn list_workflow_runs_page(
              WHERE t.id IN (workflow_runs.ticket_id, worktrees.ticket_id) AND ({matches}))"
         ));
         params.extend(values.into_iter().map(rusqlite::types::Value::Text));
+    }
+    if let Some(min) = f.min_percentile {
+        clauses.push(format!(
+            "(workflow_runs.cost_percentile >= ? OR workflow_runs.duration_percentile >= ?) \
+             AND {}",
+            current_figures_sql()
+        ));
+        params.push(rusqlite::types::Value::Real(min));
+        params.push(rusqlite::types::Value::Real(min));
     }
     if !f.include_inactive {
         clauses.push(format!("({ACTIVE_WORKTREE_GUARD})"));

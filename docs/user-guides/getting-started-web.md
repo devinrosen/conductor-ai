@@ -32,17 +32,33 @@ For anything else, such as registering repos, creating worktrees, syncing ticket
 
 ### Filtering the run list
 
-`GET /api/workflows/runs` takes two optional filters. Both combine with `status`, `repo`, `worktree` and `include_inactive`, and apply before `limit` and `offset`.
+`GET /api/workflows/runs` takes three optional filters. They combine with `status`, `repo`, `worktree` and `include_inactive`, and apply before `limit` and `offset`.
 
 - **`top_level_only=true`** leaves out child runs, those with a parent run.
 - **`ticket=<text>`** finds runs by ticket, whether the ticket is linked to the run or to its worktree:
   - Digits, with an optional `#` (`41`, or `%2341` in a URL), match a whole number: the ticket's number, the number of a Jira key, or a number in the title. `41` doesn't find 410.
   - Other text (`MOB-327`, `web api`) matches any part of the key or title. It ignores case for the letters A to Z only.
   - Blank text doesn't filter.
+- **`min_percentile=<0-100>`** finds outliers: finished runs that cost or took more than usual for their workflow. `min_percentile=90` lists the runs whose `cost_percentile` or `duration_percentile` is at least 90. Without a `status`, it lists completed, failed and stopped runs.
 
 By default, active runs on merged and abandoned worktrees are hidden, also from a ticket search. Add `include_inactive=true` to find them.
 
-When a filter is applied, the response has an `X-Conductor-Filters` header that names it: `top_level_only`, `ticket`, or `top_level_only, ticket`. An older server ignores both parameters and sends no header, so a client that asked for a filter and gets no header has an unfiltered list.
+When a filter is applied, the response has an `X-Conductor-Filters` header that names it, for example `top_level_only` or `top_level_only, ticket, min_percentile`. An older server ignores a parameter it doesn't know, so when the header doesn't name a filter the client asked for, the list isn't filtered by it.
+
+### A run's cost and working time
+
+`GET /api/workflows/runs` and `GET /api/workflows/runs/{id}` give four figures for a finished run. They are computed when the run ends, and are `null` while it is in progress or when they aren't known.
+
+| Field | Meaning |
+|---|---|
+| `total_cost_usd` | The recorded cost, child runs included, as `conductor workflow run-stats` shows it |
+| `active_duration_ms` | The time from start to end, less the waits for a person at a gate, for a free queue slot and for a usage limit to reset |
+| `cost_percentile` | The share of comparison runs that cost less, 0 to 100 |
+| `duration_percentile` | The share of comparison runs with a shorter `active_duration_ms`, 0 to 100 |
+
+A run is compared with the completed, failed and stopped runs of the same workflow that started in the 30 days before it. Child runs and top-level runs are compared separately, and dry runs don't count. The percentiles are `null` with fewer than 20 such runs, and for cancelled runs and dry runs.
+
+**Runs from before 0.35.0:** the upgrade fills in the figures for finished runs of the last 30 days. Waits for a slot or a usage limit weren't recorded then, so `active_duration_ms` of those runs still includes them. Only the time at gates is left out.
 
 ### An agent step's timeline
 

@@ -3,8 +3,8 @@ use utoipa::{Modify, OpenApi};
 
 use conductor_core::waits::{ActionKind, Eligible, PersonRequestKind, ResourceWait, Wait};
 use conductor_core::workflow::{
-    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, UsageLimitState, WorkflowRunStatus,
-    WorkflowRunStep, WorkflowStepStatus,
+    ApiWorkflowRun, BlockedOn, ConductorWorkflowRun, RunFigures, UsageLimitState,
+    WorkflowRunStatus, WorkflowRunStep, WorkflowStepStatus,
 };
 use conductor_core::worktree::{Worktree, WorktreeStatus};
 
@@ -83,6 +83,7 @@ with an empty body.";
         WorkflowRunStatus,
         BlockedOn,
         UsageLimitState,
+        RunFigures,
         WorkflowRunStep,
         WorkflowStepStatus,
         Worktree,
@@ -345,7 +346,7 @@ mod tests {
     fn run_list_documents_its_filters_and_header() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let get = &doc["paths"]["/api/workflows/runs"]["get"];
-        for name in ["top_level_only", "ticket"] {
+        for name in ["top_level_only", "ticket", "min_percentile"] {
             let param = get["parameters"]
                 .as_array()
                 .unwrap()

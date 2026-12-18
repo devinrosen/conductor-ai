@@ -12,7 +12,8 @@ pub(super) const CONDUCTOR_METRICS_COLUMNS: &str =
 /// queries need to populate `ConductorWorkflowRun`.
 pub(super) const CONDUCTOR_RUN_EXTRA: &str =
     ", worktree_id, ticket_id, repo_id, target_label, default_bot_name, \
-     resume_after, resume_waiter_pid, usage_limit_resumes";
+     resume_after, resume_waiter_pid, usage_limit_resumes, tree_cost_usd, \
+     active_duration_ms, cost_percentile, duration_percentile, figures_ended_at";
 pub use runkon_flow::constants::{STEP_ROLE_FOREACH, STEP_ROLE_WORKFLOW};
 
 /// Table-prefixed variant of `STEP_COLUMNS` for JOIN queries where `s` aliases `workflow_run_steps`.
