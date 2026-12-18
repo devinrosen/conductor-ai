@@ -29,6 +29,7 @@ pub fn who_may_act(kind: &PersonRequestKind) -> Eligible {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::waits::test_support::every_kind;
     use crate::waits::{PersonRequest, Subject};
 
     fn request(kind: PersonRequestKind) -> PersonRequest {
@@ -40,44 +41,6 @@ mod tests {
             vec![],
             None,
         )
-    }
-
-    /// One of each kind. The match has no catch-all, so a new kind fails to compile here
-    /// until it is added to the list.
-    fn every_kind() -> Vec<PersonRequestKind> {
-        use PersonRequestKind::*;
-        let kinds = vec![
-            PlanDecisions,
-            ReviewStopped,
-            ReviewPushback,
-            Release,
-            MergeSignOff { criteria_count: 0 },
-            MergeSignOff { criteria_count: 2 },
-            MergeCheck { criteria_count: 1 },
-            MergeConfirm,
-            Gate,
-            NotReady,
-            Failed,
-            AlreadyFixed,
-            Question,
-        ];
-        for kind in &kinds {
-            match kind {
-                PlanDecisions
-                | ReviewStopped
-                | ReviewPushback
-                | Release
-                | MergeSignOff { .. }
-                | MergeCheck { .. }
-                | MergeConfirm
-                | Gate
-                | NotReady
-                | Failed
-                | AlreadyFixed
-                | Question => {}
-            }
-        }
-        kinds
     }
 
     #[test]

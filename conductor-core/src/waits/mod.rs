@@ -44,10 +44,10 @@ pub use run_gate::GateSource;
 #[cfg(test)]
 pub(crate) use run_request::live_queue_item_of;
 pub use run_request::person_request_for_run;
-pub use source::{collect_waits, WaitSource};
+pub use source::{collect_waits, try_collect_waits, WaitSource};
 pub use types::{
     parse_since, run_wait, waited_for, ActionKind, Claim, Claimant, Eligible, PersonRequest,
-    PersonRequestKind, RequestAction, ResourceWait, Subject, Wait,
+    PersonRequestGroup, PersonRequestKind, RequestAction, ResourceWait, Subject, Wait,
 };
 pub use usage_hold::{admission_hold, run_usage_limit};
 pub use who::who_may_act;

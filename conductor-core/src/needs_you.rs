@@ -17,8 +17,8 @@ use crate::queue::{self, QueueItemSource};
 use crate::repo::RepoManager;
 use crate::tickets::{Ticket, TicketSyncer};
 use crate::waits::{
-    collect_waits, AgentQuestionSource, GateSource, PersonRequest, PersonRequestKind, ResourceWait,
-    Subject, Wait,
+    collect_waits, try_collect_waits, AgentQuestionSource, GateSource, PersonRequest,
+    PersonRequestKind, ResourceWait, Subject, Wait, WaitSource,
 };
 use crate::worktree::{Worktree, WorktreeManager};
 
@@ -151,15 +151,35 @@ pub fn needs_you(conn: &Connection, config: &Config) -> Result<NeedsYou> {
     needs_you_and_resources(conn, config).map(|(needs, _)| needs)
 }
 
+/// The kind of every request [`needs_you`] lists, in its order, without looking up what each is
+/// about. Unlike [`needs_you`] it fails when any source fails, so a count is never too low.
+pub fn open_request_kinds(conn: &Connection, config: &Config) -> Result<Vec<PersonRequestKind>> {
+    Ok(gather(conn, config, try_collect_waits)?
+        .into_iter()
+        .filter_map(|(_, wait)| match wait {
+            Wait::Person(request) => Some(request.kind),
+            Wait::Resource(_) => None,
+        })
+        .collect())
+}
+
+/// [`collect_waits`] or [`try_collect_waits`].
+type Collect = fn(&Connection, &[&dyn WaitSource]) -> Result<Vec<(Subject, Wait)>>;
+
+/// The waits of every source a person's list is made of.
+fn gather(conn: &Connection, config: &Config, collect: Collect) -> Result<Vec<(Subject, Wait)>> {
+    let queue_items = QueueItemSource::new(config);
+    // This order is the tie-break order for requests with the same `since`.
+    collect(conn, &[&GateSource, &queue_items, &AgentQuestionSource])
+}
+
 /// [`needs_you`], and the resource waits the same [`collect_waits`] gives, in its order. The
 /// TUI's Needs you list shows them as one summary line (#3930).
 pub fn needs_you_and_resources(
     conn: &Connection,
     config: &Config,
 ) -> Result<(NeedsYou, Vec<ResourceWait>)> {
-    let queue_items = QueueItemSource::new(config);
-    // This order is the tie-break order for requests with the same `since`.
-    let waits = collect_waits(conn, &[&GateSource, &queue_items, &AgentQuestionSource])?;
+    let waits = gather(conn, config, collect_waits)?;
     let mut people = Vec::new();
     let mut resources = Vec::new();
     for (_, wait) in waits {
@@ -517,6 +537,22 @@ mod tests {
                 pr_number: None,
             }
         );
+    }
+
+    #[test]
+    fn open_request_kinds_are_the_kinds_needs_you_lists() {
+        let (conn, config) = seeded();
+        let listed: Vec<_> = needs_you(&conn, &config)
+            .unwrap()
+            .requests
+            .into_iter()
+            .map(|e| e.request.kind)
+            .collect();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(open_request_kinds(&conn, &config).unwrap(), listed);
+        // A source that can't be read is an error, not a shorter list.
+        conn.execute_batch("DROP TABLE feedback_requests").unwrap();
+        assert!(open_request_kinds(&conn, &config).is_err());
     }
 
     #[test]

@@ -817,6 +817,20 @@ pub fn list_root_workflow_runs(
     )
 }
 
+/// How many root workflow runs are `running` now, dry runs left out. A root run stays `running`
+/// while a child of it waits at a gate, so it counts then too.
+pub fn count_running_root_runs(conn: &Connection) -> Result<u32> {
+    Ok(conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM workflow_runs \
+                 WHERE {} AND {NOT_DRY_RUN} AND workflow_runs.status = 'running'",
+            top_level_predicate!()
+        ),
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 /// List active (running or waiting) and recently-terminated root workflow runs that have no
 /// associated worktree (`worktree_id IS NULL`).  These are repo- or ticket-targeted
 /// workflows (e.g. `label-all-tickets`) that the TUI status bar would otherwise

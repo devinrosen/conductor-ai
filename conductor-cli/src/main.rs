@@ -43,6 +43,16 @@ fn main() -> Result<()> {
         handlers::session::run_hook_and_exit();
     }
 
+    // `statusline` runs on every refresh of a status line and must print nothing on an error:
+    // dispatch before the same steps. It opens the database read-only and never returns.
+    if let Commands::Statusline {
+        no_color,
+        max_width,
+    } = cli.command
+    {
+        handlers::statusline::run_and_exit(no_color, max_width);
+    }
+
     // A static `workflow validate` needs no database state: dispatch before
     // `Conductor::open()` so a branch build never migrates the real database
     // or runs workflow maintenance (#3470). It opens the database read-only.
@@ -203,6 +213,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::NeedsYou { json } => {
             handlers::needs_you::handle_needs_you(&conductor.conn, &conductor.config, json)?
         }
+        Commands::Statusline { .. } => unreachable!("statusline is dispatched in main()"),
         Commands::Dev { command } => handlers::dev::handle_dev(command)?,
         Commands::Notifications { command } => handlers::notifications::handle_notifications(
             command,
