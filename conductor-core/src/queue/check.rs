@@ -33,10 +33,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -1039,6 +1040,21 @@ fn check_item(
     Ok(true)
 }
 
+/// Whether `key`'s once-per-[`CHECKOUT_SYNC_EVERY`] work is due at `now`. A due call records
+/// `now`, so the next one within the interval isn't.
+fn throttle_due<K: Eq + Hash>(
+    last: &mut HashMap<K, DateTime<Utc>>,
+    key: K,
+    now: DateTime<Utc>,
+) -> bool {
+    let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
+    if last.get(&key).is_some_and(|at| now - *at < every) {
+        return false;
+    }
+    last.insert(key, now);
+    true
+}
+
 /// Fetch `repo`'s `base_branch` before a fingerprint is read from it ([`QueueHost::fetch_base`]),
 /// at most once per [`CHECKOUT_SYNC_EVERY`] per repo and branch (#4011). A failed fetch is only
 /// logged: the read then uses the last fetched `origin/<base_branch>`, so being offline neither
@@ -1049,17 +1065,10 @@ fn fetch_base_before_read(
     repo: &crate::repo::Repo,
     base_branch: &str,
 ) {
-    let now = host.now();
-    let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
     let key = (repo.id.clone(), base_branch.to_string());
-    if state
-        .base_fetched
-        .get(&key)
-        .is_some_and(|at| now - *at < every)
-    {
+    if !throttle_due(&mut state.base_fetched, key, host.now()) {
         return;
     }
-    state.base_fetched.insert(key, now);
     if let Some(w) = host.fetch_base(repo, base_branch) {
         tracing::warn!(
             "queue: {RULES_FILE} of {} may be out of date: {w}",
@@ -1079,16 +1088,9 @@ pub(super) fn sync_checkout_before_check(
     state: &mut RunnerState,
     repo: &crate::repo::Repo,
 ) -> bool {
-    let now = host.now();
-    let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
-    if state
-        .checkout_synced
-        .get(&repo.id)
-        .is_some_and(|at| now - *at < every)
-    {
+    if !throttle_due(&mut state.checkout_synced, repo.id.clone(), host.now()) {
         return false;
     }
-    state.checkout_synced.insert(repo.id.clone(), now);
     for w in host.sync_checkout(conn, config, repo) {
         tracing::warn!("queue: checkout of {}: {w}", repo.slug);
     }
@@ -1359,6 +1361,20 @@ pub fn held_questions(items: &[QueueItem]) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttle_due_once_per_interval_and_key() {
+        let mut last = HashMap::new();
+        let start = Utc::now();
+        let every = chrono::Duration::seconds(CHECKOUT_SYNC_EVERY.as_secs() as i64);
+        let second = chrono::Duration::seconds(1);
+
+        assert!(throttle_due(&mut last, "a", start));
+        assert!(!throttle_due(&mut last, "a", start + every - second));
+        assert!(throttle_due(&mut last, "b", start + second));
+        // A refused call doesn't push the next due time out.
+        assert!(throttle_due(&mut last, "a", start + every));
+    }
 
     fn repo_at(path: &std::path::Path) -> crate::repo::Repo {
         crate::repo::Repo {
