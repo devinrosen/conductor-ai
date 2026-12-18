@@ -120,9 +120,57 @@ It pulls main first and re-runs itself when the pull changed `finish.sh`, so the
 
 `--dry-run` shows the actions without taking them. A re-run skips what is already done.
 
+Then, from the same machine, upgrade each other machine that runs conductor: `scripts/release/upgrade-remote.sh <host> X.Y.Z` for each one, or `scripts/release/upgrade-remote.sh --all X.Y.Z` ([Upgrading a remote machine](#upgrading-a-remote-machine)).
+
+## Upgrading a remote machine
+
+`scripts/release/upgrade-remote.sh [--dry-run] (<ssh-host> | --all) [<version>]` upgrades another machine over SSH to a release, restarts its conductor-web and queue runner, checks that it ended up on the new build, and smokes the repos registered on it against the new pipeline base (#4027). The version is `X.Y.Z` or `vX.Y.Z`; the default is the highest `v*` tag in this checkout after `git fetch --tags origin`. It needs `jq` here, and `git` and `curl` on the remote. Each remote command runs in a login `bash` with `~/.cargo/bin` first on `PATH`.
+
+Each host may have a file, `~/.conductor/remotes/<host>.toml` (under `CONDUCTOR_HOME` when set), of flat `key = value` lines:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `host` | the file name | the `ssh` destination, when it differs from the file name |
+| `checkout` | `~/conductor-ai` | the conductor-ai checkout on the remote |
+| `web_port` | `3000` | the port its conductor-web listens on |
+| `web_launchd_label` | none | restart conductor-web with `launchctl kickstart -k gui/<uid>/<label>` |
+| `web_tmux_pane` | none | or restart it in this tmux pane: Ctrl-C, then `web_command` |
+| `web_command` | `conductor-web` | what the pane runs, and what the manual step names |
+| `runner_command` | `conductor queue run` | starts the queue runner |
+| `stop_timeout_secs` | `120` | how long to wait for the runner to stop |
+
+```toml
+# ~/.conductor/remotes/studio.toml
+host = "studio.tailnet.ts.net"
+checkout = "~/Personal/conductor-ai"
+web_tmux_pane = "conductor:web.0"
+```
+
+The steps, in order. A failure prints `error: <host>: step <step> failed: <reason>` and exits 1:
+
+| Step | What it does | A failure means |
+|---|---|---|
+| `checkout` | `git fetch --tags origin`, then checks out `vX.Y.Z`, leaving a detached HEAD | uncommitted changes to tracked files (untracked files don't count), no such tag, or no checkout at `checkout` |
+| `install` | `./install-cli.sh`, then `./install-web.sh` | an install script failed; the runner and web server are untouched |
+| `stop-runner` | `conductor queue stop`, then waits until `conductor queue status --json` shows the runner stopped | the runner was still running after `stop_timeout_secs` |
+| `restart-web` | the launchd label or the tmux pane, then waits up to 30s for `/health` | `launchctl` or `tmux` failed |
+| `start-runner` | `runner_command` | the command failed |
+| `verify-version` | `conductor --version` is `X.Y.Z` | the installed CLI is another build |
+| `verify-health` | `curl http://127.0.0.1:<web_port>/health`, on the remote, reports the tag's commit | the running conductor-web is the old build, or it doesn't answer |
+| `verify-runner` | `conductor queue status --json` shows a live runner | the runner didn't start |
+| `smoke` | `conductor pipeline fetch X.Y.Z`, then `conductor pipeline smoke --base-dir <remote home>/pipeline-base/X.Y.Z --json` | a repo failed `workflow validate` or a dry-run smoke, the fetch failed, or the report couldn't be read |
+
+The three verify checks all run, and the script reports each one that fails. The smoke runs only when they pass, so a smoke failure comes after the machine is upgraded, restarted and running. The smoke covers every repo registered on that machine except conductor-ai; it prints `smoke: N smoked, F failed, S skipped` and each failed repo (a repo that pins no base is skipped). Nothing in this repo names another machine's repos. `pipeline bump` in each repo stays the last check before that repo moves to the new base.
+
+The script never signals a process. The runner is asked to stop with `conductor queue stop`; one that won't stop is reported, not killed, and runs already started carry on and are picked up by the next runner. conductor-web is restarted only through launchd or the tmux pane you name; with neither set, the script prints the restart as a manual step and carries on, and `verify-health` fails until the new server runs. conductor-web resumes stalled runs on its own threads (auto-resume), so a restart interrupts those; the restarted server's auto-resume picks them up again.
+
+The checkout is left on a detached HEAD at the tag. Run `git switch main` there before a later `git pull`.
+
+`--dry-run` prints every remote command and makes no SSH connection, so it changes nothing. `--all` upgrades every host with a file in `~/.conductor/remotes/`, carries on past a failed host, prints `<host>: ok` or `<host>: failed at <step>` for each, and exits 1 when any failed. After the upgrade, reconnect Claude Code's MCP server (`/mcp`) on that machine if a session is open there.
+
 ## After pulling a release
 
-`finish.sh` does this for the release it finishes. On another checkout or machine, do it by hand:
+`finish.sh` does this for the release it finishes. For a machine you reach over SSH, run `scripts/release/upgrade-remote.sh` from this one ([Upgrading a remote machine](#upgrading-a-remote-machine)). On another checkout or machine, do it by hand:
 
 1. Run `./install-cli.sh`. `./install-cli.sh --web` also installs `conductor-web`; restart a running web server afterwards (`conductor dev processes` flags it as stale).
 2. Reconnect the conductor MCP server (`/mcp`) to pick up new MCP tools.
