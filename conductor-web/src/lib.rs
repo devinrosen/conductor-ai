@@ -6,6 +6,7 @@ pub mod events;
 pub mod fallback;
 pub mod notify;
 pub mod openapi;
+pub mod origin;
 pub mod routes;
 pub mod state;
 
